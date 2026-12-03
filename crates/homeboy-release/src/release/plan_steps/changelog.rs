@@ -1,4 +1,4 @@
-use super::builders::{ready_step, StepConfig};
+use super::builders::StepConfig;
 use crate::release::types::ReleaseChangelogPlan;
 use homeboy_core::plan::PlanStep;
 
@@ -26,21 +26,21 @@ pub(super) fn build_changelog_steps(
         .string("mode", "version-step");
 
     vec![
-        ready_step(
+        homeboy_core::plan::PlanStep::ready_labeled(
             "changelog.policy",
             "changelog.policy",
             "Resolve changelog policy",
             vec![initial_need.to_string()],
             policy_config,
         ),
-        ready_step(
+        homeboy_core::plan::PlanStep::ready_labeled(
             "changelog.generate",
             "changelog.generate",
             "Generate changelog entries from commits",
             vec!["changelog.policy".to_string()],
             generate_config,
         ),
-        ready_step(
+        homeboy_core::plan::PlanStep::ready_labeled(
             "changelog.finalize",
             "changelog.finalize",
             "Finalize changelog entries into release section",

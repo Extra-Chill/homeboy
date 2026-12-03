@@ -141,11 +141,6 @@ pub(crate) fn require_destination_free_of_live_cook(
     })))
 }
 
-/// Whether another process holds the Cook's driver lock.
-pub(crate) fn cook_driver_is_live(cook_id: &str) -> Result<bool> {
-    super::cook::cook_driver_is_live(cook_id)
-}
-
 /// Classify the destination's native lifecycle owner. Returns `None` unless
 /// the worktree is a registry-owned task worktree provisioned by a different
 /// Cook's run that is durably terminal and did not succeed, and whose Cook is
@@ -164,7 +159,7 @@ pub(crate) fn prior_failed_attempt_owner(
         return Ok(None);
     };
     if let Some(owner_cook) = owner_cook.as_deref() {
-        if cook_driver_is_live(owner_cook)? {
+        if super::cook::cook_driver_is_live(owner_cook)? {
             return Ok(None);
         }
     }

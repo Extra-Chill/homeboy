@@ -14,7 +14,7 @@ use crate::agent_task::{
     AgentTaskFailureClassification, AgentTaskOutcomeStatus, AgentTaskRequest,
     AgentTaskWorkspaceMode,
 };
-use crate::agent_task_lifecycle::{self, AgentTaskRunArtifacts, AgentTaskRunRecord};
+use crate::agent_task_lifecycle::{self, AgentTaskRunRecord};
 use crate::agent_task_scheduler::{
     AgentTaskAggregate, AgentTaskExecutionBudget, AgentTaskPlan, SharedAgentTaskExecutor,
 };
@@ -1292,14 +1292,10 @@ pub fn resume(
 
 /// Reconcile a completed run's controller-owned artifact projection without
 /// resuming or redispatching provider execution.
-pub fn reconcile_terminal_artifact_projection(run_id: &str) -> Result<bool> {
-    agent_task_lifecycle::reconcile_terminal_artifact_projection(run_id)
-}
+pub use agent_task_lifecycle::reconcile_terminal_artifact_projection;
 
 /// Replay an authenticated terminal runner snapshot without resuming provider work.
-pub fn recover_terminal_transport_proxy_evidence(run_id: &str) -> Result<bool> {
-    agent_task_lifecycle::recover_terminal_transport_proxy_evidence(run_id)
-}
+pub use agent_task_lifecycle::recover_terminal_transport_proxy_evidence;
 
 pub fn terminal_transport_recovery_required(run_id: &str) -> bool {
     agent_task_lifecycle::read_aggregate(run_id).map_or(true, |aggregate| {
@@ -3030,31 +3026,13 @@ pub struct AgentTaskRetryServiceResult {
 }
 
 /// Return the canonical non-reconciling control-plane run resource.
-pub fn control_plane_run(run_id: &str) -> Result<homeboy_control_plane_contract::ControlPlaneRun> {
-    crate::orchestration::run_from_current_environment(run_id)
-}
+pub use crate::orchestration::run_from_current_environment as control_plane_run;
 
+pub use agent_task_lifecycle::artifacts;
+pub use agent_task_lifecycle::logs;
+pub use agent_task_lifecycle::logs_from_cursor;
 /// Resolve the durable substantive candidate for a logical Cook reader.
-pub fn select_cook_candidate(
-    cook_id: &str,
-) -> Result<agent_task_lifecycle::AgentTaskCookCandidateSelection> {
-    agent_task_lifecycle::select_cook_candidate(cook_id)
-}
-
-pub fn logs(run_id: &str) -> Result<homeboy_control_plane_contract::ControlPlaneEventPage> {
-    agent_task_lifecycle::logs(run_id)
-}
-
-pub fn logs_from_cursor(
-    run_id: &str,
-    cursor: Option<&homeboy_control_plane_contract::EventCursor>,
-) -> Result<homeboy_control_plane_contract::ControlPlaneEventPage> {
-    agent_task_lifecycle::logs_from_cursor(run_id, cursor)
-}
-
-pub fn artifacts(run_id: &str) -> Result<AgentTaskRunArtifacts> {
-    agent_task_lifecycle::artifacts(run_id)
-}
+pub use agent_task_lifecycle::select_cook_candidate;
 
 pub fn normalize_plan_workspaces(plan: &mut AgentTaskPlan) -> Result<()> {
     for request in &mut plan.tasks {

@@ -927,7 +927,7 @@ pub(super) fn remote_daemon_recovery_freshness_from_status(
     // probe just paid for (#10302).
     let repair_step = if proven_dead || leaseless_reconciliation_available || recoverable_fresh_idle
     {
-        Some(daemon_repair::action_step(
+        Some(homeboy_core::daemon::DaemonRepairStep::executable(
             daemon_repair::RUNNER_CONNECT,
             daemon_repair::connect_action(runner_id),
         ))
@@ -2338,7 +2338,7 @@ pub(super) fn persist_ensure_running_failure_evidence_in(
     let file = tempfile::NamedTempFile::new().map_err(homeboy_core::Error::from)?;
     serde_json::to_writer(file.as_file(), &evidence)?;
     let run = store.start_run(
-        homeboy_core::observation::NewRunRecord::builder("runner_connect_failure")
+        homeboy_core::observation::NewRunRecordBuilder::new("runner_connect_failure")
             .metadata(json!({
                 "runner_id": runner_id,
                 "controller_id": crate::connection::controller_id(),

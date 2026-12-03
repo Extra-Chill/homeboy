@@ -616,7 +616,7 @@ mod tests {
                 }
             }))
             .expect("parse manifest");
-            crate::extension::catalog::save_manifest(&manifest).expect("save extension");
+            crate::config::save(&manifest).expect("save extension");
 
             let job = resolve_job_for_extension("test", "unit").expect("resolve CI job");
 
@@ -645,7 +645,7 @@ mod tests {
                 }
             }))
             .expect("parse manifest");
-            crate::extension::catalog::save_manifest(&manifest).expect("save extension");
+            crate::config::save(&manifest).expect("save extension");
 
             let jobs = resolve_profile_jobs_for_extension("test", "perf")
                 .expect("resolve CI profile jobs");

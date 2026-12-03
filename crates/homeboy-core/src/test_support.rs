@@ -450,18 +450,16 @@ impl crate::api_jobs::agent_task_terminal_recovery::AgentTaskTerminalRecoveryPro
         else {
             return None;
         };
-        Some(
-            crate::api_jobs::agent_task_terminal_recovery::recovered_terminal_job(
-                status,
-                serde_json::json!({
-                    "kind": "test_agent_task_aggregate",
-                    "run_id": run_id,
-                    "status": status,
-                }),
-                run_id.to_string(),
-                Vec::new(),
-            ),
-        )
+        Some(crate::api_jobs::RecoveredTerminalJob::new(
+            status,
+            serde_json::json!({
+                "kind": "test_agent_task_aggregate",
+                "run_id": run_id,
+                "status": status,
+            }),
+            run_id.to_string(),
+            Vec::new(),
+        ))
     }
 
     fn linked_durable_run_state(

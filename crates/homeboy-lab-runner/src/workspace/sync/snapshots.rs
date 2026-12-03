@@ -22,10 +22,7 @@ use super::super::types::{
     RunnerWorkspaceSnapshotsOutput,
 };
 use super::super::util::{ssh_client_for_runner, validate_absolute_path};
-use super::{
-    shell_arg, workspace_metadata_path, workspace_metadata_relative_to_checkout,
-    workspace_repo_from_path,
-};
+use super::{shell_arg, workspace_metadata_relative_to_checkout, workspace_repo_from_path};
 use homeboy_lab_contract::lab::handoff::{
     RUNNER_ARTIFACT_ROOT_DIR_SUFFIX, RUNNER_WORKSPACE_METADATA_FILE_NAME,
     RUNNER_WORKSPACE_STATE_DIR_SUFFIX,
@@ -96,7 +93,9 @@ pub(super) fn workspace_snapshot_for_path(
     remote_path: &str,
 ) -> Result<Option<RunnerWorkspaceSnapshotEntry>> {
     validate_absolute_path("remote_path", remote_path)?;
-    let metadata_path = PathBuf::from(workspace_metadata_path(remote_path));
+    let metadata_path = PathBuf::from(
+        homeboy_lab_contract::lab::handoff::runner_workspace_metadata_path(remote_path),
+    );
     let content = match runner.kind {
         RunnerKind::Local => match fs::read_to_string(&metadata_path) {
             Ok(content) => content,
@@ -309,8 +308,11 @@ fn workspace_snapshots_local(
         if !entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
             continue;
         }
-        let metadata_path =
-            PathBuf::from(workspace_metadata_path(&entry.path().display().to_string()));
+        let metadata_path = PathBuf::from(
+            homeboy_lab_contract::lab::handoff::runner_workspace_metadata_path(
+                &entry.path().display().to_string(),
+            ),
+        );
         let Ok(content) = fs::read_to_string(&metadata_path) else {
             continue;
         };
@@ -413,9 +415,11 @@ fn workspace_metadata_for_lease_local(
         if !entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
             continue;
         }
-        let Ok(content) =
-            fs::read_to_string(workspace_metadata_path(&entry.path().display().to_string()))
-        else {
+        let Ok(content) = fs::read_to_string(
+            homeboy_lab_contract::lab::handoff::runner_workspace_metadata_path(
+                &entry.path().display().to_string(),
+            ),
+        ) else {
             continue;
         };
         let Ok(metadata) = serde_json::from_str::<RunnerWorkspaceMetadata>(&content) else {

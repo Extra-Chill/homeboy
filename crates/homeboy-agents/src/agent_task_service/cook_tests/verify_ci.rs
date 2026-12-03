@@ -560,7 +560,7 @@ fn capture_notifications(log: &std::path::Path) {
         }))
         .unwrap();
     manifest.id = "cook-verify-ci-capture".to_string();
-    homeboy_core::extension::catalog::save_manifest(&manifest).unwrap();
+    homeboy_core::config::save(&manifest).unwrap();
     let mut config = homeboy_core::defaults::load_config();
     config.notifications.default_transport = Some("test.capture".to_string());
     homeboy_core::defaults::save_config(&config).unwrap();

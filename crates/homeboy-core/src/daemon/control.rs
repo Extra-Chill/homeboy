@@ -479,7 +479,7 @@ pub struct DaemonAttestAbsentResult {
 pub fn attest_absent(job_ids: &[uuid::Uuid]) -> Result<DaemonAttestAbsentResult> {
     let _lock = acquire_daemon_operation_lock()?;
     let _admission_fence = acquire_daemon_job_admission_fence()?;
-    let state_path = super::state_path()?;
+    let state_path = crate::paths::daemon_state_file()?;
     let owner_lock = try_acquire_daemon_owner_lock()?;
     let (live_lease_id, ownership_proof) = if owner_lock.is_some() {
         (

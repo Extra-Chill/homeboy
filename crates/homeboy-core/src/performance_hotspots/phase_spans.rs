@@ -427,7 +427,7 @@ pub(super) fn phase_hotspots_raw(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::observation::{NewRunRecord, RunStatus};
+    use crate::observation::RunStatus;
     use homeboy_engine_primitives::phase_timing::PhaseTimer;
     use std::time::Duration;
 
@@ -437,7 +437,7 @@ mod tests {
         let path = dir.path().join("observations.sqlite");
         let store = ObservationStore::open_initialized_at(&path).unwrap();
         let run = store
-            .start_run(NewRunRecord::builder("agent-task").build())
+            .start_run(crate::observation::NewRunRecordBuilder::new("agent-task").build())
             .unwrap();
         std::thread::sleep(Duration::from_millis(2));
         let result: crate::Result<()> = store
@@ -476,7 +476,7 @@ mod tests {
         for (version, duration) in [("before", 100), ("after", 20)] {
             let run = store
                 .start_run(
-                    NewRunRecord::builder("agent-task")
+                    crate::observation::NewRunRecordBuilder::new("agent-task")
                         .component_id("engine")
                         .homeboy_version(version)
                         .build(),
@@ -538,7 +538,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = ObservationStore::open_initialized_at(dir.path().join("o.sqlite")).unwrap();
         let run = store
-            .start_run(NewRunRecord::builder("agent-task").build())
+            .start_run(crate::observation::NewRunRecordBuilder::new("agent-task").build())
             .unwrap();
         // cook [0,100) contains job [10,90) contains gate [20,80);
         // sibling [30,50) overlaps gate inside job.

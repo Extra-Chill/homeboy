@@ -5,20 +5,8 @@
 //! `cook_summary` key, as does the terminal notification payload, so
 //! `jq '.cook_summary.status'` reads every surface the same way.
 
-use homeboy::agents::agent_task_lifecycle::AgentTaskRunRecord;
-use homeboy::agents::agent_task_service;
 use homeboy_control_plane_contract::{CookSummary, COOK_SUMMARY_KEY};
 use serde_json::Value;
-
-/// The summary projected from a durable run record.
-pub(crate) fn of_record(record: &AgentTaskRunRecord) -> CookSummary {
-    agent_task_service::cook_summary(record)
-}
-
-/// The summary of the run `run_id` names, when its record is readable.
-pub(crate) fn of_run(run_id: &str) -> Option<CookSummary> {
-    agent_task_service::cook_summary_for_run(run_id)
-}
 
 /// The summary a surface reports when it has no durable record to project:
 /// it reads the surface's own status, pull request URL and stop reason.

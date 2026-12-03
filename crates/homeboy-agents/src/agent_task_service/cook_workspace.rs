@@ -252,7 +252,7 @@ pub(super) fn supersede_previous_cook_candidate(
             continue;
         }
         if let Some(recipe) = super::load_recipe_for_attempt(&old.run_id)? {
-            if super::cook_prior_candidate::cook_driver_is_live(&recipe.cook_id)? {
+            if super::cook::cook_driver_is_live(&recipe.cook_id)? {
                 continue;
             }
         }

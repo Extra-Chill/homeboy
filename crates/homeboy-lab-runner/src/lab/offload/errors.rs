@@ -22,7 +22,7 @@ pub(crate) fn with_lab_apply_patch_step(
 
     with_step(
         plan,
-        PlanStep::builder(
+        homeboy_core::plan::PlanStepBuilder::new(
             "lab.apply_patch",
             "lab.apply_patch",
             PlanStepStatus::Success,
@@ -219,7 +219,7 @@ pub(crate) fn in_flight_daemon_disconnect_outcome(
     })?;
     let plan = with_step(
         plan,
-        PlanStep::builder("lab.exec.detached", "lab.exec.detached", PlanStepStatus::PartialSuccess)
+        homeboy_core::plan::PlanStepBuilder::new("lab.exec.detached", "lab.exec.detached", PlanStepStatus::PartialSuccess)
             .skip_reason(format!(
                 "controller disconnected after durable run `{run_id}` dispatched to runner job `{job_id}`"
             ))

@@ -190,19 +190,13 @@ pub fn install_for_component_release(
 }
 
 mod install_sources;
-use install_sources::{install_from_path, install_from_url};
-/// Returns the non-empty shared asset paths declared by an extension source root.
-pub fn shared_assets_for_root(source_root: &Path) -> Vec<String> {
-    install_sources::shared_assets_for_root(source_root)
-}
-/// Resolves declared shared assets to their current controller-side sources.
-pub fn shared_assets_for_extension_source(source: &Path) -> Vec<(String, PathBuf)> {
-    install_sources::shared_assets_for_extension_source(source)
-}
 /// Resolves a declared shared asset beneath an explicit isolated Homeboy config root.
-pub fn isolated_shared_asset_target(config_root: &Path, asset_path: &str) -> Result<PathBuf> {
-    install_sources::isolated_shared_asset_target(config_root, asset_path)
-}
+pub use install_sources::isolated_shared_asset_target;
+/// Resolves declared shared assets to their current controller-side sources.
+pub use install_sources::shared_assets_for_extension_source;
+/// Returns the non-empty shared asset paths declared by an extension source root.
+pub use install_sources::shared_assets_for_root;
+use install_sources::{install_from_path, install_from_url};
 pub(crate) use install_sources::{
     install_linked_shared_assets, rename_dir, resolve_cloned_extension,
 };

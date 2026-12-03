@@ -256,12 +256,8 @@ impl RunnerWorkspaceOutputPaths {
             lab_workspaces_root: format!("{workspace_root}/_lab_workspaces"),
             workspace_root,
             remote_path: remote_path.to_string(),
-            artifact_dir: Self::artifact_dir_for_workspace(remote_path),
+            artifact_dir: homeboy_lab_contract::lab_workspace_artifact_dir(remote_path),
         }
-    }
-
-    pub fn artifact_dir_for_workspace(remote_path: &str) -> String {
-        homeboy_lab_contract::lab_workspace_artifact_dir(remote_path)
     }
 }
 

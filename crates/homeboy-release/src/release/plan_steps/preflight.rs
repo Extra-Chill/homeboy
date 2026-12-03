@@ -1,4 +1,4 @@
-use super::builders::{disabled_step, ready_step, string_config, StepConfig};
+use super::builders::{disabled_step, string_config, StepConfig};
 use crate::release::context::ReleaseExtension;
 use crate::release::types::{ReleaseOptions, ReleaseSemverRecommendation};
 use homeboy_core::plan::PlanStep;
@@ -26,7 +26,7 @@ pub(in crate::release) fn build_preflight_steps(
             ),
         )
     } else {
-        ready_step(
+        homeboy_core::plan::PlanStep::ready_labeled(
             "preflight.default_branch",
             "preflight.default_branch",
             "Validate default branch",
@@ -42,7 +42,7 @@ pub(in crate::release) fn build_preflight_steps(
             string_config("reason", "head-release-artifacts"),
         )
     } else {
-        ready_step(
+        homeboy_core::plan::PlanStep::ready_labeled(
             "preflight.working_tree",
             "preflight.working_tree",
             "Validate working tree",
@@ -51,7 +51,7 @@ pub(in crate::release) fn build_preflight_steps(
         )
     };
     let head_identity_step = if options.pipeline.head {
-        ready_step(
+        homeboy_core::plan::PlanStep::ready_labeled(
             "preflight.head_identity",
             "preflight.head_identity",
             "Validate release identity at HEAD",
@@ -68,7 +68,7 @@ pub(in crate::release) fn build_preflight_steps(
     };
     let recovery_artifacts_step =
         if options.pipeline.head && options.pipeline.from_artifacts.is_some() {
-            ready_step(
+            homeboy_core::plan::PlanStep::ready_labeled(
                 "preflight.recovery_artifacts",
                 "preflight.recovery_artifacts",
                 "Validate recovery artifact manifest",
@@ -96,7 +96,7 @@ pub(in crate::release) fn build_preflight_steps(
         working_tree_step,
         head_identity_step,
         recovery_artifacts_step,
-        ready_step(
+        homeboy_core::plan::PlanStep::ready_labeled(
             "preflight.remote_sync",
             "preflight.remote_sync",
             "Validate remote sync",
@@ -130,7 +130,7 @@ pub(in crate::release) fn build_preflight_steps(
             string_config("reason", "--skip-deps-hydration"),
         )
     } else {
-        ready_step(
+        homeboy_core::plan::PlanStep::ready_labeled(
             "preflight.dependencies",
             "preflight.dependencies",
             "Hydrate release dependencies",
@@ -143,7 +143,7 @@ pub(in crate::release) fn build_preflight_steps(
     if let Some(identity) = options.git_identity.as_ref() {
         steps.insert(
             1,
-            ready_step(
+            homeboy_core::plan::PlanStep::ready_labeled(
                 "preflight.git_identity",
                 "preflight.git_identity",
                 "Configure git identity",
@@ -166,7 +166,7 @@ pub(in crate::release) fn build_preflight_steps(
     steps.extend(build_quality_steps(options));
 
     if !options.pipeline.head {
-        steps.push(ready_step(
+        steps.push(homeboy_core::plan::PlanStep::ready_labeled(
             "preflight.changelog_bootstrap",
             "preflight.changelog_bootstrap",
             "Ensure changelog exists",
@@ -202,7 +202,7 @@ fn build_test_secret_env_step(options: &ReleaseOptions) -> PlanStep {
             "Validate declared test secret environment",
             string_config("reason", reason),
         ),
-        None => ready_step(
+        None => homeboy_core::plan::PlanStep::ready_labeled(
             "preflight.test_secret_env",
             "preflight.test_secret_env",
             "Validate declared test secret environment",
@@ -229,7 +229,7 @@ fn build_extension_release_preflight_steps(extensions: &[ReleaseExtension]) -> V
         .flat_map(|extension| {
             extension.release_preflights.iter().map(|preflight| {
                 let step_id = format!("preflight.extension.{}.{}", extension.id, preflight.id);
-                ready_step(
+                homeboy_core::plan::PlanStep::ready_labeled(
                     &step_id,
                     &step_id,
                     preflight.label.clone(),
@@ -288,7 +288,7 @@ fn build_bump_policy_step(
         );
     }
 
-    ready_step(
+    homeboy_core::plan::PlanStep::ready_labeled(
         "preflight.bump_policy",
         "preflight.bump_policy",
         "Validate bump policy",

@@ -565,7 +565,7 @@ mod tests {
 
     /// Mirrors `commands::runs::test_support::sample_run` in the CLI crate.
     fn sample_run(kind: &str, component_id: &str, rig_id: &str, metadata: Value) -> NewRunRecord {
-        NewRunRecord::builder(kind)
+        crate::observation::NewRunRecordBuilder::new(kind)
             .component_id(component_id)
             .command(format!("homeboy {kind} {component_id}"))
             .cwd_path(std::path::Path::new("/tmp/homeboy-fixture"))
@@ -921,7 +921,7 @@ mod tests {
             let store = ObservationStore::open_initialized().expect("store");
             let run = store
                 .start_run_with_id(
-                    NewRunRecord::builder("review")
+                    crate::observation::NewRunRecordBuilder::new("review")
                         .metadata(serde_json::json!({ "homeboy_run_owner": { "pid": u32::MAX } }))
                         .build(),
                     "expired-fleet-handoff".to_string(),

@@ -1,9 +1,10 @@
+use homeboy::core::engine::local_files::write_json_file;
 use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::commands::trace::compare_artifacts::{
     prepare_matrix_cell_dir, prepare_matrix_output_dir, prepare_variant_matrix_output_dir,
-    write_json_artifact, write_matrix_summary, write_variant_matrix_summary,
+    write_matrix_summary, write_variant_matrix_summary,
 };
 use homeboy_core::extension::trace as extension_trace;
 use homeboy_core::extension::trace::TraceCommandOutput;
@@ -218,7 +219,7 @@ pub(super) fn run_scenario_matrix(args: TraceArgs) -> CmdResult<TraceCommandOutp
                         false,
                     )
                     .0;
-                    if let Err(error) = write_json_artifact(&output_path, &stdout_output) {
+                    if let Err(error) = write_json_file(&output_path, &stdout_output) {
                         execution.finish(false);
                         return Err(error);
                     }
@@ -246,7 +247,7 @@ pub(super) fn run_scenario_matrix(args: TraceArgs) -> CmdResult<TraceCommandOutp
                         "cell": cell.values.clone(),
                         "failure": failure,
                     });
-                    write_json_artifact(&output_path, &failure_output)?;
+                    write_json_file(&output_path, &failure_output)?;
                     (
                         false,
                         "error".to_string(),
@@ -299,7 +300,7 @@ pub(super) fn run_scenario_matrix(args: TraceArgs) -> CmdResult<TraceCommandOutp
         exit_code,
         cells: outputs,
     };
-    write_json_artifact(&matrix_path, &output)?;
+    write_json_file(&matrix_path, &output)?;
     write_matrix_summary(
         &summary_path,
         &super::output::render_scenario_matrix_markdown(&output),
@@ -332,7 +333,7 @@ pub(super) fn run_variant_matrix(args: TraceArgs) -> CmdResult<TraceCommandOutpu
 
     let baseline = run_variant_aggregate(&args, Vec::new())?;
     let baseline_path = output_dir.join("baseline.aggregate.json");
-    write_json_artifact(&baseline_path, &baseline)?;
+    write_json_file(&baseline_path, &baseline)?;
 
     let mut runs = Vec::new();
     let mut failure_count = usize::from(!baseline.passed);
@@ -346,7 +347,7 @@ pub(super) fn run_variant_matrix(args: TraceArgs) -> CmdResult<TraceCommandOutpu
         let slug = variant_combination_slug(&combination.label);
         let aggregate_path = output_dir.join(format!("{}.aggregate.json", slug));
         let compare_path = output_dir.join(format!("{}.compare.json", slug));
-        write_json_artifact(&aggregate_path, &aggregate)?;
+        write_json_file(&aggregate_path, &aggregate)?;
         let compare = compare_trace_aggregates_with_focus(super::output::TraceCompareRequest {
             before_path: &baseline_path,
             before: aggregate_to_compare_input(&baseline),
@@ -357,7 +358,7 @@ pub(super) fn run_variant_matrix(args: TraceArgs) -> CmdResult<TraceCommandOutpu
             regression_min_delta_ms: args.regression_min_delta_ms,
             metric_guardrail_specs: &args.metric_guardrails,
         });
-        write_json_artifact(&compare_path, &compare)?;
+        write_json_file(&compare_path, &compare)?;
         if !aggregate.passed
             || compare.focus_status.as_deref() == Some("fail")
             || compare.guardrail_status.as_deref() == Some("fail")

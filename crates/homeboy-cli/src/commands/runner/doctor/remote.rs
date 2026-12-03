@@ -240,7 +240,7 @@ pub fn report(
     }
 
     if !scoped {
-        for spec in probes::tool_specs(runner) {
+        for spec in homeboy_lab_runner::RunnerToolRegistry::doctor_tools(runner) {
             if spec.id == "homeboy" {
                 continue;
             }

@@ -273,9 +273,9 @@ pub fn init_project_dir(id: &str) -> Result<PathBuf> {
     }
 
     let project = load(id)?;
-    local_files::local().ensure_dir(&dir)?;
+    local_files::LocalFs::new().ensure_dir(&dir)?;
     let content = config::to_string_pretty(&project)?;
-    local_files::local().write(&config_path, &content)?;
+    local_files::LocalFs::new().write(&config_path, &content)?;
 
     Ok(dir)
 }

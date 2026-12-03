@@ -10689,7 +10689,7 @@ mod tests {
                 });
                 store
                     .start_run_with_id_in_mission(
-                        homeboy_core::observation::NewRunRecord::builder(kind)
+                        homeboy_core::observation::NewRunRecordBuilder::new(kind)
                             .metadata(metadata.clone())
                             .build(),
                         run_id.to_string(),

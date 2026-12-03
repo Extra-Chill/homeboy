@@ -1266,7 +1266,7 @@ fn start_artifact_cleanup_run(
         None => crate::observation::ObservationStore::open_initialized()?,
     };
     let run = store.start_run(
-        crate::observation::NewRunRecord::builder("cleanup.artifacts")
+        crate::observation::NewRunRecordBuilder::new("cleanup.artifacts")
             .command("homeboy cleanup artifacts")
             .cwd_path(root)
             .metadata(json!({ "cleanup": { "command": "cleanup.artifacts" } }))
@@ -6165,7 +6165,7 @@ mod tests {
             }))
             .expect("fixture manifest parses");
         manifest.id = id.to_string();
-        crate::extension::catalog::save_manifest(&manifest).expect("save fixture extension");
+        crate::config::save(&manifest).expect("save fixture extension");
     }
 
     /// A declaration for a reinstallable dependency tree resolved beside a

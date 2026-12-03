@@ -105,13 +105,6 @@ pub fn evaluate_lab_runner_capabilities_for_inventory(
     evaluate_lab_runner_capabilities(runner_id, plan, &capabilities, mode)
 }
 
-pub(crate) fn runner_capability_snapshot_for_preflight(
-    runner: &Runner,
-    preflight: &RunnerCapabilityPreflight,
-) -> Result<RunnerCapabilitySnapshot> {
-    RunnerCapabilitySnapshot::from_runner_probe(runner, preflight)
-}
-
 pub(crate) fn validate_runner_capability_preflight(
     runner_id: &str,
     preflight: &RunnerCapabilityPreflight,
@@ -432,7 +425,10 @@ pub fn runner_agent_task_provider_catalog(
 }
 
 impl RunnerCapabilitySnapshot {
-    fn from_runner_probe(runner: &Runner, preflight: &RunnerCapabilityPreflight) -> Result<Self> {
+    pub(crate) fn from_runner_probe(
+        runner: &Runner,
+        preflight: &RunnerCapabilityPreflight,
+    ) -> Result<Self> {
         if runner.kind == RunnerKind::Local {
             let probe = Self::local_batch_probe(runner, preflight)?;
             return Ok(Self {
@@ -672,7 +668,7 @@ struct RunnerToolCapabilityProbe {
 /// the same question of the same runner and may share one connection; two with
 /// different fingerprints may not, and are only bounded by the concurrency cap.
 fn batch_probe_fingerprint(script: &str, env: &HashMap<String, String>) -> String {
-    let mut hasher = homeboy_engine_primitives::content_hash::sha256_hasher();
+    let mut hasher = homeboy_engine_primitives::content_hash::Sha256::default();
     hasher.update(script.as_bytes());
     for (key, value) in env.iter().collect::<BTreeMap<_, _>>() {
         hasher.update([0x1f]);
@@ -1590,7 +1586,7 @@ mod tests {
             ..Default::default()
         };
 
-        let capabilities = runner_capability_snapshot_for_preflight(&runner, &preflight)
+        let capabilities = RunnerCapabilitySnapshot::from_runner_probe(&runner, &preflight)
             .expect("capability snapshot");
         assert!(
             capabilities.has_tool(&RunnerRequiredTool::homeboy()),
@@ -1608,7 +1604,7 @@ mod tests {
             "#!/bin/sh\nprintf 'configured git failed\\n' >&2\nexit 1\n",
         )
         .expect("make git version probe fail");
-        let unavailable = runner_capability_snapshot_for_preflight(&runner, &preflight)
+        let unavailable = RunnerCapabilitySnapshot::from_runner_probe(&runner, &preflight)
             .expect("capability snapshot");
         let error = validate_runner_capability_preflight(
             "local",
@@ -1634,7 +1630,7 @@ mod tests {
         )
         .expect("restore git version probe");
         fs::write(&homeboy, "#!/bin/sh\nexit 1\n").expect("make Homeboy version probe fail");
-        let unavailable = runner_capability_snapshot_for_preflight(&runner, &preflight)
+        let unavailable = RunnerCapabilitySnapshot::from_runner_probe(&runner, &preflight)
             .expect("capability snapshot");
         let error = validate_runner_capability_preflight(
             "local",
@@ -1675,13 +1671,13 @@ mod tests {
             ..Default::default()
         };
 
-        let capabilities = runner_capability_snapshot_for_preflight(&runner, &preflight)
+        let capabilities = RunnerCapabilitySnapshot::from_runner_probe(&runner, &preflight)
             .expect("capability snapshot");
         validate_runner_capability_preflight("local", &preflight, &capabilities, &HashMap::new())
             .expect("capability passes");
 
         runner.env.clear();
-        let stale_capabilities = runner_capability_snapshot_for_preflight(&runner, &preflight)
+        let stale_capabilities = RunnerCapabilitySnapshot::from_runner_probe(&runner, &preflight)
             .expect("stale capability snapshot");
         let err = validate_runner_capability_preflight(
             "local",
@@ -1720,7 +1716,7 @@ mod tests {
             ..Default::default()
         };
 
-        let capabilities = runner_capability_snapshot_for_preflight(&runner, &preflight)
+        let capabilities = RunnerCapabilitySnapshot::from_runner_probe(&runner, &preflight)
             .expect("snapshot completes even when a readiness probe fails");
         let error = validate_runner_capability_preflight(
             "local",

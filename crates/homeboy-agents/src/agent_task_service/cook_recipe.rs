@@ -822,10 +822,6 @@ fn lock_workspace_base_capture(lock: &File, lock_path: &Path, timeout: Duration)
     }
 }
 
-pub(crate) fn default_store() -> Result<CookRecipeStore> {
-    CookRecipeStore::from_current_data_root()
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct AgentTaskCookRecipe {
@@ -1038,7 +1034,7 @@ impl Drop for ClaimedCookContinuation {
 }
 
 pub fn persist_initial_recipe(options: &CookRequest) -> Result<AgentTaskCookRecipe> {
-    default_store()?.persist_initial_recipe(options)
+    CookRecipeStore::from_current_data_root()?.persist_initial_recipe(options)
 }
 
 fn persist_recipe_exclusively(
@@ -1660,7 +1656,7 @@ pub(crate) fn record_recipe_attempt(
     run_id: &str,
     plan: &AgentTaskPlan,
 ) -> Result<AgentTaskCookRecipe> {
-    default_store()?.record_recipe_attempt(cook_id, attempt, run_id, plan)
+    CookRecipeStore::from_current_data_root()?.record_recipe_attempt(cook_id, attempt, run_id, plan)
 }
 
 /// The one writer of appended-attempt lineage (#15567): the edge lands in the
@@ -1793,7 +1789,7 @@ fn record_recipe_attempt_replacement_in_store_with_plan(
 }
 
 pub fn load_recipe(cook_id: &str) -> Result<AgentTaskCookRecipe> {
-    default_store()?.load_recipe(cook_id)
+    CookRecipeStore::from_current_data_root()?.load_recipe(cook_id)
 }
 
 /// Whether a recipe-only Cook has been abandoned: no controller drives it and
@@ -1801,7 +1797,7 @@ pub fn load_recipe(cook_id: &str) -> Result<AgentTaskCookRecipe> {
 /// Cook's `running` rows are reconciliation work; `recover` stays available to
 /// resume it deliberately. An unreadable recipe timestamp is never abandoned.
 pub fn recipe_only_cook_is_abandoned(cook_id: &str) -> Result<bool> {
-    let store = default_store()?;
+    let store = CookRecipeStore::from_current_data_root()?;
     if store.cook_driver_held(cook_id)? {
         return Ok(false);
     }
@@ -1841,13 +1837,13 @@ fn load_recipe_at(path: PathBuf, cook_id: &str) -> Result<AgentTaskCookRecipe> {
 
 /// Check whether the requested identity has a durable scheduler recipe.
 pub fn recipe_exists(cook_id: &str) -> Result<bool> {
-    Ok(default_store()?.recipe_exists(cook_id))
+    Ok(CookRecipeStore::from_current_data_root()?.recipe_exists(cook_id))
 }
 
 /// Locate an orphaned attempt by its exact durable run ID. This permits an
 /// operator to disambiguate a cook whose retry attempts have different plans.
 pub fn load_recipe_for_attempt(run_id: &str) -> Result<Option<AgentTaskCookRecipe>> {
-    default_store()?.load_recipe_for_attempt(run_id)
+    CookRecipeStore::from_current_data_root()?.load_recipe_for_attempt(run_id)
 }
 
 /// The dependency scopes the admitted verify gates of the Cook that owns
@@ -2178,7 +2174,7 @@ pub fn preflight_recipe_attempt_for_continuation_in_store(
 }
 
 pub fn enqueue_terminal_continuation(cook_id: &str, run_id: &str) -> Result<bool> {
-    default_store()?.enqueue_terminal_continuation(cook_id, run_id)
+    CookRecipeStore::from_current_data_root()?.enqueue_terminal_continuation(cook_id, run_id)
 }
 
 const MAX_CONTINUATION_RETRIES: u32 = 3;
@@ -2760,7 +2756,7 @@ pub struct CookContinuationClaim {
 /// Claim the next claimable continuation within a caller-owned admission
 /// budget.
 pub fn claim_continuation_with_budget(budget: usize) -> Result<CookContinuationClaim> {
-    default_store()?.claim_continuation_with_budget(budget)
+    CookRecipeStore::from_current_data_root()?.claim_continuation_with_budget(budget)
 }
 
 /// Claim one specific continuation without consuming another Cook's pending
@@ -2770,7 +2766,7 @@ pub fn claim_continuation_for(
     cook_id: &str,
     run_id: &str,
 ) -> Result<Option<ClaimedCookContinuation>> {
-    default_store()?.claim_continuation_for(cook_id, run_id)
+    CookRecipeStore::from_current_data_root()?.claim_continuation_for(cook_id, run_id)
 }
 
 /// The continuation's recorded failure diagnostic, when it is terminally
@@ -2836,7 +2832,7 @@ pub fn preflight_continuation_claim(
     run_id: &str,
     rearm: bool,
 ) -> Result<CookContinuationState> {
-    let store = default_store()?;
+    let store = CookRecipeStore::from_current_data_root()?;
     let lifecycle_store = store.lifecycle_store();
     if let Some(driver) = store.foreign_cook_driver(cook_id)? {
         return Err(Error::validation_invalid_argument(
@@ -3009,7 +3005,7 @@ pub fn cook_subject_run_id(cook_or_attempt_id: &str) -> Result<String> {
 /// attempt must remain the source of the next retry.
 pub fn resolve_cook_continuation_run_id(cook_or_attempt_id: &str) -> Result<String> {
     resolve_cook_continuation_run_id_in_store(
-        &default_store()?,
+        &CookRecipeStore::from_current_data_root()?,
         &agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?,
         cook_or_attempt_id,
     )
@@ -3292,7 +3288,8 @@ pub fn consume_claimed_with_dispatcher(
     dispatcher: &CookDispatcherResolver<'_>,
     execute: impl FnOnce(&str, &str) -> Result<(i32, CookDisposition)>,
 ) -> Result<i32> {
-    default_store()?.consume_claimed_with_dispatcher(claim, dispatcher, execute)
+    CookRecipeStore::from_current_data_root()?
+        .consume_claimed_with_dispatcher(claim, dispatcher, execute)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -5931,7 +5928,7 @@ mod tests {
     #[test]
     fn continuation_preflight_observes_claim_and_rearm_without_renaming_queue_state() {
         homeboy_core::test_support::with_isolated_home(|_| {
-            let store = default_store().unwrap();
+            let store = CookRecipeStore::from_current_data_root().unwrap();
             store.persist_recipe(&recipe()).unwrap();
             store.enqueue_terminal_continuation("cook", "run").unwrap();
 
@@ -5962,7 +5959,7 @@ mod tests {
     #[test]
     fn continuation_preflight_rejects_a_live_execution_step_owner() {
         homeboy_core::test_support::with_isolated_home(|_| {
-            let store = default_store().unwrap();
+            let store = CookRecipeStore::from_current_data_root().unwrap();
             let lifecycle_store = store.lifecycle_store();
             store.persist_recipe(&recipe()).unwrap();
             lifecycle_store
@@ -6354,7 +6351,7 @@ mod tests {
     #[test]
     fn status_only_enqueues_and_never_invokes_the_consumer() {
         homeboy_core::test_support::with_isolated_home(|_| {
-            let store = default_store().expect("Cook store");
+            let store = CookRecipeStore::from_current_data_root().expect("Cook store");
             let lifecycle_store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()
                 .expect("lifecycle store");
             let (_, plan) = persist_recipe_run(&store, &lifecycle_store);
@@ -6559,7 +6556,7 @@ mod tests {
             assert_eq!(superseded.attempts.len(), 2);
             assert_eq!(superseded.attempts[0].run_id, "run-1");
             assert_eq!(superseded.attempts[1].run_id, "run-2");
-            let history = default_store()
+            let history = CookRecipeStore::from_current_data_root()
                 .unwrap()
                 .recipe_path("cook")
                 .parent()

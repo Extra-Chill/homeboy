@@ -494,7 +494,7 @@ mod tests {
             }))
             .unwrap();
         manifest.id = id.to_string();
-        crate::extension::catalog::save_manifest(&manifest).unwrap();
+        crate::config::save(&manifest).unwrap();
     }
 
     #[cfg(unix)]
@@ -672,7 +672,7 @@ case " $* " in *" --route thread:"*) printf '%s' '{"schema":"homeboy/notificatio
             }))
             .unwrap();
         manifest.id = id.to_string();
-        crate::extension::catalog::save_manifest(&manifest).unwrap();
+        crate::config::save(&manifest).unwrap();
     }
 
     #[test]

@@ -1492,7 +1492,7 @@ mod tests {
         )
         .unwrap();
         let timing_run = timing_store
-            .start_run(homeboy_core::observation::NewRunRecord::builder("test").build())
+            .start_run(homeboy_core::observation::NewRunRecordBuilder::new("test").build())
             .unwrap();
         let _timing =
             homeboy_core::observation::phase_context::for_run(&timing_store, &timing_run.id);

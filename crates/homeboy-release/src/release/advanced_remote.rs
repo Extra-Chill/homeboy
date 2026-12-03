@@ -263,7 +263,7 @@ fn amend_changelog_with_advanced_commits(
     }
 
     let changelog_path = changelog::resolve_changelog_path(component)?;
-    let content = homeboy_core::engine::local_files::local().read(&changelog_path)?;
+    let content = homeboy_core::engine::local_files::LocalFs::new().read(&changelog_path)?;
     let Some(version) = changelog::get_latest_finalized_version(&content) else {
         return Ok(0);
     };
@@ -283,7 +283,7 @@ fn amend_changelog_with_advanced_commits(
         return Ok(0);
     }
 
-    homeboy_core::engine::local_files::local().write(&changelog_path, &updated)?;
+    homeboy_core::engine::local_files::LocalFs::new().write(&changelog_path, &updated)?;
     let path = &component.local_path;
     let changelog_arg = changelog_path.to_string_lossy().to_string();
     git::run_git(

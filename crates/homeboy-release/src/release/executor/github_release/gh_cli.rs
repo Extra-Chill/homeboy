@@ -1201,7 +1201,7 @@ fn run_bounded_asset_download(
         ))
     })?;
     let started = Instant::now();
-    let mut hasher = content_hash::sha256_hasher();
+    let mut hasher = content_hash::Sha256::default();
     let mut size = 0_u64;
     let mut diagnostics = Vec::new();
     let mut diagnostics_truncated = false;

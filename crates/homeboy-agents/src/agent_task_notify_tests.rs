@@ -763,7 +763,7 @@ fn install_transport(id: &str, command: Vec<&str>) {
         }))
         .expect("manifest");
     manifest.id = "cook-notify-test".to_string();
-    homeboy_core::extension::catalog::save_manifest(&manifest).expect("install transport");
+    homeboy_core::config::save(&manifest).expect("install transport");
 }
 
 /// Update only the notification transport of the isolated config. Saving a

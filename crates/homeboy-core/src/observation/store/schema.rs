@@ -436,13 +436,9 @@ CREATE TABLE workflow_cadences (
 
 static SCHEMA_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
-pub(crate) fn database_path() -> Result<PathBuf> {
-    paths::observation_db()
-}
-
 /// Read local observation-store status without creating the database.
-pub(crate) fn status() -> Result<ObservationDbStatus> {
-    let path = database_path()?;
+pub fn status() -> Result<ObservationDbStatus> {
+    let path = paths::observation_db()?;
     if !path.exists() {
         return Ok(ObservationDbStatus {
             path: path.to_string_lossy().to_string(),

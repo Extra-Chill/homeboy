@@ -1,3 +1,4 @@
+use homeboy_core::paths::normalize_local_path;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -236,7 +237,7 @@ pub(super) fn sync_lab_offload_rigs(
         return Ok(Vec::new());
     }
 
-    let config_root = rig_registry_config_root()?;
+    let config_root = homeboy_core::paths::homeboy()?;
     let mut synced_rigs = Vec::new();
     for rig_id in &rig_ids {
         let metadata = homeboy_rig::install::selected_source_metadata(&config_root, rig_id)?;
@@ -669,21 +670,6 @@ fn selected_rig_component_remote_path(
     ))
 }
 
-/// Config root for rig-registry reads on the lab-offload path.
-///
-/// The lab offload stack holds no `PathRoots` anywhere — not in
-/// `lab/offload/inner.rs`, not in `lab/workspace_plan.rs`, not on any carrier
-/// passing through. Threading a root down to the three readers below would mean
-/// adding a path parameter to functions whose job is parsing offload arguments,
-/// which the PathRoots injection contract calls out as adding plumbing.
-///
-/// So the resolution stays here for now — but it is *visible* here, rather than
-/// hidden inside `homeboy_rig::load`, which 27 other callers now reach with an
-/// explicit root. Delete this when lab offload gains a carrier (#7505).
-fn rig_registry_config_root() -> Result<PathBuf> {
-    homeboy_core::paths::homeboy()
-}
-
 fn default_rig_component_selector(args: &[String]) -> Result<Option<String>> {
     let rig_ids = lab_offload_rig_ids(args);
     let [rig_id] = rig_ids.as_slice() else {
@@ -694,7 +680,7 @@ fn default_rig_component_selector(args: &[String]) -> Result<Option<String>> {
         Some("fuzz") => homeboy_rig::RigWorkloadKind::Fuzz,
         _ => return Ok(None),
     };
-    let spec = homeboy_rig::load(&rig_registry_config_root()?, rig_id)?;
+    let spec = homeboy_rig::load(&homeboy_core::paths::homeboy()?, rig_id)?;
     let component_ids = homeboy_rig::component_ids_for_workload(&spec, kind, None);
     Ok((component_ids.len() == 1).then(|| component_ids[0].clone()))
 }
@@ -793,7 +779,7 @@ pub(super) fn sync_lab_offload_broker_targets(
     args: &[String],
     remote_cwd: &str,
 ) -> Result<LabBrokerTargetSync> {
-    let config_root = rig_registry_config_root()?;
+    let config_root = homeboy_core::paths::homeboy()?;
     let target_ids = lab_offload_rig_ids(args)
         .into_iter()
         .map(|rig_id| homeboy_rig::load(&config_root, &rig_id))
@@ -810,7 +796,7 @@ pub(super) fn sync_lab_offload_broker_targets(
 
     let home = format!(
         "{}/rig-broker-targets/home",
-        crate::lab::offload::remote_lab_artifact_dir(remote_cwd)
+        homeboy_lab_contract::lab_workspace_artifact_dir(remote_cwd)
     );
     let mut targets = Vec::new();
     for target_id in target_ids {
@@ -1090,8 +1076,8 @@ fn effective_remote_component_path(
         None => PathBuf::from(&dependency.local_checkout_root),
     };
     if dependency.remote_checkout_root == primary_remote_path
-        && normalize_path_for_prefix(&declared_component_path)
-            == normalize_path_for_prefix(Path::new(primary_local_path))
+        && normalize_local_path(&declared_component_path)
+            == normalize_local_path(Path::new(primary_local_path))
     {
         return primary_remote_path.to_string();
     }
@@ -1132,7 +1118,7 @@ pub(super) fn lab_offload_rig_component_checkout_root(args: &[String]) -> Result
     if rig_ids.len() != 1 {
         return Ok(None);
     }
-    let spec = homeboy_rig::load(&rig_registry_config_root()?, &rig_ids[0])?;
+    let spec = homeboy_rig::load(&homeboy_core::paths::homeboy()?, &rig_ids[0])?;
     if spec.components.len() != 1 {
         return Ok(None);
     }
@@ -1143,7 +1129,7 @@ pub(super) fn lab_offload_rig_component_checkout_root(args: &[String]) -> Result
         declared_required_component_subpath(&spec, component_id, component, Some(&path_override))?;
     Ok(Some(PathBuf::from(
         checkout_root_for_component_path_override(
-            &expanded_local_path(&spec, &path_override),
+            &homeboy_rig::expand::expand_vars(&spec, &path_override),
             declared_required_subpath.as_deref(),
         ),
     )))
@@ -1172,7 +1158,7 @@ fn lab_offload_rig_component_dependencies_with_runner_env(
     let mut dependencies = Vec::new();
     let component_path_override = component_path_override(args);
     for rig_id in lab_offload_rig_ids(args) {
-        let spec = homeboy_rig::load(&rig_registry_config_root()?, &rig_id)?;
+        let spec = homeboy_rig::load(&homeboy_core::paths::homeboy()?, &rig_id)?;
         let single_component = spec.components.len() == 1;
         for (component_id, component) in &spec.components {
             if let Some(lab_stack) = &component.lab_stack {
@@ -1223,7 +1209,8 @@ fn lab_offload_rig_component_dependencies_with_runner_env(
                         component,
                         Some(path_override),
                     )?;
-                    let local_component_path = expanded_local_path(&spec, path_override);
+                    let local_component_path =
+                        homeboy_rig::expand::expand_vars(&spec, path_override);
                     let local_checkout_root = checkout_root_for_component_path_override(
                         &local_component_path,
                         declared_required_subpath.as_deref(),
@@ -1243,14 +1230,14 @@ fn lab_offload_rig_component_dependencies_with_runner_env(
                         .clone()
                         .unwrap_or_else(|| resolved_component_path.clone());
                     let declared_local_checkout_root =
-                        expanded_local_path(&spec, &declared_checkout_root);
+                        homeboy_rig::expand::expand_vars(&spec, &declared_checkout_root);
                     // An unset env-backed root still belongs to the primary
                     // workspace when that workspace contains the component.
                     let local_checkout_root = if declared_local_checkout_root.trim().is_empty() {
                         primary_component_path(primary_workspace)
                             .filter(|primary_path| {
-                                normalize_path_for_prefix(Path::new(&resolved_component_path))
-                                    .starts_with(normalize_path_for_prefix(Path::new(primary_path)))
+                                normalize_local_path(Path::new(&resolved_component_path))
+                                    .starts_with(normalize_local_path(Path::new(primary_path)))
                             })
                             .unwrap_or_else(|| resolved_component_path.clone())
                     } else {
@@ -1270,7 +1257,7 @@ fn lab_offload_rig_component_dependencies_with_runner_env(
                     .clone()
                     .unwrap_or_else(|| resolved_component_path.clone());
                 let declared_local_checkout_root =
-                    expanded_local_path(&spec, &declared_checkout_root);
+                    homeboy_rig::expand::expand_vars(&spec, &declared_checkout_root);
                 (
                     declared_checkout_root,
                     declared_local_checkout_root,
@@ -1350,10 +1337,13 @@ fn declared_required_component_subpath(
     let Some(declared_checkout_root) = component.checkout_root.as_deref() else {
         return Ok(None);
     };
-    let declared_checkout_root = expanded_local_path(spec, declared_checkout_root);
+    let declared_checkout_root = homeboy_rig::expand::expand_vars(spec, declared_checkout_root);
     if declared_checkout_root.trim().is_empty() {
         if let Some(component_path_override) = component_path_override {
-            let component_path = PathBuf::from(expanded_local_path(spec, component_path_override));
+            let component_path = PathBuf::from(homeboy_rig::expand::expand_vars(
+                spec,
+                component_path_override,
+            ));
             let component_path = component_path.canonicalize().unwrap_or(component_path);
             if let Some(checkout_root) = homeboy_core::git::repo_root(&component_path) {
                 return required_component_subpath(
@@ -1406,10 +1396,6 @@ fn checkout_root_for_component_path_override(
     checkout_root.display().to_string()
 }
 
-fn expanded_local_path(spec: &homeboy_rig::RigSpec, value: &str) -> String {
-    homeboy_rig::expand::expand_vars(spec, value)
-}
-
 fn remote_checkout_root_for_local(
     declared_checkout_root: &str,
     local_checkout_root: &str,
@@ -1419,8 +1405,8 @@ fn remote_checkout_root_for_local(
     let Some((primary_local_path, primary_remote_path)) = primary_workspace else {
         return local_checkout_root.to_string();
     };
-    if normalize_path_for_prefix(Path::new(local_checkout_root))
-        == normalize_path_for_prefix(Path::new(primary_local_path))
+    if normalize_local_path(Path::new(local_checkout_root))
+        == normalize_local_path(Path::new(primary_local_path))
     {
         return primary_remote_path.to_string();
     }
@@ -1526,8 +1512,8 @@ fn required_component_subpath(
     rig_id: &str,
     component_id: &str,
 ) -> Result<Option<String>> {
-    let checkout_root = normalize_path_for_prefix(checkout_root);
-    let component_path = normalize_path_for_prefix(component_path);
+    let checkout_root = normalize_local_path(checkout_root);
+    let component_path = normalize_local_path(component_path);
     if checkout_root == component_path {
         return Ok(None);
     }
@@ -1545,10 +1531,6 @@ fn required_component_subpath(
         )
     })?;
     Ok(Some(subpath.display().to_string()))
-}
-
-fn normalize_path_for_prefix(path: &Path) -> PathBuf {
-    homeboy_core::paths::normalize_local_path(path)
 }
 
 fn lab_offload_rig_ids(args: &[String]) -> Vec<String> {

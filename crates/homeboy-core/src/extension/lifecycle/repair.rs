@@ -345,7 +345,8 @@ pub(super) fn replace_from_path(
     config::check_id_collision(&extension_id, "extension")?;
     let source = super::install_sources::resolve_local_extension(&source, &extension_id)?;
     let manifest_path = super::manifest_path_for_extension(&source, &extension_id);
-    let _manifest: ExtensionManifest = from_str(&local_files::local().read(&manifest_path)?)?;
+    let _manifest: ExtensionManifest =
+        from_str(&local_files::LocalFs::new().read(&manifest_path)?)?;
 
     let extension_dir = paths::extension(&extension_id)?;
     if !path_exists_or_symlink(&extension_dir) {

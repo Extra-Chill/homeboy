@@ -804,7 +804,7 @@ pub fn write_standalone_registration(component: &Component) -> Result<()> {
     }
 
     let dir = crate::paths::components()?;
-    crate::engine::local_files::local().ensure_dir(&dir)?;
+    crate::engine::local_files::LocalFs::new().ensure_dir(&dir)?;
 
     let path = dir.join(format!("{}.json", component.id));
 
@@ -857,7 +857,7 @@ pub fn write_standalone_component_config(component: &Component) -> Result<()> {
     }
 
     let dir = crate::paths::components()?;
-    crate::engine::local_files::local().ensure_dir(&dir)?;
+    crate::engine::local_files::LocalFs::new().ensure_dir(&dir)?;
     let path = dir.join(format!("{}.json", component.id));
 
     let mut json = serde_json::to_value(component).map_err(|error| {
@@ -892,7 +892,7 @@ pub fn rename_standalone_registration(old_id: &str, component: &Component) -> Re
     }
 
     let dir = crate::paths::components()?;
-    crate::engine::local_files::local().ensure_dir(&dir)?;
+    crate::engine::local_files::LocalFs::new().ensure_dir(&dir)?;
 
     let old_path = dir.join(format!("{}.json", old_id));
     let new_path = dir.join(format!("{}.json", component.id));

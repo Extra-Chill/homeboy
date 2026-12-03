@@ -738,11 +738,6 @@ pub fn load_defaults() -> Defaults {
     load_config().defaults
 }
 
-/// Get built-in defaults (ignoring any file config)
-pub fn builtin_defaults() -> Defaults {
-    Defaults::default()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

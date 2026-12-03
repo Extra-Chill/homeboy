@@ -1455,7 +1455,7 @@ mod status_serialization_tests {
             runtime_paths: None,
             active_jobs: 1,
             termination_evidence: None,
-            repair_plan: vec![crate::daemon_repair::action_step(
+            repair_plan: vec![homeboy_core::daemon::DaemonRepairStep::executable(
                 crate::daemon_repair::RUNNER_REFRESH_HOMEBOY,
                 crate::daemon_repair::refresh_homeboy_action_for_ref(
                     "homeboy-lab",
@@ -1511,7 +1511,7 @@ mod status_serialization_tests {
             runtime_paths: None,
             active_jobs: 0,
             termination_evidence: None,
-            repair_plan: vec![crate::daemon_repair::action_step(
+            repair_plan: vec![homeboy_core::daemon::DaemonRepairStep::executable(
                 crate::daemon_repair::RUNNER_REFRESH_HOMEBOY,
                 crate::daemon_repair::refresh_homeboy_action_for_ref(
                     "homeboy-lab",

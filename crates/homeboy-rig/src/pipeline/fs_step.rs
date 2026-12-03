@@ -8,7 +8,7 @@ use super::super::state::RigStateStore;
 use super::super::state::{now_rfc3339, RigState, SharedPathState};
 use homeboy_core::error::{Error, Result};
 
-pub(super) fn cleanup_shared_paths(state_store: &RigStateStore, rig: &RigSpec) -> Result<()> {
+pub(crate) fn cleanup_shared_paths(state_store: &RigStateStore, rig: &RigSpec) -> Result<()> {
     run_shared_path_step(state_store, rig, SharedPathOp::Cleanup)
 }
 
@@ -67,9 +67,7 @@ fn ensure_symlink(rig: &RigSpec, link: &SymlinkSpec) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn create_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
-    std::os::unix::fs::symlink(target, link)
-}
+use std::os::unix::fs::symlink as create_symlink;
 
 #[cfg(not(unix))]
 fn create_symlink(_target: &Path, _link: &Path) -> std::io::Result<()> {

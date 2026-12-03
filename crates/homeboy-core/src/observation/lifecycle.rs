@@ -240,7 +240,7 @@ mod tests {
     use std::fs;
 
     fn run_record() -> NewRunRecord {
-        NewRunRecord::builder("test")
+        crate::observation::NewRunRecordBuilder::new("test")
             .component_id("homeboy")
             .command("homeboy test homeboy")
             .cwd_path(std::path::Path::new("/tmp/homeboy"))

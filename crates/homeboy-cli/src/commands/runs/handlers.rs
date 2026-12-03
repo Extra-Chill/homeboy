@@ -994,7 +994,13 @@ fn pull_artifacts_to_local(
                 }
             }
             runs_service::ArtifactStorage::Remote => {
-                let output = pull_dir.map(|dir| dir.join(sanitize_artifact_filename(&artifact.id)));
+                let output = pull_dir.map(|dir| {
+                    dir.join(
+                        homeboy::core::runner_download_cache::sanitize_artifact_file_name(
+                            &artifact.id,
+                        ),
+                    )
+                });
                 match runs_service::download_remote_artifact(artifact.clone(), output) {
                     Ok(outcome) => {
                         pulled_count += 1;
@@ -1025,7 +1031,13 @@ fn pull_artifacts_to_local(
                 }
             }
             runs_service::ArtifactStorage::PublicUrl => {
-                let output = pull_dir.map(|dir| dir.join(sanitize_artifact_filename(&artifact.id)));
+                let output = pull_dir.map(|dir| {
+                    dir.join(
+                        homeboy::core::runner_download_cache::sanitize_artifact_file_name(
+                            &artifact.id,
+                        ),
+                    )
+                });
                 match runs_service::download_public_artifact(artifact.clone(), output) {
                     Ok(outcome) => {
                         pulled_count += 1;
@@ -1116,16 +1128,6 @@ fn pull_artifacts_to_local(
         failed_count,
         entries,
     })
-}
-
-/// Derive a filesystem-safe filename from an artifact id for `--pull-dir`
-/// targets.
-///
-/// One implementation, shared with the runner download cache writer
-/// (#10586), so the `--pull-dir` path and the default cache path sanitize
-/// remote names identically.
-fn sanitize_artifact_filename(artifact_id: &str) -> String {
-    homeboy::core::runner_download_cache::sanitize_artifact_file_name(artifact_id)
 }
 
 pub fn env(store: &ObservationStore, run_id: &str) -> CmdResult<RunsOutput> {
@@ -1496,13 +1498,6 @@ pub(super) fn apply_field_selection(
     ))
 }
 
-pub(super) fn require_run(
-    store: &ObservationStore,
-    run_id: &str,
-) -> homeboy::core::Result<RunRecord> {
-    runs_service::require_run(store, run_id)
-}
-
 pub(super) fn run_detail(
     store: &ObservationStore,
     run_id: &str,
@@ -1566,7 +1561,7 @@ mod pull_tests {
     use std::fs;
     use std::sync::{Mutex, MutexGuard, OnceLock};
 
-    use homeboy::core::observation::{ArtifactRecord, NewRunRecord, ObservationStore};
+    use homeboy::core::observation::{ArtifactRecord, ObservationStore};
     use homeboy::test_support::with_isolated_home;
 
     use super::*;
@@ -1604,7 +1599,7 @@ mod pull_tests {
         with_isolated_home(|home| {
             let store = ObservationStore::open_initialized().expect("store");
             let run = store
-                .start_run(NewRunRecord::builder("bench").build())
+                .start_run(homeboy::core::observation::NewRunRecordBuilder::new("bench").build())
                 .expect("run");
             let source = home.path().join("source.bin");
             let bytes = b"artifact bytes\0not a command-result envelope\xff";
@@ -1673,18 +1668,6 @@ mod pull_tests {
     }
 
     #[test]
-    fn sanitize_artifact_filename_is_path_safe() {
-        assert_eq!(
-            sanitize_artifact_filename("finding-packets.json"),
-            "finding-packets.json"
-        );
-        assert_eq!(sanitize_artifact_filename("../../etc/passwd"), "etc_passwd");
-        assert_eq!(sanitize_artifact_filename("a/b\\c"), "a_b_c");
-        assert_eq!(sanitize_artifact_filename("..."), "artifact");
-        assert_eq!(sanitize_artifact_filename(""), "artifact");
-    }
-
-    #[test]
     fn pull_classifies_each_artifact_and_records_failures_without_aborting() {
         let _guard = artifact_root_test_lock();
         with_isolated_home(|home| {
@@ -1713,7 +1696,7 @@ mod pull_tests {
             fs::write(&local_source, b"{}").expect("source");
             let store = ObservationStore::open_initialized().expect("store");
             let run = store
-                .start_run(NewRunRecord::builder("bench").build())
+                .start_run(homeboy::core::observation::NewRunRecordBuilder::new("bench").build())
                 .expect("run");
             let local = store
                 .record_artifact(&run.id, "summary", &local_source)
@@ -1796,7 +1779,7 @@ mod pull_tests {
             let store = ObservationStore::open_initialized().expect("store");
             let run = store
                 .start_run(
-                    NewRunRecord::builder("review")
+                    homeboy::core::observation::NewRunRecordBuilder::new("review")
                         .component_id("homeboy")
                         .build(),
                 )

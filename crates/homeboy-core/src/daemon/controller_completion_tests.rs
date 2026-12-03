@@ -17,7 +17,7 @@ fn controller_completion_permanent_rejection_stops_without_retrying_or_rewriting
     let store = JobStore::open_without_reconciliation(&path).unwrap();
     let job = store.create("not-a-controller");
     store.start(job.id).unwrap();
-    let before = JobStore::store_generation_at_path(&path).unwrap();
+    let before = crate::api_jobs::sql_store::store_generation_at_path(&path).unwrap();
     let calls = AtomicUsize::new(0);
     assert!(persist_controller_completion(
         &store.handle(job.id),
@@ -28,7 +28,10 @@ fn controller_completion_permanent_rejection_stops_without_retrying_or_rewriting
         }
     ));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    assert_eq!(JobStore::store_generation_at_path(&path).unwrap(), before);
+    assert_eq!(
+        crate::api_jobs::sql_store::store_generation_at_path(&path).unwrap(),
+        before
+    );
 }
 
 #[test]
@@ -145,14 +148,17 @@ fn controller_completion_soak_releases_workers_and_never_resumes_finished_side_e
         assert!(!store.controller_completion_pending(id).unwrap());
         assert!(!controller_job_runtimes().lock().unwrap().contains_key(&key));
         store.compact_retained_history().unwrap();
-        let before = JobStore::store_generation_at_path(&path).unwrap();
+        let before = crate::api_jobs::sql_store::store_generation_at_path(&path).unwrap();
         for _ in 0..16 {
             assert!(persist_controller_success_or_uncertainty(
                 &store.handle(id),
                 json!({"duplicate": true})
             ));
         }
-        assert_eq!(JobStore::store_generation_at_path(&path).unwrap(), before);
+        assert_eq!(
+            crate::api_jobs::sql_store::store_generation_at_path(&path).unwrap(),
+            before
+        );
         assert!(
             JobStore::ledger_snapshot_at_path(&path).unwrap().len() < 80 * 1024,
             "primary queue stays bounded independently of completed history"

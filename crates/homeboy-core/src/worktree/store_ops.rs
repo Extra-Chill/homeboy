@@ -1252,7 +1252,7 @@ fn branch_exists(source: &Path, branch: &str) -> Result<bool> {
     .is_ok())
 }
 
-pub(super) fn verify_linked_worktree_root(worktree: &Path) -> Result<PathBuf> {
+pub fn verify_linked_worktree_root(worktree: &Path) -> Result<PathBuf> {
     verify_linked_worktree_root_until(worktree, None)
 }
 

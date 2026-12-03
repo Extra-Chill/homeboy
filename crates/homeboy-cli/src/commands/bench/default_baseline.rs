@@ -117,7 +117,7 @@ pub(super) fn maybe_expand_default_baseline(
     }
 
     let candidate = &args.rig[0];
-    let root = super::bench_config_root()?;
+    let root = homeboy::core::paths::homeboy()?;
     let candidate_spec = if dry_run {
         rig::RigSourceContext::load_for_invocation(&root, candidate)?
     } else {

@@ -3389,7 +3389,7 @@ mod tests {
                 step_child_authorization(&path, id, &child).unwrap(),
                 StepChildAuthorization::Authorized
             );
-            let before = crate::api_jobs::JobStore::store_generation_at_path(&path).unwrap();
+            let before = crate::api_jobs::sql_store::store_generation_at_path(&path).unwrap();
             let mut other_pid = child.clone();
             other_pid.pid = pid + 1;
             assert_eq!(
@@ -3397,7 +3397,7 @@ mod tests {
                 StepChildAuthorization::Inert
             );
             assert_eq!(
-                crate::api_jobs::JobStore::store_generation_at_path(&path).unwrap(),
+                crate::api_jobs::sql_store::store_generation_at_path(&path).unwrap(),
                 before,
                 "authorization must be read-only"
             );

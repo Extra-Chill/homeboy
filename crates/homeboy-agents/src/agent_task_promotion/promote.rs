@@ -1507,7 +1507,7 @@ if [ \"$1\" = ls-remote ] && [ $(wc -c < {failures} 2>/dev/null || echo 0) -lt 3
         )
         .unwrap();
         let run_id = store
-            .start_run(homeboy_core::observation::NewRunRecord::builder("agent-task").build())
+            .start_run(homeboy_core::observation::NewRunRecordBuilder::new("agent-task").build())
             .unwrap()
             .id;
         let _timing = homeboy_core::observation::phase_context::for_run(&store, &run_id);
@@ -3052,7 +3052,9 @@ mod lab_gate_binding_tests {
                 crate::agent_task_promotion::candidate_fingerprint(&repo.display().to_string())
                     .unwrap();
             let run = store
-                .start_run(homeboy_core::observation::NewRunRecord::builder("agent-task").build())
+                .start_run(
+                    homeboy_core::observation::NewRunRecordBuilder::new("agent-task").build(),
+                )
                 .unwrap();
             let options: AgentTaskPromotionRequest = serde_json::from_value(json!({
                 "source":"{}", "source_run_id":run.id, "to_worktree":"fixture", "gates":{
@@ -3205,7 +3207,9 @@ mod lab_gate_binding_tests {
                 crate::agent_task_promotion::candidate_fingerprint(&repo.display().to_string())
                     .unwrap();
             let run = store
-                .start_run(homeboy_core::observation::NewRunRecord::builder("agent-task").build())
+                .start_run(
+                    homeboy_core::observation::NewRunRecordBuilder::new("agent-task").build(),
+                )
                 .unwrap();
             let options: AgentTaskPromotionRequest = serde_json::from_value(json!({
                 "source":"{}", "source_run_id":run.id, "to_worktree":"fixture", "gates":{
@@ -3478,7 +3482,7 @@ mod lab_gate_binding_tests {
             {
                 let run = store
                     .start_run(
-                        homeboy_core::observation::NewRunRecord::builder("agent-task").build(),
+                        homeboy_core::observation::NewRunRecordBuilder::new("agent-task").build(),
                     )
                     .unwrap();
                 let _timing = homeboy_core::observation::phase_context::for_run(store, &run.id);

@@ -3025,7 +3025,7 @@ fn disconnected_proxy_projects_terminal_child_aggregate_once_reachable() {
     )
     .expect("status")
     .record;
-    assert!(is_accepted_runner_handoff(&record));
+    assert!(crate::agent_task_lifecycle::CookRunState::accepted_lab_handoff(&record));
     assert_eq!(
         record.runner_job_id(),
         Some("00000000-0000-0000-0000-000000000123")
@@ -3070,7 +3070,7 @@ fn disconnected_proxy_projects_terminal_child_aggregate_once_reachable() {
         "repeated terminal reconciliation is idempotent"
     );
     assert_eq!(record.state(), RunExecutionState::Succeeded);
-    assert!(is_accepted_runner_handoff(&record));
+    assert!(crate::agent_task_lifecycle::CookRunState::accepted_lab_handoff(&record));
     assert_eq!(record.artifact_refs[0].uri, "/runner/artifacts/patch.diff");
     assert_eq!(record.metadata["runner_job_status"], "succeeded");
     assert_eq!(record.metadata["runner_liveness"], "reachable");
@@ -4083,7 +4083,7 @@ fn record_existence_ignores_observation_runs_of_other_kinds() {
     let rig_run = store
         .open_observation_initialized()
         .expect("observation store")
-        .start_run(homeboy_core::observation::NewRunRecord::builder("rig").build())
+        .start_run(homeboy_core::observation::NewRunRecordBuilder::new("rig").build())
         .expect("rig run");
 
     assert!(!run_record_exists_readonly_in_store(&store, &rig_run.id)
@@ -4094,7 +4094,7 @@ fn record_existence_ignores_observation_runs_of_other_kinds() {
     let bare_agent_task_run = store
         .open_observation_initialized()
         .expect("observation store")
-        .start_run(homeboy_core::observation::NewRunRecord::builder("agent-task").build())
+        .start_run(homeboy_core::observation::NewRunRecordBuilder::new("agent-task").build())
         .expect("bare agent-task run");
     assert!(
         !run_record_exists_readonly_in_store(&store, &bare_agent_task_run.id)

@@ -290,9 +290,7 @@ pub fn hydrate_declared_dependencies_for_component(
 /// `allow_default` only for the walk's own root: installed adapters selected
 /// solely by default do not declare descendant roots. Local provider
 /// declarations remain explicit roots regardless of this flag.
-pub fn dependency_selection_roots(path: &Path, allow_default: bool) -> Result<Vec<PathBuf>> {
-    provider::dependency_selection_roots(path, allow_default)
-}
+pub use provider::dependency_selection_roots;
 
 /// Component resolution preserves the hydration deadline and unavailable-component
 /// behavior without requiring callers to repeat resolution for each package root.
@@ -2989,7 +2987,7 @@ esac
         )
         .unwrap();
         let timing_run = timing_store
-            .start_run(crate::observation::NewRunRecord::builder("test").build())
+            .start_run(crate::observation::NewRunRecordBuilder::new("test").build())
             .unwrap();
         let _timing = crate::observation::phase_context::for_run(&timing_store, &timing_run.id);
 

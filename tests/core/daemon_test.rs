@@ -2,7 +2,7 @@ use super::*;
 use crate::api_jobs::{JobEventKind, JobStatus, JobStore};
 use crate::daemon::controller_job_driver::{self, ControllerJobDriver};
 use crate::error::Result;
-use crate::observation::{ArtifactRecord, NewRunRecord, ObservationStore};
+use crate::observation::{ArtifactRecord, ObservationStore};
 use crate::test_support::HomeGuard;
 use serde_json::Value;
 #[cfg(unix)]
@@ -1264,7 +1264,7 @@ fn serialized_contains(value: &serde_json::Value, needle: &str) -> bool {
 }
 
 fn daemon_state_for_test(pid: u32, address: &str) -> DaemonState {
-    let path = state_path().expect("state path");
+    let path = crate::paths::daemon_state_file().expect("state path");
     let now = chrono::Utc::now().to_rfc3339();
     DaemonState {
         schema: DAEMON_LEASE_SCHEMA.to_string(),
@@ -1295,7 +1295,7 @@ fn make_stale(state: &mut DaemonState) {
 /// serving daemon would; any other PID's lease is left without a holder.
 #[must_use]
 fn write_daemon_state_for_test(state: &DaemonState) -> Option<DaemonOwnerLock> {
-    let path = state_path().expect("state path");
+    let path = crate::paths::daemon_state_file().expect("state path");
     std::fs::create_dir_all(path.parent().expect("state parent")).expect("state dir");
     let owner = (state.pid == std::process::id()).then(|| {
         acquire_daemon_owner_lock_at(&path, std::time::Duration::ZERO).expect("serve owner lock")
@@ -1316,12 +1316,12 @@ fn status_reports_active_job_recovery_evidence_without_mutating_the_store() {
         .with_daemon_lease(state.lease_id.clone());
     let job = store.create("runner.exec");
     store.start(job.id).expect("start job");
-    let before = JobStore::store_generation_at_path(&path).expect("generation");
+    let before = crate::api_jobs::sql_store::store_generation_at_path(&path).expect("generation");
 
     let status = read_status().expect("status");
 
     assert_eq!(
-        JobStore::store_generation_at_path(&path).expect("generation"),
+        crate::api_jobs::sql_store::store_generation_at_path(&path).expect("generation"),
         before
     );
     assert_eq!(status.active_job_recovery_evidence.len(), 1);
@@ -1378,8 +1378,11 @@ fn parse_bind_addr_rejects_public_bind() {
 #[test]
 fn write_state_establishes_daemon_session_lease_identity() {
     let _home = HomeGuard::new();
-    let _owner = acquire_daemon_owner_lock_at(&state_path().expect("state path"), Duration::ZERO)
-        .expect("serve owner lock");
+    let _owner = acquire_daemon_owner_lock_at(
+        &crate::paths::daemon_state_file().expect("state path"),
+        Duration::ZERO,
+    )
+    .expect("serve owner lock");
 
     let state = write_state("127.0.0.1:49152".parse().expect("addr"), None).expect("write lease");
     let status = read_status().expect("status");
@@ -1412,8 +1415,11 @@ fn lease_writer_rejects_leases_without_a_supported_identity() {
         let mut state = daemon_state_for_test(std::process::id(), "127.0.0.1:49152");
         mutate(&mut state);
 
-        let error = write_lease(&state_path().expect("state path"), &state)
-            .expect_err("invalid lease is not persisted");
+        let error = write_lease(
+            &crate::paths::daemon_state_file().expect("state path"),
+            &state,
+        )
+        .expect_err("invalid lease is not persisted");
 
         assert!(error.message.contains(expected), "{}", error.message);
     }
@@ -1460,7 +1466,7 @@ fn read_status_accepts_a_replaced_executable() {
 #[test]
 fn corrupt_leases_fail_closed_without_identity() {
     let _home = HomeGuard::new();
-    let path = state_path().expect("state path");
+    let path = crate::paths::daemon_state_file().expect("state path");
     std::fs::create_dir_all(path.parent().expect("state parent")).expect("state dir");
     // Unparseable JSON, and a lease that omits the required `lease_id`.
     let missing_lease_id = serde_json::json!({
@@ -1740,10 +1746,10 @@ fn daemon_operation_lock_recovers_after_owner_exits_without_drop() {
     const HOLDER_ENV: &str = "HOMEBOY_TEST_DAEMON_OPERATION_LOCK_HOLDER";
 
     if std::env::var_os(HOLDER_ENV).is_some() {
-        let ready = state_path()
+        let ready = crate::paths::daemon_state_file()
             .expect("state path")
             .with_file_name("operation-lock-holder.ready");
-        let release = state_path()
+        let release = crate::paths::daemon_state_file()
             .expect("state path")
             .with_file_name("operation-lock-holder.release");
         let _lock = acquire_daemon_operation_lock().expect("child acquires operation lock");
@@ -1756,10 +1762,10 @@ fn daemon_operation_lock_recovers_after_owner_exits_without_drop() {
     }
 
     let _home = HomeGuard::new();
-    let ready = state_path()
+    let ready = crate::paths::daemon_state_file()
         .expect("state path")
         .with_file_name("operation-lock-holder.ready");
-    let release = state_path()
+    let release = crate::paths::daemon_state_file()
         .expect("state path")
         .with_file_name("operation-lock-holder.release");
     let mut child = Command::new(std::env::current_exe().expect("current test executable"))
@@ -1802,10 +1808,10 @@ fn daemon_operation_lock_is_released_when_a_lifecycle_child_execs() {
     const CHILD_ENV: &str = "HOMEBOY_TEST_DAEMON_OPERATION_LOCK_EXEC_CHILD";
 
     if std::env::var_os(CHILD_ENV).is_some() {
-        let ready = state_path()
+        let ready = crate::paths::daemon_state_file()
             .expect("state path")
             .with_file_name("operation-lock-exec-child.ready");
-        let release = state_path()
+        let release = crate::paths::daemon_state_file()
             .expect("state path")
             .with_file_name("operation-lock-exec-child.release");
         // Reaching the test body proves exec closed the CLOEXEC lock descriptor.
@@ -1819,10 +1825,10 @@ fn daemon_operation_lock_is_released_when_a_lifecycle_child_execs() {
     }
 
     let _home = HomeGuard::new();
-    let ready = state_path()
+    let ready = crate::paths::daemon_state_file()
         .expect("state path")
         .with_file_name("operation-lock-exec-child.ready");
-    let release = state_path()
+    let release = crate::paths::daemon_state_file()
         .expect("state path")
         .with_file_name("operation-lock-exec-child.release");
     let mut child = {
@@ -1953,7 +1959,9 @@ fn force_stop_matching_zero_job_stale_daemon_is_terminated_and_verified() {
         .contains("startup-token ownership revalidated"));
     assert!(evidence.os_evidence.contains("stopped with SIGTERM"));
     assert!(!process_is_running(pid));
-    assert!(!state_path().expect("state path").exists());
+    assert!(!crate::paths::daemon_state_file()
+        .expect("state path")
+        .exists());
 }
 
 #[cfg(unix)]
@@ -2031,7 +2039,9 @@ fn ordinary_stop_escalates_a_term_resistant_daemon_whether_fresh_or_mixed_versio
             .os_evidence
             .contains(&format!("daemon pid {daemon_pid} stopped with SIGKILL")));
         assert!(!process_is_running(daemon_pid));
-        assert!(!state_path().expect("state path").exists());
+        assert!(!crate::paths::daemon_state_file()
+            .expect("state path")
+            .exists());
     }
 }
 
@@ -2069,7 +2079,9 @@ fn lease_bound_stop_recovers_only_the_exact_daemon_after_binary_rebuild() {
     assert_eq!(result.pid, Some(owner_pid));
     assert!(!process_is_running(owner_pid));
     assert!(process_is_running(unrelated_pid));
-    assert!(!state_path().expect("state path").exists());
+    assert!(!crate::paths::daemon_state_file()
+        .expect("state path")
+        .exists());
     unrelated.kill().expect("cleanup unrelated process");
     unrelated.wait().expect("reap unrelated process");
 }
@@ -2088,7 +2100,9 @@ fn force_stop_matching_idle_lease_retires_a_reused_pid_without_signaling() {
     assert!(!result.stopped);
     assert!(result.already_absent);
     assert!(process_is_running(child.id()));
-    assert!(!state_path().expect("state path").exists());
+    assert!(!crate::paths::daemon_state_file()
+        .expect("state path")
+        .exists());
     child.kill().expect("cleanup test process");
     child.wait().expect("reap test process");
 }
@@ -2101,7 +2115,7 @@ fn termination_revalidation_classifies_lost_ownership_as_absent_without_signalin
     let mut state = daemon_state_for_test(child.id(), "127.0.0.1:1");
     state.startup_token = "ownership-that-disappeared".to_string();
     let _owner = write_daemon_state_for_test(&state);
-    let path = state_path().expect("state path");
+    let path = crate::paths::daemon_state_file().expect("state path");
     let identity = DaemonLeaseIdentity::from_state(&state);
 
     let target = stop::revalidate_exact_termination_target(&path, &identity, &state)
@@ -2137,7 +2151,12 @@ fn stop_retires_a_live_unowned_stale_lease_without_signaling() {
         assert!(result.termination_evidence.is_none(), "{label}");
         assert!(result.already_absent, "{label}");
         assert!(process_is_running(std::process::id()));
-        assert!(!state_path().expect("state path").exists(), "{label}");
+        assert!(
+            !crate::paths::daemon_state_file()
+                .expect("state path")
+                .exists(),
+            "{label}"
+        );
     }
 }
 
@@ -2174,7 +2193,7 @@ fn lease_bound_stop_with_an_absent_lease_leaves_active_jobs_to_resume() {
 #[test]
 fn stop_reports_corrupt_lease_without_signalling_pid() {
     let _home = HomeGuard::new();
-    let path = state_path().expect("state path");
+    let path = crate::paths::daemon_state_file().expect("state path");
     std::fs::create_dir_all(path.parent().expect("state parent")).expect("state dir");
     std::fs::write(
         &path,
@@ -2565,7 +2584,7 @@ fn routes_registered_artifact_downloads_and_sync_manifest() {
     let store = ObservationStore::open_initialized().expect("store");
     let run = store
         .start_run(
-            NewRunRecord::builder("bench")
+            crate::observation::NewRunRecordBuilder::new("bench")
                 .component_id("homeboy")
                 .command("homeboy bench")
                 .cwd_path(std::path::Path::new("/tmp/homeboy-fixture"))
@@ -3141,7 +3160,7 @@ impl Drop for OperationLockWaitGuard {
 }
 
 fn test_operation_lock() -> crate::Result<std::path::PathBuf> {
-    let state = state_path().expect("state path");
+    let state = crate::paths::daemon_state_file().expect("state path");
     std::fs::create_dir_all(state.parent().expect("parent")).expect("create lock dir");
     Ok(state.parent().expect("parent").join("operation.lock"))
 }
@@ -3287,7 +3306,9 @@ fn startup_recovery_leaves_a_pidless_job_untouched_and_reports_it() {
 fn startup_recovery_reconciles_a_generation_whose_state_never_survived() {
     let ledger = startup_recovery_ledger();
     let _home = HomeGuard::new();
-    assert!(!state_path().expect("state path").exists());
+    assert!(!crate::paths::daemon_state_file()
+        .expect("state path")
+        .exists());
     let diagnostics = run_startup_recovery(&ledger);
     assert!(diagnostics
         .matching_job_ids

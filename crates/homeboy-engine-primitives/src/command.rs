@@ -4342,7 +4342,7 @@ impl TailCapture {
             bytes: Vec::new(),
             bytes_seen: 0,
             byte_limit,
-            hasher: crate::content_hash::sha256_hasher(),
+            hasher: crate::content_hash::Sha256::default(),
         }
     }
 

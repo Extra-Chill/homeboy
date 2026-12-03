@@ -792,7 +792,7 @@ pub fn load_in_root<T: ConfigEntity>(config_root: &Path, id: &str) -> Result<T> 
         // Try alias resolution before giving up
         if let Some(real_id) = resolve_alias_in(id, &entities) {
             let alias_path = T::config_path_in_root(config_root, &real_id);
-            let content = local_files::local().read(&alias_path)?;
+            let content = local_files::LocalFs::new().read(&alias_path)?;
             let mut entity: T = parse_entity_file(&alias_path, &content)?;
             entity.set_id(real_id);
             entity.post_load(&content);
@@ -801,7 +801,7 @@ pub fn load_in_root<T: ConfigEntity>(config_root: &Path, id: &str) -> Result<T> 
         let suggestions = find_similar_ids_in(id, &entities);
         return Err(T::not_found_error(id.to_string(), suggestions));
     }
-    let content = local_files::local().read(&path)?;
+    let content = local_files::LocalFs::new().read(&path)?;
     let mut entity: T = parse_entity_file(&path, &content)?;
     entity.set_id(id.to_string());
     entity.post_load(&content);
@@ -874,7 +874,7 @@ fn entry_path_and_id<T: ConfigEntity>(entry: &local_files::Entry) -> Option<(Pat
 /// List every entity below an already-resolved config root.
 pub fn list_in_root<T: ConfigEntity>(config_root: &Path) -> Result<Vec<T>> {
     let dir = T::config_dir_in_root(config_root);
-    let entries = local_files::local().list(&dir)?;
+    let entries = local_files::LocalFs::new().list(&dir)?;
 
     let mut items: Vec<T> = entries
         .into_iter()
@@ -882,7 +882,7 @@ pub fn list_in_root<T: ConfigEntity>(config_root: &Path) -> Result<Vec<T>> {
             // Determine the path to the JSON file and the ID
             let (json_path, id) = entry_path_and_id::<T>(&e)?;
 
-            let content = match local_files::local().read(&json_path) {
+            let content = match local_files::LocalFs::new().read(&json_path) {
                 Ok(c) => c,
                 Err(err) => {
                     log_status!(
@@ -982,10 +982,10 @@ fn write_entity_in_root<T: ConfigEntity>(config_root: &Path, entity: &T) -> Resu
     let path = T::config_path_in_root(config_root, entity.id());
     local_files::ensure_app_dirs_in_root(config_root)?;
     if let Some(parent) = path.parent() {
-        local_files::local().ensure_dir(parent)?;
+        local_files::LocalFs::new().ensure_dir(parent)?;
     }
     let content = to_string_pretty(entity)?;
-    local_files::local().write(&path, &content)?;
+    local_files::LocalFs::new().write(&path, &content)?;
     Ok(())
 }
 
@@ -1097,7 +1097,7 @@ fn delete_in_root<T: ConfigEntity>(config_root: &Path, id: &str) -> Result<()> {
         let suggestions = find_similar_ids_in_root::<T>(config_root, id);
         return Err(T::not_found_error(id.to_string(), suggestions));
     }
-    local_files::local().delete(&path)?;
+    local_files::LocalFs::new().delete(&path)?;
 
     // For directory-based entities, clean up the parent directory if it's
     // now empty (e.g., projects/{id}/ after removing {id}.json).
@@ -1139,7 +1139,7 @@ pub fn list_ids_in_root<T: ConfigEntity>(config_root: &Path) -> Result<Vec<Strin
         return Ok(Vec::new());
     }
 
-    let entries = local_files::local().list(&dir)?;
+    let entries = local_files::LocalFs::new().list(&dir)?;
     let mut ids: Vec<String> = entries
         .into_iter()
         .filter_map(|e| entry_path_and_id::<T>(&e).map(|(_, id)| id))

@@ -126,6 +126,6 @@ pub(super) fn worktree_create_command(
     args
 }
 
-pub(super) fn worktree_handle(repo: &str, branch: &str) -> String {
+pub fn worktree_handle(repo: &str, branch: &str) -> String {
     format!("{}@{}", repo, branch_slug(branch))
 }

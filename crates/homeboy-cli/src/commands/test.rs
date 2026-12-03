@@ -5,7 +5,7 @@ use homeboy::core::engine::run_dir::RunDir;
 use homeboy::core::git::{self, short_head_revision_at};
 use homeboy::core::observation::{
     finding_records_from_failure_clusters, finding_records_from_test_analysis_input,
-    merge_metadata, ActiveObservation, NewRunRecord, RunStatus,
+    merge_metadata, ActiveObservation, RunStatus,
 };
 use homeboy_core::extension::test as extension_test;
 use homeboy_core::extension::test::{
@@ -807,7 +807,7 @@ fn start_test_observation(
 ) -> Option<TestObservation> {
     let metadata = test_observation_initial_metadata(source_path, args, mode);
     ActiveObservation::start_best_effort(
-        NewRunRecord::builder("test")
+        homeboy::core::observation::NewRunRecordBuilder::new("test")
             .component_id(component_id)
             .command(test_observation_command(component_id, args))
             .cwd_path(source_path)

@@ -289,7 +289,7 @@ fn status_without_ci(args: StatusArgs) -> CmdResult<Value> {
     if let Ok(record) = bounded_exact_record(&target.run_id) {
         let outcome = cook_outcome_record(&args, &record);
         let outcome = outcome.as_ref().unwrap_or(&record);
-        summary = Some(super::cook_summary::of_record(outcome));
+        summary = Some(homeboy::agents::agent_task_service::cook_summary(outcome));
         value["terminal_outcome"] = json!(outcome.terminal_outcome());
         value["recoverable"] = json!(recoverable);
         if agent_task_lifecycle::is_unmaterialized_cook_admission(&record)

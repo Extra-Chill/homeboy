@@ -558,7 +558,8 @@ pub(crate) fn run_post_release(
 
 fn load_release_notes(component: &Component) -> Result<String> {
     let changelog_path = release_changelog::resolve_changelog_path(component)?;
-    let changelog_content = homeboy_core::engine::local_files::local().read(&changelog_path)?;
+    let changelog_content =
+        homeboy_core::engine::local_files::LocalFs::new().read(&changelog_path)?;
     validation::require(
         extract_latest_notes(&changelog_content),
         "changelog",
@@ -1000,8 +1001,7 @@ mod tests {
                 "wordpress",
                 "mkdir -p build; printf artifact > build/fixture.zip; printf '[{\"path\":\"build/fixture.zip\",\"type\":\"archive\"}]'",
             );
-            homeboy_core::extension::catalog::save_manifest(&package)
-                .expect("save package extension");
+            homeboy_core::config::save(&package).expect("save package extension");
             let component_config = Component {
                 id: "fixture".to_string(),
                 local_path: component.path().to_string_lossy().to_string(),
@@ -1083,8 +1083,7 @@ mod tests {
                 "rm -f packages/plugin/dist/plugin.zip; mkdir -p target; printf npm > target/plugin-1.2.3.tgz; \
                  printf '[{\"path\":\"target/plugin-1.2.3.tgz\",\"type\":\"npm\"}]'",
             );
-            homeboy_core::extension::catalog::save_manifest(&package)
-                .expect("save package extension");
+            homeboy_core::config::save(&package).expect("save package extension");
             let component = Component {
                 id: "plugin".to_string(),
                 local_path: component_dir.path().to_string_lossy().to_string(),
@@ -1230,8 +1229,7 @@ mod tests {
                 "mkdir -p target; printf npm > target/plugin-1.2.3.tgz; \
                  printf '[{\"path\":\"target/plugin-1.2.3.tgz\",\"type\":\"npm\"}]'",
             );
-            homeboy_core::extension::catalog::save_manifest(&package)
-                .expect("save package extension");
+            homeboy_core::config::save(&package).expect("save package extension");
 
             let error = run_package(
                 &test_roots(),
@@ -1398,10 +1396,8 @@ mod tests {
                 "package-b",
                 "printf '[{\"path\":\"target/package-b.zip\",\"type\":\"archive\"}]'",
             );
-            homeboy_core::extension::catalog::save_manifest(&package_a)
-                .expect("save package A extension");
-            homeboy_core::extension::catalog::save_manifest(&package_b)
-                .expect("save package B extension");
+            homeboy_core::config::save(&package_a).expect("save package A extension");
+            homeboy_core::config::save(&package_b).expect("save package B extension");
 
             let mut state = crate::release::types::ReleaseState::default();
             let result = run_package(
@@ -1444,8 +1440,7 @@ mod tests {
                 "wordpress",
                 "printf '[{\"path\":\"build/%s.zip\",\"type\":\"wordpress\"}]' \"$HOMEBOY_COMPONENT_ID\"",
             );
-            homeboy_core::extension::catalog::save_manifest(&package)
-                .expect("save package extension");
+            homeboy_core::config::save(&package).expect("save package extension");
 
             let mut state = crate::release::types::ReleaseState::default();
             let result = run_package(
@@ -1486,8 +1481,7 @@ mod tests {
                     payload_out.display()
                 ),
             );
-            homeboy_core::extension::catalog::save_manifest(&package)
-                .expect("save package extension");
+            homeboy_core::config::save(&package).expect("save package extension");
 
             let mut component = Component::default();
             component.extensions = Some(std::collections::HashMap::from([
@@ -1576,8 +1570,7 @@ mod tests {
                     component_env_out.display()
                 ),
             );
-            homeboy_core::extension::catalog::save_manifest(&package)
-                .expect("save package extension");
+            homeboy_core::config::save(&package).expect("save package extension");
 
             package_preflight::run_package_preflight(&Component {
                 id: "fixture".to_string(),
@@ -1615,8 +1608,7 @@ mod tests {
                  cp ../../build-input.txt build/root-input.txt; \
                  printf '[{\"path\":\"build/root-input.txt\",\"type\":\"archive\"}]'",
             );
-            homeboy_core::extension::catalog::save_manifest(&package)
-                .expect("save package extension");
+            homeboy_core::config::save(&package).expect("save package extension");
 
             package_preflight::run_package_preflight(&Component {
                 id: "fixture".to_string(),
@@ -1640,10 +1632,8 @@ mod tests {
                 "package-b",
                 "printf 'archive command failed' >&2; exit 7",
             );
-            homeboy_core::extension::catalog::save_manifest(&package_a)
-                .expect("save package A extension");
-            homeboy_core::extension::catalog::save_manifest(&package_b)
-                .expect("save package B extension");
+            homeboy_core::config::save(&package_a).expect("save package A extension");
+            homeboy_core::config::save(&package_b).expect("save package B extension");
 
             let mut state = crate::release::types::ReleaseState::default();
             let err = run_package(
@@ -1688,8 +1678,7 @@ mod tests {
                 "printf '[BUILD] Installing npm dependencies...\\n'; \
                  printf 'npm error: ERESOLVE\\n' >&2; exit 1",
             );
-            homeboy_core::extension::catalog::save_manifest(&package)
-                .expect("save package extension");
+            homeboy_core::config::save(&package).expect("save package extension");
 
             let mut state = crate::release::types::ReleaseState::default();
             let err = run_package(
@@ -1746,8 +1735,7 @@ mod tests {
                 marker = marker.display()
             );
             let package = release_package_extension("wordpress", &script);
-            homeboy_core::extension::catalog::save_manifest(&package)
-                .expect("save package extension");
+            homeboy_core::config::save(&package).expect("save package extension");
 
             let mut state = crate::release::types::ReleaseState::default();
             let result = run_package(

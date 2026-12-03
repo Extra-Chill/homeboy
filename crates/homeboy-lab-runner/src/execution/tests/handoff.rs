@@ -1,6 +1,6 @@
 use super::*;
 use homeboy_core::api_jobs::JobEventKind;
-use homeboy_core::observation::{NewRunRecord, ObservationStore};
+use homeboy_core::observation::ObservationStore;
 use homeboy_runner_contract::RunnerSessionRole;
 use reqwest::blocking::Client;
 use serde_json::{json, Value};
@@ -1326,7 +1326,7 @@ fn runner_exec_source_claim_diagnostic_distinguishes_missing_and_owned_sources()
 
         store
             .start_run_with_id(
-                NewRunRecord::builder("runner_execution")
+                homeboy_core::observation::NewRunRecordBuilder::new("runner_execution")
                     .metadata(json!({ "runner_job_id": "daemon-job" }))
                     .build(),
                 "owned-source".to_string(),

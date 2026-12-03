@@ -686,7 +686,7 @@ fn run_replay_artifact_rank(artifact: &ArtifactRecord) -> u8 {
 #[allow(clippy::items_after_test_module)]
 mod replay_artifact_source_tests {
     use super::*;
-    use homeboy::core::observation::NewRunRecord;
+
     use homeboy::test_support::with_isolated_home;
 
     #[test]
@@ -695,7 +695,7 @@ mod replay_artifact_source_tests {
             let store = ObservationStore::open_initialized().expect("store");
             let run = store
                 .start_run(
-                    NewRunRecord::builder("fuzz")
+                    homeboy::core::observation::NewRunRecordBuilder::new("fuzz")
                         .component_id("component-a")
                         .command("homeboy fuzz run component-a")
                         .cwd_path(home.path())
@@ -795,7 +795,7 @@ mod replay_artifact_source_tests {
             let store = ObservationStore::open_initialized().expect("store");
             let run = store
                 .start_run(
-                    NewRunRecord::builder("fuzz")
+                    homeboy::core::observation::NewRunRecordBuilder::new("fuzz")
                         .component_id("component-a")
                         .command("homeboy fuzz run component-a")
                         .cwd_path(home.path())

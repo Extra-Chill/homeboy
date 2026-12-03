@@ -1,4 +1,4 @@
-use homeboy::core::observation::{NewRunRecord, ObservationStore, RunStatus};
+use homeboy::core::observation::{ObservationStore, RunStatus};
 use homeboy::core::server::RunnerSettings;
 use homeboy::runner::runners::{self as runner, RunnerExecOutput};
 use serde_json::Value;
@@ -818,7 +818,7 @@ impl RefreshProgress {
         let started = Instant::now();
         let admission_progress = refresh_progress_payload(requested_mode, false, started);
         let run = store.start_run(
-            NewRunRecord::builder("runner_refresh_homeboy")
+            homeboy::core::observation::NewRunRecordBuilder::new("runner_refresh_homeboy")
                 .component_id(runner_id)
                 .command("homeboy runner refresh-homeboy")
                 .current_homeboy_version()
@@ -1104,7 +1104,7 @@ mod tests {
         let store = ObservationStore::open_initialized().expect("observation store");
         let run = store
             .start_run(
-                NewRunRecord::builder("runner_refresh_homeboy")
+                homeboy::core::observation::NewRunRecordBuilder::new("runner_refresh_homeboy")
                     .component_id(runner_id)
                     .command("homeboy runner refresh-homeboy")
                     .current_homeboy_version()
