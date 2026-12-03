@@ -155,13 +155,22 @@ try {
     const options = JSON.parse(await readFile(path.join(runArtifact, 'wp-codebox-phpunit-recipe-options.json'), 'utf8'));
     const profile = JSON.parse(await readFile(path.join(runArtifact, 'wp-codebox-phpunit-profile.json'), 'utf8'));
     const provenance = JSON.parse(await readFile(path.join(runArtifact, 'wp-codebox-phpunit-provenance.json'), 'utf8'));
+    const bootstrapMode = testCase.bootstrapMode || (testCase.settings?.wp_codebox_phpunit_bootstrap_mode === 'managed' ? 'managed' : 'project');
+    const managed = bootstrapMode === 'managed';
+    const targetLoadMode = managed ? 'recipe_activation' : 'project_bootstrap';
     assert.deepEqual(options.extra_plugins.map(({ slug, activate }) => [slug, activate]), [
       ['dependency', true],
-      ['component', true],
-    ], `${testCase.name}: validation dependencies activate before the plugin under review`);
+      ['component', managed],
+    ], testCase.name);
+    assert.equal(options.extra_plugins[1].source, component);
+    const diagnosis = JSON.parse(await readFile(path.join(artifactDirectory, 'files/phpunit-execution-diagnosis.json'), 'utf8'));
+    assert.equal(diagnosis.activation.target.activate, managed, testCase.name);
+    assert.equal(diagnosis.activation.target_load_mode, targetLoadMode, testCase.name);
+    assert.equal(provenance.activation.target_load_mode, targetLoadMode, testCase.name);
+    assert.deepEqual(provenance.activation.order.map(({ slug }) => slug), managed ? ['dependency', 'component'] : ['dependency']);
     assert.equal(options.phpunitXml, '/wordpress/wp-content/plugins/component/phpunit.xml.dist');
     assert.equal(options.autoloadFile, '/wp-codebox-vendor/autoload.php');
-    assert.equal(options.bootstrapMode, testCase.bootstrapMode || (testCase.settings?.wp_codebox_phpunit_bootstrap_mode === 'managed' ? 'managed' : 'project'));
+    assert.equal(options.bootstrapMode, bootstrapMode);
     assert.equal(options.projectBootstrap || '', testCase.projectBootstrap || '');
     assert.deepEqual(options.preloadFiles || [], options.bootstrapMode === 'managed' ? ['/wp-codebox-wp-cli-bootstrap.php'] : []);
     assert.equal(profile.phpunit.environment, 'wordpress-integration');
@@ -219,7 +228,7 @@ printf '%s\\n' '${JSON.stringify({ data: { entity: { local_path: conflictingData
   const metadataProvenance = JSON.parse(await readFile(path.join(metadataRunArtifact, 'wp-codebox-phpunit-provenance.json'), 'utf8'));
   assert.deepEqual(metadataOptions.extra_plugins, [
     { source: dataMachine, slug: 'data-machine', activate: true, composer: 'install' },
-    { source: component, slug: 'component', activate: true },
+    { source: component, slug: 'component', activate: false },
   ]);
   assert.deepEqual(metadataProvenance.source_refs.slice(1), [{ slug: 'data-machine', source: dataMachine }]);
 
@@ -276,9 +285,9 @@ printf '%s\\n' '${JSON.stringify({ data: { entity: { local_path: conflictingData
     [
       ['header-base', headerBase, true],
       ['header-dependency', headerDependency, true],
-      ['header-component', headerComponent, true],
+      ['header-component', headerComponent, false],
     ],
-    'Requires Plugins dependencies are mounted and activated before the plugin under test',
+    'Requires Plugins dependencies are activated while the project target is only mounted',
   );
   assert.deepEqual(headerProvenance.source_refs.slice(1).map(({ slug, source }) => [slug, source]), [
     ['header-base', headerBase],

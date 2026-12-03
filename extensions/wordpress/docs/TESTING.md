@@ -239,8 +239,9 @@ If your plugin depends on other local plugins at runtime, declare them:
 }
 ```
 
-Dependencies are mounted alongside the plugin under test and their entry
-files are loaded during the `load_deps` bootstrap stage.
+Dependencies are mounted alongside the plugin under test and activated by the
+recipe. The managed PHPUnit bootstrap also loads their entry files during the
+`load_deps` stage.
 
 For GitHub-cloned dependencies, a root PHP file with a `Plugin Name:` header
 keeps the repository root as the dependency path. Otherwise, the resolver checks
@@ -255,16 +256,19 @@ GitHub catalog entries can override discovery with an explicit `package_path`:
 {"source_type":"github","repo":"Extra-Chill/extrachill-network","slug":"extrachill-network","package_path":"plugins/extrachill-network"}
 ```
 
-Declared validation dependencies are activated first, in declaration order,
-and the plugin under review is activated last. Both appear in the recipe's
-setup and activation evidence
-(`wp-codebox-phpunit-recipe-options.json`, `wp-codebox-phpunit-provenance.json`)
-so a run can be checked against the topology it claims to have booted. Leaving
-the target inactive excludes it from Composer autoloader preloading and from
-the activation phase, which produces a sandbox where no test can execute.
-The managed PHPUnit bootstrap follows the same order: it loads and activates
-`dependencyMounts` (validation dependencies, then the target) before PHPUnit
-starts.
+The recipe activates validation dependencies in declaration order. In managed
+mode it then activates the plugin under review, and the managed PHPUnit
+bootstrap loads and activates the same dependencies and target before running
+tests. In project bootstrap mode the recipe mounts the target without
+activating it, so the project's bootstrap can install test stubs before
+loading the plugin. This choice is made for each suite.
+
+Recipe provenance (`wp-codebox-phpunit-provenance.json`) and execution
+diagnosis (`files/phpunit-execution-diagnosis.json`) record
+`activation.target_load_mode` as `recipe_activation` or `project_bootstrap`.
+The recipe options retain the target mount in either mode. The bundled WP
+Codebox pin supports project bootstraps that need the project Composer
+and PHPUnit classes to be available before the bootstrap runs.
 
 ### Harness plugins (`wp_codebox_extra_plugins`)
 

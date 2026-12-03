@@ -229,31 +229,18 @@ if (!discoveryOnly) {
     process.stdout.write(`PHPUNIT_ORPHANED_TEST_FILES:count=${orphanedChangedTestFiles.length} action=none note=changed test files declared by no PHPUnit suite; reported instead of injected\n`);
   }
 }
-// Validation dependencies activate before the plugin under review so the
-// target's own activation hooks observe the topology it declares. The target
-// is activated last and never omitted: an inactive target is excluded from WP
-// Codebox's activation phase and from Composer autoloader preloading, which
-// yields a sandbox that reports zero executed tests. A nested target's
-// sourceRoot bounds readonly symlink resolution, not the plugin mount itself.
-const activationPlan = [
-  ...dependencies.map(({ source, slug: dependencySlug, composer }) => ({ role: 'validation-dependency', source, slug: dependencySlug, composer })),
-  { role: 'target', source: root, sourceSubpath: subpath, sourceRoot: subpath ? root : undefined, slug },
-];
 if (!discoveryOnly) {
   await requireHarness(harnessSource);
 }
 const extraPlugins = canonicalExtraPlugins(settings.wp_codebox_extra_plugins);
+const activationPlan = recipeActivationPlan(phpunitBootstrap.mode);
 const options = clean({
   wordpressVersion: settings.wordpress_runtime_version,
   phpVersion: settings.wordpress_runtime_php_version,
   databaseType: discoveryOnly ? 'sqlite' : settings.database_type,
   services: !discoveryOnly && databaseService ? [databaseService.service] : undefined,
   pluginSlug: slug,
-  extra_plugins: [
-    ...activationPlan.map(({ role, ...plugin }) => clean({ ...plugin, activate: true })),
-    ...extraPlugins,
-  ],
-  dependencyMounts: managedDependencyMounts(),
+  ...recipePluginOptions(activationPlan),
   selectedTestFile: discoveryOnly ? '' : selectedTestFile,
   changedTestFiles: discoveryOnly ? [] : suiteChangedScopeBySuite.get(activeSuite).sandbox,
   discoveryOnly,
@@ -296,7 +283,7 @@ try {
   }
   await mkdir(runArtifacts, { recursive: true });
   if (!discoveryOnly) {
-    await persistRecipeEvidence(runArtifacts, options, recipePath, phpunitProfile, dependencies);
+    await persistRecipeEvidence(runArtifacts, options, recipePath, phpunitProfile, activationPlan);
   }
   const executionArgs = ['recipe-run', '--recipe', recipePath, '--artifacts', runArtifacts, '--json'];
   if (!discoveryOnly && databaseService?.boundary) {
@@ -316,7 +303,7 @@ try {
       await rm(runArtifacts, { recursive: true, force: true });
     }
   } else {
-    const artifactStatus = await handoffArtifacts(runArtifacts, execution, activeSuite);
+    const artifactStatus = await handoffArtifacts(runArtifacts, execution, activeSuite, activationPlan);
     let failed = execution.status !== 0 || !['passed', 'skipped'].includes(artifactStatus);
     if (activeSuite.name) {
       process.stdout.write(`PHPUNIT_SUITE_RESULT:name=${activeSuite.name} status=${failed ? 'failed' : artifactStatus}\n`);
@@ -362,8 +349,10 @@ async function runAdditionalSuite(suite) {
   try {
     const profile = await resolvePhpunitProfile(settings, pluginSourceDirectory, slug, suite.config);
     const bootstrap = resolvePhpunitBootstrap(settings, profile);
+    const suiteActivationPlan = recipeActivationPlan(bootstrap.mode);
     const suiteOptions = clean({
       ...options,
+      ...recipePluginOptions(suiteActivationPlan),
       // The changed scope is per suite, not component-wide: this suite gets
       // only the changed files its own config declares. An empty list is
       // dropped below, so the suite runs its full declared set.
@@ -385,13 +374,13 @@ async function runAdditionalSuite(suite) {
     run(['recipe', 'build', 'phpunit', '--options', suiteOptionsPath, '--output', suiteRecipePath]);
     await applyDatabaseServiceAuthorization(suiteRecipePath);
     await mkdir(suiteArtifacts, { recursive: true });
-    await persistRecipeEvidence(suiteArtifacts, suiteOptions, suiteRecipePath, profile, dependencies);
+    await persistRecipeEvidence(suiteArtifacts, suiteOptions, suiteRecipePath, profile, suiteActivationPlan);
     const suiteArgs = ['recipe-run', '--recipe', suiteRecipePath, '--artifacts', suiteArtifacts, '--json'];
     if (databaseService?.boundary) {
       suiteArgs.push('--approve-external-service-writes', '--policy', JSON.stringify(databaseService.policy));
     }
     const suiteExecution = await runCaptured(suiteArgs, phpunitTimeoutSeconds, suiteArtifacts);
-    const suiteStatus = await handoffArtifacts(suiteArtifacts, suiteExecution, suite);
+    const suiteStatus = await handoffArtifacts(suiteArtifacts, suiteExecution, suite, suiteActivationPlan);
     if (suiteExecution.status !== 0 || !['passed', 'skipped'].includes(suiteStatus)) {
       return { status: 'failed', exitCode: suiteExecution.timedOut ? 124 : (suiteExecution.status || 1) };
     }
@@ -960,6 +949,31 @@ function canonicalExtraPlugins(value) {
     return clean({ ...plugin, source: path.resolve(componentPath, plugin.source) });
   });
 }
+function recipeActivationPlan(bootstrapMode) {
+  // Keep the target mounted even when its bootstrap must load it after
+  // installing project test stubs. Managed suites still activate it after
+  // validation dependencies. sourceRoot bounds readonly symlink resolution.
+  const target = {
+    role: 'target', source: root, sourceSubpath: subpath, sourceRoot: subpath ? root : undefined,
+    slug, activate: bootstrapMode === 'managed',
+  };
+  const entries = [
+    ...dependencies.map(({ source, slug, composer }) => ({ role: 'validation-dependency', source, slug, composer, activate: true })),
+    target,
+  ];
+  return {
+    target,
+    entries,
+    order: entries.filter(({ activate }) => activate).map(({ role, slug }) => ({ role, slug })),
+    targetLoadMode: target.activate ? 'recipe_activation' : 'project_bootstrap',
+  };
+}
+function recipePluginOptions(plan) {
+  return {
+    extra_plugins: [...plan.entries.map(({ role, ...plugin }) => clean(plugin)), ...extraPlugins],
+    dependencyMounts: plan.target.activate ? managedDependencyMounts() : undefined,
+  };
+}
 // The managed PHPUnit bootstrap loads `dependencyMounts` in order and
 // activates them before the component, so this list is the bootstrap's load
 // and activation plan. Declared must-use extra plugins load first (they shape
@@ -1395,7 +1409,7 @@ async function requireHarness(source) {
     throw new Error(`WP Codebox PHPUnit harness is required at ${source}. Run composer install in ${extensionRoot}.`);
   }
 }
-async function handoffArtifacts(artifactRoot, execution, suite) {
+async function handoffArtifacts(artifactRoot, execution, suite, plan) {
   let pointer;
   try { pointer = json(await readFile(path.join(artifactRoot, 'latest-runtime.json'), 'utf8'), null); } catch {
     // A crashed workload may never write a runtime pointer. Preserve and parse
@@ -1403,21 +1417,21 @@ async function handoffArtifacts(artifactRoot, execution, suite) {
     // a zero-test run.
     return parsePublishedArtifacts(await publishPhpunitArtifacts(
       artifactRoot,
-      await preservePhpunitOutput(artifactRoot, execution, [], suite),
+      await preservePhpunitOutput(artifactRoot, execution, [], suite, plan),
     ));
   }
   const runtime = pointer?.paths?.runtimeDirectory;
   if (typeof runtime !== 'string' || !/^runtime-[A-Za-z0-9][A-Za-z0-9-]*$/.test(runtime)) {
     return parsePublishedArtifacts(await publishPhpunitArtifacts(
       artifactRoot,
-      await preservePhpunitOutput(artifactRoot, execution, [], suite),
+      await preservePhpunitOutput(artifactRoot, execution, [], suite, plan),
     ));
   }
   const artifactDirectory = path.join(artifactRoot, runtime);
   const managedRuntimeServices = Array.isArray(pointer.managedRuntimeServices) ? pointer.managedRuntimeServices : [];
   return parsePublishedArtifacts(await publishPhpunitArtifacts(
     artifactDirectory,
-    await preservePhpunitOutput(artifactDirectory, execution, managedRuntimeServices, suite),
+    await preservePhpunitOutput(artifactDirectory, execution, managedRuntimeServices, suite, plan),
   ));
 }
 async function publishPhpunitArtifacts(artifactDirectory, status) {
@@ -1784,7 +1798,7 @@ async function atomicWrite(target, content) {
   await writeFile(temporary, content);
   await rename(temporary, target);
 }
-async function preservePhpunitOutput(artifactDirectory, execution, managedRuntimeServices, suite) {
+async function preservePhpunitOutput(artifactDirectory, execution, managedRuntimeServices, suite, plan) {
   const filesDirectory = path.join(artifactDirectory, 'files');
   const logsDirectory = path.join(artifactDirectory, 'logs');
   const testResultsPath = path.join(filesDirectory, 'test-results.json');
@@ -1892,7 +1906,7 @@ async function preservePhpunitOutput(artifactDirectory, execution, managedRuntim
     await writeFile(testResultsPath, `${JSON.stringify(results, null, 2)}\n`);
   }
 
-  const diagnosis = await phpunitExecutionDiagnosis(artifactDirectory, results, execution, stageLog, recipeRunSteps, managedRuntimeServices);
+  const diagnosis = await phpunitExecutionDiagnosis(artifactDirectory, results, execution, stageLog, recipeRunSteps, managedRuntimeServices, plan);
   await writeFile(path.join(filesDirectory, 'phpunit-execution-diagnosis.json'), `${JSON.stringify(diagnosis, null, 2)}\n`);
 
   // A changed-file scope only reaches a suite when this adapter has already
@@ -1970,7 +1984,7 @@ function unprovisionedRuntimeService(managedRuntimeServices) {
     });
 }
 
-async function phpunitExecutionDiagnosis(artifactDirectory, results, execution, stageLog, recipeRunSteps, managedRuntimeServices = []) {
+async function phpunitExecutionDiagnosis(artifactDirectory, results, execution, stageLog, recipeRunSteps, managedRuntimeServices, plan) {
   const summary = isObject(results?.summary) ? results.summary : {};
   const executed = Number.isInteger(summary.total) ? summary.total : 0;
   const markers = stageLog === null
@@ -1981,14 +1995,15 @@ async function phpunitExecutionDiagnosis(artifactDirectory, results, execution, 
   const discovery = markers.map((line) => line.match(/^DISCOVERY:.*\bfound=(\d+)/)).find(Boolean);
 
   const activation = {
-    target: { slug, source: root, source_subpath: subpath || null, activate: true, activated: has(new RegExp(`^PLUGIN_ACTIVATE(_OK)? ${escapeRegExp(slug)}/`)) },
+    target_load_mode: plan.targetLoadMode,
+    target: { slug, source: root, source_subpath: subpath || null, activate: plan.target.activate, activated: has(new RegExp(`^PLUGIN_ACTIVATE(_OK)? ${escapeRegExp(slug)}/`)) },
     validation_dependencies: dependencies.map(({ slug: dependencySlug, source }) => ({
       slug: dependencySlug,
       source,
       activate: true,
       activated: has(new RegExp(`^PLUGIN_ACTIVATE(_OK)? ${escapeRegExp(dependencySlug)}/`)),
     })),
-    order: activationPlan.map(({ role, slug: planSlug }) => ({ role, slug: planSlug })),
+    order: plan.order,
   };
 
   const classification = (() => {
@@ -2149,7 +2164,7 @@ async function phpunitExecutionDiagnosis(artifactDirectory, results, execution, 
     }
     return {
       cause: 'suite_reported_no_tests',
-      detail: 'The sandbox mounted, activated, and discovered the component but the assembled suite contained no test cases.',
+      detail: 'The sandbox completed bootstrap and discovery but the assembled suite contained no test cases.',
       remediation: 'Confirm the discovered files declare concrete PHPUnit\\Framework\\TestCase subclasses with runnable test methods.',
     };
   })();
@@ -2786,7 +2801,7 @@ function phpunitAutoloadOptions(mode) {
     ? { autoloadFile: '', projectAutoloadFile: `${sandboxPluginDirectory(slug)}/vendor/autoload.php` }
     : { autoloadFile: '/wp-codebox-vendor/autoload.php', projectAutoloadFile: undefined };
 }
-async function persistRecipeEvidence(artifactDirectory, recipeOptions, generatedRecipePath, profile, resolvedDependencies) {
+async function persistRecipeEvidence(artifactDirectory, recipeOptions, generatedRecipePath, profile, plan) {
   const projectAutoload = Boolean(recipeOptions.projectAutoloadFile);
   const phpunit = {
     config: profile.config,
@@ -2800,14 +2815,14 @@ async function persistRecipeEvidence(artifactDirectory, recipeOptions, generated
     passthrough_args: recipeOptions.phpunitArgs,
     extra_mounts: recipeOptions.mounts,
   };
-  const sourceRefs = [{ slug, source: root, source_subpath: subpath || null }, ...resolvedDependencies.map((dependency) => ({ slug: dependency.slug, source: dependency.source }))];
+  const sourceRefs = [{ slug, source: root, source_subpath: subpath || null }, ...dependencies.map((dependency) => ({ slug: dependency.slug, source: dependency.source }))];
   const wpCodeboxArgv = wpCodeboxCommand();
   const wpCodeboxCli = wpCodeboxArgv[wpCodeboxArgv.length - 1];
   await Promise.all([
     copyFile(generatedRecipePath, path.join(artifactDirectory, 'wp-codebox-phpunit-recipe.json')),
     writeFile(path.join(artifactDirectory, 'wp-codebox-phpunit-recipe-options.json'), `${JSON.stringify(recipeOptions, null, 2)}\n`),
     writeFile(path.join(artifactDirectory, 'wp-codebox-phpunit-profile.json'), `${JSON.stringify({ wordpress: { topology }, phpunit }, null, 2)}\n`),
-    writeFile(path.join(artifactDirectory, 'wp-codebox-phpunit-provenance.json'), `${JSON.stringify({ source_refs: sourceRefs, activation: { order: activationPlan.map(({ role, slug: planSlug }) => ({ role, slug: planSlug, activate: true })) }, scope: { selected_test_file: selectedTestFile || null, changed_test_files: changedTestFiles, changed_test_files_sandbox: changedTestFileScope.sandbox, changed_test_files_by_suite: Object.fromEntries([...suiteChangedScopeBySuite].map(([suite, suiteScope]) => [suite.name || 'default', suiteScope.sandbox])), orphaned_changed_test_files: orphanedChangedTestFiles }, wp_codebox: { cli_bin: wpCodeboxCli, resolved_cli_path: wpCodeboxCli, command: wpCodeboxArgv } }, null, 2)}\n`),
+    writeFile(path.join(artifactDirectory, 'wp-codebox-phpunit-provenance.json'), `${JSON.stringify({ source_refs: sourceRefs, activation: { target_load_mode: plan.targetLoadMode, order: plan.order.map((entry) => ({ ...entry, activate: true })) }, scope: { selected_test_file: selectedTestFile || null, changed_test_files: changedTestFiles, changed_test_files_sandbox: changedTestFileScope.sandbox, changed_test_files_by_suite: Object.fromEntries([...suiteChangedScopeBySuite].map(([suite, suiteScope]) => [suite.name || 'default', suiteScope.sandbox])), orphaned_changed_test_files: orphanedChangedTestFiles }, wp_codebox: { cli_bin: wpCodeboxCli, resolved_cli_path: wpCodeboxCli, command: wpCodeboxArgv } }, null, 2)}\n`),
   ]);
 }
 function runScript(script, args) {
