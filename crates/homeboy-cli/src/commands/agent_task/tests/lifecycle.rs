@@ -831,6 +831,7 @@ fn status_and_diagnose_project_lab_dependency_hydration_failure_output() {
                     "pnpm install --frozen-lockfile".to_string(),
                 ],
                 package_root: None,
+                cache: None,
                 exit_code: 1,
                 stdout: String::new(),
                 stderr: format!(
@@ -8165,6 +8166,7 @@ fn record_inherited_gate_failure_and_hydration(run_id: &str) {
         "schema": "homeboy/lab-workspace-dependency-hydration/v1",
         "status": "hydrated", "workspace": "/runner/ws", "duration_ms": 9,
         "steps": [{
+            "cache": "hit",
             "provider_id": "pnpm", "command": ["pnpm", "install", "--frozen-lockfile"],
             "package_root": "/runner/ws", "exit_code": 0,
             "stdout": "", "stderr": "", "event_count": 0
@@ -8237,7 +8239,7 @@ fn status_full_projects_gate_failure_output_and_hydration_steps() {
             value["dependency_hydration_steps"],
             json!([{
                 "provider": "pnpm", "command": "pnpm install --frozen-lockfile",
-                "package_root": "/runner/ws", "exit_code": 0
+                "package_root": "/runner/ws", "exit_code": 0, "cache": "hit"
             }])
         );
     });

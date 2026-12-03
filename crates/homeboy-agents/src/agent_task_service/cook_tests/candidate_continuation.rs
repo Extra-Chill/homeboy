@@ -1367,6 +1367,7 @@ fn cook_recovery_classifies_stalled_gate_setup_as_gate_environment_unavailable()
             download_cache: Default::default(),
             download_auth: Default::default(),
             install_attempts: 1,
+            output_cache: None,
             termination: DependencyHydrationTermination::NoProgress,
             status: DependencyHydrationStatus::Failed,
             exit_code: None,

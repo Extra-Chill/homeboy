@@ -5096,6 +5096,7 @@ mod gate_setup_message_tests {
             download_cache: Default::default(),
             download_auth: Default::default(),
             install_attempts: 1,
+            output_cache: None,
             termination,
             status: DependencyHydrationStatus::Failed,
             exit_code,

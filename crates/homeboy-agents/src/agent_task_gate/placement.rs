@@ -3386,6 +3386,7 @@ mod tests {
                         download_cache: Default::default(),
                         download_auth: Default::default(),
                         install_attempts: 1,
+            output_cache: None,
                         termination: if recovered { homeboy_core::deps::DependencyHydrationTermination::Completed } else { homeboy_core::deps::DependencyHydrationTermination::NoProgress },
                         status: if recovered { homeboy_core::deps::DependencyHydrationStatus::Succeeded } else { homeboy_core::deps::DependencyHydrationStatus::Failed },
                         exit_code: None,

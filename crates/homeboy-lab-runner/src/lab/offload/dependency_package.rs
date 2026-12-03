@@ -50,7 +50,7 @@ pub(super) fn prepare_in_roots(
         return Ok(None);
     }
     for step in plan {
-        if step.outputs.is_empty() {
+        if step.outputs.is_empty() || step.after_restore.is_some() {
             return Ok(None);
         }
         for output in &step.outputs {
@@ -60,6 +60,9 @@ pub(super) fn prepare_in_roots(
                 homeboy_core::deps::DependencyInstallOutputKind::Path => path.exists(),
                 homeboy_core::deps::DependencyInstallOutputKind::File => path.is_file(),
                 homeboy_core::deps::DependencyInstallOutputKind::Directory => path.is_dir(),
+                homeboy_core::deps::DependencyInstallOutputKind::OptionalDirectory => {
+                    !path.is_symlink() && (!path.exists() || path.is_dir())
+                }
             };
             if !exists {
                 return Ok(None);
@@ -208,6 +211,11 @@ fn output_paths(
         for output in &step.outputs {
             let path =
                 homeboy_core::deps::dependency_install_step_output_path(workspace, step, output)?;
+            if output.kind == homeboy_core::deps::DependencyInstallOutputKind::OptionalDirectory
+                && !path.exists()
+            {
+                continue;
+            }
             paths.push(
                 path.strip_prefix(workspace)
                     .map_err(|_| Error::internal_unexpected("dependency output escaped workspace"))?
@@ -428,6 +436,7 @@ mod tests {
 
     fn plan() -> Vec<DependencyInstallPlanStep> {
         vec![DependencyInstallPlanStep {
+            adapter_id: None,
             provider_id: "test".to_string(),
             invocation: DependencyInstallInvocation::Argv {
                 argv: vec!["test".to_string()],
@@ -435,6 +444,7 @@ mod tests {
             workspace_relative_root: String::new(),
             cache_key_files: Vec::new(),
             download_cache_env: None,
+            after_restore: None,
             outputs: vec![DependencyInstallOutput {
                 path: "deps".to_string(),
                 kind: DependencyInstallOutputKind::Directory,
@@ -601,6 +611,7 @@ mod tests {
     #[test]
     fn incomplete_or_mismatched_outputs_produce_no_package() {
         let outputless = DependencyInstallPlanStep {
+            adapter_id: None,
             provider_id: "outputless".to_string(),
             invocation: DependencyInstallInvocation::Argv {
                 argv: vec!["test".to_string()],
@@ -608,6 +619,7 @@ mod tests {
             workspace_relative_root: String::new(),
             cache_key_files: Vec::new(),
             download_cache_env: None,
+            after_restore: None,
             outputs: Vec::new(),
         };
         for scenario in ["missing", "partial", "wrong kind"] {

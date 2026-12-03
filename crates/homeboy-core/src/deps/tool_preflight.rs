@@ -91,7 +91,7 @@ pub fn missing_dependency_tools(
                         &plan.install.argv(),
                         &plan.install.cwd,
                     )?;
-                    let mismatch = check.probe_local()?;
+                    let mismatch = check.probe_local(&plan.install.cwd)?;
                     Some((check.program, Some(mismatch)))
                 });
             let Some((program, version_mismatch)) = finding else {
@@ -141,11 +141,16 @@ impl PackageManagerVersionCheck {
         })
     }
 
-    fn probe_local(&self) -> Option<DependencyToolVersionMismatch> {
+    fn probe_local(&self, package_root: &Path) -> Option<DependencyToolVersionMismatch> {
         let neutral = tempfile::tempdir().ok()?;
+        let cwd = if self.program == "yarn" {
+            package_root
+        } else {
+            neutral.path()
+        };
         let output = std::process::Command::new(&self.program)
             .arg("--version")
-            .current_dir(neutral.path())
+            .current_dir(cwd)
             .stdin(std::process::Stdio::null())
             .output()
             .ok()?;

@@ -728,7 +728,7 @@ pub(super) fn attach_recorded_gate_and_hydration_evidence(
     if !failures.is_empty() {
         value["gate_failures"] = json!(failures);
     }
-    let steps = homeboy::runner::recorded_lab_hydration_steps(&record.run_id)
+    let mut steps = homeboy::runner::recorded_lab_hydration_steps(&record.run_id)
         .unwrap_or_default()
         .into_iter()
         .map(|step| {
@@ -737,9 +737,31 @@ pub(super) fn attach_recorded_gate_and_hydration_evidence(
                 "command": step.command.join(" "),
                 "package_root": step.package_root,
                 "exit_code": step.exit_code,
+                "cache": step.cache,
             })
         })
         .collect::<Vec<_>>();
+    if let Ok(Some(report)) = agent_task_service::recorded_promotion_report_typed(&record.metadata)
+    {
+        for gate in report.deterministic_gates {
+            if gate.lab_receipt.is_none()
+                || gate.visibility
+                    != homeboy::agents::agent_task_gate::AgentTaskGateVisibility::Visible
+            {
+                continue;
+            }
+            steps.extend(gate.setup.into_iter().map(|step| {
+                json!({
+                    "gate": gate.id,
+                    "provider": step.provider_id,
+                    "command": step.command.join(" "),
+                    "package_root": step.package_root,
+                    "exit_code": step.exit_code,
+                    "cache": step.output_cache,
+                })
+            }));
+        }
+    }
     if !steps.is_empty() {
         value["dependency_hydration_steps"] = json!(steps);
     }
