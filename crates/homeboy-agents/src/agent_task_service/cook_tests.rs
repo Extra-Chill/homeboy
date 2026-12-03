@@ -18496,8 +18496,29 @@ fn concurrent_submits_with_one_admission_key_admit_exactly_one_cook() {
 /// `submit_cook_feedback` lifecycle API.
 mod published_review_feedback {
     use super::*;
+    use crate::agent_task_service::{cook_feedback_work::advance_feedback, WorkJobStep};
 
     const PR: &str = "https://github.com/example/fixture/pull/7";
+
+    fn feedback_work(receipt: &Value) -> Value {
+        let id = receipt["recovery"]["intent_id"]
+            .as_str()
+            .expect("queued intent");
+        test_lifecycle_store()
+            .open_observation_initialized()
+            .unwrap()
+            .work_intent_by_id(id)
+            .unwrap()
+            .expect("durable intent")
+            .payload
+    }
+
+    fn dispatch_feedback(receipt: &Value) -> Value {
+        match advance_feedback(feedback_work(receipt)).unwrap() {
+            WorkJobStep::Complete(report) => report,
+            WorkJobStep::Continue { .. } => panic!("terminal source should admit rework"),
+        }
+    }
 
     /// A `gh` that reports the published PR open and refuses anything else.
     fn open_pr_gh(home: &tempfile::TempDir) -> homeboy_core::test_support::EnvVarGuard {
@@ -18600,7 +18621,10 @@ esac
                 super::super::super::submit_cook_feedback(submission(cook_id, "Fix the review"))
                     .expect("a published Cook takes review feedback on a fresh budget");
 
-            let successor = result["run_id"].as_str().expect("continuation run ID");
+            assert_eq!(result["state"], "queued");
+            assert_eq!(load_recipe(cook_id).unwrap().attempts.len(), 1);
+            let recovery = dispatch_feedback(&result);
+            let successor = recovery["run_id"].as_str().expect("continuation run ID");
             assert_ne!(successor, source);
             assert_eq!(result["created"], true);
             let recipe = load_recipe(cook_id).unwrap();
@@ -18637,7 +18661,9 @@ esac
                 )
             };
             let rework = send().expect("feedback admits a rework");
-            let resend = send();
+            let resend = send().expect("pending replay returns its receipt");
+            assert_eq!(resend["created"], false);
+            assert_eq!(resend["recovery"], rework["recovery"]);
             let feedback = crate::agent_task_feedback::CookFeedbackStore::from_current_data_root()
                 .unwrap()
                 .list(cook_id)
@@ -18675,7 +18701,7 @@ esac
                     .expect("feedback lands on the published Cook");
 
             assert_eq!(result["feedback"]["candidate_sha"], "54b806b");
-            assert_ne!(result["run_id"], published.as_str());
+            assert_ne!(dispatch_feedback(&result)["run_id"], published.as_str());
         });
     }
 
@@ -18698,7 +18724,8 @@ esac
                 super::super::super::submit_cook_feedback(submission(cook_id, "Fix the review"))
                     .expect("review feedback after green CI dispatches a rework");
 
-            let successor = result["run_id"].as_str().expect("continuation run ID");
+            let recovery = dispatch_feedback(&result);
+            let successor = recovery["run_id"].as_str().expect("continuation run ID");
             let recipe = load_recipe(cook_id).unwrap();
             assert_eq!(recipe.attempts.len(), 2);
             assert_eq!(recipe.attempts[1].run_id, successor);
@@ -18706,7 +18733,7 @@ esac
     }
 
     #[test]
-    fn feedback_no_continuation_consumes_is_refused_not_queued() {
+    fn feedback_queues_and_replays_while_lab_attempt_is_live() {
         homeboy_core::test_support::with_isolated_home(|home| {
             let _gh = open_pr_gh(home);
             let cook_id = "cook-19543-unconsumed";
@@ -18721,25 +18748,79 @@ esac
             })
             .unwrap();
 
-            let error =
+            // GitHub is unavailable during submission; only the worker may
+            // perform live PR admission, once the attempt has stopped.
+            let _no_gh =
+                homeboy_core::test_support::EnvVarGuard::set("PATH", home.path().join("empty-bin"));
+            let send = || {
                 super::super::super::submit_cook_feedback(submission(cook_id, "Late review"))
-                    .expect_err("feedback nothing consumes is refused");
-
-            assert!(
-                error.message.contains("no continuation can consume it"),
-                "{error:?}"
+                    .expect("in-flight feedback is durably queued")
+            };
+            let started = std::time::Instant::now();
+            let receipt = send();
+            assert!(started.elapsed() < std::time::Duration::from_secs(5));
+            let replay = send();
+            assert_eq!(receipt["state"], "queued");
+            assert_eq!(receipt["feedback_id"], receipt["idempotency_key"]);
+            assert_eq!(
+                receipt["next_action"],
+                format!("homeboy agent-task status {cook_id} --watch")
             );
-            let feedback = crate::agent_task_feedback::CookFeedbackStore::from_current_data_root()
-                .unwrap()
-                .list(cook_id)
-                .unwrap();
-            assert!(
-                feedback
-                    .iter()
-                    .all(|item| item.state != crate::agent_task_feedback::FeedbackState::Pending),
-                "{feedback:?}"
-            );
+            assert_eq!(replay["created"], false);
+            assert_eq!(receipt["feedback"], replay["feedback"]);
+            assert_eq!(receipt["recovery"], replay["recovery"]);
+            assert!(matches!(
+                advance_feedback(feedback_work(&receipt)).unwrap(),
+                WorkJobStep::Continue { .. }
+            ));
             assert_eq!(load_recipe(cook_id).unwrap().attempts.len(), 2);
+
+            drop(_no_gh);
+            publish(&live, "98fd123");
+            let successor = dispatch_feedback(&receipt)["run_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert_ne!(successor, live);
+            assert_eq!(load_recipe(cook_id).unwrap().attempts.len(), 3);
+            let ledger =
+                crate::agent_task_feedback::CookFeedbackStore::from_current_data_root().unwrap();
+            let pending = ledger
+                .list(cook_id)
+                .unwrap()
+                .into_iter()
+                .filter(|item| item.idempotency_key == receipt["idempotency_key"].as_str().unwrap())
+                .collect::<Vec<_>>();
+            ledger
+                .acknowledge_attempt(cook_id, &pending, Some(&successor))
+                .unwrap();
+            let consumed = send();
+            assert_eq!(consumed["created"], false);
+            assert_eq!(consumed["feedback_id"], receipt["feedback_id"]);
+            assert_eq!(consumed["state"], "consumed");
+            assert_eq!(consumed["run_id"], successor);
+        });
+    }
+
+    #[test]
+    fn feedback_queues_before_the_first_attempt_has_a_candidate() {
+        homeboy_core::test_support::with_isolated_home(|_| {
+            let cook_id = "cook-feedback-before-candidate";
+            let run_id = cook(cook_id, 2);
+            let result = super::super::super::submit_cook_feedback(submission(
+                cook_id,
+                "Please document the edge case",
+            ))
+            .unwrap();
+            assert_eq!(result["state"], "queued");
+            assert_eq!(
+                result["feedback"]["candidate_sha"],
+                format!("attempt:{run_id}")
+            );
+            assert!(matches!(
+                advance_feedback(feedback_work(&result)).unwrap(),
+                WorkJobStep::Continue { .. }
+            ));
         });
     }
 

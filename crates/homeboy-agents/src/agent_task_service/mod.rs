@@ -66,11 +66,13 @@ pub use cook_status_batch::{
     CookStatusRow, COOK_STATUS_BATCH_SCHEMA,
 };
 mod cook_continuation;
-/// `agent-task cook-feedback`: record review feedback and admit its consumer.
+/// `agent-task cook-feedback`: record review feedback and queue its consumer.
 mod cook_feedback;
+mod cook_feedback_work;
 pub use cook_feedback::{
     submit_cook_feedback, CookFeedbackSubmission, COOK_FEEDBACK_RESULT_SCHEMA,
 };
+pub use cook_feedback_work::register_cook_feedback_work;
 mod cook_lineage;
 pub(crate) mod cook_pre_execution;
 mod cook_prior_candidate;

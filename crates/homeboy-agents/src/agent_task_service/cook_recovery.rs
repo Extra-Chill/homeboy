@@ -1735,9 +1735,9 @@ fn reconcile_regate_refusal(
 
 /// The one admission decision for review feedback on a published Cook.
 ///
-/// `agent-task cook-feedback` asks it before recording feedback, and
-/// `agent-task cook --task-url <PR>` asks it before routing an owned PR to
-/// that command, so the two never disagree about whether feedback can land.
+/// `cook --task-url <PR>` uses the live decision before routing an owned PR.
+/// `cook-feedback` uses only the recorded checks at submission; its worker
+/// performs the live checks when recovery can proceed.
 /// `Ok` means the owning Cook can take a review rework (or has no
 /// publication, so ordinary recovery decides); an error is the refusal.
 pub fn published_feedback_admission(id: &str) -> Result<()> {
@@ -1864,7 +1864,7 @@ pub fn published_feedback_candidate(id: &str) -> Result<Option<String>> {
 
 /// `Ok(None)`: no publication. `Ok(Some(pr))`: a review rework of `pr` is
 /// admissible. With `live_probes`, the PR must also still be open on GitHub.
-fn published_feedback_decision(
+pub(super) fn published_feedback_decision(
     store: &agent_task_lifecycle::AgentTaskLifecycleStore,
     recipe: &super::cook_recipe::AgentTaskCookRecipe,
     live_probes: bool,
@@ -1918,6 +1918,8 @@ fn published_feedback_decision(
     }
     if live_probes {
         check_published_pr_open(&pr)?;
+    } else {
+        published_feedback_pr_url(&pr)?;
     }
     Ok(Some(pr))
 }
