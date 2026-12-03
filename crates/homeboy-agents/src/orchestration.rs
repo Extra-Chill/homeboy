@@ -2008,6 +2008,7 @@ impl OrchestrationService<LifecycleStoreLookup> {
                 &self.lookup.store,
                 requested_id.as_str(),
                 &record,
+                &request.actor,
                 request
                     .parameters
                     .data
@@ -2668,9 +2669,15 @@ fn prepare_targeted_cancellation(
     store: &crate::agent_task_lifecycle::AgentTaskLifecycleStore,
     requested_id: &str,
     record: &AgentTaskRunRecord,
+    actor: &str,
     reason: Option<&str>,
 ) -> homeboy_core::error::Result<()> {
-    crate::agent_task_lifecycle::fence_cook_mission_in_store(store, requested_id, reason)?;
+    crate::agent_task_lifecycle::fence_cook_mission_as_in_store(
+        store,
+        requested_id,
+        actor,
+        reason,
+    )?;
     if requested_id == record.run_id
         && store.read_record(&record.run_id)?.state()
             == homeboy_lifecycle_contract::RunExecutionState::CandidateRecoverable
@@ -10689,7 +10696,7 @@ mod tests {
                 });
                 store
                     .start_run_with_id_in_mission(
-                        homeboy_core::observation::NewRunRecord::builder(kind)
+                        homeboy_core::observation::NewRunRecordBuilder::new(kind)
                             .metadata(metadata.clone())
                             .build(),
                         run_id.to_string(),

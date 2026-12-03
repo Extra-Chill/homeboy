@@ -168,14 +168,31 @@ ln -s "$release_dir" "$cache_dir"
 SH
 chmod +x "${ROOT_DIR}/scripts/build/update-wp-codebox-cache.sh"
 
-(
+cat > "${FAKE_BIN}/npm" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ "$*" == "ci --quiet --no-fund --no-audit" ]]
+printf '%s\n' "$*" >> "${FAKE_NPM_CALLS}"
+# Exercise setup's lockfile restoration on both success and failure.
+printf '%s\n' 'rewritten by npm' > package-lock.json
+[[ "${FAKE_NPM_FAIL:-0}" != 1 ]]
+rm -rf node_modules
+mkdir node_modules
+SH
+chmod +x "${FAKE_BIN}/npm"
+export FAKE_NPM_CALLS="${TMPDIR}/npm-calls"
+printf '%s\n' '{}' > "${EXTENSION_DIR}/package.json"
+printf '%s\n' '{}' > "${EXTENSION_DIR}/package-lock.json"
+
+npm_setup() (
     cd "${EXTENSION_DIR}"
     HOME="${HOME_DIR}" \
     PATH="${FAKE_BIN}:${NODE_BIN_DIR}:/usr/bin:/bin:/usr/sbin:/sbin" \
     GITHUB_ENV="${GITHUB_ENV_FILE}" \
     HOMEBOY_WP_CODEBOX_DOWNLOAD_URL="https://example.test/wp-codebox-cli-linux-x64.tar.gz" \
-    bash "${ROOT_DIR}/scripts/build/setup.sh" > "${TMPDIR}/setup.out"
+    bash "${ROOT_DIR}/scripts/build/setup.sh" > "$1"
 )
+npm_setup "${TMPDIR}/setup.out"
 
 if ! grep -q 'WordPress extension setup complete.' "${TMPDIR}/setup.out"; then
     echo "Expected copied-generation setup to complete without a preinstalled WordPress sibling" >&2
@@ -204,6 +221,44 @@ if [ "$("${wp_codebox_bin}")" != "wp-codebox release stub" ]; then
     echo "Expected wp-codebox wrapper to execute release artifact CLI" >&2
     exit 1
 fi
+
+for setup_case in matching changed-lock missing-tree failed-install retry; do
+    case "${setup_case}" in
+        matching) expected_calls=1 ;;
+        changed-lock)
+            printf '%s\n' '{"lockfileVersion":3}' > "${EXTENSION_DIR}/package-lock.json"
+            expected_calls=2
+            ;;
+        missing-tree)
+            rm -rf "${EXTENSION_DIR}/node_modules"
+            expected_calls=3
+            ;;
+        failed-install)
+            printf '%s\n' '{"lockfileVersion":2}' > "${EXTENSION_DIR}/package-lock.json"
+            expected_calls=4
+            ;;
+        retry) expected_calls=5 ;;
+    esac
+
+    cp "${EXTENSION_DIR}/package-lock.json" "${TMPDIR}/expected-package-lock.json"
+    if [[ "${setup_case}" == failed-install ]]; then
+        FAKE_NPM_FAIL=1 npm_setup "${TMPDIR}/npm-setup.out"
+        grep -q 'Warning: npm ci failed' "${TMPDIR}/npm-setup.out"
+        [[ ! -e "${EXTENSION_DIR}/node_modules/.homeboy-npm-ci" ]]
+    else
+        npm_setup "${TMPDIR}/npm-setup.out"
+    fi
+    if [[ "$(wc -l < "${FAKE_NPM_CALLS}")" -ne "${expected_calls}" ]]; then
+        echo "Unexpected npm ci call count for ${setup_case}" >&2
+        exit 1
+    fi
+    if [[ "${setup_case}" == matching ]]; then
+        grep -q '^npm dependencies already current (lock [0-9a-f]\{8\})$' "${TMPDIR}/npm-setup.out"
+    fi
+    cmp "${TMPDIR}/expected-package-lock.json" "${EXTENSION_DIR}/package-lock.json"
+    grep -q 'WordPress runtime helpers verified.' "${TMPDIR}/npm-setup.out"
+done
+rm "${EXTENSION_DIR}/package.json" "${EXTENSION_DIR}/package-lock.json"
 
 # Release availability comes from the pinned release itself, not a platform
 # list: a published asset installs the release artifact; an absent one selects

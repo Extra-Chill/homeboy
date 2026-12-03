@@ -987,11 +987,8 @@ impl ComponentDeployResult {
 
 fn detect_linked_worktree(path: &Path) -> Option<bool> {
     let git_dir = output_optional(path, &["rev-parse", "--path-format=absolute", "--git-dir"])?;
-    let common_dir = output_optional(
-        path,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    )?;
-    Some(git_dir != common_dir)
+    let common_dir = homeboy_core::git::git_common_dir(path, None).ok()?;
+    Some(Path::new(&git_dir).canonicalize().ok()? != common_dir)
 }
 
 #[cfg(test)]
@@ -1027,7 +1024,7 @@ mod tests {
     }
 
     fn install_wordpress_extension() {
-        homeboy_core::extension::catalog::save_manifest(&ExtensionManifest {
+        homeboy_core::config::save(&ExtensionManifest {
             id: "wordpress".to_string(),
             name: "WordPress".to_string(),
             version: "1.0.0".to_string(),

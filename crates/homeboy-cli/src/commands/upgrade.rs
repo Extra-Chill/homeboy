@@ -242,14 +242,14 @@ mod tests {
     use super::*;
 
     fn externally_finished_upgrade(status: homeboy::core::observation::RunStatus) -> (Value, i32) {
-        use homeboy::core::observation::{NewRunRecord, ObservationStore};
+        use homeboy::core::observation::ObservationStore;
         use serde_json::json;
 
         homeboy::core::test_support::with_isolated_home(|_| {
             let store = ObservationStore::open_initialized().unwrap();
             let run = store
                 .start_run(
-                    NewRunRecord::builder("upgrade")
+                    homeboy::core::observation::NewRunRecordBuilder::new("upgrade")
                         .command("homeboy upgrade")
                         .metadata(json!({
                             "schema": "homeboy/upgrade-operation/v1",

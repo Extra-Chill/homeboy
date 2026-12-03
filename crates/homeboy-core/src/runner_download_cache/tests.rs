@@ -314,3 +314,18 @@ fn a_marker_that_cannot_be_written_leaves_the_cache_untagged() {
     record_download_intent(&cache, RunnerDownloadIntent::InternalFetch, "artifact-2");
     assert!(!read_download_ownership(&cache).is_reclaimable());
 }
+
+#[test]
+fn sanitize_artifact_filename_is_path_safe() {
+    assert_eq!(
+        sanitize_artifact_file_name("finding-packets.json"),
+        "finding-packets.json"
+    );
+    assert_eq!(
+        sanitize_artifact_file_name("../../etc/passwd"),
+        "etc_passwd"
+    );
+    assert_eq!(sanitize_artifact_file_name("a/b\\c"), "a_b_c");
+    assert_eq!(sanitize_artifact_file_name("..."), "artifact");
+    assert_eq!(sanitize_artifact_file_name(""), "artifact");
+}

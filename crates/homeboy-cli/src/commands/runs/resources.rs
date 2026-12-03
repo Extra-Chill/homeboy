@@ -967,7 +967,7 @@ fn sample_resource_lifecycle_index() -> ResourceLifecycleIndex {
 
 #[cfg(test)]
 mod tests {
-    use homeboy::core::observation::{NewRunRecord, ObservationStore};
+    use homeboy::core::observation::ObservationStore;
     use homeboy::core::resource_cleanup_intent::ResourceCleanupIntent;
     use homeboy::rig::lease::RigRunLease;
     use homeboy::rig::spec::RigResourcesSpec;
@@ -1159,7 +1159,9 @@ mod tests {
             let tempdir = tempfile::tempdir().expect("tempdir");
             let store = temp_store(&tempdir);
             let run = store
-                .start_run(NewRunRecord::builder("runner-exec").build())
+                .start_run(
+                    homeboy::core::observation::NewRunRecordBuilder::new("runner-exec").build(),
+                )
                 .expect("run");
             let artifact_path = tempdir.path().join("artifact.json");
             std::fs::write(&artifact_path, "{}").expect("artifact file");
@@ -1185,7 +1187,9 @@ mod tests {
             let artifact_root = homeboy::core::artifacts::root().expect("artifact root");
             let store = temp_store(&tempdir);
             let run = store
-                .start_run(NewRunRecord::builder("agent-task").build())
+                .start_run(
+                    homeboy::core::observation::NewRunRecordBuilder::new("agent-task").build(),
+                )
                 .expect("run");
             let evidence_dir = artifact_root
                 .join("agent-task")
@@ -1234,7 +1238,7 @@ mod tests {
             let tempdir = tempfile::tempdir().expect("tempdir");
             let store = temp_store(&tempdir);
             let run = store
-                .start_run(NewRunRecord::builder("bench").build())
+                .start_run(homeboy::core::observation::NewRunRecordBuilder::new("bench").build())
                 .expect("run");
             write_rig_lease(rig_lease(
                 "studio",
@@ -1333,7 +1337,9 @@ mod tests {
             let artifact_root = homeboy::core::artifacts::root().expect("artifact root");
             let store = temp_store(&tempdir);
             let run = store
-                .start_run(NewRunRecord::builder("agent-task").build())
+                .start_run(
+                    homeboy::core::observation::NewRunRecordBuilder::new("agent-task").build(),
+                )
                 .expect("run");
             store
                 .finish_run(&run.id, RunStatus::Pass, None)
@@ -1568,7 +1574,7 @@ mod tests {
         let tempdir = tempfile::tempdir().expect("tempdir");
         let store = temp_store(&tempdir);
         let run = store
-            .start_run(NewRunRecord::builder("agent-task").build())
+            .start_run(homeboy::core::observation::NewRunRecordBuilder::new("agent-task").build())
             .expect("run");
         store
             .finish_run(&run.id, RunStatus::Pass, None)

@@ -942,12 +942,6 @@ impl JobStore {
         }))
     }
 
-    /// Commit counter of the SQL job store at `path`: it advances on every
-    /// committed mutation and is `None` before the ledger is first opened.
-    pub(crate) fn store_generation_at_path(path: &Path) -> Result<Option<i64>> {
-        sql_store::store_generation_at_path(path)
-    }
-
     /// The durable job ledger rendered as one JSON document, without
     /// initializing or reconciling it, for test assertions; it is not a
     /// persistence format.
@@ -4392,7 +4386,7 @@ impl JobStore {
 }
 
 fn controller_submission_fingerprint(state: &ControllerJobState) -> String {
-    let mut hasher = homeboy_engine_primitives::content_hash::sha256_hasher();
+    let mut hasher = homeboy_engine_primitives::content_hash::Sha256::default();
     hasher.update(state.job_type.as_bytes());
     hasher.update(state.version.to_be_bytes());
     hasher.update(state.request_digest.as_bytes());
@@ -4554,7 +4548,7 @@ fn local_child_liveness(child: &LocalChildExecution) -> LocalChildLiveness {
                 }
             }
             LocalChildStartDiscriminator::Unsupported { evidence } => {
-                if crate::process::pid_is_running(process.pid) {
+                if homeboy_engine_primitives::command::process_is_running(process.pid) {
                     return LocalChildLiveness::Unsupported(format!(
                         "{evidence}; PID {} still exists and Homeboy cannot distinguish PID reuse on this platform",
                         process.pid
@@ -5141,6 +5135,8 @@ mod local_child_tests {
             .reconcile_dead_generation_jobs("successor-lease")
             .expect("reconcile PID reuse mismatch");
         assert_eq!(store.get(job.id).expect("job").status, JobStatus::Failed);
-        assert!(crate::process::pid_is_running(std::process::id()));
+        assert!(homeboy_engine_primitives::command::process_is_running(
+            std::process::id()
+        ));
     }
 }

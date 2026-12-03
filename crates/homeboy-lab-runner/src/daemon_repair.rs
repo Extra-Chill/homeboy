@@ -39,11 +39,6 @@ pub(crate) use codes::{
     STALE_DAEMON_RECOVERY,
 };
 
-/// A step whose argv is authoritative; its text is rendered from the action.
-pub(crate) fn action_step(code: &str, action: ExecutableAction) -> DaemonRepairStep {
-    DaemonRepairStep::executable(code, action)
-}
-
 fn runner_action(
     id: &str,
     label: String,
@@ -136,8 +131,8 @@ pub(crate) fn diagnose_action(runner_id: &str) -> ExecutableAction {
 /// `ensure_transport`, which cannot restart a daemon.
 pub(crate) fn restart_plan(runner_id: &str) -> Vec<DaemonRepairStep> {
     vec![
-        action_step(RUNNER_DISCONNECT, disconnect_action(runner_id)),
-        action_step(RUNNER_CONNECT, connect_action(runner_id)),
+        DaemonRepairStep::executable(RUNNER_DISCONNECT, disconnect_action(runner_id)),
+        DaemonRepairStep::executable(RUNNER_CONNECT, connect_action(runner_id)),
     ]
 }
 
@@ -173,7 +168,10 @@ pub(crate) fn controller_frame_plan(
             Some(DaemonStaleReasonCode::LeaseMissing | DaemonStaleReasonCode::LeaseCorrupt)
         );
     if proven_dead || orphaned_jobs {
-        return vec![action_step(RUNNER_CONNECT, connect_action(runner_id))];
+        return vec![DaemonRepairStep::executable(
+            RUNNER_CONNECT,
+            connect_action(runner_id),
+        )];
     }
     // An identity drift is a binary problem, not a lease problem: reconnecting
     // the same runner-side binary would reproduce the mismatch.
@@ -181,7 +179,7 @@ pub(crate) fn controller_frame_plan(
         report.stale_reason_code,
         Some(DaemonStaleReasonCode::LabContractVersionMismatch)
     ) {
-        return vec![action_step(
+        return vec![DaemonRepairStep::executable(
             RUNNER_REFRESH_HOMEBOY,
             refresh_homeboy_action(runner_id),
         )];

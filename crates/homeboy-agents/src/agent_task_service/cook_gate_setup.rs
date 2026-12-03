@@ -72,6 +72,8 @@ pub(super) fn promote_with_gate_setup_retries(
     let (mut setup_retry, mut regate) = (0, 0);
     let mut scaled_options: Option<CookRequest> = None;
     let mut previous_timeouts: Option<Vec<String>> = None;
+    let cook_id = options.identity.cook_id.as_str();
+    let fenced_at_start = mission_fenced(lifecycle_store, cook_id);
     loop {
         let options = scaled_options.as_ref().unwrap_or(options);
         // The loop owns re-gating gates that never reached a verdict, so a
@@ -79,6 +81,11 @@ pub(super) fn promote_with_gate_setup_retries(
         let promoted = crate::agent_task_gate::with_caller_regating_unavailable(|| {
             side_effects.promote(lifecycle_store, options, run_id)
         });
+        // A cancel during this promotion stopped its gates; the gate it
+        // stopped is not a reason to re-gate the cancelled mission.
+        if !fenced_at_start && mission_fenced(lifecycle_store, cook_id) {
+            return promoted;
+        }
         let (blocking_reason, cause, retry, budget, delay) = match promoted {
             Err(error)
                 if is_gate_setup_failure(&error) && setup_retry < GATE_SETUP_PROMOTION_RETRIES =>
@@ -143,6 +150,13 @@ pub(super) fn promote_with_gate_setup_retries(
             .with_blocking_reason(blocking_reason);
         std::thread::sleep(delay);
     }
+}
+
+/// Whether the Cook mission carries a cancellation fence.
+pub(super) fn mission_fenced(lifecycle_store: &AgentTaskLifecycleStore, cook_id: &str) -> bool {
+    lifecycle_store
+        .read_cook_index(cook_id)
+        .is_ok_and(|index| index.cancellation_fence.is_some())
 }
 
 /// The blocking gates supervision stopped at their wall-clock limit.

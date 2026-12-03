@@ -164,7 +164,7 @@ impl AgentTaskProviderCapacityReadiness {
             .map(|value| value.with_timezone(&Utc))
     }
 
-    fn unknown(reason: impl Into<String>) -> Self {
+    pub fn unknown(reason: impl Into<String>) -> Self {
         Self::Unknown {
             reason: reason.into(),
         }
@@ -173,7 +173,7 @@ impl AgentTaskProviderCapacityReadiness {
 
 /// Build typed capacity readiness from one completed provider readiness
 /// probe. Called only when the probe actually ran (see
-/// [`capacity_readiness_unknown`] for every case where it did not).
+/// [`AgentTaskProviderCapacityReadiness::unknown`] for every case where it did not).
 pub fn capacity_readiness_from_probe_result(
     verdict: &ProviderReadinessInvocationResult,
 ) -> AgentTaskProviderCapacityReadiness {
@@ -277,14 +277,6 @@ fn capacity_accounts(
             }
         })
         .collect()
-}
-
-/// Capacity readiness for a route whose live probe did not run (not
-/// requested, or an earlier structural
-/// check already failed). Absence of a probe is itself a reason, named
-/// explicitly rather than left for a caller to infer from a missing field.
-pub fn capacity_readiness_unknown(reason: impl Into<String>) -> AgentTaskProviderCapacityReadiness {
-    AgentTaskProviderCapacityReadiness::unknown(reason)
 }
 
 /// Typed capacity evidence for a task that already failed mid-run, so an

@@ -199,7 +199,7 @@ mod tests {
                 .build(),
         );
         plan.steps.push(
-            PlanStep::builder(
+            homeboy_core::plan::PlanStepBuilder::new(
                 "lab.capability_preflight",
                 "lab.capability_preflight",
                 PlanStepStatus::Success,
@@ -215,7 +215,7 @@ mod tests {
         plan.steps
             .push(PlanStep::ready("lab.extension_parity", "lab.extension_parity").build());
         plan.steps.push(
-            PlanStep::builder(
+            homeboy_core::plan::PlanStepBuilder::new(
                 "lab.apply_patch",
                 "lab.apply_patch",
                 PlanStepStatus::Success,

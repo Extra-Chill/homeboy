@@ -159,7 +159,7 @@ impl Commands {
                         command: agent_task::AgentTaskFanoutCommand::CookBatch(_),
                     })
                     | agent_task::AgentTaskCommand::BatchPrepare(_),
-            }) => agent_task_fanout_local_only_contract(
+            }) => LabCommandContract::local_only(
                 AGENT_TASK_FANOUT_COOK_BATCH_LAB_LABEL,
                 AGENT_TASK_FANOUT_COORDINATOR_CONTROLLER_REASON,
             ),
@@ -267,13 +267,6 @@ impl Commands {
 
         extension_ids.into_iter().collect()
     }
-}
-
-fn agent_task_fanout_local_only_contract(
-    label: &'static str,
-    reason: &'static str,
-) -> LabCommandContract {
-    LabCommandContract::local_only(label, reason)
 }
 
 pub(crate) fn agent_task_provider_requires_cwd_git_checkout(

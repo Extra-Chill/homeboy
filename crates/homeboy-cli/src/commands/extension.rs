@@ -137,6 +137,9 @@ enum ExtensionCommand {
         /// Git ref to check out for URL installs (branch, tag, or commit)
         #[arg(long = "ref")]
         revision: Option<String>,
+        /// Install the extension tree without running its runtime setup
+        #[arg(long)]
+        skip_setup: bool,
     },
     /// Relink an installed symlinked extension to a new local source path
     Relink {
@@ -282,7 +285,8 @@ pub fn run(args: ExtensionArgs) -> CmdResult<ExtensionOutput> {
             source,
             id,
             revision,
-        } => refresh_extension(&source, id.as_deref(), revision.as_deref()),
+            skip_setup,
+        } => refresh_extension(&source, id.as_deref(), revision.as_deref(), skip_setup),
         ExtensionCommand::Relink {
             extension_id,
             source,
@@ -1532,8 +1536,10 @@ fn refresh_extension(
     source: &str,
     id: Option<&str>,
     revision: Option<&str>,
+    skip_setup: bool,
 ) -> CmdResult<ExtensionOutput> {
-    let result = homeboy_core::extension::lifecycle::refresh(source, id, revision)?;
+    let result =
+        homeboy_core::extension::lifecycle::refresh_with_setup(source, id, revision, !skip_setup)?;
     let linked = is_live_extension_link(&result.path.to_string_lossy());
 
     Ok((
@@ -2823,6 +2829,7 @@ mod tests {
                     source: source_arg.into_owned(),
                     id: Some("demo".to_owned()),
                     revision: None,
+                    skip_setup: false,
                 },
             })
             .expect("refresh from nested declared root");
@@ -2875,6 +2882,7 @@ mod tests {
                     source: "demo".to_owned(),
                     id: None,
                     revision: None,
+                    skip_setup: false,
                 },
             })
             .expect("refresh by installed id");

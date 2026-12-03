@@ -134,7 +134,8 @@ fn fuzz_workloads_include_rig_declared_paths() {
         }
     }))
     .expect("parse rig spec");
-    let component = rig_component_for_fuzz(&spec, "package").expect("rig component");
+    let component =
+        homeboy::rig::resolve_workload_component(&spec, "package").expect("rig component");
     let context = FuzzRigContext {
         spec,
         package_root: Some(std::path::PathBuf::from("/tmp/homeboy-rigs/package")),

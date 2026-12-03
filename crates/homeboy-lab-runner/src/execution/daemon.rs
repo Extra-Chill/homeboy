@@ -21,9 +21,7 @@ use homeboy_runner_contract::{
     WORKSPACE_OWNER_LEASE_CAPABILITY,
 };
 
-use super::super::capabilities::{
-    runner_capability_snapshot_for_preflight, validate_runner_capability_preflight,
-};
+use super::super::capabilities::{validate_runner_capability_preflight, RunnerCapabilitySnapshot};
 use super::super::daemon_http_get::daemon_get;
 use super::super::evidence::{local_job_run_id, runner_exec_run_label};
 use super::super::evidence::{mirror_daemon_evidence, terminalize_mirrored_daemon_job};
@@ -1900,7 +1898,7 @@ pub(super) fn preflight_runner_capability_plan(
     // merely the runner's persisted configuration.
     let mut effective_runner = runner.clone();
     effective_runner.env = effective_capability_preflight_env(&runner.env, request_env);
-    let capabilities = runner_capability_snapshot_for_preflight(&effective_runner, preflight)?;
+    let capabilities = RunnerCapabilitySnapshot::from_runner_probe(&effective_runner, preflight)?;
     validate_runner_capability_preflight(&runner.id, preflight, &capabilities, request_env)
 }
 

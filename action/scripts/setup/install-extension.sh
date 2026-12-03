@@ -2,32 +2,23 @@
 
 set -euo pipefail
 
-EXTENSION_INPUT="${EXTENSION_INPUT:-}"
+# shellcheck source=/dev/null
+source "$(dirname "${BASH_SOURCE[0]}")/requested-extension-ids.sh"
 EXTENSION_REF="${EXTENSION_REF:-}"
-COMPONENT_DIR="${COMPONENT_DIR:-.}"
-
-if [[ "${EXTENSION_INPUT}" == *,* ]]; then
-  echo "::error::Comma-separated extension input is not supported. Declare multiple extensions in homeboy.json instead."
-  exit 1
-fi
+validate_extension_input
 
 # ── Cached install reuse (Extra-Chill/homeboy#18462) ──
 #
-# `Cache Homeboy` restores the extension store, and refreshing it costs a
-# monorepo clone plus the extension's setup (composer/npm for WordPress) on
-# every job. When the caller pins an immutable `extension-ref`, a restored tree
+# The Homeboy cache restores the extension store. Refreshing it costs a
+# monorepo clone and discards installed dependencies (composer/npm for WordPress).
+# When the caller pins an immutable `extension-ref`, a restored tree
 # installed from the same source at the same ref is already the requested
 # release, so it is reused instead.
 #
-# Homeboy records the source URL, requested ref and resolved revision inside
-# the extension dir (`.source-url`, `.source-requested-ref`,
-# `.source-revision`), but writes them before running the extension's setup, so
-# they alone do not prove setup finished. After `homeboy extension refresh`
-# succeeds at a pinned ref this script writes a marker next to the extension dir
-# (`extensions/.<id>.homeboy-action-install`) recording the normalized source,
-# the requested ref and the resolved commit (read from Homeboy's
-# `.source-revision`). Homeboy deletes the tree when setup fails, so the marker
-# exists only for a fully set-up install.
+# The marker (`extensions/.<id>.homeboy-action-install`) records the
+# normalized source, requested ref and resolved commit of a materialized
+# tree. It does not attest runtime setup: that always runs after PHP/Node
+# provisioning, even when the tree is reused.
 #
 # A cached install is reused only when all of these hold:
 #   - the requested ref is immutable:
@@ -184,13 +175,15 @@ cached_install_reusable() {
 }
 
 # Refresh one extension through core. `homeboy extension refresh` owns the
-# replace-or-install sequence: the Cache Homeboy restore can leave an older
+# replace-or-install sequence: a Homeboy cache restore can leave an older
 # tree in place, and core swaps it for the requested source/ref
-# transactionally (a failed replacement keeps the previous install live) and
-# runs the extension's setup.
+# transactionally (a failed replacement keeps the previous install live).
 refresh_extension() {
   local extension_id="$1"
   local args=(extension refresh "${EXTENSION_SOURCE}" --id "${extension_id}")
+  if [ "${#refresh_setup_flags[@]}" -eq 0 ]; then
+    echo "::warning::This Homeboy CLI cannot defer setup during a fresh extension install. Upgrade to a CLI with extension refresh --skip-setup."
+  fi
 
   # The reuse marker only ever describes a tree this script installed and has
   # not since replaced.
@@ -200,7 +193,7 @@ refresh_extension() {
     args+=(--ref "${EXTENSION_REF}")
   fi
 
-  homeboy "${args[@]}"
+  homeboy "${args[@]}" "${refresh_setup_flags[@]}"
 
   # Only a pinned ref can be reused, so only it is recorded. Bookkeeping only:
   # a marker that cannot be written just means the next run refreshes.
@@ -220,31 +213,18 @@ provision_extension() {
 
   if reused_commit="$(cached_install_reusable "${extension_id}" 2>/dev/null)"; then
     echo "Reusing cached extension '${extension_id}' from $(normalize_source "${EXTENSION_SOURCE}") at ${EXTENSION_REF} (commit ${reused_commit}); skipping reinstall."
-    # Refresh also runs the extension's setup, which provisions runtime state
-    # outside the cached tree (e.g. WordPress installs WP Codebox under
-    # ~/.cache and exports HOMEBOY_WP_CODEBOX_BIN to GITHUB_ENV). Reuse skips
-    # the download, never the provisioning: a cache hit must leave the job in
-    # the same state as a fresh install (Extra-Chill/homeboy#18488).
-    homeboy extension setup "${extension_id}"
     return 0
   fi
 
   refresh_extension "${extension_id}"
 }
 
-# Extension ids this invocation provisions: the explicit override, else every
-# extension homeboy.json declares (EXTENSION_ID when there is no homeboy.json).
-requested_extension_ids() {
-  local config_file="${COMPONENT_DIR}/homeboy.json"
-
-  if [ -n "${EXTENSION_INPUT}" ]; then
-    printf '%s\n' "${EXTENSION_INPUT}"
-  elif [ -f "${config_file}" ]; then
-    jq -r '.extensions // {} | keys[]' "${config_file}" 2>/dev/null || true
-  else
-    printf '%s\n' "${EXTENSION_ID:-}"
-  fi
-}
+# Older pinned binaries still support refresh, but cannot defer its setup
+# on a cold install. The post-toolchain setup step still runs for them.
+refresh_setup_flags=()
+if [[ "$(homeboy extension refresh --help 2>/dev/null || true)" == *--skip-setup* ]]; then
+  refresh_setup_flags=(--skip-setup)
+fi
 
 # The extensions moved into extensions/ of Extra-Chill/homeboy
 # (Extra-Chill/homeboy#16783). The old repository is frozen but still serves
@@ -261,7 +241,7 @@ install_requested_extensions() {
   echo "Installing extensions from ${EXTENSION_SOURCE}${EXTENSION_REF:+ at ${EXTENSION_REF}}..."
   while IFS= read -r extension_id; do
     provision_extension "${extension_id}"
-  done < <(requested_extension_ids)
+  done <<< "${ids}"
   echo "Extensions installed successfully"
 }
 
@@ -271,6 +251,7 @@ is_monorepo_extension_source() {
   [ "${source}" = "${MONOREPO_EXTENSION_SOURCE}" ]
 }
 
+ids="$(requested_extension_ids)"
 if is_monorepo_extension_source "${EXTENSION_SOURCE}"; then
   # errexit is ignored inside an `if` condition, so run the attempt as a plain
   # subshell with errexit on and read its status afterwards.

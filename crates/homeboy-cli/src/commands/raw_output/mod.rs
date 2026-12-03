@@ -22,6 +22,7 @@ pub(crate) enum RawHandler {
     Review(review::ReviewArgs),
     Trace(trace::TraceArgs),
     Runs(runs::RunsMarkdown),
+    RunsArtifactShow(runs::RunsArtifactShowArgs),
     ComponentChanged(component::ComponentChanged),
     Runner(runner::PlainTextRunner),
     Ssh(ssh::SshArgs),
@@ -36,17 +37,19 @@ impl RawHandler {
             | Self::Review(_)
             | Self::Trace(_)
             | Self::Runs(_) => CommandRawOutputMode::Markdown,
-            Self::ComponentChanged(_) | Self::Runner(_) | Self::Ssh(_) => {
-                CommandRawOutputMode::PlainText
-            }
+            Self::RunsArtifactShow(_)
+            | Self::ComponentChanged(_)
+            | Self::Runner(_)
+            | Self::Ssh(_) => CommandRawOutputMode::PlainText,
         }
     }
 
     pub(crate) fn json_family(&self) -> CommandJsonFamily {
         match self {
-            Self::SelfDocs(_) | Self::ReleaseChangelog(_) | Self::Runs(_) => {
-                CommandJsonFamily::Workspace
-            }
+            Self::SelfDocs(_)
+            | Self::ReleaseChangelog(_)
+            | Self::Runs(_)
+            | Self::RunsArtifactShow(_) => CommandJsonFamily::Workspace,
             Self::Review(_) | Self::Trace(_) => CommandJsonFamily::Quality,
             Self::SshInteractive(_)
             | Self::ComponentChanged(_)
@@ -75,6 +78,7 @@ pub(crate) fn run(handler: RawHandler, retain_raw_evidence: bool) -> RawOutcome 
         RawHandler::Review(args) => review::raw_output::run_markdown_with_json(args),
         RawHandler::Trace(args) => trace::run_markdown_with_json_artifact(args),
         RawHandler::Runs(markdown) => raw_stdout_only(runs::run_markdown(markdown)),
+        RawHandler::RunsArtifactShow(args) => raw_stdout_only(runs::artifact_show::run(args)),
         RawHandler::ComponentChanged(changed) => raw_stdout_only(component::run_changed(changed)),
         RawHandler::Runner(plain_text) => plain_text.run(),
         RawHandler::Ssh(args) => ssh_raw(args, retain_raw_evidence),

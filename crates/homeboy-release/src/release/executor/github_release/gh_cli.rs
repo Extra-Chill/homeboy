@@ -1201,7 +1201,7 @@ fn run_bounded_asset_download(
         ))
     })?;
     let started = Instant::now();
-    let mut hasher = content_hash::sha256_hasher();
+    let mut hasher = content_hash::Sha256::default();
     let mut size = 0_u64;
     let mut diagnostics = Vec::new();
     let mut diagnostics_truncated = false;
@@ -2630,7 +2630,7 @@ mod tests {
             .parse::<u32>()
             .expect("numeric descendant pid");
         assert!(
-            !homeboy_core::process::pid_is_running(pid),
+            !homeboy_engine_primitives::command::process_is_running(pid),
             "setsid descendant {pid} survived cleanup"
         );
     }
@@ -2738,7 +2738,7 @@ mod tests {
         for _ in 0..40 {
             if !homeboy_engine_primitives::command::process_group_is_running(leader_pid)
                 .unwrap_or(false)
-                && !homeboy_core::process::pid_is_running(descendant_pid)
+                && !homeboy_engine_primitives::command::process_is_running(descendant_pid)
             {
                 return;
             }

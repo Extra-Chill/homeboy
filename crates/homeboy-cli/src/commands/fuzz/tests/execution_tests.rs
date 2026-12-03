@@ -2163,7 +2163,7 @@ fn persisted_fuzz_evidence_records_the_classified_contract_and_result_totals() {
         contradictory["evidence_contract"]["complete"] = serde_json::json!(true);
         let invalid_observation =
             homeboy::core::observation::ActiveObservation::start_with_stable_id(
-                homeboy::core::observation::NewRunRecord::builder("fuzz")
+                homeboy::core::observation::NewRunRecordBuilder::new("fuzz")
                     .component_id("component-a")
                     .build(),
                 "invalid-evidence-producer",

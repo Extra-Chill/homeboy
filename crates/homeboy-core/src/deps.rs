@@ -222,6 +222,12 @@ const DEPENDENCY_HYDRATION_OUTPUT_LIMIT_BYTES: usize = 64 * 1024;
 // structured-progress watchdog can classify it as stalled.
 const DEPENDENCY_HYDRATION_MIN_NO_PROGRESS_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// Time a hydration spent waiting on another workspace's install of the same
+/// lockfile outputs.
+pub const HYDRATION_CACHE_WAIT_PHASE: &str = "stage.dependency_hydration.cache_wait";
+/// Time a hydration spent running the provider's install command.
+pub const HYDRATION_INSTALL_PHASE: &str = "stage.dependency_hydration.install";
+
 /// Hydrate dependencies through provider-declared reusable-state, install, and
 /// output contracts. Package manifests, command argv, and freshness semantics
 /// remain provider-owned; this function only supervises and records outcomes.
@@ -293,9 +299,7 @@ pub fn hydrate_declared_dependencies_for_component(
 /// `allow_default` only for the walk's own root: installed adapters selected
 /// solely by default do not declare descendant roots. Local provider
 /// declarations remain explicit roots regardless of this flag.
-pub fn dependency_selection_roots(path: &Path, allow_default: bool) -> Result<Vec<PathBuf>> {
-    provider::dependency_selection_roots(path, allow_default)
-}
+pub use provider::dependency_selection_roots;
 
 /// Component resolution preserves the hydration deadline and unavailable-component
 /// behavior without requiring callers to repeat resolution for each package root.
@@ -584,9 +588,15 @@ fn hydrate_declared_dependencies_unlocked(
             .chain(environment.iter().cloned())
             .collect::<Vec<_>>();
         let output_cache = output_cache::OutputCache::for_plan(&plan, &probe_environment);
-        let cache_lease = output_cache
-            .as_ref()
-            .and_then(|cache| cache.lock(|| hydration_deadline_expired(policy, deadline)));
+        // Workspaces sharing a lockfile wait here while one installs, then
+        // restore its outputs; time spent waiting is attributed separately
+        // from installing (#20028).
+        let cache_lease = output_cache.as_ref().and_then(|cache| {
+            let _wait = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+                .into_guard(HYDRATION_CACHE_WAIT_PHASE)
+                .with_blocking_reason("dependency_output_cache");
+            cache.lock(|| hydration_deadline_expired(policy, deadline))
+        });
         if hydration_deadline_expired(policy, deadline) {
             outcomes.push(deadline_hydration_outcome(policy, workspace, package_root));
             break;
@@ -622,6 +632,8 @@ fn hydrate_declared_dependencies_unlocked(
             last_progress_ms_ago: None,
         });
         let mut install_attempts = 0;
+        let mut install_phase = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+            .into_guard(HYDRATION_INSTALL_PHASE);
         let execution = loop {
             install_attempts += 1;
             let execution = run_hydration_command(
@@ -646,6 +658,7 @@ fn hydrate_declared_dependencies_unlocked(
                 break execution;
             }
         };
+        install_phase.complete(execution.exit_code != Some(0));
         if execution.termination != DependencyHydrationTermination::Completed {
             outcomes.push(hydration_outcome(
                 workspace,
@@ -2472,6 +2485,26 @@ esac
     /// outputs instead of reinstalling; a different lockfile installs again.
     #[test]
     fn fresh_workspace_with_installed_lockfile_restores_outputs_without_reinstalling() {
+        let timing_dir = tempfile::tempdir().unwrap();
+        let timing_store = crate::observation::ObservationStore::open_initialized_at(
+            timing_dir.path().join("timing.db"),
+        )
+        .unwrap();
+        let timing_run = timing_store
+            .start_run(crate::observation::NewRunRecordBuilder::new("test").build())
+            .unwrap();
+        let _timing = crate::observation::phase_context::for_run(&timing_store, &timing_run.id);
+        // Waiting on the shared lockfile cache and installing are separate
+        // phases, so a slow hydration names which one it spent its time in.
+        let phase_count = |id: &str| {
+            timing_store
+                .phase_spans(&timing_run.id)
+                .unwrap()
+                .spans
+                .iter()
+                .filter(|span| span.id == id)
+                .count()
+        };
         crate::test_support::with_isolated_home(|home| {
             write_builtin_dependency_adapters(home.path());
             let bin = tempfile::tempdir().expect("bin dir");
@@ -2521,6 +2554,14 @@ esac
             let (status, reason, link, _workspace) = hydrate("lock-v1");
             assert_eq!(status, DependencyHydrationStatus::Reused);
             assert_eq!(reason, "lockfile_output_cache_hit");
+            assert_eq!(
+                (
+                    phase_count(HYDRATION_CACHE_WAIT_PHASE),
+                    phase_count(HYDRATION_INSTALL_PHASE)
+                ),
+                (2, 1),
+                "both hydrations waited on the cache; only the first installed"
+            );
             assert_eq!(
                 link,
                 Some(PathBuf::from("../dep")),
@@ -3032,7 +3073,7 @@ esac
         )
         .unwrap();
         let timing_run = timing_store
-            .start_run(crate::observation::NewRunRecord::builder("test").build())
+            .start_run(crate::observation::NewRunRecordBuilder::new("test").build())
             .unwrap();
         let _timing = crate::observation::phase_context::for_run(&timing_store, &timing_run.id);
 

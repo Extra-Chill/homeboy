@@ -23,7 +23,7 @@ Options:
   - Determined from the first version target for each component.
 - `--behind-upstream`: deploy only components whose local checkout is behind upstream. Conflicts with `--outdated`.
 - `--check`: check component status without building or deploying. A valid deploy receipt matching the installed remote version is checked first, without downloading a release asset; otherwise the release-asset comparison remains the fallback.
-- Exact-ref deploys install each component's declared extensions at the running Homeboy release before dependency hydration/build, refreshing older installed release pins. Components and project attachments remain the source of monorepo layout knowledge.
+- Exact-ref deploys converge each component's declared extensions to the running Homeboy release before dependency hydration and build. When the Homeboy Action supplies `HOMEBOY_DEPLOY_PROVISIONED_EXTENSION_REF`, already installed extensions with that recorded pin are kept. Missing extensions still come from the running Homeboy release.
 - `--verify`: after deployment, receipt-check exactly the components successfully deployed by this invocation. It does not audit unchanged components. Use `--check` separately for a full project audit.
   - Shows all components for the project with version comparison status.
   - Combines with `--outdated` or component IDs to filter results.

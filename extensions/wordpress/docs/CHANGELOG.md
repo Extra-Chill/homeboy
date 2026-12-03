@@ -2,6 +2,31 @@
 
 All notable changes to the **wordpress** extension will be documented in this file.
 
+## [3.58.18] - 2026-12-03
+
+### Fixed
+- install WP Codebox source from inside its checkout
+
+## [3.58.17] - 2026-12-03
+
+### Fixed
+- tolerate slow WP Codebox version probes and report the real cause
+
+## [3.58.16] - 2026-12-03
+
+### Fixed
+- reject non-object wp_config_defines and other object settings
+
+## [3.58.15] - 2026-12-03
+
+### Fixed
+- pin WP Codebox v0.35.3
+
+## [3.58.14] - 2026-12-03
+
+### Fixed
+- skip dependency reinstalls on unchanged setup
+
 ## [3.58.13] - 2026-12-02
 
 ### Fixed

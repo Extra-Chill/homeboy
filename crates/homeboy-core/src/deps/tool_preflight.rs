@@ -12,6 +12,7 @@
 use super::provider;
 use crate::component;
 use crate::cooperative_control::CooperativeControl;
+use homeboy_engine_primitives::command_path::is_executable_file;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -329,24 +330,6 @@ pub(crate) fn program_is_available(program: &str, cwd: &Path) -> bool {
             std::env::split_paths(&paths).any(|dir| is_executable_file(&dir.join(program)))
         })
         .unwrap_or(false)
-}
-
-fn is_executable_file(path: &Path) -> bool {
-    let Ok(metadata) = std::fs::metadata(path) else {
-        return false;
-    };
-    if !metadata.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        metadata.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
 }
 
 #[cfg(test)]

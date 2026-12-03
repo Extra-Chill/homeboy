@@ -450,6 +450,14 @@ fn hydrate_diagnostic(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn target_url_normalization_removes_credentials_query_and_fragment() {
+        assert_eq!(
+            normalize_target_url("https://token@example.test/build/42?secret=yes#fragment"),
+            "https://example.test/build/42"
+        );
+    }
+
     use super::*;
 
     fn inventory_request() -> ExtensionApiExternalCheckDetailInventoryRequest {
@@ -706,7 +714,7 @@ mod tests {
             .parse::<u32>()
             .unwrap();
         assert!(
-            !crate::process::pid_is_running(descendant_pid),
+            !homeboy_engine_primitives::command::process_is_running(descendant_pid),
             "detached resolver descendant {descendant_pid} survived cleanup"
         );
     }

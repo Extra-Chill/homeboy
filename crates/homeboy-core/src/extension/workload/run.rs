@@ -20,7 +20,7 @@ use crate::extension::invoke::{
     build_scenario_runner, provision_declared_helpers, ScenarioRunnerOptions,
 };
 use crate::observation::{
-    finding_records_from_homeboy_findings, ActiveObservation, NewRunRecord, RunRecord, RunStatus,
+    finding_records_from_homeboy_findings, ActiveObservation, RunRecord, RunStatus,
 };
 
 use super::compare::{WorkloadAdapter, WorkloadComparison};
@@ -242,7 +242,7 @@ pub fn run(request: WorkloadRunRequest<'_>) -> Result<WorkloadRunOutcome> {
     metadata[WORKLOAD_COMPARE_METADATA_KEY] =
         serde_json::to_value(&resolved.config.compare).unwrap_or_default();
     let observation = ActiveObservation::start_with_stable_id(
-        NewRunRecord::builder(kind)
+        crate::observation::NewRunRecordBuilder::new(kind)
             .component_id(&resolved.context.component_id)
             .command(request.command.clone())
             .optional_cwd_path(cwd.as_deref())

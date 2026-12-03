@@ -337,7 +337,7 @@ fn bounded_command_artifact_contents(contents: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::observation::{NewRunRecord, RunStatus};
+    use crate::observation::RunStatus;
     use crate::test_support::with_isolated_home;
 
     #[test]
@@ -399,7 +399,7 @@ mod tests {
         with_isolated_home(|_| {
             let run_dir = RunDir::create().expect("run dir");
             let observation = ActiveObservation::start(
-                NewRunRecord::builder("test")
+                crate::observation::NewRunRecordBuilder::new("test")
                     .component_id("fixture")
                     .command("homeboy test fixture")
                     .metadata(serde_json::json!({

@@ -7,7 +7,7 @@ use super::parsing::{
     TraceAssertion, TraceAssertionStatus, TraceResults, TraceStatus,
     TraceTemporalAssertionDefinition,
 };
-use super::spans::{event_matches_key, reporting_timeline};
+use crate::observation::timeline::{event_matches_key, reporting_timeline};
 
 pub(crate) fn apply_temporal_assertions(results: &mut TraceResults) -> bool {
     if results.temporal_assertions.is_empty() {

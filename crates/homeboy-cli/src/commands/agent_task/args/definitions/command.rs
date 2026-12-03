@@ -149,7 +149,7 @@ pub enum AgentTaskCommand {
         after_help = "Quick start:\n  homeboy agent-task cook --repo REPO --task-url URL --prompt @task.md --verify 'homeboy review test homeboy'\n\nProve the issue: add --repro 'COMMAND' (or --repro-file PATH) that fails on the base and passes once the issue is fixed. Cook runs it on the base before the provider starts and stops with `repro_passes_on_base` if it already passes; the review evidence records `repro: verified`, `repro: failed_on_candidate`, or `repro: none`. Without a repro, --preview and the start summary warn that the gates do not prove the issue.\n\nBackend selection: pass --backend explicitly, configure agent_task.default_backend, or use --preview to see the ready backend routes. Preview adds --backend to its replay command only when exactly one ready route is eligible; multiple ready routes require an explicit choice.\n\nNo default configured (agent_task.default_backend unset, e.g. a fresh or reset agent_task: {}): run `homeboy agent-task providers --set-default` to live-probe every declared backend and write a working default_backend/rotation from what actually authenticates here.\n\nInspect inferred inputs without side effects:\n  homeboy agent-task cook --repo REPO --task-url URL --prompt @task.md --verify 'homeboy review test homeboy' --preview\n\nUse --help-full for the complete advanced option reference."
     )]
     Cook(Box<AgentTaskCookArgs>),
-    /// Attach candidate-bound review findings to an existing Cook.
+    /// Save review findings and queue their continuation on an existing Cook.
     CookFeedback(CookFeedbackArgs),
     /// Land a batch of published Cook PRs, with bounded flake retries and repair feedback.
     BatchLand(super::super::super::landing::BatchLandArgs),
@@ -305,7 +305,7 @@ pub struct AcceptArgs {
 pub struct CookFeedbackArgs {
     /// Durable Cook ID receiving the review.
     pub cook_id: String,
-    /// Reviewed commit, artifact, or other durable candidate identity (defaults to the Cook's unique selected candidate).
+    /// Reviewed commit, artifact, or other durable identity (defaults to the published head, selected candidate, or live attempt).
     #[arg(long, value_name = "IDENTITY")]
     pub candidate: Option<String>,
     /// Inline Markdown feedback.

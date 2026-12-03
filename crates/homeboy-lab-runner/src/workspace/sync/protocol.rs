@@ -369,9 +369,18 @@ pub(super) fn materialization_commit_controlled(
             // share these siblings: require a lease only for job-owned roots.
             if root.source_evidence.is_none() {
                 let previous: RunnerWorkspaceMetadata = json(
-                    &fs::read(workspace_metadata_path(&root.summary.remote_path)).materialization(
+                    &fs::read(
+                        homeboy_lab_contract::lab::handoff::runner_workspace_metadata_path(
+                            &root.summary.remote_path,
+                        ),
+                    )
+                    .materialization(
                         "read",
-                        Path::new(&workspace_metadata_path(&root.summary.remote_path)),
+                        Path::new(
+                            &homeboy_lab_contract::lab::handoff::runner_workspace_metadata_path(
+                                &root.summary.remote_path,
+                            ),
+                        ),
                         "runner",
                     )?,
                 )?;
@@ -412,7 +421,7 @@ pub(super) fn materialization_commit_controlled(
             "stage.lab.source_materialization.record_writes",
             || -> Result<()> {
                 let metadata_path =
-                    PathBuf::from(workspace_metadata_path(&root.summary.remote_path));
+                    PathBuf::from(homeboy_lab_contract::lab::handoff::runner_workspace_metadata_path(&root.summary.remote_path));
                 fs::create_dir_all(
                     metadata_path
                         .parent()

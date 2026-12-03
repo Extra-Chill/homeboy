@@ -107,8 +107,8 @@ fn attach_recovery(runner_id: &str, homeboy_path: &str, entry: &mut RunnerServic
     // The in-place restart re-adopts running jobs.
     entry.recovery_commands = vec![format!(
         "homeboy runner refresh-homeboy {} --select {}",
-        shell_arg(runner_id),
-        shell_arg(homeboy_path)
+        homeboy_core::error::posix_quote_arg(runner_id),
+        homeboy_core::error::posix_quote_arg(homeboy_path)
     )];
 }
 
@@ -134,10 +134,6 @@ pub(crate) fn host_service_pending_restart(
             )),
         })
         .collect()
-}
-
-fn shell_arg(value: &str) -> String {
-    homeboy_core::error::posix_quote_arg(value)
 }
 
 /// A dormant unit can be normal before a refresh, but afterwards we need

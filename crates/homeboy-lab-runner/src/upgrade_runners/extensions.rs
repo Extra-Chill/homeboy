@@ -5,6 +5,7 @@ use crate::extension_materialization::runner_extension_git_install_command;
 use crate::Runner;
 use crate::RunnerExecOptions;
 use homeboy_core::Result;
+use homeboy_engine_primitives::text::short_sha;
 use homeboy_upgrade::upgrade::ExtensionUpgradeEntry;
 use homeboy_upgrade::upgrade::RunnerExtensionSyncEntry;
 
@@ -146,7 +147,7 @@ fn synced_entry(
         } else {
             "synced"
         },
-        source_revision.chars().take(7).collect::<String>()
+        short_sha(&source_revision)
     );
     RunnerExtensionSyncEntry {
         extension_id: extension.extension_id.clone(),

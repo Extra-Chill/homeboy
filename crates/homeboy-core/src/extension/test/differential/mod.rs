@@ -64,6 +64,7 @@ mod render;
 #[cfg(test)]
 mod tests;
 
+use homeboy_engine_primitives::text::short_sha;
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -293,12 +294,6 @@ impl BaselineEvidence {
     pub fn normalized(mut self) -> Self {
         self.measurement = self.measurement.normalized();
         self
-    }
-
-    /// Sliced by character, not byte, so a non-hex identifier cannot panic on a
-    /// UTF-8 boundary.
-    fn short_revision(&self) -> String {
-        self.revision.chars().take(9).collect()
     }
 }
 
@@ -722,7 +717,7 @@ fn decide(
                 format!(
                     "neither the candidate nor the baseline produced comparable counts (baseline \
                      at {} exited {}); nothing is known about this run",
-                    evidence.short_revision(),
+                    short_sha(&evidence.revision),
                     evidence.measurement.exit_code
                 ),
             );
@@ -731,7 +726,7 @@ fn decide(
             DifferentialVerdict::BaselineRed,
             format!(
                 "the baseline at {} exited {} before comparable counts were available",
-                evidence.short_revision(),
+                short_sha(&evidence.revision),
                 evidence.measurement.exit_code
             ),
         );

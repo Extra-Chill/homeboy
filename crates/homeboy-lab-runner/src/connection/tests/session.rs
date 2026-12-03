@@ -1336,7 +1336,9 @@ fn direct_ssh_tunnel_process_isolated_from_cook_command_cleanup() {
         assert_eq!(libc::getpgid(pid), pid);
         assert_ne!(libc::getpgid(0), pid);
     }
-    assert!(homeboy_core::process::pid_is_running(tunnel.id()));
+    assert!(homeboy_engine_primitives::command::process_is_running(
+        tunnel.id()
+    ));
 
     super::terminate_pid(tunnel.id());
     let _ = tunnel.wait();

@@ -18,6 +18,7 @@
 //! the reason it never got a run record.
 
 use homeboy_engine_primitives::identifier::{slugify, SlugStyle};
+use homeboy_engine_primitives::text::short_sha;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -186,7 +187,9 @@ fn cook_batch(mut args: AgentTaskFanoutCookBatchArgs, placement: Placement) -> C
             )
         })?;
     let mut gates = visible.into();
+    repro.apply_to(&mut gates);
     super::run::preflight_resolved_cook_gates(&mut gates, Path::new(&workspace))?;
+    args.cook.gates.gate_extension_inputs = gates.gate_environment.extension_inputs;
     let definition = compile(&args, placement, bundle_runner.as_deref())?;
     super::super::workflow::validate(&definition)?;
     let instance = definition.instance_id(&BTreeMap::new(), args.fanout_id.as_deref());
@@ -532,7 +535,9 @@ fn prepare_workspace_bundle(runner: &str, repository: &Path, base_sha: &str) -> 
         Ok(staging) => staging,
         Err(error) => return bundle_failure(runner, base_sha, error.to_string()),
     };
-    let checkout: PathBuf = staging.path().join(format!("base-{}", &base_sha[..12]));
+    let checkout: PathBuf = staging
+        .path()
+        .join(format!("base-{}", short_sha(&base_sha)));
     let checkout_arg = checkout.display().to_string();
     if let Err(error) = homeboy_core::git::run_git_trimmed(
         repository,
@@ -732,7 +737,7 @@ pub(crate) fn batch_status_view(view: &Value) -> Value {
         "children": children,
         "workflow_command": format!("homeboy workflow status {instance}"),
     });
-    if cook["items"].as_array().map_or(true, Vec::is_empty) {
+    if cook["items"].as_array().is_none_or(Vec::is_empty) {
         rollup["children_reason"] = json!(if terminal {
             format!("the batch ended before it declared its children: {batch_reason}")
         } else {

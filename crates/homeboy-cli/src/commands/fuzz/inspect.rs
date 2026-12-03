@@ -537,7 +537,7 @@ mod tests {
                     serde_json::json!(homeboy::fuzz::FuzzEvidenceContract::satisfied())
                 });
         }
-        NewRunRecord::builder(kind)
+        homeboy::core::observation::NewRunRecordBuilder::new(kind)
             .component_id("homeboy")
             .command(format!("homeboy {kind} homeboy"))
             .cwd_path(std::path::Path::new("/tmp/homeboy-fixture"))

@@ -647,7 +647,7 @@ fn lab_structured_output_never_dirties_the_synced_checkout() {
     let checkout = "/srv/runner/workspaces/homeboy-core";
     for input in [checkout, "/srv/runner/workspaces/homeboy-core/"] {
         assert_eq!(
-            remote_lab_artifact_dir(input),
+            homeboy_lab_contract::lab_workspace_artifact_dir(input),
             "/srv/runner/workspaces/homeboy-core-homeboy-artifacts"
         );
     }

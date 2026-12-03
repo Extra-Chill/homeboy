@@ -13,9 +13,7 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::Value;
 
-use super::run_owner::{
-    live_run_owner_pid, run_owner_liveness, OwnerLiveness, RunOwner, RunOwnerRole,
-};
+use super::run_owner::{live_run_owner_pid, RunOwnerRole};
 use super::{AgentTaskRunRecord, CookRunState};
 
 pub const COOK_LIVE_PHASE_SCHEMA: &str = "homeboy/cook-live-phase/v1";
@@ -147,14 +145,12 @@ pub fn cook_live_phase_at(
         .filter_map(|progress| text(progress, "updated_at"))
         .max_by_key(|at| parse(at));
     let last_progress = text(source, "detail");
-    let owner_pid = continuation_owner
-        .or_else(|| {
-            record
-                .run_owner(RunOwnerRole::Promotion)
-                .map(|owner| owner.process.pid)
-        })
-        .or_else(|| record.owner_pid());
-    let owner_live = owner_pid.is_some_and(process_live);
+    let owner = record
+        .run_owner(RunOwnerRole::Promotion)
+        .or_else(|| record.run_owner(RunOwnerRole::Runner));
+    let owner_pid = continuation_owner.or_else(|| owner.and_then(super::StoredRunOwner::pid));
+    let owner_live = continuation_owner.is_some()
+        || owner.is_some_and(|owner| owner.liveness() == super::run_owner::OwnerLiveness::Live);
     let phase_elapsed_seconds = seconds_since(phase_started_at.as_deref(), now);
     let summary = live_phase_summary(
         &phase,
@@ -272,10 +268,6 @@ fn continuation_owner_pid(record: &AgentTaskRunRecord) -> Option<u32> {
         .and_then(|work| work.owner_pid())
 }
 
-fn process_live(pid: u32) -> bool {
-    run_owner_liveness(&RunOwner::process(pid)) == OwnerLiveness::Live
-}
-
 fn live_phase_summary(
     phase: &str,
     gate: Option<&str>,
@@ -334,11 +326,14 @@ pub fn fence_stalled_cook_continuation_in_store(
         return Ok(None);
     };
     let owners = [
-        stall.live_phase.owner_pid,
+        stall
+            .live_phase
+            .owner_pid
+            .filter(|_| stall.live_phase.owner_live),
         live_run_owner_pid(&record, RunOwnerRole::Promotion),
     ];
     for pid in owners.into_iter().flatten() {
-        if pid == std::process::id() || !process_live(pid) {
+        if pid == std::process::id() {
             continue;
         }
         let termination = homeboy_core::process::terminate_process_tree(

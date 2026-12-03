@@ -254,7 +254,7 @@ mod tests {
     fn persist_fuzz_run_evidence_records_findings_and_finishes_the_observation() {
         homeboy_core::test_support::with_isolated_home(|home| {
             let observation = ActiveObservation::start_with_stable_id(
-                homeboy_core::observation::NewRunRecord::builder("fuzz")
+                homeboy_core::observation::NewRunRecordBuilder::new("fuzz")
                     .component_id("component-a")
                     .metadata(serde_json::json!({ "source": "homeboy fuzz run" }))
                     .build(),

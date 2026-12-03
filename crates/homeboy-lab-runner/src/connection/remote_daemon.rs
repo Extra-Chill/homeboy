@@ -621,7 +621,7 @@ mod proxy_forward_tests {
         ]);
         let mut child = spawn_tunnel_process(&mut command).expect("spawn child");
         let pid = child.id();
-        assert!(homeboy_core::process::pid_is_running(pid));
+        assert!(homeboy_engine_primitives::command::process_is_running(pid));
 
         let descendant_pid = (0..20)
             .find_map(|_| {
@@ -635,8 +635,10 @@ mod proxy_forward_tests {
 
         contain_tunnel_child(&mut child);
 
-        assert!(!homeboy_core::process::pid_is_running(pid));
-        assert!(!homeboy_core::process::pid_is_running(descendant_pid));
+        assert!(!homeboy_engine_primitives::command::process_is_running(pid));
+        assert!(!homeboy_engine_primitives::command::process_is_running(
+            descendant_pid
+        ));
     }
 }
 
@@ -684,7 +686,7 @@ fn temporary_tunnel_exits_when_owner_pipe_closes() {
         let mut child = tunnel.child.take().unwrap();
         let pipe = child.stdin.take();
         assert!(child.try_wait().unwrap().is_none());
-        assert!(homeboy_core::process::pid_is_running(pid));
+        assert!(homeboy_engine_primitives::command::process_is_running(pid));
         drop(pipe); // Same EOF the kernel delivers when the controller dies.
         let deadline = Instant::now() + Duration::from_secs(3);
         while child.try_wait().unwrap().is_none() && Instant::now() < deadline {
@@ -694,7 +696,7 @@ fn temporary_tunnel_exits_when_owner_pipe_closes() {
         let _ = child.kill();
         let _ = child.wait();
         assert!(exited, "owner-bound tunnel survived EOF");
-        assert!(!homeboy_core::process::pid_is_running(pid));
+        assert!(!homeboy_engine_primitives::command::process_is_running(pid));
     });
 }
 
@@ -925,7 +927,7 @@ pub(super) fn remote_daemon_recovery_freshness_from_status(
     // probe just paid for (#10302).
     let repair_step = if proven_dead || leaseless_reconciliation_available || recoverable_fresh_idle
     {
-        Some(daemon_repair::action_step(
+        Some(homeboy_core::daemon::DaemonRepairStep::executable(
             daemon_repair::RUNNER_CONNECT,
             daemon_repair::connect_action(runner_id),
         ))
@@ -2336,7 +2338,7 @@ pub(super) fn persist_ensure_running_failure_evidence_in(
     let file = tempfile::NamedTempFile::new().map_err(homeboy_core::Error::from)?;
     serde_json::to_writer(file.as_file(), &evidence)?;
     let run = store.start_run(
-        homeboy_core::observation::NewRunRecord::builder("runner_connect_failure")
+        homeboy_core::observation::NewRunRecordBuilder::new("runner_connect_failure")
             .metadata(json!({
                 "runner_id": runner_id,
                 "controller_id": crate::connection::controller_id(),

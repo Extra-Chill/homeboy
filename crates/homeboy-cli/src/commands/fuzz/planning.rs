@@ -836,7 +836,7 @@ pub(super) fn plan_inventory_selection(
             target_selected = true;
             selected_target_ids.insert(target.id.clone());
             if let Some(family) = family {
-                selected_families.insert(operation_family_name(family).to_string());
+                selected_families.insert(family.as_str().to_string());
                 if matches!(
                     family,
                     FuzzOperationFamily::Create
@@ -857,7 +857,7 @@ pub(super) fn plan_inventory_selection(
                 "target_id": target.id,
                 "operation_id": operation.id,
                 "operation_kind": operation.kind,
-                "operation_family": family.map(operation_family_name),
+                "operation_family": family.map(FuzzOperationFamily::as_str),
             }));
         }
 
@@ -1242,7 +1242,7 @@ fn operation_skip_reason(
         && !workload_operations.contains(&operation.id)
         && !workload_operations.contains(&operation.kind)
         && !family
-            .map(operation_family_name)
+            .map(FuzzOperationFamily::as_str)
             .is_some_and(|name| workload_operations.contains(name))
     {
         return Some("unsupported");
@@ -1305,7 +1305,7 @@ fn operation_matches_filters(
     filters.contains(&normalize_operation_filter(&operation.id))
         || filters.contains(&normalize_operation_filter(&operation.kind))
         || family
-            .map(operation_family_name)
+            .map(FuzzOperationFamily::as_str)
             .is_some_and(|name| filters.contains(name))
 }
 
@@ -1326,21 +1326,4 @@ fn inventory_surface_safety(inventory: &FuzzTargetInventory) -> BTreeMap<String,
 
 fn normalize_operation_filter(value: &str) -> String {
     value.trim().to_ascii_lowercase().replace(['-', ' '], "_")
-}
-
-fn operation_family_name(family: FuzzOperationFamily) -> &'static str {
-    match family {
-        FuzzOperationFamily::Read => "read",
-        FuzzOperationFamily::Create => "create",
-        FuzzOperationFamily::Update => "update",
-        FuzzOperationFamily::Delete => "delete",
-        FuzzOperationFamily::List => "list",
-        FuzzOperationFamily::Search => "search",
-        FuzzOperationFamily::Navigate => "navigate",
-        FuzzOperationFamily::Render => "render",
-        FuzzOperationFamily::Query => "query",
-        FuzzOperationFamily::Load => "load",
-        FuzzOperationFamily::Submit => "submit",
-        FuzzOperationFamily::PerformanceProbe => "performance_probe",
-    }
 }

@@ -2452,6 +2452,7 @@ fn schedule_terminal_cook_continuation_with(
 
 pub(crate) fn register_execution_orchestration() {
     crate::agents::agent_task_service::register_execution_step_hooks();
+    crate::agents::agent_task_service::register_cook_feedback_work();
     crate::agents::agent_task_service::register_execution_step_runner_target(Arc::new(
         homeboy::runner::lab_runner_wait_target,
     ));
@@ -4855,7 +4856,7 @@ fn placement_outcome_target<'a>(
 mod local_detach;
 mod rig_source;
 use rig_source::*;
-fn is_runs_list_runner_option(args: &[String]) -> bool {
+pub(crate) fn is_runs_list_runner_option(args: &[String]) -> bool {
     let Some(runs_index) = args.iter().position(|arg| arg == "runs") else {
         return false;
     };

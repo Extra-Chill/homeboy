@@ -177,7 +177,6 @@ decisional cook_repro_base
 decisional cook_retry_placement
 decisional cook_retry_policy
 decisional cook_retry_recipe_recovery
-decisional cook_runtime_admission
 decisional cook_timeout_overrides
 decisional cook_workspace_base
 decisional cook_workspace_base_snapshot
@@ -220,7 +219,6 @@ decisional iterations
 decisional job_id
 decisional kind
 decisional lab
-decisional lab_admission_reservation
 decisional lab_admission_wait
 decisional lab_pre_execution_circuit
 decisional lab_priority
@@ -276,7 +274,6 @@ decisional reclaimed_stale_running
 decisional reconciliation
 decisional recovered_controller_disconnect
 decisional recovery_review_form
-decisional recovery_step_job
 decisional recovery_step_terminal
 decisional remote_plan_path
 decisional remote_run_id

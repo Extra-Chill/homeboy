@@ -385,7 +385,7 @@ fn durable_transaction_reuses_snapshot_until_another_writer_commits() {
     first
         .append_event(job.id, JobEventKind::Stdout, Some("one".to_string()), None)
         .expect("first writer appends");
-    let committed = JobStore::store_generation_at_path(&path)
+    let committed = crate::api_jobs::sql_store::store_generation_at_path(&path)
         .expect("generation reads")
         .expect("store is migrated");
     let synced = |store: &JobStore| {
@@ -404,7 +404,7 @@ fn durable_transaction_reuses_snapshot_until_another_writer_commits() {
         .append_event(job.id, JobEventKind::Stdout, Some("two".to_string()), None)
         .expect("second writer reloads the first writer's job and appends");
     assert_ne!(
-        JobStore::store_generation_at_path(&path).expect("generation reads"),
+        crate::api_jobs::sql_store::store_generation_at_path(&path).expect("generation reads"),
         Some(committed),
         "every commit advances the store generation"
     );

@@ -1052,7 +1052,13 @@ fn admit_cook_spine(
             .as_ref()
             .filter(|dispatcher| dispatcher.placement_decision().is_none())
         {
-            if let Err(error) = dispatcher.prepare_for_cook() {
+            if let Err(error) = super::cook_preacceptance::prepare_through_admission(
+                lifecycle_store,
+                durable_observer,
+                &options.identity.cook_id,
+                &options.identity.initial_run_id,
+                dispatcher.as_ref(),
+            ) {
                 lifecycle_store.record_pre_execution_failure(
                     &options.identity.initial_run_id,
                     &options.identity.initial_plan,

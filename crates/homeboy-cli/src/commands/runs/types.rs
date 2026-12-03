@@ -736,6 +736,8 @@ pub(super) enum RunsArtifactCommand {
     Attach(RunsArtifactAttachArgs),
     /// Copy a recorded file artifact to a local path
     Get(RunsArtifactGetArgs),
+    /// Print a bounded excerpt of a recorded text artifact without downloading a file
+    Show(RunsArtifactShowArgs),
     /// Retrieve one artifact using the bounded opaque handle emitted by `runs evidence`.
     GetHandle(RunsArtifactGetHandleArgs),
     /// Serve a recorded directory artifact with a local static preview URL
@@ -785,7 +787,7 @@ pub struct RunsArtifactGetArgs {
     /// Pull the artifact from a connected execution runner daemon
     #[arg(long)]
     pub runner: Option<String>,
-    /// Destination file path. Defaults to the artifact name.
+    /// Destination file path. Defaults to Homeboy's download cache.
     #[arg(
         long = "to",
         short = 'o',
@@ -803,10 +805,22 @@ pub struct RunsArtifactGetArgs {
 }
 
 #[derive(Args, Clone)]
+pub struct RunsArtifactShowArgs {
+    pub run_id: String,
+    pub artifact_id: String,
+    /// Print the last N lines (default 40, maximum 200).
+    #[arg(long, conflicts_with = "grep")]
+    pub tail: Option<usize>,
+    /// Print up to 200 lines containing this literal case-sensitive pattern.
+    #[arg(long, value_name = "PATTERN")]
+    pub grep: Option<String>,
+}
+
+#[derive(Args, Clone)]
 pub struct RunsArtifactGetHandleArgs {
     /// Stable bounded opaque artifact handle emitted by `runs evidence`.
     pub handle: String,
-    /// Destination file path. Defaults to the recorded artifact filename.
+    /// Destination file path. Defaults to Homeboy's download cache.
     #[arg(
         long = "to",
         short = 'o',

@@ -4,6 +4,88 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.519.18] - 2026-12-03
+
+### Fixed
+- record how a killed step child ended instead of 'exit status unknown'
+- reject gate-environment feature skew at admission and converge lagging runners
+- name the orphaned task worktree path in the admission error
+
+## [0.519.17] - 2026-12-03
+
+### Changed
+- consolidate bounded I/O and shared helpers
+
+## [0.519.16] - 2026-12-03
+
+### Changed
+- consolidate Git common-dir, repo paths, and SHA display
+
+### Fixed
+- project --extension extensions into isolated Cook gates
+
+## [0.519.15] - 2026-12-03
+
+### Fixed
+- reject a blank prompt from any source before dispatch
+- name the failed gate's reason per attempt and the generated-path contract on dirty trees
+- surface dependency setup failures and keep artifact downloads out of cwd
+- queue Cook feedback without waiting for recovery
+- explain why Cook regating is refused
+- migrate legacy Cook continuation schedulers
+
+## [0.519.14] - 2026-12-03
+
+### Changed
+- remove redundant forwarding functions
+
+## [0.519.13] - 2026-12-03
+
+### Fixed
+- unify PID liveness checks
+
+## [0.519.12] - 2026-12-03
+
+### Changed
+- unify owner liveness and remove locked write twins
+
+### Fixed
+- treat runner capacity_reached as retryable admission, not invalid input
+
+## [0.519.11] - 2026-12-03
+
+### Changed
+- consolidate lifecycle record annotations
+
+## [0.519.10] - 2026-12-03
+
+### Fixed
+- run extension setup after toolchain provisioning
+
+## [0.519.9] - 2026-12-03
+
+### Fixed
+- bound automatic-retention workflow output
+
+## [0.519.8] - 2026-12-03
+
+### Changed
+- store slice 3 daemon custody in typed run owners
+
+## [0.519.7] - 2026-12-03
+
+### Fixed
+- share package cache keys across exact-ref source modes
+- stabilize manual preflight, Lab prune, and baseline tests
+
+## [0.519.6] - 2026-12-03
+
+### Fixed
+- a cancel during promotion ends it without re-gating or publishing
+- resume automatic repo-artifact retention across passes
+- use the core Git API in the pre-apply Cook recovery test
+- gate recovered Cook candidates before requiring a title
+
 ## [0.519.5] - 2026-12-02
 
 ### Fixed

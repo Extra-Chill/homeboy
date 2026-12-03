@@ -5,6 +5,7 @@
 //! tag or publication. A non-zero exit fails the release with the gate id and
 //! the tail of its output, exactly the way a failing test does.
 
+use homeboy_core::paths::{normalize_repo_path, RepoPathPolicy};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -176,10 +177,13 @@ fn select_gate_artifact<'a>(
         .as_deref()
         .filter(|path| !path.trim().is_empty())
     {
-        let normalized = normalize_path(path);
+        let normalized = normalize_repo_path(path, RepoPathPolicy::StripRoot);
         return artifacts
             .iter()
-            .find(|artifact| normalize_path(&artifact.path) == normalized)
+            .find(|artifact| {
+                normalized.is_some()
+                    && normalize_repo_path(&artifact.path, RepoPathPolicy::StripRoot) == normalized
+            })
             .ok_or_else(|| {
                 gate_artifact_selection_error(gate, artifacts, &format!("path '{path}'"))
             });
@@ -192,7 +196,13 @@ fn select_gate_artifact<'a>(
     {
         let matches: Vec<&ReleaseArtifact> = artifacts
             .iter()
-            .filter(|artifact| artifact_file_name(&artifact.path).contains(profile))
+            .filter(|artifact| {
+                normalize_repo_path(&artifact.path, RepoPathPolicy::StripRoot).is_some_and(|path| {
+                    path.rsplit('/')
+                        .next()
+                        .is_some_and(|name| name.contains(profile))
+                })
+            })
             .collect();
         return match matches.as_slice() {
             [artifact] => Ok(artifact),
@@ -282,21 +292,6 @@ fn resolve_relative(component_path: &Path, path: &str) -> PathBuf {
     } else {
         component_path.join(path)
     }
-}
-
-fn normalize_path(path: &str) -> String {
-    path.replace('\\', "/")
-        .trim_start_matches("./")
-        .trim_start_matches('/')
-        .to_string()
-}
-
-fn artifact_file_name(path: &str) -> String {
-    normalize_path(path)
-        .rsplit('/')
-        .next()
-        .unwrap_or_default()
-        .to_string()
 }
 
 /// POSIX shell single-quote the artifact path for `{artifact}` substitution.

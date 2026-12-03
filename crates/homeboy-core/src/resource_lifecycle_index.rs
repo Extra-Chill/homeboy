@@ -50,10 +50,6 @@ pub struct ResourceLifecycleRecord {
 pub struct ResourceLifecycle;
 
 impl ResourceLifecycle {
-    pub fn inspect(record: &ResourceLifecycleRecord) -> ResourceLifecycleInspection {
-        ResourceLifecycleInspection::from_record(record)
-    }
-
     pub fn cleanup_path(
         root: &Path,
         record: &ResourceLifecycleRecord,
@@ -617,7 +613,7 @@ mod tests {
 
     #[test]
     fn inspection_reports_actionable_cleanup_eligible_records() {
-        let inspection = ResourceLifecycle::inspect(&record());
+        let inspection = ResourceLifecycleInspection::from_record(&record());
 
         assert!(inspection.actionable);
         assert!(inspection.cleanup_eligible);

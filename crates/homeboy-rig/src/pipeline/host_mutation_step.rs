@@ -277,9 +277,7 @@ fn apply_symlink(rig: &RigSpec, link_path: &Path, target_path: &Path) -> Result<
 }
 
 #[cfg(unix)]
-fn create_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
-    std::os::unix::fs::symlink(target, link)
-}
+use std::os::unix::fs::symlink as create_symlink;
 
 #[cfg(not(unix))]
 fn create_symlink(_target: &Path, _link: &Path) -> std::io::Result<()> {

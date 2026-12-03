@@ -1,13 +1,13 @@
 {
   "name": "WordPress",
-  "version": "3.58.13",
+  "version": "3.58.18",
   "source_url": "https://github.com/Extra-Chill/homeboy",
   "icon": "w.circle.fill",
   "description": "WordPress project type with WP-CLI integration",
   "author": "Extra Chill",
   "wp_codebox": {
     "minimum_version": "0.21.0",
-    "ref": "v0.34.7"
+    "ref": "v0.35.3"
   },
   "env_provider": {
     "script": "scripts/env-provider.js"

@@ -425,8 +425,8 @@ fn rig_bench_component_expands_extension_settings() {
     }))
     .expect("parse rig spec");
 
-    let component =
-        matrix::rig_component_for_bench(&spec, "example").expect("resolve rig bench component");
+    let component = homeboy::rig::resolve_workload_component(&spec, "example")
+        .expect("resolve rig bench component");
     let extension = component
         .extensions
         .as_ref()

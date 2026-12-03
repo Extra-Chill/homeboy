@@ -385,7 +385,7 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
     options
         .review_dossier
         .validate_for_publication(&options.review_profile, options.draft_pr)?;
-    let proof = build_finalization_proof(&options, options.normalized_gate_results.clone());
+    let proof = proof::build_finalization_proof(&options, options.normalized_gate_results.clone());
     let mut intent =
         build_pr_publication_intent(&options, &head, &changed_files, proof.clone(), &base);
     intent.target.publication_route = backend.publication_route(&options.path)?;
@@ -1331,8 +1331,9 @@ fn report(
     acceptance: Option<crate::agent_task_lifecycle::AgentTaskAcceptanceRecord>,
 ) -> AgentTaskPrFinalizationReport {
     let normalized_gate_results = options.normalized_gate_results.clone();
-    let proof =
-        proof.unwrap_or_else(|| build_finalization_proof(options, normalized_gate_results.clone()));
+    let proof = proof.unwrap_or_else(|| {
+        proof::build_finalization_proof(options, normalized_gate_results.clone())
+    });
     publication_intent.proof = proof.clone();
     let publication_proof = publication_proof(
         &publication_intent,
@@ -1578,13 +1579,6 @@ fn finalization_outcome(
         pushed,
         published,
     }
-}
-
-fn build_finalization_proof(
-    options: &AgentTaskPrFinalizationOptions,
-    gates: Vec<HomeboyGateResult>,
-) -> HomeboyProof {
-    proof::build_finalization_proof(options, gates)
 }
 
 #[cfg(test)]

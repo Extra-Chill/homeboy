@@ -205,7 +205,7 @@ pub fn running_status_note(run: &RunRecord) -> Option<String> {
         );
     };
 
-    if crate::process::pid_is_running(owner_pid) {
+    if homeboy_engine_primitives::command::process_is_running(owner_pid) {
         None
     } else {
         Some(
@@ -240,7 +240,7 @@ mod tests {
     use std::fs;
 
     fn run_record() -> NewRunRecord {
-        NewRunRecord::builder("test")
+        crate::observation::NewRunRecordBuilder::new("test")
             .component_id("homeboy")
             .command("homeboy test homeboy")
             .cwd_path(std::path::Path::new("/tmp/homeboy"))

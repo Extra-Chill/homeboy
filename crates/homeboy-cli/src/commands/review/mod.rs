@@ -2016,7 +2016,7 @@ mod tests {
     use crate::cli_surface::{Cli, Commands};
     use crate::commands::utils::args::{BaselineArgs, PositionalComponentArgs};
     use clap::Parser;
-    use homeboy::core::observation::{NewRunRecord, RunStatus};
+    use homeboy::core::observation::RunStatus;
 
     /// Minimal CLI wrapper to exercise clap parsing of `ReviewArgs`.
     #[derive(Parser)]
@@ -2393,7 +2393,7 @@ mod tests {
             let store = ObservationStore::open_initialized().expect("store");
             let run = store
                 .start_run_with_id(
-                    NewRunRecord::builder("review")
+                    homeboy::core::observation::NewRunRecordBuilder::new("review")
                         .metadata(serde_json::json!({}))
                         .build(),
                     "cancelled-review-hydration".to_string(),

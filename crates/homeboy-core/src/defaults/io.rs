@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{OnceLock, RwLock};
 
 use serde_json::Value;
@@ -8,14 +8,6 @@ use crate::engine::local_files;
 use crate::paths;
 
 use super::HomeboyConfig;
-
-/// The product config file below an explicitly resolved config root.
-///
-/// This is exactly what [`paths::homeboy_json`] computes, minus the ambient
-/// resolution of the root itself.
-fn config_file_path_in_root(config_root: &Path) -> PathBuf {
-    paths::homeboy_json_in_root(config_root)
-}
 
 /// Load the full product config, falling back to defaults on any error.
 /// Warns to stderr if the file exists but fails to parse, so the user knows
@@ -119,7 +111,7 @@ pub fn reset_config_cache_for_test() {
 
 /// Attempt to load config from the product config file.
 fn load_config_from_file_in_root(config_root: &Path) -> crate::Result<HomeboyConfig> {
-    let path = config_file_path_in_root(config_root);
+    let path = paths::homeboy_json_in_root(config_root);
 
     if !path.exists() {
         return Err(crate::Error::internal_io(
@@ -160,7 +152,7 @@ pub fn save_config(config: &HomeboyConfig) -> crate::Result<()> {
 
 /// [`save_config`] against an explicitly injected config root.
 pub fn save_config_in_root(config_root: &Path, config: &HomeboyConfig) -> crate::Result<()> {
-    let path = config_file_path_in_root(config_root);
+    let path = paths::homeboy_json_in_root(config_root);
 
     // Ensure parent directory exists
     if let Some(parent) = path.parent() {
@@ -185,7 +177,7 @@ pub fn config_exists() -> bool {
 
 /// [`config_exists`] against an explicitly injected config root.
 pub fn config_exists_in_root(config_root: &Path) -> bool {
-    config_file_path_in_root(config_root).exists()
+    paths::homeboy_json_in_root(config_root).exists()
 }
 
 /// Return an explicitly configured value from the on-disk file.
@@ -199,7 +191,7 @@ pub fn config_file_value(pointer: &str) -> Option<Value> {
 
 /// [`config_file_value`] against an explicitly injected config root.
 pub fn config_file_value_in_root(config_root: &Path, pointer: &str) -> Option<Value> {
-    let path = config_file_path_in_root(config_root);
+    let path = paths::homeboy_json_in_root(config_root);
     let content = local_files::read_file(&path, &format!("read {}", path.display())).ok()?;
     serde_json::from_str::<HomeboyConfig>(&content).ok()?;
     let value = serde_json::from_str::<Value>(&content).ok()?;
@@ -219,7 +211,7 @@ pub fn reset_config() -> crate::Result<bool> {
 /// Invalidating the unkeyed memo from a rooted call is conservative: it can
 /// only force a re-read, never serve another root's value.
 pub fn reset_config_in_root(config_root: &Path) -> crate::Result<bool> {
-    let path = config_file_path_in_root(config_root);
+    let path = paths::homeboy_json_in_root(config_root);
 
     if path.exists() {
         fs::remove_file(&path).map_err(|e| {
@@ -241,5 +233,7 @@ pub fn config_path() -> crate::Result<String> {
 
 /// [`config_path`] against an explicitly injected config root.
 pub fn config_path_in_root(config_root: &Path) -> String {
-    config_file_path_in_root(config_root).display().to_string()
+    paths::homeboy_json_in_root(config_root)
+        .display()
+        .to_string()
 }

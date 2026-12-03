@@ -120,6 +120,10 @@ impl Commands {
             Commands::Trace(args) if trace::is_markdown_mode(&args) => raw(RawHandler::Trace(args)),
             Commands::Trace(args) => quality_json(Commands::Trace(args)),
             Commands::Runs(args) => {
+                let args = match args.into_artifact_show() {
+                    Ok(show) => return raw(RawHandler::RunsArtifactShow(show)),
+                    Err(args) => args,
+                };
                 let markdown = if has_output_file {
                     Err(args)
                 } else {

@@ -17,7 +17,7 @@ fn detached_cook_lab_staging_failure_finishes_after_driver_exit() {
             }),
         ).unwrap();
         manifest.id = "cook-terminal-test".into();
-        homeboy_core::extension::catalog::save_manifest(&manifest).unwrap();
+        homeboy_core::config::save(&manifest).unwrap();
         config.notifications.default_transport = Some("test.cook".into());
         homeboy_core::defaults::save_config(&config).unwrap();
         let store = test_lifecycle_store();
@@ -2483,7 +2483,7 @@ fn executed_attempt_waits_out_short_runtime_owner_instead_of_failing_at_zero_ms(
             "the executed attempt is pinned, not deferred"
         );
         let record = lifecycle_store.read_record(&run_id).expect("read record");
-        assert!(record.metadata.get("cook_runtime_admission").is_none());
+        assert!(record.metadata["execution_scheduling"]["runtime_deferred"].is_null());
 
         releaser.join().expect("release thread joins");
         owner.wait().expect("runtime owner exits");
@@ -4758,7 +4758,13 @@ fn concurrent_base_observation_does_not_block_dispatch_and_attributes_red_base()
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         assert_eq!(runs(), candidate_runs + 1, "the base gate started");
-        assert!(!observation.is_finished(), "the base gate is still running");
+        assert!(
+            matches!(
+                admitted.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Empty)
+            ),
+            "the base gate has not reported a result while held"
+        );
 
         let releaser = {
             let release = release.clone();
@@ -4781,7 +4787,8 @@ fn concurrent_base_observation_does_not_block_dispatch_and_attributes_red_base()
         )
         .unwrap();
         releaser.join().unwrap();
-        assert!(observation.is_finished());
+        // Comparison needs the recorded facts, not the worker thread's exit.
+        drop(observation);
         assert_eq!(
             runs(),
             candidate_runs + 1,
@@ -4801,8 +4808,7 @@ fn concurrent_base_observation_does_not_block_dispatch_and_attributes_red_base()
             .as_deref()
             .unwrap()
             .contains("reused recorded baseline"));
-        drop(observation);
-        let admission = admitted.recv().unwrap().unwrap();
+        let admission = admitted.try_recv().unwrap().unwrap();
         assert_eq!(admission[0]["status"], "baseline_red");
     });
 }
@@ -7651,7 +7657,8 @@ fn retryable_pre_provider_retry_materializes_orphaned_recipe_attempt() {
             let options = retryable_pre_provider_cook("cook-retry-orphaned-attempt", 2);
             let orphaned_run_id = format!("{}-attempt-2-orphan", options.identity.cook_id);
             super::super::cook_recipe::record_recipe_attempt_with_lineage_in_store(
-                &super::super::cook_recipe::default_store().expect("Cook recipe store"),
+                &super::super::cook_recipe::CookRecipeStore::from_current_data_root()
+                    .expect("Cook recipe store"),
                 &options.identity.cook_id,
                 2,
                 &orphaned_run_id,
@@ -8559,6 +8566,79 @@ fn cook_transport_preparation_failure_is_durable_and_resumes_after_runner_recove
                 .runner_job_id(),
             Some("accepted-daemon-job")
         );
+    });
+}
+
+#[test]
+fn cook_dispatch_capacity_waits_without_terminalizing_the_attempt() {
+    #[derive(Debug)]
+    struct BusyOnce {
+        probes: AtomicUsize,
+        run_id: String,
+    }
+    impl AgentTaskCookAttemptDispatcher for BusyOnce {
+        fn durable_recipe(&self) -> Result<Value> {
+            Ok(serde_json::json!({"kind": "fixture"}))
+        }
+
+        fn prepare_for_cook(&self) -> Result<()> {
+            if self.probes.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(Error::new(
+                    homeboy_core::ErrorCode::ValidationInvalidArgument,
+                    "Lab runner cannot accept jobs (capacity_reached)",
+                    serde_json::json!({"runner_availability": {"reasons": ["capacity_reached"]}}),
+                ));
+            }
+            let record = agent_task_lifecycle::exact_record(&self.run_id)?;
+            assert_eq!(
+                record.state(),
+                homeboy_lifecycle_contract::RunExecutionState::Queued
+            );
+            assert_eq!(
+                record.metadata["lab_admission_wait"]["status"],
+                "pending_resource_admission"
+            );
+            assert!(record.metadata["pre_execution_failure"].is_null());
+            Ok(())
+        }
+
+        fn pre_execution_failure_phase(&self) -> &'static str {
+            "transport_dispatcher_prepare"
+        }
+
+        fn dispatch_attempt(
+            &self,
+            plan: AgentTaskPlan,
+            run_id: &str,
+            baseline: Option<&DerivedCookBaselineCapability>,
+        ) -> Result<()> {
+            FlakyPreparationDispatcher {
+                failures_remaining: AtomicUsize::new(0),
+            }
+            .dispatch_attempt(plan, run_id, baseline)
+        }
+    }
+    homeboy_core::test_support::with_isolated_home(|_| {
+        let cook_id = "cook-dispatch-capacity";
+        let dispatcher = Arc::new(BusyOnce {
+            probes: AtomicUsize::new(0),
+            run_id: format!("{cook_id}-run"),
+        });
+        let mut options = batch_cook_options(cook_id, dispatcher.clone());
+        options.provider_transport.provider_invocation =
+            Some(homeboy_core::command_invocation::CommandInvocation {
+                argv: vec!["fixture-provider".to_string()],
+                ..Default::default()
+            });
+        let lifecycle = AgentTaskLifecycleStore::from_environment().unwrap();
+        let recipes = CookRecipeStore::from_current_data_root().unwrap();
+        let result = CookService::run(
+            options,
+            CookRuntime::production(Arc::new(UnusedExecutor), &recipes, &lifecycle),
+        )
+        .unwrap();
+        assert_eq!(result.value.status.as_str(), "in_flight");
+        assert_eq!(dispatcher.probes.load(Ordering::SeqCst), 2);
     });
 }
 
@@ -11490,6 +11570,130 @@ fn stranded_candidate_after_gate_transport_failure_selects_regate() {
             .is_some_and(|authorization| authorization
                 .contains("replaced the declared verify commands with: `test \"$(cat tracked.txt)\" = promoted`")),
             "{promotion:#?}");
+    });
+}
+
+fn regate_refusal(id: &str, next: &str) -> String {
+    let (report, code) = crate::recovery_action::execute(
+        id,
+        serde_json::from_value(
+            serde_json::json!({"regate": true, "gate_placement": {"kind": "local"}}),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(code, 1, "{report:#}");
+    assert_eq!(report["failure"]["next_command"], next);
+    let message = report["failure"]["message"].as_str().unwrap();
+    assert!(message.contains(next), "{message}");
+    message.to_string()
+}
+
+#[test]
+fn regate_refusal_names_live_successor_attempt_and_owner() {
+    with_corrected_gate_failure(false, |options, _| {
+        let store = test_lifecycle_store();
+        let recipes = CookRecipeStore::for_lifecycle_store(&store);
+        let cook = &options.identity.cook_id;
+        let run = "retry-live-regate";
+        let mut recipe = recipes.load_recipe(cook).unwrap();
+        let mut later = recipe.attempts[0].clone();
+        later.attempt = 2;
+        later.run_id = run.into();
+        recipe.attempts.push(later);
+        recipes.persist_recipe(&recipe).unwrap();
+        agent_task_lifecycle::submit_plan_in_store(
+            &store,
+            &options.identity.initial_plan,
+            Some(run),
+        )
+        .unwrap();
+        store.record_cook_attempt(cook, 2, run).unwrap();
+        agent_task_lifecycle::mark_running_in_store(&store, run).unwrap();
+
+        let message = regate_refusal(cook, &format!("homeboy agent-task status {run} --watch"));
+        assert!(
+            message.contains(&format!("attempt `{run}` is in flight")),
+            "{message}"
+        );
+        assert!(message.contains("phase `running`"), "{message}");
+        assert!(
+            message.contains(&format!("owner pid {}", std::process::id())),
+            "{message}"
+        );
+    });
+}
+
+#[test]
+fn regate_refusal_names_cancellation_fence() {
+    homeboy_core::test_support::with_isolated_home(|_| {
+        let options =
+            batch_cook_options("fenced-regate", Arc::new(AcceptedDetachedAttemptDispatcher));
+        let cook = &options.identity.cook_id;
+        let run = &options.identity.initial_run_id;
+        let store = test_lifecycle_store();
+        persist_initial_recipe(&options).unwrap();
+        agent_task_lifecycle::submit_plan_in_store(
+            &store,
+            &options.identity.initial_plan,
+            Some(run),
+        )
+        .unwrap();
+        store.record_cook_attempt(cook, 1, run).unwrap();
+        agent_task_lifecycle::fence_cook_mission_as_in_store(
+            &store,
+            cook,
+            "test-operator",
+            Some("stop work"),
+        )
+        .unwrap();
+        let fence = store
+            .read_cook_index(cook)
+            .unwrap()
+            .cancellation_fence
+            .unwrap();
+
+        let message = regate_refusal(cook, &format!("homeboy agent-task status {cook} --full"));
+        assert!(
+            message.contains("fenced by a cancellation from `test-operator`"),
+            "{message}"
+        );
+        assert!(
+            message.contains(fence["cancelled_at"].as_str().unwrap()),
+            "{message}"
+        );
+        assert!(message.contains("stop work"), "{message}");
+    });
+}
+
+#[test]
+fn regate_refusal_names_held_promotion_claim() {
+    with_corrected_gate_failure(false, |options, _| {
+        let store = test_lifecycle_store();
+        let run = &options.identity.initial_run_id;
+        let key = format!("promote:{run}");
+        let agent_task_lifecycle::ClaimOutcome::Acquired(_lease) =
+            agent_task_lifecycle::claim_cook_operation_in_store(
+                &store,
+                run,
+                &key,
+                std::time::Duration::from_secs(60),
+            )
+            .unwrap()
+        else {
+            panic!("expected to acquire the promotion claim");
+        };
+        let claim = store.operation_claim(run, &key).unwrap().unwrap();
+
+        let message = regate_refusal(run, &format!("homeboy agent-task reconcile {run} --apply"));
+        assert!(
+            message.contains("held promotion claim (holder `cook`"),
+            "{message}"
+        );
+        assert!(
+            message.contains(claim.lease_deadline.as_deref().unwrap()),
+            "{message}"
+        );
     });
 }
 
@@ -15668,6 +15872,73 @@ fn promotion_setup_retry_policy() {
     }
 }
 
+/// A cancel that lands while a promotion's gates run ends the promotion: the
+/// gate it stopped does not re-gate the cancelled mission. A regate started on
+/// an already-cancelled mission still runs its declared re-gates.
+#[test]
+fn cancel_during_promotion_stops_regating_but_a_fenced_regate_retries() {
+    fn unavailable(run_id: &str) -> AgentTaskPromotionReport {
+        let mut report = promotion(run_id);
+        report.status = AgentTaskPromotionStatus::Gate(GateVerdict::GateEnvironmentUnavailable);
+        report.deterministic_gates[0].status =
+            crate::agent_task_gate::AgentTaskGateStatus::Unavailable;
+        report
+    }
+    for (case, fenced_before, expected_calls) in [
+        ("cancel during gating", false, 1),
+        (
+            "regate of a cancelled mission",
+            true,
+            1 + super::GATE_UNAVAILABLE_REGATES,
+        ),
+    ] {
+        let context = homeboy_core::test_support::HermeticTestContext::new();
+        let store = AgentTaskLifecycleStore::new(context.path_roots());
+        let options = compile_options("cancel-during-promotion");
+        let cook_id = options.identity.cook_id.clone();
+        agent_task_lifecycle::submit_plan_in_store(
+            &store,
+            &options.identity.initial_plan,
+            Some("cancel-run"),
+        )
+        .unwrap();
+        store
+            .record_cook_attempt(&cook_id, 1, "cancel-run")
+            .unwrap();
+        let fence = |store: &AgentTaskLifecycleStore| {
+            store
+                .update_cook_index(&cook_id, |index| {
+                    index.cancellation_fence = Some(serde_json::json!({"state": "cancelled"}));
+                    true
+                })
+                .unwrap()
+                .unwrap();
+        };
+        if fenced_before {
+            fence(&store);
+        }
+        let calls = std::cell::Cell::new(0);
+        let mut effects = CookSideEffects::for_test(
+            |_, _, run_id| {
+                calls.set(calls.get() + 1);
+                fence(&store);
+                Ok(unavailable(run_id))
+            },
+            |_, _, _, _| Ok(Value::Null),
+        );
+        let report = super::promote_with_gate_setup_retries(
+            &mut effects,
+            &store,
+            &options,
+            "cancel-run",
+            |_, _, _, _| {},
+        )
+        .unwrap();
+        assert!(report.status.gate_deferred(), "{case}");
+        assert_eq!(calls.get(), expected_calls, "{case}");
+    }
+}
+
 /// #19792: a wall-clock timeout on a contended host is infrastructure
 /// contention, so its re-gate runs with a scaled budget instead of identical
 /// conditions; the same timeout repeating on a quiet host under the same
@@ -17124,7 +17395,10 @@ fn materialized_cook_queues_same_attempt_then_dispatches_once_after_upgrade_rele
         assert_eq!(preparations.load(Ordering::SeqCst), 0);
         let record = agent_task_lifecycle::exact_record(&run_id).expect("durable queued attempt");
         assert_eq!(record.state(), RunExecutionState::Queued);
-        assert_eq!(record.metadata["cook_runtime_admission"]["state"], "queued");
+        assert_eq!(
+            record.metadata["execution_scheduling"]["runtime_deferred"],
+            true
+        );
         assert_eq!(record.metadata["execution_scheduling"]["epoch"], 1);
         assert_eq!(record.provider_executions_consumed(), 0);
 
@@ -17270,7 +17544,10 @@ fn launch_exit_after_runtime_admission_deferral_keeps_attempt_queued_until_relea
 
         let queued = lifecycle.read_record(&run_id).expect("queued attempt");
         assert_eq!(queued.state(), RunExecutionState::Queued, "{queued:?}");
-        assert_eq!(queued.metadata["cook_runtime_admission"]["state"], "queued");
+        assert_eq!(
+            queued.metadata["execution_scheduling"]["runtime_deferred"],
+            true
+        );
         assert!(queued.metadata.get("interrupted_owner").is_none());
         assert!(queued.metadata.get("terminal_phase").is_none());
         assert_eq!(queued.provider_executions_consumed(), 0);
@@ -17389,7 +17666,10 @@ fn deferred_lab_cook_attempt_resumes_with_runner_placement_without_local_probe()
             .expect("Lab Cook defers behind the runtime owner");
         assert_eq!(deferred.exit_code, 75, "deferred Cook result: {deferred:?}");
         let record = agent_task_lifecycle::exact_record(&run_id).expect("deferred attempt");
-        assert_eq!(record.metadata["cook_runtime_admission"]["state"], "queued");
+        assert_eq!(
+            record.metadata["execution_scheduling"]["runtime_deferred"],
+            true
+        );
 
         let release = homeboy_core::paths::runtime_promotion_dir()
             .expect("runtime promotion directory")
@@ -18216,8 +18496,29 @@ fn concurrent_submits_with_one_admission_key_admit_exactly_one_cook() {
 /// `submit_cook_feedback` lifecycle API.
 mod published_review_feedback {
     use super::*;
+    use crate::agent_task_service::{cook_feedback_work::advance_feedback, WorkJobStep};
 
     const PR: &str = "https://github.com/example/fixture/pull/7";
+
+    fn feedback_work(receipt: &Value) -> Value {
+        let id = receipt["recovery"]["intent_id"]
+            .as_str()
+            .expect("queued intent");
+        test_lifecycle_store()
+            .open_observation_initialized()
+            .unwrap()
+            .work_intent_by_id(id)
+            .unwrap()
+            .expect("durable intent")
+            .payload
+    }
+
+    fn dispatch_feedback(receipt: &Value) -> Value {
+        match advance_feedback(feedback_work(receipt)).unwrap() {
+            WorkJobStep::Complete(report) => report,
+            WorkJobStep::Continue { .. } => panic!("terminal source should admit rework"),
+        }
+    }
 
     /// A `gh` that reports the published PR open and refuses anything else.
     fn open_pr_gh(home: &tempfile::TempDir) -> homeboy_core::test_support::EnvVarGuard {
@@ -18320,7 +18621,10 @@ esac
                 super::super::super::submit_cook_feedback(submission(cook_id, "Fix the review"))
                     .expect("a published Cook takes review feedback on a fresh budget");
 
-            let successor = result["run_id"].as_str().expect("continuation run ID");
+            assert_eq!(result["state"], "queued");
+            assert_eq!(load_recipe(cook_id).unwrap().attempts.len(), 1);
+            let recovery = dispatch_feedback(&result);
+            let successor = recovery["run_id"].as_str().expect("continuation run ID");
             assert_ne!(successor, source);
             assert_eq!(result["created"], true);
             let recipe = load_recipe(cook_id).unwrap();
@@ -18357,7 +18661,9 @@ esac
                 )
             };
             let rework = send().expect("feedback admits a rework");
-            let resend = send();
+            let resend = send().expect("pending replay returns its receipt");
+            assert_eq!(resend["created"], false);
+            assert_eq!(resend["recovery"], rework["recovery"]);
             let feedback = crate::agent_task_feedback::CookFeedbackStore::from_current_data_root()
                 .unwrap()
                 .list(cook_id)
@@ -18395,7 +18701,7 @@ esac
                     .expect("feedback lands on the published Cook");
 
             assert_eq!(result["feedback"]["candidate_sha"], "54b806b");
-            assert_ne!(result["run_id"], published.as_str());
+            assert_ne!(dispatch_feedback(&result)["run_id"], published.as_str());
         });
     }
 
@@ -18418,7 +18724,8 @@ esac
                 super::super::super::submit_cook_feedback(submission(cook_id, "Fix the review"))
                     .expect("review feedback after green CI dispatches a rework");
 
-            let successor = result["run_id"].as_str().expect("continuation run ID");
+            let recovery = dispatch_feedback(&result);
+            let successor = recovery["run_id"].as_str().expect("continuation run ID");
             let recipe = load_recipe(cook_id).unwrap();
             assert_eq!(recipe.attempts.len(), 2);
             assert_eq!(recipe.attempts[1].run_id, successor);
@@ -18426,7 +18733,7 @@ esac
     }
 
     #[test]
-    fn feedback_no_continuation_consumes_is_refused_not_queued() {
+    fn feedback_queues_and_replays_while_lab_attempt_is_live() {
         homeboy_core::test_support::with_isolated_home(|home| {
             let _gh = open_pr_gh(home);
             let cook_id = "cook-19543-unconsumed";
@@ -18441,25 +18748,79 @@ esac
             })
             .unwrap();
 
-            let error =
+            // GitHub is unavailable during submission; only the worker may
+            // perform live PR admission, once the attempt has stopped.
+            let _no_gh =
+                homeboy_core::test_support::EnvVarGuard::set("PATH", home.path().join("empty-bin"));
+            let send = || {
                 super::super::super::submit_cook_feedback(submission(cook_id, "Late review"))
-                    .expect_err("feedback nothing consumes is refused");
-
-            assert!(
-                error.message.contains("no continuation can consume it"),
-                "{error:?}"
+                    .expect("in-flight feedback is durably queued")
+            };
+            let started = std::time::Instant::now();
+            let receipt = send();
+            assert!(started.elapsed() < std::time::Duration::from_secs(5));
+            let replay = send();
+            assert_eq!(receipt["state"], "queued");
+            assert_eq!(receipt["feedback_id"], receipt["idempotency_key"]);
+            assert_eq!(
+                receipt["next_action"],
+                format!("homeboy agent-task status {cook_id} --watch")
             );
-            let feedback = crate::agent_task_feedback::CookFeedbackStore::from_current_data_root()
-                .unwrap()
-                .list(cook_id)
-                .unwrap();
-            assert!(
-                feedback
-                    .iter()
-                    .all(|item| item.state != crate::agent_task_feedback::FeedbackState::Pending),
-                "{feedback:?}"
-            );
+            assert_eq!(replay["created"], false);
+            assert_eq!(receipt["feedback"], replay["feedback"]);
+            assert_eq!(receipt["recovery"], replay["recovery"]);
+            assert!(matches!(
+                advance_feedback(feedback_work(&receipt)).unwrap(),
+                WorkJobStep::Continue { .. }
+            ));
             assert_eq!(load_recipe(cook_id).unwrap().attempts.len(), 2);
+
+            drop(_no_gh);
+            publish(&live, "98fd123");
+            let successor = dispatch_feedback(&receipt)["run_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert_ne!(successor, live);
+            assert_eq!(load_recipe(cook_id).unwrap().attempts.len(), 3);
+            let ledger =
+                crate::agent_task_feedback::CookFeedbackStore::from_current_data_root().unwrap();
+            let pending = ledger
+                .list(cook_id)
+                .unwrap()
+                .into_iter()
+                .filter(|item| item.idempotency_key == receipt["idempotency_key"].as_str().unwrap())
+                .collect::<Vec<_>>();
+            ledger
+                .acknowledge_attempt(cook_id, &pending, Some(&successor))
+                .unwrap();
+            let consumed = send();
+            assert_eq!(consumed["created"], false);
+            assert_eq!(consumed["feedback_id"], receipt["feedback_id"]);
+            assert_eq!(consumed["state"], "consumed");
+            assert_eq!(consumed["run_id"], successor);
+        });
+    }
+
+    #[test]
+    fn feedback_queues_before_the_first_attempt_has_a_candidate() {
+        homeboy_core::test_support::with_isolated_home(|_| {
+            let cook_id = "cook-feedback-before-candidate";
+            let run_id = cook(cook_id, 2);
+            let result = super::super::super::submit_cook_feedback(submission(
+                cook_id,
+                "Please document the edge case",
+            ))
+            .unwrap();
+            assert_eq!(result["state"], "queued");
+            assert_eq!(
+                result["feedback"]["candidate_sha"],
+                format!("attempt:{run_id}")
+            );
+            assert!(matches!(
+                advance_feedback(feedback_work(&result)).unwrap(),
+                WorkJobStep::Continue { .. }
+            ));
         });
     }
 

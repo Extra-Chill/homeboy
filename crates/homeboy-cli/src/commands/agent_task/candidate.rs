@@ -216,13 +216,8 @@ fn resolve_source_checkout(
     {
         let path = Path::new(source);
         if usable(path) {
-            if let Ok(common) = git_operation(
-                path,
-                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-                "candidate",
-                "candidate Git operation",
-            ) {
-                if let Some(main) = Path::new(&common).parent() {
+            if let Ok(common) = homeboy_core::git::git_common_dir(path, None) {
+                if let Some(main) = common.parent() {
                     if usable(main) {
                         return Ok(main.to_path_buf());
                     }

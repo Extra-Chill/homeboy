@@ -38,9 +38,7 @@ use std::path::Path;
 /// Parse version from content using regex pattern.
 /// Pattern must contain a capture group for the version string.
 /// Content is trimmed to handle trailing newlines in VERSION files.
-pub fn parse_version(content: &str, pattern: &str) -> Option<String> {
-    text::extract_first(content, pattern)
-}
+pub use text::extract_first as parse_version;
 
 /// Increment semver version or set an explicit version.
 ///
@@ -160,14 +158,6 @@ pub fn canonical_version_target(component: &Component) -> Option<&VersionTarget>
         })
 }
 
-pub(crate) fn replace_versions(
-    content: &str,
-    pattern: &str,
-    new_version: &str,
-) -> Option<(String, usize)> {
-    text::replace_all(content, pattern, new_version)
-}
-
 fn find_version_pattern_in_extension(
     extension: &ExtensionManifest,
     filename: &str,
@@ -192,7 +182,7 @@ pub(crate) fn update_version_in_file(
     if Path::new(path).extension().is_some_and(|ext| ext == "json")
         && default_pattern_for_file(path).as_deref() == Some(pattern)
     {
-        let content = local_files::local().read(Path::new(path))?;
+        let content = local_files::LocalFs::new().read(Path::new(path))?;
         let mut json: Value = from_str(&content)?;
         let Some(current) = json.get("version").and_then(|v: &Value| v.as_str()) else {
             return Err(Error::config_missing_key("version", Some(path.to_string())));
@@ -211,7 +201,7 @@ pub(crate) fn update_version_in_file(
             serde_json::Value::String(new_version.to_string()),
         )?;
         let output = to_string_pretty(&json)?;
-        local_files::local().write(Path::new(path), &output)?;
+        local_files::LocalFs::new().write(Path::new(path), &output)?;
         return Ok(1);
     }
 
@@ -244,7 +234,7 @@ pub(crate) fn update_version_in_file(
         }
     }
 
-    let (new_content, replaced_count) = replace_versions(&content, pattern, new_version)
+    let (new_content, replaced_count) = text::replace_all(&content, pattern, new_version)
         .ok_or_else(|| {
             Error::validation_invalid_argument(
                 "versionPattern",
@@ -263,7 +253,7 @@ pub(crate) fn update_version_in_file(
 /// Returns None if file doesn't exist or version can't be parsed.
 pub fn read_local_version(local_path: &str, version_target: &VersionTarget) -> Option<String> {
     let path = resolve_version_file_path(local_path, &version_target.file);
-    let content = local_files::local().read(Path::new(&path)).ok()?;
+    let content = local_files::LocalFs::new().read(Path::new(&path)).ok()?;
 
     let pattern: String = version_target
         .pattern
@@ -354,7 +344,7 @@ pub fn validate_and_finalize_changelog(
 
     // resolve_changelog_path() already handles fallback discovery when the
     // configured path doesn't exist, so the path here should be valid.
-    let changelog_content = match local_files::local().read(&changelog_path) {
+    let changelog_content = match local_files::LocalFs::new().read(&changelog_path) {
         Ok(content) => content,
         Err(e) => {
             let error_str = e.to_string();
@@ -429,7 +419,7 @@ pub fn validate_and_finalize_changelog(
     };
 
     if changelog_changed {
-        local_files::local().write(&changelog_path, &finalized_changelog)?;
+        local_files::LocalFs::new().write(&changelog_path, &finalized_changelog)?;
     } else if component.changelog_target.is_some() {
         let changelog_file = component
             .changelog_target

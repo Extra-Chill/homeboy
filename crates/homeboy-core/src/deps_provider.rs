@@ -392,7 +392,7 @@ pub(crate) fn resolve_dependency_providers_optional_with_control(
 /// A directory no provider matches reports no roots. When `allow_default` is
 /// false, installed adapters must match their declared selection files; a
 /// default fallback alone does not declare a descendant dependency root.
-pub(crate) fn dependency_selection_roots(path: &Path, allow_default: bool) -> Result<Vec<PathBuf>> {
+pub fn dependency_selection_roots(path: &Path, allow_default: bool) -> Result<Vec<PathBuf>> {
     let local_adapter_providers = AdapterDependencyProvider::load_local(path)?;
     if !local_adapter_providers.is_empty() {
         return Ok(local_adapter_providers

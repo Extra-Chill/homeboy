@@ -9,7 +9,7 @@ fn incremental_poll_counts_routes_and_skips_unchanged_metadata() {
     let db = temp.path().join("observation.db");
     let store = ObservationStore::open_initialized_at(&db).unwrap();
     let mut run = store
-        .start_run(NewRunRecord::builder("runner-exec").build())
+        .start_run(homeboy_core::observation::NewRunRecordBuilder::new("runner-exec").build())
         .unwrap();
     let runner = ssh_runner();
     let mut job = terminal_runner_job();
@@ -74,7 +74,7 @@ fn result_summary_survives_an_empty_incremental_page_without_a_write() {
     let store = ObservationStore::open_initialized_at(&db).unwrap();
     let runner = ssh_runner();
     let run = store
-        .start_run(NewRunRecord::builder("runner-exec").build())
+        .start_run(homeboy_core::observation::NewRunRecordBuilder::new("runner-exec").build())
         .unwrap();
     let mut job = terminal_runner_job();
     job.status = JobStatus::Running;
@@ -126,7 +126,7 @@ fn bounded_terminal_pages_preserve_result_until_reconciliation() {
     let store = ObservationStore::open_initialized_at(temp.path().join("runs.db")).unwrap();
     let runner = ssh_runner();
     let mut run = store
-        .start_run(NewRunRecord::builder("runner-exec").build())
+        .start_run(homeboy_core::observation::NewRunRecordBuilder::new("runner-exec").build())
         .unwrap();
     let job = terminal_runner_job();
     let id = job.id.to_string();
