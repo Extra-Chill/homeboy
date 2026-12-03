@@ -1608,20 +1608,22 @@ policies are `summary-only` (default), `redacted`, `no-detail`, and
 `full-evidence`. Visible gate failures continue to provide full deterministic
 evidence to the agent.
 
-`homeboy agent-task cook-feedback <cook> --file feedback.md` records operator
-findings and invokes recovery when a revision is admissible. For a terminal,
-published Cook with an open PR, this reserves another attempt in the same Cook
-and returns the recovery receipt. The successor uses the Cook's latest
-publication receipt to rework the existing PR head, not the original issue's
-workspace route. It keeps the issue context, destination and publication recipe.
-If a feedback attempt fails before any provider execution, new feedback can
-replace that attempt in the same budget slot and still target the published PR.
-The provider receives pending feedback at dispatch; normal gates and publication
-still apply. If feedback is already pending, `homeboy agent-task recover <cook>`
-returns the queued successor's run ID, or a refusal if it cannot reserve one.
-Exhausted budgets, closed or merged PRs, receipts without a GitHub PR URL,
-and GitHub state checks that fail or time out refuse feedback rather than
-silently storing unactionable work.
+`homeboy agent-task cook-feedback <cook> --file feedback.md` saves the finding
+and queues its continuation without waiting for Lab or recovery. The receipt
+includes the feedback ID, its idempotency key, the state, and a `status --watch`
+command. Re-submit the same text with the same author, source and candidate
+selection to get the existing record (`created: false`). Use
+`cook-feedback <cook> --status` to see which attempt consumed it.
+
+An in-flight attempt can pick up the finding at dispatch. Otherwise the queued
+continuation waits for the live owner to finish before planning recovery. For
+published work, recovery checks that the PR is still open and reworks its
+existing branch, preserving the issue context, destination and publication
+recipe. A feedback attempt that fails before provider execution can still be
+replaced in the same budget slot. Normal gates and publication apply. A queued
+receipt confirms storage, not that GitHub accepted the rework or that another
+attempt has started. If recovery cannot proceed, the finding remains in the
+ledger for inspection.
 
 To verify this flow live, use a published Cook whose PR the operator has
 approved for the test. It must be open and the Cook must have attempt budget
@@ -1637,10 +1639,10 @@ homeboy agent-task cook-feedback "$cook_id" --candidate "$reviewed_head" \
   --file feedback.md --output ./feedback-receipt.json
 ```
 
-A recovery receipt may acknowledge admission before it identifies the next
-attempt. Use `homeboy agent-task status "$cook_id" --full` to resolve the new
-attempt, then watch that attempt by ID rather than watching the already terminal
-source attempt. After it publishes, check the ledger and the PR again:
+The receipt can report `queued` before there is a successor run ID. Watch the
+Cook while its current attempt is in flight, then use
+`homeboy agent-task status "$cook_id" --full` to resolve any new attempt. After
+publication, check the ledger and the PR again:
 
 ```bash
 homeboy agent-task status "$attempt_id" --exact --watch

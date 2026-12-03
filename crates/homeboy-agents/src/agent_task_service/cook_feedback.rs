@@ -1,14 +1,8 @@
-//! `agent-task cook-feedback`: record review feedback and admit the
-//! continuation that consumes it, or refuse.
-//!
-//! Feedback is never left pending without a consumer: a Cook driver waiting
-//! on required CI takes it on its next poll, or the recovery planner admits a
-//! continuation and its run ID is returned, or the finding is withdrawn and
-//! the submission fails with the planner's refusal.
+//! Durable submission of Cook feedback and asynchronous recovery.
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
-use crate::agent_task_feedback::{CookFeedbackStore, FeedbackState};
+use crate::agent_task_feedback::{CookFeedback, CookFeedbackStore, FeedbackState};
 use crate::agent_task_gate::{
     AgentTaskGateFailureClassification, AgentTaskGateReport, AgentTaskGateStatus,
     AgentTaskGateTermination,
@@ -23,8 +17,8 @@ pub const COOK_FEEDBACK_RESULT_SCHEMA: &str = "homeboy/agent-task-cook-feedback-
 #[derive(Debug, Clone, Default)]
 pub struct CookFeedbackSubmission {
     pub cook_id: String,
-    /// Reviewed candidate. Defaults to the Cook's published PR head, else its
-    /// selected candidate.
+    /// Reviewed candidate. Defaults to the published head, selected candidate,
+    /// or recorded base when an in-flight Cook has not produced a candidate.
     pub candidate: Option<String>,
     pub author: String,
     pub source: String,
@@ -33,108 +27,124 @@ pub struct CookFeedbackSubmission {
     pub idempotency_key: Option<String>,
 }
 
-/// Record `submission` and admit the continuation that consumes it.
+/// Record the finding and publish its work intent without planning recovery,
+/// probing a runner, or waiting for the daemon to start or accept the job.
 pub fn submit_cook_feedback(submission: CookFeedbackSubmission) -> Result<Value> {
-    let cook_id = submission.cook_id.as_str();
-    let candidate = match submission.candidate.clone() {
-        Some(candidate) => candidate,
-        None => default_candidate(cook_id)?,
-    };
+    record_feedback(submission, true)
+}
+
+fn record_feedback(submission: CookFeedbackSubmission, queue: bool) -> Result<Value> {
+    let recipes = super::CookRecipeStore::from_current_data_root()?;
+    let lifecycle = recipes.lifecycle_store();
+    let recipe = recipes.load_recipe(&submission.cook_id).or_else(|error| {
+        recipes
+            .load_recipe_for_attempt(&submission.cook_id)?
+            .ok_or(error)
+    })?;
+    let cook_id = &recipe.cook_id;
+    let index = lifecycle.read_cook_index(cook_id)?;
+    let store = CookFeedbackStore::new(lifecycle.data_root());
     let text = submission.text.replace("\r\n", "\n").replace('\r', "\n");
-    let idempotency_key = submission.idempotency_key.clone().unwrap_or_else(|| {
-        let material = serde_json::json!({
-            "schema": "homeboy/cook-feedback-idempotency/v1",
-            "cook_id": cook_id,
-            "candidate": candidate,
-            "author": submission.author,
-            "source": submission.source,
-            "text": text,
+    // An implicit replay still names the original finding if publication has
+    // since moved the default candidate. Explicit candidates can submit the
+    // same text as a new finding on a different review target.
+    let findings = store.list(cook_id)?;
+    let existing = findings
+        .iter()
+        .rev()
+        .find(|item| match submission.idempotency_key.as_deref() {
+            Some(key) => item.idempotency_key == key,
+            None => {
+                submission.candidate.is_none()
+                    && item.text == text
+                    && item.author == submission.author
+                    && item.source == submission.source
+            }
         });
-        format!(
-            "feedback-{}",
-            homeboy_engine_primitives::content_hash::sha256_hex(
-                serde_json::to_string(&material)
-                    .unwrap_or_default()
-                    .as_bytes()
-            )
-        )
-    });
-    super::published_feedback_admission(cook_id)?;
-    let store = CookFeedbackStore::from_current_data_root()?;
+    let candidate = match (submission.candidate, existing) {
+        (Some(candidate), _) => candidate,
+        (None, Some(item)) => item.candidate_sha.clone(),
+        (None, None) => default_candidate(&lifecycle, &recipe, &index.latest_run_id)?,
+    };
+    let key = submission
+        .idempotency_key
+        .or_else(|| existing.map(|item| item.idempotency_key.clone()))
+        .unwrap_or_else(|| {
+            let material = json!({
+                "schema": "homeboy/cook-feedback-idempotency/v1",
+                "cook_id": cook_id, "candidate": candidate,
+                "author": submission.author, "source": submission.source, "text": text,
+            });
+            format!("feedback-{}", digest(&material.to_string()))
+        });
+    if !findings.iter().any(|item| item.idempotency_key == key) {
+        if index.cancellation_fence.is_some() {
+            return Err(refusal(cook_id, "the Cook mission was cancelled"));
+        }
+        // A live attempt may consume the finding itself or publish a new
+        // head with a fresh rework budget. Its current budget is not final.
+        if !queue
+            || lifecycle
+                .read_run_state(&index.latest_run_id)?
+                .is_terminal()
+        {
+            super::cook_recovery::published_feedback_decision(&lifecycle, &recipe, false)?;
+        }
+    }
     let (feedback, created) = store.submit(
         cook_id,
         &candidate,
         &submission.author,
         &submission.source,
         &text,
-        &idempotency_key,
+        &key,
     )?;
-    let result = |run_id: Option<String>, recovery: Value, feedback| {
-        serde_json::json!({
-            "schema": COOK_FEEDBACK_RESULT_SCHEMA,
-            "cook_id": cook_id,
-            "run_id": run_id,
-            "created": created,
-            "recovery": recovery,
-            "feedback": feedback,
-        })
-    };
-    match feedback.state {
-        FeedbackState::Pending => {}
-        // A replay of feedback an attempt already consumed names that attempt.
-        FeedbackState::Consumed => {
-            return Ok(result(
-                feedback.consumed_by_attempt_id.clone(),
-                Value::Null,
-                feedback,
-            ))
-        }
-        FeedbackState::Stale | FeedbackState::Superseded => {
-            return Err(refusal(
-                cook_id,
-                format!(
-                    "Feedback `{idempotency_key}` is already {}; submit new feedback for the current candidate",
-                    serde_json::to_value(&feedback.state)
-                        .ok()
-                        .and_then(|state| state.as_str().map(str::to_string))
-                        .unwrap_or_default()
-                ),
-                Value::Null,
-            ))
-        }
-    }
-    // A driver waiting on CI holds the continuation claim for the whole wait;
-    // the wait yields to the feedback and dispatches the next attempt itself.
-    let recipes = super::CookRecipeStore::from_current_data_root()?;
-    if super::cook_ci::driver_awaits_ci(&recipes, cook_id)? {
-        let watch = format!(
-            "homeboy agent-task status {} --watch",
-            homeboy_core::error::posix_quote_arg(cook_id)
-        );
-        return Ok(result(
-            None,
-            serde_json::json!({
-                "step": {
-                    "kind": "none",
-                    "reason": "The Cook driver is waiting on required CI; it stops waiting on its next poll and dispatches the next attempt with this feedback",
-                },
-                "next_action": watch,
-            }),
-            feedback,
-        ));
-    }
-    match admit_continuation(cook_id) {
-        Ok((run_id, recovery)) => Ok(result(Some(run_id), recovery, feedback)),
-        // Withdraw only feedback this submission recorded. A replay of
-        // pending feedback belongs to the continuation its first submission
-        // admitted; withdrawing it leaves that rework nothing to apply.
-        Err(error) => {
-            if created {
-                store.withdraw(cook_id, &idempotency_key)?;
+    let mut result = receipt(&feedback, created);
+    if feedback.state == FeedbackState::Pending {
+        if queue {
+            let id = super::cook_feedback_work::enqueue(&lifecycle, &feedback)?;
+            result["recovery"] = json!({"intent_id": id, "status": "queued"});
+        } else {
+            // Explicit `recover` repair retains its existing synchronous
+            // reservation and successor receipt contract.
+            let recovery = super::cook_feedback_work::admit_continuation(cook_id);
+            if recovery.is_err() && created {
+                store.withdraw(cook_id, &key)?;
             }
-            Err(error)
+            let recovery = recovery?;
+            result["run_id"] = recovery["run_id"].clone();
+            result["recovery"] = recovery;
         }
     }
+    Ok(result)
+}
+
+pub(super) fn digest(value: &str) -> String {
+    homeboy_engine_primitives::content_hash::sha256_hex(value.as_bytes())
+}
+
+fn receipt(feedback: &CookFeedback, created: bool) -> Value {
+    let cook_id = &feedback.cook_id;
+    let state = match feedback.state {
+        FeedbackState::Pending => "queued",
+        FeedbackState::Consumed => "consumed",
+        FeedbackState::Stale => "stale",
+        FeedbackState::Superseded => "superseded",
+    };
+    json!({
+        "schema": COOK_FEEDBACK_RESULT_SCHEMA,
+        "cook_id": cook_id,
+        "run_id": feedback.consumed_by_attempt_id,
+        "created": created,
+        // The ledger uses the idempotency key as the finding's durable ID.
+        "feedback_id": feedback.idempotency_key,
+        "idempotency_key": feedback.idempotency_key,
+        "state": state,
+        "next_action": format!("homeboy agent-task status {} --watch", homeboy_core::error::posix_quote_arg(cook_id)),
+        "deduplication": "Re-submitting the same text for this review returns the existing record by its idempotency key.",
+        "recovery": null,
+        "feedback": feedback,
+    })
 }
 
 /// Select actual candidate verdicts, not failed gate setup or interrupted runs.
@@ -152,13 +162,7 @@ pub(super) fn repairable_gates(
 
 pub(super) fn submit_gate_feedback(cook_id: &str, run_id: &str) -> Result<Value> {
     let record = agent_task_lifecycle::exact_record(run_id)?;
-    let missing = || {
-        refusal(
-            cook_id,
-            "No retained candidate gate verdict".into(),
-            Value::Null,
-        )
-    };
+    let missing = || refusal(cook_id, "no retained candidate gate verdict");
     let promotion = super::persisted_promotion_from_record(run_id, &record)?.ok_or_else(missing)?;
     let candidate = crate::agent_task_feedback::candidate_sha(&record).ok_or_else(missing)?;
     let gates = repairable_gates(&promotion)
@@ -169,105 +173,63 @@ pub(super) fn submit_gate_feedback(cook_id: &str, run_id: &str) -> Result<Value>
     }
     let evidence = serde_json::to_string_pretty(&gates)
         .map_err(|error| Error::internal_json(error.to_string(), None))?;
-    submit_cook_feedback(CookFeedbackSubmission {
-        cook_id: cook_id.to_string(),
-        candidate: Some(candidate),
-        author: "homeboy".into(),
-        source: "deterministic_gate".into(),
-        text: homeboy_core::redaction::redact_string(&format!(
-            "Repair the candidate using the retained deterministic gate failure:\n{evidence}"
-        )),
-        ..Default::default()
-    })
+    record_feedback(
+        CookFeedbackSubmission {
+            cook_id: cook_id.to_string(),
+            candidate: Some(candidate),
+            author: "homeboy".into(),
+            source: "deterministic_gate".into(),
+            text: homeboy_core::redaction::redact_string(&format!(
+                "Repair the candidate using the retained deterministic gate failure:\n{evidence}"
+            )),
+            ..Default::default()
+        },
+        false,
+    )
 }
 
-/// The published PR head, else the Cook's selected candidate.
-fn default_candidate(cook_id: &str) -> Result<String> {
+fn default_candidate(
+    lifecycle: &agent_task_lifecycle::AgentTaskLifecycleStore,
+    recipe: &super::AgentTaskCookRecipe,
+    latest_run_id: &str,
+) -> Result<String> {
+    let cook_id = &recipe.cook_id;
     if let Some(candidate) = super::published_feedback_candidate(cook_id)? {
         return Ok(candidate);
     }
-    let selection = super::select_cook_candidate(cook_id)?;
-    let details = || Some(serde_json::to_string(&selection).unwrap_or_default());
-    if selection.incomplete || selection.run_id.is_empty() {
-        return Err(Error::validation_invalid_argument(
-            "candidate",
-            "Cook candidate selection is incomplete; inspect `agent-task status` and retry",
-            details(),
-            None,
-        ));
+    if let Ok(selection) = agent_task_lifecycle::select_cook_candidate_in_store(lifecycle, cook_id)
+    {
+        if let Some(candidate) = selection.selected_candidate_sha.or_else(|| {
+            lifecycle
+                .read_record_bounded(&selection.run_id)
+                .ok()
+                .and_then(|record| crate::agent_task_feedback::candidate_sha(&record))
+        }) {
+            return Ok(candidate);
+        }
     }
-    agent_task_lifecycle::exact_record(&selection.run_id)
-        .ok()
-        .and_then(|record| crate::agent_task_feedback::candidate_sha(&record))
-        .ok_or_else(|| {
-            Error::validation_invalid_argument(
-                "candidate",
-                "could not derive a canonical candidate identity; pass --candidate explicitly",
-                details(),
-                None,
-            )
-        })
+    if let Some(base) = recipe.finalization["task_base_sha"].as_str() {
+        return Ok(base.to_owned());
+    }
+    if !lifecycle.read_run_state(latest_run_id)?.is_terminal() {
+        // Before the first workspace is pinned, bind the finding to the
+        // exact attempt the operator reviewed rather than inventing a SHA.
+        return Ok(format!("attempt:{latest_run_id}"));
+    }
+    Err(refusal(
+        cook_id,
+        "no candidate or pinned base is recorded; pass --candidate explicitly",
+    ))
 }
 
-/// Perform the recovery step that consumes pending feedback, returning the
-/// continuation's run ID and the recovery receipt.
-fn admit_continuation(cook_id: &str) -> Result<(String, Value)> {
-    use super::CookRecoveryStep;
-    let plan = super::plan_cook_recovery(cook_id)?;
-    match &plan.step {
-        CookRecoveryStep::Retry {
-            replaces_checkpoint: false,
-        }
-        | CookRecoveryStep::Continue { .. } => {}
-        CookRecoveryStep::None { reason } => {
-            return Err(refusal(cook_id, reason.clone(), Value::Null))
-        }
-        CookRecoveryStep::Blocked { blocker, .. } => {
-            return Err(refusal(cook_id, blocker.clone(), Value::Null))
-        }
-        step => {
-            return Err(refusal(
-                cook_id,
-                format!(
-                    "No continuation can consume feedback while recovery's next step is `{}`; run `homeboy agent-task recover {}` first",
-                    step.action_name().unwrap_or("none"),
-                    homeboy_core::error::posix_quote_arg(cook_id)
-                ),
-                Value::Null,
-            ))
-        }
-    }
-    let parameters = serde_json::from_value(serde_json::json!({}))
-        .map_err(|error| Error::internal_json(error.to_string(), None))?;
-    let (recovery, exit_code) = crate::recovery_action::execute(cook_id, parameters)?;
-    // Only a step that dispatched a continuation consumes the feedback.
-    let dispatched = matches!(
-        recovery["step"]["kind"].as_str(),
-        Some("retry" | "continue")
-    );
-    let run_id = recovery["run_id"].as_str().map(str::to_string);
-    match run_id {
-        Some(run_id) if exit_code == 0 && dispatched => Ok((run_id, recovery)),
-        _ => {
-            let message = recovery["failure"]["message"]
-                .as_str()
-                .or_else(|| recovery["step"]["reason"].as_str())
-                .unwrap_or("Recovery did not admit a continuation")
-                .to_string();
-            Err(refusal(cook_id, message, recovery))
-        }
-    }
-}
-
-fn refusal(cook_id: &str, reason: String, recovery: Value) -> Error {
-    let mut error = Error::validation_invalid_argument(
+pub(super) fn refusal(cook_id: &str, reason: &str) -> Error {
+    Error::validation_invalid_argument(
         "cook_feedback",
-        format!("Feedback refused because no continuation can consume it: {reason}"),
+        format!("Cannot continue feedback for Cook {cook_id}: {reason}"),
         Some(cook_id.to_string()),
-        None,
-    );
-    if !recovery.is_null() {
-        error.details["recovery"] = recovery;
-    }
-    error
+        Some(vec![format!(
+            "homeboy agent-task status {} --watch",
+            homeboy_core::error::posix_quote_arg(cook_id)
+        )]),
+    )
 }

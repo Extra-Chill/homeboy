@@ -88,6 +88,19 @@ pub(super) fn append_work_intent_on(connection: &Connection, intent: &WorkIntent
 }
 
 impl ObservationStore {
+    /// Enqueue work for an existing run without changing its lifecycle projection.
+    pub fn enqueue_work_intent(&self, intent: &WorkIntent) -> Result<()> {
+        let transaction = rusqlite::Transaction::new_unchecked(
+            &self.connection,
+            rusqlite::TransactionBehavior::Immediate,
+        )
+        .map_err(sqlite_error("begin work intent enqueue"))?;
+        append_work_intent_on(&transaction, intent)?;
+        transaction
+            .commit()
+            .map_err(sqlite_error("commit work intent enqueue"))
+    }
+
     /// Immutable exact intent, including intents already acknowledged by the
     /// scheduler. A child must not depend on the pending queue's current head.
     pub fn work_intent_by_id(&self, id: &str) -> Result<Option<WorkIntent>> {

@@ -2452,6 +2452,7 @@ fn schedule_terminal_cook_continuation_with(
 
 pub(crate) fn register_execution_orchestration() {
     crate::agents::agent_task_service::register_execution_step_hooks();
+    crate::agents::agent_task_service::register_cook_feedback_work();
     crate::agents::agent_task_service::register_execution_step_runner_target(Arc::new(
         homeboy::runner::lab_runner_wait_target,
     ));
