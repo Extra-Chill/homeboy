@@ -19,6 +19,7 @@ import { configuredWpCodeboxPhpunitTimeoutSeconds } from '../lib/wp-codebox-phpu
 import { configuredWpCodeboxRuntimeCrashGraceSeconds, createWpCodeboxRuntimeCrashDetector } from '../lib/wp-codebox-runtime-crash.mjs';
 import { applyLocalWorkspaceDependenciesBeforePrepare } from '../lib/local-workspace-prepare.mjs';
 import { assertIsolatedDatabaseTarget } from '../lib/wordpress-database-isolation-guard.mjs';
+import { validateObjectSettings } from '../lib/wp-codebox-object-settings.mjs';
 
 import { createPhpunitSuiteResults, readPhpunitSuiteResults } from '../lib/phpunit-suite-results.mjs';
 
@@ -48,6 +49,7 @@ const SCOPED_ZERO_TEST_CAUSES = new Set(['changed_file_filter_mismatch', 'change
 const MANAGED_DEFAULT_SUITE_TEST_DIRECTORY = 'tests';
 
 const settings = parseSettings(process.env.HOMEBOY_SETTINGS_JSON);
+validateObjectSettings(settings, 'wp_config_defines', 'bench_env', 'wp_codebox_database_service');
 // Fail closed before anything is prepared or installed: a DB target from the
 // host environment, bench_env, or wp_config_defines would install the test site
 // into that database instead of the one this runner provisions (#18886).
@@ -679,7 +681,7 @@ function killChildGroup(child, signal) {
   }
 }
 function configuredSecretValues() {
-  const configured = settings.bench_env && typeof settings.bench_env === 'object' ? settings.bench_env : {};
+  const configured = settings.bench_env ?? {};
   const databaseSecretNames = databaseService?.secretEnv || [];
   return Object.entries({ ...process.env, ...configured })
     .filter(([name, value]) => typeof value === 'string' && value.length > 0 && (databaseSecretNames.includes(name) || (/(?:auth|cookie|credential|key|nonce|passw|secret|session|token)/i.test(name) && value.length >= 8)))
@@ -1112,11 +1114,8 @@ function suiteDeclaresFile(membership, relativeFile) {
 }
 function resolveDatabaseService(configuration, environment) {
   const value = configuration.wp_codebox_database_service;
-  if (value === undefined || value === null || (isObject(value) && Object.keys(value).length === 0)) {
+  if (value === undefined || Object.keys(value).length === 0) {
     return undefined;
-  }
-  if (!isObject(value)) {
-    throw new Error('wp_codebox_database_service must be an object');
   }
   const unknownKeys = Object.keys(value).filter((key) => !['provider', 'engine', 'allowed_hosts', 'secret_env'].includes(key));
   if (unknownKeys.length > 0) {
@@ -1193,7 +1192,7 @@ function resolveDatabaseService(configuration, environment) {
   }
   const secretEnv = [...new Set(Object.values(value.secret_env))];
   const allowedHosts = [...new Set(value.allowed_hosts.map((host) => host.toLowerCase()))];
-  const benchEnv = isObject(configuration.bench_env) ? configuration.bench_env : {};
+  const benchEnv = configuration.bench_env ?? {};
   const collisions = secretEnv.filter((name) => Object.hasOwn(benchEnv, name));
   if (collisions.length > 0) {
     throw new Error(`bench_env must not expose database service administration environment: ${collisions.join(', ')}`);

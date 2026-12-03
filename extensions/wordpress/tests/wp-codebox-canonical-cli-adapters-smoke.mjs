@@ -45,27 +45,48 @@ if (args[0] === 'recipe-run') {
 await chmod(cli, 0o755);
 
 try {
+  const settings = {
+    wp_codebox_source_root: sourceRoot,
+    wp_codebox_source_subpath: sourceSubpath,
+    validation_dependencies: [component, dependency, dependency],
+    wordpress_runtime_workloads: [{ id: 'canonical-workload', run: [] }],
+    wordpress_runtime_blueprint: { steps: [] },
+    wp_config_defines: { IS_ATOMIC: true },
+    wp_codebox_bench_mounts: [{ source: path.join(component, 'db.php'), target: '/wordpress/wp-content/db.php', mode: 'readonly' }],
+    wordpress_runtime_prepare_steps: [{ command: 'wordpress.wp-cli', args: ['command=option get home'] }],
+    wordpress_runtime_post_steps: [{ command: 'wordpress.browser-probe', args: ['url=/'] }],
+    wp_codebox_extra_plugins: [{ source: 'tests/support/harness-mu', slug: 'harness-mu', loadAs: 'mu-plugin' }],
+  };
   const base = {
     HOMEBOY_COMPONENT_PATH: component,
     HOMEBOY_COMPONENT_ID: 'canonical-plugin',
     HOMEBOY_WP_CODEBOX_BIN: cli,
     OBSERVED: observed,
-    HOMEBOY_SETTINGS_JSON: JSON.stringify({
-      wp_codebox_source_root: sourceRoot,
-      wp_codebox_source_subpath: sourceSubpath,
-      validation_dependencies: [component, dependency, dependency],
-      wordpress_runtime_workloads: [{ id: 'canonical-workload', run: [] }],
-      wordpress_runtime_blueprint: { steps: [] },
-      wp_codebox_bench_mounts: [{ source: path.join(component, 'db.php'), target: '/wordpress/wp-content/db.php', mode: 'readonly' }],
-      wordpress_runtime_prepare_steps: [{ command: 'wordpress.wp-cli', args: ['command=option get home'] }],
-      wordpress_runtime_post_steps: [{ command: 'wordpress.browser-probe', args: ['url=/'] }],
-      wp_codebox_extra_plugins: [{ source: 'tests/support/harness-mu', slug: 'harness-mu', loadAs: 'mu-plugin' }],
-    }),
+    HOMEBOY_SETTINGS_JSON: JSON.stringify(settings),
   };
   const extension = path.resolve(import.meta.dirname, '..');
-  const bench = spawnSync(path.join(extension, 'scripts/bench/bench-runner-wp-codebox.sh'), [], { env: { ...process.env, ...base, HOMEBOY_BENCH_RESULTS_FILE: results }, encoding: 'utf8' });
+  const runAdapter = (runner, env) => spawnSync(path.join(extension, runner), [], { env: { ...process.env, ...base, ...env }, encoding: 'utf8' });
+  const benchRunner = 'scripts/bench/bench-runner-wp-codebox.sh';
+  const phpunitRunner = 'scripts/test/test-runner-wp-codebox.sh';
+  for (const [runner, setting, value, type] of [
+    [phpunitRunner, 'wp_config_defines', '{"IS_ATOMIC":true}', 'string'],
+    [benchRunner, 'wp_config_defines', '{"IS_ATOMIC":true}', 'string'],
+    [phpunitRunner, 'wp_codebox_database_service', null, 'null'],
+    [benchRunner, 'wordpress_runtime_blueprint', false, 'boolean'],
+    [benchRunner, 'bench_env', [], 'array'],
+  ]) {
+    const rejected = runAdapter(runner, {
+      HOMEBOY_SETTINGS_JSON: JSON.stringify({ ...settings, [setting]: value }),
+    });
+    const message = `${setting} must be a JSON object (received ${type}). Pass it with --setting-json '${setting}={...}'.`;
+    assert.notEqual(rejected.status, 0, `${runner} accepted ${type} ${setting}`);
+    assert.ok(rejected.stderr.includes(message), rejected.stderr);
+  }
+  // Rejected settings must not reach recipe build or execution; the recorded
+  // calls below should come solely from these two valid invocations.
+  const bench = runAdapter(benchRunner, { HOMEBOY_BENCH_RESULTS_FILE: results });
   assert.equal(bench.status, 0, bench.stderr);
-  const phpunit = spawnSync(path.join(extension, 'scripts/test/test-runner-wp-codebox.sh'), [], { env: { ...process.env, ...base, HOMEBOY_TEST_RESULTS_FILE: testResults, HOMEBOY_RUNTIME_WRITE_TEST_RESULTS: writeResults }, encoding: 'utf8' });
+  const phpunit = runAdapter(phpunitRunner, { HOMEBOY_TEST_RESULTS_FILE: testResults, HOMEBOY_RUNTIME_WRITE_TEST_RESULTS: writeResults });
   assert.equal(phpunit.status, 0, phpunit.stderr);
   assert.match(phpunit.stdout, /WP Codebox test run complete\./);
   const entries = (await readFile(observed, 'utf8')).trim().split('\n').map(JSON.parse);
@@ -73,6 +94,9 @@ try {
     ['recipe', 'build'], ['recipe-run', '--recipe'], ['recipe', 'build'], ['recipe-run', '--recipe'],
   ]);
   const options = entries.filter((entry) => entry.options).map((entry) => entry.options);
+  for (const { wpConfigDefines } of options) {
+    assert.deepEqual(wpConfigDefines, { IS_ATOMIC: true });
+  }
   // A relative extra-plugin source resolves inside the component checkout.
   const harnessMu = { source: path.join(component, 'tests/support/harness-mu'), slug: 'harness-mu', loadAs: 'mu-plugin' };
   assert.deepEqual(options[0].extra_plugins, [
