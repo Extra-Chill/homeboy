@@ -887,14 +887,6 @@ pub(crate) fn snapshot_cook_prompt(args: &mut AgentTaskCookArgs) -> homeboy::cor
     }
 
     let content = homeboy::agents::agent_task_prompts::read_prompt_input("-")?;
-    if content.is_empty() {
-        return Err(homeboy::core::Error::validation_invalid_argument(
-            "prompt",
-            "agent-task cook --prompt - received empty stdin",
-            None,
-            Some(vec!["Pipe a non-empty prompt, for example: homeboy agent-task cook --prompt - < task.md".to_string()]),
-        ));
-    }
     let size_bytes = content.len();
     let sha256 = format!(
         "sha256:{}",
@@ -983,14 +975,6 @@ pub(super) fn snapshot_cook_prompt_bounded(
         return Ok(());
     }
     let content = homeboy::agents::agent_task_prompts::read_prompt_input_bounded("-", timeout)?;
-    if content.is_empty() {
-        return Err(homeboy::core::Error::validation_invalid_argument(
-            "prompt",
-            "agent-task cook --prompt - received empty stdin",
-            None,
-            Some(vec!["Pipe a non-empty prompt, for example: homeboy agent-task cook --prompt - < task.md".to_string()]),
-        ));
-    }
     let size_bytes = content.len();
     let sha256 = format!(
         "sha256:{}",

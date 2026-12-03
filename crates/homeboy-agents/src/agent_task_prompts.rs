@@ -191,6 +191,31 @@ pub fn stored_prompt_ref_id(spec: &str) -> Option<&str> {
 }
 
 pub fn read_prompt_input(spec: &str) -> Result<String> {
+    non_empty_prompt(spec, read_prompt_source(spec)?)
+}
+
+/// A prompt that resolves to nothing is a broken input (a failed heredoc or
+/// `sed` leaves an empty file), never a task to dispatch.
+fn non_empty_prompt(spec: &str, content: String) -> Result<String> {
+    if !content.trim().is_empty() {
+        return Ok(content);
+    }
+    let source = match spec.trim() {
+        "-" => "stdin".to_string(),
+        spec if spec.starts_with('@') => format!("`{spec}`"),
+        _ => "the literal --prompt value".to_string(),
+    };
+    Err(Error::validation_invalid_argument(
+        "prompt",
+        format!("prompt input from {source} is empty"),
+        Some(spec.to_string()),
+        Some(vec![
+            "Write the prompt before dispatching, for example: homeboy agent-task cook --prompt - < task.md".to_string(),
+        ]),
+    ))
+}
+
+fn read_prompt_source(spec: &str) -> Result<String> {
     if spec.trim() == "-" {
         let mut buf = String::new();
         std::io::stdin().read_to_string(&mut buf).map_err(|error| {
@@ -223,6 +248,10 @@ pub fn read_prompt_input(spec: &str) -> Result<String> {
 /// a cloned path or stdin handle, so returning at the deadline cannot mutate
 /// controller state even if an underlying filesystem or pipe remains blocked.
 pub fn read_prompt_input_bounded(spec: &str, timeout: Duration) -> Result<String> {
+    non_empty_prompt(spec, read_prompt_source_bounded(spec, timeout)?)
+}
+
+fn read_prompt_source_bounded(spec: &str, timeout: Duration) -> Result<String> {
     if spec.trim() == "-" {
         return read_bounded("stdin", timeout, || read_limited(std::io::stdin()));
     }
@@ -367,6 +396,24 @@ mod tests {
         .expect_err("oversized prompt is rejected before reading");
         assert_eq!(error.details["reason"], "preview_prompt_input_too_large");
         assert_eq!(error.details["max_bytes"], MAX_PROMPT_INPUT_BYTES);
+    }
+
+    /// An empty prompt file (a failed heredoc or `sed`) or a blank literal is
+    /// rejected before dispatch, through both the Cook and preview readers.
+    #[test]
+    fn empty_prompt_inputs_are_rejected() {
+        let empty = tempfile::NamedTempFile::new().expect("empty prompt file");
+        fs::write(empty.path(), " \n\t\n").expect("write blank prompt");
+        let file = format!("@{}", empty.path().display());
+        for spec in [file.as_str(), "", "  \n"] {
+            for result in [
+                read_prompt_input(spec),
+                read_prompt_input_bounded(spec, Duration::from_secs(1)),
+            ] {
+                let error = result.expect_err("blank prompt is rejected");
+                assert!(error.message.contains("is empty"), "{spec:?}: {error:?}");
+            }
+        }
     }
 
     #[test]
