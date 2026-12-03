@@ -135,6 +135,11 @@ Choosing between the commands that act on an existing run:
 - `recover` acts: it performs the one next recovery step a stopped Cook's state names.
 - `cancel` is a terminal stop: a queued or stale-running run is marked cancelled and nothing resumes it.
 
+The first lifecycle open after an upgrade may repair legacy Cook scheduler
+records in the existing v32 store. This does not resume the Cook or change
+its candidate. Upgrade any older controller or daemon that writes to the same
+store so it cannot write the retired scheduler format again.
+
 | Subcommand | Purpose |
 |---|---|
 | `run-plan` | Run an `AgentTaskPlan` through the built-in Pi executor. |

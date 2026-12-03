@@ -25,6 +25,124 @@ fn record(store: &AgentTaskLifecycleStore, run_id: &str, marker: &str) -> AgentT
 }
 
 #[test]
+fn status_repairs_legacy_cook_schedulers_before_strict_decode() {
+    use crate::agent_task_lifecycle::{status_in_store, CookContinuationScheduler, RunOwnerRole};
+    use homeboy_core::observation::ObservationStore;
+    use rusqlite::{params, Connection};
+    use sha2::{Digest, Sha256};
+
+    let context = homeboy_core::test_support::HermeticTestContext::new();
+    let roots = context.path_roots();
+    let store = AgentTaskLifecycleStore::new(roots.clone());
+    store.open_observation_initialized().unwrap();
+    let db = Connection::open(store.observation_db_path()).unwrap();
+    let cases = [
+        "queued",
+        "running",
+        "succeeded",
+        "failed",
+        "cancelled",
+        "missing",
+        "externalized",
+        "current",
+    ];
+    for status in cases {
+        let mut attempt = record(&store, status, "preserve candidate evidence");
+        attempt.set_state_for_test(RunExecutionState::CandidateRecoverable);
+        store.write_record(&attempt).unwrap();
+        let job_id = uuid::Uuid::new_v4().to_string();
+        if !matches!(status, "missing" | "externalized" | "current") {
+            db.execute(
+                "INSERT INTO daemon_jobs VALUES (?1, ?2, ?3, 0, 0, '{}')",
+                params![job_id, status, matches!(status, "queued" | "running")],
+            )
+            .unwrap();
+        }
+        let scheduler = if status == "current" {
+            json!({"status": "awaiting_artifact_projection", "reason": "pending upload"})
+        } else {
+            json!({"status": "scheduled", "job_id": job_id})
+        };
+        let continuation = json!({
+            "work": {"cook_id": "cook", "state": "pending", "generation": 7, "retries": 2},
+            "scheduler": scheduler,
+        });
+        db.execute(
+            r#"UPDATE runs SET metadata_json = json_set(metadata_json,
+                '$.agent_task_run.cook_continuation', json(?1),
+                '$.agent_task_run.run_owners', json('[{"role":"runner","pid":42}]')) WHERE id = ?2"#,
+            params![continuation.to_string(), status],
+        ).unwrap();
+    }
+    // The metadata cap can move the enclosing record out of SQLite. Seed
+    // the same content-addressed shape so the scan cannot rely on inline JSON.
+    let raw = ObservationStore::open_readonly_in_roots(&roots).unwrap();
+    let payload =
+        raw.get_run("externalized").unwrap().unwrap().metadata_json["agent_task_run"].to_string();
+    let digest = format!("{:x}", Sha256::digest(payload.as_bytes()));
+    let payload_dir = roots.artifacts().join("metadata-payloads");
+    std::fs::create_dir_all(&payload_dir).unwrap();
+    std::fs::write(payload_dir.join(&digest), &payload).unwrap();
+    db.execute(
+        "UPDATE runs SET metadata_json = json_set(metadata_json, '$.agent_task_run', json(?1)) WHERE id = 'externalized'",
+        [json!({"metadata_payload": {"sha256": digest, "bytes": payload.len()}}).to_string()],
+    ).unwrap();
+    db.pragma_update(None, "user_version", 0).unwrap();
+    let legacy = raw.get_run("missing").unwrap().unwrap();
+    assert!(serde_json::from_value::<AgentTaskRunRecord>(
+        legacy.metadata_json["agent_task_run"].clone()
+    )
+    .is_err());
+    let current = raw.get_run("current").unwrap().unwrap();
+
+    for status in cases {
+        let attempt = status_in_store(&store, status).unwrap();
+        assert_eq!(attempt.state(), RunExecutionState::CandidateRecoverable);
+        assert_eq!(
+            attempt.metadata["store_marker"],
+            "preserve candidate evidence"
+        );
+        let work = attempt.cook_continuation_work().unwrap();
+        assert_eq!((work.generation, work.retries), (7, 2));
+        assert_eq!(
+            attempt.run_owner(RunOwnerRole::Runner).unwrap().pid(),
+            Some(42)
+        );
+        let owner = attempt.daemon_run_owner(RunOwnerRole::ContinuationScheduler);
+        assert_eq!(owner.is_some(), matches!(status, "queued" | "running"));
+        if let Some(owner) = owner {
+            let job_id: String = db
+                .query_row(
+                    "SELECT job_id FROM daemon_jobs WHERE status = ?1",
+                    [status],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(owner.job_id, job_id);
+        }
+        match (status, &attempt.cook_continuation().unwrap().scheduler) {
+            ("failed", Some(CookContinuationScheduler::Failed { message, .. })) => {
+                assert!(message.contains("scheduler job"));
+            }
+            ("current", Some(CookContinuationScheduler::AwaitingArtifactProjection { .. })) => {}
+            (status, None) if !matches!(status, "failed" | "current") => {}
+            (_, scheduler) => panic!("unexpected scheduler for {status}: {scheduler:?}"),
+        }
+    }
+    assert_eq!(raw.get_run("current").unwrap().unwrap(), current);
+    let migrated = raw.get_run("queued").unwrap().unwrap();
+    // Reopening after the job finishes must not run the repair again or
+    // remove custody now owned by the normal lifecycle.
+    db.execute(
+        "UPDATE daemon_jobs SET status = 'succeeded' WHERE status = 'queued'",
+        [],
+    )
+    .unwrap();
+    assert!(store.open_observation_readonly().unwrap().is_readonly());
+    assert_eq!(raw.get_run("queued").unwrap().unwrap(), migrated);
+}
+
+#[test]
 fn annotations_use_the_current_revision_and_only_commit_when_requested() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
     let store = AgentTaskLifecycleStore::new(context.path_roots());

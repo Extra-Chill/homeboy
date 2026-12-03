@@ -244,7 +244,14 @@ impl AgentTaskLifecycleStore {
     /// resolution ambient, so a reader opened from injected roots reported
     /// artifacts against a different root than the database it read them from
     /// (#7505).
+    /// On an older v32 store the first lifecycle open repairs legacy Cook
+    /// scheduler payloads before returning the read-only handle.
     pub fn open_observation_readonly(&self) -> Result<ObservationStore> {
+        count_observation_open();
+        ObservationStore::open_lifecycle_reader_in_roots(&self.roots)
+    }
+
+    fn open_observation_without_repair(&self) -> Result<ObservationStore> {
         count_observation_open();
         ObservationStore::open_readonly_in_roots(&self.roots)
     }
@@ -1031,7 +1038,7 @@ impl AgentTaskLifecycleStore {
     /// exactly when [`parse_record_from_run`] has something to decode.
     pub fn record_exists_readonly(&self, run_id: &str) -> Result<bool> {
         Ok(self
-            .open_observation_readonly()?
+            .open_observation_without_repair()?
             .get_run(run_id)?
             .is_some_and(|run| {
                 run.kind == "agent-task" && run.metadata_json.get("agent_task_run").is_some()
@@ -2632,7 +2639,7 @@ pub(super) fn read_record(run_id: &str) -> Result<AgentTaskRunRecord> {
 }
 
 /// Read one durable record under the observation store's read-only busy budget.
-/// Inspection must not initialize, migrate, or contend like a writer.
+/// Inspection does not initialize the store or run startup artifact maintenance.
 pub(super) fn read_record_bounded(run_id: &str) -> Result<AgentTaskRunRecord> {
     default_store()?.read_record_bounded(run_id)
 }
@@ -2745,7 +2752,7 @@ pub(super) fn projected_cook_index_in_store(
     cook_id: &str,
 ) -> Result<Option<AgentTaskCookIndex>> {
     let Some(projection) = store
-        .open_observation_readonly()?
+        .open_observation_without_repair()?
         .control_plane_resource_projection("agent_task_run", cook_id)?
     else {
         return Ok(None);

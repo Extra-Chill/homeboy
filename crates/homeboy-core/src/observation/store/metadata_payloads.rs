@@ -262,17 +262,7 @@ fn load_payload(
 /// Parsed payloads are cached process-wide by digest, so repeated resolution
 /// of the same immutable payload skips the file read, digest and parse.
 pub fn resolve_metadata_payload(value: &Value, root: &Path) -> Result<Value> {
-    if let Some(reference) = value.get(REFERENCE) {
-        let sha = reference
-            .get("sha256")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(Error::internal_unexpected(
-                "Invalid metadata payload digest",
-            ));
-        }
-        let payload = load_payload(sha, reference.get("bytes").and_then(Value::as_u64), root)?;
+    if let Some(payload) = load_metadata_reference(value, root)? {
         return resolve_metadata_payload(&payload, root);
     }
     // Build the resolved tree once; cloning the subtree at every level makes
@@ -290,6 +280,26 @@ pub fn resolve_metadata_payload(value: &Value, root: &Path) -> Result<Value> {
             .map(Value::Array),
         _ => Ok(value.clone()),
     }
+}
+
+/// Load just the referenced node, leaving any nested references intact.
+pub(super) fn load_metadata_reference(
+    value: &Value,
+    root: &Path,
+) -> Result<Option<std::sync::Arc<Value>>> {
+    if let Some(reference) = value.get(REFERENCE) {
+        let sha = reference
+            .get("sha256")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(Error::internal_unexpected(
+                "Invalid metadata payload digest",
+            ));
+        }
+        return load_payload(sha, reference.get("bytes").and_then(Value::as_u64), root).map(Some);
+    }
+    Ok(None)
 }
 
 impl ObservationStore {
