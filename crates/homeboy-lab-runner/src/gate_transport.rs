@@ -347,11 +347,9 @@ fn gate_printed_nothing(
     .with_retryable(true)
 }
 
-/// A terminal gate job whose stdout carried no receipt location never
-/// delivered the artifact the controller verifies, so the candidate was not
-/// judged. Name the job and the receipt path it should have written, and keep
-/// it a retryable non-execution so Cook defers the gate with the candidate
-/// preserved instead of failing the run (#18121).
+/// A terminal gate job without a receipt never judged the candidate. Preserve
+/// an explicit validation refusal; otherwise the missing evidence is a
+/// retryable transport failure (#18121).
 fn missing_terminal_artifact_evidence(
     job_id: &str,
     receipt_file: &str,
@@ -360,6 +358,29 @@ fn missing_terminal_artifact_evidence(
     stderr: &str,
     private: bool,
 ) -> Error {
+    if let Some(code) = terminal_envelope_error_code(envelope)
+        .and_then(serde_json::Value::as_str)
+        .filter(|code| code.starts_with("validation."))
+    {
+        let message = envelope
+            .pointer("/diagnostics/message")
+            .or_else(|| envelope.pointer("/error/message"))
+            .or_else(|| envelope.get("message"))
+            .or_else(|| envelope.get("summary"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("runner rejected the Lab gate request");
+        return Error::new(
+            homeboy_core::ErrorCode::from_str(code)
+                .unwrap_or(homeboy_core::ErrorCode::ValidationInvalidArgument),
+            homeboy_core::redaction::redact_string(message),
+            serde_json::json!({
+                "stage": "terminal_projection",
+                "job_id": job_id,
+                "error_code": code,
+            }),
+        )
+        .with_retryable(false);
+    }
     let diagnostic = terminal_envelope_diagnostic(envelope, stdout_bytes);
     let location = format!("runner job `{job_id}` wrote no receipt location for `{receipt_file}`");
     let message = if private {
@@ -404,14 +425,20 @@ fn terminal_receipt_stream<'a>(result: &'a serde_json::Value, job_id: &str) -> R
         })
 }
 
+fn terminal_envelope_error_code(value: &serde_json::Value) -> Option<&serde_json::Value> {
+    value
+        .pointer("/diagnostics/code")
+        .or_else(|| value.pointer("/error/code"))
+        .or_else(|| value.get("error_code"))
+}
+
 /// Summarize a non-receipt envelope without copying arbitrary gate output.
 fn terminal_envelope_diagnostic(value: &serde_json::Value, stdout_bytes: usize) -> String {
     let diagnostic = homeboy_core::redaction::redact_json(&serde_json::json!({
         "schema": value.get("schema"),
         "success": value.get("success"),
         "summary": value.get("summary"),
-        "error_code": value.pointer("/diagnostics/code")
-            .or_else(|| value.pointer("/error/code")),
+        "error_code": terminal_envelope_error_code(value),
         "stdout_bytes": stdout_bytes,
     }));
     diagnostic.to_string()
@@ -1267,6 +1294,9 @@ fn settle_terminal_gate_job(
     // gate-execute that printed no envelope still names its stderr (#17649).
     let value: serde_json::Value = decode_gate_json("gate_stdout", stdout.as_bytes(), private)
         .map_err(|mut error| {
+            error.code = homeboy_core::ErrorCode::RunnerLabTransportFailure;
+            error.retryable = Some(true);
+            error.details["gate_disposition"] = serde_json::json!("unavailable");
             error.details["stage"] = serde_json::json!("terminal_projection");
             error.details["job_id"] = serde_json::json!(job_id);
             if !private {
@@ -2107,6 +2137,34 @@ mod public_error_tests {
                 "/runner/workspace/.homeboy/gate-receipt.json"
             );
             assert_eq!(public.message.contains("stderr line"), !private);
+        }
+    }
+
+    #[test]
+    fn terminal_validation_envelope_without_receipt_preserves_non_retryable_cause() {
+        let message = "Invalid argument 'gate.environment': Lab gates require private HOME and XDG directories";
+        for envelope in [
+            serde_json::json!({"error_code": "validation.invalid_argument", "message": message}),
+            serde_json::json!({"success": false, "diagnostics": {
+                "code": "validation.invalid_argument", "message": message, "retryable": true
+            }}),
+        ] {
+            let error = missing_terminal_artifact_evidence(
+                "job-validation",
+                "gate-receipt.json",
+                &envelope,
+                42,
+                "",
+                false,
+            );
+            let public = lab_gate_public_error(&error, "homeboy://run/x/artifact/y".into());
+            assert_eq!(public.code.as_str(), "validation.invalid_argument");
+            assert_eq!(public.retryable, Some(false));
+            assert_eq!(public.details["diagnostic"]["message"], message);
+            assert!(public.message.contains(message));
+            assert!(
+                !homeboy_agents::agent_task_gate::placement::is_lab_gate_transport_failure(&public)
+            );
         }
     }
 

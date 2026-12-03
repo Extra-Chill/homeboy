@@ -87,6 +87,10 @@ error names the runner and the runner-only upgrade command.
 `--gate-input-source` records provenance for already-snapshotted verification
 programs. Neither flag supplies a shared gate/provider file.
 
+Lab gates always use private HOME and XDG directories. Preview and admission
+reject `--isolate-gate-home false` or `--isolate-gate-xdg false` for Lab gates
+before starting a provider attempt.
+
 With `--isolate-gate-home` or `--isolate-gate-xdg`, Homeboy puts the isolated
 roots under the gate's temporary directory and sets `TMPDIR`, `TMP`, and `TEMP`
 to that directory. It uses the invocation's managed scratch when the gate

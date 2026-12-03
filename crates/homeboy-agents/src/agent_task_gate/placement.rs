@@ -800,11 +800,11 @@ fn adoption_outcome(job: &LabGateSubmittedJob, adopted: bool, reason: &str) -> s
 /// the recorded candidate and gate command, bound by the receipt's request
 /// identity and candidate (`verify_receipt`). A receipt that cannot be read
 /// withdraws the job; one bound to another request leaves it for another gate.
-fn adopt_finished_gate_job(cwd: &Path, request: &LabGateRequest) -> Option<LabGateReceipt> {
+fn adopt_finished_gate_job(cwd: &Path, request: &LabGateRequest) -> Result<Option<LabGateReceipt>> {
     if request.preflight_only {
-        return None;
+        return Ok(None);
     }
-    let identity = request.identity().ok()?;
+    let identity = request.identity()?;
     let offered = ADOPTABLE_GATE_JOBS.with(|slot| {
         slot.borrow().as_ref().map(|adoption| {
             adoption
@@ -821,7 +821,10 @@ fn adopt_finished_gate_job(cwd: &Path, request: &LabGateRequest) -> Option<LabGa
                 })
                 .collect::<Vec<_>>()
         })
-    })?;
+    });
+    let Some(offered) = offered else {
+        return Ok(None);
+    };
     let settle = |job: &LabGateSubmittedJob, adopted: bool, reason: String, withdraw: bool| {
         ADOPTABLE_GATE_JOBS.with(|slot| {
             let mut slot = slot.borrow_mut();
@@ -861,6 +864,9 @@ fn adopt_finished_gate_job(cwd: &Path, request: &LabGateRequest) -> Option<LabGa
                     format!("receipt_unavailable: {}", error.message),
                     true,
                 );
+                if is_terminal_gate_validation_error(&error) {
+                    return Err(error);
+                }
                 continue;
             }
         };
@@ -882,9 +888,9 @@ fn adopt_finished_gate_job(cwd: &Path, request: &LabGateRequest) -> Option<LabGa
             ),
             true,
         );
-        return Some(receipt);
+        return Ok(Some(receipt));
     }
-    None
+    Ok(None)
 }
 
 pub(crate) fn with_local_reserve_recovery(mut error: Error) -> Error {
@@ -897,6 +903,18 @@ pub(crate) fn with_local_reserve_recovery(mut error: Error) -> Error {
         }
     }
     error
+}
+
+/// Lab gates always materialize their environment in private directories.
+pub(super) fn validate_lab_gate_environment(policy: &AgentTaskGateEnvironmentPolicy) -> Result<()> {
+    if !policy.isolate_home || !policy.isolate_xdg {
+        return Err(Error::invalid_argument(
+            "gate.environment",
+            "Lab gates require private HOME and XDG directories",
+        )
+        .with_hint("Lab gates are always isolated; remove `--isolate-gate-home false`."));
+    }
+    Ok(())
 }
 
 pub(crate) fn declared_runner(command: &str) -> Result<Option<String>> {
@@ -997,6 +1015,13 @@ pub fn is_lab_gate_transport_failure(error: &Error) -> bool {
         && details.get("stage").and_then(serde_json::Value::as_str) != Some("readiness")
         && error.code != homeboy_core::ErrorCode::GateRuntimeUnavailable
         && (error.code != homeboy_core::ErrorCode::RunnerVersionSkew || is_runner_build_skew(error))
+}
+
+/// A typed refusal from the runner, not a missing or unverifiable receipt.
+pub(crate) fn is_terminal_gate_validation_error(error: &Error) -> bool {
+    error.retryable == Some(false)
+        && error.code.as_str().starts_with("validation.")
+        && error.details["stage"] == "terminal_projection"
 }
 
 fn is_retryable_pre_spawn_failure(error: &Error) -> bool {
@@ -1104,7 +1129,7 @@ pub(super) fn dispatch(
         // already ran the gate: adopt its receipt instead of running it again
         // (#18727). Its verdict goes through the same checks as a fresh one.
         let adopted = if attempt == 0 {
-            adopt_finished_gate_job(cwd, request)
+            adopt_finished_gate_job(cwd, request)?
         } else {
             None
         };
@@ -1119,6 +1144,7 @@ pub(super) fn dispatch(
         };
         let result = match executed {
             Ok(receipt) => receipt,
+            Err(error) if is_terminal_gate_validation_error(&error) => return Err(error),
             Err(error) => {
                 let error = gate_execute_unavailable(error, "transport", None);
                 return Ok(non_execution_report(request, &error));
@@ -1702,12 +1728,7 @@ fn execute_with_context_and_resources(
     );
     environment.variables.insert(homeboy_core::observation::LAB_OFFLOAD_METADATA_ENV.to_string(),
         serde_json::json!({"schema": "homeboy/lab-offload-subprocess/v1", "runner_id": context.runner_id(), "runner_job_execution_context": context.evidence_record()?}).to_string());
-    if !environment.isolate_home || !environment.isolate_xdg {
-        return Err(Error::invalid_argument(
-            "gate.environment",
-            "Lab gates require private HOME and XDG directories",
-        ));
-    }
+    validate_lab_gate_environment(&environment)?;
     // Dependency setup and the gate command each get the Lab gate limit
     // (#19792): setup is bounded by it, and the command's wall-clock budget
     // starts when its process spawns, so setup, materialization, and lock
