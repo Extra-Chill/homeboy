@@ -487,7 +487,6 @@ pub fn record_lab_staging_json_error(
     attachment_kind: &str,
     error: &Error,
 ) -> Result<()> {
-    let mut record = lifecycle_store.read_record(&sanitize_run_id(run_id))?;
     let parse = error
         .details
         .get("json_parse")
@@ -508,11 +507,18 @@ pub fn record_lab_staging_json_error(
         "attachment": attachment,
         "parse": parse,
     });
-    let metadata = record.ensure_metadata_object();
-    if let Some(existing) = metadata.get("lab_staging_diagnostic") {
-        if existing == &diagnostic {
-            return Ok(());
+    let mut differs = false;
+    lifecycle_store.mutate_record(&sanitize_run_id(run_id), |record| {
+        let metadata = record.ensure_metadata_object();
+        if let Some(existing) = metadata.get("lab_staging_diagnostic") {
+            differs = existing != &diagnostic;
+            return RecordMutation::Skip;
         }
+        metadata.insert("lab_staging_diagnostic".to_string(), diagnostic);
+        record.updated_at = Some(now_timestamp());
+        RecordMutation::RenewWorkspace
+    })?;
+    if differs {
         return Err(Error::validation_invalid_argument(
             "lab_staging_diagnostic",
             "a different Lab staging diagnostic is already authoritative for this run",
@@ -520,9 +526,7 @@ pub fn record_lab_staging_json_error(
             None,
         ));
     }
-    metadata.insert("lab_staging_diagnostic".to_string(), diagnostic);
-    record.updated_at = Some(now_timestamp());
-    lifecycle_store.commit_record(&mut record)
+    Ok(())
 }
 
 /// Apply a Lab offload progress annotation to the record read under the
@@ -970,8 +974,12 @@ fn record_lab_offload_proxy_in_store(
     if record.state().is_terminal() {
         return Ok(record);
     }
-    {
-        let metadata = record.ensure_metadata_object();
+    lifecycle_store.mutate_record(&run_id, |stored| {
+        if stored.state().is_terminal() || stored.lab_handoff() != record.lab_handoff() {
+            return RecordMutation::Skip;
+        }
+        stored.plan_path = record.plan_path;
+        let metadata = stored.ensure_metadata_object();
         metadata.insert("kind".to_string(), json!("lab_offload_controller_proxy"));
         // This record is the controller's durable projection of a runner handoff.
         // It remains controller-owned until a runner-local record is independently
@@ -1008,10 +1016,10 @@ fn record_lab_offload_proxy_in_store(
             )
             .unwrap_or(Value::Null),
         );
-    }
-    record.updated_at = Some(now_timestamp());
-    lifecycle_store.commit_record(&mut record)?;
-    lifecycle_store.read_record(&record.run_id)
+        stored.updated_at = Some(now_timestamp());
+        RecordMutation::RenewWorkspace
+    })?;
+    lifecycle_store.read_record(&run_id)
 }
 
 fn validate_lab_handoff_plan(durable_plan: Option<&AgentTaskPlan>) -> Result<()> {

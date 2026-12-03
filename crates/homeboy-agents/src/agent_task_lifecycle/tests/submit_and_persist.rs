@@ -3259,7 +3259,7 @@ fn terminal_projection_is_reader_complete_after_commit_and_retry_is_idempotent()
         aggregate.events[0].state = ControlPlaneState::CandidateRecoverable;
         let snapshot = terminal_child_snapshot(&aggregate);
 
-        reconcile_runner_job_snapshot(&mut record, &snapshot)
+        reconcile_runner_job_snapshot_in_store(&test_lifecycle_store(), &mut record, &snapshot)
             .expect("terminal projection committed");
 
         assert_eq!(
@@ -3310,7 +3310,8 @@ fn terminal_projection_is_reader_complete_after_commit_and_retry_is_idempotent()
         );
         assert_eq!(artifacts.artifacts[0].id, "recoverable.patch");
 
-        reconcile_runner_job_snapshot(&mut record, &snapshot).expect("idempotent retry");
+        reconcile_runner_job_snapshot_in_store(&test_lifecycle_store(), &mut record, &snapshot)
+            .expect("idempotent retry");
         assert_eq!(record.state(), RunExecutionState::CandidateRecoverable);
     });
 }

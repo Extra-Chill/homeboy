@@ -2672,11 +2672,12 @@ pub fn persist_notification_route(
     run_id: &str,
     route: &homeboy_core::notification_route::NotificationRoute,
 ) -> Result<()> {
-    store::mutate_record(run_id, |record| {
-        route.insert_into_metadata(&mut record.metadata);
-        true
-    })
-    .map(|_| ())
+    AgentTaskLifecycleStore::from_environment()?
+        .mutate_record(run_id, |record| {
+            route.insert_into_metadata(&mut record.metadata);
+            true
+        })
+        .map(|_| ())
 }
 
 /// Read back the route a run was launched with.
@@ -3531,40 +3532,37 @@ pub fn record_cook_terminal_result_in_store(
     let record = lifecycle_store.with_store_lock(|| {
         let mut outcome = RunExecutionState::Unknown;
         let mut cook_id = run_id.clone();
-        let committed = lifecycle_store.mutate_record_locked_without_terminal_projection(
-            &run_id,
-            |record| {
-                cook_id = record.metadata["cook_id"]
-                    .as_str()
-                    .unwrap_or(&run_id)
-                    .to_owned();
-                outcome = super::cook_run_state::admitted_state(
-                    record,
-                    cook_terminal_state(record, status, exit_code),
-                );
-                let changed = crate::agent_task_service::CookOutcome::write(
-                    &mut record.metadata,
-                    Some(crate::agent_task_service::CookOutcome {
-                        status: Some(status),
-                        exit_code: Some(exit_code),
-                    }),
-                );
-                // A controller error after a completed provider is a Cook failure,
-                // not a failed provider execution. Preserve the separate attempt so
-                // an exact retry can return the completed successor without replay.
-                let completed_provider = status == CookStatus::DurableFailure
-                    && record.state() == RunExecutionState::Succeeded
-                    && outcome == RunExecutionState::Failed
-                    && cook_id != run_id;
-                if outcome != record.state() && !completed_provider {
-                    record.updated_at = Some(now_timestamp());
-                    set_run_state(record, outcome);
-                    true
-                } else {
-                    changed
-                }
-            },
-        )?;
+        let committed = lifecycle_store.mutate_record(&run_id, |record| {
+            cook_id = record.metadata["cook_id"]
+                .as_str()
+                .unwrap_or(&run_id)
+                .to_owned();
+            outcome = super::cook_run_state::admitted_state(
+                record,
+                cook_terminal_state(record, status, exit_code),
+            );
+            let changed = crate::agent_task_service::CookOutcome::write(
+                &mut record.metadata,
+                Some(crate::agent_task_service::CookOutcome {
+                    status: Some(status),
+                    exit_code: Some(exit_code),
+                }),
+            );
+            // A controller error after a completed provider is a Cook failure,
+            // not a failed provider execution. Preserve the separate attempt so
+            // an exact retry can return the completed successor without replay.
+            let completed_provider = status == CookStatus::DurableFailure
+                && record.state() == RunExecutionState::Succeeded
+                && outcome == RunExecutionState::Failed
+                && cook_id != run_id;
+            if outcome != record.state() && !completed_provider {
+                record.updated_at = Some(now_timestamp());
+                set_run_state(record, outcome);
+                true
+            } else {
+                changed
+            }
+        })?;
         let record = match committed {
             Some(record) => record,
             None => lifecycle_store.read_record(&run_id)?,
@@ -3652,7 +3650,7 @@ fn settle_cook_root_locked(
         && cook_id != attempt.run_id
         && lifecycle_store.record_exists(cook_id)?
     {
-        lifecycle_store.mutate_record_locked_without_terminal_projection(cook_id, |root| {
+        lifecycle_store.mutate_record(cook_id, |root| {
             if !root.state().can_transition_to(outcome) {
                 outcome = root.state();
             }
@@ -4088,23 +4086,6 @@ pub(crate) fn annotate_local_provider_ownership(
         has_failed,
         has_cancelled,
         recovery_identity,
-    }
-}
-
-/// Reconcile the ownership captured at the local provider boundary. A local
-/// provider has no opaque remote handle, so its reserving process is the only
-/// durable authority that can prove the reservation is still executing.
-fn reconcile_local_provider_ownership(
-    lifecycle_store: &AgentTaskLifecycleStore,
-    record: &mut AgentTaskRunRecord,
-) -> Result<bool> {
-    match annotate_local_provider_ownership(record) {
-        LocalProviderOwnerDecision::StayRunning => Ok(true),
-        LocalProviderOwnerDecision::NotApplicable => Ok(false),
-        LocalProviderOwnerDecision::Interrupted { .. } => {
-            *record = record_interrupted_local_owner_in_store(lifecycle_store, &record.run_id)?;
-            Ok(false)
-        }
     }
 }
 
@@ -4994,7 +4975,29 @@ fn reconcile_resolved_run_state_in_store(
                 }
             };
         } else {
-            lifecycle_store.commit_record(&mut record)?;
+            record = match lifecycle_store.mutate_record(resolved_run_id, |stored| {
+                if stored.revision != record.revision {
+                    return RecordMutation::Skip;
+                }
+                let metadata = stored.ensure_metadata_object();
+                for key in [
+                    "controller_job_cancellation",
+                    "controller_job_cancellation_status_error",
+                ] {
+                    match record.metadata.get(key) {
+                        Some(value) => {
+                            metadata.insert(key.into(), value.clone());
+                        }
+                        None => {
+                            metadata.remove(key);
+                        }
+                    }
+                }
+                RecordMutation::RenewWorkspace
+            })? {
+                Some(committed) => committed,
+                None => lifecycle_store.read_record(resolved_run_id)?,
+            };
         }
     }
     if !record.state().is_terminal() {
@@ -5016,7 +5019,21 @@ fn reconcile_resolved_run_state_in_store(
                         |_, _| Ok(()),
                     )
                 } else {
-                    lifecycle_store.commit_record(&mut reconciled)
+                    lifecycle_store
+                        .mutate_record(resolved_run_id, |stored| {
+                            if stored.state() != record.state()
+                                || stored.lab_handoff() != record.lab_handoff()
+                            {
+                                return RecordMutation::Skip;
+                            }
+                            apply_aggregate_to_record(stored, &projection_plan, &aggregate);
+                            if stored.state() == record.state() {
+                                RecordMutation::RenewWorkspace
+                            } else {
+                                RecordMutation::Skip
+                            }
+                        })
+                        .map(|committed| reconciled = committed.unwrap_or(record.clone()))
                 };
                 if let Err(error) = committed {
                     reconciled
@@ -5028,18 +5045,27 @@ fn reconcile_resolved_run_state_in_store(
             }
         }
     }
-    if reconcile_local_provider_ownership(lifecycle_store, &mut record)? {
-        lifecycle_store.commit_record(&mut record)?;
+    if record.state() == RunExecutionState::Running && !record.is_runner_backed() {
+        let mut interrupted = false;
+        if let Some(committed) = lifecycle_store.mutate_record(resolved_run_id, |stored| {
+            let decision = annotate_local_provider_ownership(stored);
+            interrupted = matches!(decision, LocalProviderOwnerDecision::Interrupted { .. });
+            if matches!(decision, LocalProviderOwnerDecision::StayRunning) {
+                RecordMutation::RenewWorkspace
+            } else {
+                RecordMutation::Skip
+            }
+        })? {
+            record = committed;
+        } else if interrupted {
+            record = record_interrupted_local_owner_in_store(lifecycle_store, resolved_run_id)?;
+        }
     }
     // The only genuinely-remote step. Skipping it for a controller-local
     // record is what keeps this answerable while the Lab is wedged (#10418).
     let runner_probe = runner_probe_plan(&record, options);
-    let before_liveness_reconciliation = record.clone();
     if runner_probe.performed {
-        reconcile_runner_job_state_in_store(lifecycle_store, &mut record)?;
-    }
-    if record != before_liveness_reconciliation {
-        lifecycle_store.commit_record(&mut record)?;
+        reconcile_runner_job_state_in_store(lifecycle_store, &mut record, true)?;
     }
     // A `CandidateRecoverable` latch whose adoption (and any dispatched
     // remediation) concluded resolves to the record's true terminal fact,
@@ -5295,45 +5321,40 @@ pub fn run_record_exists_resolved_in_store(
 /// Stamp the resume request and re-enter Running inside an explicitly rooted
 /// store.
 ///
-/// Every part of this follows the injected root, and each for its own reason.
-/// The terminal guard is decided from this store's own record: read ambiently,
-/// another home's copy of the same identity could refuse a resumable run, or
-/// admit a resume into a lifecycle that already finished here. The resume stamp
-/// then has to land on the same record the guard just read, or the evidence that
-/// a resume was requested ends up in a home that never resumed anything.
-///
-/// The transition itself goes through `mark_running_in_store` rather than the
-/// ambient `mark_running`, and that is the half that matters most: `mark_running`
-/// carries the live-owner and terminal guards. Evaluated ambiently, those
-/// guards would read another home's record while the state it wrote landed
-/// somewhere the resuming controller never reads.
+/// The resume stamp and guarded state transition use the same store.
 pub(crate) fn mark_resuming_in_store(
     lifecycle_store: &AgentTaskLifecycleStore,
     run_id: &str,
 ) -> Result<AgentTaskRunRecord> {
-    let mut record = lifecycle_store.read_record(&sanitize_run_id(run_id))?;
-    if matches!(
-        record.state(),
-        RunExecutionState::Succeeded
-            | RunExecutionState::PartialFailure
-            | RunExecutionState::Failed
-            | RunExecutionState::Cancelled
-    ) {
-        return Err(Error::validation_invalid_argument(
-            "run_id",
-            format!(
-                "agent-task run '{}' is already terminal with state {:?}",
-                record.run_id,
-                record.state()
-            ),
-            Some(record.run_id),
-            None,
-        ));
+    let mut refused = None;
+    lifecycle_store.mutate_record(&sanitize_run_id(run_id), |record| {
+        if matches!(
+            record.state(),
+            RunExecutionState::Succeeded
+                | RunExecutionState::PartialFailure
+                | RunExecutionState::Failed
+                | RunExecutionState::Cancelled
+        ) {
+            refused = Some(Error::validation_invalid_argument(
+                "run_id",
+                format!(
+                    "agent-task run '{}' is already terminal with state {:?}",
+                    record.run_id,
+                    record.state()
+                ),
+                Some(record.run_id.clone()),
+                None,
+            ));
+            return RecordMutation::Skip;
+        }
+        record
+            .ensure_metadata_object()
+            .insert("resume_requested_at".to_string(), json!(now_timestamp()));
+        RecordMutation::RenewWorkspace
+    })?;
+    if let Some(error) = refused {
+        return Err(error);
     }
-
-    let metadata = record.ensure_metadata_object();
-    metadata.insert("resume_requested_at".to_string(), json!(now_timestamp()));
-    lifecycle_store.commit_record(&mut record)?;
     mark_running_in_store(lifecycle_store, run_id)
 }
 
@@ -5470,7 +5491,7 @@ pub fn relaunch_unmaterialized_cook_in_store(
             &format!("relaunched from Cook {}", source.run_id),
             metadata,
         )?;
-        store.mutate_record_locked_without_terminal_projection(&source.run_id, |record| {
+        store.mutate_record(&source.run_id, |record| {
             record.metadata["recovered_by"] =
                 json!({ "run_id": relaunch.run_id, "recovered_at": recovered_at });
             true
@@ -6381,7 +6402,7 @@ pub fn record_cook_attempt_in_store(
             && previous_latest.as_ref() != Some(latest)
             && lifecycle_store.record_exists(&cook_id)?
         {
-            lifecycle_store.mutate_record_locked_without_terminal_projection(&cook_id, |root| {
+            lifecycle_store.mutate_record(&cook_id, |root| {
                 if !root.state().is_terminal() || root.state() == RunExecutionState::Cancelled {
                     return false;
                 }
@@ -6428,7 +6449,7 @@ fn inherit_cook_notification_route_locked_in_store(
         .metadata
         .get(NOTIFICATION_RESOLUTION_METADATA_KEY)
         .cloned();
-    lifecycle_store.mutate_record_locked_without_terminal_projection(&run_id, |attempt| {
+    lifecycle_store.mutate_record(&run_id, |attempt| {
         if NotificationRoute::from_metadata(&attempt.metadata).is_some() {
             return false;
         }
@@ -6501,9 +6522,12 @@ pub(crate) fn record_cook_attempt_locked_in_store(
             None,
         ));
     }
-    let metadata = record.ensure_metadata_object();
-    metadata.insert("cook_id".to_string(), json!(&cook_id));
-    metadata.insert("cook_attempt".to_string(), json!(attempt));
+    let annotate = |record: &mut AgentTaskRunRecord| {
+        let metadata = record.ensure_metadata_object();
+        metadata.insert("cook_id".to_string(), json!(&cook_id));
+        metadata.insert("cook_attempt".to_string(), json!(attempt));
+        true
+    };
     let inherited_job = if record.execution_supervisor().is_none() {
         lifecycle_store
             .read_record(&cook_id)
@@ -6512,39 +6536,37 @@ pub(crate) fn record_cook_attempt_locked_in_store(
     } else {
         None
     };
-    let committed = if let Some(job_id) = inherited_job {
+    if let Some(job_id) = inherited_job {
+        annotate(&mut record);
         lifecycle_store.advance_record_locked_without_terminal_projection(
-            record.clone(),
+            record,
             AgentTaskAdvance::InheritExecutionSupervisor,
             |record, write| {
                 record.execution_custody_mut(write).supervisor =
                     Some(ExecutionSupervisor::Inherited { job_id });
                 Ok(())
             },
-        )?
+        )?;
     } else {
-        lifecycle_store.commit_record_locked_without_terminal_projection(&record)?
-    };
+        lifecycle_store.mutate_record(&run_id, annotate)?;
+    }
     // Completion can precede Cook registration during handoff recovery. Re-read
     // its persisted aggregate after the Cook identity is durable, then commit the
     // attempt and substantive pointer in the same index write.
     let candidate = lifecycle_store
-        .read_aggregate(&committed.run_id)
+        .read_aggregate(&run_id)
         .ok()
         .and_then(|aggregate| {
-            substantive_candidate_from_aggregate(&committed.run_id, attempt, &aggregate, None)
+            substantive_candidate_from_aggregate(&run_id, attempt, &aggregate, None)
         });
     let index = lifecycle_store.write_cook_index_attempt_locked(
         &cook_id,
         attempt,
-        &committed.run_id,
+        &run_id,
         recorded_at,
         candidate,
     )?;
-    Ok(CookAttemptRegistration {
-        index,
-        run_id: committed.run_id,
-    })
+    Ok(CookAttemptRegistration { index, run_id })
 }
 
 pub(crate) struct CookAttemptRegistration {

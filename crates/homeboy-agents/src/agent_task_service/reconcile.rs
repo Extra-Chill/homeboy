@@ -169,7 +169,7 @@ fn converge(
             )?;
             return Ok(record);
         }
-        agent_task_lifecycle::reconcile_runner_job_state_in_store(store, &mut record)?;
+        agent_task_lifecycle::reconcile_runner_job_state_in_store(store, &mut record, false)?;
         if record.state().is_terminal() {
             return Ok(record);
         }
@@ -195,7 +195,7 @@ fn converge(
         true
     })?;
     let mut record = agent_task_lifecycle::exact_record_in_store(store, run_id)?;
-    agent_task_lifecycle::reconcile_runner_job_state_in_store(store, &mut record)?;
+    agent_task_lifecycle::reconcile_runner_job_state_in_store(store, &mut record, false)?;
     converge_local()
 }
 
@@ -523,6 +523,7 @@ pub fn reconcile_stale_active_runs(dry_run: bool) -> Result<AgentTaskReconcileRe
                     agent_task_lifecycle::reconcile_runner_job_state_in_store(
                         &lifecycle_store,
                         &mut refreshed,
+                        false,
                     )?;
                     if refreshed.state().is_terminal() {
                         agent_task_lifecycle::reconcile_terminal_cook_provider_result(&run.run_id)

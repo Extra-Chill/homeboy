@@ -25,6 +25,53 @@ fn record(store: &AgentTaskLifecycleStore, run_id: &str, marker: &str) -> AgentT
 }
 
 #[test]
+fn annotations_use_the_current_revision_and_only_commit_when_requested() {
+    let context = homeboy_core::test_support::HermeticTestContext::new();
+    let store = AgentTaskLifecycleStore::new(context.path_roots());
+    for (run_id, nested, write) in [
+        ("direct-write", false, true),
+        ("direct-skip", false, false),
+        ("nested-write", true, true),
+        ("nested-skip", true, false),
+    ] {
+        store
+            .write_record(&record(&store, run_id, "initial"))
+            .unwrap();
+        let stale = store.read_record(run_id).unwrap();
+        let current = store
+            .mutate_record(run_id, |record| {
+                record.metadata["store_marker"] = json!("concurrent");
+                true
+            })
+            .unwrap()
+            .unwrap();
+        let annotate = || {
+            store.mutate_record(run_id, |record| {
+                assert!(record.revision > stale.revision);
+                assert_eq!(record.metadata["store_marker"], "concurrent");
+                record.metadata["annotation"] = json!(run_id);
+                write
+            })
+        };
+        let committed = if nested {
+            store.with_store_lock(annotate)
+        } else {
+            annotate()
+        }
+        .unwrap();
+        let stored = store.read_record(run_id).unwrap();
+        if write {
+            assert_eq!(committed.unwrap(), stored);
+            assert_eq!(stored.metadata["annotation"], run_id);
+            assert_eq!(stored.revision, current.revision + 1);
+        } else {
+            assert!(committed.is_none());
+            assert_eq!(stored, current);
+        }
+    }
+}
+
+#[test]
 fn cook_state_round_trips_through_fenced_store_transitions() {
     use crate::agent_task_lifecycle::cook_run_state::{CookRunPhase, CookRunState};
     let context = homeboy_core::test_support::HermeticTestContext::new();

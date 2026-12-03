@@ -12,13 +12,8 @@
 //! the revision, and appends a `run.transitioned` event in that transaction. A
 //! stale writer gets [`AgentTaskTransitionError::Conflict`] and writes nothing.
 //!
-//! Non-terminal writes are fenced the same way. A caller-held snapshot is
-//! committed only as [`AgentTaskTransition::Annotate`], which may not change
-//! the run state, Lab handoff, execution custody or workspace ownership.
-//! A typed [`AgentTaskTransition::Advance`] validates those changes against
-//! the stored record.
-//! `mutate_record` re-reads under the config lock and commits at the revision
-//! it read, so no production writer can commit a stale snapshot.
+//! Non-terminal advances validate against the stored record. Untyped
+//! annotations run under the lifecycle lock and commit at the revision read.
 //!
 //! Whatever the commit kind, the edge from the stored state to the committed
 //! one must be legal in [`RunExecutionState::can_transition_to`]. The single
@@ -66,11 +61,6 @@ pub enum AgentTaskTransition {
     /// [`Self::ProjectAggregate`], the revision check is what makes carrying
     /// the prepared record safe.
     CommitRecord { prepared: Box<AgentTaskRunRecord> },
-    /// Commit a record the caller prepared from the record at the expected
-    /// revision, changing neither the run state, nor the Lab handoff, nor
-    /// workspace ownership. This is the only form a caller-held snapshot can
-    /// be committed in; it records no transition event.
-    Annotate { prepared: Box<AgentTaskRunRecord> },
     /// A typed non-terminal state or ownership change, prepared from the
     /// record at the expected revision and validated against it.
     Advance {
@@ -117,6 +107,8 @@ pub enum AgentTaskAdvance {
     /// Start, interrupt or close adoption without changing run state.
     CandidateAdoption,
     RecordDaemonOwner,
+    /// Record delivery evidence without changing run state.
+    CookDelivery,
 }
 
 impl AgentTaskAdvance {
@@ -138,6 +130,7 @@ impl AgentTaskAdvance {
             Self::ReplacementGate => "replacement_gate",
             Self::CandidateAdoption => "candidate_adoption",
             Self::RecordDaemonOwner => "record_daemon_owner",
+            Self::CookDelivery => "cook_delivery",
         }
     }
 
@@ -243,7 +236,8 @@ impl AgentTaskAdvance {
             | Self::ProviderExecution
             | Self::ReplacementGate
             | Self::CandidateAdoption
-            | Self::RecordDaemonOwner => {
+            | Self::RecordDaemonOwner
+            | Self::CookDelivery => {
                 ownership_change(stored, prepared)
                     .is_some()
                     .then_some("this transition cannot change run state or ownership")
@@ -294,7 +288,6 @@ impl AgentTaskTransition {
             Self::Terminate { .. } | Self::EndDetachedHandoff { .. } => "terminate",
             Self::ProjectAggregate { .. } => "project_aggregate",
             Self::CommitRecord { .. } => "commit_record",
-            Self::Annotate { .. } => "annotate",
             Self::Advance { kind, .. } => kind.name(),
         }
     }
@@ -304,7 +297,7 @@ impl AgentTaskTransition {
     /// recorded by the state progress event its write emits, and annotations
     /// are not transitions; neither may grow the unpruned durable log.
     pub(crate) fn records_event(&self) -> bool {
-        !matches!(self, Self::Annotate { .. } | Self::Advance { .. })
+        !matches!(self, Self::Advance { .. })
     }
 
     /// The state this transition commits.
@@ -314,7 +307,6 @@ impl AgentTaskTransition {
             Self::EndDetachedHandoff { .. } => RunExecutionState::Failed,
             Self::ProjectAggregate { prepared, .. }
             | Self::CommitRecord { prepared }
-            | Self::Annotate { prepared }
             | Self::Advance { prepared, .. } => prepared.state(),
         }
     }
@@ -408,22 +400,6 @@ impl AgentTaskTransition {
                     keep_committed_cancellation(&stored, record),
                     stored_aggregate,
                 ))
-            }
-            Self::Annotate { prepared } => {
-                validate_identity(&prepared, &stored, "an annotation")?;
-                let field = ownership_change(&stored, &prepared).or_else(|| {
-                    (prepared.cook_continuation() != stored.cook_continuation())
-                        .then_some("the Cook continuation")
-                });
-                if let Some(field) = field {
-                    return Err(illegal_transition(
-                        &stored,
-                        prepared.state(),
-                        "annotate",
-                        &format!("an annotation cannot change {field}; commit a typed transition"),
-                    ));
-                }
-                Ok((*prepared, stored_aggregate))
             }
             Self::Advance { kind, prepared } => {
                 validate_identity(&prepared, &stored, kind.name())?;

@@ -1082,7 +1082,7 @@ fn terminal_lab_record_persists_from_inside_a_config_lock_section() {
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let _ = sender.send(homeboy_core::config::with_config_lock(|| {
-                store::write_record(&record)
+                test_lifecycle_store().write_record(&record)
             }));
         });
 
@@ -1221,7 +1221,7 @@ fn terminal_projection_keeps_prior_commit_when_interrupted_before_commit() {
         let snapshot = terminal_child_snapshot(&succeeded_aggregate(&test_plan()));
         store::fail_next_record_write_for_test();
 
-        reconcile_runner_job_snapshot(&mut record, &snapshot)
+        reconcile_runner_job_snapshot_in_store(&test_lifecycle_store(), &mut record, &snapshot)
             .expect_err("controller persistence failure is surfaced");
 
         assert_eq!(record, before);
@@ -1369,7 +1369,7 @@ fn transport_proxy_snapshot_reconciliation_advances_queued_lifecycle() {
     );
 
     let aggregate = succeeded_aggregate(&test_plan());
-    reconcile_transport_proxy_snapshot_in_store(
+    reconcile_runner_job_snapshot_in_store(
         &lifecycle_store,
         &mut record,
         &terminal_child_snapshot(&aggregate),
