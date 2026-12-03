@@ -4,6 +4,13 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.521.2] - 2026-12-03
+
+### Fixed
+- admit over an orphaned task worktree, reclaiming or preserving it
+- follow the owned Cook attempt without masking recovery
+- classify Cook feedback retries as operator rework
+
 ## [0.521.1] - 2026-12-03
 
 ### Fixed
