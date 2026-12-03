@@ -31,7 +31,7 @@ the higher-level system model and core/extension boundary, see
 - `bench` — Benchmark execution policy.
 - `lab` — Preferred runner and runner workspace retention policy.
 - `agent_task` — Default backend, secret sources, provider rotation policy, and optional independently signed acceptance verification for agent-task dispatch. `acceptance_verifier` uses controller-owned `trust: { kind: hmac_sha256, key_id, key_env }`; Homeboy removes `key_env` from the verifier subprocess, verifies its base64 HMAC-SHA-256 over the canonical verdict binding, and stores the signature plus key ID with the durable run record. `prompt_templates` holds the operator's per-purpose agent prompt templates; see [Agent-task prompt templates](prompt-templates.md).
-- `notifications` — Notification delivery policy for route-less completed operations.
+- `notifications` — Default notification transport for Cook route resolution and route-less completed operations.
 - `github_hosts` — Host-scoped environment for `gh` and remote-capable Git subprocesses, keyed by hostname. Component-level `github.hosts` entries override these global defaults. Git applies matching host proxy/env only to the child process so stored remotes and persistent Git config stay unchanged.
 - `settings` — Generic extension and executor settings, addressed through `/settings/...`.
 - `release_gate` — Routing safety policy for release-gate hot commands.
@@ -153,7 +153,7 @@ persisted default that would silently apply to every future sweep.
 
 ### `NotificationConfig`
 
-- `default_transport` — Optional installed extension transport used only when a completed operation has no persisted route.
+- `default_transport` — Optional installed extension transport used when a completed operation has no persisted route. Cook and cook-batch also consult its resolver at launch when no explicit or propagated notification context is present.
 - `transport_env` — Non-secret environment every notification transport on this host runs with, whichever process delivers (CLI, local daemon, or runner service daemon). A variable the delivering process sets itself wins. Secret-looking keys are refused; pass secrets as `*_FILE` paths.
 
 ### `ResidentServiceConfig`

@@ -27,8 +27,9 @@ const AMBIENT_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(2);
 const RESOLVER_OUTPUT_LIMIT: usize = 16 * 1024;
 const MAX_MISSING_CONTEXT_FIELDS: usize = 32;
 
-/// Ask installed transport resolvers for a route. One match is selected; zero
-/// matches retains route-less behavior. Ambient discovery has one aggregate
+/// Ask the configured default transport's resolver for a route, or discover
+/// among installed resolvers if the default has no installed resolver. One
+/// match is selected; zero retains route-less behavior. Discovery has one aggregate
 /// deadline, so optional resolvers cannot delay durable submission per install.
 /// A resolver that cannot start or exceeds that deadline is skipped with a
 /// bounded diagnostic; malformed, invalid, and ambiguous results fail closed.
@@ -48,13 +49,23 @@ pub struct ResolvedNotificationRoute {
 }
 
 fn resolve_installed_with_timeout(timeout: Duration) -> Result<ResolvedNotificationRoute> {
-    let extensions = load_notification_catalog()?.manifests;
+    let catalog = load_notification_catalog()?;
+    let default = crate::defaults::load_config()
+        .notifications
+        .default_transport;
+    let default_resolver = default
+        .as_deref()
+        .and_then(|id| catalog.declared_transport(id).ok())
+        .and_then(|(_, transport)| transport.route_resolver.as_ref().map(|_| &transport.id));
     let mut matches = Vec::new();
     let mut missing_context = Vec::new();
     let mut resolver_transports = Vec::new();
     let started = Instant::now();
-    for extension in extensions {
+    for extension in &catalog.manifests {
         for transport in &extension.notification_transports {
+            if default_resolver.is_some_and(|id| id != &transport.id) {
+                continue;
+            }
             let Some(resolver) = &transport.route_resolver else {
                 continue;
             };

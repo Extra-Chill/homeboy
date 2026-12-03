@@ -184,6 +184,13 @@ identifiers in core lifecycle state. Provider-specific execution settings belong
 in `--provider-config`; durable lifecycle commands remain headless and can be
 inspected later with `agent-task status`, `runs logs`, or `agent-task review`.
 
+Cook and cook-batch resolve notifications from the caller's environment before
+local or Lab placement, including in preview. Explicit or propagated notification
+context takes precedence. Otherwise, Homeboy consults the installed resolver for
+`notifications.default_transport` if it declares one, or uses ambient discovery
+when no default resolver is installed. Cook-batch preview and admission report
+`notification_resolution` without exposing the route itself.
+
 To verify that an installed notification resolver receives the current bridge
 context without launching provider work, run the normal read-only Cook preview:
 

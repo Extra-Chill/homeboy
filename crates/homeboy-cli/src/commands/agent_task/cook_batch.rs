@@ -195,6 +195,7 @@ fn cook_batch(mut args: AgentTaskFanoutCookBatchArgs, placement: Placement) -> C
     let definition = compile(&args, placement, bundle_runner.as_deref())?;
     super::super::workflow::validate(&definition)?;
     let instance = definition.instance_id(&BTreeMap::new(), args.fanout_id.as_deref());
+    let notification_resolution = homeboy::core::notification_route::current_resolution();
     if !args.run_plan {
         return Ok((
             json!({
@@ -207,6 +208,7 @@ fn cook_batch(mut args: AgentTaskFanoutCookBatchArgs, placement: Placement) -> C
                 "max_parallel": definition.steps[1].max_parallel,
                 "join": definition.steps[1].join,
                 "bundle_runner": bundle_runner,
+                "notification_resolution": notification_resolution,
                 "workflow": definition,
                 "run_command": "re-run this command with --run-plan to admit the workflow",
             }),
@@ -225,6 +227,7 @@ fn cook_batch(mut args: AgentTaskFanoutCookBatchArgs, placement: Placement) -> C
         view["batch_status_command"] =
             json!(format!("homeboy agent-task status --batch {instance}"));
     }
+    view["notification_resolution"] = json!(notification_resolution);
     Ok((view, code))
 }
 

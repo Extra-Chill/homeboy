@@ -371,7 +371,7 @@ where
     );
 }
 
-fn initialize_git_repository(path: &std::path::Path) {
+pub(super) fn initialize_git_repository(path: &std::path::Path) {
     std::fs::create_dir_all(path).expect("create primary repository");
     for args in [
         vec!["init", "--quiet"],
