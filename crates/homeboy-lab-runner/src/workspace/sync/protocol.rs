@@ -11,12 +11,36 @@ pub(super) struct PlanRequest {
     pub(super) roots: Vec<RootSummary>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct RootSummary {
     pub(super) remote_path: String,
     pub(super) object_cache: String,
     pub(super) manifest: super::super::snapshot::WorkspaceContentManifest,
     pub(super) content_hash: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) exact_snapshot: bool,
+}
+
+impl RootSummary {
+    fn scan(
+        &self,
+        path: &Path,
+        excludes: &[String],
+        control: &WorkspaceControl,
+    ) -> Result<(super::super::snapshot::WorkspaceContentManifest, String)> {
+        if self.exact_snapshot {
+            let (_, manifest, digest) =
+                super::super::snapshot::exact_snapshot_content(path, control)?;
+            Ok((manifest, digest))
+        } else {
+            super::super::snapshot::workspace_content_manifest_and_hash_unspanned(
+                path,
+                excludes,
+                WORKSPACE_CONTENT_DEFAULT_PERMISSION_POLICY,
+                control,
+            )
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -273,13 +297,7 @@ pub(super) fn materialization_commit_controlled(
         }
         let source = input.join(index.to_string()).join("source");
         super::blobs::assemble(&root.summary, &source, control)?;
-        let (actual, digest) =
-            super::super::snapshot::workspace_content_manifest_and_hash_unspanned(
-                &source,
-                &[],
-                WORKSPACE_CONTENT_DEFAULT_PERMISSION_POLICY,
-                control,
-            )?;
+        let (actual, digest) = root.summary.scan(&source, &[], control)?;
         if digest != root.summary.content_hash {
             return Err(io("runner materialization content digest mismatch"));
         }
@@ -395,12 +413,8 @@ pub(super) fn materialization_commit_controlled(
                 }
             }
             let (_, digest) =
-                super::super::snapshot::workspace_content_manifest_and_hash_unspanned(
-                    destination,
-                    &root.metadata.snapshot_excludes,
-                    WORKSPACE_CONTENT_DEFAULT_PERMISSION_POLICY,
-                    control,
-                )?;
+                root.summary
+                    .scan(destination, &root.metadata.snapshot_excludes, control)?;
             if digest != root.summary.content_hash {
                 if root.source_evidence.is_none() {
                     return Err(io("existing materialization has different content"));

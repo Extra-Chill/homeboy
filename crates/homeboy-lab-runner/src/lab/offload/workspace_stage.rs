@@ -311,6 +311,7 @@ fn prepare_lab_offload_workspace_stage_inner(
         changed_since_base: changed_since_preflight.resolved_base.clone(),
         git_fetch_refs: git_fetch_refs.clone(),
         snapshot_includes: Vec::new(),
+        exact_snapshot: false,
         allow_dirty_lab_workspace: request.allow_dirty_lab_workspace,
         validation_dependency_ids,
         run_isolation_token: run_isolation_token.clone(),

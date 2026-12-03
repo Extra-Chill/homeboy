@@ -40,6 +40,9 @@ pub struct RunnerWorkspaceSyncOptions {
     pub changed_since_base: Option<String>,
     pub git_fetch_refs: Vec<String>,
     pub snapshot_includes: Vec<String>,
+    /// Transfer an already-sealed resource tree without workspace filters or
+    /// symlink dereferencing. Only supported for filesystem snapshots.
+    pub exact_snapshot: bool,
     pub allow_dirty_lab_workspace: bool,
     /// Explicit validation-dependency selection from the command settings.
     /// `None` preserves manifest discovery; `Some`, including an empty list,

@@ -431,6 +431,7 @@ fn isolated_gate_discovers_only_selected_extension_copies_with_replayable_proven
             id: "selected-fixture".to_string(),
             source: selected.display().to_string(),
             identity: None,
+            sealed_manifest: None,
         }],
         ..AgentTaskGateEnvironmentPolicy::default()
     };
@@ -539,6 +540,7 @@ fn isolated_gate_resolves_a_symlinked_extension_root_with_source_provenance() {
             id: "selected-fixture".to_string(),
             source: link.display().to_string(),
             identity: None,
+            sealed_manifest: None,
         }],
         ..AgentTaskGateEnvironmentPolicy::default()
     };
@@ -594,6 +596,7 @@ fn replay_policy_rejects_extension_content_drift_after_candidate_evidence() {
             id: "selected-fixture".to_string(),
             source: source.path().display().to_string(),
             identity: None,
+            sealed_manifest: None,
         }],
         ..AgentTaskGateEnvironmentPolicy::default()
     };
@@ -679,6 +682,7 @@ fn isolated_gate_shared_closure_runs_rust_inventory_and_tests_and_rejects_drift(
         id: "rust".to_string(),
         source: rust.display().to_string(),
         identity: None,
+        sealed_manifest: None,
     };
     let runtime = tempfile::tempdir().unwrap();
     let home = runtime.path().join("home");
@@ -763,6 +767,7 @@ fn gate_extension_symlinks_survive_sealing_and_materialization() {
         id: "fixture".into(),
         source: source.display().to_string(),
         identity: None,
+        sealed_manifest: None,
     };
     let seal = root.path().join("sealed");
     let (sealed, expected) =
@@ -838,6 +843,7 @@ fn isolated_gate_shared_closure_resolves_installed_metadata_and_rejects_unsafe_p
         id: "fixture".to_string(),
         source: source.display().to_string(),
         identity: None,
+        sealed_manifest: None,
     };
     let mut report = AgentTaskGateEnvironment::default();
     materialize_extension_inputs(&mut report, &home, &[input.clone()]).unwrap();

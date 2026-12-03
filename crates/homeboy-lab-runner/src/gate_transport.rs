@@ -556,22 +556,15 @@ impl GateWorkspace {
 fn materialize_gate_workspace(
     runner_id: &str,
     path: &Path,
-    mode: crate::RunnerWorkspaceSyncMode,
     run_id: &str,
-    base: Option<&str>,
+    options: crate::RunnerWorkspaceSyncOptions,
 ) -> Result<GateWorkspace> {
     let (sync, _) = crate::sync_workspace(
         runner_id,
         crate::RunnerWorkspaceSyncOptions {
             path: path.display().to_string(),
-            mode,
-            controller_routed_git: false,
-            changed_since_base: base.map(str::to_string),
-            git_fetch_refs: vec![],
-            snapshot_includes: vec![],
-            allow_dirty_lab_workspace: false,
-            validation_dependency_ids: None,
             run_isolation_token: Some(run_id.to_string()),
+            ..options
         },
         &crate::WorkspaceControl::default(),
     )?;
@@ -582,6 +575,19 @@ fn materialize_gate_workspace(
         crate::WorkspaceCleanupPolicy::DeleteAlways,
     );
     Ok(GateWorkspace { sync, handle })
+}
+
+fn materialize_gate_resources(runner_id: &str, path: &Path, run_id: &str) -> Result<GateWorkspace> {
+    materialize_gate_workspace(
+        runner_id,
+        path,
+        run_id,
+        crate::RunnerWorkspaceSyncOptions {
+            mode: crate::RunnerWorkspaceSyncMode::Snapshot,
+            exact_snapshot: true,
+            ..Default::default()
+        },
+    )
 }
 
 /// Observe the runner once and project the gate admission from it. Whether
@@ -856,13 +862,8 @@ fn execute_owned(
     std::fs::write(resource_root.join("resources.json"), b"{}")
         .map_err(|error| Error::internal_io(error.to_string(), None))?;
     let mut resources = sealed.inputs;
-    let mut snapshot_workspace = materialize_gate_workspace(
-        &request.runner_id,
-        &resource_root,
-        crate::RunnerWorkspaceSyncMode::Snapshot,
-        run_id,
-        None,
-    )?;
+    let mut snapshot_workspace =
+        materialize_gate_resources(&request.runner_id, &resource_root, run_id)?;
     let snapshot = snapshot_workspace.sync.clone();
     for resource in &mut resources {
         let relative = Path::new(&resource.source)
@@ -884,9 +885,15 @@ fn execute_owned(
     let mut candidate_workspace = materialize_gate_workspace(
         &request.runner_id,
         &candidate_root,
-        crate::RunnerWorkspaceSyncMode::SnapshotGit,
         run_id,
-        homeboy_agents::agent_task_gate::component_lint_base(&request.label),
+        crate::RunnerWorkspaceSyncOptions {
+            mode: crate::RunnerWorkspaceSyncMode::SnapshotGit,
+            changed_since_base: homeboy_agents::agent_task_gate::component_lint_base(
+                &request.label,
+            )
+            .map(str::to_owned),
+            ..Default::default()
+        },
     )?;
     let candidate = candidate_workspace.sync.clone();
     let binary = runner.settings.homeboy_path.as_deref().ok_or_else(|| {

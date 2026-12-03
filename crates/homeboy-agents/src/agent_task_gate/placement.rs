@@ -127,6 +127,7 @@ pub fn seal_extension_resources_with_features(
             id: input.id.clone(),
             source: source.display().to_string(),
             identity: Some(input.identity.clone()),
+            sealed_manifest: Some(sealed_extension_manifest(&package)?),
         });
     }
     fs::remove_dir_all(home).map_err(|error| Error::internal_io(error.to_string(), None))?;
@@ -2200,6 +2201,7 @@ mod tests {
                 id: "fixture".to_string(),
                 source: source.join("fixture").display().to_string(),
                 identity: None,
+                sealed_manifest: None,
             }],
         )
         .unwrap();
@@ -2231,6 +2233,7 @@ mod tests {
                 id: "fixture".to_string(),
                 source: source.join("fixture").display().to_string(),
                 identity: None,
+                sealed_manifest: None,
             }],
         )
         .unwrap();

@@ -561,6 +561,7 @@ fn prepare_workspace_bundle(runner: &str, repository: &Path, base_sha: &str) -> 
             changed_since_base: None,
             git_fetch_refs: Vec::new(),
             snapshot_includes: Vec::new(),
+            exact_snapshot: false,
             allow_dirty_lab_workspace: false,
             validation_dependency_ids: None,
             run_isolation_token: None,
