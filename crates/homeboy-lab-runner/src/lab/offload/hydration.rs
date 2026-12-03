@@ -15,6 +15,7 @@
 //! runner workspace root, before the executor starts. No new provider knowledge
 //! or framework-specific logic is introduced here; detection stays in `deps.rs`.
 
+use homeboy_core::deps::runner_cache::{cache_command, declared_output_checks, CACHE_HIT_MARKER};
 use homeboy_core::error::posix_quote_arg;
 use serde::{Deserialize, Serialize};
 
@@ -292,7 +293,8 @@ fn hydrate_workspace(
         for (index, step) in plan.iter().enumerate() {
             let cwd = dependency_root(remote_path, step)?;
             let command = runner_hydration_command(&step.invocation)?;
-            let Some(argv) = cache_command(&runner, step, &command, true)? else {
+            let Some(argv) = cache_command(runner.workspace_root.as_deref(), step, &command, true)?
+            else {
                 all_cached = false;
                 break;
             };
@@ -361,7 +363,7 @@ fn hydrate_workspace(
                 )?;
             }
         }
-        let wrapped = cache_command(&runner, plan_step, &command, false)?;
+        let wrapped = cache_command(runner.workspace_root.as_deref(), plan_step, &command, false)?;
         let is_wrapped = wrapped.is_some();
         let options = hydration_runner_exec_options(
             wrapped.unwrap_or_else(|| command.clone()),
@@ -411,120 +413,6 @@ fn hydrate_workspace(
         duration_ms: 0,
         prepared_source_cache_observations: None,
     })
-}
-
-const CACHE_HIT_MARKER: &str = "homeboy_dependency_cache event=hit";
-
-fn cache_command(
-    runner: &crate::Runner,
-    step: &deps::DependencyInstallPlanStep,
-    command: &[String],
-    offline: bool,
-) -> Result<Option<Vec<String>>> {
-    let Some(root) = runner.workspace_root.as_deref() else {
-        return Ok(None);
-    };
-    let download_env = step.download_cache_env.as_deref().filter(|env| {
-        !env.is_empty()
-            && env
-                .bytes()
-                .enumerate()
-                .all(|(i, c)| c.is_ascii_alphabetic() || c == b'_' || (i > 0 && c.is_ascii_digit()))
-    });
-    // Custom entrypoints and workspace installs may have undeclared outputs.
-    let cacheable = !step.cache_key_files.is_empty()
-        && !step.outputs.is_empty()
-        && matches!(
-            step.invocation,
-            deps::DependencyInstallInvocation::Argv { .. }
-        );
-    if !(cacheable || !offline && download_env.is_some()) {
-        return Ok(None);
-    }
-    let root = format!("{}/_dependency_cache", root.trim_end_matches('/'));
-    let provider = homeboy_engine_primitives::content_hash::sha256_hex(step.provider_id.as_bytes());
-    let mut script = format!(
-        "mode={}; cache={}; download_env={}; download_dir={}; hit_marker={}; ttl_minutes=10080; identity=;\n",
-        if offline { "offline" } else { "online" },
-        posix_quote_arg(&format!("{root}/hydration-v2")),
-        posix_quote_arg(if offline { "" } else { download_env.unwrap_or_default() }),
-        posix_quote_arg(&format!("{root}/downloads/{provider}")),
-        posix_quote_arg(CACHE_HIT_MARKER),
-    );
-    if cacheable {
-        use std::fmt::Write as _;
-        let identity = serde_json::to_vec(step)
-            .map_err(|error| Error::internal_json(error.to_string(), None))?;
-        let identity = homeboy_engine_primitives::content_hash::sha256_hex(&identity);
-        // Use the actual runner's runtime as well as the package manager version.
-        let tool = posix_quote_arg(&step.provider_id);
-        let (runtime, config) = match step.provider_id.as_str() {
-            "npm" | "pnpm" | "yarn" => (
-                "node --version",
-                "./.npmrc ./.pnpmfile.cjs ./.yarnrc ./.yarnrc.yml",
-            ),
-            "composer" => ("php --version", ""),
-            _ => ("true", ""),
-        };
-        let key_files = step
-            .cache_key_files
-            .iter()
-            .map(|path| posix_quote_arg(&format!("./{}", path.display())))
-            .collect::<Vec<_>>()
-            .join(" ");
-        writeln!(script, "identity={identity}; fingerprint() {{ inputs=$(command -v {tool} && {tool} --version && uname -sm && {runtime} && shasum -a 256 -- {key_files}) || return 1; for config in {config}; do if [ -f \"$config\" ]; then digest=$(shasum -a 256 -- \"$config\") || return 1; inputs=\"$inputs $digest\"; fi; done; printf '%s\\n' \"$identity\" \"$inputs\" | shasum -a 256 | awk '{{print $1}}'; }}").unwrap();
-        let mut here = step.clone();
-        here.workspace_relative_root.clear();
-        let checks = declared_output_checks(".", &[here])?.join(" && ");
-        let mut outputs: Vec<_> = step
-            .outputs
-            .iter()
-            .map(|output| std::path::Path::new(&output.path))
-            .collect();
-        outputs.sort_unstable();
-        outputs.dedup();
-        // If a directory and one of its files were both declared, move only
-        // the directory. Restrict moves to top-level dependency trees/files.
-        let roots = outputs
-            .iter()
-            .filter(|path| {
-                !outputs
-                    .iter()
-                    .any(|other| path != &other && path.starts_with(other))
-            })
-            .collect::<Vec<_>>();
-        if roots.iter().any(|path| {
-            path.components().count() != 1
-                || !matches!(
-                    path.components().next(),
-                    Some(std::path::Component::Normal(_))
-                )
-        }) {
-            script.push_str("identity=;\n");
-        }
-        let args = roots
-            .iter()
-            .map(|path| posix_quote_arg(&format!("./{}", path.display())))
-            .collect::<Vec<_>>()
-            .join(" ");
-        writeln!(script, "outputs_ready() {{ {checks}; }}").unwrap();
-        writeln!(script, "outputs_absent() {{ for path in {args}; do [ ! -L \"$path\" ] || return 1; if [ -e \"$path\" ]; then rmdir -- \"$path\" 2>/dev/null || return 1; fi; done; }}").unwrap();
-        writeln!(script, "move_outputs() {{ for path in {args}; do mv -- \"$stage/$path\" \"$path\" || return 1; done; }}").unwrap();
-        writeln!(script, "pack_outputs() {{ tar -cf \"$tmp\" -- {args}; }}").unwrap();
-    }
-    script.push_str(include_str!("hydration_cache.sh"));
-    Ok(Some(
-        [
-            vec![
-                "sh".into(),
-                "-c".into(),
-                script,
-                "homeboy-dependency-cache".into(),
-            ],
-            command.to_vec(),
-        ]
-        .concat(),
-    ))
 }
 
 fn restore_controller_dependency_package(
@@ -639,37 +527,6 @@ fn declared_output_checks_for_complete_plan(
     Ok(Some(declared_output_checks(remote_path, plan)?))
 }
 
-fn declared_output_checks(
-    remote_path: &str,
-    plan: &[deps::DependencyInstallPlanStep],
-) -> Result<Vec<String>> {
-    let mut checks = Vec::new();
-    for step in plan {
-        for output in &step.outputs {
-            let path = deps::dependency_install_step_output_path(
-                std::path::Path::new(remote_path),
-                step,
-                output,
-            )?
-            .display()
-            .to_string();
-            let predicate = match output.kind {
-                deps::DependencyInstallOutputKind::Path => "-e",
-                deps::DependencyInstallOutputKind::File => "-f",
-                deps::DependencyInstallOutputKind::Directory => "-d",
-            };
-            checks.push(format!("test {predicate} {}", posix_quote_arg(&path)));
-            // An existing but empty dependency directory is not evidence of
-            // an installed dependency tree (prepared-source snapshots can
-            // retain the directory while excluding its contents).
-            if output.kind == deps::DependencyInstallOutputKind::Directory {
-                checks.push(format!("test -n \"$(ls -A {})\"", posix_quote_arg(&path)));
-            }
-        }
-    }
-    Ok(checks)
-}
-
 fn dependency_root(remote_path: &str, step: &deps::DependencyInstallPlanStep) -> Result<String> {
     Ok(
         deps::dependency_install_step_workspace_root(std::path::Path::new(remote_path), step)?
@@ -699,6 +556,26 @@ fn exec_hydration(
     let (output, exit_code) = exec(runner_id, options)?;
     if let Some(error) = hydration_cancellation_error(output.job.as_ref()) {
         return Err(error);
+    }
+    if exit_code < 0 || output.is_in_flight() {
+        return Err(Error::new(
+            ErrorCode::RunnerLabTransportFailure,
+            "Lab dependency hydration did not return a command exit status",
+            serde_json::json!({"job_id": output.job_id}),
+        )
+        .with_retryable(true));
+    }
+    if let Some(guard) = output
+        .metrics
+        .as_ref()
+        .and_then(|metrics| metrics.guard_violation.as_ref())
+    {
+        return Err(Error::new(
+            ErrorCode::ResourceCapacityReserve,
+            guard.operator_message(),
+            serde_json::json!({"job_id": output.job_id, "guard_violation": guard}),
+        )
+        .with_retryable(true));
     }
     Ok((output, exit_code))
 }
@@ -863,32 +740,34 @@ const DETAIL_OUTPUT_CHARS: usize = 2_000;
 
 /// Build the pre-executor failure for a hydration step that exited non-zero.
 ///
-/// A provider install that fails in the materialized runner workspace is a
-/// runner environment fault (`dependency_step_failed`, retryable), not a
-/// caller mistake. `classification = "workspace_setup"` keeps it distinct from
-/// a provider/agent execution failure. The message carries a bounded excerpt
-/// so status and diagnose show the cause, not only the exit code.
+/// A real install exit stops the attempt. Keep both streams: a package manager
+/// can name the failing package in stdout and print the error in stderr.
 pub fn hydration_failure_error(remote_path: &str, step: &LabWorkspaceHydrationStep) -> Error {
-    let (source, output) = if step.stderr.trim().is_empty() {
-        ("stdout", &step.stdout)
-    } else {
-        ("stderr", &step.stderr)
+    let excerpts = |limit| {
+        [("stdout", &step.stdout), ("stderr", &step.stderr)]
+            .into_iter()
+            .filter(|(_, text)| !text.trim().is_empty())
+            .map(|(stream, text)| {
+                let text = homeboy_core::redaction::redact_string(text);
+                format!("{stream}: {}", bounded_output(&text, limit))
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
     };
-    let detail_output = bounded_output(output, DETAIL_OUTPUT_CHARS);
-    let excerpt = if detail_output.is_empty() {
-        "The provider install produced no output.".to_string()
-    } else {
-        format!("{source}: {detail_output}")
+    let excerpt = match excerpts(DETAIL_OUTPUT_CHARS) {
+        text if text.is_empty() => "The provider install produced no output.".to_string(),
+        text => text,
     };
-    let message_output = bounded_output(output, MESSAGE_OUTPUT_CHARS);
-    let cause = if message_output.is_empty() {
-        "with no output".to_string()
+    let cause = excerpts(MESSAGE_OUTPUT_CHARS);
+    let cause = if cause.is_empty() {
+        "with no output".into()
     } else {
-        format!("({source}: {message_output})")
+        format!("({cause})")
     };
-    let command = step.command.join(" ");
+    let argv = homeboy_core::redaction::redact_argv(&step.command);
+    let command = argv.join(" ");
     let mut error = Error::new(
-        ErrorCode::DependencyStepFailed,
+        ErrorCode::DependencyHydrationFailed,
         format!(
             "Lab workspace dependency hydration failed: provider `{}` exited {} {cause} in `{remote_path}`",
             step.provider_id, step.exit_code,
@@ -897,15 +776,17 @@ pub fn hydration_failure_error(remote_path: &str, step: &LabWorkspaceHydrationSt
             "field": "lab_workspace_dependency_hydration",
             "classification": "workspace_setup",
             "schema": HYDRATION_SCHEMA,
+            "pre_execution_phase": "dependency_hydration",
             "workspace": remote_path,
+            "package_root": step.package_root,
             "provider_id": step.provider_id,
-            "command": step.command,
+            "command": argv,
             "exit_code": step.exit_code,
             "output_tail": excerpt,
             "job_id": step.job_id,
         }),
     )
-    .with_retryable(true);
+    .with_retryable(false);
     for hint in [
         format!("command: {command}"),
         excerpt,
@@ -1283,10 +1164,10 @@ mod tests {
         let long = format!("{head}\n{}\n{tail}\n", "dépendance 🦀\n".repeat(200));
         let exact = "🦀".repeat(DETAIL_OUTPUT_CHARS);
         for (stderr, stdout, source, message_truncated, detail_truncated) in [
-            (short.as_str(), "ignored stdout", "stderr", false, false),
-            (long.as_str(), "ignored stdout", "stderr", true, true),
+            (short.as_str(), "", "stderr", false, false),
+            (long.as_str(), "", "stderr", true, true),
             (" \n", long.as_str(), "stdout", true, true),
-            (exact.as_str(), "ignored stdout", "stderr", true, false),
+            (exact.as_str(), "", "stderr", true, false),
             ("", "", "stdout", false, false),
         ] {
             let step = LabWorkspaceHydrationStep {
@@ -2037,6 +1918,47 @@ mod tests {
                 "stage.lab.dependency_hydration: cold={} ms, warm={} ms",
                 cold["duration_ms"], warm["duration_ms"]
             );
+            let hydrate_scratch = |lock: &str| {
+                let workspace = tempfile::tempdir().unwrap();
+                std::fs::write(workspace.path().join("package.json"), "{}").unwrap();
+                std::fs::write(workspace.path().join("package-lock.json"), lock).unwrap();
+                let outcomes = deps::hydrate_declared_dependencies(
+                    workspace.path(),
+                    "fixture",
+                    ".",
+                    &deps::DependencyHydrationPolicy {
+                        environment: deps::DependencyHydrationEnvironment {
+                            runner_workspace_root: Some(family.path().to_path_buf()),
+                            set: [(
+                                "PATH".into(),
+                                format!(
+                                    "{}:{}",
+                                    bin.bin_dir(),
+                                    std::env::var("PATH").unwrap_or_default()
+                                ),
+                            )]
+                            .into(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                assert!(
+                    workspace.path().join("node_modules/dependency").is_file(),
+                    "{outcomes:?}"
+                );
+                assert_eq!(outcomes.len(), 1);
+                outcomes[0].status
+            };
+            // The provider and gate use the core hydration entry point in fresh
+            // scratch workspaces. Both can consume staging's archive.
+            for _ in 0..2 {
+                assert_eq!(
+                    hydrate_scratch("lock-v1"),
+                    deps::DependencyHydrationStatus::Reused
+                );
+            }
             let hit = hydrate(false);
             assert_eq!(hit["status"], REUSED_PREPARED_CACHE);
             assert_eq!(hit["cache_source"], "runner_lockfile_cache");
@@ -2117,7 +2039,7 @@ mod tests {
         crate::test_support::with_isolated_home(|_| {
             let path_guard = FakeBinGuard::install(
                 "fixture-tool",
-                "#!/bin/sh\nprintf 'fixture failure' >&2\nexit 2\n",
+                "#!/bin/sh\nprintf '@fixture/browser@1.0.0 failed to build\\n'\nprintf 'fixture failure' >&2\nexit 2\n",
             );
             crate::create(&path_guard.local_runner_spec("lab-local"), false)
                 .expect("create local runner");
@@ -2140,9 +2062,12 @@ mod tests {
             )
             .expect_err("failing install fails hydration");
 
-            assert_eq!(error.code, ErrorCode::DependencyStepFailed);
-            assert_eq!(error.retryable, Some(true));
-            assert!(error.message.contains("(stderr: fixture failure)"));
+            assert_eq!(error.code, ErrorCode::DependencyHydrationFailed);
+            assert_eq!(error.retryable, Some(false));
+            assert!(error
+                .message
+                .contains("@fixture/browser@1.0.0 failed to build"));
+            assert!(error.message.contains("stderr: fixture failure"));
             assert_eq!(error.details["classification"], "workspace_setup");
             assert_eq!(error.details["provider_id"], "declared-provider");
             assert_eq!(error.details["exit_code"], 2);

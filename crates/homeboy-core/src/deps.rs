@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 mod checkout_reuse;
 mod dependency_graph;
 mod output_cache;
+pub mod runner_cache;
 mod stack_refresh;
 mod stack_source;
 #[cfg(test)]
@@ -173,6 +174,15 @@ pub struct DependencyHydrationOutcome {
     pub missing_outputs: Vec<String>,
 }
 
+impl DependencyHydrationOutcome {
+    pub fn stopped_by_watchdog(&self) -> bool {
+        matches!(
+            self.termination,
+            DependencyHydrationTermination::NoProgress | DependencyHydrationTermination::TimedOut
+        )
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DependencyHydrationProgress {
     pub provider_id: String,
@@ -185,6 +195,9 @@ pub struct DependencyHydrationProgress {
 pub struct DependencyHydrationEnvironment {
     /// Enable runner-owned download caches for isolated gates.
     pub isolate_download_cache: bool,
+    /// Workspace family of a verified Lab materialization, for restoring the
+    /// same dependency archive that the pre-dispatch staging step published.
+    pub runner_workspace_root: Option<PathBuf>,
     pub clear: bool,
     pub remove: Vec<String>,
     pub set: BTreeMap<String, String>,
@@ -577,7 +590,18 @@ fn hydrate_declared_dependencies_unlocked(
             .map(|(key, value)| (key.clone(), value.clone()))
             .chain(environment.iter().cloned())
             .collect::<Vec<_>>();
-        let output_cache = output_cache::OutputCache::for_plan(&plan, &probe_environment);
+        let runner_install = policy
+            .environment
+            .runner_workspace_root
+            .as_deref()
+            .map(|root| runner_cache::install_command(root, &plan))
+            .transpose()?
+            .flatten();
+        let output_cache = if runner_install.is_none() {
+            output_cache::OutputCache::for_plan(&plan, &probe_environment)
+        } else {
+            None
+        };
         let cache_lease = output_cache
             .as_ref()
             .and_then(|cache| cache.lock(|| hydration_deadline_expired(policy, deadline)));
@@ -619,7 +643,7 @@ fn hydrate_declared_dependencies_unlocked(
         let execution = loop {
             install_attempts += 1;
             let execution = run_hydration_command(
-                &plan.install,
+                runner_install.as_ref().unwrap_or(&plan.install),
                 &provider_id,
                 "installing",
                 &environment,
@@ -688,6 +712,25 @@ fn hydrate_declared_dependencies_unlocked(
                 .expect("install outcome")
                 .install_attempts = install_attempts;
             break;
+        }
+        if runner_install.is_some()
+            && execution.stdout.lines().last() == Some(runner_cache::CACHE_HIT_MARKER)
+            && declared_outputs_ready(&plan.install.cwd, &plan.outputs)
+        {
+            outcomes.push(hydration_outcome(
+                workspace,
+                package_root,
+                provider_id,
+                install_command,
+                plan.install.cwd.display().to_string(),
+                "runner_lockfile_cache_hit".to_string(),
+                DependencyHydrationTermination::NotStarted,
+                DependencyHydrationStatus::Reused,
+                None,
+                String::new(),
+                String::new(),
+            ));
+            continue;
         }
         let missing_outputs = missing_declared_outputs(&plan.install.cwd, &plan.outputs);
         if !missing_outputs.is_empty() {
@@ -1617,25 +1660,29 @@ pub fn dependency_install_plan_for_component(
     for provider in providers {
         let control = CooperativeControl::unbounded();
         if let Some(plan) = provider.hydration_plan(&component, &resolved_path, &control)? {
-            steps.push(DependencyInstallPlanStep {
-                provider_id: plan.provider_id,
-                invocation: dependency_install_invocation(plan.install.argv())?,
-                workspace_relative_root: dependency_workspace_relative_root(
-                    &workspace,
-                    &plan.install.cwd,
-                )?,
-                outputs: plan.outputs,
-                cache_key_files: plan
-                    .cache_key_files
-                    .iter()
-                    .map(|file| file.strip_prefix(&plan.install.cwd).map(Path::to_path_buf))
-                    .collect::<std::result::Result<_, _>>()
-                    .unwrap_or_default(),
-                download_cache_env: plan.download_cache.map(|cache| cache.env),
-            });
+            steps.push(portable_install_step(&workspace, plan)?);
         }
     }
     Ok(steps)
+}
+
+fn portable_install_step(
+    workspace: &Path,
+    plan: provider::DependencyProviderHydrationPlan,
+) -> Result<DependencyInstallPlanStep> {
+    Ok(DependencyInstallPlanStep {
+        provider_id: plan.provider_id,
+        invocation: dependency_install_invocation(plan.install.argv())?,
+        workspace_relative_root: dependency_workspace_relative_root(workspace, &plan.install.cwd)?,
+        outputs: plan.outputs,
+        cache_key_files: plan
+            .cache_key_files
+            .iter()
+            .map(|file| file.strip_prefix(&plan.install.cwd).map(Path::to_path_buf))
+            .collect::<std::result::Result<_, _>>()
+            .unwrap_or_default(),
+        download_cache_env: plan.download_cache.map(|cache| cache.env),
+    })
 }
 
 /// Return the repository root materialized by a runner for a source path.

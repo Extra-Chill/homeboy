@@ -549,6 +549,7 @@ pub(crate) fn exit_code_for_error(code: ErrorCode) -> i32 {
         | ErrorCode::RuntimePromotionContended
         | ErrorCode::RuntimePromotionWaitTimeout
         | ErrorCode::DependencyStepFailed
+        | ErrorCode::DependencyHydrationFailed
         | ErrorCode::DependencyOutputMissing => 20,
 
         ErrorCode::SshServerInvalid

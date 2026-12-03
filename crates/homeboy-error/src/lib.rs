@@ -146,6 +146,7 @@ pub enum ErrorCode {
     RuntimePromotionContended,
     RuntimePromotionWaitTimeout,
     DependencyStepFailed,
+    DependencyHydrationFailed,
     DependencyOutputMissing,
 
     SshServerInvalid,
@@ -246,6 +247,7 @@ impl ErrorCode {
             ErrorCode::RuntimePromotionContended => "runtime_promotion.contended",
             ErrorCode::RuntimePromotionWaitTimeout => "runtime_promotion.wait_timeout",
             ErrorCode::DependencyStepFailed => "dependency_step_failed",
+            ErrorCode::DependencyHydrationFailed => "dependency_hydration_failed",
             ErrorCode::DependencyOutputMissing => "dependency_output_missing",
 
             ErrorCode::SshServerInvalid => "ssh.server_invalid",
@@ -323,6 +325,7 @@ impl ErrorCode {
             "runtime_promotion.contended" => Self::RuntimePromotionContended,
             "runtime_promotion.wait_timeout" => Self::RuntimePromotionWaitTimeout,
             "dependency_step_failed" => Self::DependencyStepFailed,
+            "dependency_hydration_failed" => Self::DependencyHydrationFailed,
             "dependency_output_missing" => Self::DependencyOutputMissing,
             "ssh.server_invalid" => Self::SshServerInvalid,
             "ssh.identity_file_not_found" => Self::SshIdentityFileNotFound,
