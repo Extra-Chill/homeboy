@@ -9,9 +9,6 @@ use std::path::PathBuf;
 
 use serde_json::Value;
 
-use homeboy::core::api_jobs;
-use homeboy::core::artifact_address::ArtifactAddress;
-use homeboy::core::observation::evidence_report::directory_publication_guidance;
 use homeboy::core::observation::runs_service;
 use homeboy::core::observation::{
     merge_metadata, ArtifactListFilter, FindingListFilter, ObservationStore, RunCursor,
@@ -24,15 +21,18 @@ use homeboy::runner::runners as runner;
 use homeboy_engine_primitives::shell::shell_arg;
 
 use super::bench::run_contains_scenario;
+use super::common::{
+    active_runner_job_run_summary_if_durable, directory_publication_guidance_for_artifacts,
+};
 use super::common::{run_summaries_with_artifact_indexes, RunSummary};
 use super::types::{
     actionable_for_run_detail, actionable_for_run_list, RunDetail, RunsArtifactArgs,
     RunsArtifactCommand, RunsArtifactCommandHint, RunsArtifactGetArgs, RunsArtifactGetHandleArgs,
     RunsArtifactGetOutput, RunsArtifactPage, RunsArtifactPathGuide, RunsArtifactPreviewHandleArgs,
     RunsArtifactPullEntry, RunsArtifactPullSummary, RunsArtifactsArgs, RunsArtifactsOutput,
-    RunsCancelOutput, RunsDirectoryArtifactPublicationGuidance, RunsEnvKeyOutput, RunsEnvOutput,
-    RunsEnvSourceLayerOutput, RunsEnvSummary, RunsFieldSelectionOutput, RunsListArgs,
-    RunsListOutput, RunsOutput, RunsSelectedField, RunsShowOutput, RunsStaleRunSummary,
+    RunsCancelOutput, RunsEnvKeyOutput, RunsEnvOutput, RunsEnvSourceLayerOutput, RunsEnvSummary,
+    RunsFieldSelectionOutput, RunsListArgs, RunsListOutput, RunsOutput, RunsSelectedField,
+    RunsShowOutput, RunsStaleRunSummary,
 };
 use super::{remote, remote_artifact, CmdResult};
 
@@ -696,27 +696,6 @@ mod runner_enrichment_tests {
     }
 }
 
-fn active_runner_job_run_summary_if_durable(
-    job: api_jobs::ActiveRunnerJobSummary,
-) -> Option<RunSummary> {
-    let summary = api_jobs::active_runner_job_run_summary_if_durable(job)?;
-    Some(RunSummary {
-        id: summary.id,
-        kind: summary.kind,
-        status: summary.status,
-        started_at: summary.started_at,
-        finished_at: None,
-        component_id: None,
-        rig_id: None,
-        git_sha: None,
-        command: Some(summary.command),
-        cwd: summary.cwd,
-        status_note: Some(summary.status_note),
-        artifact_index: None,
-        sub_runs: Vec::new(),
-    })
-}
-
 pub(crate) fn show_run_in_store(store: &ObservationStore, run_id: &str) -> CmdResult<RunsOutput> {
     let run = runs_service::require_run(store, run_id)?;
     runs_service::reconcile_owned_stale_running_run(store, &run)?;
@@ -938,24 +917,6 @@ fn token_is_unique(token: &str, artifacts: &[homeboy::core::observation::Artifac
         })
         .count()
         == 1
-}
-
-fn directory_publication_guidance_for_artifacts(
-    artifacts: &[homeboy::core::observation::ArtifactRecord],
-) -> Vec<RunsDirectoryArtifactPublicationGuidance> {
-    artifacts
-        .iter()
-        .filter_map(|artifact| {
-            let address = ArtifactAddress::from_record(artifact);
-            directory_publication_guidance(artifact, &address).map(|guidance| {
-                RunsDirectoryArtifactPublicationGuidance {
-                    artifact_id: artifact.id.clone(),
-                    kind: artifact.kind.clone(),
-                    guidance,
-                }
-            })
-        })
-        .collect()
 }
 
 /// Best-effort retrieval of each artifact's bytes to the operator-local

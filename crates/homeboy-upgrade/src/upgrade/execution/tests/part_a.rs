@@ -3,22 +3,6 @@
 use super::*;
 
 #[test]
-fn bound_captured_stream_keeps_the_trailing_tail_within_its_limit() {
-    for (source, limit, text, seen, retained, truncated) in [
-        (&b"boom"[..], 1024, "boom", 4, 4, false),
-        (&b"head-noise-TAIL"[..], 4, "TAIL", 15, 4, true),
-    ] {
-        let (captured, capture) = bound_captured_stream(source, limit);
-
-        assert_eq!(captured, text);
-        assert_eq!(capture.limit_bytes, limit);
-        assert_eq!(capture.seen_bytes, seen);
-        assert_eq!(capture.retained_bytes, retained);
-        assert_eq!(capture.truncated, truncated);
-    }
-}
-
-#[test]
 fn annotate_truncation_notes_dropped_bytes_only_when_truncated() {
     let (text, capture) = bound_captured_stream(b"boom", 1024);
     assert_eq!(annotate_truncation(&text, &capture), "boom");

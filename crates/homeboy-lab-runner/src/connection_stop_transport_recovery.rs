@@ -1,4 +1,4 @@
-use std::io::Read;
+use homeboy_engine_primitives::bounded_io::{read_bounded, CaptureMode};
 use std::time::Duration;
 
 use reqwest::header::CONTENT_TYPE;
@@ -435,7 +435,7 @@ fn probe_daemon_endpoint_identity(
             foreign_response_summary(&content_type)
         ));
     }
-    let body = read_bounded_response_body(response, 4_096)
+    let body = read_identity_response_body(response, 4_096)
         .map_err(|error| format!("endpoint_identity_mismatch: read identity response: {error}"))?;
     let body: Value = serde_json::from_str(&body).map_err(|_| {
         "endpoint_identity_mismatch: identity probe returned malformed JSON".to_string()
@@ -460,21 +460,18 @@ fn foreign_response_summary(content_type: &str) -> &'static str {
     "foreign JSON response body omitted"
 }
 
-fn read_bounded_response_body(
+fn read_identity_response_body(
     response: reqwest::blocking::Response,
     limit: u64,
 ) -> std::io::Result<String> {
-    let mut bytes = Vec::new();
-    response
-        .take(limit.saturating_add(1))
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > limit as usize {
+    let capture = read_bounded(response, limit as usize, CaptureMode::Prefix)?;
+    if capture.truncated {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "identity response exceeds the bounded protocol body limit",
         ));
     }
-    String::from_utf8(bytes)
+    String::from_utf8(capture.bytes)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
 }
 

@@ -2779,3 +2779,56 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+pub(crate) fn write_extension_manifest(home: &Path, extension_id: &str, capability: &str) {
+    let extension_dir = home.join(".config/homeboy/extensions").join(extension_id);
+    std::fs::create_dir_all(&extension_dir).expect("extension dir");
+    std::fs::write(
+        extension_dir.join(format!("{extension_id}.json")),
+        format!(
+            r#"{{"name":"{extension_id}","version":"1.0.0","{capability}":{{"extension_script":"{capability}.sh"}}}}"#
+        ),
+    )
+    .expect("extension manifest");
+}
+
+#[cfg(test)]
+pub(crate) fn write_standalone_component(
+    home: &TempDir,
+    component_id: &str,
+    extra: serde_json::Value,
+) {
+    let components_dir = home
+        .path()
+        .join(".config")
+        .join("homeboy")
+        .join("components");
+    std::fs::create_dir_all(&components_dir).expect("components dir");
+    std::fs::write(
+        components_dir.join(format!("{component_id}.json")),
+        extra.to_string(),
+    )
+    .expect("write standalone component config");
+}
+
+#[cfg(test)]
+pub(crate) fn write_shared_asset_manifest(root: &Path, paths: &[&str]) {
+    let shared_assets = paths
+        .iter()
+        .map(|path| format!(r#"    {{ "path": "{}" }}"#, path))
+        .collect::<Vec<_>>()
+        .join(",\n");
+    fs::write(
+        root.join("homeboy-extension-root.json"),
+        format!(
+            r#"{{
+  "shared_assets": [
+{}
+  ]
+}}"#,
+            shared_assets
+        ),
+    )
+    .expect("extension root manifest");
+}

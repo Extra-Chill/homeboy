@@ -3,8 +3,9 @@
 //! Core supplies only the transport identity. Resolvers own all interpretation
 //! of their inherited caller context and return a small, versioned JSON result.
 
+use homeboy_engine_primitives::bounded_io::{read_bounded, BoundedRead, CaptureMode};
 use std::{
-    io::{Read, Write},
+    io::Write,
     process::{Command, Stdio},
     thread,
     time::{Duration, Instant},
@@ -310,7 +311,9 @@ fn invoke(
         )));
     }
     let stdout = child.stdout.take().expect("piped stdout");
-    let reader = thread::spawn(move || read_bounded(stdout));
+    let reader = thread::spawn(move || {
+        read_bounded(stdout, RESOLVER_OUTPUT_LIMIT, CaptureMode::DrainPrefix)
+    });
     let started = Instant::now();
     let status = loop {
         let status = match child.try_wait() {
@@ -337,12 +340,16 @@ fn invoke(
         }
         thread::sleep(Duration::from_millis(10));
     };
-    let (stdout, oversized) = reader.join().map_err(|_| {
-        InvokeError::Fatal(resolver_error(
-            "notification route resolver output reader failed",
-        ))
-    })?;
-    if oversized {
+    let capture = reader
+        .join()
+        .ok()
+        .and_then(std::io::Result::ok)
+        .ok_or_else(|| {
+            InvokeError::Fatal(resolver_error(
+                "notification route resolver output reader failed",
+            ))
+        })?;
+    if capture.truncated {
         return Err(InvokeError::Fatal(resolver_error(
             "notification route resolver output exceeded its limit",
         )));
@@ -352,8 +359,8 @@ fn invoke(
             "notification route resolver exited unsuccessfully",
         )));
     }
-    let response: NotificationRouteResolverResponse =
-        serde_json::from_slice(&stdout).map_err(|_| {
+    let response: NotificationRouteResolverResponse = serde_json::from_slice(&capture.bytes)
+        .map_err(|_| {
             InvokeError::Fatal(resolver_error(
                 "notification route resolver returned malformed output",
             ))
@@ -402,7 +409,10 @@ fn valid_context_field_name(field: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
-fn terminate(child: &mut std::process::Child, reader: Option<thread::JoinHandle<(Vec<u8>, bool)>>) {
+fn terminate(
+    child: &mut std::process::Child,
+    reader: Option<thread::JoinHandle<std::io::Result<BoundedRead>>>,
+) {
     kill_process_group(child);
     let _ = child.wait();
     if let Some(reader) = reader {
@@ -430,25 +440,6 @@ fn kill_process_group(child: &mut std::process::Child) {
 
 fn ambient_discovery_warning(message: &str) {
     eprintln!("Warning: {message}; continuing without an ambient notification route.");
-}
-
-fn read_bounded(mut reader: impl Read) -> (Vec<u8>, bool) {
-    let mut output = Vec::new();
-    let mut buffer = [0_u8; 4096];
-    let mut oversized = false;
-    loop {
-        match reader.read(&mut buffer) {
-            Ok(0) | Err(_) => break,
-            Ok(count) => {
-                let remaining = RESOLVER_OUTPUT_LIMIT
-                    .saturating_add(1)
-                    .saturating_sub(output.len());
-                output.extend_from_slice(&buffer[..count.min(remaining)]);
-                oversized |= output.len() > RESOLVER_OUTPUT_LIMIT || count > remaining;
-            }
-        }
-    }
-    (output, oversized)
 }
 
 fn resolver_error(message: &str) -> Error {

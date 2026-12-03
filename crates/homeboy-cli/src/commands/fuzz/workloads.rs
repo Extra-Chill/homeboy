@@ -1,7 +1,6 @@
-use std::collections::HashMap;
 use std::path::Path;
 
-use homeboy::core::component::{Component, ScopedExtensionConfig};
+use homeboy::core::component::Component;
 use homeboy::core::engine::execution_context::{self, ResolveOptions};
 use homeboy::core::engine::invocation::InvocationRequirements;
 use homeboy::fuzz::{
@@ -117,7 +116,7 @@ pub(super) fn resolve_fuzz_context(
         .clone()
         .or_else(|| rig_spec.and_then(|spec| rig_component_path(spec, component_id)));
     let component_override = rig_spec.and_then(|spec| {
-        rig_component_for_fuzz(spec, component_id).or_else(|| {
+        rig::resolve_workload_component(spec, component_id).or_else(|| {
             path_override
                 .as_ref()
                 .and_then(|path| rig_component_for_fuzz_with_path(spec, component_id, path))
@@ -222,17 +221,6 @@ fn rig_component_path(spec: &RigSpec, component_id: &str) -> Option<String> {
     rig::resolve_component_path(spec, component_id).ok()
 }
 
-pub(super) fn rig_component_for_fuzz(spec: &RigSpec, component_id: &str) -> Option<Component> {
-    let rig_component = spec.components.get(component_id)?;
-    let mut extensions = rig_component.extensions.clone()?;
-    expand_rig_extension_settings(spec, &mut extensions);
-    let mut component = rig::resolve_component(spec, component_id).ok()?;
-    component.remote_url = rig_component.remote_url.clone().or(component.remote_url);
-    component.extensions = Some(extensions);
-    homeboy::core::component::resolve_remote_path(&mut component);
-    Some(component)
-}
-
 fn rig_component_for_fuzz_with_path(
     spec: &RigSpec,
     component_id: &str,
@@ -240,7 +228,7 @@ fn rig_component_for_fuzz_with_path(
 ) -> Option<Component> {
     let rig_component = spec.components.get(component_id)?;
     let mut extensions = rig_component.extensions.clone()?;
-    expand_rig_extension_settings(spec, &mut extensions);
+    rig::expand_rig_extension_settings(spec, &mut extensions);
     let mut component = Component {
         id: rig_component
             .component_id
@@ -255,36 +243,6 @@ fn rig_component_for_fuzz_with_path(
     };
     homeboy::core::component::resolve_remote_path(&mut component);
     Some(component)
-}
-
-fn expand_rig_extension_settings(
-    spec: &RigSpec,
-    extensions: &mut HashMap<String, ScopedExtensionConfig>,
-) {
-    for extension in extensions.values_mut() {
-        for value in extension.settings.values_mut() {
-            expand_rig_setting_value(spec, value);
-        }
-    }
-}
-
-fn expand_rig_setting_value(spec: &RigSpec, value: &mut serde_json::Value) {
-    match value {
-        serde_json::Value::String(raw) => {
-            *raw = rig::expand::expand_vars(spec, raw);
-        }
-        serde_json::Value::Array(values) => {
-            for value in values {
-                expand_rig_setting_value(spec, value);
-            }
-        }
-        serde_json::Value::Object(map) => {
-            for value in map.values_mut() {
-                expand_rig_setting_value(spec, value);
-            }
-        }
-        _ => {}
-    }
 }
 
 #[cfg(test)]

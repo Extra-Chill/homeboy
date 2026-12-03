@@ -1,5 +1,6 @@
 //! Generic declarative rig requirements and capability checks.
 
+use homeboy_engine_primitives::command_path::is_executable_file;
 use std::path::{Path, PathBuf};
 
 use super::expand::expand_vars;
@@ -182,22 +183,6 @@ fn find_executable(candidate: &str) -> Option<PathBuf> {
     std::env::split_paths(&path_var)
         .map(|dir| dir.join(candidate))
         .find(|path| is_executable_file(path))
-}
-
-#[cfg(unix)]
-fn is_executable_file(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-
-    path.is_file()
-        && path
-            .metadata()
-            .map(|metadata| metadata.permissions().mode() & 0o111 != 0)
-            .unwrap_or(false)
-}
-
-#[cfg(not(unix))]
-fn is_executable_file(path: &Path) -> bool {
-    path.is_file()
 }
 
 #[cfg(test)]

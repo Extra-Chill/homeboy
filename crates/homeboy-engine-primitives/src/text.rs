@@ -15,6 +15,26 @@ pub fn truncate_chars(input: &str, max: usize, suffix: &str) -> String {
     }
 }
 
+/// Truncate on a UTF-8 boundary. The byte budget includes the suffix, which
+/// is itself clipped on a character boundary if it cannot fit.
+pub fn truncate_bytes(input: &str, max: usize, suffix: &str) -> String {
+    if input.len() <= max {
+        return input.to_string();
+    }
+    let suffix = &suffix[..suffix.floor_char_boundary(max)];
+    let end = input.floor_char_boundary(max - suffix.len());
+    format!("{}{suffix}", &input[..end])
+}
+
+/// Like `truncate_chars`, but include the suffix in the character budget.
+pub fn truncate_chars_including_suffix(input: &str, max: usize, suffix: &str) -> String {
+    if input.char_indices().nth(max).is_none() {
+        return input.to_string();
+    }
+    let suffix = truncate_chars(suffix, max, "");
+    truncate_chars(input, max - suffix.chars().count(), &suffix)
+}
+
 /// Keep the end of a string, with the same budget contract as `truncate_chars`.
 pub fn truncate_tail_chars(input: &str, max: usize, prefix: &str) -> String {
     let count = input.chars().count();

@@ -670,6 +670,7 @@ mod tests {
     use crate::error::ErrorCode;
     use crate::extension::catalog::load_extension;
     use crate::extension::lifecycle::{install, read_source_revision, read_source_url};
+    use crate::test_support::write_shared_asset_manifest;
 
     use homeboy_core::test_support::{
         with_isolated_home, write_extension_fixture, write_extension_fixture_with_version,
@@ -721,26 +722,6 @@ mod tests {
             "module.exports = { schema: 'fixture' };\n",
         )
         .expect("runtime agent ci helper");
-    }
-
-    fn write_shared_asset_manifest(root: &Path, paths: &[&str]) {
-        let shared_assets = paths
-            .iter()
-            .map(|path| format!(r#"    {{ "path": "{}" }}"#, path))
-            .collect::<Vec<_>>()
-            .join(",\n");
-        fs::write(
-            root.join("homeboy-extension-root.json"),
-            format!(
-                r#"{{
-  "shared_assets": [
-{}
-  ]
-}}"#,
-                shared_assets
-            ),
-        )
-        .expect("extension root manifest");
     }
 
     fn write_declared_runtime_shared_assets(root: &Path) {
