@@ -115,12 +115,9 @@ fn commands_owning_their_runner_or_local_diagnostics_route_locally() {
             "/tmp/wordpress",
             "--runner",
             "homeboy-lab",
-            "homeboy",
-            "extension",
-            "show",
-            "wordpress",
         ],
-        vec!["homeboy", "fuzz", "doctor", "--extension", "nodejs"],
+        vec!["homeboy", "extension", "show", "wordpress"],
+        vec!["homeboy", "workload", "list", "--kind", "example"],
         // Command-local `--runner` options are not global placement.
         vec![
             "homeboy",

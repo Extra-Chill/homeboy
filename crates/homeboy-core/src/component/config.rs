@@ -125,8 +125,6 @@ pub struct ComponentScriptsConfig {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bench_compare: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub fuzz: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trace: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deps: Vec<String>,

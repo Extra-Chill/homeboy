@@ -191,7 +191,7 @@ pub(super) fn run_setup_with_retry(
     // Persist the runtime env the extension's provider discovers now that setup
     // has run. On a Lab runner, setup configures runner-local state (e.g. a
     // freshly built Managed Sandbox core module path); persisting the resolved env
-    // lets a later capability execution (`homeboy fuzz run`) replay the same
+    // lets a later capability execution (`homeboy workload run --kind fuzz`) replay the same
     // effective runtime env without manual operator injection. Persistence is
     // best-effort: a discovery failure must not fail an otherwise-successful
     // setup.

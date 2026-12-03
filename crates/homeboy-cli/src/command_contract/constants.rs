@@ -39,7 +39,6 @@ use crate::core::runner_execution_envelope::{
     PATH_MATERIALIZATION_ROLE_PRIMARY_WORKSPACE, PATH_MATERIALIZATION_ROLE_REQUIRED_PATH,
     PATH_MATERIALIZATION_STATUS_MATERIALIZED, PATH_MATERIALIZATION_STATUS_VALIDATED,
 };
-use crate::fuzz::FUZZ_ARTIFACT_SCHEMA;
 
 pub const CONTRACT_CONSTANTS_SCHEMA: &str = "homeboy/contract-constants/v1";
 
@@ -474,7 +473,6 @@ fn represented_artifact_schema_ids() -> Vec<String> {
         ARTIFACT_POSTPROCESS_RESULT_SCHEMA.to_string(),
         AGENT_TASK_ARTIFACT_SCHEMA.to_string(),
         CHANGE_ARTIFACT_SCHEMA.to_string(),
-        FUZZ_ARTIFACT_SCHEMA.to_string(),
         GENERIC_MATRIX_SUMMARY_SCHEMA.to_string(),
         MATRIX_ARTIFACT_SUMMARY_SCHEMA.to_string(),
     ]

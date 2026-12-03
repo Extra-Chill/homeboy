@@ -12,7 +12,6 @@ use crate::ci_config::*;
 use crate::extension_contract_producer::*;
 use crate::external_check_detail_resolver::*;
 use crate::external_storage_retention::*;
-use crate::fuzz_config::*;
 use crate::manifest_action_config::*;
 use crate::manifest_artifact_cleanup::*;
 use crate::manifest_capabilities::*;
@@ -150,8 +149,6 @@ pub struct ExtensionManifest {
     pub test: Option<TestConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bench: Option<BenchConfig>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub fuzz: Option<FuzzConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trace: Option<TraceConfig>,
     /// Extension-declared workload kinds, keyed by kind (#15840). Core runs
@@ -344,10 +341,6 @@ impl ExtensionManifest {
             .is_some()
     }
 
-    pub fn has_fuzz(&self) -> bool {
-        self.fuzz.is_some()
-    }
-
     /// Whether this extension declares any workload kind.
     pub fn has_workloads(&self) -> bool {
         !self.workloads.is_empty()
@@ -393,19 +386,6 @@ impl ExtensionManifest {
         self.bench
             .as_ref()
             .and_then(|c| c.extension_script.as_deref())
-    }
-
-    pub fn fuzz_script(&self) -> Option<&str> {
-        self.fuzz
-            .as_ref()
-            .and_then(|c| c.extension_script.as_deref())
-    }
-
-    pub fn fuzz_workloads(&self) -> &[FuzzWorkloadConfig] {
-        self.fuzz
-            .as_ref()
-            .map(|fuzz| fuzz.workloads.as_slice())
-            .unwrap_or(&[])
     }
 
     pub fn trace_script(&self) -> Option<&str> {

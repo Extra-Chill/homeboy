@@ -56,9 +56,6 @@ completeness verdict, and a consumer can check a reviewer proof, before either
 is attached or published:
 
 ```sh
-homeboy contract show fuzz-evidence-contract
-homeboy contract validate homeboy/fuzz-evidence-contract/v1 --file evidence.json
-homeboy contract validate homeboy/fuzz-proof/v1 --file proof.json
 ```
 
 ## Export

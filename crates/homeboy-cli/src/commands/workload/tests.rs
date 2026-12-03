@@ -79,6 +79,46 @@ cat > "$HOMEBOY_WORKLOAD_RESULTS_FILE" <<EOF
 EOF
 "#;
 
+#[test]
+fn validate_checks_kind_and_payload_schema_without_running_a_workload() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("result.json");
+    std::fs::write(
+        &path,
+        json!({
+            "schema": "homeboy/workload-result/v1",
+            "kind": "example",
+            "status": "fail",
+            "payload": { "schema": "example/result/v1" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    for (kind, schema, expected_error) in [
+        ("example", "example/result/v1", None),
+        ("other", "example/result/v1", Some("kind")),
+        ("example", "example/result/v2", Some("payload.schema")),
+    ] {
+        let args = parse(&[
+            "validate",
+            "--kind",
+            kind,
+            "--result-schema",
+            schema,
+            path.to_str().unwrap(),
+        ])
+        .unwrap();
+        match expected_error {
+            Some(field) => assert!(run(args).err().unwrap().message.contains(field)),
+            None => {
+                let (output, exit) = run(args).unwrap();
+                assert_eq!(exit, 0);
+                assert_eq!(to_json(output)["result"]["status"], "fail");
+            }
+        }
+    }
+}
+
 fn install(home: &Path) -> std::path::PathBuf {
     let extension_dir = homeboy::core::paths::extensions().unwrap().join("dbkinds");
     std::fs::create_dir_all(&extension_dir).unwrap();

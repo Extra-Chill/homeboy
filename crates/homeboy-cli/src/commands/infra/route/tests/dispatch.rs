@@ -996,52 +996,6 @@ fn nested_review_quality_subcommand_resolves_effective_component() {
 }
 
 #[test]
-fn destructive_fuzz_local_execution_requires_explicit_destructive_local_override() {
-    // The isolated-home lock is taken before the route env lock, the same
-    // order every other test here nests them in; the reverse order deadlocks.
-    let error = crate::test_support::with_isolated_home(|_| {
-        // Serialize against LAB_OFFLOAD_METADATA_ENV-asserting tests: this
-        // routes through route_after_parse, which mutates that global.
-        let _env = EnvGuard::remove(homeboy::core::observation::LAB_OFFLOAD_METADATA_ENV);
-        let normalized = vec![
-            "homeboy",
-            "--placement",
-            "local",
-            "fuzz",
-            "run",
-            "component-a",
-            "--allow-destructive",
-            "--isolation",
-            "isolated",
-            "--isolation-proof",
-            "proof.json",
-        ];
-        let cli = Cli::parse_from(&normalized);
-
-        assert!(destructive_fuzz_requires_lab(&cli.command));
-        let mut overridden = normalized.clone();
-        overridden.insert(7, "--allow-local-destructive-fuzz");
-        assert!(!destructive_fuzz_requires_lab(
-            &Cli::parse_from(&overridden).command
-        ));
-
-        route_after_parse_with_provenance(
-            &cli,
-            &normalized
-                .iter()
-                .map(|arg| arg.to_string())
-                .collect::<Vec<_>>(),
-            None,
-            None,
-        )
-        .expect_err("destructive fuzz local route should be refused")
-    });
-    assert!(error
-        .to_string()
-        .contains("destructive fuzz refused local controller execution"));
-}
-
-#[test]
 fn rig_up_dry_run_with_runner_emits_runner_exec_plan() {
     crate::test_support::with_isolated_home(|home| {
         let _env = EnvGuard::remove(homeboy::core::observation::LAB_OFFLOAD_METADATA_ENV);
@@ -1312,7 +1266,6 @@ fn runner_hosted_execution_skips_recursive_lab_routing() {
 #[test]
 fn ambient_resolved_marker_cannot_bypass_explicit_lab_placement() {
     // Isolated-home lock before the route env lock; see
-    // `destructive_fuzz_local_execution_requires_explicit_destructive_local_override`.
     let err = crate::test_support::with_isolated_home(|_| {
         let _env = EnvGuard::set_many(&[
             (homeboy::core::observation::LAB_OFFLOAD_METADATA_ENV, None),

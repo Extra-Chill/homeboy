@@ -86,8 +86,8 @@ pub(crate) const AGENT_TASK_AUTH_STATUS_LAB_LABEL: &str = "agent-task auth statu
 // classification matches on; they live in the homeboy-lab-contract crate and are
 // re-exported here so existing `spec::*_LAB_LABEL` call sites are unchanged.
 pub(crate) use homeboy_lab_contract::lab::labels::{
-    BENCH_LAB_LABEL, FUZZ_DOCTOR_LAB_LABEL, FUZZ_LAB_LABEL, LINT_LAB_LABEL, REVIEW_LAB_LABEL,
-    RIG_CHECK_LAB_LABEL, RIG_RUN_LAB_LABEL, TEST_LAB_LABEL, TRACE_LAB_LABEL, WORKLOAD_LAB_LABEL,
+    BENCH_LAB_LABEL, LINT_LAB_LABEL, REVIEW_LAB_LABEL, RIG_CHECK_LAB_LABEL, RIG_RUN_LAB_LABEL,
+    TEST_LAB_LABEL, TRACE_LAB_LABEL, WORKLOAD_LAB_LABEL,
 };
 
 pub(crate) const RIG_SOURCE_MANAGEMENT_LAB_LABEL: &str = "rig source management";
@@ -271,12 +271,6 @@ const BENCH_LAB_SUPPORT: &[CommandLabSupportSummary] = &[CommandLabSupportSummar
     hint_label: "bench run",
 }];
 
-const FUZZ_LAB_SUPPORT: &[CommandLabSupportSummary] = &[CommandLabSupportSummary {
-    contract_labels: &[FUZZ_LAB_LABEL, FUZZ_DOCTOR_LAB_LABEL],
-    message_label: "fuzz run/doctor",
-    hint_label: "fuzz run/doctor",
-}];
-
 const WORKLOAD_LAB_SUPPORT: &[CommandLabSupportSummary] = &[CommandLabSupportSummary {
     contract_labels: &[WORKLOAD_LAB_LABEL],
     message_label: "workload run",
@@ -337,7 +331,6 @@ const RELEASE_DANGEROUS_FLAGS: &[&str] = &[
     "--force-lower-bump",
 ];
 const UPGRADE_DANGEROUS_FLAGS: &[&str] = &["--force", "--upgrade-runner"];
-const FUZZ_DANGEROUS_FLAGS: &[&str] = &["--allow-destructive"];
 const WORKLOAD_DANGEROUS_FLAGS: &[&str] = &["--allow-destructive"];
 const CLEANUP_DANGEROUS_FLAGS: &[&str] = &["--apply"];
 const REFACTOR_DANGEROUS_FLAGS: &[&str] = &["--write"];
@@ -532,24 +525,6 @@ const RIG_SUBCOMMAND_SAFETY: &[CommandPathSafetySpec] = &[
         &["sources remove", "sources refresh"],
         mutating_safety(),
         "mutates installed rig source metadata",
-    ),
-];
-
-const FUZZ_CASE_REPLAY_PATHS: &[&str] = &["replay", "minimize"];
-/// The empty path addresses bare `homeboy fuzz`, which shares the default
-/// planning/execution contract with its measurement subcommands.
-const FUZZ_MEASUREMENT_PATHS: &[&str] = &["", "run", "plan", "run-campaign"];
-
-const FUZZ_SUBCOMMAND_SAFETY: &[CommandPathSafetySpec] = &[
-    paths_safety(
-        FUZZ_CASE_REPLAY_PATHS,
-        mutating_safety(),
-        "replays or minimizes a persisted fuzz case against local code and may write run artifacts",
-    ),
-    paths_safety(
-        FUZZ_MEASUREMENT_PATHS,
-        guarded_safety(FUZZ_DANGEROUS_FLAGS),
-        "read-only fuzz planning/execution contract by default; --allow-destructive infers isolated mode and attaches an auditable homeboy/isolation-proof/v1 unless one is supplied",
     ),
 ];
 

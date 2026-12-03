@@ -65,8 +65,8 @@ Trace output is most useful when paired with persisted artifacts or a Markdown r
 Use fuzzing when you need workload coverage, replayable failures, or campaign artifacts:
 
 ```bash
-homeboy fuzz list my-component
-homeboy fuzz run my-component --workload <workload-id>
+homeboy workload list --kind fuzz my-component
+homeboy workload run --kind fuzz my-component --workload <workload-id>
 homeboy runs show <run-id>
 ```
 
@@ -95,7 +95,7 @@ For repeatable PR evidence, prefer committing the fixture or declaring the path 
 
 - [bench command](../commands/bench.md)
 - [trace command](../commands/trace.md)
-- [fuzz command](../commands/fuzz.md)
+- [workload command](../commands/workload.md)
 - [runs command](../commands/runs.md)
 - [JSON output contract](../architecture/output-system.md)
 - [Structured evidence concept](../concepts/structured-evidence.md)

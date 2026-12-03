@@ -148,16 +148,6 @@ pub(crate) fn select_fields(
     Ok(selected)
 }
 
-#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
-pub struct SkippedArtifactRow {
-    pub run_id: String,
-    pub artifact_id: String,
-    pub artifact_kind: String,
-    pub artifact_type: String,
-    pub path: String,
-    pub reason: String,
-}
-
 /// Shared test fixture: a run whose owner PID is unreachable, so it reads as
 /// dead/abandoned. Used by both `tests` and `bundle_import_tests`.
 #[cfg(test)]

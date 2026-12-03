@@ -2650,7 +2650,7 @@ pub(crate) fn ensure_lab_offload_streams_not_truncated(
     if !capture.stdout.truncated && !capture.stderr.truncated {
         return Ok(());
     }
-    if structured_output_available || has_recoverable_fuzz_result_artifact(exec_output) {
+    if structured_output_available || has_recoverable_workload_result_artifact(exec_output) {
         return Ok(());
     }
 
@@ -2668,46 +2668,43 @@ pub(crate) fn ensure_lab_offload_streams_not_truncated(
     Err(error)
 }
 
-fn has_recoverable_fuzz_result_artifact(
+fn has_recoverable_workload_result_artifact(
     exec_output: &super::super::super::RunnerExecOutput,
 ) -> bool {
     exec_output
         .artifacts
         .iter()
-        .any(job_artifact_is_fuzz_result)
+        .any(job_artifact_is_workload_result)
         || exec_output.runner_result.as_ref().is_some_and(|result| {
             result
                 .artifact_refs
                 .iter()
-                .any(runner_artifact_is_fuzz_result)
+                .any(runner_artifact_is_workload_result)
         })
 }
 
-fn job_artifact_is_fuzz_result(artifact: &homeboy_core::api_jobs::JobArtifactMetadata) -> bool {
+fn job_artifact_is_workload_result(artifact: &homeboy_core::api_jobs::JobArtifactMetadata) -> bool {
     artifact
         .name
         .as_deref()
-        .is_some_and(artifact_name_or_kind_is_fuzz_result)
+        .is_some_and(artifact_name_or_kind_is_workload_result)
         || artifact
             .metadata
             .as_ref()
             .and_then(|metadata| metadata.get("kind"))
             .and_then(serde_json::Value::as_str)
-            .is_some_and(artifact_name_or_kind_is_fuzz_result)
+            .is_some_and(artifact_name_or_kind_is_workload_result)
 }
 
-fn runner_artifact_is_fuzz_result(artifact: &crate::RunnerArtifactRef) -> bool {
+fn runner_artifact_is_workload_result(artifact: &crate::RunnerArtifactRef) -> bool {
     artifact
         .name
         .as_deref()
-        .is_some_and(artifact_name_or_kind_is_fuzz_result)
+        .is_some_and(artifact_name_or_kind_is_workload_result)
 }
 
-fn artifact_name_or_kind_is_fuzz_result(value: &str) -> bool {
-    matches!(
-        value,
-        "fuzz_results" | "fuzz_result_envelope" | "result_envelope"
-    )
+fn artifact_name_or_kind_is_workload_result(value: &str) -> bool {
+    value == homeboy_core::extension::workload::WORKLOAD_RESULT_ARTIFACT_KIND
 }
 
 #[cfg(test)]

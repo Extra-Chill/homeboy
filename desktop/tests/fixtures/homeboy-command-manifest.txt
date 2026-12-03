@@ -151,22 +151,6 @@ file read
 file rename
 file sync
 file write
-fuzz
-fuzz compare
-fuzz contract
-fuzz discover
-fuzz doctor
-fuzz inspect
-fuzz list
-fuzz minimize
-fuzz plan
-fuzz replay
-fuzz report
-fuzz run
-fuzz run-campaign
-fuzz stable
-fuzz stable plan
-fuzz validate
 git
 git baseline
 git cherry-pick
@@ -443,6 +427,7 @@ workload list
 workload minimize
 workload replay
 workload run
+workload validate
 worktree
 worktree adopt
 worktree cleanup
