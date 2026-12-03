@@ -67,9 +67,13 @@ marker_field() {
 # Identifies what is installed for one extension, so a later invocation that
 # reinstalled it from another source or ref is not mistaken for this one.
 extension_identity() {
-  local dir="${HOME}/.config/homeboy/extensions/$1" name
+  local root="${HOMEBOY_CONFIG_ROOT:-}" dir name
+  if [ -z "${root//[[:space:]]/}" ]; then
+    root="${HOME}/.config/homeboy"
+  fi
+  dir="${root%/}/extensions/$1"
 
-  [ -n "$1" ] && [ -d "${dir}" ] || return 0
+  [ -n "$1" ] && [ -f "${dir}/$1.json" ] || return 0
   for name in .source-url .source-revision .source-requested-ref; do
     if [ -f "${dir}/${name}" ]; then
       printf '%s:%s;' "${name}" "$(tr -d '[:space:]' < "${dir}/${name}")"

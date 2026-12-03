@@ -110,6 +110,10 @@ pub(super) fn prepare_components(
         observation.phase("source_resolution", false)?;
     }
     let mut effective_config = config.clone();
+    let provisioned_extension_ref = std::env::var("HOMEBOY_DEPLOY_PROVISIONED_EXTENSION_REF")
+        .ok()
+        .filter(|value| !value.is_empty());
+    let cli_release_ref = format!("v{}", homeboy_product_identity::product_version());
     // `--outdated` shares `--check`'s report-and-skip contract for a
     // component `load_project_components_with_projection` cannot resolve:
     // both are project-wide, read-only-ish passes where one unresolvable
@@ -142,7 +146,8 @@ pub(super) fn prepare_components(
                 homeboy_core::extension::lifecycle::install_for_component_release(
                     &component,
                     "https://github.com/Extra-Chill/homeboy",
-                    &format!("v{}", homeboy_product_identity::product_version()),
+                    &cli_release_ref,
+                    provisioned_extension_ref.as_deref(),
                 )?;
             }
         }
@@ -388,7 +393,8 @@ pub(super) fn prepare_components(
             homeboy_core::extension::lifecycle::install_for_component_release(
                 &checkout.component,
                 "https://github.com/Extra-Chill/homeboy",
-                &format!("v{}", homeboy_product_identity::product_version()),
+                &cli_release_ref,
+                provisioned_extension_ref.as_deref(),
             )?;
         }
         prepare_materialized_source(

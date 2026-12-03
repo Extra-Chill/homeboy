@@ -13,7 +13,10 @@ SCRIPT="${ROOT_DIR}/scripts/setup/provisioning-reuse.sh"
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "${TMP_DIR}"' EXIT
 
-mkdir -p "${TMP_DIR}/bin" "${TMP_DIR}/home/.config/homeboy/extensions/wordpress" "${TMP_DIR}/runner-temp" "${TMP_DIR}/component"
+export HOMEBOY_CONFIG_ROOT="${TMP_DIR}/deploy/homeboy"
+EXTENSION_DIR="${HOMEBOY_CONFIG_ROOT}/extensions/wordpress"
+mkdir -p "${TMP_DIR}/bin" "${TMP_DIR}/home" "${EXTENSION_DIR}" "${TMP_DIR}/runner-temp" "${TMP_DIR}/component"
+printf '{}\n' > "${EXTENSION_DIR}/wordpress.json"
 printf 'homeboy 1.2.3\n' > "${TMP_DIR}/homeboy-version"
 cat > "${TMP_DIR}/bin/homeboy" <<'STUB'
 #!/bin/sh
@@ -21,8 +24,8 @@ cat > "${TMP_DIR}/bin/homeboy" <<'STUB'
 exit 0
 STUB
 chmod +x "${TMP_DIR}/bin/homeboy"
-printf 'https://github.com/Extra-Chill/homeboy\n' > "${TMP_DIR}/home/.config/homeboy/extensions/wordpress/.source-url"
-printf 'abc1234\n' > "${TMP_DIR}/home/.config/homeboy/extensions/wordpress/.source-revision"
+printf 'https://github.com/Extra-Chill/homeboy\n' > "${EXTENSION_DIR}/.source-url"
+printf 'abc1234\n' > "${EXTENSION_DIR}/.source-revision"
 printf '{"id":"fixture","extensions":{"wordpress":{}}}\n' > "${TMP_DIR}/component/homeboy.json"
 
 export PATH="${TMP_DIR}/bin:${PATH}"
@@ -98,11 +101,11 @@ printf '{"id":"fixture","extensions":{"wordpress":{}}}\n' > "${COMPONENT_DIR}/ho
 [ "$(output_value reuse "$(check latest "${source_a}")")" = true ] || fail 'restored homeboy.json reuses again'
 echo 'PASS: homeboy.json is part of the key'
 
-# A later invocation with other inputs reinstalled the extension in place.
-printf 'def5678\n' > "${HOME}/.config/homeboy/extensions/wordpress/.source-revision"
+# A later invocation reinstalled the extension under config-dir.
+printf 'def5678\n' > "${EXTENSION_DIR}/.source-revision"
 [ "$(output_value reuse "$(check latest "${source_a}")")" = false ] || fail 'reinstalled extension invalidates reuse'
 [ ! -f "${RUNNER_TEMP}/homeboy-action-provisioning/${key}" ] || fail 'stale marker is removed'
-printf 'abc1234\n' > "${HOME}/.config/homeboy/extensions/wordpress/.source-revision"
+printf 'abc1234\n' > "${EXTENSION_DIR}/.source-revision"
 echo 'PASS: reinstalled extension invalidates reuse'
 
 record "${key}"
@@ -112,7 +115,7 @@ printf 'homeboy 1.2.3\n' > "${HOMEBOY_STUB_VERSION_FILE}"
 echo 'PASS: replaced homeboy binary invalidates reuse'
 
 record "${key}"
-rm -rf "${HOME}/.config/homeboy/extensions/wordpress"
+rm -rf "${EXTENSION_DIR}"
 [ "$(output_value reuse "$(check latest "${source_a}")")" = false ] || fail 'removed extension invalidates reuse'
 echo 'PASS: removed extension invalidates reuse'
 

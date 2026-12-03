@@ -89,6 +89,7 @@ pub(super) fn install_from_url(
     url: &str,
     id_override: Option<&str>,
     revision: Option<&str>,
+    run_setup: bool,
 ) -> Result<InstallResult> {
     let extension_id = match id_override {
         Some(id) => slugify_id(id)?,
@@ -142,9 +143,11 @@ pub(super) fn install_from_url(
 
     // A successful install is ready for use. Do not report a successful install
     // if the declared setup command failed.
-    if let Err(err) = run_install_setup(&extension_id, url, revision, false, None) {
-        let _ = std::fs::remove_dir_all(&extension_dir);
-        return Err(err);
+    if run_setup {
+        if let Err(err) = run_install_setup(&extension_id, url, revision, false, None) {
+            let _ = std::fs::remove_dir_all(&extension_dir);
+            return Err(err);
+        }
     }
 
     let manifest_path = paths::extension_manifest(&extension_id)?;
@@ -702,6 +705,7 @@ pub(super) fn install_from_path(
     id_override: Option<&str>,
     revision: Option<&str>,
     setup_replay: Option<&[String]>,
+    run_setup: bool,
 ) -> Result<InstallResult> {
     let source = local_source_directory(source_path)?;
     let extension_id = local_extension_id(source_path, &source, id_override)?;
@@ -749,15 +753,17 @@ pub(super) fn install_from_path(
         source_revision.clone(),
     );
     super::write_requested_source_ref(&extension_dir, revision);
-    if let Err(err) = run_install_setup(
-        &extension_id,
-        &source.to_string_lossy(),
-        revision,
-        false,
-        setup_replay,
-    ) {
-        let _ = std::fs::remove_file(&extension_dir);
-        return Err(err);
+    if run_setup {
+        if let Err(err) = run_install_setup(
+            &extension_id,
+            &source.to_string_lossy(),
+            revision,
+            false,
+            setup_replay,
+        ) {
+            let _ = std::fs::remove_file(&extension_dir);
+            return Err(err);
+        }
     }
     let manifest_path = paths::extension_manifest(&extension_id)?;
 
