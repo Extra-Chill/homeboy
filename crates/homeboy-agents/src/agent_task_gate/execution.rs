@@ -764,6 +764,7 @@ pub(super) fn run_gate_argv_local(
                         visibility,
                         reveal_policy,
                         elapsed_ms: heartbeat.elapsed.as_millis(),
+                        runner_job_id: None,
                         last_progress_ms_ago: heartbeat
                             .last_progress_elapsed
                             .map(|elapsed| elapsed.as_millis()),

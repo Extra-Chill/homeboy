@@ -1233,7 +1233,9 @@ pub(super) fn ensure_verified(
             return Ok(ControlFlow::Break(report));
         }
     };
-    if !fenced_at_start && mission_fenced(lifecycle_store, cook_id) {
+    if super::cook_gate_setup::promotion_cancel_requested(lifecycle_store, run_id)
+        || (!fenced_at_start && mission_fenced(lifecycle_store, cook_id))
+    {
         ctx.push_attempt(record, Some(promotion));
         let report = ctx.report(
             CookStatus::Cancelled,

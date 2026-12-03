@@ -65,6 +65,8 @@ pub enum CookContinuationStage {
     Claimed {
         claim_identity: String,
         owner_pid: u32,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        cancel_requested: bool,
     },
     Completed,
     Failed {
@@ -79,6 +81,16 @@ impl CookContinuationWork {
             CookContinuationStage::Claimed { owner_pid, .. } => Some(owner_pid),
             _ => None,
         }
+    }
+
+    pub(crate) fn cancel_requested(&self) -> bool {
+        matches!(
+            self.stage,
+            CookContinuationStage::Claimed {
+                cancel_requested: true,
+                ..
+            }
+        )
     }
 
     /// A claim is abandoned only when its owner process is gone. Age alone is
@@ -117,6 +129,7 @@ impl CookContinuation {
                 stage: CookContinuationStage::Claimed {
                     claim_identity: "test-claim".to_string(),
                     owner_pid: std::process::id(),
+                    cancel_requested: false,
                 },
                 retries: 0,
                 generation: 0,
@@ -165,6 +178,7 @@ mod tests {
                     work: Some(work(CookContinuationStage::Claimed {
                         claim_identity: "1-x".into(),
                         owner_pid: 1,
+                        cancel_requested: false,
                     })),
                     scheduler: None,
                 },

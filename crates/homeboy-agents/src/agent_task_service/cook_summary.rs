@@ -149,12 +149,11 @@ fn attempt_line(attempt: u32, record: &AgentTaskRunRecord, latest: bool) -> Stri
         "published".to_string()
     } else if !latest {
         if candidate_sha.is_some() {
-            "superseded"
+            format!("superseded ({})", state.status)
         } else {
-            "discarded"
+            "discarded".to_string()
         }
-        .to_string()
-    } else if candidate_sha.is_none() && state.terminal {
+    } else if candidate_sha.is_none() && !state.is_provisional() {
         "discarded".to_string()
     } else {
         state.status.to_string()
@@ -220,15 +219,15 @@ fn project_summary(record: &AgentTaskRunRecord) -> CookSummary {
         .as_ref()
         .and_then(CookDelivery::pr_url)
         .map(str::to_string);
-    let why_no_pr = pr_url
-        .is_none()
+    let terminal = !state.is_provisional();
+    let why_no_pr = (terminal && pr_url.is_none())
         .then(|| why_no_pr(&state, delivery.as_ref()))
         .flatten();
     CookSummary {
         schema: COOK_SUMMARY_SCHEMA.to_string(),
         status: state.status.to_string(),
         phase: state.phase.as_str().to_string(),
-        terminal: state.terminal,
+        terminal,
         head_sha: head_sha.filter(|sha| !sha.trim().is_empty()),
         base_sha: base_sha.filter(|sha| !sha.trim().is_empty()),
         gates: summary_gates(record, delivery.as_ref()),

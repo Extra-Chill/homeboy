@@ -1561,6 +1561,11 @@ fn plan_cook_recovery_for_cook(id: &str, live_probes: bool) -> Result<CookRecove
             Err(error) if live_probes => return Err(error),
             Err(error) => CookRecoveryStep::none(error.message),
         }
+    } else if super::live_cook_continuation(&record).is_some() {
+        let id = homeboy_core::error::posix_quote_arg(&run_id);
+        CookRecoveryStep::none(format!(
+            "The current attempt has a live terminal continuation. Watch with `homeboy agent-task status {id} --watch` or stop it with `homeboy agent-task recover {id} --cancel-step`."
+        ))
     } else if let Some(pr) = publication.as_deref() {
         // A recorded publication is the Cook's delivery, whatever gate or
         // continuation status the attempt last recorded: re-running gates or

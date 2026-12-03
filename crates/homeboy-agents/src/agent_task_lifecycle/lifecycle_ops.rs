@@ -7093,6 +7093,17 @@ pub fn resolve_cook_reader_target_in_store(
         });
     }
     let index = lifecycle_store.read_cook_index(&requested)?;
+    // Candidate arbitration is a settled read, not a live-work selector.
+    // An owned retry may not have an aggregate yet.
+    if lifecycle_store
+        .read_record_bounded(&index.latest_run_id)
+        .is_ok_and(|record| CookRunState::is_live_attempt_in_store(lifecycle_store, &record))
+    {
+        return Ok(AgentTaskCookReaderTarget {
+            run_id: index.latest_run_id,
+            selection: None,
+        });
+    }
     let mut selection =
         select_cook_candidate_from_index(&requested, index.clone(), Some(lifecycle_store))?;
     if selection.incomplete || selection.run_id.is_empty() {

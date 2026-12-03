@@ -1229,7 +1229,27 @@ fn render_status_summary(payload: &Value) -> Option<String> {
         lines.push(format!("Cook ID: {cook_id}"));
     }
     if let Some(phase) = string_value(payload, &["phase"]) {
-        lines.push(format!("Phase: {phase}"));
+        let qualifier = if payload["provisional"] == true {
+            " (provisional)"
+        } else {
+            ""
+        };
+        lines.push(format!("Phase: {phase}{qualifier}"));
+    }
+    if string_value(payload, &["owner", "kind"]) == Some("cook_continuation") {
+        if let Some(pid) = payload["live_phase"]["owner_pid"].as_u64() {
+            lines.push(format!("Terminal continuation worker: PID {pid}"));
+        }
+        if let Some(job) = string_value(payload, &["live_phase", "runner_job_id"]) {
+            lines.push(format!("Lab gate job: {job}"));
+        }
+        let phase = &payload["live_phase"];
+        if let (Some(retry), Some(limit)) = (
+            phase["continuation_retry"].as_u64(),
+            phase["continuation_retry_limit"].as_u64(),
+        ) {
+            lines.push(format!("Continuation retry: {retry} of {limit}"));
+        }
     }
     // What the Cook is waiting on before its provider starts (#19554).
     if let Some(line) = payload

@@ -213,15 +213,13 @@ pub(crate) fn fence_cook_mission_as_in_store(
         })?;
         Ok(fenced)
     })?;
-    retire_cook_continuation_claims_in_store(lifecycle_store, &cook_id)?;
+    cancel_cook_continuations_in_store(lifecycle_store, &cook_id)?;
     Ok(fenced)
 }
 
-/// Retire the continuation claims on a fenced Cook's attempts. A claimed
-/// continuation keeps the Cook in flight while its owner lives; retiring the
-/// claim releases the Cook, and the owner's next settlement finds the claim
-/// gone and exits instead of delivering a cancelled Cook (#19738).
-fn retire_cook_continuation_claims_in_store(
+/// Request cancellation without releasing a live owner's claim. It still
+/// owns cleanup of its gate and must settle before recovery can replace it.
+fn cancel_cook_continuations_in_store(
     lifecycle_store: &AgentTaskLifecycleStore,
     cook_id: &str,
 ) -> Result<()> {
@@ -232,20 +230,41 @@ fn retire_cook_continuation_claims_in_store(
         if lifecycle_store.read_record(&attempt.run_id).is_err() {
             continue;
         }
-        lifecycle_store.advance_cook_continuation(&attempt.run_id, |_, continuation, _| {
-            let Some(work) = continuation.work.as_mut() else {
-                return false;
-            };
-            if !matches!(work.stage, CookContinuationStage::Claimed { .. }) {
-                return false;
-            }
-            work.stage = CookContinuationStage::Failed {
-                diagnostic: "Cook mission cancelled".to_string(),
-            };
-            true
-        })?;
+        request_cook_continuation_cancel(lifecycle_store, &attempt.run_id)?;
     }
     Ok(())
+}
+
+/// Cancel the continuation, not the attempt's retained candidate.
+pub(crate) fn request_cook_continuation_cancel(
+    store: &AgentTaskLifecycleStore,
+    run_id: &str,
+) -> Result<bool> {
+    let mut accepted = false;
+    store.advance_cook_continuation(run_id, |record, continuation, write| {
+        let Some(work) = continuation.work.as_mut() else {
+            return false;
+        };
+        let live = work.live_claim();
+        match &mut work.stage {
+            CookContinuationStage::Claimed {
+                cancel_requested, ..
+            } if live => {
+                accepted = true;
+                !std::mem::replace(cancel_requested, true)
+            }
+            CookContinuationStage::Claimed { .. } | CookContinuationStage::Pending { .. } => {
+                accepted = true;
+                work.stage = CookContinuationStage::Failed {
+                    diagnostic: "Cook continuation cancelled by operator".into(),
+                };
+                record.release_run_owner(write, RunOwnerRole::ContinuationScheduler);
+                true
+            }
+            _ => false,
+        }
+    })?;
+    Ok(accepted)
 }
 
 /// The candidates a fenced Cook mission keeps reachable, each with the command
@@ -328,6 +347,12 @@ pub fn cancel_run_in_store(
     // Fence it before resolving the current alias so a retry cannot become the
     // new mission outcome between cancellation passes.
     fence_cook_mission_in_store(lifecycle_store, &requested_run_id, reason)?;
+    let current = resolve_run_id_in_store(lifecycle_store, &requested_run_id)?;
+    if lifecycle_store.read_record(&current).is_ok()
+        && request_cook_continuation_cancel(lifecycle_store, &current)?
+    {
+        return lifecycle_store.read_record(&current);
+    }
     // A Cook alias need not have a literal run record.
     let retired = if lifecycle_store.read_cook_index(&requested_run_id).is_ok() {
         false
@@ -450,7 +475,7 @@ pub(crate) fn cancel_exact_run_in_store(
 pub(super) fn ensure_rooted_exact_cancellation_supported(
     record: &AgentTaskRunRecord,
 ) -> Result<()> {
-    if record.state().is_terminal() && !record.owner_process_is_running() {
+    if record.state().is_terminal() && !CookRunState::of(record).live_owner {
         return Err(Error::validation_invalid_argument(
             "run_id",
             format!(
