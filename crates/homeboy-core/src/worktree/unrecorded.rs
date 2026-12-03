@@ -60,7 +60,6 @@ pub(super) fn discover(
             "--path-format=absolute",
             "--show-toplevel",
             "--git-dir",
-            "--git-common-dir",
         ],
         "git rev-parse unrecorded worktree",
         deadline,
@@ -68,9 +67,7 @@ pub(super) fn discover(
         return Ok(None);
     };
     let mut lines = rev_parse.lines().map(str::trim);
-    let (Some(toplevel), Some(git_dir), Some(common_dir)) =
-        (lines.next(), lines.next(), lines.next())
-    else {
+    let (Some(toplevel), Some(git_dir)) = (lines.next(), lines.next()) else {
         return Ok(None);
     };
     let toplevel = canonical_or_raw(Path::new(toplevel));
@@ -82,9 +79,10 @@ pub(super) fn discover(
     let Some(primary_checkout) = primary_checkout_until(&worktree, deadline)? else {
         return Ok(None);
     };
-    if canonical_or_raw(Path::new(git_dir)) == canonical_or_raw(Path::new(common_dir))
-        || primary_checkout == worktree
-    {
+    let Ok(common_dir) = crate::git::git_common_dir(&worktree, deadline) else {
+        return Ok(None);
+    };
+    if git_dir_path == common_dir || primary_checkout == worktree {
         // A primary checkout is never a lifecycle candidate; keep answering
         // with the ordinary "no record" error for it.
         return Ok(None);

@@ -6,6 +6,7 @@ use homeboy_core::error::posix_quote_arg;
 use homeboy_core::runner_execution_envelope::PathMaterializationPlan;
 #[cfg(test)]
 use homeboy_core::secret_env_plan::SECRET_ENV_PLAN_ENV_DELTA_SOURCE;
+use homeboy_engine_primitives::text::short_sha;
 use homeboy_lab_contract::{
     negotiate_lab_capability_handshake, required_lab_handoff_capabilities, LabCapabilityAdmission,
     LabCapabilityHandshake, LabRuntimeAncestry, LabRuntimeIdentity,
@@ -825,7 +826,7 @@ pub(crate) fn source_checkout_ref_display(metadata: &serde_json::Value) -> Strin
         .get("git_sha")
         .and_then(|value| value.as_str())
         .filter(|value| !value.is_empty())
-        .map(|value| value.chars().take(12).collect::<String>());
+        .map(short_sha);
     let dirty = metadata
         .get("dirty")
         .and_then(|value| value.as_bool())

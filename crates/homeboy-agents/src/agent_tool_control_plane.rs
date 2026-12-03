@@ -723,7 +723,7 @@ mod workspace_paths {
         path: &str,
     ) -> Result<PathBuf, AgentTaskDiagnostic> {
         let joined = root.join(path);
-        let normalized = normalize_path(&joined);
+        let normalized = homeboy_core::paths::normalize_local_path(&joined);
         if !normalized.starts_with(root) {
             return Err(validation_error(
                 "path",
@@ -732,20 +732,6 @@ mod workspace_paths {
             ));
         }
         Ok(normalized)
-    }
-
-    pub(crate) fn normalize_path(path: &Path) -> PathBuf {
-        let mut normalized = PathBuf::new();
-        for component in path.components() {
-            match component {
-                std::path::Component::ParentDir => {
-                    normalized.pop();
-                }
-                std::path::Component::CurDir => {}
-                other => normalized.push(other.as_os_str()),
-            }
-        }
-        normalized
     }
 }
 

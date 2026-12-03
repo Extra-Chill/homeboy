@@ -1,3 +1,4 @@
+use homeboy_core::paths::{normalize_repo_path, RepoPathPolicy};
 use std::collections::BTreeSet;
 
 use homeboy_core::component::{Component, VersionTarget};
@@ -37,15 +38,15 @@ pub fn detect_manual_release_owned_mutations(
     mutations
         .iter()
         .filter_map(|mutation| {
-            let file = normalize_path(&mutation.file)?;
-            let target = targets
-                .iter()
-                .find(|target| normalize_path(&target.file).as_deref() == Some(&file));
+            let file = normalize_repo_path(&mutation.file, RepoPathPolicy::Strict)?;
+            let target = targets.iter().find(|target| {
+                normalize_repo_path(&target.file, RepoPathPolicy::Strict).as_deref() == Some(&file)
+            });
             let manually_maintained = component
                 .release
                 .manual_version_targets
                 .iter()
-                .filter_map(|path| normalize_path(path))
+                .filter_map(|path| normalize_repo_path(path, RepoPathPolicy::Strict))
                 .any(|path| path == file);
 
             let target = target?;
@@ -64,7 +65,7 @@ pub(crate) fn derived_lockfiles(targets: &[VersionTarget]) -> BTreeSet<String> {
         .flat_map(|target| {
             crate::release::planning_worktree::derived_release_lockfiles(&target.file)
         })
-        .filter_map(|path| normalize_path(&path))
+        .filter_map(|path| normalize_repo_path(&path, RepoPathPolicy::Strict))
         .collect()
 }
 
@@ -72,22 +73,6 @@ pub(crate) fn release_owned_lockfiles(component: &Component) -> BTreeSet<String>
     let mut lockfiles = derived_lockfiles(component.version_targets.as_deref().unwrap_or_default());
     lockfiles.extend(homeboy_core::component::drift::extension_declared_lockfile_paths(component));
     lockfiles
-}
-
-fn normalize_path(path: &str) -> Option<String> {
-    let path = std::path::Path::new(path);
-    if path.is_absolute() {
-        return None;
-    }
-    let mut parts = Vec::new();
-    for component in path.components() {
-        match component {
-            std::path::Component::Normal(part) => parts.push(part.to_string_lossy().to_string()),
-            std::path::Component::CurDir => {}
-            _ => return None,
-        }
-    }
-    (!parts.is_empty()).then(|| parts.join("/"))
 }
 
 fn violation(file: &str, kind: &str) -> ReleaseOwnedMutationViolation {

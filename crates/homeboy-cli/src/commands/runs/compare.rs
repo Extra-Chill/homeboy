@@ -1,3 +1,4 @@
+use homeboy_engine_primitives::text::{short_sha, truncate_chars};
 use std::collections::{BTreeMap, BTreeSet};
 
 use clap::{Args, ValueEnum};
@@ -279,7 +280,7 @@ fn render_compare_table(output: &RunsCompareOutput) -> String {
         let git_sha = row.run.git_sha.as_deref().map(short_sha).unwrap_or("-");
         out.push_str(&format!(
             "| `{}` | `{}` | {} | `{}` | `{}` | {} | `{}` |",
-            short_sha(&row.run.id),
+            truncate_chars(&row.run.id, 8, ""),
             row.run.status,
             row.run.started_at,
             git_sha,
@@ -297,10 +298,6 @@ fn render_compare_table(output: &RunsCompareOutput) -> String {
     }
 
     out
-}
-
-fn short_sha(value: &str) -> &str {
-    value.get(..8).unwrap_or(value)
 }
 
 fn fmt_metric(value: Option<f64>) -> String {

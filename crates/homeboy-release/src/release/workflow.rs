@@ -1076,10 +1076,6 @@ pub(super) fn refresh_auto_bump_type(
     Ok(downgrade_major_pre_1_0(component, bump_type))
 }
 
-pub(super) fn short_sha(commit: &str) -> &str {
-    &commit[..8.min(commit.len())]
-}
-
 pub(super) fn extract_new_version_from_plan(plan: &ReleasePlan) -> Option<String> {
     plan.plan
         .steps

@@ -22,6 +22,7 @@
 use homeboy_core::component::Component;
 use homeboy_core::error::{Error, Result};
 use homeboy_core::git;
+use homeboy_engine_primitives::text::short_sha;
 
 use crate::release::changelog;
 
@@ -347,7 +348,7 @@ fn retag_rebased_release(
         "Moving release tag {} onto the rebased release commit on {} ({})...",
         tag_name,
         branch,
-        &head_commit[..head_commit.len().min(8)]
+        short_sha(&head_commit)
     );
 
     let message = format!("Release {}", tag_name);

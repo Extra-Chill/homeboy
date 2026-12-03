@@ -826,15 +826,11 @@ pub fn prepare_cook_workspace_base(
         &["remote", "add", "origin", &origin],
         "configure isolated Cook base preparation origin",
     )?;
-    let common_dir = homeboy_core::git::run_git(
-        target,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-        "resolve Cook destination object database",
-    )?;
+    let common_dir = homeboy_core::git::git_common_dir(target, None)?;
     let alternates = graph.path().join("objects/info/alternates");
-    std::fs::write(&alternates, format!("{}/objects\n", common_dir.trim())).map_err(|error| {
-        Error::internal_io(error.to_string(), Some(alternates.display().to_string()))
-    })?;
+    std::fs::write(&alternates, format!("{}/objects\n", common_dir.display())).map_err(
+        |error| Error::internal_io(error.to_string(), Some(alternates.display().to_string())),
+    )?;
     let Some(resolved) =
         tolerate_retryable_cook_base_resolution(homeboy_core::worktree::convergence::retry_fetch(
             || crate::agent_task_promotion::capture_declared_base(graph.path(), Some(base)),

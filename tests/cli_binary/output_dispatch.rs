@@ -156,7 +156,7 @@ fn artifact_get_and_show_leave_the_working_directory_untouched() {
     let roots = context.path_roots();
     let store = ObservationStore::open_initialized_in_roots(&roots).unwrap();
     let run = store
-        .start_run(NewRunRecord::builder("bench").build())
+        .start_run(homeboy::core::observation::NewRunRecordBuilder::new("bench").build())
         .unwrap();
     let source = context.root().join("fixture.log");
     let contents = format!("{}marker\nerror: missing browser\nend\n", "x".repeat(1000));

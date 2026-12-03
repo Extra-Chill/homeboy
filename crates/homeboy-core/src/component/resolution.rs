@@ -2,7 +2,7 @@ use crate::component::{
     load, load_in_root, portable::read_portable_config, try_discover_from_portable, Component,
 };
 use crate::error::{Error, Result};
-use crate::git::run_git;
+use crate::git::git_common_dir;
 use homeboy_extension_contract::ExtensionCapability;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
@@ -1230,28 +1230,10 @@ pub fn worktree_source_from_repository(
 }
 
 fn same_git_common_dir(a: &Path, b: &Path) -> bool {
-    match (git_common_dir(a), git_common_dir(b)) {
-        (Some(a), Some(b)) => a == b,
+    match (git_common_dir(a, None), git_common_dir(b, None)) {
+        (Ok(a), Ok(b)) => a == b,
         _ => false,
     }
-}
-
-fn git_common_dir(dir: &Path) -> Option<PathBuf> {
-    let raw = run_git(dir, &["rev-parse", "--git-common-dir"], "git common dir")
-        .ok()?
-        .trim()
-        .to_string();
-    if raw.is_empty() {
-        return None;
-    }
-
-    let path = PathBuf::from(raw);
-    let absolute = if path.is_absolute() {
-        path
-    } else {
-        dir.join(path)
-    };
-    absolute.canonicalize().ok()
 }
 
 fn synthetic_component_for_path(path: &str) -> Component {

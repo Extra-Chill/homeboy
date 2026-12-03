@@ -158,10 +158,7 @@ pub(crate) fn candidate_location_from(
             ));
         }
     }
-    if let Some(git_dir) = homeboy_core::git::output_allow_empty(
-        &root,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    ) {
+    if let Ok(git_dir) = homeboy_core::git::git_common_dir(&root, None) {
         location["candidate_git_common_dir"] = json!(git_dir);
     }
     if recorded.as_ref().is_some_and(|recorded| recorded != &root) {

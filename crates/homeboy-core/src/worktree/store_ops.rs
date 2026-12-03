@@ -1287,7 +1287,7 @@ pub(super) fn verify_linked_worktree_root_until(
     let git_dir = Path::new(git_dir.trim()).canonicalize().map_err(|_| {
         linked_worktree_identity_error(&worktree, "Git worktree directory is unavailable")
     })?;
-    let common_dir = git_common_dir_until(&worktree, deadline)?;
+    let common_dir = git::git_common_dir(&worktree, deadline)?;
     let registrations = common_dir.join("worktrees");
     if git_dir == common_dir || git_dir.parent() != Some(registrations.as_path()) {
         return Err(linked_worktree_identity_error(
@@ -1328,7 +1328,7 @@ pub(super) fn verify_linked_worktree_root_until(
 
 fn verify_linked_worktree_identity(source: &Path, worktree: &Path, branch: &str) -> Result<()> {
     let worktree = verify_linked_worktree_root(worktree)?;
-    if git_common_dir(source)? != git_common_dir(&worktree)? {
+    if git::git_common_dir(source, None)? != git::git_common_dir(&worktree, None)? {
         return Err(linked_worktree_identity_error(
             &worktree,
             "linked-worktree registration belongs to a different repository",
@@ -1494,7 +1494,7 @@ fn remove_exact_stale_worktree_registration(source: &Path, worktree: &Path) -> R
         return Ok(false);
     }
     let expected_gitdir = resolve_gitdir_pointer_path(worktree, ".git");
-    let registrations = git_common_dir(source)?.join("worktrees");
+    let registrations = git::git_common_dir(source, None)?.join("worktrees");
     let entries = fs::read_dir(&registrations).map_err(|error| {
         Error::internal_io(error.to_string(), Some(registrations.display().to_string()))
     })?;
@@ -1528,27 +1528,6 @@ fn remove_exact_stale_worktree_registration(source: &Path, worktree: &Path) -> R
         return Ok(true);
     }
     Ok(false)
-}
-
-fn git_common_dir(source: &Path) -> Result<PathBuf> {
-    git_common_dir_until(source, None)
-}
-
-fn git_common_dir_until(source: &Path, deadline: Option<std::time::Instant>) -> Result<PathBuf> {
-    let raw = run_inventory_git_until(
-        source,
-        &["rev-parse", "--git-common-dir"],
-        "git common dir",
-        deadline,
-    )?;
-    let path = PathBuf::from(raw.trim());
-    let path = if path.is_absolute() {
-        path
-    } else {
-        source.join(path)
-    };
-    path.canonicalize()
-        .map_err(|error| Error::internal_io(error.to_string(), Some(path.display().to_string())))
 }
 
 fn linked_worktree_identity_error(worktree: &Path, reason: &str) -> Error {
@@ -2688,7 +2667,7 @@ fn remove_with_store_unlocked_until(
     let worktree_parent = Path::new(&record.worktree_path)
         .parent()
         .map(Path::to_path_buf);
-    let git_common_dir = git_common_dir_until(Path::new(&record.source_checkout), deadline)?;
+    let git_common_dir = git::git_common_dir(Path::new(&record.source_checkout), deadline)?;
     let result = claims.with_reconciliation_fence(&claim, || {
         if !safety.worktree_missing {
             let mut args = vec!["worktree", "remove"];
