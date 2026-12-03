@@ -186,6 +186,15 @@ pub fn fence_cook_mission_in_store(
     cook_id: &str,
     reason: Option<&str>,
 ) -> Result<bool> {
+    fence_cook_mission_as_in_store(lifecycle_store, cook_id, "controller", reason)
+}
+
+pub(crate) fn fence_cook_mission_as_in_store(
+    lifecycle_store: &AgentTaskLifecycleStore,
+    cook_id: &str,
+    actor: &str,
+    reason: Option<&str>,
+) -> Result<bool> {
     let cook_id = sanitize_run_id(cook_id);
     let fenced = lifecycle_store.with_store_lock(|| {
         let mut fenced = false;
@@ -195,6 +204,7 @@ pub fn fence_cook_mission_in_store(
             }
             index.cancellation_fence = Some(json!({
                 "state": "cancelled",
+                "actor": actor,
                 "cancelled_at": now_timestamp(),
                 "reason": reason.unwrap_or("cancel requested"),
             }));
