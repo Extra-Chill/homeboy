@@ -4,6 +4,14 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.519.12] - 2026-12-03
+
+### Changed
+- unify owner liveness and remove locked write twins
+
+### Fixed
+- treat runner capacity_reached as retryable admission, not invalid input
+
 ## [0.519.11] - 2026-12-03
 
 ### Changed
