@@ -179,6 +179,125 @@ fn unresolved_backend_preview_binds_stable_replay_lifecycle_without_mutation() {
 }
 
 #[test]
+fn cook_preview_lists_file_and_injected_gate_sources() {
+    let home = tempfile::tempdir().expect("home");
+    let path = super::fake_pi::install(home.path(), "test model");
+    let repository = tempfile::tempdir().expect("repository");
+    let repo = repository.path().join("repo");
+    initialize_git_repository(&repo);
+    std::fs::write(
+        repo.join("homeboy.json"),
+        r#"{"id":"repo","scripts":{"lint":["true"]}}"#,
+    )
+    .expect("write component manifest");
+    run_homeboy(
+        home.path(),
+        [
+            "component",
+            "create",
+            "--local-path",
+            repo.to_str().unwrap(),
+        ],
+    );
+    std::fs::write(repo.join("gate.sh"), "cargo fmt --check\n: second-line\n")
+        .expect("write verification program");
+    std::fs::write(repo.join("private-gate.sh"), "echo private-gate-body\n")
+        .expect("write private verification program");
+    let preview = |extra: &[&str]| {
+        let output = Command::new(homeboy_bin())
+            .current_dir(&repo)
+            .env("PATH", &path)
+            .env("HOME", home.path())
+            .env("XDG_CONFIG_HOME", home.path().join(".config"))
+            .env("XDG_DATA_HOME", home.path().join(".local/share"))
+            .env("HOMEBOY_NO_UPDATE_CHECK", "1")
+            .args([
+                "--placement",
+                "local",
+                "agent-task",
+                "cook",
+                "--preview",
+                "--repo",
+                "repo",
+                "--head",
+                "fix/gate-preview",
+                "--base",
+                "main",
+                "--backend",
+                "pi",
+                "--prompt",
+                "List the gate sources.",
+                "--verify-file",
+                "gate.sh",
+            ])
+            .args(extra)
+            .output()
+            .expect("run Cook preview");
+        let stdout = String::from_utf8(output.stdout).expect("preview stdout");
+        assert!(
+            output.status.success(),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        stdout
+    };
+
+    let json: Value = serde_json::from_str(&preview(&[])).expect("preview JSON");
+    let gates = &json["data"]["resolved"]["gates"];
+    let entries = gates["entries"].as_array().expect("gate list");
+    assert_eq!(gates["public"], 2);
+    assert_eq!(gates["private"], 0);
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["source"], "homeboy-injected");
+    assert!(entries[0]["command"]
+        .as_str()
+        .unwrap()
+        .contains("review lint repo"));
+    assert_eq!(
+        entries[1],
+        serde_json::json!({
+            "visibility": "public", "source": "verify-file", "path": "gate.sh",
+            "first_line": "cargo fmt --check",
+        })
+    );
+
+    let human = preview(&["--human"]);
+    assert!(
+        human.contains("Gates: 2 public, 0 private\n  homeboy-injected:"),
+        "{human}"
+    );
+    assert!(
+        human.contains("\n  verify-file: gate.sh: cargo fmt --check\n"),
+        "{human}"
+    );
+    assert!(!human.contains("second-line"), "{human}");
+
+    let json: Value = serde_json::from_str(&preview(&[
+        "--private-verify-file",
+        "private-gate.sh",
+        "--repro",
+        "false",
+    ]))
+    .expect("mixed preview JSON");
+    let gates = &json["data"]["resolved"]["gates"];
+    assert_eq!(gates["public"], 3);
+    assert_eq!(gates["private"], 1);
+    assert_eq!(
+        gates["entries"][2],
+        serde_json::json!({
+            "visibility": "public", "source": "repro", "command": "false",
+        })
+    );
+    assert_eq!(
+        gates["entries"][3],
+        serde_json::json!({
+            "visibility": "private", "source": "private-verify-file",
+        })
+    );
+    assert!(!json.to_string().contains("private-gate"), "{json}");
+}
+
+#[test]
 fn stdin_prompt_preview_declares_replay_requirement() {
     let home = tempfile::tempdir().expect("home");
     let path = super::fake_pi::install(home.path(), "test model");

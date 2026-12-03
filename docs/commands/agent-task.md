@@ -464,6 +464,16 @@ Use `homeboy/workflow/v1` for multi-step orchestration and dependency graphs.
 
 ## Gates
 
+### Gate preview
+
+`agent-task cook --preview` lists the resolved candidate gates in execution
+order, with their sources. Human output shows one line per gate; JSON exposes
+the same list in `resolved.gates.entries` and derives the public and private
+counts from it. Public entries show the command or the file path and its first
+line. Sources distinguish operator flags, component `default_verify_gates`,
+extension-inferred gates, and Homeboy-injected gates such as the lint baseline.
+Private entries show their source but omit the command and file path.
+
 ### Gate command validation
 
 Before Cook provisions a worktree or dispatches a provider, Homeboy validates
