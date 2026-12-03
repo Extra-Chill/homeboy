@@ -38,7 +38,7 @@ capability crates (`homeboy-agents`, runner, audit, fuzz, release, ...)
         ^
 homeboy-cli command composition + installed extension commands
         ^
-homeboy binary
+Homeboy executable
 ```
 
 No arrow points from `homeboy-core` to a capability implementation. A capability

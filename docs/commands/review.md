@@ -129,14 +129,8 @@ opt-in self-review before publication (`agent-task cook --self-review`), running
 fills the rubric's `task`. `--preflight-only` resolves the reviewer without a
 candidate and exits non-zero when none can run on this host.
 
-The standalone quality commands now live under `review`:
-
-| Old command | New command |
-|---|---|
-| `homeboy lint` | `homeboy review lint` |
-| `homeboy test` | `homeboy review test` |
-| `homeboy build` | `homeboy review build` |
-| `homeboy ci ...` | `homeboy review ci ...` |
+Use `homeboy review lint`, `homeboy review test`, `homeboy review build`, and
+`homeboy review ci` for standalone quality checks.
 
 ### Placement of `review lint` and `review test`
 

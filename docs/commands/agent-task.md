@@ -1385,8 +1385,8 @@ homeboy agent-task review "$run_id" \
 - `logs`: scheduler events from queued or completed lifecycle state.
 - `artifacts`: artifacts and evidence refs from the completed aggregate.
 - `aggregate_review`: apply/retry/issue-report/review candidate reconciliation.
-- `promotion_candidates`: generated `homeboy agent-task promote <run-id>` command
-  arrays for apply candidates, completed with `--to-worktree` when supplied.
+- `promotion_candidates`: candidate metadata for applying verified output to a
+  destination worktree.
 - `transport.chat_state_required: false`, making Homeboy the source of truth.
 
 This is the terminal/daemon-owned review surface for fleet cooking. A chat UI

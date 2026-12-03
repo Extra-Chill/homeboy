@@ -2,8 +2,8 @@
 
 Design for deriving rig variants from one base rig plus explicit axis overlays.
 
-Status: design proposal. `homeboy rig matrix` and `--matrix` selectors are not
-part of the current CLI surface.
+Status: design proposal. The matrix inspection verb and the selectors below
+are not part of the current CLI surface.
 
 Tracked by Extra-Chill/homeboy#1844.
 
@@ -152,10 +152,6 @@ homeboy rig status studio-agent --variant agent_runtime=pi --variant conversion=
 homeboy bench studio --rig studio-agent \
   --matrix agent_runtime=sdk,pi \
   --matrix conversion=none,bfb
-
-# Proposed plan inspection without running anything.
-homeboy rig matrix studio-agent --matrix agent_runtime=sdk,pi --matrix conversion=none,bfb
-homeboy rig matrix studio-agent --variant agent_runtime=pi --variant conversion=bfb --json
 ```
 
 Rules:
@@ -245,7 +241,7 @@ Reasons:
 - It matches how `bench --rig a,b` already treats rig specs as inputs to one
   command invocation.
 
-Generated files can be a later `homeboy rig matrix materialize` convenience, not
+Generated files can be a later materialization convenience, not
 the core execution model.
 
 ## Merge Semantics
@@ -292,7 +288,7 @@ Second, validate every derived rig that will run:
 - Reuse existing rig validation surfaces by running the requested command's
   normal preflight (`rig check` before bench, pipeline ordering checks during
   pipeline execution, resource expansion before leases).
-- `homeboy rig matrix` should apply and validate every requested combination
+- Plan inspection should apply and validate every requested combination
   without executing pipelines.
 
 Example errors:
@@ -516,7 +512,7 @@ studio-agent[agent_runtime=pi,conversion=bfb]
 - Add `matrix` structs to `RigSpec`.
 - Add a resolver that turns `--variant` / `--matrix` selections into derived
   rig specs.
-- Add `homeboy rig matrix <rig>` to print the plan and validate combinations.
+- Add plan inspection that prints the plan and validates combinations.
 - No changes to `rig up` or `bench` yet.
 
 This phase is useful on its own because package authors can validate the design
@@ -539,8 +535,8 @@ against real Studio package specs before runtime commands depend on it.
 
 ### Phase 4: Materialize Convenience
 
-- Optional `homeboy rig matrix materialize <rig>` writes generated specs for
-  humans or tools that need concrete ids.
+- Optional materialization writes generated specs for humans or tools that need
+  concrete ids.
 - Generated files include source comments/metadata and are always treated as
   derived output, not package source.
 - This stays out of v1 until a consumer proves it needs files on disk.
@@ -552,8 +548,8 @@ Migration should be additive and reversible.
 1. Keep existing rigs (`studio-agent-sdk`, `studio-agent-pi`, `studio-bfb`) in
    the package.
 2. Add a new matrix rig (`studio-agent`) next to them.
-3. Run `homeboy rig matrix studio-agent --matrix ...` and compare derived specs
-   against the hand-authored rigs.
+3. Inspect the generated matrix plan and compare derived specs against the
+   hand-authored rigs.
 4. Move bench workflows to the matrix rig once output matches.
 5. Deprecate the hand-authored variants in package docs.
 6. Delete hand-authored variants only after the matrix rig has covered the same

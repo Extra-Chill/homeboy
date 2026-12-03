@@ -351,9 +351,8 @@ aggregate deliberately never applies:
 - `runner workspace prune` / `runner cache-prune` — per-runner targeting plus
   `--passes`/`--cursor` pagination against a single remote host.
 - `self cleanup-runtime-tmp` — `--prefix`.
-`homeboy runs retention` had nothing on that list — its `--apply`,
-`--older-than-days`, and `--limit` were exactly the aggregate's — so it was
-deleted. `homeboy cleanup --include terminal-runs` is the only surface for
+
+`homeboy cleanup --include terminal-runs` is the only surface for
 terminal observation-record retention.
 
 What is *not* a reason for a specialist to exist is a retention window. Those all
