@@ -8262,7 +8262,7 @@ fn assert_dependency_setup_artifact(
         agent_task_lifecycle::submit_plan(&test_plan(), Some(run_id)).unwrap();
         let store = homeboy::core::observation::ObservationStore::open_initialized().unwrap();
         let lab = store
-            .start_run(homeboy::core::observation::NewRunRecord::builder("runner-exec").build())
+            .start_run(homeboy::core::observation::NewRunRecordBuilder::new("runner-exec").build())
             .unwrap();
         let fixture = tempfile::NamedTempFile::new().unwrap();
         let diagnostic = json!({"code": "dependency_step_failed", "details": {
