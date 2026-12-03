@@ -17,8 +17,8 @@ use crate::observation::{
     run_has_active_remote_job, run_owner_pid, ObservationStore, RunListFilter, RunRecord,
     RunStatus, OWNERLESS_RUNNING_STALE_THRESHOLD_MINUTES,
 };
-use crate::process::pid_is_running;
 use crate::Result;
+use homeboy_engine_primitives::command::process_is_running;
 
 /// Upper bound on how long a runner-backed running record stays exempt from
 /// reconciliation.
@@ -60,7 +60,12 @@ pub fn reconcile_owned_stale_running_runs(
     store: &ObservationStore,
     limit: i64,
 ) -> Result<Vec<ReconciledRunSummary>> {
-    reconcile_orphaned_running_runs(store, running_runs(store, limit)?, false, pid_is_running)
+    reconcile_orphaned_running_runs(
+        store,
+        running_runs(store, limit)?,
+        false,
+        process_is_running,
+    )
 }
 
 /// Reconcile only the run being read by a focused command. Fleet-wide
@@ -119,7 +124,7 @@ pub fn reconcile_owned_stale_running_run_with_snapshot(
         store,
         vec![run.clone()],
         false,
-        pid_is_running,
+        process_is_running,
         |_| Ok(remote_status.clone()),
     )?
     .into_iter()

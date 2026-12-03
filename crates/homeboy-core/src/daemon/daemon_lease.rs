@@ -22,8 +22,8 @@ use super::{
 };
 #[cfg(test)]
 use crate::build_identity;
-use crate::process::pid_is_running;
 use crate::{Error, Result};
+use homeboy_engine_primitives::command::process_is_running;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DaemonLeaseValidation {
@@ -113,7 +113,7 @@ pub(crate) fn validate_lease_file(path: &Path) -> Result<DaemonLeaseValidation> 
         }
     };
 
-    let running = pid_is_running(state.pid);
+    let running = process_is_running(state.pid);
     // A dead owner is safe to recover even when its persisted schema is
     // unsupported. Keeping the parsed lease identity lets startup recovery
     // name the dead generation; a live invalid lease remains protected by schema validation.

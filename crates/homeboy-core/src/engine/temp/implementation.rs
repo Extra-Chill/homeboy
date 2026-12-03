@@ -801,7 +801,7 @@ mod owner_support {
         ));
         };
 
-        if crate::process::pid_is_running(owner_pid) {
+        if homeboy_engine_primitives::command::process_is_running(owner_pid) {
             RuntimeTempPinState::Active(owner_pid)
         } else {
             RuntimeTempPinState::Dead

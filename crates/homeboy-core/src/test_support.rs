@@ -1365,7 +1365,7 @@ fn sweep_leaked_test_tempdirs(roots: &[PathBuf], active_tempdir: Option<&Path>) 
                 // Never reclaim our own directories: this process is mid-run
                 // and still owns them.
                 Some(pid) if pid == std::process::id() => false,
-                Some(pid) => !crate::process::pid_is_running(pid),
+                Some(pid) => !homeboy_engine_primitives::command::process_is_running(pid),
                 // No owner recorded — written by a binary predating the PID
                 // prefix. Fall back to the age heuristic.
                 None => metadata
@@ -2202,11 +2202,13 @@ mod tests {
     #[cfg(unix)]
     fn assert_pid_reaped(pid: libc::pid_t) {
         let deadline = Instant::now() + Duration::from_secs(2);
-        while crate::process::pid_is_running(pid as u32) && Instant::now() < deadline {
+        while homeboy_engine_primitives::command::process_is_running(pid as u32)
+            && Instant::now() < deadline
+        {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(
-            !crate::process::pid_is_running(pid as u32),
+            !homeboy_engine_primitives::command::process_is_running(pid as u32),
             "hermetic cleanup left descendant {pid} alive"
         );
     }
@@ -2652,15 +2654,13 @@ mod tests {
         let root = tempfile::tempdir().expect("sweep root");
 
         // A conclusively dead PID: spawn a child, reap it, and reuse its id.
-        // Not PID 0 — `kill(0, 0)` addresses the caller's whole process group
-        // and therefore reports *alive*, which would make this test vacuous.
         let mut child = std::process::Command::new("true")
             .spawn()
             .expect("spawn short-lived child");
         let dead_pid = child.id();
         child.wait().expect("reap short-lived child");
         assert!(
-            !crate::process::pid_is_running(dead_pid),
+            !homeboy_engine_primitives::command::process_is_running(dead_pid),
             "reaped child must read as dead"
         );
         let dead = root

@@ -602,7 +602,7 @@ fn stale_run_summary(
             run.status == RunStatus::Running.as_str()
                 && runs_service::stale_running_reason(
                     run,
-                    &homeboy::core::process::pid_is_running,
+                    &homeboy_engine_primitives::command::process_is_running,
                 )
                 .is_some()
                 // A direct daemon snapshot is authoritative for runner-backed

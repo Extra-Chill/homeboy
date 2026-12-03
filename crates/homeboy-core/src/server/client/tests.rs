@@ -187,7 +187,7 @@ fn timed_piped_ssh_envelope_preserves_stdin_and_output_while_reaping_descendants
         .parse()
         .expect("descendant PID");
     assert!(
-        !crate::process::pid_is_running(descendant_pid),
+        !homeboy_engine_primitives::command::process_is_running(descendant_pid),
         "runner disconnect left its attributed pipe-holding descendant running"
     );
     let _ = std::fs::remove_file(descendant_pid_path);
@@ -792,7 +792,7 @@ fn ssh_equivalent_untimed_execution_reaps_remote_pipe_holder() {
         .parse()
         .expect("numeric descendant pid");
     assert!(
-        !crate::process::pid_is_running(pid),
+        !homeboy_engine_primitives::command::process_is_running(pid),
         "successful SSH child leaked its descendant"
     );
     let _ = std::fs::remove_file(marker);
@@ -832,7 +832,7 @@ fn ssh_equivalent_untimed_piped_execution_reaps_remote_pipe_holder() {
         .parse()
         .expect("numeric descendant pid");
     assert!(
-        !crate::process::pid_is_running(pid),
+        !homeboy_engine_primitives::command::process_is_running(pid),
         "piped SSH child leaked its descendant"
     );
     let _ = std::fs::remove_file(marker);

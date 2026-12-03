@@ -405,7 +405,7 @@ fn observe_entry(path: &Path, now: SystemTime) -> Option<LeakedTestHome> {
         .and_then(|modified| now.duration_since(modified).ok())
         .unwrap_or(Duration::ZERO);
     let owner_pid = test_tempdir_owner_pid(name);
-    let owner_alive = owner_pid.is_some_and(owner_is_alive);
+    let owner_alive = owner_pid.is_some_and(homeboy_engine_primitives::command::process_is_running);
     Some(LeakedTestHome {
         path: path.to_path_buf(),
         size_bytes: entry_size_bytes(path),
@@ -419,12 +419,6 @@ fn observe_entry(path: &Path, now: SystemTime) -> Option<LeakedTestHome> {
         removed: false,
         removal_error: None,
     })
-}
-
-/// This process counts as alive without asking the OS: it is mid-run and still
-/// owns anything it created.
-fn owner_is_alive(pid: u32) -> bool {
-    pid == std::process::id() || crate::process::pid_is_running(pid)
 }
 
 /// Recursive on-disk size, never following symlinks.

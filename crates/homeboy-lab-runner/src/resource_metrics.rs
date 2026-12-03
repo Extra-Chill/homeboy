@@ -1752,7 +1752,7 @@ mod tests {
         assert!(error.details["error"]
             .as_str()
             .is_some_and(|detail| detail.contains("persist child identity")));
-        assert!(!homeboy_core::process::pid_is_running(
+        assert!(!homeboy_engine_primitives::command::process_is_running(
             pid.load(Ordering::SeqCst)
         ));
     }
@@ -1764,7 +1764,7 @@ mod tests {
         impl Drop for ReapOnDrop {
             fn drop(&mut self) {
                 for pid in self.0.lock().expect("cleanup pids").iter().copied() {
-                    if pid != 0 && homeboy_core::process::pid_is_running(pid) {
+                    if pid != 0 && homeboy_engine_primitives::command::process_is_running(pid) {
                         unsafe {
                             libc::kill(pid as libc::pid_t, libc::SIGKILL);
                         }
@@ -1839,10 +1839,12 @@ mod tests {
             .expect("cleanup pids")
             .push(descendant_pid);
         assert!(
-            !homeboy_core::process::pid_is_running(descendant_pid),
+            !homeboy_engine_primitives::command::process_is_running(descendant_pid),
             "runner cancel left TERM-resistant descendant {descendant_pid}"
         );
-        assert!(!homeboy_core::process::pid_is_running(root_pid));
+        assert!(!homeboy_engine_primitives::command::process_is_running(
+            root_pid
+        ));
     }
 
     #[cfg(unix)]
@@ -1946,14 +1948,14 @@ mod tests {
             .lock()
             .expect("pid lock")
             .expect("initial callback received PID") as u32;
-        assert!(!homeboy_core::process::pid_is_running(pid));
+        assert!(!homeboy_engine_primitives::command::process_is_running(pid));
         let descendant_pid = std::fs::read_to_string(&descendant_pid_file)
             .expect("descendant pid")
             .trim()
             .parse::<libc::pid_t>()
             .expect("numeric descendant pid");
         assert!(
-            !homeboy_core::process::pid_is_running(descendant_pid as u32),
+            !homeboy_engine_primitives::command::process_is_running(descendant_pid as u32),
             "initial identity persistence failure left descendant {descendant_pid} runnable"
         );
     }

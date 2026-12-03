@@ -78,10 +78,10 @@ fn request_foreground_lifecycle_stop(state: &DaemonState) -> Result<DaemonStopRe
         ));
     }
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    while pid_is_running(state.pid) && std::time::Instant::now() < deadline {
+    while process_is_running(state.pid) && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    if pid_is_running(state.pid) {
+    if process_is_running(state.pid) {
         return Err(Error::internal_unexpected(format!(
             "foreground daemon pid {} accepted lifecycle stop but did not exit within 30s",
             state.pid
@@ -153,7 +153,7 @@ fn force_stop_for_lease_unlocked(expected_lease_id: &str) -> Result<DaemonStopRe
     // With work in flight the dead lease stays: the next start's dead-lease
     // recovery resumes that work (#15936).
     let in_flight = !active_daemon_job_ids()?.is_empty();
-    if !pid_is_running(state.pid) {
+    if !process_is_running(state.pid) {
         if !in_flight {
             remove_lease_if_identity_matches(&path, &identity)?;
         }
@@ -426,7 +426,7 @@ pub(super) fn revalidate_exact_termination_target(
             None,
         ));
     }
-    if !pid_is_running(state.pid)
+    if !process_is_running(state.pid)
         || !pid_has_ownership_token(state.pid, DAEMON_STARTUP_TOKEN_ENV, &state.startup_token)?
     {
         return Ok(ExactTerminationTarget::Absent);
@@ -577,14 +577,14 @@ pub(super) fn stop_unlocked_with_force(force: bool) -> Result<DaemonStopResult> 
         )));
     }
 
-    if pid_is_running(pid) && !force {
+    if process_is_running(pid) && !force {
         return stop_token_owned_daemon(&path, &identity, state, state_path_display);
     }
     let active_jobs = JobStore::active_count_at_path(
         paths::observation_db()?,
         Some(&daemon_scope_for_state_path(&path)),
     )?;
-    if pid_is_running(pid) {
+    if process_is_running(pid) {
         write_termination_evidence(&DaemonTerminationEvidence {
             classification: DaemonTerminationClassification::CleanStop,
             observed_at: chrono::Utc::now().to_rfc3339(),
@@ -600,7 +600,7 @@ pub(super) fn stop_unlocked_with_force(force: bool) -> Result<DaemonStopResult> 
             stop_requested: true,
         })?;
     }
-    let stopped = if pid_is_running(pid) {
+    let stopped = if process_is_running(pid) {
         terminate_pid(pid)?;
         true
     } else {

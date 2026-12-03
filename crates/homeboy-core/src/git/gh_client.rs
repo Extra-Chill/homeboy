@@ -978,7 +978,7 @@ mod tests {
             .parse::<u32>()
             .unwrap();
         assert!(
-            !crate::process::pid_is_running(descendant_pid),
+            !homeboy_engine_primitives::command::process_is_running(descendant_pid),
             "setsid gh descendant {descendant_pid} survived capture cleanup"
         );
     }

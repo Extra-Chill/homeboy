@@ -195,17 +195,6 @@ pub fn survivors(marker: &str) -> Vec<String> {
         .collect()
 }
 
-/// Whether `pid` is a live, non-zombie process.
-pub fn alive(pid: u32) -> bool {
-    fs::read_to_string(format!("/proc/{pid}/stat"))
-        .ok()
-        .and_then(|stat| {
-            let (_, rest) = stat.rsplit_once(") ")?;
-            Some(!rest.starts_with('Z'))
-        })
-        .unwrap_or(false)
-}
-
 /// No job cgroup outlived its job.
 pub fn assert_job_cgroups_removed(jobs: &Path) {
     let left: Vec<_> = fs::read_dir(jobs)

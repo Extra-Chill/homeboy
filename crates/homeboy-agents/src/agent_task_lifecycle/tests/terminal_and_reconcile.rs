@@ -3884,7 +3884,9 @@ fn pid_starttime_mismatch_reclaims_a_reused_provider_pid_without_signalling_it()
             record.metadata["provider_executions"][0]["owner_state"],
             json!("identity_mismatch")
         );
-        assert!(homeboy_core::process::pid_is_running(std::process::id()));
+        assert!(homeboy_engine_primitives::command::process_is_running(
+            std::process::id()
+        ));
     });
 }
 

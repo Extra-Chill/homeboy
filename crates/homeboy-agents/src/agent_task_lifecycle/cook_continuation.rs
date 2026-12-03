@@ -87,7 +87,7 @@ impl CookContinuationWork {
     /// drivers.
     pub fn claim_abandoned(&self) -> bool {
         self.owner_pid()
-            .is_some_and(|pid| !homeboy_core::process::pid_is_running(pid))
+            .is_some_and(|pid| !homeboy_engine_primitives::command::process_is_running(pid))
     }
 
     /// The claim held by a live owner.

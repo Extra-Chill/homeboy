@@ -2137,8 +2137,12 @@ fn cancel_run_signals_live_running_record() {
         .expect("SIGKILL targets")
         .iter()
         .any(|pid| pid == &json!(descendant_pid)));
-    assert!(!homeboy_core::process::pid_is_running(owner_pid));
-    assert!(!homeboy_core::process::pid_is_running(descendant_pid));
+    assert!(!homeboy_engine_primitives::command::process_is_running(
+        owner_pid
+    ));
+    assert!(!homeboy_engine_primitives::command::process_is_running(
+        descendant_pid
+    ));
 }
 
 /// Older record schemas and malformed typed fields are not migrated: health
