@@ -1513,6 +1513,7 @@ mod tests {
                 assignment_source: "explicit",
                 status: "offloaded",
                 remote_workspace: Some("/srv/homeboy/work"),
+                execution_cwd: None,
                 fallback_reason: None,
                 workspace_mapping_ref: None,
                 proof_id: None,

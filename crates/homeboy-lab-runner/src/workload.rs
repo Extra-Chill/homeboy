@@ -34,6 +34,7 @@ pub(crate) struct LabRunnerWorkloadBuildInput<'a> {
     pub assignment_source: &'a str,
     pub status: &'a str,
     pub remote_workspace: Option<&'a str>,
+    pub execution_cwd: Option<&'a str>,
     pub fallback_reason: Option<&'a str>,
     pub workspace_mapping_ref: Option<&'a str>,
     pub proof_id: Option<&'a str>,
@@ -107,6 +108,7 @@ fn build_lab_runner_workload_with_command_identity(
         state: LabRunnerWorkloadState {
             status: input.status.to_string(),
             remote_workspace: input.remote_workspace.map(str::to_string),
+            execution_cwd: input.execution_cwd.map(str::to_string),
             fallback_reason: input.fallback_reason.map(str::to_string),
         },
         result_refs: LabRunnerWorkloadResultRefs {
@@ -366,6 +368,9 @@ fn validate_lab_runner_workload_dispatch_identity(
             "runner workload assignment does not match dispatch runner_id".to_string(),
         ));
     }
+    if let Some(expected) = workload.state.execution_cwd.as_deref() {
+        return validate_scoped_execution_cwd(&workload.state, expected, cwd);
+    }
     if let (Some(expected), Some(actual)) = (workload.state.remote_workspace.as_deref(), cwd) {
         if expected != actual {
             return Err(workload_error(
@@ -373,6 +378,39 @@ fn validate_lab_runner_workload_dispatch_identity(
                 "runner workload remote workspace does not match dispatch cwd".to_string(),
             ));
         }
+    }
+    Ok(())
+}
+
+fn validate_scoped_execution_cwd(
+    state: &LabRunnerWorkloadState,
+    expected: &str,
+    cwd: Option<&str>,
+) -> Result<()> {
+    use std::path::{Component, Path};
+
+    let field = "runner_workload.state.execution_cwd";
+    if cwd != Some(expected) {
+        return Err(workload_error(
+            field,
+            "runner workload execution cwd does not match dispatch cwd".to_string(),
+        ));
+    }
+    // These paths describe the runner filesystem, which may not be local.
+    let workspace = state.remote_workspace.as_deref().map(Path::new);
+    let cwd = Path::new(expected);
+    if !workspace.is_some_and(|root| {
+        root.is_absolute()
+            && cwd.starts_with(root)
+            && !root
+                .components()
+                .chain(cwd.components())
+                .any(|part| part == Component::ParentDir)
+    }) {
+        return Err(workload_error(
+            field,
+            "runner workload execution cwd must be inside the remote workspace without parent traversal".to_string(),
+        ));
     }
     Ok(())
 }
@@ -818,6 +856,7 @@ mod tests {
             assignment_source: "explicit",
             status: "offloaded",
             remote_workspace: Some("/srv/homeboy/work"),
+            execution_cwd: None,
             fallback_reason: None,
             workspace_mapping_ref: None,
             proof_id: None,
@@ -916,6 +955,7 @@ mod tests {
                     assignment_source: "explicit",
                     status: "offloaded",
                     remote_workspace: Some("/srv/homeboy/work"),
+                    execution_cwd: None,
                     fallback_reason: None,
                     workspace_mapping_ref: Some("path_materialization_plan"),
                     proof_id: None,
@@ -971,6 +1011,7 @@ mod tests {
             assignment_source: "explicit",
             status: "offloaded",
             remote_workspace: Some("/srv/homeboy/work"),
+            execution_cwd: None,
             fallback_reason: None,
             workspace_mapping_ref,
             proof_id: None,
@@ -1121,6 +1162,50 @@ mod tests {
     }
 
     #[test]
+    fn scoped_workload_rejects_dispatch_drift_and_invalid_paths() {
+        let mut workload = workload();
+        let root = "/srv/homeboy/work";
+        let scope = "/srv/homeboy/work/plugins/example";
+        for (workspace, expected, dispatched) in [
+            (Some(root), scope, None),
+            (Some(root), scope, Some(root)),
+            (None, scope, Some(scope)),
+            (Some(root), "plugins/example", Some("plugins/example")),
+            (
+                Some(root),
+                "/srv/homeboy/work-other",
+                Some("/srv/homeboy/work-other"),
+            ),
+            (
+                Some(root),
+                "/srv/homeboy/work/../other",
+                Some("/srv/homeboy/work/../other"),
+            ),
+            (
+                Some(root),
+                "/srv/homeboy/work/plugins/../example",
+                Some("/srv/homeboy/work/plugins/../example"),
+            ),
+        ] {
+            workload.state.remote_workspace = workspace.map(str::to_string);
+            workload.state.execution_cwd = Some(expected.into());
+            let error = validate_lab_runner_workload_dispatch(
+                Some(&workload),
+                "lab-a",
+                dispatched,
+                &argv(&["homeboy", "trace"]),
+                &SecretEnvPlan::default(),
+                true,
+            )
+            .expect_err("invalid scoped dispatch must fail");
+            assert_eq!(
+                error.details["field"],
+                "runner_workload.state.execution_cwd"
+            );
+        }
+    }
+
+    #[test]
     fn lab_runner_workload_validation_rejects_invalid_result_refs() {
         let blank_plan_id: fn(&mut LabRunnerWorkload) = |w| w.result_refs.plan_id = " ".into();
         let mismatched_plan_id: fn(&mut LabRunnerWorkload) =
@@ -1183,6 +1268,7 @@ mod tests {
                 assignment_source: "explicit",
                 status: "offloaded",
                 remote_workspace: Some("/srv/homeboy/work"),
+                execution_cwd: None,
                 fallback_reason: None,
                 workspace_mapping_ref: None,
                 proof_id: None,
@@ -1279,6 +1365,7 @@ mod tests {
                 assignment_source: "explicit",
                 status: "offloaded",
                 remote_workspace: Some("/srv/homeboy/work"),
+                execution_cwd: None,
                 fallback_reason: None,
                 workspace_mapping_ref: None,
                 proof_id: None,

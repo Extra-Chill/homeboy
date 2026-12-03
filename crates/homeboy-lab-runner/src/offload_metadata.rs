@@ -348,6 +348,7 @@ mod tests {
             state: LabRunnerWorkloadState {
                 status: "offloaded".to_string(),
                 remote_workspace: Some("/srv/homeboy/app".to_string()),
+                execution_cwd: None,
                 fallback_reason: None,
             },
             result_refs: LabRunnerWorkloadResultRefs {

@@ -183,6 +183,7 @@ fn agent_task_workload() -> homeboy_core::lab_contract::LabRunnerWorkload {
             assignment_source: "test",
             status: "offloaded",
             remote_workspace: Some("/srv/homeboy/project"),
+            execution_cwd: None,
             fallback_reason: None,
             workspace_mapping_ref: None,
             proof_id: None,

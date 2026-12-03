@@ -321,7 +321,7 @@ pub(crate) struct LabDispatchExecutionContext<'a> {
     pub(crate) runner_status: &'a RunnerStatusReport,
     pub(crate) source_path: std::path::PathBuf,
     pub(crate) remote_cwd: String,
-    pub(crate) review_subdirectory: Option<std::path::PathBuf>,
+    pub(crate) execution_cwd: String,
     pub(crate) command: Vec<String>,
     pub(crate) remote_command: Vec<String>,
     pub(crate) accepted_extension_settings: Vec<String>,
@@ -383,10 +383,7 @@ fn lab_runner_exec_options(
     RunnerExecOptions {
         execution_context:
             homeboy_core::runner_job_execution_context::RunnerJobExecutionContext::local(executable),
-        cwd: Some(workspace_command_cwd(
-            &context.remote_cwd,
-            context.review_subdirectory.as_deref(),
-        )),
+        cwd: Some(context.execution_cwd.clone()),
         project_id: None,
         allow_diagnostic_ssh: false,
         diagnostic_ssh_timeout: None,
@@ -2239,6 +2236,7 @@ pub(crate) fn run_lab_offload_inner(
     )?;
     merge_managed_service_secret_env(&mut secret_env_handoff, request.durable_agent_task_plan);
     lab_metadata["secret_env_handoff"] = secret_env_handoff.diagnostics.clone();
+    let execution_cwd = workspace_command_cwd(&remote_cwd, review_subdirectory.as_deref());
     let mut lab_runner_workload = build_lab_runner_workload_for_dispatched_command(
         LabRunnerWorkloadBuildInput {
             plan: &plan,
@@ -2251,6 +2249,7 @@ pub(crate) fn run_lab_offload_inner(
             assignment_source: selection.source.metadata_value(),
             status: "offloaded",
             remote_workspace: Some(&remote_cwd),
+            execution_cwd: review_subdirectory.as_ref().map(|_| execution_cwd.as_str()),
             fallback_reason: None,
             workspace_mapping_ref: path_materialization_plan.mapping_ref(),
             proof_id: lab_metadata
@@ -2414,7 +2413,7 @@ pub(crate) fn run_lab_offload_inner(
         runner_status: &runner_status,
         source_path,
         remote_cwd,
-        review_subdirectory,
+        execution_cwd,
         command,
         remote_command,
         accepted_extension_settings,
@@ -2906,7 +2905,7 @@ mod tests {
             runner_status: &runner_status,
             source_path: std::path::PathBuf::from("/controller/app"),
             remote_cwd: "/runner/app".to_string(),
-            review_subdirectory: None,
+            execution_cwd: "/runner/app".to_string(),
             command: vec!["/runner/admitted-homeboy".to_string(), "bench".to_string()],
             remote_command: Vec::new(),
             accepted_extension_settings: Vec::new(),
