@@ -4,6 +4,16 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.519.15] - 2026-12-03
+
+### Fixed
+- reject a blank prompt from any source before dispatch
+- name the failed gate's reason per attempt and the generated-path contract on dirty trees
+- surface dependency setup failures and keep artifact downloads out of cwd
+- queue Cook feedback without waiting for recovery
+- explain why Cook regating is refused
+- migrate legacy Cook continuation schedulers
+
 ## [0.519.14] - 2026-12-03
 
 ### Changed
