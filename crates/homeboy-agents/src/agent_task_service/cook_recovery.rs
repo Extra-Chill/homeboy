@@ -1606,18 +1606,96 @@ fn refuse_regate_over_live_gate(run_id: &str, cook_id: &str) -> Result<()> {
     let mut error = Error::validation_invalid_argument(
         "regate",
         format!(
-            "the candidate's gates are still running ({}); a regate would start a second gate run. Watch the live gate instead",
+            "the candidate's gates are still running on attempt `{run_id}` ({}); a regate would start a second gate run. Watch it with `{watch}` instead",
             gate.describe()
         ),
         Some(run_id.to_string()),
-        Some(vec![watch.clone()]),
+        None,
     );
+    error.details["next_command"] = Value::String(watch.clone());
     error.details["live_gate"] = serde_json::json!({
         "run_id": run_id,
         "owner": gate,
         "status_command": watch,
     });
     Err(error)
+}
+
+fn regate_refusal(id: &str, reason: String, next: String) -> Error {
+    let mut error = Error::invalid_argument_for("regate", format!("{reason} Next: `{next}`."), id);
+    error.details["next_command"] = Value::String(next);
+    error
+}
+
+fn fenced_regate_refusal(id: &str, cook_id: &str, fence: &Value) -> Error {
+    let actor = fence["actor"].as_str().unwrap_or("controller");
+    let when = fence["cancelled_at"].as_str().unwrap_or("unknown time");
+    let reason = fence["reason"].as_str().unwrap_or("no reason recorded");
+    let cook = homeboy_core::error::posix_quote_arg(cook_id);
+    regate_refusal(
+        id,
+        format!("Cook `{cook_id}` is fenced by a cancellation from `{actor}` at {when} ({reason}). Inspect its status for any preserved candidates."),
+        format!("homeboy agent-task status {cook} --full"),
+    )
+}
+
+fn attempt_regate_refusal(
+    id: &str,
+    record: &agent_task_lifecycle::AgentTaskRunRecord,
+    state: &agent_task_lifecycle::CookRunState,
+    fence: Option<&Value>,
+    cook_id: &str,
+) -> Error {
+    if let Some(fence) = fence {
+        return fenced_regate_refusal(id, cook_id, fence);
+    }
+    let run_id = &record.run_id;
+    let phase = state.phase.as_str();
+    let run = homeboy_core::error::posix_quote_arg(run_id);
+    let owner = super::live_cook_continuation(record)
+        .and_then(|owner| owner.owner_pid())
+        .or_else(|| record.owner_pid().filter(|_| state.live_owner))
+        .or_else(|| record.current_execution_step_process().map(|step| step.pid))
+        .map(|pid| format!("owner pid {pid}"))
+        .or_else(|| {
+            record
+                .runner_id()
+                .map(|runner| format!("runner `{runner}`"))
+        })
+        .unwrap_or_else(|| "no owner recorded".to_string());
+    regate_refusal(
+        id,
+        format!("Cook attempt `{run_id}` is in flight (phase `{phase}`, {owner})."),
+        format!("homeboy agent-task status {run} --watch"),
+    )
+}
+
+fn reconcile_regate_refusal(
+    store: &agent_task_lifecycle::AgentTaskLifecycleStore,
+    id: &str,
+    run_id: &str,
+) -> Error {
+    let run = homeboy_core::error::posix_quote_arg(run_id);
+    let next = format!("homeboy agent-task reconcile {run} --apply");
+    if let Some(claim) = store
+        .operation_claim(run_id, &format!("promote:{run_id}"))
+        .ok()
+        .flatten()
+        .filter(|claim| claim.is_held())
+    {
+        let owner = claim.lease_owner.as_deref().unwrap_or("unknown");
+        let deadline = claim.lease_deadline.as_deref().unwrap_or("unknown");
+        return regate_refusal(
+            id,
+            format!("Cook attempt `{run_id}` has a held promotion claim (holder `{owner}`, lease expires at {deadline}). Wait for the holder to finish; if it does not, reconcile once the lease expires."),
+            next,
+        );
+    }
+    regate_refusal(
+        id,
+        format!("Cook attempt `{run_id}` has reconciliation pending; reconcile before re-running its gates."),
+        next,
+    )
 }
 
 /// The one admission decision for review feedback on a published Cook.
@@ -2244,28 +2322,32 @@ fn plan_recovery_step(
     if regate {
         refuse_regate_over_live_gate(&plan.run_id, &plan.cook_id)?;
         let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
-        let index_fenced = store
+        let fence = store
             .read_cook_index(&plan.cook_id)
-            .is_ok_and(|index| index.cancellation_fence.is_some());
+            .ok()
+            .and_then(|index| index.cancellation_fence);
+        let index_fenced = fence.is_some();
         // Regate is admitted exactly when the run state's legal actions name
         // it, the same projection `status` reads (#17976). A cancelled mission
         // whose latest attempt settled unowned defers to the candidate's own
         // fenced verdict below: cancellation preserves earlier candidates.
-        let regate_legal = match agent_task_lifecycle::exact_record(&plan.run_id) {
-            Ok(record) => {
-                let state = agent_task_lifecycle::CookRunState::of(&record)
-                    .with_cook_index_fence(index_fenced);
-                state.allows_regate() || (index_fenced && state.terminal && !state.live_owner)
+        if let Ok(record) = agent_task_lifecycle::exact_record(&plan.run_id) {
+            let state =
+                agent_task_lifecycle::CookRunState::of(&record).with_cook_index_fence(index_fenced);
+            if !(state.allows_regate() || (index_fenced && state.terminal && !state.live_owner)) {
+                return Err(attempt_regate_refusal(
+                    id,
+                    &record,
+                    &state,
+                    fence.as_ref(),
+                    &plan.cook_id,
+                ));
             }
-            Err(_) => !index_fenced,
-        };
-        if !regate_legal || plan.step == CookRecoveryStep::Reconcile {
-            return Err(Error::validation_invalid_argument(
-                "regate",
-                "Cook is fenced, in flight, or has a held claim",
-                Some(id.into()),
-                None,
-            ));
+        } else if let Some(fence) = &fence {
+            return Err(fenced_regate_refusal(id, &plan.cook_id, fence));
+        }
+        if plan.step == CookRecoveryStep::Reconcile {
+            return Err(reconcile_regate_refusal(&store, id, &plan.run_id));
         }
         if !overrides.is_empty() || corrected_gates.is_some() || !publish.is_empty() {
             return Err(Error::validation_invalid_argument(
@@ -2282,6 +2364,9 @@ fn plan_recovery_step(
         } else {
             // A Cook whose admission never materialized has no recipe: no
             // provider ran, so there is no candidate to re-gate.
+            if let Some(fence) = &fence {
+                return Err(fenced_regate_refusal(id, &plan.cook_id, fence));
+            }
             let next = match &plan.step {
                 CookRecoveryStep::None { reason } => reason.clone(),
                 _ => format!(
@@ -2316,6 +2401,9 @@ fn plan_recovery_step(
                 }
             })
             .ok_or_else(|| {
+                if let Some(fence) = &fence {
+                    return fenced_regate_refusal(id, &plan.cook_id, fence);
+                }
                 Error::validation_invalid_argument(
                     "regate",
                     "no candidate-bearing attempt",
@@ -2329,11 +2417,12 @@ fn plan_recovery_step(
         let candidate_state =
             agent_task_lifecycle::CookRunState::of(&record).with_cook_index_fence(index_fenced);
         if !candidate_state.allows_regate() {
-            return Err(Error::validation_invalid_argument(
-                "regate",
-                "candidate is retired, in flight, or fenced",
-                Some(plan.run_id),
-                None,
+            return Err(attempt_regate_refusal(
+                id,
+                &record,
+                &candidate_state,
+                fence.as_ref(),
+                &plan.cook_id,
             ));
         }
         plan.status = candidate_state.status.to_string();

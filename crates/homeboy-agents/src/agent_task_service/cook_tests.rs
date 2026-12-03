@@ -11493,6 +11493,130 @@ fn stranded_candidate_after_gate_transport_failure_selects_regate() {
     });
 }
 
+fn regate_refusal(id: &str, next: &str) -> String {
+    let (report, code) = crate::recovery_action::execute(
+        id,
+        serde_json::from_value(
+            serde_json::json!({"regate": true, "gate_placement": {"kind": "local"}}),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(code, 1, "{report:#}");
+    assert_eq!(report["failure"]["next_command"], next);
+    let message = report["failure"]["message"].as_str().unwrap();
+    assert!(message.contains(next), "{message}");
+    message.to_string()
+}
+
+#[test]
+fn regate_refusal_names_live_successor_attempt_and_owner() {
+    with_corrected_gate_failure(false, |options, _| {
+        let store = test_lifecycle_store();
+        let recipes = CookRecipeStore::for_lifecycle_store(&store);
+        let cook = &options.identity.cook_id;
+        let run = "retry-live-regate";
+        let mut recipe = recipes.load_recipe(cook).unwrap();
+        let mut later = recipe.attempts[0].clone();
+        later.attempt = 2;
+        later.run_id = run.into();
+        recipe.attempts.push(later);
+        recipes.persist_recipe(&recipe).unwrap();
+        agent_task_lifecycle::submit_plan_in_store(
+            &store,
+            &options.identity.initial_plan,
+            Some(run),
+        )
+        .unwrap();
+        store.record_cook_attempt(cook, 2, run).unwrap();
+        agent_task_lifecycle::mark_running_in_store(&store, run).unwrap();
+
+        let message = regate_refusal(cook, &format!("homeboy agent-task status {run} --watch"));
+        assert!(
+            message.contains(&format!("attempt `{run}` is in flight")),
+            "{message}"
+        );
+        assert!(message.contains("phase `running`"), "{message}");
+        assert!(
+            message.contains(&format!("owner pid {}", std::process::id())),
+            "{message}"
+        );
+    });
+}
+
+#[test]
+fn regate_refusal_names_cancellation_fence() {
+    homeboy_core::test_support::with_isolated_home(|_| {
+        let options =
+            batch_cook_options("fenced-regate", Arc::new(AcceptedDetachedAttemptDispatcher));
+        let cook = &options.identity.cook_id;
+        let run = &options.identity.initial_run_id;
+        let store = test_lifecycle_store();
+        persist_initial_recipe(&options).unwrap();
+        agent_task_lifecycle::submit_plan_in_store(
+            &store,
+            &options.identity.initial_plan,
+            Some(run),
+        )
+        .unwrap();
+        store.record_cook_attempt(cook, 1, run).unwrap();
+        agent_task_lifecycle::fence_cook_mission_as_in_store(
+            &store,
+            cook,
+            "test-operator",
+            Some("stop work"),
+        )
+        .unwrap();
+        let fence = store
+            .read_cook_index(cook)
+            .unwrap()
+            .cancellation_fence
+            .unwrap();
+
+        let message = regate_refusal(cook, &format!("homeboy agent-task status {cook} --full"));
+        assert!(
+            message.contains("fenced by a cancellation from `test-operator`"),
+            "{message}"
+        );
+        assert!(
+            message.contains(fence["cancelled_at"].as_str().unwrap()),
+            "{message}"
+        );
+        assert!(message.contains("stop work"), "{message}");
+    });
+}
+
+#[test]
+fn regate_refusal_names_held_promotion_claim() {
+    with_corrected_gate_failure(false, |options, _| {
+        let store = test_lifecycle_store();
+        let run = &options.identity.initial_run_id;
+        let key = format!("promote:{run}");
+        let agent_task_lifecycle::ClaimOutcome::Acquired(_lease) =
+            agent_task_lifecycle::claim_cook_operation_in_store(
+                &store,
+                run,
+                &key,
+                std::time::Duration::from_secs(60),
+            )
+            .unwrap()
+        else {
+            panic!("expected to acquire the promotion claim");
+        };
+        let claim = store.operation_claim(run, &key).unwrap().unwrap();
+
+        let message = regate_refusal(run, &format!("homeboy agent-task reconcile {run} --apply"));
+        assert!(
+            message.contains("held promotion claim (holder `cook`"),
+            "{message}"
+        );
+        assert!(
+            message.contains(claim.lease_deadline.as_deref().unwrap()),
+            "{message}"
+        );
+    });
+}
+
 /// #19108: while the promoted candidate's gates still run under a live,
 /// heartbeating owner, recovery plans no step and `recover --regate` refuses
 /// with a pointer to the live gate instead of starting a second gate run.
