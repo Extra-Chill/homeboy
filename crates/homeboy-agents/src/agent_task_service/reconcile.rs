@@ -189,7 +189,7 @@ fn converge(
                 "actor": RECONCILER_ACTOR,
                 "liveness": liveness.as_str(),
                 "reason": reason,
-                "owner_pid": owner_pid,
+                (crate::agent_task_lifecycle::run_owner::OWNER_PID_DETAIL): owner_pid,
             }),
         );
         true
@@ -443,7 +443,7 @@ fn reconciler_cancellation_provenance(
         "liveness": liveness.as_str(),
         "record_updated_at": record.updated_at,
         "stale_running_reason": record.stale_running_reason(),
-        "owner_pid": record.owner_pid(),
+        (crate::agent_task_lifecycle::run_owner::OWNER_PID_DETAIL): record.owner_pid(),
     });
     if let Some(runner_evidence) = runner_evidence {
         evidence["runner_job"] = runner_evidence.to_value();
@@ -1577,7 +1577,7 @@ mod tests {
                 assert_eq!(
                     record
                         .run_owner(agent_task_lifecycle::RunOwnerRole::Runner)
-                        .map(|owner| owner.process.pid),
+                        .and_then(|owner| owner.pid()),
                     Some(std::process::id())
                 );
                 assert!(record.owner_process_is_running());

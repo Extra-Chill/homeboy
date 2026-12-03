@@ -2070,7 +2070,7 @@ fn mark_running_reclaims_stale_running_record() {
     assert_eq!(
         running
             .run_owner(crate::agent_task_lifecycle::RunOwnerRole::Runner)
-            .map(|owner| owner.process.pid),
+            .and_then(|owner| owner.pid()),
         Some(std::process::id())
     );
 }

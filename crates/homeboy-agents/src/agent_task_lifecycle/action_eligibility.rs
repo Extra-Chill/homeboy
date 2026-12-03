@@ -723,6 +723,7 @@ mod tests {
                     _ => OwnerLiveness::Dead,
                 }
             }
+            _ => unreachable!("not a process role"),
         };
         for role in [
             RunOwnerRole::Runner,
@@ -748,6 +749,43 @@ mod tests {
                     expected
                 };
                 assert_eq!(consumer(role, &mut record), answer, "{role:?} {label}");
+            }
+        }
+
+        let context = homeboy_core::test_support::HermeticTestContext::new();
+        let store = super::super::AgentTaskLifecycleStore::new(context.path_roots());
+        let jobs = homeboy_core::api_jobs::JobStore::open_without_reconciliation(
+            store.observation_db_path(),
+        )
+        .unwrap();
+        let live = jobs.create_running("owner-test").id;
+        let dead = jobs.create("owner-test").id;
+        jobs.cancel(dead, "finished").unwrap();
+        for role in [
+            RunOwnerRole::RecoveryStep,
+            RunOwnerRole::RuntimeAdmission,
+            RunOwnerRole::ContinuationScheduler,
+            RunOwnerRole::LabAdmission,
+        ] {
+            for (id, expected) in [
+                (live, OwnerLiveness::Live),
+                (dead, OwnerLiveness::Dead),
+                (uuid::Uuid::new_v4(), OwnerLiveness::Unverifiable),
+            ] {
+                let mut record = record(RunExecutionState::Running);
+                record.set_run_owner_for_test(StoredRunOwner::job(
+                    role,
+                    super::super::DaemonJobOwner::new(id.to_string()),
+                ));
+                let record: AgentTaskRunRecord =
+                    serde_json::from_value(serde_json::to_value(record).unwrap()).unwrap();
+                let owner = record.daemon_run_owner(role).expect("stored daemon owner");
+                assert_eq!(owner.job_id, id.to_string(), "{role:?}");
+                assert_eq!(
+                    owner.ledger_liveness(store.observation_db_path()),
+                    expected,
+                    "{role:?}"
+                );
             }
         }
     }

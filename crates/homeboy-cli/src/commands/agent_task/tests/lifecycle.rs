@@ -6639,7 +6639,7 @@ fn run_plan_record_run_id_persists_running_status_before_executor_runs() {
         assert_eq!(
             observed
                 .run_owner(homeboy::agents::agent_task_lifecycle::RunOwnerRole::Runner)
-                .map(|owner| owner.process.pid),
+                .and_then(|owner| owner.pid()),
             Some(std::process::id())
         );
         assert!(observed.totals.is_none());

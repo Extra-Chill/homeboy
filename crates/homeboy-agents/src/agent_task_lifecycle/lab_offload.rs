@@ -302,7 +302,6 @@ pub fn record_local_lab_identity_fallback(
         "runner_execution_record",
         "runner_submission_intent",
         "handoff_acceptance",
-        "lab_admission_reservation",
         "lab_staging_controller_job_id",
         "lab_staging_controller_runner_id",
         "remote_workspace",
@@ -333,6 +332,7 @@ pub fn record_local_lab_identity_fallback(
         AgentTaskAdvance::ReleaseLabHandoff,
         |record, write| {
             record.set_lab_handoff(write, None);
+            record.release_run_owner(write, RunOwnerRole::LabAdmission);
             Ok(())
         },
     )?;
@@ -411,8 +411,6 @@ pub fn record_lab_staging_controller_job_in_store(
     })
 }
 
-/// The store-rooted counterpart of [`record_lab_admission_reservation`].
-///
 /// The whole point of this write is that an operator can find the run holding a
 /// reservation. A reservation named in one installation while the run it names
 /// lives in another is exactly the unfindable state #9163 forced manual
@@ -425,25 +423,29 @@ pub fn record_lab_admission_reservation_in_store(
     reservation_job_id: &str,
     lease_expires_at_ms: u64,
 ) -> Result<AgentTaskRunRecord> {
-    annotate_live_record(lifecycle_store, &sanitize_run_id(run_id), |record| {
-        record.updated_at = Some(now_timestamp());
-        let reserved_at = record.updated_at.clone().unwrap_or_else(now_timestamp);
-        let record_run_id = record.run_id.clone();
-        let metadata = record.ensure_metadata_object();
-        metadata.insert(
-            "lab_admission_reservation".to_string(),
-            json!({
-                "state": "reserved",
-                "runner_id": runner_id,
-                "daemon_lease_id": daemon_lease_id,
-                "reservation_job_id": reservation_job_id,
-                "lease_expires_at_ms": lease_expires_at_ms,
-                "reserved_at": reserved_at,
-                "reclaim": "the runner daemon reconciles this reservation automatically once its lease expires without a live controller",
-                "cancel_command": format!("homeboy agent-task cancel {record_run_id}"),
-            }),
-        );
-    })
+    let run_id = sanitize_run_id(run_id);
+    let owner = StoredRunOwner::job(
+        RunOwnerRole::LabAdmission,
+        DaemonJobOwner {
+            job_id: reservation_job_id.into(),
+            lease_id: Some(daemon_lease_id.into()),
+            lease_expires_at_ms: Some(lease_expires_at_ms),
+            scope: Some(runner_id.into()),
+        },
+    );
+    let recorded = lifecycle_store.advance_when(
+        &run_id,
+        AgentTaskAdvance::RecordDaemonOwner,
+        |record, write| {
+            if record.state().is_terminal() || record.runner_job_id().is_some() {
+                return false;
+            }
+            record.updated_at = Some(now_timestamp());
+            record.hand_run_owner(write, owner.clone());
+            true
+        },
+    )?;
+    recorded.map_or_else(|| lifecycle_store.read_record(&run_id), Ok)
 }
 
 /// The store-rooted counterpart of [`record_lab_staging_controller_failure`].
@@ -821,6 +823,7 @@ pub(crate) fn record_detached_lab_run_with_submission_locked_in_store(
         AgentTaskAdvance::BindLabHandoff,
         |record, write| {
             record.set_lab_handoff(write, Some(accepted));
+            record.release_run_owner(write, RunOwnerRole::LabAdmission);
             Ok(())
         },
     )?;

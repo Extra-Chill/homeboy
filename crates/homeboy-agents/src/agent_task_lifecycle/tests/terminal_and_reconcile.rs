@@ -3781,8 +3781,8 @@ fn local_provider_reservation_persists_reusable_owner_identity_before_execution(
     let owner = record
         .run_owner(RunOwnerRole::Provider)
         .expect("provider owner");
-    assert_eq!(owner.process.pid, std::process::id());
-    assert!(owner.process.start_identity.is_some());
+    assert_eq!(owner.pid(), Some(std::process::id()));
+    assert!(owner.process_owner().unwrap().start_identity.is_some());
     let execution = &record.metadata["provider_executions"][0];
     assert_eq!(
         execution["owner_identity"],

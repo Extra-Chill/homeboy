@@ -876,7 +876,7 @@ fn execute_claimed_queue_record(
 ) -> Result<AgentTaskRunNextResult> {
     if record.metadata["cook_id"].is_string()
         && (record.metadata["retry_of"].is_string()
-            || record.metadata["cook_runtime_admission"].is_object())
+            || record.metadata["execution_scheduling"]["runtime_deferred"] == true)
     {
         let store = super::CookRecipeStore::from_current_data_root()?;
         let cook_id = record.metadata["cook_id"]

@@ -1007,26 +1007,12 @@ fn reserved_lab_admission_is_named_on_the_durable_run_before_acceptance() {
     // The reservation is findable by run id the moment it is taken, so a
     // caller killed before runner acceptance never leaves an admission that
     // only manual job-ID surgery can identify (#9163).
-    assert_eq!(
-        reserved.metadata["lab_admission_reservation"]["reservation_job_id"],
-        "job-reservation-9163"
-    );
-    assert_eq!(
-        reserved.metadata["lab_admission_reservation"]["daemon_lease_id"],
-        "lease-abc"
-    );
-    assert_eq!(
-        reserved.metadata["lab_admission_reservation"]["runner_id"],
-        "homeboy-lab"
-    );
-    assert_eq!(
-        reserved.metadata["lab_admission_reservation"]["lease_expires_at_ms"],
-        1_700_000_000_000u64
-    );
-    assert_eq!(
-        reserved.metadata["lab_admission_reservation"]["cancel_command"],
-        "homeboy agent-task cancel agent-task-admission-identity"
-    );
+    let reservation = reserved
+        .daemon_run_owner(RunOwnerRole::LabAdmission)
+        .unwrap();
+    assert_eq!(reservation.job_id, "job-reservation-9163");
+    assert_eq!(reservation.lease_id.as_deref(), Some("lease-abc"));
+    assert_eq!(reservation.lease_expires_at_ms, Some(1_700_000_000_000));
     // Naming a reservation is evidence, never acceptance.
     assert_eq!(reserved.state(), RunExecutionState::Queued);
     assert!(reserved.metadata.get("runner_job_id").is_none());
@@ -1048,8 +1034,8 @@ fn reserved_lab_admission_is_named_on_the_durable_run_before_acceptance() {
     )
     .expect("late reservation write is a no-op");
     assert_eq!(
-        after_cancel.metadata["lab_admission_reservation"]["reservation_job_id"],
-        "job-reservation-9163"
+        after_cancel.daemon_run_owner(RunOwnerRole::LabAdmission),
+        Some(reservation)
     );
 }
 

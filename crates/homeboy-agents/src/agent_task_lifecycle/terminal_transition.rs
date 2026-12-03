@@ -116,6 +116,7 @@ pub enum AgentTaskAdvance {
     ReplacementGate,
     /// Start, interrupt or close adoption without changing run state.
     CandidateAdoption,
+    RecordDaemonOwner,
 }
 
 impl AgentTaskAdvance {
@@ -136,6 +137,7 @@ impl AgentTaskAdvance {
             Self::ProviderExecution => "provider_execution",
             Self::ReplacementGate => "replacement_gate",
             Self::CandidateAdoption => "candidate_adoption",
+            Self::RecordDaemonOwner => "record_daemon_owner",
         }
     }
 
@@ -240,7 +242,8 @@ impl AgentTaskAdvance {
             | Self::PromotionProgress
             | Self::ProviderExecution
             | Self::ReplacementGate
-            | Self::CandidateAdoption => {
+            | Self::CandidateAdoption
+            | Self::RecordDaemonOwner => {
                 ownership_change(stored, prepared)
                     .is_some()
                     .then_some("this transition cannot change run state or ownership")
