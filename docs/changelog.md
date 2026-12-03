@@ -4,6 +4,13 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.520.1] - 2026-12-03
+
+### Fixed
+- scope test dependency hydration to the selected package
+- reclaim orphaned Cook baselines in unattended retention
+- acknowledge a workflow Cook step refused before its Cook record existed
+
 ## [0.520.0] - 2026-12-03
 
 ### Added
