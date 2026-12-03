@@ -2156,7 +2156,7 @@ fn runs_list_preserves_a_live_transferring_ownership_handoff() {
         let store = ObservationStore::open_initialized().expect("store");
         let run = store
             .start_run_with_id(
-                NewRunRecord::builder("review")
+                crate::observation::NewRunRecordBuilder::new("review")
                     .metadata(serde_json::json!({ "homeboy_run_owner": { "pid": u32::MAX } }))
                     .build(),
                 "live-http-handoff".to_string(),
@@ -2204,7 +2204,7 @@ fn show_run_leaves_an_expired_transferring_ownership_handoff_for_the_reconciler(
         let store = ObservationStore::open_initialized().expect("store");
         let run = store
             .start_run_with_id(
-                NewRunRecord::builder("review")
+                crate::observation::NewRunRecordBuilder::new("review")
                     .metadata(serde_json::json!({ "homeboy_run_owner": { "pid": u32::MAX } }))
                     .build(),
                 "expired-http-handoff".to_string(),
@@ -2632,7 +2632,7 @@ fn sample_run_with_metadata(
     rig_id: &str,
     metadata_json: serde_json::Value,
 ) -> NewRunRecord {
-    NewRunRecord::builder(kind)
+    crate::observation::NewRunRecordBuilder::new(kind)
         .component_id(component_id)
         .command(format!("homeboy {kind}"))
         .cwd_path(std::path::Path::new("/tmp/homeboy-fixture"))

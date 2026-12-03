@@ -4426,7 +4426,7 @@ mod tests {
                 homeboy::core::observation::ObservationStore::open_initialized().expect("store");
             let run = store
                 .start_run(
-                    homeboy::core::observation::NewRunRecord::builder("test")
+                    homeboy::core::observation::NewRunRecordBuilder::new("test")
                         .component_id("homeboy")
                         .command("homeboy review test homeboy")
                         .cwd_path(std::path::Path::new("/tmp/homeboy-fixture"))

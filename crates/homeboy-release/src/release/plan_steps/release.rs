@@ -1,4 +1,4 @@
-use super::builders::{disabled_step, ready_step, string_array_config, string_config, StepConfig};
+use super::builders::{disabled_step, string_array_config, string_config, StepConfig};
 use super::changelog::build_changelog_steps;
 use super::hints::{github_release_applies, push_publish_vs_github_release_hints};
 use crate::release::context::ReleaseExtension;
@@ -85,7 +85,7 @@ pub(in crate::release) fn build_release_steps_with_reconciliation(
     let tag_preflight_needs = package_preflight_step_id
         .as_deref()
         .unwrap_or("preflight.changelog_bootstrap");
-    steps.push(ready_step(
+    steps.push(homeboy_core::plan::PlanStep::ready_labeled(
         "preflight.tag_availability",
         "preflight.tag_availability",
         format!("Check release tag {} is available", tag_name),
@@ -94,7 +94,7 @@ pub(in crate::release) fn build_release_steps_with_reconciliation(
     ));
 
     let changelog_need = if let Some(source_version) = reconcile_from {
-        steps.push(ready_step(
+        steps.push(homeboy_core::plan::PlanStep::ready_labeled(
             "version.reconcile",
             "version.reconcile",
             format!(
@@ -122,7 +122,7 @@ pub(in crate::release) fn build_release_steps_with_reconciliation(
         .string("bump", options.bump_type.clone())
         .string("from", current_version)
         .string("to", new_version);
-    steps.push(ready_step(
+    steps.push(homeboy_core::plan::PlanStep::ready_labeled(
         "version",
         "version",
         format!(
@@ -134,7 +134,7 @@ pub(in crate::release) fn build_release_steps_with_reconciliation(
     ));
 
     let package_needs = if has_prepare_capability(extensions) {
-        steps.push(ready_step(
+        steps.push(homeboy_core::plan::PlanStep::ready_labeled(
             "release.prepare",
             "release.prepare",
             "Prepare release files",
@@ -146,7 +146,7 @@ pub(in crate::release) fn build_release_steps_with_reconciliation(
         vec!["version".to_string()]
     };
 
-    steps.push(ready_step(
+    steps.push(homeboy_core::plan::PlanStep::ready_labeled(
         "git.commit",
         "git.commit",
         format!(
@@ -162,14 +162,14 @@ pub(in crate::release) fn build_release_steps_with_reconciliation(
     // A package failure here is still before tag and push, and the release
     // checkout guard rolls the unpushed commit back.
     let artifact_need = if package_step_needed {
-        steps.push(ready_step(
+        steps.push(homeboy_core::plan::PlanStep::ready_labeled(
             "package",
             "package",
             "Package release artifacts",
             vec!["git.commit".to_string()],
             StepConfig::new(),
         ));
-        steps.push(ready_step(
+        steps.push(homeboy_core::plan::PlanStep::ready_labeled(
             "artifacts.authority",
             "artifacts.authority",
             "Establish authoritative release assets",
@@ -183,7 +183,7 @@ pub(in crate::release) fn build_release_steps_with_reconciliation(
 
     if options.pipeline.protected_branch {
         let branch = format!("release/{tag_name}");
-        steps.push(ready_step(
+        steps.push(homeboy_core::plan::PlanStep::ready_labeled(
             "git.push",
             "git.push",
             format!("Push release branch {}", branch),
@@ -192,7 +192,7 @@ pub(in crate::release) fn build_release_steps_with_reconciliation(
                 .bool("tags", false)
                 .string("branch", branch.clone()),
         ));
-        steps.push(ready_step(
+        steps.push(homeboy_core::plan::PlanStep::ready_labeled(
             "github.release_pr",
             "github.release_pr",
             format!("Open release pull request for {}", tag_name),
@@ -220,7 +220,7 @@ pub(in crate::release) fn build_release_steps_with_reconciliation(
     )?;
     let tag_needs = gate_step.unwrap_or(artifact_need);
 
-    steps.push(ready_step(
+    steps.push(homeboy_core::plan::PlanStep::ready_labeled(
         "git.tag",
         "git.tag",
         format!("Tag {}", tag_name),
@@ -238,7 +238,7 @@ pub(in crate::release) fn build_release_steps_with_reconciliation(
     } else {
         super::super::planning_git::default_branch(component)
     };
-    steps.push(ready_step(
+    steps.push(homeboy_core::plan::PlanStep::ready_labeled(
         "git.push",
         "git.push",
         format!("Push to remote {}", push_branch),
@@ -252,7 +252,7 @@ pub(in crate::release) fn build_release_steps_with_reconciliation(
     let publication_need = publication_step.as_deref().unwrap_or("git.push");
 
     if github_release_needed {
-        steps.push(ready_step(
+        steps.push(homeboy_core::plan::PlanStep::ready_labeled(
             "github.release",
             "github.release",
             "Create GitHub Release",
@@ -266,7 +266,7 @@ pub(in crate::release) fn build_release_steps_with_reconciliation(
         for target in &publish_targets {
             let step_id = format!("publish.{}", target);
             publish_step_ids.push(step_id.clone());
-            steps.push(ready_step(
+            steps.push(homeboy_core::plan::PlanStep::ready_labeled(
                 &step_id,
                 &step_id,
                 format!("Publish to {}", target),
@@ -291,7 +291,7 @@ pub(in crate::release) fn build_release_steps_with_reconciliation(
         } else {
             vec![publication_need.to_string()]
         };
-        steps.push(ready_step(
+        steps.push(homeboy_core::plan::PlanStep::ready_labeled(
             "cleanup",
             "cleanup",
             "Clean up release artifacts",
@@ -326,7 +326,7 @@ pub(in crate::release) fn build_release_steps_with_reconciliation(
             vec![publication_need.to_string()]
         };
 
-        steps.push(ready_step(
+        steps.push(homeboy_core::plan::PlanStep::ready_labeled(
             "post_release",
             "post_release",
             "Run post-release hooks",
@@ -347,7 +347,7 @@ pub(in crate::release) fn build_release_steps_with_reconciliation(
             vec!["git.push".to_string()]
         };
 
-        steps.push(ready_step(
+        steps.push(homeboy_core::plan::PlanStep::ready_labeled(
             "deploy",
             "deploy",
             "Deploy released component",
@@ -368,7 +368,7 @@ pub(in crate::release) fn build_prepared_release_pr_resume_steps(
 ) -> Vec<PlanStep> {
     let branch = format!("release/{tag_name}");
     vec![
-        ready_step(
+        homeboy_core::plan::PlanStep::ready_labeled(
             "git.push",
             "git.push",
             format!("Confirm prepared release branch {}", branch),
@@ -377,7 +377,7 @@ pub(in crate::release) fn build_prepared_release_pr_resume_steps(
                 .bool("tags", false)
                 .string("branch", branch.clone()),
         ),
-        ready_step(
+        homeboy_core::plan::PlanStep::ready_labeled(
             "github.release_pr",
             "github.release_pr",
             format!("Open release pull request for {}", tag_name),
@@ -410,14 +410,14 @@ fn build_head_release_steps(
 
     if options.pipeline.protected_branch {
         let tag_name = release_scope.tag_name(version);
-        steps.push(ready_step(
+        steps.push(homeboy_core::plan::PlanStep::ready_labeled(
             "git.tag",
             "git.tag",
             format!("Tag merged release {}", tag_name),
             vec![artifact_need.clone()],
             string_config("name", tag_name.clone()),
         ));
-        steps.push(ready_step(
+        steps.push(homeboy_core::plan::PlanStep::ready_labeled(
             "git.push",
             "git.push",
             format!("Push release tag {}", tag_name),
@@ -449,14 +449,14 @@ fn build_head_release_steps(
     }
 
     if let Some(dir) = options.pipeline.from_artifacts.as_ref() {
-        steps.push(ready_step(
+        steps.push(homeboy_core::plan::PlanStep::ready_labeled(
             "artifacts.inventory",
             "artifacts.inventory",
             "Inventory existing release artifacts",
             vec![artifact_need.clone()],
             string_config("dir", dir),
         ));
-        steps.push(ready_step(
+        steps.push(homeboy_core::plan::PlanStep::ready_labeled(
             "artifacts.authority",
             "artifacts.authority",
             "Establish authoritative release assets",
@@ -465,14 +465,14 @@ fn build_head_release_steps(
         ));
         artifact_need = "artifacts.authority".to_string();
     } else if package_step_needed {
-        steps.push(ready_step(
+        steps.push(homeboy_core::plan::PlanStep::ready_labeled(
             "package",
             "package",
             "Package release artifacts",
             vec![artifact_need.clone()],
             StepConfig::new(),
         ));
-        steps.push(ready_step(
+        steps.push(homeboy_core::plan::PlanStep::ready_labeled(
             "artifacts.authority",
             "artifacts.authority",
             "Establish authoritative release assets",
@@ -504,7 +504,7 @@ fn build_head_release_steps(
 
     if github_release_needed(component, options) {
         let tag_name = release_scope.tag_name(version);
-        steps.push(ready_step(
+        steps.push(homeboy_core::plan::PlanStep::ready_labeled(
             "github.release",
             "github.release",
             "Create GitHub Release",
@@ -518,7 +518,7 @@ fn build_head_release_steps(
         for target in publish_targets {
             let step_id = format!("publish.{}", target);
             publish_step_ids.push(step_id.clone());
-            steps.push(ready_step(
+            steps.push(homeboy_core::plan::PlanStep::ready_labeled(
                 &step_id,
                 &step_id,
                 format!("Publish to {}", target),
@@ -538,7 +538,7 @@ fn build_head_release_steps(
         } else {
             vec![artifact_need.clone()]
         };
-        steps.push(ready_step(
+        steps.push(homeboy_core::plan::PlanStep::ready_labeled(
             "cleanup",
             "cleanup",
             "Clean up release artifacts",
@@ -575,7 +575,7 @@ fn build_head_release_steps(
             vec![artifact_need.clone()]
         };
 
-        steps.push(ready_step(
+        steps.push(homeboy_core::plan::PlanStep::ready_labeled(
             "post_release",
             "post_release",
             "Run post-release hooks",
@@ -598,7 +598,7 @@ fn build_head_release_steps(
             vec![artifact_need]
         };
 
-        steps.push(ready_step(
+        steps.push(homeboy_core::plan::PlanStep::ready_labeled(
             "deploy",
             "deploy",
             "Deploy released component",
@@ -639,7 +639,7 @@ fn add_release_gate_steps(
     let mut need = needs.to_string();
     for gate in &component.release.gates {
         let step_id = crate::release::executor::gate::release_gate_step_id(&gate.id);
-        steps.push(ready_step(
+        steps.push(homeboy_core::plan::PlanStep::ready_labeled(
             &step_id,
             crate::release::executor::gate::RELEASE_GATE_STEP_KIND,
             format!("Run release gate {} against the packaged artifact", gate.id),
@@ -671,7 +671,7 @@ fn add_package_preflight_step(
     }
 
     let step_id = "preflight.package".to_string();
-    steps.push(ready_step(
+    steps.push(homeboy_core::plan::PlanStep::ready_labeled(
         &step_id,
         "preflight.package",
         "Validate package guards",
@@ -742,7 +742,7 @@ fn add_subtree_publication_step(
         return None;
     }
     let id = "git.subtree.publish";
-    steps.push(ready_step(
+    steps.push(homeboy_core::plan::PlanStep::ready_labeled(
         id,
         id,
         "Publish configured Git subtrees",

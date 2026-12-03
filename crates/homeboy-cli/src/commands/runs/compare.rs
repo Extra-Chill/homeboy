@@ -405,7 +405,7 @@ mod tests {
     }
 
     fn fuzz_run() -> homeboy::core::observation::NewRunRecord {
-        homeboy::core::observation::NewRunRecord::builder("fuzz")
+        homeboy::core::observation::NewRunRecordBuilder::new("fuzz")
             .component_id("homeboy")
             .command("homeboy fuzz run homeboy")
             .cwd_path(std::path::Path::new("/tmp/homeboy-fixture"))

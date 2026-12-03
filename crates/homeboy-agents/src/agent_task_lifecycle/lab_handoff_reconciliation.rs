@@ -89,7 +89,7 @@ pub(crate) fn recover_reserved_lab_runner_job_in_store(
 /// boundary for the eventual authoritative result.
 pub fn has_accepted_runner_handoff(run_id: &str) -> Result<bool> {
     let record = store::read_record(&sanitize_run_id(run_id))?;
-    Ok(is_accepted_runner_handoff(&record))
+    Ok(crate::agent_task_lifecycle::CookRunState::accepted_lab_handoff(&record))
 }
 
 /// Whether a failed Lab handoff may be dispatched again in place: the run is
@@ -99,7 +99,7 @@ pub fn has_accepted_runner_handoff(run_id: &str) -> Result<bool> {
 pub fn preacceptance_retry_safe(run_id: &str) -> Result<bool> {
     let record = store::read_record(&sanitize_run_id(run_id))?;
     Ok(!record.state().is_terminal()
-        && !is_accepted_runner_handoff(&record)
+        && !crate::agent_task_lifecycle::CookRunState::accepted_lab_handoff(&record)
         && !record.has_recorded_provider_progress())
 }
 
@@ -136,12 +136,6 @@ pub fn run_owes_candidate_follow_up_in_store(
                 .is_some_and(|status| matches!(status, "pending" | "failed"))),
         Err(_) => Ok(false),
     }
-}
-
-/// Pure durable-handoff predicate for callers that already hold the lifecycle
-/// record and must not re-enter the store.
-pub(crate) fn is_accepted_runner_handoff(record: &AgentTaskRunRecord) -> bool {
-    CookRunState::accepted_lab_handoff(record)
 }
 
 /// The store-rooted counterpart of [`expire_unaccepted_lab_handoff`].
@@ -233,7 +227,9 @@ pub(crate) fn reconcile_runner_job_state_in_store(
     record: &mut AgentTaskRunRecord,
     persist_disconnect: bool,
 ) -> Result<()> {
-    if record.state().is_terminal() || !is_accepted_runner_handoff(record) {
+    if record.state().is_terminal()
+        || !crate::agent_task_lifecycle::CookRunState::accepted_lab_handoff(record)
+    {
         return Ok(());
     }
     let (Some(runner_id), Some(job_id)) = (

@@ -497,7 +497,7 @@ fn artifact_name(manifest_id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::observation::{NewRunRecord, ObservationStore};
+    use crate::observation::ObservationStore;
 
     #[test]
     fn indexes_url_locators_under_publication_base_and_preserves_viewer() {
@@ -533,7 +533,7 @@ mod tests {
 
             let store = ObservationStore::open_initialized().expect("store");
             let run = store
-                .start_run(NewRunRecord::builder("bench").build())
+                .start_run(crate::observation::NewRunRecordBuilder::new("bench").build())
                 .expect("run");
             let manifest = store
                 .record_artifact(&run.id, "publication_manifest", &manifest_path)
@@ -587,7 +587,7 @@ mod tests {
 
             let store = ObservationStore::open_initialized().expect("store");
             let run = store
-                .start_run(NewRunRecord::builder("bench").build())
+                .start_run(crate::observation::NewRunRecordBuilder::new("bench").build())
                 .expect("run");
             store
                 .record_artifact(&run.id, "publication_manifest", &manifest_path)

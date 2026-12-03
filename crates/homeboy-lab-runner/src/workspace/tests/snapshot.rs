@@ -147,9 +147,7 @@ fn snapshot_git_readback_failure_rolls_back_remote_workspace_and_registration() 
     });
 }
 use crate::workspace::sync::{list_workspaces, sync_workspace};
-use crate::workspace::types::{
-    RunnerWorkspaceOutputPaths, RunnerWorkspaceSyncMode, RunnerWorkspaceSyncOptions,
-};
+use crate::workspace::types::{RunnerWorkspaceSyncMode, RunnerWorkspaceSyncOptions};
 
 static PATH_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static SOURCE_SYNC_EXCLUDES_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -1242,7 +1240,7 @@ fn workspace_sync_materialization_contract_records_inputs_provenance_policy_and_
         );
         assert_eq!(
             contract.output_paths.artifact_dir,
-            RunnerWorkspaceOutputPaths::artifact_dir_for_workspace(&output.remote_path)
+            homeboy_lab_contract::lab_workspace_artifact_dir(&output.remote_path)
         );
     });
 }

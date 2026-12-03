@@ -8,7 +8,7 @@ use std::process::Command;
 use homeboy::agents::agent_task_provider::AgentTaskExecutorProvider;
 use homeboy::core::server::{self, Server, SshClient};
 use homeboy::runner::runners::{
-    self as runner, daemon_repair_codes, Runner, RunnerSession, RunnerToolRegistry, RunnerToolSpec,
+    self as runner, daemon_repair_codes, Runner, RunnerSession, RunnerToolSpec,
 };
 use homeboy_runner_contract::RunnerKind;
 use serde::Serialize;
@@ -451,11 +451,20 @@ fn ensure_failure(report: &mut RunnerDoctorOutput) {
             .unwrap_or_default(),
     );
     let mut details = BTreeMap::from([
-        ("runner_id".to_string(), redacted_text(&report.runner_id)),
-        ("check_id".to_string(), redacted_text(&check.id)),
+        (
+            "runner_id".to_string(),
+            homeboy::core::redaction::redact_string(&report.runner_id),
+        ),
+        (
+            "check_id".to_string(),
+            homeboy::core::redaction::redact_string(&check.id),
+        ),
     ]);
     for (key, value) in check.details.iter().take(6) {
-        details.insert(redacted_text(key), redacted_text(value));
+        details.insert(
+            homeboy::core::redaction::redact_string(key),
+            homeboy::core::redaction::redact_string(value),
+        );
     }
     let next_actions = check
         .remediation_action
@@ -482,15 +491,18 @@ fn ensure_failure(report: &mut RunnerDoctorOutput) {
                             } else {
                                 "inspect"
                             },
-                            redacted_text(&check.id)
+                            homeboy::core::redaction::redact_string(&check.id)
                         ),
-                        redacted_text(command),
+                        homeboy::core::redaction::redact_string(command),
                     )
                     .with_kind(kind)]
                 }
                 _ => vec![crate::commands::utils::response::CommandNextAction::new(
-                    format!("inspect {}", redacted_text(&check.id)),
-                    redacted_text(&format!(
+                    format!(
+                        "inspect {}",
+                        homeboy::core::redaction::redact_string(&check.id)
+                    ),
+                    homeboy::core::redaction::redact_string(&format!(
                         "homeboy runner doctor {} --full",
                         report.runner_id
                     )),
@@ -499,8 +511,8 @@ fn ensure_failure(report: &mut RunnerDoctorOutput) {
             }
         });
     report.failure = Some(types::RunnerDoctorFailure {
-        code: redacted_text(&code),
-        message: redacted_text(&check.message),
+        code: homeboy::core::redaction::redact_string(&code),
+        message: homeboy::core::redaction::redact_string(&check.message),
         details: details.into_iter().collect(),
         next_actions,
         retryable: None,
@@ -521,10 +533,6 @@ fn remediation_action_kind(
     } else {
         crate::commands::utils::response::CommandNextActionKind::Show
     }
-}
-
-fn redacted_text(value: &str) -> String {
-    homeboy::core::redaction::redact_string(value)
 }
 
 fn failure_code_segment(value: &str) -> String {

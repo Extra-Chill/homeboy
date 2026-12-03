@@ -88,7 +88,7 @@ fn key(component: &Component, trail: &mut Vec<PathBuf>) -> Option<String> {
     if index.is_empty() {
         return None;
     }
-    let mut hash = homeboy_engine_primitives::content_hash::sha256_hasher();
+    let mut hash = homeboy_engine_primitives::content_hash::Sha256::default();
     hash.update(b"homeboy-package-v2\0");
     hash.update(index);
     hash.update(serde_json::to_vec(&build_inputs(component).ok()?).ok()?);

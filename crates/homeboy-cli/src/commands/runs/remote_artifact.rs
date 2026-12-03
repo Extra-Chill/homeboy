@@ -759,7 +759,7 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use homeboy::core::observation::{NewRunRecord, ObservationStore, RunStatus};
+    use homeboy::core::observation::{ObservationStore, RunStatus};
     use homeboy::test_support::with_isolated_home;
 
     use crate::commands::utils::args::MutationArgs;
@@ -804,7 +804,7 @@ mod tests {
             let store = ObservationStore::open_initialized().expect("store");
             let run = store
                 .start_run(
-                    NewRunRecord::builder("runner-exec")
+                    homeboy::core::observation::NewRunRecordBuilder::new("runner-exec")
                         .command("homeboy runner exec issue-6403-local")
                         .metadata(serde_json::json!({ "issue": 6403 }))
                         .build(),
@@ -881,7 +881,7 @@ mod tests {
             let store = ObservationStore::open_initialized().expect("store");
             let run = store
                 .start_run(
-                    NewRunRecord::builder("runner-exec")
+                    homeboy::core::observation::NewRunRecordBuilder::new("runner-exec")
                         .command("homeboy runner exec issue-6462-local")
                         .metadata(serde_json::json!({ "issue": 6462 }))
                         .build(),
@@ -975,7 +975,7 @@ mod tests {
             let ssh_runner = runner::load("fixture-ssh-runner").expect("configured SSH runner");
             let run = store
                 .start_run_with_id(
-                    NewRunRecord::builder("agent-task")
+                    homeboy::core::observation::NewRunRecordBuilder::new("agent-task")
                         .metadata(serde_json::json!({
                             "provider_executions": [{
                                 "key": "task-live-evidence:1",
@@ -1124,7 +1124,7 @@ mod tests {
             let unrelated_run_id = "managed-runtime-unrelated-run";
             let unrelated = store
                 .start_run_with_id(
-                    NewRunRecord::builder("agent-task")
+                    homeboy::core::observation::NewRunRecordBuilder::new("agent-task")
                         .metadata(serde_json::json!({
                             "provider_executions": [{
                                 "task_id": "task-live-evidence",
@@ -1232,7 +1232,9 @@ mod tests {
             .expect("runner");
             let store = ObservationStore::open_initialized().expect("store");
             let run = store
-                .start_run(NewRunRecord::builder("runner-exec").build())
+                .start_run(
+                    homeboy::core::observation::NewRunRecordBuilder::new("runner-exec").build(),
+                )
                 .expect("run");
 
             for (path, expected) in [
@@ -1265,7 +1267,9 @@ mod tests {
 
             let store = ObservationStore::open_initialized().expect("store");
             let run = store
-                .start_run(NewRunRecord::builder("runner-exec").build())
+                .start_run(
+                    homeboy::core::observation::NewRunRecordBuilder::new("runner-exec").build(),
+                )
                 .expect("run");
             store
                 .finish_run(&run.id, RunStatus::Pass, None)
@@ -1332,7 +1336,9 @@ mod tests {
 
             let store = ObservationStore::open_initialized().expect("store");
             let run = store
-                .start_run(NewRunRecord::builder("runner-exec").build())
+                .start_run(
+                    homeboy::core::observation::NewRunRecordBuilder::new("runner-exec").build(),
+                )
                 .expect("run");
             let file = home.path().join("summary.html");
             fs::write(&file, b"<html></html>").expect("file");
@@ -1380,7 +1386,9 @@ mod tests {
 
             let store = ObservationStore::open_initialized().expect("store");
             let run = store
-                .start_run(NewRunRecord::builder("runner-exec").build())
+                .start_run(
+                    homeboy::core::observation::NewRunRecordBuilder::new("runner-exec").build(),
+                )
                 .expect("run");
             let site = home.path().join("site");
             fs::create_dir_all(site.join("fse-pilot-build-theme")).expect("site");
@@ -1442,7 +1450,9 @@ mod tests {
 
             let store = ObservationStore::open_initialized().expect("store");
             let run = store
-                .start_run(NewRunRecord::builder("runner-exec").build())
+                .start_run(
+                    homeboy::core::observation::NewRunRecordBuilder::new("runner-exec").build(),
+                )
                 .expect("run");
             let site = home.path().join("site");
             fs::create_dir_all(&site).expect("site");
@@ -1593,7 +1603,7 @@ mod tests {
             let store = ObservationStore::open_initialized().expect("store");
             let run = store
                 .start_run(
-                    NewRunRecord::builder("bench")
+                    homeboy::core::observation::NewRunRecordBuilder::new("bench")
                         .component_id("homeboy")
                         .command("homeboy bench")
                         .metadata(serde_json::json!({ "test": true }))

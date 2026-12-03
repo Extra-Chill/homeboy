@@ -53,9 +53,12 @@ pub struct FailureDigestArgs {
 }
 
 pub fn render_failure_digest_from_args(args: &FailureDigestArgs) -> homeboy::core::Result<String> {
-    let results = read_json_spec_value(&args.results, "results")?;
+    let results =
+        homeboy::core::config::read_json_value_spec_with_bare_path(&args.results, "results")?;
     let tooling = match args.tooling_json.as_deref() {
-        Some(spec) => read_json_spec_value(spec, "tooling_json")?,
+        Some(spec) => {
+            homeboy::core::config::read_json_value_spec_with_bare_path(spec, "tooling_json")?
+        }
         None => Value::Object(Map::new()),
     };
 
@@ -113,9 +116,6 @@ fn render_failure_digest(context: &FailureDigestContext) -> String {
 
 mod detail {
     use super::*;
-    pub(crate) fn read_json_spec_value(spec: &str, context: &str) -> homeboy::core::Result<Value> {
-        homeboy::core::config::read_json_value_spec_with_bare_path(spec, context)
-    }
 
     pub(crate) fn normalize_object(value: Value) -> Map<String, Value> {
         match value {

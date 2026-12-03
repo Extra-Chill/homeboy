@@ -174,7 +174,7 @@ impl AgentTaskLifecycleStore {
     pub(crate) fn workspace_claim_store(
         &self,
     ) -> homeboy_core::workspace_claim::WorkspaceClaimStore {
-        super::workspace_claims::workspace_claim_store_at(self.data_root())
+        homeboy_core::workspace_claim::WorkspaceClaimStore::in_data_root(&self.data_root())
     }
 
     /// Terminal workspace authority bound to this store's own roots.
@@ -1386,7 +1386,9 @@ impl AgentTaskLifecycleStore {
             )
         {
             super::workspace_claims::renew_record_workspace_owner_in_store(
-                &super::workspace_claims::workspace_claim_store_at(self.data_root()),
+                &homeboy_core::workspace_claim::WorkspaceClaimStore::in_data_root(
+                    &self.data_root(),
+                ),
                 &mut prepared,
             )?;
         }
@@ -1599,7 +1601,9 @@ impl AgentTaskLifecycleStore {
                 RecordMutation::Write => {}
                 RecordMutation::RenewWorkspace => {
                     super::workspace_claims::renew_record_workspace_owner_in_store(
-                        &super::workspace_claims::workspace_claim_store_at(self.data_root()),
+                        &homeboy_core::workspace_claim::WorkspaceClaimStore::in_data_root(
+                            &self.data_root(),
+                        ),
                         &mut record,
                     )?;
                 }
@@ -1864,7 +1868,9 @@ impl AgentTaskLifecycleStore {
             .persist_terminal_from_record(&record)
             .and_then(|_| {
                 super::workspace_claims::release_terminal_record_workspace_owner_in_store(
-                    &super::workspace_claims::workspace_claim_store_at(self.data_root()),
+                    &homeboy_core::workspace_claim::WorkspaceClaimStore::in_data_root(
+                        &self.data_root(),
+                    ),
                     &record,
                 )
             })
@@ -1878,7 +1884,7 @@ impl AgentTaskLifecycleStore {
     ) -> Result<AgentTaskRunRecord> {
         let mut record = record.clone();
         super::workspace_claims::renew_record_workspace_owner_in_store(
-            &super::workspace_claims::workspace_claim_store_at(self.data_root()),
+            &homeboy_core::workspace_claim::WorkspaceClaimStore::in_data_root(&self.data_root()),
             &mut record,
         )?;
         let committed = self.with_store_lock(|| {
@@ -1895,10 +1901,6 @@ impl AgentTaskLifecycleStore {
 pub(crate) struct AgentTaskRecordPageRecord {
     pub record: AgentTaskRunRecord,
     pub cursor: ObservationRunCursor,
-}
-
-fn default_store() -> Result<AgentTaskLifecycleStore> {
-    AgentTaskLifecycleStore::from_environment()
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -1975,11 +1977,11 @@ fn validate_managed_services(plan: &AgentTaskPlan) -> Result<()> {
 
 #[cfg(test)]
 pub(super) fn write_aggregate(run_id: &str, aggregate: &AgentTaskAggregate) -> Result<()> {
-    default_store()?.write_aggregate(run_id, aggregate)
+    AgentTaskLifecycleStore::from_environment()?.write_aggregate(run_id, aggregate)
 }
 
 pub(super) fn read_aggregate(run_id: &str) -> Result<AgentTaskAggregate> {
-    default_store()?.read_aggregate(run_id)
+    AgentTaskLifecycleStore::from_environment()?.read_aggregate(run_id)
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -2581,13 +2583,13 @@ fn agent_task_resource_projection(
 }
 
 pub(super) fn read_record(run_id: &str) -> Result<AgentTaskRunRecord> {
-    default_store()?.read_record(run_id)
+    AgentTaskLifecycleStore::from_environment()?.read_record(run_id)
 }
 
 /// Read one durable record under the observation store's read-only busy budget.
 /// Inspection must not initialize, migrate, or contend like a writer.
 pub(super) fn read_record_bounded(run_id: &str) -> Result<AgentTaskRunRecord> {
-    default_store()?.read_record_bounded(run_id)
+    AgentTaskLifecycleStore::from_environment()?.read_record_bounded(run_id)
 }
 
 /// Bypass typed record validation solely to seed corruption-recovery fixtures.
@@ -2669,7 +2671,7 @@ pub(super) fn write_cook_index_for_test(index: &AgentTaskCookIndex) -> Result<()
     // publish the canonical projection rather than only its derived file.
     // Fixture attempts have no lifecycle records, so the alias owner is
     // declared directly instead of being rebuilt from one.
-    default_store()?
+    AgentTaskLifecycleStore::from_environment()?
         .open_observation_initialized()?
         .upsert_control_plane_resource_projection(&ControlPlaneResourceProjection {
             resource_type: "agent_task_run".to_string(),
@@ -2690,7 +2692,7 @@ pub(super) fn write_cook_index_for_test(index: &AgentTaskCookIndex) -> Result<()
 }
 
 pub(super) fn read_cook_index(cook_id: &str) -> Result<AgentTaskCookIndex> {
-    default_store()?.read_cook_index(cook_id)
+    AgentTaskLifecycleStore::from_environment()?.read_cook_index(cook_id)
 }
 
 pub(super) fn projected_cook_index_in_store(
@@ -2726,7 +2728,7 @@ pub(super) fn projected_cook_index_in_store(
 }
 
 /// Claim within one explicitly rooted store. `cook_dir` as a free
-/// function is `default_store()?`, so the store's own method is used here: the
+/// function is `AgentTaskLifecycleStore::from_environment()?`, so the store's own method is used here: the
 /// claim marker is a bare filesystem create with no record read in front of it,
 /// and an ambient reach would land the marker in another home without failing.
 fn continuation_failed_notification_event(run_id: &str) -> String {
@@ -2829,7 +2831,7 @@ fn release_cook_notification_event_claim_in_store(
     }
 }
 
-pub(super) fn read_cook_notification_outcome(cook_id: &str) -> Result<Option<Value>> {
+pub fn read_cook_notification_outcome(cook_id: &str) -> Result<Option<Value>> {
     let path = cook_dir(&sanitize_run_id(cook_id))?.join("notification-outcome.json");
     if !path.exists() {
         return Ok(None);
@@ -2846,7 +2848,7 @@ pub(super) fn record_exists(run_id: &str) -> Result<bool> {
 /// Check an existing observation store without creating its directory, running
 /// migrations, or triggering startup repair work.
 pub(super) fn record_exists_readonly(run_id: &str) -> Result<bool> {
-    default_store()?.record_exists_readonly(run_id)
+    AgentTaskLifecycleStore::from_environment()?.record_exists_readonly(run_id)
 }
 
 /// Bound on a single source run's retry lineage. Deliberately far above any
@@ -2862,7 +2864,7 @@ const RETRY_SUCCESSOR_SCAN_LIMIT: usize = 256;
 /// truncated lineage fails loudly rather than answering wrongly (#11177).
 #[cfg(test)]
 pub(super) fn read_retry_successors(source_run_id: &str) -> Result<Vec<AgentTaskRunRecord>> {
-    default_store()?.read_retry_successors(source_run_id)
+    AgentTaskLifecycleStore::from_environment()?.read_retry_successors(source_run_id)
 }
 
 fn records_with_health(
@@ -3150,9 +3152,9 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &PathBuf) -> Result<T> {
 }
 
 pub(super) fn run_dir(run_id: &str) -> Result<PathBuf> {
-    Ok(default_store()?.run_dir(run_id))
+    Ok(AgentTaskLifecycleStore::from_environment()?.run_dir(run_id))
 }
 
 fn cook_dir(cook_id: &str) -> Result<PathBuf> {
-    Ok(default_store()?.cook_dir(cook_id))
+    Ok(AgentTaskLifecycleStore::from_environment()?.cook_dir(cook_id))
 }

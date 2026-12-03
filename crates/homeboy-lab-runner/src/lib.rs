@@ -467,7 +467,7 @@ pub use connection::{
 };
 pub(crate) use connection::{
     configured_runner_homeboy_build_identity, configured_runner_homeboy_handshake_evidence,
-    daemon_lab_handoff_capabilities, status_for_admission,
+    daemon_http_lab_handoff_capabilities, status_for_admission,
 };
 pub use connection::{
     install_runner_service, repoint_local_runner_service, runner_service_status,
@@ -2353,7 +2353,7 @@ mod tests {
                 runtime_paths: None,
                 active_jobs: 0,
                 termination_evidence: None,
-                repair_plan: vec![crate::daemon_repair::action_step(
+                repair_plan: vec![homeboy_core::daemon::DaemonRepairStep::executable(
                     crate::daemon_repair::RUNNER_REFRESH_HOMEBOY,
                     crate::daemon_repair::refresh_homeboy_action_for_ref(
                         "homeboy-lab",

@@ -623,8 +623,7 @@ fn release_plan_runs_package_preflight_before_mutating_release_steps() {
         }))
         .expect("extension manifest");
         extension.id = "fixture-packager".to_string();
-        homeboy_core::extension::catalog::save_manifest(&extension)
-            .expect("save extension manifest");
+        homeboy_core::config::save(&extension).expect("save extension manifest");
         let mut warnings = Vec::new();
         let mut hints = Vec::new();
         let release_scope =

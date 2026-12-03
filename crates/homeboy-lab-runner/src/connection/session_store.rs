@@ -149,10 +149,6 @@ pub(super) fn session_path(runner_id: &str) -> Result<PathBuf> {
     ))
 }
 
-pub(super) fn ownership_path(runner_id: &str) -> Result<PathBuf> {
-    paths::runner_session_file(runner_id)
-}
-
 pub(crate) fn controller_id() -> String {
     // Resolved once per process: the id names this controller's Lab service
     // unit, daemon state and sessions, so it must not change mid-run.
@@ -755,7 +751,7 @@ pub(super) fn read_session_for_controller(
 }
 
 pub(super) fn read_ownership(runner_id: &str) -> Result<Option<RunnerSession>> {
-    read_session_at(&ownership_path(runner_id)?)
+    read_session_at(&paths::runner_session_file(runner_id)?)
 }
 
 fn read_session_at(path: &Path) -> Result<Option<RunnerSession>> {
@@ -853,7 +849,7 @@ pub(super) fn remove_session_if_matches(runner_id: &str, expected: &RunnerSessio
 }
 
 pub(super) fn remove_ownership(runner_id: &str) -> Result<()> {
-    let path = ownership_path(runner_id)?;
+    let path = paths::runner_session_file(runner_id)?;
     if path.exists() {
         std::fs::remove_file(&path).map_err(|err| {
             Error::internal_io(err.to_string(), Some(format!("delete {}", path.display())))
@@ -866,7 +862,7 @@ pub(super) fn remove_ownership_if_matches(
     runner_id: &str,
     expected: &RunnerSession,
 ) -> Result<bool> {
-    let path = ownership_path(runner_id)?;
+    let path = paths::runner_session_file(runner_id)?;
     remove_session_at_if_matches(&path, expected)
 }
 

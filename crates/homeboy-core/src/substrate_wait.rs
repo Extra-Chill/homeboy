@@ -423,7 +423,7 @@ mod tests {
             crate::observation::ObservationStore::open_initialized_at(dir.path().join("wait.db"))
                 .unwrap();
         let run = store
-            .start_run(crate::observation::NewRunRecord::builder("agent-task").build())
+            .start_run(crate::observation::NewRunRecordBuilder::new("agent-task").build())
             .unwrap();
         let _scope = crate::observation::phase_context::for_run(&store, &run.id);
         let refused = Cell::new(false);

@@ -252,7 +252,7 @@ mod tests {
         homeboy::core::observation::ObservationStore::open_initialized().expect("observation store")
     }
     use super::*;
-    use homeboy::core::observation::{NewRunRecord, RunStatus};
+    use homeboy::core::observation::RunStatus;
     use homeboy::test_support::with_isolated_home;
 
     #[test]
@@ -261,7 +261,7 @@ mod tests {
             let store = ObservationStore::open_initialized().expect("store");
             let run = store
                 .start_run(
-                    NewRunRecord::builder("bench")
+                    homeboy::core::observation::NewRunRecordBuilder::new("bench")
                         .component_id("homeboy")
                         .rig_id("matrix-rig")
                         .metadata(serde_json::json!({ "matrix": { "php": "8.3" } }))

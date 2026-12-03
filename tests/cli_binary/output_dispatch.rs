@@ -1,4 +1,4 @@
-use homeboy::core::observation::{NewRunRecord, ObservationStore};
+use homeboy::core::observation::ObservationStore;
 use homeboy::core::test_support::{HermeticTestContext, TestBinary};
 use homeboy_engine_primitives::content_hash::sha256_hex;
 use serde_json::Value;
@@ -63,7 +63,7 @@ fn artifact_get_handle_keeps_artifact_bytes_separate_from_json_output() {
     std::fs::write(&source, bytes).expect("write source");
     let store = ObservationStore::open_initialized_in_roots(&context.path_roots()).expect("store");
     let run = store
-        .start_run(NewRunRecord::builder("bench").build())
+        .start_run(homeboy::core::observation::NewRunRecordBuilder::new("bench").build())
         .expect("run");
     store
         .record_artifact_with_metadata(

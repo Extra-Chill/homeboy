@@ -2293,7 +2293,7 @@ fn observe_cleanup<T>(
     failed: impl FnOnce(&T) -> bool,
 ) -> homeboy::core::Result<T> {
     let observation = homeboy::core::observation::ActiveObservation::start(
-        homeboy::core::observation::NewRunRecord::builder("cleanup").build(),
+        homeboy::core::observation::NewRunRecordBuilder::new("cleanup").build(),
     )
     .map_err(|error| {
         homeboy::core::log_status!("observe", "phase timing persistence failed: {}", error)
@@ -5644,13 +5644,15 @@ mod tests {
 
     #[test]
     fn cleanup_apply_respects_executor_evidence_ttl_and_run_status() {
-        use homeboy::core::observation::{NewRunRecord, ObservationStore, RunStatus};
+        use homeboy::core::observation::{ObservationStore, RunStatus};
 
         homeboy::test_support::with_isolated_home(|_| {
             let store = ObservationStore::open_initialized().expect("observation store");
             let start_run = || {
                 store
-                    .start_run(NewRunRecord::builder("agent-task").build())
+                    .start_run(
+                        homeboy::core::observation::NewRunRecordBuilder::new("agent-task").build(),
+                    )
                     .expect("start run")
             };
             let expired = start_run();
@@ -5801,7 +5803,9 @@ mod tests {
             let store = homeboy::core::observation::ObservationStore::open_initialized().unwrap();
             for _ in 0..2 {
                 let run = store
-                    .start_run(homeboy::core::observation::NewRunRecord::builder("fixture").build())
+                    .start_run(
+                        homeboy::core::observation::NewRunRecordBuilder::new("fixture").build(),
+                    )
                     .unwrap();
                 store
                     .finish_run(&run.id, homeboy::core::observation::RunStatus::Fail, None)
@@ -7398,7 +7402,9 @@ mod tests {
                 homeboy::core::observation::ObservationStore::open_initialized().expect("store");
             for _ in 0..30 {
                 let run = store
-                    .start_run(homeboy::core::observation::NewRunRecord::builder("bench").build())
+                    .start_run(
+                        homeboy::core::observation::NewRunRecordBuilder::new("bench").build(),
+                    )
                     .expect("start");
                 store
                     .finish_run(&run.id, homeboy::core::observation::RunStatus::Pass, None)

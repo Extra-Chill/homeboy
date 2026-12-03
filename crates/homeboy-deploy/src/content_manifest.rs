@@ -135,7 +135,7 @@ impl<'de> Deserialize<'de> for Manifest {
 
 impl Manifest {
     pub(super) fn digest(&self) -> String {
-        let mut hash = homeboy_engine_primitives::content_hash::sha256_hasher();
+        let mut hash = homeboy_engine_primitives::content_hash::Sha256::default();
         for (path, entry) in &self.entries {
             hash.update(path.as_bytes());
             hash.update([0]);
@@ -783,7 +783,7 @@ fn archive_manifest(path: &Path, exclusions: &[String]) -> Result<Manifest, Erro
         } else {
             TreeEntryKind::File
         };
-        let mut hash = homeboy_engine_primitives::content_hash::sha256_hasher();
+        let mut hash = homeboy_engine_primitives::content_hash::Sha256::default();
         let value = if kind == TreeEntryKind::Symlink {
             let mut target = String::new();
             std::io::Read::read_to_string(&mut entry, &mut target).map_err(|error| {

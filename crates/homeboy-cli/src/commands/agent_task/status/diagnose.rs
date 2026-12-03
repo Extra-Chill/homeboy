@@ -358,9 +358,7 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
     });
     crate::commands::agent_task::cook_summary::attach(
         &mut value,
-        Some(crate::commands::agent_task::cook_summary::of_record(
-            &record,
-        )),
+        Some(homeboy::agents::agent_task_service::cook_summary(&record)),
     );
     attach_gate_cleanup_warnings(&mut value, &record);
     attach_recorded_gate_and_hydration_evidence(&mut value, &record);

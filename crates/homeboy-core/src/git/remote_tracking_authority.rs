@@ -1,27 +1,16 @@
-use crate::error::Result;
-use std::path::Path;
-use std::time::{Duration, Instant};
-
 /// Serialize Homeboy operations that can update remote-tracking refs for one
 /// repository. Linked worktrees share a Git common directory, while unrelated
 /// repositories retain independent concurrency.
-pub fn with_remote_tracking_authority_until<T>(
-    repository: &Path,
-    operation: &str,
-    deadline: Instant,
-    action: impl FnOnce(Duration) -> Result<T>,
-) -> Result<T> {
-    homeboy_engine_primitives::git_remote_tracking_authority::with_remote_tracking_authority_until(
-        repository, operation, deadline, action,
-    )
-}
+pub use homeboy_engine_primitives::git_remote_tracking_authority::with_remote_tracking_authority_until;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
     use std::process::Command;
     use std::sync::mpsc;
     use std::thread;
+    use std::time::{Duration, Instant};
 
     use homeboy_test_support::git::run as git;
 

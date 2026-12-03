@@ -1104,7 +1104,7 @@ mod tests {
     fn test_store() -> homeboy::core::observation::ObservationStore {
         homeboy::core::observation::ObservationStore::open_initialized().expect("observation store")
     }
-    use homeboy::core::observation::{NewRunRecord, ObservationStore, RunStatus};
+    use homeboy::core::observation::{ObservationStore, RunStatus};
     use homeboy::test_support::with_isolated_home;
     use serde_json::json;
 
@@ -1123,7 +1123,7 @@ mod tests {
         use homeboy_engine_primitives::phase_timing::PhaseTimer;
         let dir = tempfile::tempdir().unwrap();
         let store = ObservationStore::open_initialized_at(dir.path().join("runs.sqlite")).unwrap();
-        let mut run = store.start_run(NewRunRecord::builder("agent-task")
+        let mut run = store.start_run(homeboy::core::observation::NewRunRecordBuilder::new("agent-task")
             .metadata(json!({"agent_task_run": {"metadata": {"cook_delivery": {"delivery": {"publication": {"published": true}}}}}}))
             .build()).unwrap();
         run.started_at = "2026-01-01T00:00:00Z".into();
@@ -1182,10 +1182,13 @@ mod tests {
         let store =
             ObservationStore::open_initialized_at(dir.path().join("coverage.sqlite")).unwrap();
         let mission = store
-            .start_run(NewRunRecord::builder("agent-task").build())
+            .start_run(homeboy::core::observation::NewRunRecordBuilder::new("agent-task").build())
             .unwrap();
         let run = store
-            .start_run_in_mission(NewRunRecord::builder("agent-task").build(), &mission.id)
+            .start_run_in_mission(
+                homeboy::core::observation::NewRunRecordBuilder::new("agent-task").build(),
+                &mission.id,
+            )
             .unwrap();
         store
             .phase_timer(&run.id)
@@ -1230,10 +1233,10 @@ mod tests {
         let store =
             ObservationStore::open_initialized_at(dir.path().join("cohort.sqlite")).unwrap();
         store
-            .start_run(NewRunRecord::builder("unrelated").build())
+            .start_run(homeboy::core::observation::NewRunRecordBuilder::new("unrelated").build())
             .unwrap();
         let run = store
-            .start_run(NewRunRecord::builder("agent-task").build())
+            .start_run(homeboy::core::observation::NewRunRecordBuilder::new("agent-task").build())
             .unwrap();
         store.finish_run(&run.id, RunStatus::Pass, None).unwrap();
         let (output, exit) = runs_hotspots(
@@ -1265,7 +1268,9 @@ mod tests {
         let mut ids = Vec::new();
         for (wall, covered) in [(100, 80), (300, 100)] {
             let mut run = store
-                .start_run(NewRunRecord::builder("agent-task").build())
+                .start_run(
+                    homeboy::core::observation::NewRunRecordBuilder::new("agent-task").build(),
+                )
                 .unwrap();
             run.started_at = "2026-01-01T00:00:00.000Z".into();
             run.finished_at = Some(format!("2026-01-01T00:00:00.{wall:03}Z"));
@@ -1309,7 +1314,7 @@ mod tests {
             for _ in 0..10 {
                 let run = store
                     .start_run(
-                        NewRunRecord::builder("agent-task")
+                        homeboy::core::observation::NewRunRecordBuilder::new("agent-task")
                             .homeboy_version(version)
                             .build(),
                     )
@@ -1437,7 +1442,7 @@ mod tests {
             let store = ObservationStore::open_initialized().expect("store");
             let run = store
                 .start_run(
-                    NewRunRecord::builder("bench")
+                    homeboy::core::observation::NewRunRecordBuilder::new("bench")
                         .component_id("homeboy")
                         .rig_id("studio")
                         .metadata(json!({ "requested_run_id": "hotspot-label" }))

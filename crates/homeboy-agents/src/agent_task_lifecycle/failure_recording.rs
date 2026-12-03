@@ -1905,8 +1905,14 @@ fn project_terminal_artifacts_in_store(
                 // Unreadable/remote declarations remain visible to review only.
                 continue;
             }
-            validate_projection_token("artifact.id", &artifact.id)?;
-            validate_projection_token("artifact.kind", &artifact.kind)?;
+            crate::agent_task_provider::artifact_finalization::validate_token(
+                "artifact.id",
+                &artifact.id,
+            )?;
+            crate::agent_task_provider::artifact_finalization::validate_token(
+                "artifact.kind",
+                &artifact.kind,
+            )?;
             let logical_id = artifact.id.trim();
             let artifact_id =
                 persisted_observation_artifact_id(&record.run_id, &outcome.task_id, logical_id);
@@ -1964,7 +1970,7 @@ fn project_terminal_artifacts_in_store(
                 validate_artifact_runner_binding(artifact, runner_id)?;
                 if let Some(path) = finalized_path {
                     let mut controller_hash =
-                        homeboy_engine_primitives::content_hash::sha256_hasher();
+                        homeboy_engine_primitives::content_hash::Sha256::default();
                     sha2::Digest::update(&mut controller_hash, b"controller");
                     sha2::Digest::update(&mut controller_hash, [0]);
                     sha2::Digest::update(&mut controller_hash, artifact_id.as_bytes());
@@ -2034,7 +2040,7 @@ fn project_terminal_artifacts_in_store(
                                 ));
                             }
                             let mut controller_hash =
-                                homeboy_engine_primitives::content_hash::sha256_hasher();
+                                homeboy_engine_primitives::content_hash::Sha256::default();
                             sha2::Digest::update(&mut controller_hash, b"controller");
                             sha2::Digest::update(&mut controller_hash, [0]);
                             sha2::Digest::update(&mut controller_hash, artifact_id.as_bytes());
@@ -2324,7 +2330,7 @@ pub(crate) fn persisted_observation_artifact_id(
     task_id: &str,
     logical_artifact_id: &str,
 ) -> String {
-    let mut id_hash = homeboy_engine_primitives::content_hash::sha256_hasher();
+    let mut id_hash = homeboy_engine_primitives::content_hash::Sha256::default();
     sha2::Digest::update(&mut id_hash, run_id.as_bytes());
     sha2::Digest::update(&mut id_hash, [0]);
     sha2::Digest::update(&mut id_hash, task_id.as_bytes());
@@ -2349,7 +2355,7 @@ pub fn canonical_runner_artifact_ref(
 }
 
 fn controller_projection_artifact_id(artifact_id: &str) -> String {
-    let mut controller_hash = homeboy_engine_primitives::content_hash::sha256_hasher();
+    let mut controller_hash = homeboy_engine_primitives::content_hash::Sha256::default();
     sha2::Digest::update(&mut controller_hash, b"controller");
     sha2::Digest::update(&mut controller_hash, [0]);
     sha2::Digest::update(&mut controller_hash, artifact_id.as_bytes());
@@ -2647,7 +2653,10 @@ fn validate_unique_terminal_artifact_ids(aggregate: &AgentTaskAggregate) -> Resu
     let mut identities = std::collections::BTreeMap::new();
     for outcome in &aggregate.outcomes {
         for artifact in &outcome.artifacts {
-            validate_projection_token("artifact.id", &artifact.id)?;
+            crate::agent_task_provider::artifact_finalization::validate_token(
+                "artifact.id",
+                &artifact.id,
+            )?;
             let Some(previous_task_id) = identities.insert(&artifact.id, &outcome.task_id) else {
                 continue;
             };
@@ -2663,10 +2672,6 @@ fn validate_unique_terminal_artifact_ids(aggregate: &AgentTaskAggregate) -> Resu
         }
     }
     Ok(())
-}
-
-fn validate_projection_token(field: &str, value: &str) -> Result<()> {
-    crate::agent_task_provider::artifact_finalization::validate_token(field, value)
 }
 
 pub(crate) fn apply_aggregate_to_record(
@@ -2965,7 +2970,7 @@ mod tests {
                 .expect("observation store");
             let run = store
                 .start_run(
-                    homeboy_core::observation::NewRunRecord::builder("agent-task")
+                    homeboy_core::observation::NewRunRecordBuilder::new("agent-task")
                         .cwd_path(home.path())
                         .build(),
                 )
@@ -3102,7 +3107,7 @@ mod tests {
                     .expect("observation store");
                 let run = store
                     .start_run(
-                        homeboy_core::observation::NewRunRecord::builder("agent-task")
+                        homeboy_core::observation::NewRunRecordBuilder::new("agent-task")
                             .cwd_path(home.path())
                             .build(),
                     )

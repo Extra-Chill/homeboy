@@ -178,7 +178,7 @@ pub(super) fn validate_profile_available_for_rigs(
 
     for rig_id in &args.rig {
         let spec = rig::RigSourceContext::load_for_invocation_at(
-            &super::bench_config_root()?,
+            &homeboy::core::paths::homeboy()?,
             rig_id,
             args.comp.path.as_deref(),
         )?

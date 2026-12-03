@@ -17,7 +17,7 @@ fn detached_cook_lab_staging_failure_finishes_after_driver_exit() {
             }),
         ).unwrap();
         manifest.id = "cook-terminal-test".into();
-        homeboy_core::extension::catalog::save_manifest(&manifest).unwrap();
+        homeboy_core::config::save(&manifest).unwrap();
         config.notifications.default_transport = Some("test.cook".into());
         homeboy_core::defaults::save_config(&config).unwrap();
         let store = test_lifecycle_store();
@@ -7657,7 +7657,8 @@ fn retryable_pre_provider_retry_materializes_orphaned_recipe_attempt() {
             let options = retryable_pre_provider_cook("cook-retry-orphaned-attempt", 2);
             let orphaned_run_id = format!("{}-attempt-2-orphan", options.identity.cook_id);
             super::super::cook_recipe::record_recipe_attempt_with_lineage_in_store(
-                &super::super::cook_recipe::default_store().expect("Cook recipe store"),
+                &super::super::cook_recipe::CookRecipeStore::from_current_data_root()
+                    .expect("Cook recipe store"),
                 &options.identity.cook_id,
                 2,
                 &orphaned_run_id,

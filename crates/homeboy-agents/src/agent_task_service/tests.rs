@@ -700,7 +700,7 @@ fn execution_step_admission_failure_notifies_the_durable_route_once() {
             }),
         ).unwrap();
         manifest.id = "admission-test".into();
-        homeboy_core::extension::catalog::save_manifest(&manifest).unwrap();
+        homeboy_core::config::save(&manifest).unwrap();
         let store = test_lifecycle_store();
         let id = "admission-terminal-route";
         homeboy_core::notification_route::with_current(Some(route), || prepare_empty_admission(id));

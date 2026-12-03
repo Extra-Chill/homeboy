@@ -361,7 +361,7 @@ mod tests {
     }
 
     fn install_extension_with_detect_command(detect_command: Option<&str>) {
-        catalog::save_manifest(&ExtensionManifest {
+        crate::config::save(&ExtensionManifest {
             id: "package-host".to_string(),
             name: "Package Host".to_string(),
             version: "1.0.0".to_string(),

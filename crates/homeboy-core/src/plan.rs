@@ -244,16 +244,8 @@ impl PlanStepDependencyKind {
 }
 
 impl PlanStep {
-    pub fn builder(
-        id: impl Into<String>,
-        kind: impl Into<String>,
-        status: PlanStepStatus,
-    ) -> PlanStepBuilder {
-        PlanStepBuilder::new(id, kind, status)
-    }
-
     pub fn ready(id: impl Into<String>, kind: impl Into<String>) -> PlanStepBuilder {
-        PlanStepBuilder::new(id, kind, PlanStepStatus::Ready)
+        crate::plan::PlanStepBuilder::new(id, kind, PlanStepStatus::Ready)
     }
 
     pub fn ready_labeled(
@@ -271,7 +263,7 @@ impl PlanStep {
     }
 
     pub fn disabled(id: impl Into<String>, kind: impl Into<String>) -> PlanStepBuilder {
-        PlanStepBuilder::new(id, kind, PlanStepStatus::Disabled)
+        crate::plan::PlanStepBuilder::new(id, kind, PlanStepStatus::Disabled)
     }
 
     pub fn disabled_with_reason(
@@ -588,9 +580,18 @@ mod tests {
         let steps = || {
             vec![
                 PlanStep::ready("quality.lint", "quality.lint").build(),
-                PlanStep::builder("quality.test", "quality.test", PlanStepStatus::Missing).build(),
-                PlanStep::builder("quality.audit", "quality.audit", PlanStepStatus::Skipped)
-                    .build(),
+                crate::plan::PlanStepBuilder::new(
+                    "quality.test",
+                    "quality.test",
+                    PlanStepStatus::Missing,
+                )
+                .build(),
+                crate::plan::PlanStepBuilder::new(
+                    "quality.audit",
+                    "quality.audit",
+                    PlanStepStatus::Skipped,
+                )
+                .build(),
                 PlanStep::disabled("quality.docs", "quality.docs").build(),
             ]
         };

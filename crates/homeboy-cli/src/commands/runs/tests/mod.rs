@@ -21,9 +21,7 @@ use super::{
 };
 
 use homeboy::core::observation::runs_service;
-use homeboy::core::observation::{
-    NewFindingRecord, NewRunRecord, ObservationStore, RunRecord, RunStatus,
-};
+use homeboy::core::observation::{NewFindingRecord, ObservationStore, RunRecord, RunStatus};
 use homeboy::test_support::{
     serve_public_artifact_base, serve_public_artifact_base_once, with_isolated_home,
 };
@@ -157,7 +155,7 @@ fn run_list_collapses_runner_execution_mirrors_by_default() {
         for _ in 0..2 {
             let mirror = store
                 .start_run(
-                    NewRunRecord::builder("runner-exec")
+                    homeboy::core::observation::NewRunRecordBuilder::new("runner-exec")
                         .component_id("homeboy")
                         .metadata(lineage.clone())
                         .build(),
@@ -208,7 +206,7 @@ fn run_list_applies_kind_component_rig_status_command_and_id_filters() {
         let store = ObservationStore::open_initialized().expect("store");
         let keep = store
             .start_run(
-                NewRunRecord::builder("bench")
+                homeboy::core::observation::NewRunRecordBuilder::new("bench")
                     .component_id("homeboy")
                     .rig_id("studio")
                     .command("homeboy bench gutenberg --run-id cook-79020")
@@ -226,7 +224,7 @@ fn run_list_applies_kind_component_rig_status_command_and_id_filters() {
             .expect("finish trace");
         let other = store
             .start_run(
-                NewRunRecord::builder("bench")
+                homeboy::core::observation::NewRunRecordBuilder::new("bench")
                     .component_id("homeboy")
                     .rig_id("other-rig")
                     .command("homeboy bench unrelated --run-id cook-00001")
@@ -762,7 +760,7 @@ fn runs_dossier_loads_artifacts_for_a_durable_run_label() {
         let store = ObservationStore::open_initialized().expect("store");
         let run = store
             .start_run(
-                NewRunRecord::builder("agent-task")
+                homeboy::core::observation::NewRunRecordBuilder::new("agent-task")
                     .metadata(serde_json::json!({"run_id": "dossier-label"}))
                     .build(),
             )

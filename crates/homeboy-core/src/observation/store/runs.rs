@@ -3081,7 +3081,7 @@ mod tests {
             let store = ObservationStore::open_initialized().expect("store");
             let run = store
                 .start_run(
-                    NewRunRecord::builder("runner_refresh_homeboy")
+                    crate::observation::NewRunRecordBuilder::new("runner_refresh_homeboy")
                         .metadata(serde_json::json!({
                             "progress": { "phase": "refresh" },
                             "evidence": { "job_id": "runner-job" }
@@ -3123,7 +3123,9 @@ mod tests {
         with_isolated_home(|_| {
             let store = ObservationStore::open_initialized().expect("store");
             let run = store
-                .start_run(NewRunRecord::builder("runner_refresh_homeboy").build())
+                .start_run(
+                    crate::observation::NewRunRecordBuilder::new("runner_refresh_homeboy").build(),
+                )
                 .expect("admit run");
             let terminal = store
                 .finish_running_run(
@@ -3171,7 +3173,7 @@ mod tests {
             let store = ObservationStore::open_initialized().expect("store");
             let first = store
                 .restart_run_with_id(
-                    NewRunRecord::builder("fuzz")
+                    crate::observation::NewRunRecordBuilder::new("fuzz")
                         .component_id("component-a")
                         .command("homeboy fuzz run component-a --run-id stable")
                         .metadata(serde_json::json!({ "attempt": 1 }))
@@ -3200,7 +3202,7 @@ mod tests {
 
             let second = store
                 .restart_run_with_id(
-                    NewRunRecord::builder("fuzz")
+                    crate::observation::NewRunRecordBuilder::new("fuzz")
                         .component_id("component-a")
                         .command("homeboy fuzz run component-a --run-id stable --seed 2")
                         .metadata(serde_json::json!({ "attempt": 2 }))
@@ -3225,12 +3227,15 @@ mod tests {
 
             store
                 .start_run_with_id(
-                    NewRunRecord::builder("bench").build(),
+                    crate::observation::NewRunRecordBuilder::new("bench").build(),
                     "foreign".to_string(),
                 )
                 .expect("foreign run");
             let error = store
-                .restart_run_with_id(NewRunRecord::builder("fuzz").build(), "foreign".to_string())
+                .restart_run_with_id(
+                    crate::observation::NewRunRecordBuilder::new("fuzz").build(),
+                    "foreign".to_string(),
+                )
                 .expect_err("a run id of another kind is never taken over");
             assert_eq!(error.details["field"], "run_id");
             assert_eq!(
@@ -3246,7 +3251,7 @@ mod tests {
             let store = ObservationStore::open_initialized().expect("store");
             store
                 .start_run_with_id(
-                    NewRunRecord::builder("review")
+                    crate::observation::NewRunRecordBuilder::new("review")
                         .metadata(serde_json::json!({}))
                         .build(),
                     "handoff-review".to_string(),
@@ -3276,7 +3281,7 @@ mod tests {
 
             store
                 .start_run_with_id(
-                    NewRunRecord::builder("review")
+                    crate::observation::NewRunRecordBuilder::new("review")
                         .metadata(serde_json::json!({}))
                         .build(),
                     "expired-handoff-review".to_string(),
@@ -3311,7 +3316,7 @@ mod tests {
             let store = ObservationStore::open_initialized().expect("store");
             let run = store
                 .start_run_with_id(
-                    NewRunRecord::builder("review")
+                    crate::observation::NewRunRecordBuilder::new("review")
                         .metadata(serde_json::json!({}))
                         .build(),
                     "renewed-handoff-review".to_string(),
@@ -3399,7 +3404,7 @@ mod tests {
             let store = ObservationStore::open_initialized().expect("store");
             let run = store
                 .start_run_with_id(
-                    NewRunRecord::builder("review")
+                    crate::observation::NewRunRecordBuilder::new("review")
                         .metadata(serde_json::json!({ "homeboy_run_owner": { "pid": u32::MAX } }))
                         .build(),
                     "handoff-fenced-reconcile".to_string(),
@@ -3567,7 +3572,7 @@ mod tests {
             let store = ObservationStore::open_initialized().expect("store");
             let run = store
                 .start_run_with_id_in_mission(
-                    NewRunRecord::builder("release")
+                    crate::observation::NewRunRecordBuilder::new("release")
                         .component_id("homeboy")
                         .build(),
                     "release-run-13697".to_string(),
@@ -3576,7 +3581,7 @@ mod tests {
                 .expect("start mission run");
             store
                 .start_run_with_id(
-                    NewRunRecord::builder("unrelated").build(),
+                    crate::observation::NewRunRecordBuilder::new("unrelated").build(),
                     "unrelated-observation".to_string(),
                 )
                 .expect("start unrelated observation");
@@ -3607,7 +3612,7 @@ mod tests {
             // An agent-task run with no mission is still a control-plane run.
             store
                 .start_run_with_id(
-                    NewRunRecord::builder("agent-task").build(),
+                    crate::observation::NewRunRecordBuilder::new("agent-task").build(),
                     "unbound-agent-task".to_string(),
                 )
                 .expect("start unbound agent-task run");
@@ -3635,7 +3640,7 @@ mod tests {
             let run_id = "lifecycle-runner-source";
             store
                 .start_run_with_id(
-                    NewRunRecord::builder("agent-task")
+                    crate::observation::NewRunRecordBuilder::new("agent-task")
                         .metadata(serde_json::json!({
                             "agent_task_run": {
                                 "metadata": { "runner_job_id": "daemon-job" }
@@ -3672,7 +3677,7 @@ mod tests {
             let run_id = "generic-runner-exec-source";
             store
                 .start_run_with_id(
-                    NewRunRecord::builder("runner_execution")
+                    crate::observation::NewRunRecordBuilder::new("runner_execution")
                         .metadata(serde_json::json!({
                             "kind": "runner_exec",
                             "runner_exec_artifact_declarations": {
@@ -3716,7 +3721,7 @@ mod tests {
             let run_id = "foreign-generic-runner-exec-source";
             store
                 .start_run_with_id(
-                    NewRunRecord::builder("runner_execution")
+                    crate::observation::NewRunRecordBuilder::new("runner_execution")
                         .metadata(serde_json::json!({
                             "kind": "runner_exec",
                             "runner_job_id": "other-daemon-job"
@@ -3989,14 +3994,14 @@ mod tests {
             for index in 0..100 {
                 store
                     .start_run_with_id(
-                        NewRunRecord::builder("recovery-child").build(),
+                        crate::observation::NewRunRecordBuilder::new("recovery-child").build(),
                         format!("other-running-child-{index}"),
                     )
                     .expect("other running child");
             }
             let claimed = store
                 .claim_expiring_singleton_run(
-                    NewRunRecord::builder("recovery-child").build(),
+                    crate::observation::NewRunRecordBuilder::new("recovery-child").build(),
                     "target-child".to_string(),
                     "target-token",
                     chrono::Utc::now().timestamp_millis() + 60_000,

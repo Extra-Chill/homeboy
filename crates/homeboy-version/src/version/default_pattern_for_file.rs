@@ -18,9 +18,7 @@ use super::types::{UnconfiguredPattern, DEFAULT_SINCE_PLACEHOLDER};
 
 /// Parse all versions from content using regex pattern.
 /// Content is trimmed to handle trailing newlines in VERSION files.
-pub fn parse_versions(content: &str, pattern: &str) -> Option<Vec<String>> {
-    text::extract_all(content, pattern)
-}
+pub use text::extract_all as parse_versions;
 
 /// Get version pattern from extension configuration.
 /// Returns None if no extension defines a pattern for this file type.

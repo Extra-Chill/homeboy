@@ -799,7 +799,7 @@ mod tests {
             }))
             .unwrap();
         manifest.id = "outbox-test-transport".to_string();
-        crate::extension::catalog::save_manifest(&manifest).unwrap();
+        crate::config::save(&manifest).unwrap();
     }
 
     fn set_default_transport(id: &str) {

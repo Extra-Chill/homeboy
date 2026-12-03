@@ -776,7 +776,7 @@ mod tests {
         )
         .unwrap();
         let run_id = store
-            .start_run(homeboy_core::observation::NewRunRecord::builder("agent-task").build())
+            .start_run(homeboy_core::observation::NewRunRecordBuilder::new("agent-task").build())
             .unwrap()
             .id;
         let _timing = homeboy_core::observation::phase_context::for_run(&store, &run_id);

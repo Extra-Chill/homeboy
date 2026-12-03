@@ -12,8 +12,7 @@ use std::path::Path;
 
 use homeboy::core::engine::run_dir::RunDir;
 use homeboy::core::observation::{
-    finish_run_best_effort, ActiveObservation, NewRunRecord, NewTraceRunRecord, NewTraceSpanRecord,
-    ObservationStore, RunStatus,
+    finish_run_best_effort, ActiveObservation, ObservationStore, RunStatus,
 };
 use homeboy::rig;
 use homeboy_core::extension::trace as extension_trace;
@@ -88,7 +87,7 @@ pub(crate) fn start_lab_dispatch_observation(
     let run =
         store
             .start_run(
-                NewRunRecord::builder("trace")
+                homeboy::core::observation::NewRunRecordBuilder::new("trace")
                     .component_id(component_id.clone())
                     .command(normalized_args.join(" "))
                     .optional_cwd_path(cwd.as_deref())
@@ -113,7 +112,7 @@ pub(crate) fn start_lab_dispatch_observation(
         scenario_id,
     };
     let _ = observation.store.record_trace_run(
-        NewTraceRunRecord::builder(
+        homeboy::core::observation::NewTraceRunRecordBuilder::new(
             &observation.run_id,
             &observation.component_id,
             &observation.scenario_id,
@@ -136,7 +135,7 @@ pub(crate) fn finish_lab_dispatch_observation(
     let observation = observation?;
     let retrieval = PersistedRunRetrieval::for_run(&observation.run_id);
     let _ = observation.store.record_trace_run(
-        NewTraceRunRecord::builder(
+        homeboy::core::observation::NewTraceRunRecordBuilder::new(
             &observation.run_id,
             &observation.component_id,
             &observation.scenario_id,
@@ -168,7 +167,7 @@ pub(super) fn persist_trace_workflow_result(
         .map(|results| results.scenario_id.clone())
         .unwrap_or_else(|| observation.scenario_id.clone());
     let _ = observation.active.store().record_trace_run(
-        NewTraceRunRecord::builder(
+        homeboy::core::observation::NewTraceRunRecordBuilder::new(
             observation.active.run_id(),
             &observation.component_id,
             trace_scenario_id,
@@ -196,7 +195,7 @@ pub(super) fn persist_trace_workflow_result(
     if let Some(results) = results {
         for span in &results.span_results {
             let _ = observation.active.store().record_trace_span(
-                NewTraceSpanRecord::builder(
+                homeboy::core::observation::NewTraceSpanRecordBuilder::new(
                     observation.active.run_id(),
                     &span.id,
                     format!("{:?}", span.status).to_ascii_lowercase(),
@@ -255,7 +254,7 @@ pub(super) fn persist_trace_workflow_error(
         }
     });
     let _ = observation.active.store().record_trace_run(
-        NewTraceRunRecord::builder(
+        homeboy::core::observation::NewTraceRunRecordBuilder::new(
             observation.active.run_id(),
             &observation.component_id,
             &observation.scenario_id,

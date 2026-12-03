@@ -115,6 +115,4 @@ pub use homeboy_version::component_tag_prefix;
 /// Used by the CLI to decide whether `--no-github-release` is a sharp,
 /// confirmation-gated override on a manual/local release: suppressing the
 /// GitHub Release only matters when one would otherwise be created.
-pub fn github_release_expected(component: &homeboy_core::component::Component) -> bool {
-    plan_steps::github_release_applies(component)
-}
+pub use plan_steps::github_release_applies as github_release_expected;

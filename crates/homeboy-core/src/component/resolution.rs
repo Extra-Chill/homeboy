@@ -1547,9 +1547,7 @@ fn path_strictly_contains(parent: &Path, child: &Path) -> bool {
 /// `rev-parse --show-toplevel` and returns the trimmed, non-empty toplevel as a
 /// `PathBuf` on success — rather than assembling the raw arg-vector here. The
 /// observable contract (best-effort `Option<PathBuf>`) is unchanged.
-pub fn detect_git_root(dir: &Path) -> Option<PathBuf> {
-    crate::git::repo_root(dir)
-}
+pub use crate::git::repo_root as detect_git_root;
 
 /// Resolve a Component from an optional ID, with CWD auto-discovery fallback.
 pub fn resolve(id: Option<&str>) -> Result<Component> {

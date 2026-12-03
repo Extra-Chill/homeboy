@@ -49,7 +49,7 @@ fn fuzz_replay_resolves_persisted_run_artifact_without_path() {
         let store = ObservationStore::open_initialized().expect("store");
         let run = store
             .start_run(
-                homeboy::core::observation::NewRunRecord::builder("fuzz")
+                homeboy::core::observation::NewRunRecordBuilder::new("fuzz")
                     .component_id("component-a")
                     .command("homeboy fuzz run component-a")
                     .cwd_path(home.path())
@@ -93,7 +93,7 @@ fn fuzz_replay_resolves_case_from_nested_lab_normalized_result_payload() {
         let store = ObservationStore::open_initialized().expect("store");
         let run = store
             .start_run(
-                homeboy::core::observation::NewRunRecord::builder("fuzz")
+                homeboy::core::observation::NewRunRecordBuilder::new("fuzz")
                     .component_id("component-a")
                     .command("homeboy fuzz run component-a")
                     .cwd_path(home.path())
@@ -307,7 +307,7 @@ fn fuzz_replay_dry_run_resolves_persisted_homeboy_artifact_ref_without_local_byt
         let store = ObservationStore::open_initialized().expect("store");
         let run = store
             .start_run(
-                homeboy::core::observation::NewRunRecord::builder("fuzz")
+                homeboy::core::observation::NewRunRecordBuilder::new("fuzz")
                     .component_id("component-a")
                     .command("homeboy fuzz run component-a")
                     .cwd_path(home.path())
@@ -450,7 +450,7 @@ fn fuzz_replay_dry_run_surfaces_persisted_artifact_public_access() {
         let store = ObservationStore::open_initialized().expect("store");
         let run = store
             .start_run(
-                homeboy::core::observation::NewRunRecord::builder("fuzz")
+                homeboy::core::observation::NewRunRecordBuilder::new("fuzz")
                     .component_id("component-a")
                     .command("homeboy fuzz run component-a")
                     .cwd_path(home.path())

@@ -208,7 +208,7 @@ impl GhClient {
     pub fn for_checkout(path: &std::path::Path) -> Self {
         super::remote_origin_url(path)
             .as_deref()
-            .and_then(super::remote_host)
+            .and_then(super::transport::remote_host)
             .map(Self::for_host)
             .unwrap_or_else(Self::for_default_host)
     }

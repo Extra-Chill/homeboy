@@ -157,7 +157,7 @@ impl RigArgs {
 }
 
 fn disposable_rig(rig_id: &str) -> bool {
-    super::bench::bench_config_root()
+    homeboy::core::paths::homeboy()
         .and_then(|root| rig::load(&root, rig_id))
         .is_ok_and(|spec| spec.is_disposable())
 }

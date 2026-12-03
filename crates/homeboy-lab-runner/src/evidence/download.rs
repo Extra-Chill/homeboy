@@ -360,7 +360,7 @@ impl<R> HashingReader<R> {
     fn new(inner: R) -> Self {
         Self {
             inner,
-            hasher: homeboy_engine_primitives::content_hash::sha256_hasher(),
+            hasher: homeboy_engine_primitives::content_hash::Sha256::default(),
             read_failed: false,
         }
     }

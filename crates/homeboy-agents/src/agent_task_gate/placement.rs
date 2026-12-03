@@ -1223,7 +1223,7 @@ pub fn gate_execute_failure(receipt: &LabGateReceipt) -> Option<serde_json::Valu
 }
 
 pub(super) fn rebuild_terminal_step(report: &mut AgentTaskGateReport) {
-    report.step = PlanStep::builder(
+    report.step = homeboy_core::plan::PlanStepBuilder::new(
         report.id.clone(),
         "agent_task.gate",
         match report.status {

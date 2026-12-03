@@ -469,7 +469,7 @@ mod tests {
         let steps = vec![
             PlanStep::ready("review.lint", "review.lint").build(),
             PlanStep::disabled_with_reason("review.audit", "review.audit", "disabled").build(),
-            PlanStep::builder(
+            homeboy_core::plan::PlanStepBuilder::new(
                 "review.ci",
                 "review.ci",
                 homeboy_core::plan::PlanStepStatus::Skipped,

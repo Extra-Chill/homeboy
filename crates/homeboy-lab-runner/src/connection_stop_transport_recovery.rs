@@ -24,7 +24,7 @@ pub(crate) fn disconnect_with_force(
 
 /// Retire controller-owned state only after a read-only SSH status probe proves
 /// the remote daemon has no active jobs. The remote daemon is never stopped.
-pub(crate) fn disconnect_local_recovery(runner_id: &str) -> Result<RunnerDisconnectReport> {
+pub fn disconnect_local_recovery(runner_id: &str) -> Result<RunnerDisconnectReport> {
     let session = read_session(runner_id)?;
     let session_path = session_path(runner_id)?.display().to_string();
     if let Some(session) = session.as_ref() {

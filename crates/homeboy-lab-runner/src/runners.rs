@@ -183,10 +183,4 @@ pub use crate::daemon_api_get;
 
 /// Collect the same command and daemon contract evidence used by Lab admission.
 /// This is read-only and does not reconnect or rotate the runner.
-pub fn runner_capability_handshake(
-    runner: &Runner,
-    status: &RunnerStatusReport,
-    homeboy: &str,
-) -> homeboy_core::error::Result<homeboy_lab_contract::LabCapabilityHandshake> {
-    crate::lab::offload::metadata::direct_runner_capability_handshake(runner, status, homeboy)
-}
+pub use crate::lab::offload::metadata::direct_runner_capability_handshake as runner_capability_handshake;

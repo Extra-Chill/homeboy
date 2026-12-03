@@ -69,7 +69,7 @@ pub(super) fn deterministic_remote_path(
     snapshot: &str,
     run_isolation_token: Option<&str>,
 ) -> String {
-    let mut hasher = homeboy_engine_primitives::content_hash::sha256_hasher();
+    let mut hasher = homeboy_engine_primitives::content_hash::Sha256::default();
     hasher.update(local_path.display().to_string().as_bytes());
     hasher.update(snapshot.as_bytes());
     // Fold a per-run isolation token (when present) into the digest so two

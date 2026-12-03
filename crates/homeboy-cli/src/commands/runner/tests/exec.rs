@@ -8,7 +8,7 @@ use super::super::exec::{
     validate_runner_exec_public_env, RunnerExecInput, RUNNER_EXEC_SCRIPT_LIMIT_BYTES,
 };
 
-use homeboy::core::observation::{NewRunRecord, ObservationStore};
+use homeboy::core::observation::ObservationStore;
 use homeboy::core::server;
 
 /// The tests below drive the store-rooted entry points. Resolving the store
@@ -814,7 +814,7 @@ fn runner_exec_promotes_declared_artifacts_to_run_store() {
         let store = ObservationStore::open_initialized().expect("store");
         let run = store
             .start_run(
-                NewRunRecord::builder("runner-exec")
+                homeboy::core::observation::NewRunRecordBuilder::new("runner-exec")
                     .command("homeboy runner exec lab-local".to_string())
                     .cwd_path(workspace.path())
                     .metadata(serde_json::json!({}))
@@ -878,7 +878,7 @@ fn runner_exec_promotes_declared_summaries_as_typed_evidence_despite_large_stdou
         let store = ObservationStore::open_initialized().expect("store");
         let run = store
             .start_run(
-                NewRunRecord::builder("runner-exec")
+                homeboy::core::observation::NewRunRecordBuilder::new("runner-exec")
                     .command("homeboy runner exec lab-local".to_string())
                     .cwd_path(workspace.path())
                     .metadata(serde_json::json!({}))
@@ -961,7 +961,7 @@ fn runner_exec_promotes_offloaded_file_and_directory_artifacts_from_runner_path(
         let store = ObservationStore::open_initialized().expect("store");
         let run = store
             .start_run(
-                NewRunRecord::builder("runner-exec")
+                homeboy::core::observation::NewRunRecordBuilder::new("runner-exec")
                     .command("homeboy runner exec lab-ssh".to_string())
                     .cwd_path(workspace.path())
                     .metadata(serde_json::json!({}))
@@ -1034,7 +1034,7 @@ fn runner_exec_promotes_artifact_dir_children_to_run_store() {
         let store = ObservationStore::open_initialized().expect("store");
         let run = store
             .start_run(
-                NewRunRecord::builder("runner-exec")
+                homeboy::core::observation::NewRunRecordBuilder::new("runner-exec")
                     .command("homeboy runner exec lab-local".to_string())
                     .cwd_path(workspace.path())
                     .metadata(serde_json::json!({}))
@@ -1129,7 +1129,7 @@ fn runner_exec_promotes_fuzz_envelope_observations_and_hotspots_as_typed_artifac
         let store = ObservationStore::open_initialized().expect("store");
         let run = store
             .start_run(
-                NewRunRecord::builder("runner-exec")
+                homeboy::core::observation::NewRunRecordBuilder::new("runner-exec")
                     .command("homeboy runner exec lab-local".to_string())
                     .cwd_path(workspace.path())
                     .metadata(serde_json::json!({}))
@@ -1241,7 +1241,7 @@ fn runner_exec_promotes_artifact_dir_typed_schema_children() {
         let store = ObservationStore::open_initialized().expect("store");
         let run = store
             .start_run(
-                NewRunRecord::builder("runner-exec")
+                homeboy::core::observation::NewRunRecordBuilder::new("runner-exec")
                     .command("homeboy runner exec lab-local".to_string())
                     .cwd_path(workspace.path())
                     .metadata(serde_json::json!({}))

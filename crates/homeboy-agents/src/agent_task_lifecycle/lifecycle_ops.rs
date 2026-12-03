@@ -2797,9 +2797,7 @@ pub fn record_cook_terminal_notification_outcome_in_store(
 }
 
 /// Read the latest terminal notification outcome without loading Cook attempts.
-pub fn cook_terminal_notification_outcome(cook_id: &str) -> Result<Option<Value>> {
-    store::read_cook_notification_outcome(cook_id)
-}
+pub use store::read_cook_notification_outcome as cook_terminal_notification_outcome;
 
 pub fn record_completed_run(
     plan: &AgentTaskPlan,
@@ -6673,7 +6671,7 @@ pub struct AgentTaskCookCandidateSkippedAttempt {
 }
 
 /// Select the durable candidate, or the latest attempt when none is recorded.
-pub(crate) fn select_cook_candidate(cook_id: &str) -> Result<AgentTaskCookCandidateSelection> {
+pub fn select_cook_candidate(cook_id: &str) -> Result<AgentTaskCookCandidateSelection> {
     let index = cook_index(cook_id)?;
     select_cook_candidate_from_index(cook_id, index, None)
 }

@@ -193,7 +193,7 @@ fn validate_identities(
     scope: &str,
 ) -> crate::error::Result<GitIdentityProof> {
     let remote = git_config(path, &["config", "--get", "remote.origin.url"])?;
-    let host = remote_host(&remote).ok_or_else(|| {
+    let host = transport::remote_host(&remote).ok_or_else(|| {
         identity_error(
             "origin remote does not contain a usable hostname",
             json!({ "origin": remote, "remediation": [] }),
@@ -352,10 +352,6 @@ fn git_config(path: &str, args: &[&str]) -> crate::error::Result<String> {
     Ok(String::new())
 }
 
-fn remote_host(remote: &str) -> Option<String> {
-    transport::remote_host(remote)
-}
-
 fn identity_error(message: &str, details: serde_json::Value) -> crate::error::Error {
     crate::error::Error {
         code: crate::error::ErrorCode::ValidationInvalidArgument,
@@ -421,7 +417,7 @@ pub fn configure_identity(path: &str, identity: &GitIdentity) -> crate::error::R
 /// `*_unrestricted` behavior.
 pub fn resolve_host_identity_policy(path: &str) -> crate::error::Result<Option<GitIdentity>> {
     let remote = git_config(path, &["config", "--get", "remote.origin.url"])?;
-    let Some(host) = remote_host(&remote) else {
+    let Some(host) = transport::remote_host(&remote) else {
         return Ok(None);
     };
     let config = crate::defaults::load_config();

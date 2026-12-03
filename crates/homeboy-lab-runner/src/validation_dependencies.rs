@@ -252,7 +252,10 @@ fn prepare_validation_dependency_workspace(
         excludes,
         &consumer_excludes,
         |prepared_component, prepared_path| {
-            run_dependency_lifecycle(prepared_component, prepared_path)
+            homeboy_core::hygiene::run_validation_dependency_lifecycle(
+                prepared_component,
+                prepared_path,
+            )
         },
     )?;
     let source_evidence =
@@ -458,10 +461,6 @@ fn prepare_dependency_git_state(component: &Component, path: &Path) -> Result<()
         homeboy_core::hygiene::DependencyHygieneOptions { allow_stale: false },
     )?;
     Ok(())
-}
-
-fn run_dependency_lifecycle(component: &Component, path: &Path) -> Result<()> {
-    homeboy_core::hygiene::run_validation_dependency_lifecycle(component, path)
 }
 
 fn unresolvable_dependency_error(dependency_id: &str, reason: &str) -> Error {

@@ -28,7 +28,7 @@ pub(crate) fn direct_runner_capability_admission(
     ))
 }
 
-pub(crate) fn direct_runner_capability_handshake(
+pub fn direct_runner_capability_handshake(
     runner: &Runner,
     status: &RunnerStatusReport,
     homeboy: &str,
@@ -64,7 +64,7 @@ pub(crate) fn direct_runner_capability_handshake(
         crate::connection::admission_probe_unavailable("daemon_version", "session has no local URL")
     })?;
     let (daemon_capabilities, daemon_contract_version) =
-        crate::daemon_lab_handoff_capabilities(local_url).map_err(|error| {
+        crate::daemon_http_lab_handoff_capabilities(local_url).map_err(|error| {
             crate::connection::admission_probe_unavailable("daemon_version", error)
         })?;
     let daemon = LabRuntimeIdentity {

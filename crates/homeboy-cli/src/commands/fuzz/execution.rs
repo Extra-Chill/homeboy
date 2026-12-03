@@ -7,7 +7,7 @@ use homeboy::core::engine::execution_context;
 use homeboy::core::engine::invocation::InvocationRequirements;
 use homeboy::core::engine::run_dir::RunDir;
 use homeboy::core::lifecycle::LifecyclePhaseStatus;
-use homeboy::core::observation::{ActiveObservation, NewRunRecord, RunStatus};
+use homeboy::core::observation::{ActiveObservation, RunStatus};
 use homeboy::fuzz::{
     fuzz_campaign_case_totals, fuzz_campaign_finding_totals, fuzz_gate_profile_contract,
     parse_fuzz_results_file, FuzzCampaign, FuzzEvidenceContract, FuzzEvidenceViolation,
@@ -791,7 +791,7 @@ pub(super) fn start_fuzz_run_observation(
     });
     let cwd = std::env::current_dir().ok();
     ActiveObservation::start_with_stable_id(
-        NewRunRecord::builder("fuzz")
+        homeboy::core::observation::NewRunRecordBuilder::new("fuzz")
             .component_id(start.component_id)
             .command(fuzz_run_command(
                 start.component_id,

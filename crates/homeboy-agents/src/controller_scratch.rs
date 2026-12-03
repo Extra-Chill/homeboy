@@ -3470,7 +3470,9 @@ mod tests {
                 }
                 "active_run_stale_pid" => {
                     resource.run_id = observation
-                        .start_run(homeboy_core::observation::NewRunRecord::builder("test").build())
+                        .start_run(
+                            homeboy_core::observation::NewRunRecordBuilder::new("test").build(),
+                        )
                         .expect("running run")
                         .id;
                     resource.finalized_at = None;
@@ -3971,7 +3973,7 @@ mod tests {
             resource.lifecycle_state = "released".to_string();
             if case == "active_run" {
                 resource.run_id = observation
-                    .start_run(homeboy_core::observation::NewRunRecord::builder("test").build())
+                    .start_run(homeboy_core::observation::NewRunRecordBuilder::new("test").build())
                     .expect("active run")
                     .id;
             }
@@ -4185,7 +4187,7 @@ mod tests {
         let source = tempfile::tempdir().unwrap();
         let observation = ObservationStore::open_initialized().unwrap();
         let running = observation
-            .start_run(homeboy_core::observation::NewRunRecord::builder("test").build())
+            .start_run(homeboy_core::observation::NewRunRecordBuilder::new("test").build())
             .unwrap();
         let (allocation, workspace, base) =
             recorded_attempt(roots.data(), source.path(), "terminal");
@@ -4612,7 +4614,7 @@ mod tests {
         let data_root = tempfile::tempdir().expect("data root");
         let (_observation_root, observation) = observation_store();
         let running = observation
-            .start_run(homeboy_core::observation::NewRunRecord::builder("test").build())
+            .start_run(homeboy_core::observation::NewRunRecordBuilder::new("test").build())
             .expect("running run");
         let aged = recovery_run_dir(data_root.path(), "aged-run", 20);
         let recent = recovery_run_dir(data_root.path(), "recent-run", 1);
@@ -5081,7 +5083,7 @@ mod tests {
         let data_root = tempfile::tempdir().expect("data root");
         let (_observation_root, observation) = observation_store();
         let run = observation
-            .start_run(homeboy_core::observation::NewRunRecord::builder("test").build())
+            .start_run(homeboy_core::observation::NewRunRecordBuilder::new("test").build())
             .expect("start run");
         observation
             .finish_run(&run.id, homeboy_core::observation::RunStatus::Pass, None)

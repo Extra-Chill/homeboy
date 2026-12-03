@@ -450,6 +450,14 @@ fn hydrate_diagnostic(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn target_url_normalization_removes_credentials_query_and_fragment() {
+        assert_eq!(
+            normalize_target_url("https://token@example.test/build/42?secret=yes#fragment"),
+            "https://example.test/build/42"
+        );
+    }
+
     use super::*;
 
     fn inventory_request() -> ExtensionApiExternalCheckDetailInventoryRequest {

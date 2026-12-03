@@ -1,8 +1,8 @@
 use std::path::Path;
 
 use homeboy::core::observation::{
-    ArtifactRecord, FindingListFilter, NewFindingRecord, NewTraceSpanRecord, ObservationStore,
-    RecordedHomeboyFinding, RunListFilter, RunRecord, TraceSpanRecord,
+    ArtifactRecord, FindingListFilter, NewFindingRecord, ObservationStore, RecordedHomeboyFinding,
+    RunListFilter, RunRecord, TraceSpanRecord,
 };
 use homeboy::test_support::with_isolated_home;
 use serde::Deserialize;
@@ -35,10 +35,12 @@ fn lab_bundle_run_id_conflicts_are_remapped_idempotently() {
             .expect("artifact");
         store
             .record_trace_span(
-                NewTraceSpanRecord::builder(&run.id, "span-1", "pass")
-                    .duration_ms(Some(10.0))
-                    .metadata(serde_json::json!({ "step": "fixture" }))
-                    .build(),
+                homeboy::core::observation::NewTraceSpanRecordBuilder::new(
+                    &run.id, "span-1", "pass",
+                )
+                .duration_ms(Some(10.0))
+                .metadata(serde_json::json!({ "step": "fixture" }))
+                .build(),
             )
             .expect("span");
         store

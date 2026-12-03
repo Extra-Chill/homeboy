@@ -1,13 +1,10 @@
 use serde::{Deserialize, Serialize};
 
 use super::{
-    capacity_readiness::{capacity_readiness_from_probe_result, capacity_readiness_unknown},
-    effective_provider_config,
-    executor::effective_provider_for_request,
-    resolve_provider_for_backend,
-    runtime_readiness::provider_requires_live_auth_validation,
-    AgentTaskProviderCapacityReadiness, AgentTaskProviderCatalog, ProviderResolution,
-    ProviderRuntimeReadinessCache,
+    capacity_readiness::capacity_readiness_from_probe_result, effective_provider_config,
+    executor::effective_provider_for_request, resolve_provider_for_backend,
+    runtime_readiness::provider_requires_live_auth_validation, AgentTaskProviderCapacityReadiness,
+    AgentTaskProviderCatalog, ProviderResolution, ProviderRuntimeReadinessCache,
 };
 use crate::agent_task_scheduler::{
     AgentTaskPlan, AgentTaskScheduleSupport, ProviderRouteDiagnosticData, ProviderRouteEvidence,
@@ -146,7 +143,7 @@ pub fn evaluate_provider_capacity_with_config(
     let provider = match resolve_provider_for_backend(catalog.providers(), backend, selector) {
         ProviderResolution::Resolved(provider) => provider,
         ProviderResolution::NotFound | ProviderResolution::SelectorMismatch { .. } => {
-            return capacity_readiness_unknown(
+            return AgentTaskProviderCapacityReadiness::unknown(
                 "the requested backend/selector route did not resolve",
             );
         }
@@ -174,7 +171,7 @@ pub fn evaluate_provider_capacity_with_config(
                 // "does not report capacity" would hide the actual failure.
                 let classification = verdict.classification.trim();
                 let reason = homeboy_core::redaction::redact_string(&verdict.reason);
-                return capacity_readiness_unknown(if classification.is_empty() {
+                return AgentTaskProviderCapacityReadiness::unknown(if classification.is_empty() {
                     reason
                 } else {
                     format!("{classification}: {reason}")
@@ -184,7 +181,7 @@ pub fn evaluate_provider_capacity_with_config(
         }
         Err(error) => {
             let timed_out = error.details["classification"] == "timeout";
-            capacity_readiness_unknown(if timed_out {
+            AgentTaskProviderCapacityReadiness::unknown(if timed_out {
                 "the capacity probe timed out before capacity could be observed".to_string()
             } else {
                 format!("the capacity probe failed to run: {}", error.message)
@@ -351,11 +348,13 @@ pub fn evaluate_provider_dispatchability(
                             "probe_error".to_string()
                         },
                         retryable: !deadline_exhausted,
-                        capacity: capacity_readiness_unknown(if deadline_exhausted {
-                            "the provider readiness probe timed out before capacity could be observed"
-                        } else {
-                            "the provider readiness probe failed to run"
-                        }),
+                        capacity: AgentTaskProviderCapacityReadiness::unknown(
+                            if deadline_exhausted {
+                                "the provider readiness probe timed out before capacity could be observed"
+                            } else {
+                                "the provider readiness probe failed to run"
+                            },
+                        ),
                         ..Default::default()
                     }),
                 )
@@ -735,7 +734,7 @@ fn unavailable_request_dispatchability(
             remediation: remediation.map(str::to_string),
             cache_identity: None,
             provider_identity: None,
-            capacity: capacity_readiness_unknown(
+            capacity: AgentTaskProviderCapacityReadiness::unknown(
                 "the provider route did not resolve, so capacity was not evaluated",
             ),
         }),

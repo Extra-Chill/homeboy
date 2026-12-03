@@ -167,13 +167,14 @@ pub(crate) fn run_command_output(
                          _terminal_retry_command: Option<&str>| {
                             lease.progress(phase, cook_id, run_id, activity)
                         };
-                    let (result, exit_code) = map(
-                        crate::commands::agent_task::run_with_cook_progress_and_provenance(
-                            args,
-                            Some(&progress),
-                            Some(provenance),
-                        ),
-                    );
+                    let (result, exit_code) =
+                        crate::commands::utils::response::map_cmd_result_to_json(
+                            crate::commands::agent_task::run_with_cook_progress_and_provenance(
+                                args,
+                                Some(&progress),
+                                Some(provenance),
+                            ),
+                        );
                     if let Err(error) = &result {
                         // A bootstrap parent is a real lifecycle record, not an
                         // output-only marker. If normal preparation never
@@ -245,7 +246,7 @@ pub(crate) fn run_command_output(
                 redact_cancel,
             )
         }
-        Commands::Runner(args) if refresh_homeboy_uses_bounded_output(&args) => {
+        Commands::Runner(args) if runner::refresh_homeboy_uses_bounded_output(&args) => {
             refresh_homeboy_command_run(args, output_file)
         }
         Commands::Ssh(args)
@@ -619,10 +620,6 @@ fn bounded_release_text(value: &str) -> String {
     homeboy_engine_primitives::text::truncate_middle(value, MAX_RELEASE_TEXT_BYTES)
 }
 
-fn refresh_homeboy_uses_bounded_output(args: &runner::RunnerArgs) -> bool {
-    runner::refresh_homeboy_uses_bounded_output(args)
-}
-
 /// `refresh-homeboy` can generate a multi-megabyte materialization script or
 /// build transcript. Keep stdout safe for terminal and agent consumers while
 /// preserving the exact command envelope for `--output` and `--full`.
@@ -918,7 +915,9 @@ fn dispatch(
     placement: Placement,
 ) -> (homeboy::core::Result<Value>, i32) {
     if let Commands::Cleanup(args) = command {
-        return map(crate::commands::cleanup::run(args, placement));
+        return crate::commands::utils::response::map_cmd_result_to_json(
+            crate::commands::cleanup::run(args, placement),
+        );
     }
     let command = match adapter::command_adapter(
         command,
@@ -929,9 +928,9 @@ fn dispatch(
     };
 
     if let Commands::AgentTask(args) = command {
-        return map(crate::commands::agent_task::run_with_placement(
-            args, placement,
-        ));
+        return crate::commands::utils::response::map_cmd_result_to_json(
+            crate::commands::agent_task::run_with_placement(args, placement),
+        );
     }
 
     dispatch_registered(command)
@@ -947,16 +946,12 @@ fn dispatch_registered(command: Commands) -> JsonRun {
     macro_rules! dispatch_builtin_json_command {
         ($(($variant:ident, $handler:path, $spec:expr),)*) => {
             match command {
-                $(Commands::$variant(args) => map($handler(args)),)*
+                $(Commands::$variant(args) => crate::commands::utils::response::map_cmd_result_to_json($handler(args)),)*
             }
         };
     }
 
     crate::builtin_json_command_descriptors!(dispatch_builtin_json_command)
-}
-
-fn map<T: serde::Serialize>(result: super::CmdResult<T>) -> JsonRun {
-    crate::commands::utils::response::map_cmd_result_to_json(result)
 }
 
 #[cfg(test)]
