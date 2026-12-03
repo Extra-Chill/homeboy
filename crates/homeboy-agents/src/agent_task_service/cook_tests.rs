@@ -4758,7 +4758,13 @@ fn concurrent_base_observation_does_not_block_dispatch_and_attributes_red_base()
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         assert_eq!(runs(), candidate_runs + 1, "the base gate started");
-        assert!(!observation.is_finished(), "the base gate is still running");
+        assert!(
+            matches!(
+                admitted.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Empty)
+            ),
+            "the base gate has not reported a result while held"
+        );
 
         let releaser = {
             let release = release.clone();
@@ -4781,13 +4787,8 @@ fn concurrent_base_observation_does_not_block_dispatch_and_attributes_red_base()
         )
         .unwrap();
         releaser.join().unwrap();
-        // The comparison wakes when the observation records its result, just
-        // before the observation thread exits.
-        let exited = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !observation.is_finished() && std::time::Instant::now() < exited {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert!(observation.is_finished());
+        // Comparison needs the recorded facts, not the worker thread's exit.
+        drop(observation);
         assert_eq!(
             runs(),
             candidate_runs + 1,
@@ -4807,8 +4808,7 @@ fn concurrent_base_observation_does_not_block_dispatch_and_attributes_red_base()
             .as_deref()
             .unwrap()
             .contains("reused recorded baseline"));
-        drop(observation);
-        let admission = admitted.recv().unwrap().unwrap();
+        let admission = admitted.try_recv().unwrap().unwrap();
         assert_eq!(admission[0]["status"], "baseline_red");
     });
 }

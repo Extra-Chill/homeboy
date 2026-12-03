@@ -78,17 +78,29 @@ pub(crate) fn current_workspace_candidate(
 /// HEAD: a staged file the checkout tracks stays in the tree even when a local
 /// exclude (such as `info/exclude`) names it, as it does for Git itself.
 pub(crate) fn workspace_tree(root: &Path) -> Result<String> {
-    let index = homeboy_core::git::private_index(root)?;
+    let mut index = homeboy_core::git::private_index(root)?;
     let index_path = index.path().display().to_string();
     let own_index = root.join(run_git_trimmed(
         root,
         &["rev-parse", "--git-path", "index"],
     )?);
     let index_env = [("GIT_INDEX_FILE".into(), index_path)];
-    if own_index.is_file() {
-        std::fs::copy(&own_index, index.path()).map_err(|error| invalid(&error.to_string()))?;
-    } else {
-        run_git_trimmed_with_env(root, &["read-tree", "HEAD"], &index_env)?;
+    match std::fs::File::open(own_index) {
+        Ok(mut source) => {
+            // Git uses the index mtime to decide when matching file stats are
+            // racily clean and must be checked against the blob. Preserve the
+            // timestamp of the exact index we read, even if Git replaces it.
+            (|| -> std::io::Result<()> {
+                let modified = source.metadata()?.modified()?;
+                std::io::copy(&mut source, index.as_file_mut())?;
+                index.as_file().set_modified(modified)
+            })()
+            .map_err(|error| invalid(&error.to_string()))?;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            run_git_trimmed_with_env(root, &["read-tree", "HEAD"], &index_env)?;
+        }
+        Err(error) => return Err(invalid(&error.to_string())),
     }
     run_git_trimmed_with_env(root, &["add", "--all"], &index_env)?;
     run_git_trimmed_with_env(root, &["write-tree"], &index_env)
@@ -171,6 +183,40 @@ mod tests {
             workspace_tree(root).unwrap(),
             homeboy_test_support::git::output(root, &["write-tree"])
         );
+    }
+
+    #[test]
+    fn workspace_tree_checks_files_racy_with_the_source_index() {
+        for (contents, changed) in [("candidate\n", false), ("different\n", true)] {
+            let (temp, _) = candidate_repo();
+            let root = temp.path();
+            let git = |args: &[&str]| homeboy_test_support::git::output(root, args);
+            git(&["config", "core.trustctime", "false"]);
+            let tracked = root.join("tracked.txt");
+            let index = root.join(git(&["rev-parse", "--git-path", "index"]));
+            // Recreate a same-size edit in the index's timestamp tick,
+            // without depending on the actual filesystem clock resolution.
+            let tick = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+            std::fs::File::open(&tracked)
+                .unwrap()
+                .set_modified(tick)
+                .unwrap();
+            git(&["update-index", "--really-refresh"]);
+            std::fs::File::open(&index)
+                .unwrap()
+                .set_modified(tick)
+                .unwrap();
+            std::fs::write(&tracked, contents).unwrap();
+            std::fs::File::open(&tracked)
+                .unwrap()
+                .set_modified(tick)
+                .unwrap();
+            assert_eq!(
+                workspace_tree(root).unwrap() != git(&["rev-parse", "HEAD^{tree}"]),
+                changed,
+                "contents: {contents:?}"
+            );
+        }
     }
 
     #[test]

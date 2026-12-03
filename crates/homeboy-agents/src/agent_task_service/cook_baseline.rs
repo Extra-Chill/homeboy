@@ -743,15 +743,6 @@ pub(crate) struct ConcurrentBaseObservation {
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
-impl ConcurrentBaseObservation {
-    #[cfg(test)]
-    pub(crate) fn is_finished(&self) -> bool {
-        self.handle
-            .as_ref()
-            .is_none_or(std::thread::JoinHandle::is_finished)
-    }
-}
-
 impl Drop for ConcurrentBaseObservation {
     fn drop(&mut self) {
         if let Some(handle) = self.handle.take() {

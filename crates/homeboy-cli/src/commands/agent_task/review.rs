@@ -3186,7 +3186,7 @@ mod tests {
                 mutation
                     .message
                     .contains("candidate tree changed after verification"),
-                "{mutation:?}"
+                "unexpected error: {mutation:?}"
             );
             std::fs::write(checkout.join("feature.txt"), "feature\n")
                 .expect("restore fixture candidate");
