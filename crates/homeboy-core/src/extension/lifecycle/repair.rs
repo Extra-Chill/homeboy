@@ -35,21 +35,31 @@ pub fn replace_with_revision(
     id_override: Option<&str>,
     revision: Option<&str>,
 ) -> Result<ReplaceResult> {
+    replace_with_setup(source, id_override, revision, true)
+}
+
+pub(super) fn replace_with_setup(
+    source: &str,
+    id_override: Option<&str>,
+    revision: Option<&str>,
+    run_setup: bool,
+) -> Result<ReplaceResult> {
     if is_git_url(source) {
-        replace_from_url(source, id_override, revision)
+        replace_from_url(source, id_override, revision, run_setup)
     } else {
-        replace_from_path(source, id_override, false, revision, None)
+        replace_from_path(source, id_override, false, revision, None, run_setup)
     }
 }
 
 pub fn relink(extension_id: &str, source: &str) -> Result<ReplaceResult> {
-    replace_from_path(source, Some(extension_id), true, None, None)
+    replace_from_path(source, Some(extension_id), true, None, None, true)
 }
 
 fn replace_from_url(
     url: &str,
     id_override: Option<&str>,
     revision: Option<&str>,
+    run_setup: bool,
 ) -> Result<ReplaceResult> {
     let extension_id = match id_override {
         Some(id) => slugify_id(id)?,
@@ -79,7 +89,14 @@ fn replace_from_url(
     }
     let source_revision = git::head_sha(&clone_dir);
 
-    let result = replace_from_checkout(&clone_dir, &extension_id, url, revision, source_revision);
+    let result = replace_from_checkout(
+        &clone_dir,
+        &extension_id,
+        url,
+        revision,
+        source_revision,
+        run_setup,
+    );
     if clone_dir.exists() {
         let _ = std::fs::remove_dir_all(&clone_dir);
     }
@@ -94,6 +111,7 @@ fn replace_from_checkout(
     url: &str,
     revision: Option<&str>,
     source_revision: Option<String>,
+    run_setup: bool,
 ) -> Result<ReplaceResult> {
     let extension_dir = paths::extension(extension_id)?;
     let extensions_dir = paths::extensions()?;
@@ -117,10 +135,12 @@ fn replace_from_checkout(
         return Err(err);
     }
 
-    if let Err(error) = run_install_setup(extension_id, url, revision, true, None) {
-        let _ = remove_existing_install(&extension_dir);
-        let _ = restore_existing_install(&backup_dir, &extension_dir);
-        return Err(error);
+    if run_setup {
+        if let Err(error) = run_install_setup(extension_id, url, revision, true, None) {
+            let _ = remove_existing_install(&extension_dir);
+            let _ = restore_existing_install(&backup_dir, &extension_dir);
+            return Err(error);
+        }
     }
     remove_existing_install(&backup_dir)?;
     super::source::clear_linked_source_metadata(&extension_dir);
@@ -276,8 +296,14 @@ fn install_or_replace_from_checkout(
 ) -> Result<BatchInstallEntry> {
     let extension_dir = paths::extension(extension_id)?;
     if replace && path_exists_or_symlink(&extension_dir) {
-        let result =
-            replace_from_checkout(clone_dir, extension_id, url, revision, source_revision)?;
+        let result = replace_from_checkout(
+            clone_dir,
+            extension_id,
+            url,
+            revision,
+            source_revision,
+            true,
+        )?;
         return Ok(BatchInstallEntry {
             extension_id: result.extension_id,
             path: result.new_path,
@@ -311,6 +337,7 @@ pub(super) fn replace_from_path(
     require_existing_link: bool,
     requested_revision: Option<&str>,
     setup_replay: Option<&[String]>,
+    run_setup: bool,
 ) -> Result<ReplaceResult> {
     let source = super::install_sources::local_source_directory(source_path)?;
     let extension_id =
@@ -360,15 +387,17 @@ pub(super) fn replace_from_path(
         return Err(err);
     }
 
-    if let Err(err) = run_install_setup(
-        &extension_id,
-        &source.to_string_lossy(),
-        requested_revision,
-        true,
-        setup_replay,
-    ) {
-        restore_relinked_install(&extension_dir, &backup_dir, &metadata);
-        return Err(err);
+    if run_setup {
+        if let Err(err) = run_install_setup(
+            &extension_id,
+            &source.to_string_lossy(),
+            requested_revision,
+            true,
+            setup_replay,
+        ) {
+            restore_relinked_install(&extension_dir, &backup_dir, &metadata);
+            return Err(err);
+        }
     }
 
     remove_existing_install(&backup_dir)?;

@@ -48,7 +48,7 @@ mod sparse_clone;
 mod sparse_clone_tests;
 
 pub use maintenance::update_all;
-pub use refresh::{refresh, RefreshResult};
+pub use refresh::{refresh, refresh_with_setup, RefreshResult};
 pub use repair::{
     install_many_with_revision, relink, replace, replace_with_revision, BatchInstallEntry,
     ReplaceResult,
@@ -96,9 +96,9 @@ pub fn install_with_revision(
     revision: Option<&str>,
 ) -> Result<InstallResult> {
     if is_git_url(source) {
-        install_from_url(source, id_override, revision)
+        install_from_url(source, id_override, revision, true)
     } else {
-        install_from_path(source, id_override, revision, None)
+        install_from_path(source, id_override, revision, None, true)
     }
 }
 
@@ -157,11 +157,13 @@ pub fn install_for_component(
 }
 
 /// Converge declared extensions to the requested product release before a build.
-/// Unlike ordinary bootstrap installation, an older installed pin is refreshed.
+/// An extension already provisioned by the caller at its explicit pin is
+/// kept. Missing extensions and other installed pins converge to the release.
 pub fn install_for_component_release(
     component: &homeboy_core::component::Component,
     source: &str,
     revision: &str,
+    provisioned_ref: Option<&str>,
 ) -> Result<()> {
     let Some(extensions) = component.extensions.as_ref() else {
         return Ok(());
@@ -173,7 +175,9 @@ pub fn install_for_component_release(
             Ok(_)
                 if update::read_source_requested_ref(&homeboy_core::paths::extension(id)?)
                     .as_deref()
-                    == Some(revision) => {}
+                    .is_some_and(|installed| {
+                        installed == revision || Some(installed) == provisioned_ref
+                    }) => {}
             Ok(_) => {
                 refresh(source, Some(id), Some(revision))?;
             }
@@ -567,14 +571,15 @@ exec '{}' "$@"
             fs::create_dir_all(&dir).unwrap();
             write_component_fixture(&dir, &["alpha"]);
             let component = component::discover_from_portable(&dir).unwrap();
-            install_for_component_release(&component, &source.to_string_lossy(), "v1").unwrap();
-            install_for_component_release(&component, &source.to_string_lossy(), "v1").unwrap();
+            let source = source.to_string_lossy();
+            install_for_component_release(&component, &source, "v1", None).unwrap();
+            install_for_component_release(&component, &source, "v2", Some("v1")).unwrap();
             let installed = home.join(".config/homeboy/extensions/alpha");
             assert_eq!(
                 super::update::read_source_requested_ref(&installed).as_deref(),
                 Some("v1")
             );
-            install_for_component_release(&component, &source.to_string_lossy(), "v2").unwrap();
+            install_for_component_release(&component, &source, "v2", None).unwrap();
             assert_eq!(
                 super::update::read_source_requested_ref(&installed).as_deref(),
                 Some("v2")
