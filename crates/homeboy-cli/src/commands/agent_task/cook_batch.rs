@@ -18,6 +18,7 @@
 //! the reason it never got a run record.
 
 use homeboy_engine_primitives::identifier::{slugify, SlugStyle};
+use homeboy_engine_primitives::text::short_sha;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -532,7 +533,9 @@ fn prepare_workspace_bundle(runner: &str, repository: &Path, base_sha: &str) -> 
         Ok(staging) => staging,
         Err(error) => return bundle_failure(runner, base_sha, error.to_string()),
     };
-    let checkout: PathBuf = staging.path().join(format!("base-{}", &base_sha[..12]));
+    let checkout: PathBuf = staging
+        .path()
+        .join(format!("base-{}", short_sha(&base_sha)));
     let checkout_arg = checkout.display().to_string();
     if let Err(error) = homeboy_core::git::run_git_trimmed(
         repository,

@@ -21,6 +21,7 @@
 
 use homeboy_core::git::run_git_trimmed;
 use homeboy_core::git::run_git_trimmed_with_env;
+use homeboy_engine_primitives::text::short_sha;
 
 use homeboy_lifecycle_contract::RunExecutionState;
 use std::path::{Path, PathBuf};
@@ -327,7 +328,7 @@ fn preserved_candidate_ref(prior_run_id: &str, commit: &str) -> String {
             }
         })
         .collect();
-    let short = &commit[..commit.len().min(12)];
+    let short = short_sha(commit);
     format!("{PRESERVED_CANDIDATE_REF_PREFIX}/{run}/{short}")
 }
 

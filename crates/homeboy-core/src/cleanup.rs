@@ -2495,13 +2495,7 @@ fn artifact_state_path(root: &Path, automatic: bool) -> Result<PathBuf> {
 }
 
 fn cleanup_session_state_path(root: &Path) -> Result<PathBuf> {
-    let output = git::run_git(root, &["rev-parse", "--git-common-dir"], "git common dir")?;
-    let git_common_dir = PathBuf::from(output.trim());
-    let git_common_dir = if git_common_dir.is_absolute() {
-        git_common_dir
-    } else {
-        root.join(git_common_dir)
-    };
+    let git_common_dir = git::git_common_dir(root, None)?;
     Ok(git_common_dir.join("homeboy-cleanup-artifacts-session.json"))
 }
 

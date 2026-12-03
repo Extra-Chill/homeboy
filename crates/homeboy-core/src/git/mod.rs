@@ -20,6 +20,7 @@ mod github_pr_comments;
 mod pr_merge_when_green;
 pub use pr_merge_when_green::{pr_merge_when_green, MergeHold, MergeWhenGreenOutput};
 mod baseline_run;
+mod common_dir;
 mod github_types;
 mod operation_output;
 mod operations;
@@ -63,6 +64,7 @@ pub use commits::{
     extract_version_from_tag, find_version_commit_with_prefix,
     find_version_release_commit_with_prefix, matches_release_subject, release_commit_subject,
 };
+pub use common_dir::git_common_dir;
 pub use gh_client::{github_cli_env, retry_transient_github_failures, GhClient};
 pub use github::publication_repository;
 pub use github::push_markdown_body_file_arg;

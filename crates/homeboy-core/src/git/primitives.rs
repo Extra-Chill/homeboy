@@ -27,7 +27,7 @@ fn git_failure_message(context: &str, detail: &str) -> String {
     }
 }
 
-fn ensure_git_success(
+pub(super) fn ensure_git_success(
     git_root: &Path,
     args: &[&str],
     context: &str,

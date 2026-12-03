@@ -3,7 +3,10 @@ use crate::release::version::ComponentVersionInfo;
 use homeboy_core::component::Component;
 use homeboy_core::error::{Error, Result};
 use homeboy_core::git::UncommittedChanges;
-use std::path::{Path, PathBuf};
+use homeboy_core::paths::{
+    canonical_or_normalized_local_path, normalize_repo_path, RepoPathPolicy,
+};
+use std::path::Path;
 
 use super::types::ReleaseOptions;
 
@@ -318,7 +321,9 @@ fn paths_match(file: &str, allowed: &str) -> bool {
 }
 
 fn paths_are_equal(left: &str, right: &str) -> bool {
-    normalize_relative_path(left) == normalize_relative_path(right)
+    normalize_repo_path(left, RepoPathPolicy::CollapseWithinRoot).is_some_and(|left| {
+        normalize_repo_path(right, RepoPathPolicy::CollapseWithinRoot).as_deref() == Some(&left)
+    })
 }
 
 fn untracked_entry_is_only_release_notes(
@@ -326,8 +331,14 @@ fn untracked_entry_is_only_release_notes(
     entry: &str,
     release_notes_path: &str,
 ) -> bool {
-    let entry = normalize_relative_path(entry);
-    let release_notes_path = normalize_relative_path(release_notes_path);
+    let Some(entry) = normalize_repo_path(entry, RepoPathPolicy::CollapseWithinRoot) else {
+        return false;
+    };
+    let Some(release_notes_path) =
+        normalize_repo_path(release_notes_path, RepoPathPolicy::CollapseWithinRoot)
+    else {
+        return false;
+    };
     if entry == release_notes_path {
         return std::fs::symlink_metadata(repo_root.join(&entry))
             .is_ok_and(|metadata| metadata.file_type().is_file());
@@ -366,7 +377,15 @@ fn untracked_entry_is_only_release_notes(
             }
         } else if file_type.is_file() {
             let relative = match path.strip_prefix(repo_root) {
-                Ok(relative) => normalize_relative_path(&relative.to_string_lossy()),
+                Ok(relative) => {
+                    let Some(relative) = normalize_repo_path(
+                        &relative.to_string_lossy(),
+                        RepoPathPolicy::CollapseWithinRoot,
+                    ) else {
+                        return false;
+                    };
+                    relative
+                }
                 Err(_) => return false,
             };
             files.push(relative);
@@ -376,25 +395,6 @@ fn untracked_entry_is_only_release_notes(
     }
 
     files.len() == 1 && files[0] == release_notes_path
-}
-
-fn normalize_relative_path(path: &str) -> String {
-    path.replace('\\', "/")
-        .split('/')
-        .filter(|part| !part.is_empty() && *part != ".")
-        .fold(Vec::new(), |mut parts, part| {
-            if part == ".." {
-                if parts.last().is_some_and(|previous| *previous != "..") {
-                    parts.pop();
-                } else {
-                    parts.push(part);
-                }
-            } else {
-                parts.push(part);
-            }
-            parts
-        })
-        .join("/")
 }
 
 fn declared_build_artifact_paths(component: &Component) -> Vec<String> {
@@ -450,17 +450,12 @@ fn read_declared_build_artifact(config_path: &Path) -> Option<String> {
 }
 
 fn relative_path_string(path: &Path, root: &Path) -> Option<String> {
-    let path = normalize_path(path);
-    let root = normalize_path(root);
+    let path = canonical_or_normalized_local_path(path);
+    let root = canonical_or_normalized_local_path(root);
     path.strip_prefix(&root)
         .ok()
         .map(|relative| relative.to_string_lossy().replace('\\', "/"))
         .filter(|relative| !relative.is_empty())
-}
-
-fn normalize_path(path: &Path) -> PathBuf {
-    path.canonicalize()
-        .unwrap_or_else(|_| homeboy_core::paths::normalize_local_path(path))
 }
 
 fn should_skip_artifact_scan_dir(path: &Path) -> bool {
@@ -474,8 +469,8 @@ fn should_skip_artifact_scan_dir(path: &Path) -> bool {
 mod tests {
     use super::{
         declared_build_artifact_paths, filter_homeboy_managed, get_release_allowed_files,
-        get_unexpected_uncommitted_files, is_homeboy_managed_path, normalize_relative_path,
-        validate_release_worktree, validate_working_tree_fail_fast,
+        get_unexpected_uncommitted_files, is_homeboy_managed_path, validate_release_worktree,
+        validate_working_tree_fail_fast,
     };
     use crate::release::types::ReleaseOptions;
     use crate::release::version::{ComponentVersionInfo, VersionTargetInfo};
@@ -727,22 +722,6 @@ mod tests {
 
         validate_working_tree_fail_fast(&git_component(dir), Some("v1.2.3"))
             .expect_err("a symlink must not be accepted as Homeboy-generated release notes");
-    }
-
-    #[test]
-    fn release_notes_path_matching_normalizes_git_path_spellings() {
-        assert_eq!(
-            normalize_relative_path("./build\\v1.2.3-release-notes.md"),
-            "build/v1.2.3-release-notes.md"
-        );
-        assert_eq!(
-            normalize_relative_path("build//nested/../v1.2.3-release-notes.md"),
-            "build/v1.2.3-release-notes.md"
-        );
-        assert_eq!(
-            normalize_relative_path("../build/v1.2.3-release-notes.md"),
-            "../build/v1.2.3-release-notes.md"
-        );
     }
 
     #[test]

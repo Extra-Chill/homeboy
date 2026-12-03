@@ -926,7 +926,6 @@ name = "homeboy-engine-primitives"
 version = "0.1.0"
 dependencies = [
  "chrono",
- "fs4",
  "homeboy-error",
  "homeboy-paths",
  "homeboy-product-identity",

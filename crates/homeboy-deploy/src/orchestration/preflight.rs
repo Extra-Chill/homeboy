@@ -1,3 +1,4 @@
+use homeboy_engine_primitives::text::short_sha;
 use std::collections::{BTreeMap, HashMap};
 
 use homeboy_core::component::Component;
@@ -412,29 +413,6 @@ fn head_commit(dir: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-/// The absolute `--git-common-dir` for `dir`, which is shared across all linked
-/// worktrees of a repository. Two checkouts with the same common dir are the
-/// same repository (a primary and its worktrees); differing common dirs are
-/// unrelated repositories.
-fn git_common_dir(dir: &str) -> Option<std::path::PathBuf> {
-    let raw = homeboy_core::engine::command::run_in_optional(
-        dir,
-        "git",
-        &["rev-parse", "--git-common-dir"],
-    )?;
-    let raw = raw.trim();
-    if raw.is_empty() {
-        return None;
-    }
-    let path = std::path::PathBuf::from(raw);
-    let absolute = if path.is_absolute() {
-        path
-    } else {
-        std::path::Path::new(dir).join(path)
-    };
-    absolute.canonicalize().ok()
-}
-
 /// Fail closed when a `--head` deploy would build from the registered checkout
 /// while the operator is standing in a *different* checkout of the same
 /// repository at a *different* commit (#7599).
@@ -459,7 +437,8 @@ pub(super) fn guard_head_matches_invocation_checkout(
     let cwd = cwd.to_string_lossy().to_string();
     // If the invocation directory is not itself a git checkout there is nothing
     // to reconcile against — the registered checkout is the only source.
-    let Some(cwd_common_dir) = git_common_dir(&cwd) else {
+    let Ok(cwd_common_dir) = homeboy_core::git::git_common_dir(std::path::Path::new(&cwd), None)
+    else {
         return Ok(());
     };
     let Some(cwd_head) = head_commit(&cwd) else {
@@ -475,7 +454,9 @@ pub(super) fn guard_head_matches_invocation_checkout(
         // share the registered checkout's git-common-dir (i.e. be a worktree or
         // sibling checkout of the same repo), otherwise the operator is simply
         // standing somewhere unrelated and the registered path is authoritative.
-        let Some(registered_common_dir) = git_common_dir(registered_path) else {
+        let Ok(registered_common_dir) =
+            homeboy_core::git::git_common_dir(std::path::Path::new(registered_path), None)
+        else {
             continue;
         };
         if registered_common_dir != cwd_common_dir {
@@ -513,10 +494,6 @@ pub(super) fn guard_head_matches_invocation_checkout(
         ));
     }
     Ok(())
-}
-
-fn short_sha(sha: &str) -> &str {
-    sha.get(..12).unwrap_or(sha)
 }
 
 pub(super) fn check_uncommitted_changes(components: &[Component]) -> Result<()> {

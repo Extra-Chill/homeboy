@@ -6,6 +6,16 @@ use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::hash::Hash;
 
+const DISPLAY_SHA_LENGTH: usize = 12;
+
+/// Abbreviate a commit SHA for display, never cutting through a UTF-8 character.
+pub fn short_sha(sha: &str) -> &str {
+    match sha.char_indices().nth(DISPLAY_SHA_LENGTH) {
+        Some((end, _)) => &sha[..end],
+        None => sha,
+    }
+}
+
 /// Keep at most `max` Unicode scalar values, appending `suffix` only if cut.
 /// The suffix is not included in the character budget.
 pub fn truncate_chars(input: &str, max: usize, suffix: &str) -> String {

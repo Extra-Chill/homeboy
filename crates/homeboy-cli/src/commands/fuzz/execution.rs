@@ -1041,8 +1041,7 @@ fn collect_artifact_ref_violation(
     };
     if !relative.as_os_str().is_empty()
         && (relative.to_string_lossy().contains('\\')
-            || homeboy::core::artifact_manifest::normalize_relative_artifact_path(relative)
-                .is_err())
+            || homeboy::core::artifact_manifest::validate_artifact_path(relative).is_err())
     {
         violations.push(violation(
             FuzzEvidenceViolationCode::ArtifactRefUnresolvable,
