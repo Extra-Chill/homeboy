@@ -7,26 +7,7 @@ use std::time::{Duration, Instant};
 
 use clap::Args;
 
-#[derive(Args, Default)]
-pub struct ProjectStatusScope {
-    #[arg(long, value_name = "ID", conflicts_with_all = ["rig", "workspace", "target"])]
-    pub project: Option<String>,
-    #[arg(long, value_name = "ID", conflicts_with_all = ["workspace", "target"])]
-    pub rig: Option<String>,
-    #[arg(long, conflicts_with = "target")]
-    pub workspace: bool,
-}
-
-impl ProjectStatusScope {
-    pub(super) fn selection(&self) -> Option<homeboy::core::scope::Scope> {
-        use homeboy::core::scope::Scope;
-        self.project
-            .clone()
-            .map(Scope::Project)
-            .or_else(|| self.rig.clone().map(Scope::Rig))
-            .or_else(|| self.workspace.then_some(Scope::Workspace))
-    }
-}
+use crate::commands::utils::args::ScopeArgs;
 
 #[cfg_attr(test, derive(Default))]
 #[derive(Args)]
@@ -36,7 +17,7 @@ pub struct StatusArgs {
     pub target: Option<String>,
 
     #[command(flatten)]
-    pub scope: ProjectStatusScope,
+    pub scope: ScopeArgs,
 
     /// Show live server health without inspecting component versions
     #[arg(long, requires = "target", conflicts_with_all = ["full", "all", "global", "uncommitted", "needs_release", "ready", "docs_only", "outdated", "refresh", "unreleased"])]

@@ -150,6 +150,7 @@ fn run_unisolated(
     // selectors resolve through the shared scope resolver into the same
     // component summary the default view builds.
     match args.scope.selection() {
+        Some(Scope::Path { .. }) => return run_path_status(&args, controller, timer),
         Some(Scope::Project(ref project_id)) => {
             return run_project_dashboard(project_id, &args, controller, timer)
         }
@@ -264,6 +265,43 @@ fn run_unisolated(
     };
 
     summarize_components(components, &args, timer, controller)
+}
+
+fn run_path_status(
+    args: &StatusArgs,
+    controller: ControllerStaleness,
+    mut timer: StatusBudget,
+) -> CmdResult<StatusResult> {
+    let path = args.scope.path.as_deref();
+    timer.begin("resolve_path_component");
+    let mut component = component::resolve_effective(args.target.as_deref(), path, None)?;
+    if let Some(path) = path {
+        // An explicit ID gives this report its stable identity; `--path` is the
+        // checkout override and must remain the component's inspected source.
+        component.local_path = path.to_string();
+    }
+
+    if args.full {
+        let component_id = component.id.clone();
+        let component_path = component.local_path.clone();
+        let mut report = context::build_report_for_component(args.all, "status", component, path)?;
+        report.command = "status".to_string();
+        // The focused component may have been resolved through an explicit ID,
+        // but `--path` remains the context the operator asked to inspect.
+        if let Some(path) = path {
+            report.context.cwd = path.to_string();
+        }
+        if let Some(summary) = report
+            .components
+            .iter_mut()
+            .find(|summary| summary.id == component_id)
+        {
+            summary.path = component_path;
+        }
+        return Ok((StatusResult::Full(Box::new(report)), 0));
+    }
+
+    summarize_components(vec![component], args, timer, controller)
 }
 
 fn requires_isolated_probe(args: &StatusArgs) -> bool {
@@ -411,7 +449,9 @@ fn status_probe_argv(args: &StatusArgs) -> Vec<String> {
     }
     for (flag, value) in [
         ("--project", args.scope.project.as_ref()),
+        ("--component", args.scope.component.as_ref()),
         ("--rig", args.scope.rig.as_ref()),
+        ("--path", args.scope.path.as_ref()),
     ] {
         if let Some(value) = value {
             argv.extend([flag.to_string(), value.clone()]);
