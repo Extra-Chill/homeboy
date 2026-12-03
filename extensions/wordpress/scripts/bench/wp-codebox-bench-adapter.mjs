@@ -16,7 +16,7 @@ import { assertIsolatedDatabaseTarget } from '../lib/wordpress-database-isolatio
 import { validateObjectSettings } from '../lib/wp-codebox-object-settings.mjs';
 
 const requireFromHere = createRequire(import.meta.url);
-const { preflightWpCodeboxCommand, preflightWpCodeboxRuntime, wpCodeboxCommand } = requireFromHere('../../lib/wp-codebox-runtime-selection.js');
+const { formatWpCodeboxPreflightFailure, preflightWpCodeboxCommand, preflightWpCodeboxRuntime, wpCodeboxCommand } = requireFromHere('../../lib/wp-codebox-runtime-selection.js');
 const CHILD_OUTPUT_BYTES = 128 * 1024;
 
 const settings = json(process.env.HOMEBOY_SETTINGS_JSON, {});
@@ -58,12 +58,12 @@ const options = clean({
 });
 const runtime = preflightWpCodeboxRuntime({ env: process.env, settings });
 if (!runtime.ready) {
-  throw new Error(`WP Codebox runtime preflight failed: ${runtime.reason}; required >=${runtime.required_version}, observed ${runtime.selected.version || 'unavailable'} at ${runtime.selected.path || 'no executable'}. Run ${runtime.remediation}.`);
+  throw new Error(formatWpCodeboxPreflightFailure(runtime, 'runtime'));
 }
 const invocation = wpCodeboxCommand(runtime.selected.path);
 const commandPreflight = preflightWpCodeboxCommand([invocation.command, ...invocation.args], { env: process.env });
 if (!commandPreflight.ready) {
-  throw new Error(`WP Codebox command preflight failed: ${commandPreflight.reason}; required >=${commandPreflight.required_version}, observed ${commandPreflight.selected.version || 'unavailable'} at ${commandPreflight.selected.path || 'no executable'}. Run ${commandPreflight.remediation}.`);
+  throw new Error(formatWpCodeboxPreflightFailure(commandPreflight, 'command'));
 }
 
 try {

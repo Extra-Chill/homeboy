@@ -440,10 +440,10 @@ homeboy_wp_codebox_preflight_command() {
         return 1
     fi
     result="$(node - "${selection_module}" "${HOMEBOY_WP_CODEBOX_COMMAND[@]}" <<'NODE'
-const { preflightWpCodeboxCommand } = require(process.argv[2]);
+const { formatWpCodeboxPreflightFailure, preflightWpCodeboxCommand } = require(process.argv[2]);
 const result = preflightWpCodeboxCommand(process.argv.slice(3));
 if (!result.ready) {
-    process.stdout.write(`WP Codebox ${result.reason}: required >=${result.required_version}, observed ${result.selected.version || 'unavailable'} at ${result.selected.path || 'no executable'}. Run ${result.remediation}.\n`);
+    process.stdout.write(`${formatWpCodeboxPreflightFailure(result)}\n`);
     process.exit(1);
 }
 NODE
