@@ -613,6 +613,20 @@ impl VerifyGateOptions {
         Ok(())
     }
 
+    /// Check Lab isolation for placement-following gates and explicit Lab gates.
+    pub fn validate_gate_environment_placement(&self, cook_uses_lab: bool) -> Result<()> {
+        let validation = placement::validate_lab_gate_environment(&self.gate_environment);
+        if validation.is_err()
+            && (cook_uses_lab
+                || preflight::gate_preflight_placements(self)?
+                    .iter()
+                    .any(Option::is_some))
+        {
+            return validation;
+        }
+        Ok(())
+    }
+
     /// Read-only compatibility admission shared by Cook preview and execution.
     /// This does not stage resources or run a readiness job.
     pub fn preflight_gate_environment_features(&self) -> Result<()> {

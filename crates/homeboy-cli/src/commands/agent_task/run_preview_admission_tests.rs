@@ -551,30 +551,44 @@ impl ResetCapturedPreflight {
 }
 
 fn preview_cook_with_captured_runner(runner_id: Option<&str>) -> (Value, i32) {
+    with_cook_preview_fixture(runner_id, &[], |args| {
+        preview_cook(args, None).expect("compile preview")
+    })
+}
+
+fn with_cook_preview_fixture<T>(
+    runner_id: Option<&str>,
+    extra_args: &[&str],
+    test: impl FnOnce(AgentTaskCookArgs) -> T,
+) -> T {
     let (repository, workspace) = linked_preview_workspace();
     let _capacity =
         homeboy::core::observation::disk_budget::test_seam::ample_disk_capacity_for_test(
             repository.path(),
         );
-    let cli = Cli::try_parse_from([
-        "homeboy".to_string(),
-        "agent-task".to_string(),
-        "cook".to_string(),
-        "--preview".to_string(),
-        "--backend".to_string(),
-        "fixture".to_string(),
-        "--repo".to_string(),
-        "fixture-repository".to_string(),
-        "--prompt".to_string(),
-        "Inspect the task workspace.".to_string(),
-        "--base".to_string(),
-        "main".to_string(),
-        "--to-worktree".to_string(),
-        workspace.to_str().expect("UTF-8 workspace").to_string(),
-        "--no-finalize".to_string(),
-        "--verify".to_string(),
-        "true".to_string(),
-    ])
+    let cli = Cli::try_parse_from(
+        [
+            "homeboy".to_string(),
+            "agent-task".to_string(),
+            "cook".to_string(),
+            "--preview".to_string(),
+            "--backend".to_string(),
+            "fixture".to_string(),
+            "--repo".to_string(),
+            "fixture-repository".to_string(),
+            "--prompt".to_string(),
+            "Inspect the task workspace.".to_string(),
+            "--base".to_string(),
+            "main".to_string(),
+            "--to-worktree".to_string(),
+            workspace.to_str().expect("UTF-8 workspace").to_string(),
+            "--no-finalize".to_string(),
+            "--verify".to_string(),
+            "true".to_string(),
+        ]
+        .into_iter()
+        .chain(extra_args.iter().map(|arg| arg.to_string())),
+    )
     .expect("parse preview");
     if let Some(runner_id) = runner_id {
         crate::cli_runtime::capture_admitted_runner_preflight_for_test(&cli, runner_id);
@@ -585,7 +599,38 @@ fn preview_cook_with_captured_runner(runner_id: Option<&str>) -> (Value, i32) {
     let super::super::super::AgentTaskCommand::Cook(args) = agent_task.command else {
         panic!("Cook command");
     };
-    preview_cook(*args, None).expect("compile preview")
+    test(*args)
+}
+
+#[test]
+fn lab_cook_preview_and_admission_reject_disabled_gate_home_isolation() {
+    crate::test_support::with_isolated_home(|_| {
+        let _reset = ResetCapturedPreflight::new();
+        with_cook_preview_fixture(
+            Some("homeboy-lab"),
+            &["--isolate-gate-home", "false"],
+            |mut args| {
+                let preview = preview_cook(args.clone(), None);
+                args.preview = false;
+                let admission = prepare_cook_request(&mut args, None);
+                let Err(admission) = admission else {
+                    panic!("expected admission to refuse unisolated Lab gates");
+                };
+                let preview = preview.expect_err("expected preview to refuse unisolated Lab gates");
+                for error in [preview, admission] {
+                    assert_eq!(error.code.as_str(), "validation.invalid_argument");
+                    assert_eq!(error.details["field"], "gate.environment");
+                    assert!(error
+                        .message
+                        .contains("Lab gates require private HOME and XDG directories"));
+                    assert!(error
+                        .hints
+                        .iter()
+                        .any(|hint| hint.message.contains("Lab gates are always isolated")));
+                }
+            },
+        );
+    });
 }
 
 #[test]

@@ -1162,8 +1162,9 @@ pub(super) fn admitted_gate_policy(
             .map(str::to_owned);
     }
     gates.include_repro_in_candidate_gates();
-    gates.select_extension_inputs()?;
     default_gate_lab_runner_from_attempt_dispatch(&mut gates, &durable_attempt_dispatch(options)?);
+    gates.validate_gate_environment_placement(false)?;
+    gates.select_extension_inputs()?;
     Ok(gates)
 }
 
