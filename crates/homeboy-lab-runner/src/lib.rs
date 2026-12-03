@@ -484,6 +484,7 @@ mod upgrade_runners;
 pub use availability_provider::register as register_runner_availability_provider;
 pub use continuation_provider::register as register_runner_continuation_provider;
 pub use daemon_exec_driver::register as register_runner_daemon_exec_driver;
+pub use evidence::read_remote_artifact;
 pub use evidence::register_runner_evidence_provider;
 pub use evidence::runner_artifact_store_token;
 pub use evidence::runner_job_log_snapshot_for_session;

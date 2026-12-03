@@ -9,6 +9,7 @@
 mod adapters;
 #[cfg(test)]
 mod cook_summary_contract_tests;
+mod dependency_failure;
 mod diagnose;
 mod diagnostics;
 mod projections;

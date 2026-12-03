@@ -8213,6 +8213,65 @@ fn diagnose_names_an_accepted_inherited_gate_failure_and_its_output() {
 }
 
 #[test]
+fn dependency_setup_artifact_explains_diagnose_and_status() {
+    with_temp_home(|| {
+        let run_id = "run-playwright-setup-failure";
+        agent_task_lifecycle::submit_plan(&test_plan(), Some(run_id)).unwrap();
+        let store = homeboy::core::observation::ObservationStore::open_initialized().unwrap();
+        let lab = store
+            .start_run(homeboy::core::observation::NewRunRecord::builder("runner-exec").build())
+            .unwrap();
+        let fixture = tempfile::NamedTempFile::new().unwrap();
+        let cause = "Playwright does not support firefox on ubuntu26.04-x64";
+        let diagnostic = json!({"code": "dependency_step_failed", "details": {
+            "stage": "dependency_setup", "cause": {"outcome": {
+                "provider_id": "npm", "command": ["npm", "ci"], "exit_code": 1,
+                "stdout": "progress\n".repeat(9000),
+                "stderr": format!("npm error code 1\nnpm error path /workspace/node_modules/playwright\nnpm error command failed\nnpm error {cause}\n{}final npm log hint\n", "stack frame\n".repeat(10))
+            }}
+        }});
+        std::fs::write(fixture.path(), diagnostic.to_string()).unwrap();
+        let artifact = store
+            .record_artifact(&lab.id, "lab-gate-diagnostic", fixture.path())
+            .unwrap();
+        let reference = homeboy::core::artifact_ref::artifact_uri(&lab.id, &artifact.id);
+        agent_task_lifecycle::record_promotion(run_id, json!({
+            "schema": "homeboy/agent-task-promotion-report/v1", "status": "gate_failed",
+            "deterministic_gates": [{"id": "gate-1", "status": "unavailable",
+                "lab_receipt": {"error_code": "dependency_step_failed", "stage": "dependency_setup", "artifact_ref": reference}}]
+        })).unwrap();
+        let (diagnosis, _) = diagnose(DiagnoseArgs {
+            run_id: run_id.into(),
+            full: false,
+        })
+        .unwrap();
+        let (value, _) = status(StatusArgs {
+            run_id: run_id.into(),
+            ..Default::default()
+        })
+        .unwrap();
+        for output in [&diagnosis, &value] {
+            let setup = &output["failure"]["dependency_setup"];
+            assert_eq!(setup["adapter"], "npm", "{output}");
+            assert_eq!(setup["command"], "npm ci");
+            assert_eq!(setup["exit_code"], 1);
+            assert_eq!(setup["package"], "playwright");
+            assert!(setup["error_line"].as_str().unwrap().contains(cause));
+            assert_eq!(setup["stderr_tail"].as_str().unwrap().lines().count(), 5);
+        }
+        let human = crate::commands::agent_task_summary::render_agent_task_summary(
+            crate::commands::agent_task_summary::AgentTaskSummaryKind::Status,
+            &value,
+        )
+        .unwrap();
+        for rendered in [diagnosis["summary"].as_str().unwrap(), &human] {
+            assert!(rendered.contains(cause), "{rendered}");
+            assert!(rendered.contains("final npm log hint"));
+        }
+    });
+}
+
+#[test]
 fn status_full_projects_gate_failure_output_and_hydration_steps() {
     with_temp_home(|| {
         let run_id = "run-inherited-gate-status-full";
