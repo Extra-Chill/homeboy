@@ -4,6 +4,14 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.520.0] - 2026-12-03
+
+### Added
+- split dependency hydration into cache-wait and install phases
+
+### Fixed
+- start auto-launched daemons under the user manager even without XDG_RUNTIME_DIR
+
 ## [0.519.18] - 2026-12-03
 
 ### Fixed
