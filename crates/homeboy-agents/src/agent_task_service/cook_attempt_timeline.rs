@@ -47,6 +47,10 @@ pub struct CookAttemptTiming {
     pub finalize_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<String>,
+    /// The first failed gate's failure summary, so a `gate_failed` attempt
+    /// says why without opening its gate reports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome_reason: Option<String>,
 }
 
 impl CookAttemptTiming {
@@ -90,6 +94,9 @@ impl CookAttemptTiming {
         }
         if let Some(outcome) = &self.outcome {
             line.push_str(&format!(" → {outcome}"));
+        }
+        if let Some(reason) = &self.outcome_reason {
+            line.push_str(&format!(" ({reason})"));
         }
         line
     }
@@ -247,6 +254,11 @@ fn attempt_timing(
         slowest_gate_phase: slowest_gate_phase(&phases).cloned(),
         finalize_ms: bucket_ms("finalize"),
         outcome: gate_outcome(&gates).or(state),
+        outcome_reason: gates
+            .iter()
+            .filter(|gate| gate["status"] == "failed")
+            .find_map(|gate| gate.pointer("/failure_evidence/summary")?.as_str())
+            .map(|summary| summary.chars().take(240).collect()),
     }
 }
 
@@ -403,7 +415,8 @@ mod tests {
                     ("provider.command", 0, 120_000),
                     ("gate.test", 120_000, 60_000),
                 ],
-                json!([{"id": "gate-1", "status": "failed"}]),
+                json!([{"id": "gate-1", "status": "failed",
+                    "failure_evidence": {"summary": "the gate modified tracked files: dist/a.mjs"}}]),
             );
 
             let timeline = cook_attempt_timeline_in_store(&store, cook).expect("timeline");
@@ -425,6 +438,7 @@ mod tests {
                         }),
                         finalize_ms: Some(66_000),
                         outcome: Some("passed".to_string()),
+                        outcome_reason: None,
                     },
                     CookAttemptTiming {
                         attempt: 2,
@@ -437,8 +451,15 @@ mod tests {
                         slowest_gate_phase: None,
                         finalize_ms: None,
                         outcome: Some("gate_failed".to_string()),
+                        outcome_reason: Some(
+                            "the gate modified tracked files: dist/a.mjs".to_string()
+                        ),
                     },
                 ]
+            );
+            assert_eq!(
+                timeline[1].summary_line(),
+                "attempt 2: agent 2.0m · gate 1.0m → gate_failed (the gate modified tracked files: dist/a.mjs)"
             );
             assert_eq!(
                 timeline[0].summary_line(),
