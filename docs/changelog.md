@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.521.1] - 2026-12-03
+
+### Fixed
+- validate Lab gate environment at admission and stop on runner validation errors
+
 ## [0.521.0] - 2026-12-03
 
 ### Changed
