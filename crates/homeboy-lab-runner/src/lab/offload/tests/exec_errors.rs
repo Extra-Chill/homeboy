@@ -596,7 +596,7 @@ fn lab_stream_truncation_requires_an_out_of_band_structured_result() {
         .artifacts
         .push(homeboy_core::api_jobs::JobArtifactMetadata {
             id: "024b0a9c-d639-4662-a727-a3a6a2970701".to_string(),
-            name: Some("fuzz_results".to_string()),
+            name: Some("workload_result".to_string()),
             path: Some("/tmp/fuzz-results.json".to_string()),
             url: None,
             mime: Some("application/json".to_string()),
@@ -624,7 +624,7 @@ fn lab_stream_truncation_requires_an_out_of_band_structured_result() {
         }],
     };
     let mut fuzz_ref = truncated_runner_exec_output();
-    fuzz_ref.runner_result = Some(runner_result("fuzz_result_envelope"));
+    fuzz_ref.runner_result = Some(runner_result("workload_result"));
 
     for (label, output) in [
         ("fuzz artifact", fuzz_artifact),

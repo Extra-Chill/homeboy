@@ -123,31 +123,11 @@ pub const REGISTRY: &[StructuredSidecarSchema] = &[
         seed_on_start: false,
     },
     StructuredSidecarSchema {
-        key: "fuzz.artifacts",
-        env: Some("FUZZ_ARTIFACTS_DIR"),
-        schema_version: "v1",
-        path: run_dir::files::FUZZ_ARTIFACTS_DIR,
-        producer: Some("fuzz"),
-        shape: StructuredSidecarShape::Array,
-        required_fields: &[],
-        seed_on_start: false,
-    },
-    StructuredSidecarSchema {
         key: "bench.results",
         env: Some("BENCH_RESULTS_FILE"),
         schema_version: "v1",
         path: run_dir::files::BENCH_RESULTS,
         producer: Some("bench"),
-        shape: StructuredSidecarShape::Object,
-        required_fields: &[],
-        seed_on_start: false,
-    },
-    StructuredSidecarSchema {
-        key: "fuzz.results",
-        env: Some("FUZZ_RESULTS_FILE"),
-        schema_version: "v1",
-        path: run_dir::files::FUZZ_RESULTS,
-        producer: Some("fuzz"),
         shape: StructuredSidecarShape::Object,
         required_fields: &[],
         seed_on_start: false,
@@ -573,7 +553,6 @@ mod tests {
         )
         .unwrap();
         validate_payload("fix.results", &empty_payload("fix.results").unwrap()).unwrap();
-        validate_payload("fuzz.artifacts", &empty_payload("fuzz.artifacts").unwrap()).unwrap();
         // Heterogeneous runners may omit optional test failure fields.
         validate_payload("test.failures", &json!([{ "test_id": "demo" }])).unwrap();
     }

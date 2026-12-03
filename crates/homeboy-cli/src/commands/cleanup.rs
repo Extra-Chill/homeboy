@@ -140,7 +140,8 @@ struct AutomaticRetentionControllerOutput {
 /// the scan limit; the newest release of every repository is structurally
 /// unreachable; and everything it can remove is a local copy of bytes already
 /// published to an immutable GitHub Release tag.
-const AUTOMATIC_RETENTION_CATEGORIES: [CleanupCategoryArg; 10] = [
+const AUTOMATIC_RETENTION_CATEGORIES: [CleanupCategoryArg; 11] = [
+    CleanupCategoryArg::CookBaselines,
     CleanupCategoryArg::TerminalRuns,
     CleanupCategoryArg::PersistedRunArtifacts,
     CleanupCategoryArg::OrphanedArtifactBytes,
@@ -173,11 +174,7 @@ const AUTOMATIC_RETENTION_CATEGORIES: [CleanupCategoryArg; 10] = [
     dead_code,
     reason = "Partition table asserted by every_cleanup_category_is_either_swept_unattended_or_held_out_with_a_reason."
 )]
-const AUTOMATIC_RETENTION_OUT_OF_SCOPE: [(CleanupCategoryArg, &str); 6] = [
-    (
-        CleanupCategoryArg::CookBaselines,
-        "manual cursor only; baseline Git safety probes and removal can consume a full category turn",
-    ),
+const AUTOMATIC_RETENTION_OUT_OF_SCOPE: [(CleanupCategoryArg, &str); 5] = [
     (
         CleanupCategoryArg::RunnerDownloads,
         "may hold inputs a running job still needs",
@@ -4867,7 +4864,10 @@ fn persisted_artifacts_category(
         applied_count: persisted.removed_record_count + resources.applied_count,
         skipped_count: persisted.skipped_count + resources.skipped_count,
         estimated_bytes: persisted.totals.planned_size_bytes,
-        reclaimed_bytes: persisted.totals.removed_size_bytes,
+        reclaimed_bytes: persisted
+            .totals
+            .removed_size_bytes
+            .saturating_add(resources.reclaimed_bytes),
     };
     let mut category = category_from_output(
         PERSISTED_RUN_ARTIFACTS_METADATA,
@@ -5666,10 +5666,11 @@ mod tests {
             let evidence_root = homeboy::core::artifacts::root()
                 .expect("artifact root")
                 .join("agent-task/executor-evidence");
+            let payload = b"{\"result\":\"pass\"}";
             let evidence = |run_id: &str, days_old: u64| {
                 let dir = evidence_root.join(run_id);
                 std::fs::create_dir_all(dir.join("task")).expect("create evidence directory");
-                std::fs::write(dir.join("task/executor-result.json"), "{}")
+                std::fs::write(dir.join("task/executor-result.json"), payload)
                     .expect("write evidence");
                 std::fs::File::open(&dir)
                     .expect("open evidence directory")
@@ -5705,9 +5706,13 @@ mod tests {
                     if apply { 2 } else { 0 },
                     "{category:#}"
                 );
-                // The resource lifecycle report carries counts, not the full index.
+                let expected_bytes = if apply { 2 * payload.len() as u64 } else { 0 };
+                assert_eq!(category["reclaimed_bytes"], expected_bytes);
+                assert_eq!(result.output["reclaimed_bytes"], expected_bytes);
+                // The resource lifecycle report carries a summary, not the full index.
                 let lifecycle = &category["output"]["resource_lifecycle"];
                 assert_eq!(lifecycle["resource_count"], 4);
+                assert_eq!(lifecycle["reclaimed_bytes"], expected_bytes);
                 assert!(!lifecycle
                     .as_object()
                     .expect("resource lifecycle")
@@ -6595,7 +6600,7 @@ mod tests {
             (CleanupCategoryArg::RunnerBinaryCaches, true),
             (CleanupCategoryArg::LeakedTestHomes, true),
             (CleanupCategoryArg::ReleaseArtifacts, true),
-            (CleanupCategoryArg::CookBaselines, false),
+            (CleanupCategoryArg::CookBaselines, true),
             (CleanupCategoryArg::RunnerDownloads, false),
             (CleanupCategoryArg::TaskWorktrees, false),
             (CleanupCategoryArg::SharedCargoTargets, false),

@@ -229,7 +229,6 @@ pub mod daemon;
 pub mod deploy;
 pub mod docs;
 pub mod extension;
-pub mod fuzz;
 pub mod git;
 pub mod harvest;
 pub mod json_output;

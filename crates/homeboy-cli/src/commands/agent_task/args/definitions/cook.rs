@@ -1331,6 +1331,7 @@ mod tests {
                 id: "wordpress".to_string(),
                 source: "/opt/extensions/wordpress".to_string(),
                 identity: Some("sha256:content".to_string()),
+                sealed_manifest: None,
             }]
         );
 

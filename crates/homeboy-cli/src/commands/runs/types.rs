@@ -17,7 +17,6 @@ use homeboy::core::observation::evidence_report::DirectoryArtifactPublicationGui
 use homeboy::core::observation::runs_service;
 use homeboy::core::observation::ArtifactRecord;
 use homeboy::core::resource_lifecycle_index::ResourceLifecycleIndex;
-use homeboy::fuzz::FuzzResultEnvelopeArtifactInspection;
 use homeboy::runner::readonly_probe::ReadOnlyProbeDegradation;
 use homeboy::runner::runners::RunnerArtifactRef;
 
@@ -40,7 +39,6 @@ use super::report::{ReportArgs, ReportOutput};
 use super::resources::{RunsResourcesArgs, RunsResourcesOutput};
 use super::watch::{RunsWatchArgs, RunsWatchOutput};
 use crate::commands::artifact_postprocess;
-use crate::commands::fuzz::FuzzCompareOutput;
 use crate::commands::utils::response::{
     CommandActionableMetadata, CommandArtifactRef, CommandNextAction, CommandNextActionKind,
     CommandResultRefs, CommandRunRef,
@@ -80,7 +78,7 @@ pub(super) enum RunsCommand {
     Compare(RunsCompareArgs),
     /// Rank where run time goes: `--kind` aggregates durable phase spans by
     /// exclusive self time (with inclusive p50/p95 and version comparison),
-    /// `--coverage` reports unattributed gaps; otherwise ranks fuzz artifacts
+    /// `--coverage` reports unattributed gaps; otherwise ranks phase spans
     Hotspots(RunsHotspotsArgs),
     /// Total CPU, instance count and p50/p95 wall time and CPU per step or
     /// phase name, from usage recorded on durable runs
@@ -295,7 +293,7 @@ pub enum RunsOutput {
     ArtifactPostprocess(artifact_postprocess::ArtifactPostprocessCommandOutput),
     Findings(RunsFindingsOutput),
     BenchCompare(BenchCompareOutput),
-    FuzzCompare(FuzzCompareOutput),
+    WorkloadCompare(crate::commands::workload::WorkloadCompareOutput),
     Hotspots(RunsHotspotsOutput),
     Profile(super::profile::RunsProfileOutput),
     Friction(serde_json::Value),
@@ -522,8 +520,6 @@ pub struct RunsArtifactsOutput {
     pub preview_entrypoints: Vec<ArtifactPreviewEntrypoint>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub matrix_summary: Option<MatrixArtifactSummary>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub fuzz_result_envelopes: Vec<FuzzResultEnvelopeArtifactInspection>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub next_commands: Vec<RunsArtifactCommandHint>,
     /// Present only when `--pull` was requested. Summarizes the best-effort

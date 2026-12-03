@@ -406,17 +406,20 @@ pub fn admit_recovery_execution_step(
         let recipe = super::load_recipe(&report.cook_id)?;
         super::reconcile_recipe_attempt_for_continuation(&recipe, &report.run_id)?;
     }
+    // A step whose job already finished no longer holds the run, even while
+    // its terminal delivery is still pending.
+    let finished = open_recovery_step(&store, &store.read_record(&report.run_id)?)?
+        .filter(|step| step.finished)
+        .map(|step| step.intent_id);
     let mut failure = None;
     store.mutate_record(&report.run_id, |record| {
         let result = (|| -> Result<Value> {
-            if let Some(previous) = current_execution_intent(&store, record)? {
-                if matches!(previous.mode, ExecutionStepMode::Recovery { .. })
-                    && record.metadata["recovery_step_terminal"]["intent_id"] != previous.intent_id
-                {
+            if let Some(step) = open_recovery_step(&store, record)? {
+                if finished.as_deref() != Some(step.intent_id.as_str()) {
                     return Ok(step_in_flight_receipt(
                         &report.run_id,
-                        &previous.intent_id,
-                        recovery_step_owner(record).map(|job| job.job_id.as_str()),
+                        &step.intent_id,
+                        step.job_id.as_deref(),
                     ));
                 }
             }
@@ -472,24 +475,41 @@ pub fn recovery_step_in_flight(run_id: &str) -> Result<Option<Value>> {
         Ok(record) => record,
         Err(_) => return Ok(None),
     };
-    let Some(intent) = current_execution_intent(&store, &record)? else {
+    Ok(open_recovery_step(&store, &record)?
+        .filter(|step| !step.finished)
+        .map(|step| step_in_flight_receipt(run_id, &step.intent_id, step.job_id.as_deref())))
+}
+
+/// The run's current recovery step until its terminal is delivered.
+struct OpenRecoveryStep {
+    intent_id: String,
+    job_id: Option<String>,
+    /// The bound job already finished; only its delivery is outstanding.
+    finished: bool,
+}
+
+/// Opened without the lifecycle lock: a finished job's liveness comes from
+/// the daemon ledger and cannot change back.
+fn open_recovery_step(
+    store: &AgentTaskLifecycleStore,
+    record: &AgentTaskRunRecord,
+) -> Result<Option<OpenRecoveryStep>> {
+    let Some(intent) = current_execution_intent(store, record)? else {
         return Ok(None);
     };
-    if !matches!(intent.mode, ExecutionStepMode::Recovery { .. }) {
+    if !matches!(intent.mode, ExecutionStepMode::Recovery { .. })
+        || record.metadata["recovery_step_terminal"]["intent_id"] == intent.intent_id
+    {
         return Ok(None);
     }
-    if record.metadata["recovery_step_terminal"]["intent_id"] == intent.intent_id {
-        return Ok(None);
-    }
-    let owner = recovery_step_owner(&record);
-    if owner.map(|job| job.controller_liveness()).transpose()? == Some(OwnerLiveness::Dead) {
-        return Ok(None);
-    }
-    Ok(Some(step_in_flight_receipt(
-        run_id,
-        &intent.intent_id,
-        owner.map(|job| job.job_id.as_str()),
-    )))
+    let owner = recovery_step_owner(record);
+    Ok(Some(OpenRecoveryStep {
+        intent_id: intent.intent_id,
+        job_id: owner.map(|job| job.job_id.clone()),
+        finished: owner.is_some_and(|job| {
+            job.ledger_liveness(store.observation_db_path()) == OwnerLiveness::Dead
+        }),
+    }))
 }
 
 /// The `step_in_flight` refusal: the live step, how to watch it, and the
@@ -876,8 +896,8 @@ pub(super) fn consume_execution_terminal_in_store(
             // whose exit status could not be observed. Parsed command failures
             // above remain authoritative.
             delivery.error.clone().filter(|error| {
-                error["data"]["step_outcome"] != "exit_status_unknown"
-                    && error["details"]["step_outcome"] != "exit_status_unknown"
+                error["data"]["step_outcome"] != step_job::STEP_OUTCOME_SIGNALED
+                    && error["details"]["step_outcome"] != step_job::STEP_OUTCOME_SIGNALED
             })
         });
     let reason = diagnostic
@@ -950,8 +970,8 @@ pub(super) fn consume_execution_terminal_in_store(
                 && (delivery.child.is_some()
                     || delivery.outcome == StepTerminalOutcome::Exited
                     || delivery.error.as_ref().is_some_and(|error| {
-                        error["data"]["step_outcome"] == "exit_status_unknown"
-                            || error["details"]["step_outcome"] == "exit_status_unknown"
+                        error["data"]["step_outcome"] == step_job::STEP_OUTCOME_SIGNALED
+                            || error["details"]["step_outcome"] == step_job::STEP_OUTCOME_SIGNALED
                     }))));
     let mut interrupted_attempt = None;
     let committed = store.transition_when(subject, |stored, write| {

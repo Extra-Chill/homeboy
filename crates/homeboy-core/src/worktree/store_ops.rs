@@ -813,7 +813,10 @@ fn create_with_store_unlocked(
         let record = existing.ok_or_else(|| {
             Error::validation_invalid_argument(
                 "branch",
-                "Task worktree path exists without a matching active Homeboy record",
+                format!(
+                    "Task worktree path {} exists without a matching active Homeboy record",
+                    worktree_path.display()
+                ),
                 Some(worktree_path.display().to_string()),
                 Some(vec![
                     "Inspect the existing checkout and adopt or remove it explicitly.".to_string(),

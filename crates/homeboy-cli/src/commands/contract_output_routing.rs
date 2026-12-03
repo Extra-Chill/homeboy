@@ -138,10 +138,6 @@ impl Commands {
                 let descriptor = args.output_descriptor(output_file_mode);
                 CommandRoute::json(Commands::Bench(args), descriptor)
             }
-            Commands::Fuzz(args) => {
-                let descriptor = args.output_descriptor(output_file_mode);
-                CommandRoute::json(Commands::Fuzz(args), descriptor)
-            }
             Commands::Workload(args) => {
                 let descriptor = args.output_descriptor(output_file_mode);
                 CommandRoute::json(Commands::Workload(args), descriptor)

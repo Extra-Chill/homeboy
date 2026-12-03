@@ -2159,6 +2159,26 @@ mod failed_gate_workspace_tests {
         assert!(report.failure_evidence.is_none());
         assert_eq!(report.lab_receipt.as_ref().unwrap()["executed"], false);
 
+        let validation =
+            Error::invalid_argument("gate.environment", "runner refused the environment")
+                .with_retryable(false);
+        let mut validation = validation;
+        validation.details["stage"] = serde_json::json!("terminal_projection");
+        validation.message = format!(
+            "Lab gate transport did not produce verified passing evidence: {}",
+            validation.message
+        );
+        let error = gate_dispatch_outcome(
+            Err(validation),
+            1,
+            vec!["true".into()],
+            AgentTaskGateVisibility::Visible,
+            AgentTaskGateRevealPolicy::FullEvidence,
+        )
+        .expect_err("a terminal validation refusal must fail promotion rather than re-gate");
+        assert_eq!(error.code.as_str(), "validation.invalid_argument");
+        assert!(error.message.contains("runner refused the environment"));
+
         let identity = Error::invalid_argument(
             "gate.candidate",
             "controller candidate changed during Lab gate execution",
@@ -2426,6 +2446,7 @@ fn run_promotion_gates_inner(
                             .as_ref()
                             .map(|hydration| hydration.environment())
                             .unwrap_or_default(),
+                        ..Default::default()
                     };
                     // Detached gate workspaces have no submodules until initialized
                     // (#15355). Recorded with the setup evidence; a failure here does not
@@ -2749,7 +2770,10 @@ pub(crate) fn gate_error_did_not_execute(error: &Error) -> bool {
         .details
         .get("gate_disposition")
         .and_then(serde_json::Value::as_str);
-    if disposition == Some("cancelled") || promotion_cancellation()() {
+    if disposition == Some("cancelled")
+        || promotion_cancellation()()
+        || crate::agent_task_gate::placement::is_terminal_gate_validation_error(error)
+    {
         return false;
     }
     error.code == homeboy_core::ErrorCode::RunnerLabTransportFailure

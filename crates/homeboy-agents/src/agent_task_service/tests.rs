@@ -555,8 +555,8 @@ fn execution_step_unknown_exit_preserves_missing_publication_context() {
         delivery.outcome = homeboy_core::daemon::step_job::StepTerminalOutcome::Failed;
         delivery.exit_code = None;
         delivery.error = Some(serde_json::json!({
-            "message": "step child exit status is unknown; refusing to report success",
-            "data": {"step_outcome": "exit_status_unknown"}
+            "message": "step child was killed by signal 9",
+            "data": {"step_outcome": "terminated_by_signal"}
         }));
         consume_execution_terminal_in_store(&store, &delivery).unwrap();
         let record = store.read_record("signal-exit").unwrap();
@@ -1370,8 +1370,8 @@ fn published_interrupted_delivery(
     let mut delivery = terminal_delivery(&current_intent(store, parent));
     delivery.outcome = homeboy_core::daemon::step_job::StepTerminalOutcome::Failed;
     delivery.error = Some(serde_json::json!({
-        "message": "step child exit status is unknown",
-        "details": {"step_outcome": "exit_status_unknown"}
+        "message": "step child was killed before it recorded an exit status",
+        "details": {"step_outcome": "terminated_by_signal"}
     }));
     delivery
 }
@@ -3213,6 +3213,44 @@ fn cancelled_workflow_cook_step_cancels_the_attempt_its_cook_redirected_to() {
                 .state(),
             RunExecutionState::Cancelled
         );
+    });
+}
+
+#[test]
+fn workflow_cook_step_refused_before_its_cook_record_acknowledges_its_exit() {
+    with_isolated_home(|home| {
+        use homeboy_core::daemon::step_job::StepJobDriver;
+        use homeboy_core::test_support::ControllerJobHarness;
+        super::cook_step::register_cook_step_hooks();
+        // The child is refused at admission and never writes its Cook record.
+        let key = "wf-refused/cook/1/item-0/1";
+        let request = homeboy_core::daemon::step_job::StepJobRequest::new(
+            key,
+            "/bin/sh",
+            vec!["-c".to_string(), "exit 2".to_string()],
+            home.path().display().to_string(),
+            Default::default(),
+            super::cook_step::COOK_STEP_TERMINAL_CONSUMER,
+        )
+        .with_linked_durable_run_id("wf-refused-cook-i1-n0-a1");
+        let harness = ControllerJobHarness::durable_queued(
+            std::sync::Arc::new(StepJobDriver),
+            serde_json::to_value(request).unwrap(),
+            &home.path().join("refused-jobs.sqlite"),
+            "refused-lease",
+        )
+        .unwrap();
+        harness.start_via_controller_boundary().unwrap();
+        harness.wait_until_terminal().unwrap();
+        harness.store().deliver_pending_step_terminals().unwrap();
+        assert!(harness
+            .store()
+            .pending_step_terminal_deliveries()
+            .unwrap()
+            .is_empty());
+        assert!(!test_lifecycle_store()
+            .record_exists("wf-refused-cook-i1-n0-a1")
+            .unwrap());
     });
 }
 

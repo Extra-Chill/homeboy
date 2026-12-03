@@ -67,6 +67,13 @@ pub(crate) fn prepare_cook_request(
     // Queued Lab admission also prepares here, before it persists a replay.
     let mut gates: homeboy::agents::agent_task_gate::VerifyGateOptions = args.gates.clone().into();
     args.repro.apply_to(&mut gates);
+    // Preview and queued admission both prepare against the captured placement,
+    // before provisioning a destination or starting a provider attempt.
+    let cook_uses_lab =
+        homeboy::core::parsed_command_preflight::captured_result().is_some_and(|result| {
+            result.placement.selected == homeboy_lab_contract::EffectiveExecutionPlacement::Lab
+        });
+    gates.validate_gate_environment_placement(cook_uses_lab)?;
     gates.select_extension_inputs()?;
     args.gates.gate_extension_inputs = gates.gate_environment.extension_inputs;
     repository

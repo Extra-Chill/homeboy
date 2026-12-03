@@ -321,7 +321,7 @@ pub(crate) struct LabDispatchExecutionContext<'a> {
     pub(crate) runner_status: &'a RunnerStatusReport,
     pub(crate) source_path: std::path::PathBuf,
     pub(crate) remote_cwd: String,
-    pub(crate) review_subdirectory: Option<std::path::PathBuf>,
+    pub(crate) command_cwd: String,
     pub(crate) command: Vec<String>,
     pub(crate) remote_command: Vec<String>,
     pub(crate) accepted_extension_settings: Vec<String>,
@@ -383,10 +383,7 @@ fn lab_runner_exec_options(
     RunnerExecOptions {
         execution_context:
             homeboy_core::runner_job_execution_context::RunnerJobExecutionContext::local(executable),
-        cwd: Some(workspace_command_cwd(
-            &context.remote_cwd,
-            context.review_subdirectory.as_deref(),
-        )),
+        cwd: Some(context.command_cwd.clone()),
         project_id: None,
         allow_diagnostic_ssh: false,
         diagnostic_ssh_timeout: None,
@@ -2239,6 +2236,7 @@ pub(crate) fn run_lab_offload_inner(
     )?;
     merge_managed_service_secret_env(&mut secret_env_handoff, request.durable_agent_task_plan);
     lab_metadata["secret_env_handoff"] = secret_env_handoff.diagnostics.clone();
+    let command_cwd = workspace_command_cwd(&remote_cwd, review_subdirectory.as_deref());
     let mut lab_runner_workload = build_lab_runner_workload_for_dispatched_command(
         LabRunnerWorkloadBuildInput {
             plan: &plan,
@@ -2250,7 +2248,7 @@ pub(crate) fn run_lab_offload_inner(
             runner_mode: status_tunnel_mode(&runner_status).metadata_value(),
             assignment_source: selection.source.metadata_value(),
             status: "offloaded",
-            remote_workspace: Some(&remote_cwd),
+            remote_workspace: Some(&command_cwd),
             fallback_reason: None,
             workspace_mapping_ref: path_materialization_plan.mapping_ref(),
             proof_id: lab_metadata
@@ -2414,7 +2412,7 @@ pub(crate) fn run_lab_offload_inner(
         runner_status: &runner_status,
         source_path,
         remote_cwd,
-        review_subdirectory,
+        command_cwd,
         command,
         remote_command,
         accepted_extension_settings,
@@ -2650,7 +2648,7 @@ pub(crate) fn ensure_lab_offload_streams_not_truncated(
     if !capture.stdout.truncated && !capture.stderr.truncated {
         return Ok(());
     }
-    if structured_output_available || has_recoverable_fuzz_result_artifact(exec_output) {
+    if structured_output_available || has_recoverable_workload_result_artifact(exec_output) {
         return Ok(());
     }
 
@@ -2668,46 +2666,43 @@ pub(crate) fn ensure_lab_offload_streams_not_truncated(
     Err(error)
 }
 
-fn has_recoverable_fuzz_result_artifact(
+fn has_recoverable_workload_result_artifact(
     exec_output: &super::super::super::RunnerExecOutput,
 ) -> bool {
     exec_output
         .artifacts
         .iter()
-        .any(job_artifact_is_fuzz_result)
+        .any(job_artifact_is_workload_result)
         || exec_output.runner_result.as_ref().is_some_and(|result| {
             result
                 .artifact_refs
                 .iter()
-                .any(runner_artifact_is_fuzz_result)
+                .any(runner_artifact_is_workload_result)
         })
 }
 
-fn job_artifact_is_fuzz_result(artifact: &homeboy_core::api_jobs::JobArtifactMetadata) -> bool {
+fn job_artifact_is_workload_result(artifact: &homeboy_core::api_jobs::JobArtifactMetadata) -> bool {
     artifact
         .name
         .as_deref()
-        .is_some_and(artifact_name_or_kind_is_fuzz_result)
+        .is_some_and(artifact_name_or_kind_is_workload_result)
         || artifact
             .metadata
             .as_ref()
             .and_then(|metadata| metadata.get("kind"))
             .and_then(serde_json::Value::as_str)
-            .is_some_and(artifact_name_or_kind_is_fuzz_result)
+            .is_some_and(artifact_name_or_kind_is_workload_result)
 }
 
-fn runner_artifact_is_fuzz_result(artifact: &crate::RunnerArtifactRef) -> bool {
+fn runner_artifact_is_workload_result(artifact: &crate::RunnerArtifactRef) -> bool {
     artifact
         .name
         .as_deref()
-        .is_some_and(artifact_name_or_kind_is_fuzz_result)
+        .is_some_and(artifact_name_or_kind_is_workload_result)
 }
 
-fn artifact_name_or_kind_is_fuzz_result(value: &str) -> bool {
-    matches!(
-        value,
-        "fuzz_results" | "fuzz_result_envelope" | "result_envelope"
-    )
+fn artifact_name_or_kind_is_workload_result(value: &str) -> bool {
+    value == homeboy_core::extension::workload::WORKLOAD_RESULT_ARTIFACT_KIND
 }
 
 #[cfg(test)]
@@ -2906,7 +2901,7 @@ mod tests {
             runner_status: &runner_status,
             source_path: std::path::PathBuf::from("/controller/app"),
             remote_cwd: "/runner/app".to_string(),
-            review_subdirectory: None,
+            command_cwd: "/runner/app".to_string(),
             command: vec!["/runner/admitted-homeboy".to_string(), "bench".to_string()],
             remote_command: Vec::new(),
             accepted_extension_settings: Vec::new(),

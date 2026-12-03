@@ -391,31 +391,7 @@ The manifest is intentionally product-agnostic. Product-specific target
 selection, fixture content, and assertions belong in caller-owned manifests or
 runtime inputs, not in the shared contract.
 
-Homeboy-level fuzz execution requests are composed by core `homeboy fuzz plan`,
-not by this extension. Use the core planner in workflows before handing the
-selected request to a runner:
-
-```bash
-homeboy fuzz plan my-wordpress-component \
-  --workload generic-rest-fuzz \
-  --run-id generic-rest-fuzz-20260702 \
-  --gate-profile evidence \
-  --case-budget 25 \
-  --output artifacts/fuzz/request.json
-```
-
-The WordPress extension boundary is the data contract: fuzz manifests, surface
-discovery, WordPress fuzz plans, runtime capabilities, the Codebox-owned
-`wp-codebox/fuzz-suite/v1` payload, and the product-agnostic campaign
-orchestrator API. The extension does not assemble `homeboy fuzz ...` shell
-commands for workflow callers.
-
-For WP Codebox-backed fuzz runs, `extensions.wordpress.wp_codebox_source_root`
-overrides the layout inferred from the component's runtime path and checkout
-root. Set it to a generated plugin mirror to mount that build instead of the
-source checkout. If the plugin is nested inside the mirror, set
-`wp_codebox_source_subpath` relative to the configured root. Without an explicit
-root, the runner continues to infer the source layout from component metadata.
+Run extension-declared fuzz workloads with `homeboy workload run --kind fuzz`. WordPress and WP Codebox own the suite inputs and runtime behavior.
 
 ### Surface discovery and fuzz schemas
 
@@ -1026,7 +1002,7 @@ export default async function () {
 ## WordPress Layout-Sweep Fuzz Workloads
 
 `wordpress/lib/wordpress-layout-sweep-workload.js` runs the Codebox
-`wordpress.layout-sweep` command as a `homeboy fuzz` workload kind, following
+`wordpress.layout-sweep` command as a `homeboy workload --kind fuzz` workload kind, following
 the same shape as the visual parity workload above: a declaration builds a
 request, a run adapter is the only place that invokes Codebox, and a result
 mapper normalizes the response into `homeboy/fuzz-finding/v1` entries. It
@@ -1041,7 +1017,7 @@ the `HOMEBOY_FUZZ_WORKLOAD_PATH` declaration's `schema` is
 `homeboy/wordpress-layout-sweep-workload/v1`: it builds the recipe, runs it
 through the same Codebox client path every other workload uses, reads
 `files/browser/layout-sweep/summary.json`, and persists the mapped campaign
-through the runner's existing results and artifact writers. `homeboy fuzz
+through the runner's existing results and artifact writers. `homeboy workload run --kind fuzz
 <component>` runs a declared layout-sweep workload the same way it runs any
 other declared workload.
 
@@ -1105,12 +1081,12 @@ const result = await runWordPressLayoutSweepWorkload({
 // result.observations: report-only drag perf observations; they never gate findings.
 ```
 
-To run a declaration through `homeboy fuzz`, wrap it in a core
+To run a declaration as a workload of kind `fuzz`, wrap it in a core
 `homeboy/fuzz-workload/v1` envelope. The envelope carries the Homeboy
 identity and safety class, and the declaration rides at
 `workload.definition`, like other WordPress workloads. Declare the file in a
 rig's `fuzz_workloads.wordpress` list and run
-`homeboy fuzz run <component> --rig <rig> --workload <id>`.
+`homeboy workload run --kind fuzz <component> --rig <rig> --workload <id>`.
 
 ```json
 {
@@ -1151,10 +1127,10 @@ const prCampaign = buildLayoutSweepFuzzCampaign({ id: 'canvas-grid-pr', declarat
 `homeboy/fuzz-campaign/v1` envelope so two campaigns from the same workload —
 a trunk envelope and a PR envelope — are directly comparable. Each finding's
 `fingerprint` is derived only from its `kind` + `container` + `item` identity,
-not from its evidence, so `homeboy fuzz compare` classifies findings as new,
+not from its evidence, so `homeboy workload compare --kind fuzz` classifies findings as new,
 resolved, or unchanged even when the width range, worst magnitude, or count
 of an unchanged finding shifts between runs. Regression comparison is
-`homeboy fuzz compare`'s job, not this module's; this module's only
+`homeboy workload compare --kind fuzz`'s job, not this module's; this module's only
 responsibility toward that comparison is handing it a stable `fingerprint`.
 
 ## Block Theme Quality Probe

@@ -51,16 +51,6 @@ such as `evidence-manifest` — can be checked before they are attached:
 homeboy extension contract validate homeboy/evidence-manifest/v1 --file manifest.json
 ```
 
-Fuzz evidence crosses the same boundary. A rig or runner can check its
-completeness verdict, and a consumer can check a reviewer proof, before either
-is attached or published:
-
-```sh
-homeboy extension contract show fuzz-evidence-contract
-homeboy extension contract validate homeboy/fuzz-evidence-contract/v1 --file evidence.json
-homeboy extension contract validate homeboy/fuzz-proof/v1 --file proof.json
-```
-
 ## Export
 
 ```sh

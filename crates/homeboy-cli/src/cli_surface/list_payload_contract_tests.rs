@@ -47,10 +47,6 @@ const EXEMPT_LIST_COMMANDS: &[(&str, &str)] = &[
         "action-tagged daemon job projection; follow-up candidate",
     ),
     (
-        "fuzz list",
-        "per-component workload discovery report with diagnostics",
-    ),
-    (
         "project components list",
         "nested sub-resource under data.components, shared with set/attach",
     ),

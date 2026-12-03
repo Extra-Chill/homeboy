@@ -6030,7 +6030,6 @@ printf '{"total":%s,"passed":%s,"failed":%s,"skipped":%s}\n' "$total" "$passed" 
             build: Vec::new(),
             bench: Vec::new(),
             bench_compare: Vec::new(),
-            fuzz: Vec::new(),
             trace: Vec::new(),
             deps: Vec::new(),
         });

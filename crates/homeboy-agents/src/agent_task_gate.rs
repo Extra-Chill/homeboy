@@ -472,6 +472,17 @@ pub struct AgentTaskGateExtensionInput {
     /// a prior candidate gate. Baselines must not compare different inputs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<String>,
+    /// Package-relative inventory supplied by the controller for sealed Lab inputs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed_manifest: Option<BTreeMap<PathBuf, GateExtensionPackageEntry>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GateExtensionPackageEntry {
+    Directory,
+    File(String),
+    Symlink(String),
 }
 
 /// An explicit environment mapping for a package resource. `source` reads a
@@ -602,6 +613,36 @@ impl VerifyGateOptions {
         Ok(())
     }
 
+    /// Check Lab isolation for placement-following gates and explicit Lab gates.
+    pub fn validate_gate_environment_placement(&self, cook_uses_lab: bool) -> Result<()> {
+        let validation = placement::validate_lab_gate_environment(&self.gate_environment);
+        if validation.is_err()
+            && (cook_uses_lab
+                || preflight::gate_preflight_placements(self)?
+                    .iter()
+                    .any(Option::is_some))
+        {
+            return validation;
+        }
+        Ok(())
+    }
+
+    /// Read-only compatibility admission shared by Cook preview and execution.
+    /// This does not stage resources or run a readiness job.
+    pub fn preflight_gate_environment_features(&self) -> Result<()> {
+        let features = placement::required_environment_features(&self.gate_environment)?;
+        if features.is_empty() {
+            return Ok(());
+        }
+        for runner in preflight::gate_preflight_placements(self)?
+            .into_iter()
+            .flatten()
+        {
+            placement::preflight_environment_features(&runner, &features)?;
+        }
+        Ok(())
+    }
+
     /// The repository directories these gates operate in, for scoping a
     /// materialized workspace's dependency installs to what the gates need.
     /// `None` (keep every install) without declared command gates, with a
@@ -637,7 +678,7 @@ impl VerifyGateOptions {
 
     /// Check that the declared self-review reviewer runs at the gates'
     /// placement (#19613). Part of [`Self::preflight`]; Cook preview runs it
-    /// alone because it defers the rest of gate preflight to submission.
+    /// separately from its read-only gate environment compatibility check.
     pub fn preflight_self_review(&self, workspace: &Path) -> Result<()> {
         let Some(policy) = &self.self_review else {
             return Ok(());
@@ -1292,6 +1333,7 @@ impl AgentTaskGateEnvironment {
                     id: input.id.clone(),
                     source: input.source.clone(),
                     identity: Some(input.identity.clone()),
+                    sealed_manifest: None,
                 })
                 .collect(),
             extension_sources: Vec::new(),

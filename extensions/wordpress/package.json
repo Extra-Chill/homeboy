@@ -161,7 +161,6 @@
     "test:homeboy-public-contract-evidence-adapter": "node tests/homeboy-public-contract-evidence-adapter-smoke.js",
     "test:woocommerce-public-contract-discovery": "node tests/woocommerce-public-contract-discovery-smoke.js",
     "test:wordpress-fuzz-plan-from-surfaces": "node tests/wordpress-fuzz-plan-from-surfaces-smoke.js",
-    "test:core-fuzz-plan-boundary": "node tests/core-fuzz-plan-boundary-smoke.js",
     "test:wordpress-fuzz-campaign": "node tests/wordpress-fuzz-campaign-smoke.js",
     "test:wordpress-fuzz-campaign-orchestrator": "node tests/wordpress-fuzz-campaign-orchestrator-smoke.js",
     "test:wordpress-dependency-materialization-recipes": "node tests/wordpress-dependency-materialization-recipes-smoke.js",

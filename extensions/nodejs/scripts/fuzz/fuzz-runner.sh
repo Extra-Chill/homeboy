@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Node.js fuzz runner for `homeboy fuzz`.
+# Node.js fuzz runner for `homeboy workload run --kind fuzz`.
 #
 # Execution order:
 #   1. HOMEBOY_NODE_FUZZ_COMMAND full command override.

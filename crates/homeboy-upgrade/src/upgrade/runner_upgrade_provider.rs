@@ -52,6 +52,11 @@ pub trait RunnerUpgradeProvider: Send + Sync {
         promotion_lease: Option<&homeboy_core::runtime_promotion::RuntimePromotionLease>,
     ) -> Result<(Vec<RunnerUpgradeEntry>, Vec<RunnerUpgradeEntry>)>;
 
+    /// Configured candidates for advisory checks, not implicit mutation targets.
+    fn configured_runner_ids(&self) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+
     /// Read-only `upgrade --check` view of the selected runners: each one's
     /// selected binary version and runner-service binary versions against
     /// `target_version`. Must not mutate runner state.
@@ -110,6 +115,13 @@ homeboy_engine_primitives::provider_registry! {
     /// Run `f` against the registered provider, or the no-op provider if none is
     /// registered.
     with: pub(crate) fn with_runner_upgrade,
+}
+
+#[cfg(test)]
+pub(super) fn replace_test_runner_upgrade_provider(
+    provider: Option<Box<dyn RunnerUpgradeProvider>>,
+) -> Option<Box<dyn RunnerUpgradeProvider>> {
+    std::mem::replace(&mut *provider_slot().lock().unwrap(), provider)
 }
 
 /// Where configured-runner convergence currently is, sampled by the upgrade

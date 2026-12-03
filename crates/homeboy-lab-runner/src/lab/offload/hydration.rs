@@ -1763,6 +1763,23 @@ mod tests {
             .expect("stage review workspace");
             assert_eq!(Path::new(&stage.synced.local_path), root);
             let scoped_path = stage.review_subdirectory.as_deref();
+            let skipped = hydrate_for_lab_workspace_exec_internal(
+                true,
+                runner_id,
+                &stage.synced.local_path,
+                &stage.remote_cwd,
+                stage.plan.clone(),
+                None,
+                None,
+                scoped_path,
+            )
+            .expect("skip review dependency hydration");
+            assert!(matches!(
+                skipped.record,
+                LabWorkspaceHydrationRecord::NotApplied { reason: "opt_out" }
+            ));
+            let cwd = workspace_command_cwd(&stage.remote_cwd, scoped_path);
+            assert!(!Path::new(&cwd).join("vendor").exists());
             let hydration = hydrate_for_lab_workspace_exec_internal(
                 false,
                 runner_id,
@@ -1778,7 +1795,6 @@ mod tests {
                 panic!("expected hydration");
             };
             assert_eq!(output.steps.len(), 1);
-            let cwd = workspace_command_cwd(&stage.remote_cwd, scoped_path);
             assert_eq!(output.steps[0].package_root.as_deref(), Some(cwd.as_str()));
             let (output, code) = crate::exec(
                 runner_id,

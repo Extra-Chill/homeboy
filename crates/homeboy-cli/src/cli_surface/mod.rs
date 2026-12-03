@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use crate::commands::{
-    agent_task, bench, cleanup, component, config, daemon, deploy, extension, fuzz, git, harvest,
+    agent_task, bench, cleanup, component, config, daemon, deploy, extension, git, harvest,
     project, release, review, rig, runner, runs, scratch, self_cmd, server, ssh, trace, upgrade,
     workflow, workload, worktree,
 };
@@ -105,7 +105,7 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub allow_dirty_lab_workspace: bool,
 
-    /// Skip dependency hydration for Lab offloads and Cook attempt setup and promotion gates.
+    /// Skip dependency hydration for review, Lab offloads, and Cook setup and promotion gates.
     /// When set, Homeboy does not run detected provider installs (e.g.
     /// `composer install`, `npm ci`) during workspace dependency setup.
     #[arg(long, global = true)]
@@ -193,8 +193,6 @@ pub enum Commands {
     Server(server::ServerArgs),
     /// Run performance benchmarks for a component
     Bench(bench::BenchArgs),
-    /// Run generic fuzz workloads for a component
-    Fuzz(fuzz::FuzzArgs),
     /// Capture black-box behavioral traces for a component
     #[command(
         after_help = "Command-shaped trace modes:\n  homeboy trace list --profiles\n  homeboy trace <component> list\n  homeboy trace compare before.json after.json\n  homeboy trace compare <component> <scenario> --baseline-target <target> --candidate <target>\n  homeboy trace matrix <component> <scenario> --axis name=value1,value2\n  homeboy trace compare-variant --rig <rig-id> --scenario <scenario>\n  homeboy trace compare-bundle --component <component> --scenario <scenario>\n  homeboy trace overlay-locks --stale"
@@ -677,7 +675,7 @@ mod surface {
             .collect()
     }
 
-    fn runtime_extension_doc_commands() -> BTreeSet<String> {
+    pub(super) fn runtime_extension_doc_commands() -> BTreeSet<String> {
         crate::command_contract::runtime_extension_command_doc_slugs()
             .map(str::to_string)
             .collect()
@@ -728,6 +726,9 @@ mod surface {
 pub(crate) use surface::*;
 
 #[cfg(test)]
+mod doc_commands_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -735,7 +736,7 @@ mod tests {
     /// root, not this crate's manifest dir. After homeboy-cli was extracted into
     /// `crates/homeboy-cli`, `CARGO_MANIFEST_DIR` points at the crate, so these
     /// surface tests must climb back to the workspace root.
-    fn workspace_root() -> std::path::PathBuf {
+    pub(super) fn workspace_root() -> std::path::PathBuf {
         std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("..")
             .join("..")

@@ -79,10 +79,17 @@ uses the sources recorded in the Cook recipe. If the extension is not installed
 on the controller, install it or supply an explicit `--gate-extension-input`;
 an explicit input for the same ID takes precedence. Extension inputs preserve
 relative symlinks that resolve within their input tree. Preview and execution
-both reject absolute, unresolved, and escaping links.
+both reject absolute, unresolved, and escaping links. For Lab gates, Cook and
+`cook --preview` also require the selected runner to advertise
+`extension_inputs.relative_symlinks` before provider work. If it does not, the
+error names the runner and the runner-only upgrade command.
 
 `--gate-input-source` records provenance for already-snapshotted verification
 programs. Neither flag supplies a shared gate/provider file.
+
+Lab gates always use private HOME and XDG directories. Preview and admission
+reject `--isolate-gate-home false` or `--isolate-gate-xdg false` for Lab gates
+before starting a provider attempt.
 
 With `--isolate-gate-home` or `--isolate-gate-xdg`, Homeboy puts the isolated
 roots under the gate's temporary directory and sets `TMPDIR`, `TMP`, and `TEMP`
@@ -1382,8 +1389,8 @@ homeboy agent-task review "$run_id" \
 - `logs`: scheduler events from queued or completed lifecycle state.
 - `artifacts`: artifacts and evidence refs from the completed aggregate.
 - `aggregate_review`: apply/retry/issue-report/review candidate reconciliation.
-- `promotion_candidates`: generated `homeboy agent-task promote <run-id>` command
-  arrays for apply candidates, completed with `--to-worktree` when supplied.
+- `promotion_candidates`: candidate metadata for applying verified output to a
+  destination worktree.
 - `transport.chat_state_required: false`, making Homeboy the source of truth.
 
 This is the terminal/daemon-owned review surface for fleet cooking. A chat UI

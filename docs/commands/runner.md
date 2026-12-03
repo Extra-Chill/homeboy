@@ -114,7 +114,7 @@ homeboy runner connect <runner-id>
 
 After this, `<runner-id>` is both the server ID and the runner ID.
 
-Commands that are both resource-policy hot and portable for Lab offload (full `lint`, `test`, `bench run`, `fuzz run`, and `trace`) auto-select a default runner when `--runner` is omitted. Selection is conservative:
+Commands that are both resource-policy hot and portable for Lab offload (full `lint`, `test`, `bench run`, `workload run`, and `trace`) auto-select a default runner when `--runner` is omitted. Selection is conservative:
 
 - `--runner <id>` always wins.
 - `--require-environment platform=windows,arch=x86_64,execution_kind=vm` filters placement by the runner's observed environment. Fields may be omitted; supplied fields match exactly (including `os_version`). Execution kinds never substitute for one another: a VM cannot satisfy `physical_device`. An unsatisfied requirement returns `runner.environment_mismatch` with the requested environment and each candidate's offer; missing observations cannot match. The selected remote invocation consumes this flag at the controller, so older runners do not need to parse it.
@@ -130,7 +130,7 @@ Commands that are both resource-policy hot and portable for Lab offload (full `l
 On controllers that should not run heavy workloads, configure the denied command classes in global config:
 
 ```sh
-homeboy config set /lab/local_execution '{"denied":["lint","test","bench","fuzz","trace"]}'
+homeboy config set /lab/local_execution '{"denied":["lint","test","bench","workload","trace"]}'
 ```
 
 A denied portable command requires an eligible Lab runner regardless of controller load. Its build, dependency setup, and gate steps run with it on Lab. If no runner is available, the command fails before local execution and points to `homeboy runner doctor <runner> --repair` and `homeboy runner connect <runner>`. `--placement lab-or-local` does not bypass the denial; use `--placement local` only when local execution is intentional.
@@ -182,7 +182,7 @@ Lab offload support is intentionally command-specific:
 | `agent-task auth status` | No | Yes | Runner-resident auth diagnostics. |
 | `bench run` / default bench run | Yes | Yes | Safe single-workspace replay; local baseline/ratchet writes are treated as mutation flags. |
 | `build` | No | No | Local quality gate; extension-owned build commands are not represented in the portable Lab contract yet. |
-| `fuzz run` / default fuzz run | Yes | Yes | Safe single-workspace replay with fuzz-specific case/result artifacts. |
+| `workload run` | Yes | Yes | Extension-declared workload with generic result and case artifacts. |
 | `lint` full workspace | Yes | Yes | Safe single-workspace replay; `--fix` is treated as a mutation flag. |
 | `lint --changed-since` / `lint --changed-only` | No | No | Runs locally for now because changed-file scopes are not represented in the Lab portability contract yet. The Lab plan records the skipped local-only decision. |
 | `review` | Yes | Yes | Scoped lint/test umbrella using the same portable quality gates. |

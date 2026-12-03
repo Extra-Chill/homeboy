@@ -129,6 +129,7 @@ pub(super) fn snapshot_content_controlled(
                 local_path,
                 &effective_excludes,
                 WORKSPACE_CONTENT_DEFAULT_PERMISSION_POLICY,
+                false,
                 control,
             )?;
             let stats = walk.stats;
@@ -192,8 +193,22 @@ pub(super) fn workspace_content_manifest_and_hash_unspanned(
     policy: &str,
     control: &WorkspaceControl,
 ) -> Result<(WorkspaceContentManifest, String)> {
-    let walk = workspace_content_walk_controlled(path, excludes, policy, control)?;
+    let walk = workspace_content_walk_controlled(path, excludes, policy, false, control)?;
     Ok((walk.manifest, walk.content_identity))
+}
+
+pub(super) fn exact_snapshot_content(
+    path: &Path,
+    control: &WorkspaceControl,
+) -> Result<(SnapshotStats, WorkspaceContentManifest, String)> {
+    let walk = workspace_content_walk_controlled(
+        path,
+        &[],
+        WORKSPACE_CONTENT_DEFAULT_PERMISSION_POLICY,
+        true,
+        control,
+    )?;
+    Ok((walk.stats, walk.manifest, walk.content_identity))
 }
 
 struct WorkspaceContentWalk {
@@ -206,6 +221,7 @@ fn workspace_content_walk_controlled(
     path: &Path,
     excludes: &[String],
     policy: &str,
+    exact: bool,
     control: &WorkspaceControl,
 ) -> Result<WorkspaceContentWalk> {
     control.checkpoint()?;
@@ -225,9 +241,11 @@ fn workspace_content_walk_controlled(
         entries: Vec::new(),
     };
     let mut stats = SnapshotStats { files: 0, bytes: 0 };
-    let membership = SnapshotMembership::new(&root, excludes, &[])?;
+    let membership = (!exact)
+        .then(|| SnapshotMembership::new(&root, excludes, &[]))
+        .transpose()?;
     ContentHashTraversal {
-        membership: &membership,
+        membership: membership.as_ref(),
         hasher: &mut hasher,
         stats: &mut stats,
         executable_capability,
@@ -236,6 +254,9 @@ fn workspace_content_walk_controlled(
     }
     .collect(&root, Path::new(""), &mut vec![root.clone()])?;
     for entry in &mut manifest.entries {
+        if exact && entry.kind == "symlink" {
+            continue;
+        }
         let source = root.join(&entry.path);
         #[cfg(unix)]
         {
@@ -259,8 +280,11 @@ fn workspace_content_walk_controlled(
             };
             if entry.kind == "symlink"
                 || source.canonicalize().is_ok_and(|p| {
-                    p.strip_prefix(&root)
-                        .is_ok_and(|rel| membership.includes(rel))
+                    p.strip_prefix(&root).is_ok_and(|rel| {
+                        membership
+                            .as_ref()
+                            .is_none_or(|membership| membership.includes(rel))
+                    })
                 })
             {
                 entry.symlink_target = Some(target.to_string_lossy().into_owned());
@@ -328,7 +352,7 @@ fn hash_file_entry_header(
 }
 
 struct ContentHashTraversal<'a> {
-    membership: &'a SnapshotMembership<'a>,
+    membership: Option<&'a SnapshotMembership<'a>>,
     hasher: &'a mut Sha256,
     stats: &'a mut SnapshotStats,
     executable_capability: ExecutableCapability,
@@ -373,8 +397,16 @@ impl ContentHashTraversal<'_> {
             self.control.checkpoint()?;
             let entry_path = entry.path();
             let relative_path = logical.join(entry.file_name());
-            let relative = relative_path.to_string_lossy().replace('\\', "/");
-            if !self.membership.includes(&relative_path) {
+            let exact = self.membership.is_none();
+            let relative = if exact {
+                exact_manifest_text(&relative_path)?.to_owned()
+            } else {
+                relative_path.to_string_lossy().replace('\\', "/")
+            };
+            if self
+                .membership
+                .is_some_and(|membership| !membership.includes(&relative_path))
+            {
                 continue;
             }
             #[cfg(test)]
@@ -395,9 +427,9 @@ impl ContentHashTraversal<'_> {
             // `blogs.dir -> /nfs`) is a valid Git workspace shape: bind its target
             // text deterministically instead of refusing the whole hash. (#8374)
             let resolved = if link_metadata.file_type().is_symlink() {
-                match entry_path.canonicalize() {
-                    Ok(resolved) => resolved,
-                    Err(_) => {
+                match (!exact).then(|| entry_path.canonicalize().ok()).flatten() {
+                    Some(resolved) => resolved,
+                    None => {
                         let target = match fs::read_link(&entry_path) {
                             Ok(target) => target,
                             Err(err) if is_vanished_entry(&err) => continue,
@@ -408,7 +440,11 @@ impl ContentHashTraversal<'_> {
                                 ));
                             }
                         };
-                        let target = target.to_string_lossy().replace('\\', "/");
+                        let target = if exact {
+                            exact_manifest_text(&target)?.to_owned()
+                        } else {
+                            target.to_string_lossy().replace('\\', "/")
+                        };
                         hash_symlink_entry(self.hasher, &relative, &target);
                         record_workspace_content_manifest_entry(
                             &mut self.manifest,
@@ -421,6 +457,15 @@ impl ContentHashTraversal<'_> {
                             Some(target.len() as u64),
                             None,
                         );
+                        if exact {
+                            if let Some(entry) = self
+                                .manifest
+                                .as_mut()
+                                .and_then(|manifest| manifest.entries.last_mut())
+                            {
+                                entry.symlink_target = Some(target);
+                            }
+                        }
                         continue;
                     }
                 }
@@ -508,6 +553,15 @@ impl ContentHashTraversal<'_> {
         }
         Ok(())
     }
+}
+
+fn exact_manifest_text(path: &Path) -> Result<&str> {
+    path.to_str().ok_or_else(|| {
+        Error::invalid_argument(
+            "workspace",
+            format!("exact snapshot path is not UTF-8: {}", path.display()),
+        )
+    })
 }
 
 /// An entry listed by `read_dir` that is gone by the time it is stat'd, read,

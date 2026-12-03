@@ -263,7 +263,6 @@ pub(crate) fn runner_artifacts(runner_id: &str, args: &RunsArtifactsArgs) -> Cmd
             directory_publication,
             preview_entrypoints: Vec::new(),
             matrix_summary: None,
-            fuzz_result_envelopes: Vec::new(),
             pull: None,
         }),
         0,

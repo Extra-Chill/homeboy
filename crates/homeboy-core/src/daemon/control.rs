@@ -1212,8 +1212,12 @@ fn spawn_and_wait_for_lease_attempt(
     })?;
     // Recheck at the actual spawn boundary, including startup retries.
     super::service_manager::refuse_managed_spawn()?;
-    let mut command = daemon_command(exe);
+    let user_manager = user_manager_runtime_dir();
+    let mut command = daemon_command(exe, user_manager.is_some());
     configure_daemon_environment(&mut command, std::env::vars_os());
+    if let Some(runtime_dir) = &user_manager {
+        command.env("XDG_RUNTIME_DIR", runtime_dir);
+    }
     // The spawned process is the daemon itself: its PID is the lease PID. The
     // startup token in argv is the portable, exact ownership proof used when a
     // platform cannot inspect a process environment.
@@ -1358,8 +1362,8 @@ impl DaemonLog {
 /// give its jobs kernel-enforced cgroups. With a systemd user manager it starts
 /// in its own delegated scope instead; `--scope` execs the daemon in place, so
 /// the spawned PID stays the lease PID (#18449).
-fn daemon_command(exe: PathBuf) -> Command {
-    if keeps_test_process_group() || !systemd_user_manager_reachable() {
+fn daemon_command(exe: PathBuf, user_manager: bool) -> Command {
+    if keeps_test_process_group() || !user_manager {
         return Command::new(exe);
     }
     let mut command = Command::new("systemd-run");
@@ -1374,13 +1378,32 @@ fn keeps_test_process_group() -> bool {
     cfg!(debug_assertions) && std::env::var_os(TEST_KEEP_DAEMON_IN_PROCESS_GROUP_ENV).is_some()
 }
 
-fn systemd_user_manager_reachable() -> bool {
-    cfg!(target_os = "linux")
-        && std::env::var_os("XDG_RUNTIME_DIR")
-            .is_some_and(|dir| Path::new(&dir).join("systemd/private").exists())
-        && std::env::var_os("PATH").is_some_and(|path| {
+/// The runtime directory of this user's systemd manager, when one is
+/// reachable. Callers with a scrubbed environment (a workflow step that admits
+/// only `HOME` and `PATH`, cron) have no `XDG_RUNTIME_DIR`, yet the manager is
+/// still at its fixed per-user path; without this fallback their daemon would
+/// start inside the caller's own cgroup and die with it.
+fn user_manager_runtime_dir() -> Option<PathBuf> {
+    if !cfg!(target_os = "linux")
+        || !std::env::var_os("PATH").is_some_and(|path| {
             std::env::split_paths(&path).any(|dir| dir.join("systemd-run").is_file())
         })
+    {
+        return None;
+    }
+    // SAFETY: getuid cannot fail.
+    let per_user = PathBuf::from(format!("/run/user/{}", unsafe { libc::getuid() }));
+    reachable_user_manager(
+        std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+        per_user,
+    )
+}
+
+fn reachable_user_manager(inherited: Option<PathBuf>, per_user: PathBuf) -> Option<PathBuf> {
+    inherited
+        .into_iter()
+        .chain([per_user])
+        .find(|dir| dir.join("systemd/private").exists())
 }
 
 fn detach_from_launcher_session(command: &mut Command) {
@@ -1531,6 +1554,34 @@ fn default_artifact_output_path(artifact_id: &str) -> PathBuf {
 #[cfg(test)]
 mod termination_tests {
     use super::*;
+
+    /// A launcher whose environment lost `XDG_RUNTIME_DIR` still starts its
+    /// daemon under the user manager, so the daemon outlives the launcher's
+    /// cgroup (a workflow step's cgroup is stopped when the step ends).
+    #[test]
+    fn user_manager_is_found_without_an_inherited_runtime_dir() {
+        let manager = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(manager.path().join("systemd")).unwrap();
+        std::fs::write(manager.path().join("systemd/private"), "").unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let manager = manager.path().to_path_buf();
+        for (inherited, per_user, expected) in [
+            (None, manager.clone(), Some(manager.clone())),
+            (
+                Some(elsewhere.path().into()),
+                manager.clone(),
+                Some(manager.clone()),
+            ),
+            (
+                Some(manager.clone()),
+                elsewhere.path().into(),
+                Some(manager.clone()),
+            ),
+            (None, elsewhere.path().into(), None),
+        ] {
+            assert_eq!(reachable_user_manager(inherited, per_user), expected);
+        }
+    }
 
     #[test]
     fn starting_owner_is_polled_until_its_lease_is_ready() {

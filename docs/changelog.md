@@ -4,6 +4,52 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.521.1] - 2026-12-03
+
+### Fixed
+- validate Lab gate environment at admission and stop on runner validation errors
+
+## [0.521.0] - 2026-12-03
+
+### Changed
+- make fuzz an extension-declared workload
+
+## [0.520.3] - 2026-12-03
+
+### Changed
+- Release the Cook driver before joining its base-gate observation
+
+### Fixed
+- report bytes reclaimed by resource lifecycle deletions
+
+## [0.520.2] - 2026-12-03
+
+### Fixed
+- ship sealed gate extension packages without snapshot excludes
+- let recover replace a recovery step whose job already finished
+
+## [0.520.1] - 2026-12-03
+
+### Fixed
+- scope test dependency hydration to the selected package
+- reclaim orphaned Cook baselines in unattended retention
+- acknowledge a workflow Cook step refused before its Cook record existed
+
+## [0.520.0] - 2026-12-03
+
+### Added
+- split dependency hydration into cache-wait and install phases
+
+### Fixed
+- start auto-launched daemons under the user manager even without XDG_RUNTIME_DIR
+
+## [0.519.18] - 2026-12-03
+
+### Fixed
+- record how a killed step child ended instead of 'exit status unknown'
+- reject gate-environment feature skew at admission and converge lagging runners
+- name the orphaned task worktree path in the admission error
+
 ## [0.519.17] - 2026-12-03
 
 ### Changed

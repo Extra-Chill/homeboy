@@ -377,6 +377,7 @@ fn sync_commit(runner: &str, repo: &Path, sha: &str) -> Result<(String, &'static
                 Vec::new()
             },
             snapshot_includes: Vec::new(),
+            exact_snapshot: false,
             allow_dirty_lab_workspace: false,
             validation_dependency_ids: None,
             run_isolation_token: None,

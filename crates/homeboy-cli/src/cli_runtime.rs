@@ -581,7 +581,7 @@ mod release_deadline_tests {
 }
 
 /// Only portable workload contracts are covered, not read-only subcommands
-/// (bench history, fuzz doctor) or runner-side invocations of those workloads.
+/// (bench history) or runner-side invocations of those workloads.
 fn lab_local_execution_denial(cli: &Cli) -> Option<&'static str> {
     use crate::core::resource_policy_context as context;
     if crate::core::lab_routing::is_lab_offload_subprocess()
@@ -1561,20 +1561,6 @@ impl CliRuntime {
         if let Commands::Workflow(args) = &mut cli.command {
             args.absorb_wait(wait);
             args.absorb_placement(cli.placement);
-        }
-        if let Commands::Fuzz(args) = &mut cli.command {
-            match args.absorb_planning_runner(cli.runner.take()) {
-                Ok(runner) => cli.runner = runner,
-                Err(err) => {
-                    output_runtime::emit_json_result_for_identity(
-                        Err(err),
-                        output_file.as_deref(),
-                        2,
-                        &command_identity,
-                    );
-                    return std::process::ExitCode::from(2);
-                }
-            }
         }
 
         if matches!(&cli.command, Commands::Runs(args) if args.is_bundle_export()) {

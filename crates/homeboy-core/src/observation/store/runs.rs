@@ -3197,7 +3197,7 @@ mod tests {
                 .restart_run_with_id(
                     crate::observation::NewRunRecordBuilder::new("fuzz")
                         .component_id("component-a")
-                        .command("homeboy fuzz run component-a --run-id stable")
+                        .command("homeboy workload run --kind fuzz component-a --run-id stable")
                         .metadata(serde_json::json!({ "attempt": 1 }))
                         .build(),
                     "stable".to_string(),
@@ -3226,7 +3226,9 @@ mod tests {
                 .restart_run_with_id(
                     crate::observation::NewRunRecordBuilder::new("fuzz")
                         .component_id("component-a")
-                        .command("homeboy fuzz run component-a --run-id stable --seed 2")
+                        .command(
+                            "homeboy workload run --kind fuzz component-a --run-id stable --seed 2",
+                        )
                         .metadata(serde_json::json!({ "attempt": 2 }))
                         .build(),
                     "stable".to_string(),
