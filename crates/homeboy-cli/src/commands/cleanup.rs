@@ -140,7 +140,8 @@ struct AutomaticRetentionControllerOutput {
 /// the scan limit; the newest release of every repository is structurally
 /// unreachable; and everything it can remove is a local copy of bytes already
 /// published to an immutable GitHub Release tag.
-const AUTOMATIC_RETENTION_CATEGORIES: [CleanupCategoryArg; 10] = [
+const AUTOMATIC_RETENTION_CATEGORIES: [CleanupCategoryArg; 11] = [
+    CleanupCategoryArg::CookBaselines,
     CleanupCategoryArg::TerminalRuns,
     CleanupCategoryArg::PersistedRunArtifacts,
     CleanupCategoryArg::OrphanedArtifactBytes,
@@ -173,11 +174,7 @@ const AUTOMATIC_RETENTION_CATEGORIES: [CleanupCategoryArg; 10] = [
     dead_code,
     reason = "Partition table asserted by every_cleanup_category_is_either_swept_unattended_or_held_out_with_a_reason."
 )]
-const AUTOMATIC_RETENTION_OUT_OF_SCOPE: [(CleanupCategoryArg, &str); 6] = [
-    (
-        CleanupCategoryArg::CookBaselines,
-        "manual cursor only; baseline Git safety probes and removal can consume a full category turn",
-    ),
+const AUTOMATIC_RETENTION_OUT_OF_SCOPE: [(CleanupCategoryArg, &str); 5] = [
     (
         CleanupCategoryArg::RunnerDownloads,
         "may hold inputs a running job still needs",
@@ -6595,7 +6592,7 @@ mod tests {
             (CleanupCategoryArg::RunnerBinaryCaches, true),
             (CleanupCategoryArg::LeakedTestHomes, true),
             (CleanupCategoryArg::ReleaseArtifacts, true),
-            (CleanupCategoryArg::CookBaselines, false),
+            (CleanupCategoryArg::CookBaselines, true),
             (CleanupCategoryArg::RunnerDownloads, false),
             (CleanupCategoryArg::TaskWorktrees, false),
             (CleanupCategoryArg::SharedCargoTargets, false),
