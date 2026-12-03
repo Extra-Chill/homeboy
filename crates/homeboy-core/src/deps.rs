@@ -1391,7 +1391,7 @@ pub fn update_value(
 /// [`provider::resolve_dependency_providers`] based on the manifest and lock
 /// files present in the workspace and the component/extension manifest — not
 /// by shell literals in the calling environment. CI (or any caller) runs
-/// `homeboy component setup` or `homeboy deps install` and lets core own the
+/// `homeboy component setup` or `homeboy component deps install` and lets core own the
 /// policy.
 pub fn install(
     component_id: Option<&str>,
@@ -1566,7 +1566,7 @@ pub enum DependencyInstallInvocation {
 /// each would run, without executing any of them.
 ///
 /// Reuses [`provider::resolve_dependency_providers_optional_with_control`] (the detection
-/// behind `homeboy deps install`) so a manifest detected by an existing provider
+/// behind `homeboy component deps install`) so a manifest detected by an existing provider
 /// surfaces its install command here. A linked extension set that does not
 /// provide dependency support is equivalent to no provider for this optional
 /// planning surface; invalid explicit capability ownership still fails.

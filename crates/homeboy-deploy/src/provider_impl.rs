@@ -12,36 +12,19 @@
 //! all of core's status mechanics are unchanged.
 
 use homeboy_core::release_state::{
-    ChangelogSnapshotData, ComponentDeployStatus, ComponentVersionSnapshot,
-    FinalizedReleaseSnapshot, ReleaseState, ReleaseStateBuckets, ReleaseStateStatus,
+    ChangelogSnapshotData, ComponentVersionSnapshot, FinalizedReleaseSnapshot, ReleaseState,
+    ReleaseStateBuckets, ReleaseStateStatus,
 };
 
-use crate::DeployConfig;
 use homeboy_core::component::Component;
 use homeboy_core::release_provider::{
     register_release_provider, ChangelogInfoData, ReleaseProvider, ReleaseStateEntry,
 };
-use homeboy_core::Result;
 use homeboy_version::{changelog, version};
 
 struct CoreReleaseProvider;
 
 impl ReleaseProvider for CoreReleaseProvider {
-    fn deploy_component_statuses(&self, project_id: &str) -> Result<Vec<ComponentDeployStatus>> {
-        let config = DeployConfig::check_all_no_pull_head();
-        let result = crate::run(project_id, &config)?;
-        Ok(result
-            .results
-            .into_iter()
-            .map(|r| ComponentDeployStatus {
-                id: r.id,
-                component_status: r.component_status,
-                local_version: r.local_version,
-                remote_version: r.remote_version,
-            })
-            .collect())
-    }
-
     fn calculate_release_state(&self, component: &Component) -> Option<ReleaseState> {
         crate::calculate_release_state(component)
     }

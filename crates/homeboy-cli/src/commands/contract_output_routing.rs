@@ -8,7 +8,7 @@
 use crate::cli_surface::Commands;
 use crate::command_contract::CommandSpec;
 use crate::commands::raw_output::RawHandler;
-use crate::commands::{adapter, component, review, runner, self_cmd, ssh, trace};
+use crate::commands::{component, review, runner, self_cmd, ssh, trace};
 
 use crate::command_contract::{
     CommandDescriptor, CommandJsonFamily, CommandOutputContractKind, CommandOutputDescriptor,
@@ -72,10 +72,6 @@ impl Commands {
             }
         };
 
-        if let Some(descriptor) = adapter::output_descriptor(&self, output_file_mode) {
-            return CommandRoute::json(self, descriptor);
-        }
-
         let raw = |handler| CommandRoute::raw(handler, output_file_mode);
         let quality_json = |command| {
             CommandRoute::json(
@@ -96,9 +92,7 @@ impl Commands {
                 ),
             },
             Commands::Ssh(args) if ssh::is_raw_command(&args) => raw(RawHandler::Ssh(args)),
-            Commands::Ssh(args) if args.subcommand.is_none() && args.command.is_empty() => {
-                raw(RawHandler::SshInteractive(args))
-            }
+            Commands::Ssh(args) if args.command.is_empty() => raw(RawHandler::SshInteractive(args)),
             Commands::SelfCmd(args) => match self_cmd::into_docs_markdown(args) {
                 Ok(docs) => raw(RawHandler::SelfDocs(docs)),
                 Err(args) => CommandRoute::json(
@@ -159,9 +153,6 @@ impl Commands {
                     spec.output_descriptor(output_file_mode),
                 ),
             },
-            Commands::Contract(_) => {
-                unreachable!("adapter-backed command descriptor returned before legacy routing")
-            }
             command => {
                 let descriptor = spec.output_descriptor(output_file_mode);
                 CommandRoute::json(command, descriptor)

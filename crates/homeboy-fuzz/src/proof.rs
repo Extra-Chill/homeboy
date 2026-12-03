@@ -861,7 +861,7 @@ mod tests {
             .contains("0bb440eddd8ebe53c15fe826a30c5ec13b2f58b0"));
         assert!(proof.markdown.len() < 4_000);
 
-        // `homeboy contract validate` decodes emitted proofs, so the wire form round-trips.
+        // `homeboy extension contract validate` decodes emitted proofs, so the wire form round-trips.
         let encoded = serde_json::to_string(&proof).expect("encode");
         let decoded: FuzzProof = serde_json::from_str(&encoded).expect("decode");
         assert_eq!(decoded, proof);

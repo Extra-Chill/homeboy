@@ -68,7 +68,6 @@ func testCurrentCLICommandSurface(testDir: String) throws {
     let requiredShapes = [
         "HomeboyCommandRegistry.arguments(\"review lint\", appending: [componentId])",
         "HomeboyCommandRegistry.arguments(\"review test\", appending: [componentId])",
-        "\"refactor rename\"",
     ]
 
     for shape in requiredShapes {

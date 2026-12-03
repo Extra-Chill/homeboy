@@ -1,4 +1,4 @@
-use super::{run, DeployArgs};
+use super::{run_deploy as run, DeployArgs};
 use crate::cli_surface::{Cli, Commands};
 use clap::Parser;
 use std::collections::BTreeMap;
@@ -86,6 +86,7 @@ fn release_set_check_is_rejected_before_ref_resolution_or_materialization() {
 
 fn deploy_args(mut customize: impl FnMut(&mut DeployArgs)) -> DeployArgs {
     let mut args = DeployArgs {
+        command: None,
         target_id: None,
         component_ids: Vec::new(),
         project: None,

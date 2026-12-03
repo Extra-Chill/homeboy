@@ -8,7 +8,7 @@
 //! (#7366).
 //!
 //! Hydration closes that gap by reusing the existing dependency-provider
-//! detection in `core::deps` (the machinery behind `homeboy deps install`) to
+//! detection in `core::deps` (the machinery behind `homeboy component deps install`) to
 //! detect the provider on the controller-side source path — whose
 //! manifest/lockfile files travel in the snapshot — and running that provider's
 //! install command in the materialized

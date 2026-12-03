@@ -644,7 +644,7 @@ The classified verdict is persisted on the run as `metadata.evidence_contract`
 
 A gate that did not hold is **not** an evidence-contract violation. Producers
 can check a candidate contract before attaching it with
-`homeboy contract validate homeboy/fuzz-evidence-contract/v1 --file <path>`.
+`homeboy extension contract validate homeboy/fuzz-evidence-contract/v1 --file <path>`.
 
 Fuzz producers persist this current structured contract as the evidence authority.
 The schema is required on the contract and each violation, `complete` must agree

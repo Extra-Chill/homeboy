@@ -1,11 +1,11 @@
-# `homeboy deps`
+# `homeboy component deps`
 
 Manage component dependencies.
 
 ## Synopsis
 
 ```sh
-homeboy deps <COMMAND>
+homeboy component deps <COMMAND>
 ```
 
 ## Subcommands
@@ -47,13 +47,13 @@ Components can declare deterministic downstream propagation edges in `homeboy.js
 When `update` is omitted, Homeboy uses:
 
 ```sh
-homeboy deps update <package> --path <downstream path>
+homeboy component deps update <package> --path <downstream path>
 ```
 
 Pass `--to <constraint>` to `stack apply` when the default provider-backed update should set a new manifest constraint:
 
 ```sh
-homeboy deps stack apply extrachill-components --to ^0.5.2
+homeboy component deps stack apply extrachill-components --to ^0.5.2
 ```
 
 Custom `dependency_stack[].update` commands are executed as declared; include any constraint handling directly in the custom command when overriding the default provider-backed update.
@@ -79,7 +79,7 @@ upstream's newest release without the upstream being registered locally:
 }
 ```
 
-`homeboy deps stack outdated` runs from the downstream checkout and reports
+`homeboy component deps stack outdated` runs from the downstream checkout and reports
 each edge where this component is the `downstream` as `current`, `behind`, or
 `unresolvable`. An edge that cannot be checked never reads as current. The
 exit status gates on the result: `0` when every edge is current, `1` when at
@@ -146,7 +146,7 @@ default boundary rules. Unknown values are config errors. npm ignores
 
 ### Rolling edges forward (`stack refresh`)
 
-`homeboy deps stack refresh` is the verb a scheduled CI job calls from the
+`homeboy component deps stack refresh` is the verb a scheduled CI job calls from the
 downstream checkout (or with `--path`). It runs the same evaluation as
 `stack outdated`, then applies each `behind` edge through the edge's existing
 update path — the same step `stack apply` runs: the edge's `update` command if
@@ -178,7 +178,7 @@ update, `2` when at least one edge was unresolvable and none failed.
 
 ## Provider Boundary
 
-`homeboy deps` is provider-backed. Core resolves dependency providers from the
+`homeboy component deps` is provider-backed. Core resolves dependency providers from the
 component/workspace, then calls a generic adapter contract for status, package
 matching, updates, and installs. Composer, npm/pnpm, component scripts, and
 extension-backed providers are implementation details behind that boundary.
@@ -229,7 +229,7 @@ the `homeboy-extension/dependency-adapter-manifest/v1` schema), then installed
 dependency adapters, then the component's `scripts.deps`, then extension deps
 providers.
 
-Callers should use `homeboy deps status`, `homeboy deps install`, `homeboy deps
+Callers should use `homeboy component deps status`, `homeboy component deps install`, `homeboy component deps
 update`, or `homeboy component setup` instead of scripting package-manager
 literals directly. New ecosystems should add or move provider adapters without
 changing dependency command orchestration.

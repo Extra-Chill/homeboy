@@ -1,11 +1,11 @@
-# `homeboy contract`
+# `homeboy extension contract`
 
 Inspect and export Homeboy-owned generic contract metadata.
 
 ## Synopsis
 
 ```sh
-homeboy contract <COMMAND>
+homeboy extension contract <COMMAND>
 ```
 
 ## Subcommands
@@ -22,8 +22,8 @@ homeboy contract <COMMAND>
 ## Constants
 
 ```sh
-homeboy contract constants artifact-manifest
-homeboy contract constants all
+homeboy extension contract constants artifact-manifest
+homeboy extension contract constants all
 ```
 
 `constants` returns the standard Homeboy JSON envelope. The payload exposes stable
@@ -36,9 +36,9 @@ Accepted contract IDs include `all`, `artifact-manifest`, `loop`,
 ## Registry
 
 ```sh
-homeboy contract list
-homeboy contract show secret-env-plan
-homeboy contract show evidence-manifest
+homeboy extension contract list
+homeboy extension contract show secret-env-plan
+homeboy extension contract show evidence-manifest
 ```
 
 The registry is the central source for contract names, schema IDs, titles,
@@ -48,7 +48,7 @@ Inbound contracts — ones a producer outside this repository attaches to a run,
 such as `evidence-manifest` — can be checked before they are attached:
 
 ```sh
-homeboy contract validate homeboy/evidence-manifest/v1 --file manifest.json
+homeboy extension contract validate homeboy/evidence-manifest/v1 --file manifest.json
 ```
 
 Fuzz evidence crosses the same boundary. A rig or runner can check its
@@ -56,15 +56,15 @@ completeness verdict, and a consumer can check a reviewer proof, before either
 is attached or published:
 
 ```sh
-homeboy contract show fuzz-evidence-contract
-homeboy contract validate homeboy/fuzz-evidence-contract/v1 --file evidence.json
-homeboy contract validate homeboy/fuzz-proof/v1 --file proof.json
+homeboy extension contract show fuzz-evidence-contract
+homeboy extension contract validate homeboy/fuzz-evidence-contract/v1 --file evidence.json
+homeboy extension contract validate homeboy/fuzz-proof/v1 --file proof.json
 ```
 
 ## Export
 
 ```sh
-homeboy contract export --dir ./contracts
+homeboy extension contract export --dir ./contracts
 ```
 
 Writes contract registry, public output variants, and schema catalog JSON files
@@ -73,7 +73,7 @@ for cross-language contract tests and automation.
 ## Manifest
 
 ```sh
-homeboy contract manifest
+homeboy extension contract manifest
 ```
 
 Prints the recursive command safety, docs, output, and Lab metadata manifest in
@@ -83,7 +83,7 @@ need command safety metadata.
 ## Validate
 
 ```sh
-homeboy contract validate homeboy/secret-env-plan/v1 --file ./secret-env-plan.json
+homeboy extension contract validate homeboy/secret-env-plan/v1 --file ./secret-env-plan.json
 ```
 
 Use `validate` to check a JSON file against one of the registered generic
@@ -93,8 +93,8 @@ result.
 ## Normalize
 
 ```sh
-homeboy contract normalize artifact-ref --input '"https://example.com/artifact.json"'
-homeboy contract normalize run-lifecycle-status --input '{"status":"timed_out"}'
+homeboy extension contract normalize artifact-ref --input '"https://example.com/artifact.json"'
+homeboy extension contract normalize run-lifecycle-status --input '{"status":"timed_out"}'
 ```
 
 Use `normalize` when automation needs to validate contract values and receive a
@@ -103,7 +103,7 @@ canonical classification in the standard JSON envelope.
 ## Materialize
 
 ```sh
-homeboy contract materialize secret-env-plan --input '{
+homeboy extension contract materialize secret-env-plan --input '{
   "secret_env_names": ["DIRECT_SECRET"],
   "public_env": { "PUBLIC_FLAG": "1" },
   "source_env_map": { "TARGET_SECRET": ["PRIMARY_TARGET_SECRET", "FALLBACK_TARGET_SECRET"] },

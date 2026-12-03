@@ -7,7 +7,26 @@ use std::time::{Duration, Instant};
 
 use clap::Args;
 
-use crate::commands::utils::args::ScopeArgs;
+#[derive(Args, Default)]
+pub struct ProjectStatusScope {
+    #[arg(long, value_name = "ID", conflicts_with_all = ["rig", "workspace", "target"])]
+    pub project: Option<String>,
+    #[arg(long, value_name = "ID", conflicts_with_all = ["workspace", "target"])]
+    pub rig: Option<String>,
+    #[arg(long, conflicts_with = "target")]
+    pub workspace: bool,
+}
+
+impl ProjectStatusScope {
+    pub(super) fn selection(&self) -> Option<homeboy::core::scope::Scope> {
+        use homeboy::core::scope::Scope;
+        self.project
+            .clone()
+            .map(Scope::Project)
+            .or_else(|| self.rig.clone().map(Scope::Rig))
+            .or_else(|| self.workspace.then_some(Scope::Workspace))
+    }
+}
 
 #[cfg_attr(test, derive(Default))]
 #[derive(Args)]
@@ -16,12 +35,12 @@ pub struct StatusArgs {
     #[arg(value_name = "PROJECT")]
     pub target: Option<String>,
 
-    // Entity selection. `--path` is the pre-existing "inspect this checkout
-    // instead of the registered component path" override and keeps composing
-    // with the positional target; the registry selectors resolve through the
-    // shared scope resolver.
     #[command(flatten)]
-    pub scope: ScopeArgs,
+    pub scope: ProjectStatusScope,
+
+    /// Show live server health without inspecting component versions
+    #[arg(long, requires = "target", conflicts_with_all = ["full", "all", "global", "uncommitted", "needs_release", "ready", "docs_only", "outdated", "refresh", "unreleased"])]
+    pub health_only: bool,
 
     /// Show the full workspace/context report (the old init behavior)
     #[arg(long)]
@@ -120,9 +139,9 @@ pub struct UnreleasedMerge {
 /// tag that *could* be deployed"), NOT whether the deploy target is actually
 /// behind. Acting on it blindly re-deploys components that may already be live.
 /// For a target-accurate diff (installed version vs latest release tag) run
-/// `homeboy status <project>`, which reports `current` / `outdated` per
+/// `homeboy project status <project>`, which reports `current` / `outdated` per
 /// component. See issue #4588.
-pub(super) const READY_TO_DEPLOY_NOTE: &str = "ready_to_deploy is git-state-only (components with a clean release tag that *could* be deployed); it does NOT mean the deploy target is behind. Run `homeboy status <project>` for a target-accurate diff (installed version vs latest release tag).";
+pub(super) const READY_TO_DEPLOY_NOTE: &str = "ready_to_deploy is git-state-only (components with a clean release tag that *could* be deployed); it does NOT mean the deploy target is behind. Run `homeboy project status <project>` for a target-accurate diff (installed version vs latest release tag).";
 
 /// Clarifying note emitted alongside `unreleased_merges`.
 ///
@@ -130,8 +149,8 @@ pub(super) const READY_TO_DEPLOY_NOTE: &str = "ready_to_deploy is git-state-only
 /// commits past the latest release tag — i.e. work that is merged but not in any
 /// release, so the code does NOT exist on prod. This is the merged→released axis
 /// of the merged→released→deployed chain; for the released→deployed axis
-/// (installed version vs latest tag) run `homeboy status <project>`. See #4996.
-pub(super) const UNRELEASED_MERGES_NOTE: &str = "unreleased_merges flags components with commits merged to origin/<default-branch> that are past the latest release tag (merged but NOT released — the code is not on prod yet). A merged PR here is NOT 'shipped'. Cut a release, then run `homeboy status <project>` to confirm installed-vs-tag (released-but-not-deployed).";
+/// (installed version vs latest tag) run `homeboy project status <project>`. See #4996.
+pub(super) const UNRELEASED_MERGES_NOTE: &str = "unreleased_merges flags components with commits merged to origin/<default-branch> that are past the latest release tag (merged but NOT released — the code is not on prod yet). A merged PR here is NOT 'shipped'. Cut a release, then run `homeboy project status <project>` to confirm installed-vs-tag (released-but-not-deployed).";
 
 #[derive(Debug, Serialize)]
 pub struct StatusOutput {
@@ -146,7 +165,7 @@ pub struct StatusOutput {
     ///
     /// IMPORTANT: this is git/workspace state only. It means "has a release tag
     /// that *could* be deployed", NOT "the deployed target is behind the latest
-    /// release". For a target-accurate deploy diff, use `homeboy status
+    /// release". For a target-accurate deploy diff, use `homeboy project status
     /// <project>` (compares installed-on-target versions against release tags).
     /// See `ready_to_deploy_note` and issue #4588.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -231,7 +250,7 @@ pub(super) struct StatusProbeRequest {
     pub argv: Vec<String>,
 }
 
-/// Inventory-free status returned by bare `homeboy status`. It deliberately
+/// Inventory-free status returned by bare `homeboy project status`. It deliberately
 /// does not classify the CWD, because doing so requires Git or registry I/O.
 #[derive(Debug, Serialize)]
 pub struct CompactStatusOutput {
@@ -479,7 +498,7 @@ impl StatusBudget {
 }
 
 /// Emits a bounded, single-line progress indicator for the slow per-component
-/// git-inspection phase of `homeboy status`, so an operator sees what it is
+/// git-inspection phase of `homeboy project status`, so an operator sees what it is
 /// working on instead of a silent hang (#7378). Only writes to an interactive
 /// stderr (a TTY), so JSON/piped output stays clean; the final line is cleared
 /// on drop.
@@ -557,6 +576,7 @@ fn is_zero(value: &usize) -> bool {
 }
 
 pub enum StatusResult {
+    Health(serde_json::Value),
     Summary(StatusOutput),
     Compact(CompactStatusOutput),
     UnregisteredContext(UnregisteredContextStatusOutput),
@@ -582,7 +602,9 @@ impl serde::Serialize for StatusResult {
             StatusResult::Global(output) => output.serialize(serializer),
             StatusResult::Full(output) => output.serialize(serializer),
             StatusResult::Dashboard(output) => output.serialize(serializer),
-            StatusResult::Isolated(output) => output.serialize(serializer),
+            StatusResult::Health(output) | StatusResult::Isolated(output) => {
+                output.serialize(serializer)
+            }
             StatusResult::ProbeFallback(output) => output.serialize(serializer),
         }
     }

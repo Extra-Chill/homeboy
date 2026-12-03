@@ -2413,7 +2413,7 @@ fn acquire_controller_selection_guard(
         operation_name,
         "active controller",
         homeboy_core::runtime_promotion::RuntimePromotionOwnerStatus {
-            status_command: format!("homeboy upgrade status {operation_id}"),
+            status_command: format!("homeboy self status {operation_id}"),
             operation_id,
         },
         CONTROLLER_UPGRADE_PROMOTION_WAIT_TIMEOUT,
@@ -2436,7 +2436,7 @@ fn acquire_controller_selection_guard_fast(
         operation_name,
         "active controller",
         homeboy_core::runtime_promotion::RuntimePromotionOwnerStatus {
-            status_command: format!("homeboy upgrade status {operation_id}"),
+            status_command: format!("homeboy self status {operation_id}"),
             operation_id,
         },
     )?;
@@ -2488,7 +2488,7 @@ fn acquire_controller_upgrade_lease(
     operation_name: &str,
 ) -> Result<homeboy_core::runtime_promotion::RuntimePromotionLease> {
     let lease = if let Some(operation_id) = operation.id().map(str::to_string) {
-        let status_command = format!("homeboy upgrade status {operation_id}");
+        let status_command = format!("homeboy self status {operation_id}");
         homeboy_core::runtime_promotion::acquire_waiting_for_target_with_status(
             operation_name,
             "active controller",
@@ -3301,7 +3301,7 @@ mod runner_source_upgrade_tests {
                     "active controller",
                     homeboy_core::runtime_promotion::RuntimePromotionOwnerStatus {
                         operation_id: operation_id.clone(),
-                        status_command: format!("homeboy upgrade status {operation_id}"),
+                        status_command: format!("homeboy self status {operation_id}"),
                     },
                 )
                 .expect("protect final identity");
@@ -3321,7 +3321,7 @@ mod runner_source_upgrade_tests {
                         "active controller",
                         homeboy_core::runtime_promotion::RuntimePromotionOwnerStatus {
                             operation_id: "contender".to_string(),
-                            status_command: "homeboy upgrade status contender".to_string(),
+                            status_command: "homeboy self status contender".to_string(),
                         },
                         std::time::Duration::from_secs(2),
                         |event| {
@@ -3383,7 +3383,7 @@ mod runner_source_upgrade_tests {
                         "active controller",
                         homeboy_core::runtime_promotion::RuntimePromotionOwnerStatus {
                             operation_id: "restart-contender".to_string(),
-                            status_command: "homeboy upgrade status restart-contender".to_string(),
+                            status_command: "homeboy self status restart-contender".to_string(),
                         },
                         std::time::Duration::from_secs(2),
                         |event| {
@@ -3453,7 +3453,7 @@ mod runner_source_upgrade_tests {
                     "active controller",
                     homeboy_core::runtime_promotion::RuntimePromotionOwnerStatus {
                         operation_id: "selection-owner".to_string(),
-                        status_command: "homeboy upgrade status selection-owner".to_string(),
+                        status_command: "homeboy self status selection-owner".to_string(),
                     },
                 )
                 .expect("acquire blocking selection");
@@ -3492,7 +3492,7 @@ mod runner_source_upgrade_tests {
                     "active controller",
                     homeboy_core::runtime_promotion::RuntimePromotionOwnerStatus {
                         operation_id: operation_id.clone(),
-                        status_command: format!("homeboy upgrade status {operation_id}"),
+                        status_command: format!("homeboy self status {operation_id}"),
                     },
                 )
                 .expect("protect final identity");
@@ -3525,7 +3525,7 @@ mod runner_source_upgrade_tests {
                     "active controller",
                     homeboy_core::runtime_promotion::RuntimePromotionOwnerStatus {
                         operation_id: operation_id.clone(),
-                        status_command: format!("homeboy upgrade status {operation_id}"),
+                        status_command: format!("homeboy self status {operation_id}"),
                     },
                 )
                 .expect("protect final identity");

@@ -156,9 +156,9 @@ homeboy upgrade --upgrade-runner lab
 - `uninstallable_versions`: Releases newer than `latest_version` passed over for want of a `target` asset, newest first
 - `notice`: Plain-language explanation when `latest_version` is not the newest release, when nothing installable was found, or when the target could not be determined
 
-`homeboy upgrade status [ID]` data payload:
+`homeboy self status <ID>` returns the operation directly. Without an ID, `homeboy self status` includes the latest operation under `upgrade` when present. Operation fields:
 
-- `command`: `upgrade.status`
+- `command`: `self.status`
 - `operation_id`: Persisted observation-run id
 - `status`: Observation run status (`running`, `pass`, `error`, ...)
 - `phase`: Current or terminal upgrade phase
@@ -182,7 +182,7 @@ restarted daemon. No separate refresh command is needed.
 `homeboy upgrade` data payload:
 
 - `command`: `upgrade`
-- `operation_id`: Durable observation-run id persisted before mutation. Inspect later with `homeboy upgrade status <id>`
+- `operation_id`: Durable observation-run id persisted before mutation. Inspect later with `homeboy self status <id>`
 - `install_method`: Installation method used for upgrade
 - `previous_version`: Version before upgrade
 - `new_version`: Version after upgrade (may be null)
@@ -208,7 +208,7 @@ Runner upgrade entries include the configured `homeboy_path`, observed configure
 
 - Version checking queries the GitHub Releases API. Network failures are handled gracefully.
 - On Unix platforms, successful source installs automatically restart into the new binary. Binary and package-manager installs do not require a restart.
-- Upgrade persists a durable operation before controller mutation. Long extension refresh emits bounded `[upgrade] phase=... elapsed=Ns` heartbeats. `homeboy upgrade status` reconciles dead foreground owners and reports whether the destination hash matches the selected release's durably recorded sha256; optional refresh is marked interrupted when its owner exits.
+- Upgrade persists a durable operation before controller mutation. Long extension refresh emits bounded `[upgrade] phase=... elapsed=Ns` heartbeats. `homeboy self status <ID>` reconciles dead foreground owners and reports whether the destination hash matches the selected release's durably recorded sha256; optional refresh is marked interrupted when its owner exits.
 
 ## Related
 

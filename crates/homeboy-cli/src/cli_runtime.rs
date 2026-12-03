@@ -4768,8 +4768,11 @@ mod tests {
             let (output, exit_code) = crate::commands::extension::run(extension)
                 .expect("local extension refresh completes after admission");
             assert_eq!(exit_code, 0);
+            let crate::commands::extension::Output::Extension(output) = output else {
+                panic!("expected extension output");
+            };
             assert!(matches!(
-                output,
+                *output,
                 crate::commands::extension::ExtensionOutput::Refresh {
                     extension_id,
                     ..
@@ -5777,7 +5780,7 @@ mod tests {
             let sentinel = home.path().join("resolver-invoked");
             write_notification_resolver(home.path(), &sentinel);
 
-            let status = CliRuntime::new().run_from_args(argv(&["homeboy", "status"]));
+            let status = CliRuntime::new().run_from_args(argv(&["homeboy", "project", "status"]));
             assert_eq!(status, std::process::ExitCode::SUCCESS);
             assert!(
                 !sentinel.exists(),
@@ -5812,6 +5815,7 @@ mod tests {
                     transport,
                     "--notification-route",
                     "opaque",
+                    "project",
                     "status",
                 ]));
                 assert_eq!(
@@ -5904,8 +5908,8 @@ mod tests {
     #[test]
     fn explicit_subcommand_help_uses_the_startup_fast_path() {
         for values in [
-            &["homeboy", "status", "--help"][..],
-            &["homeboy", "status", "-h"][..],
+            &["homeboy", "project", "status", "--help"][..],
+            &["homeboy", "project", "status", "-h"][..],
             &["homeboy", "extension", "list", "--help"][..],
             &["homeboy", "agent-task", "cook", "--help"][..],
         ] {
@@ -5920,7 +5924,7 @@ mod tests {
 
         assert!(startup_fast_path_output(
             &CliRuntime::new(),
-            &argv(&["homeboy", "help", "status"])
+            &argv(&["homeboy", "help", "project", "status"])
         )
         .is_none());
     }
@@ -5992,7 +5996,7 @@ mod tests {
                 "root help omitted extension command: {help}"
             );
             for (command, registry) in [
-                ("status", CommandSurfaceRegistry::Core),
+                ("project", CommandSurfaceRegistry::Core),
                 ("sample-cli", CommandSurfaceRegistry::Extension),
             ] {
                 assert!(
@@ -6648,7 +6652,7 @@ mod tests {
             .lock()
             .expect("marker test state") = None;
         let runtime = CliRuntime::new();
-        let exit = runtime.run_from_args(vec!["homeboy".to_string(), "status".to_string()]);
+        let exit = runtime.run_from_args(argv(&["homeboy", "project", "status"]));
 
         assert_eq!(exit, std::process::ExitCode::SUCCESS);
         assert_eq!(

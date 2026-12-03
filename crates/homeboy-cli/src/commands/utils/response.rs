@@ -3409,7 +3409,7 @@ mod tests {
             ),
         ] {
             let response = cli_response_for_json_result_for_identity(
-                &Ok(json!({ "command": "upgrade.status", "status": "fail", "failure": failure })),
+                &Ok(json!({ "command": "self.status", "status": "fail", "failure": failure })),
                 1,
                 &CommandIdentity::top_level("upgrade"),
                 None,

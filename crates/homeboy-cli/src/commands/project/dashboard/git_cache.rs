@@ -197,7 +197,7 @@ pub(super) fn component_cache_key(component: &component::Component) -> String {
 }
 
 /// Per-component `git fetch` bound so an unresponsive remote can't stall
-/// `homeboy status` indefinitely in a many-component workspace (#7378). The
+/// `homeboy project status` indefinitely in a many-component workspace (#7378). The
 /// fetch is best-effort — a timeout or missing remote falls back to local tag
 /// data, exactly like the previous unbounded best-effort fetch.
 const STATUS_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
@@ -397,7 +397,7 @@ fn release_state_for_baseline(
 /// Log merged-but-unreleased components to stderr for human-readable output.
 ///
 /// Mirrors the dashboard table's terminal-only behavior so JSON consumers are
-/// unaffected. Keeps the merged-not-released signal visible in `homeboy status`
+/// unaffected. Keeps the merged-not-released signal visible in `homeboy project status`
 /// without a project argument (issue #4996).
 pub(super) fn log_unreleased_merges(merges: &[UnreleasedMerge]) {
     if merges.is_empty() || !std::io::IsTerminal::is_terminal(&std::io::stderr()) {
@@ -415,7 +415,9 @@ pub(super) fn log_unreleased_merges(merges: &[UnreleasedMerge]) {
             merge.component_id, merge.commits_since_tag, tag
         );
     }
-    eprintln!("    Cut a release, then `homeboy status <project>` to confirm installed-vs-tag.");
+    eprintln!(
+        "    Cut a release, then `homeboy project status <project>` to confirm installed-vs-tag."
+    );
 }
 
 /// Resolve the default origin branch ref for a checkout.

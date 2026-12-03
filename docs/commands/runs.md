@@ -174,8 +174,8 @@ reviewer-visible evidence link exists.
 Producers can validate a candidate manifest before attaching it:
 
 ```bash
-homeboy contract show evidence-manifest
-homeboy contract validate homeboy/evidence-manifest/v1 --file manifest.json
+homeboy extension contract show evidence-manifest
+homeboy extension contract validate homeboy/evidence-manifest/v1 --file manifest.json
 ```
 
 When a run passed but `runs evidence` has zero artifacts, the command completed

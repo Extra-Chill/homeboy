@@ -10,7 +10,7 @@ fn adapter_backed_contract_preserves_stdout_and_output_file_envelopes() {
     let dir = tempfile::tempdir().expect("tempdir");
     let output_path = dir.path().join("manifest.json");
     let output = Command::new(homeboy_bin())
-        .args(["contract", "manifest", "--output"])
+        .args(["extension", "contract", "manifest", "--output"])
         .arg(&output_path)
         .env("HOMEBOY_NO_UPDATE_CHECK", "1")
         .output()

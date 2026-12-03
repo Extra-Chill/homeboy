@@ -11,6 +11,10 @@ homeboy component [OPTIONS] <COMMAND>
 
 ## Subcommands
 
+### `deps`
+
+Inspect and manage provider-backed dependencies. See [component deps](component-deps.md).
+
 ### `changed`
 
 ```sh

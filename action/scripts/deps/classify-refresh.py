@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fail-closed routing for `homeboy deps stack refresh` JSON."""
+"""Fail-closed routing for `homeboy component deps stack refresh` JSON."""
 import json
 import sys
 from pathlib import Path

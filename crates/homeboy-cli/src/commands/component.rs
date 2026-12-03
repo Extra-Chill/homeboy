@@ -1,3 +1,5 @@
+mod deps;
+
 use clap::{Args, Subcommand};
 use serde::Serialize;
 use serde_json::Value;
@@ -21,6 +23,8 @@ pub struct ComponentArgs {
 
 #[derive(Subcommand)]
 enum ComponentCommand {
+    /// Manage component dependencies
+    Deps(deps::DepsArgs),
     /// Detect changed monorepo components and same-repo dependents
     Changed {
         #[arg(long)]
@@ -265,6 +269,7 @@ pub struct ComponentChanged {
 /// subcommand (JSON envelope).
 pub fn into_changed(args: ComponentArgs) -> Result<ComponentChanged, ComponentArgs> {
     match args.command {
+        ComponentCommand::Deps(_) => unreachable!("handled by run"),
         ComponentCommand::Changed {
             base,
             head,
@@ -321,8 +326,17 @@ pub fn run_changed(changed: ComponentChanged) -> CmdResult<String> {
     Ok((text, 0))
 }
 
-pub fn run(args: ComponentArgs) -> CmdResult<ComponentOutput> {
+pub fn run(args: ComponentArgs) -> CmdResult<Value> {
+    if let ComponentCommand::Deps(args) = args.command {
+        return args.run();
+    }
+    let (output, code) = run_component(args)?;
+    Ok((serde_json::to_value(output)?, code))
+}
+
+fn run_component(args: ComponentArgs) -> CmdResult<ComponentOutput> {
     match args.command {
+        ComponentCommand::Deps(_) => unreachable!("handled by run"),
         ComponentCommand::Changed { .. } => Err(homeboy::core::Error::internal_unexpected(
             "component changed requires raw output routing",
         )),
@@ -757,12 +771,16 @@ fn show(id: Option<&str>, path: Option<&str>) -> CmdResult<ComponentOutput> {
 
     let resolved_id = component.id.clone();
     let drift_files = homeboy::core::component::drift::drift_file_paths(&component);
+    let mut entity = component_discovery_value(&component, Some(drift_files))?;
+    if let Some(version) = homeboy_release::release::version::get_component_version(&component) {
+        entity["version"] = Value::String(version);
+    }
 
     Ok((
         ComponentOutput {
             command: "component.show".to_string(),
             id: Some(resolved_id.clone()),
-            entity: Some(component_discovery_value(&component, Some(drift_files))?),
+            entity: Some(entity),
             ..Default::default()
         },
         0,
@@ -1347,7 +1365,7 @@ mod tests {
         let mut argv = vec!["component", "create", "--local-path", repo_str.as_str()];
         argv.extend_from_slice(extra);
         let cli = TestCli::try_parse_from(argv).expect("component create should parse");
-        run(cli.component)
+        run_component(cli.component)
     }
 
     #[test]

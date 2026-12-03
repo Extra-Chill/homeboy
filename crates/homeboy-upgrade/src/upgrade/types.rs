@@ -256,7 +256,7 @@ pub struct UpgradeResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub services_pending_restart: Vec<ServiceRestartEntry>,
     /// Durable observation-run id for this upgrade. Inspect with
-    /// `homeboy upgrade status <id>` after a client timeout.
+    /// `homeboy self status <id>` after a client timeout.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation_id: Option<String>,
     /// Which release binaries came from a background-prefetched slot.

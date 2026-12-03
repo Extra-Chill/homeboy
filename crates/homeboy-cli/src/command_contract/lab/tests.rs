@@ -213,7 +213,11 @@ fn every_declared_path_is_visible_and_undeclared_paths_are_not() {
 
     // The root has no path, and `contract manifest` is the non-portable
     // subcommand a previous refactor wrongly advertised these flags on.
-    for path in [vec![], vec!["contract"], vec!["contract", "manifest"]] {
+    for path in [
+        vec![],
+        vec!["extension", "contract"],
+        vec!["extension", "contract", "manifest"],
+    ] {
         assert!(
             !lab_cli_arguments_are_visible_for_path(&owned(&path)),
             "`{}` must not advertise Lab placement flags",

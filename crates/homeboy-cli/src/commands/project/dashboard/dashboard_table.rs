@@ -1,4 +1,4 @@
-//! Human-readable dashboard table rendering for `homeboy status <project>`.
+//! Human-readable dashboard table rendering for `homeboy project status <project>`.
 //!
 //! Extracted from the `status` command entry to keep that file a thin command
 //! surface. This module owns the terminal-only table layout (column widths,

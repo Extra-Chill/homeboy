@@ -1,4 +1,4 @@
-//! `homeboy status` — component/project release-state overview.
+//! `homeboy project status` — component/project release-state overview.
 //!
 //! This module is split into focused submodules:
 //! - [`types`] — CLI args and serialized output shapes.
@@ -27,7 +27,7 @@ use std::collections::HashMap;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use super::CmdResult;
+use super::{CmdResult, ProjectCommand};
 
 mod dashboard_table;
 mod git_cache;
@@ -36,15 +36,16 @@ mod types;
 use dashboard_table::log_dashboard_table;
 use git_cache::{fetch_project_remote_versions, log_unreleased_merges, StatusGitCache};
 
-pub use types::{
+use types::{
     CompactContextStatus, CompactStatusOutput, DispatchReadinessStatus,
     DispatchRunnerReadinessStatus, GlobalActivityStatus, GlobalDaemonStatus, GlobalInventoryStatus,
     GlobalRunnerStatus, GlobalStatusOutput, IsolatedStatusFallback,
     ProjectComponentDashboardStatus, ProjectDashboardOutput, ProjectDashboardSummary,
-    ProjectStatusRow, StatusArgs, StatusOutput, StatusPartial, StatusPartialComponent,
-    StatusResult, UnregisteredContextStatusOutput, UnregisteredControlPlaneStatus, UnreleasedMerge,
+    ProjectStatusRow, StatusOutput, StatusPartial, StatusPartialComponent,
+    UnregisteredContextStatusOutput, UnregisteredControlPlaneStatus, UnreleasedMerge,
     UpstreamDrift,
 };
+pub(super) use types::{StatusArgs, StatusResult};
 use types::{
     StatusBudget, StatusProbeRequest, StatusProgress, READY_TO_DEPLOY_NOTE, UNRELEASED_MERGES_NOTE,
 };
@@ -55,16 +56,33 @@ const GLOBAL_STATUS_PROBE_BUDGET: Duration = Duration::from_secs(25);
 /// Deadline for compact status's walk of the Homeboy-owned roots.
 const STATUS_PRESSURE_BUDGET: Duration = Duration::from_secs(1);
 
-pub fn run(args: StatusArgs) -> CmdResult<StatusResult> {
+pub(super) fn run(args: StatusArgs) -> CmdResult<StatusResult> {
+    if args.health_only {
+        let id = args
+            .target
+            .as_deref()
+            .expect("clap requires a project for --health-only");
+        let project = project::load(id)?;
+        let health = homeboy::core::server::health::collect_project_health(&project);
+        let code = i32::from(
+            health
+                .as_ref()
+                .is_some_and(|health| !health.state.is_healthy()),
+        );
+        let mut output = serde_json::json!({"command": "project.status", "id": id});
+        if let Some(health) = health {
+            output["health"] = serde_json::to_value(health)?;
+        }
+        return Ok((StatusResult::Health(output), code));
+    }
     if args.full && (requires_component_enrichment(&args) || args.refresh) {
         return Err(homeboy::core::Error::validation_invalid_argument(
             "status --full",
             "--full is a context report and cannot apply component filters or refresh Git refs",
             None,
             Some(vec![
-                "Use `homeboy status --all <filter>` for component inspection.".to_string(),
-                "Use `homeboy status --component <id> --refresh` to refresh one component."
-                    .to_string(),
+                "Use `homeboy project status --all <filter>` for component inspection.".to_string(),
+                "Use `homeboy component show <id>` to inspect one component.".to_string(),
             ]),
         ));
     }
@@ -79,9 +97,9 @@ pub fn run(args: StatusArgs) -> CmdResult<StatusResult> {
             "component filters and --refresh require an explicit enrichment scope",
             None,
             Some(vec![
-                "Use `homeboy status --all <filter>` to inspect every registered component."
+                "Use `homeboy project status --all <filter>` to inspect every registered component."
                     .to_string(),
-                "Use `homeboy status --component <id> <filter>` to inspect one component."
+                "Use `homeboy component show <id>` to inspect one component."
                     .to_string(),
             ]),
         ));
@@ -132,7 +150,6 @@ fn run_unisolated(
     // selectors resolve through the shared scope resolver into the same
     // component summary the default view builds.
     match args.scope.selection() {
-        Some(Scope::Path { .. }) => return run_path_status(&args, controller, timer),
         Some(Scope::Project(ref project_id)) => {
             return run_project_dashboard(project_id, &args, controller, timer)
         }
@@ -143,7 +160,7 @@ fn run_unisolated(
         None => {}
     }
 
-    // Project dashboard mode: `homeboy status <project-id>`
+    // Project dashboard mode: `homeboy project status <project-id>`
     if let Some(ref project_id) = args.target {
         return run_project_dashboard(project_id, &args, controller, timer);
     }
@@ -172,11 +189,11 @@ fn run_unisolated(
                 context: CompactContextStatus {
                     status: "not_checked",
                     detail: "CWD, Git, registry, and control-plane inventory were not inspected.",
-                    command: "homeboy status --full",
+                    command: "homeboy project status --full",
                 },
                 dispatch,
                 pressure,
-                action: "Run `homeboy status --full` for context/inventory enrichment, `homeboy status --all` to inspect every configured component, or `homeboy status --global` for local control-plane health.",
+                action: "Run `homeboy project status --full` for context/inventory enrichment, `homeboy project status --all` to inspect every configured component, or `homeboy project status --global` for local control-plane health.",
             }),
             0,
         ));
@@ -225,10 +242,10 @@ fn run_unisolated(
                     "Repo not attached. Prefer: `homeboy project components attach-path <project-id> <path>`"
                         .to_string()
                 }),
-                action: "Run `homeboy status --global` for bounded local runner/control-plane health, `homeboy status --all` to inspect every configured component, or attach this checkout to a project/component first.",
+                action: "Run `homeboy project status --global` for bounded local runner/control-plane health, `homeboy project status --all` to inspect every configured component, or attach this checkout to a project/component first.",
                 control_plane: UnregisteredControlPlaneStatus {
                     status: "not_checked",
-                    command: "homeboy status --global",
+                    command: "homeboy project status --global",
                 },
             }),
             0,
@@ -260,10 +277,7 @@ fn requires_isolated_probe(args: &StatusArgs) -> bool {
     }
     #[cfg(not(test))]
     {
-        args.global
-            || args.full
-            || args.all
-            || matches!(args.scope.selection(), Some(scope) if !matches!(scope, Scope::Path { .. }))
+        args.global || args.full || args.all || args.scope.selection().is_some()
     }
 }
 
@@ -389,15 +403,15 @@ fn run_isolated_probe(
 }
 
 fn status_probe_argv(args: &StatusArgs) -> Vec<String> {
-    let mut argv = vec!["homeboy".to_string(), "status".to_string()];
+    let mut argv = ["homeboy", "project", "status"]
+        .map(str::to_string)
+        .to_vec();
     if let Some(target) = &args.target {
         argv.push(target.clone());
     }
     for (flag, value) in [
         ("--project", args.scope.project.as_ref()),
-        ("--component", args.scope.component.as_ref()),
         ("--rig", args.scope.rig.as_ref()),
-        ("--path", args.scope.path.as_ref()),
     ] {
         if let Some(value) = value {
             argv.extend([flag.to_string(), value.clone()]);
@@ -452,13 +466,13 @@ fn status_probe_replay_commands(
     if !unfinished.is_empty() {
         return unfinished
             .iter()
-            .map(|component_id| format!("homeboy status --component {component_id}"))
+            .map(|component_id| format!("homeboy component show {component_id}"))
             .collect();
     }
     if let Some(progress) = progress {
         return match progress.phase.as_str() {
             "resolve_context_target" => vec![
-                "homeboy status --global".to_string(),
+                "homeboy project status --global".to_string(),
                 "homeboy component list".to_string(),
             ],
             "build_component_inventory" => vec!["homeboy component list".to_string()],
@@ -488,7 +502,10 @@ pub fn run_status_probe_child(request: Option<&String>) -> std::process::ExitCod
     let Ok(cli) = crate::cli_surface::Cli::try_parse_from(request.argv) else {
         return std::process::ExitCode::from(2);
     };
-    let crate::cli_surface::Commands::Status(args) = cli.command else {
+    let crate::cli_surface::Commands::Project(super::ProjectArgs {
+        command: ProjectCommand::Status(args),
+    }) = cli.command
+    else {
         return std::process::ExitCode::from(2);
     };
     let mut timer = StatusBudget::new();
@@ -675,7 +692,7 @@ fn global_status(
     }
     let continuation = (!omitted_ids.is_empty()).then(|| {
         format!(
-            "homeboy status --global{}",
+            "homeboy project status --global{}",
             omitted_ids
                 .iter()
                 .map(|id| format!(" --global-runner {id}"))
@@ -807,7 +824,6 @@ fn summarize_components(
                     controller,
                     observations,
                     "inspect_upstream_and_unreleased",
-                    args,
                 );
             }
             progress.report(index, &comp.id);
@@ -845,7 +861,6 @@ fn summarize_components(
                 controller,
                 observations,
                 "inspect_release_state",
-                args,
             );
         }
         let status = git_cache
@@ -916,7 +931,7 @@ fn summarize_components(
                 omitted_components: Vec::new(),
                 unfinished_probes: Vec::new(),
                 current_probe: None,
-                replay_commands: replay_component_commands(&git_cache.degraded_components, args),
+                replay_commands: replay_component_commands(&git_cache.degraded_components),
                 degraded_components: sorted_component_ids(git_cache.degraded_components),
                 degraded_component_phases: sorted_degraded_component_phases(
                     git_cache.degraded_component_phases,
@@ -965,19 +980,11 @@ fn sorted_component_ids(ids: std::collections::HashSet<String>) -> Vec<String> {
     ids
 }
 
-fn replay_component_commands(
-    ids: &std::collections::HashSet<String>,
-    args: &StatusArgs,
-) -> Vec<String> {
+fn replay_component_commands(ids: &std::collections::HashSet<String>) -> Vec<String> {
     let mut ids: Vec<_> = ids.iter().collect();
     ids.sort();
     ids.into_iter()
-        .map(|id| {
-            format!(
-                "homeboy status --component {id}{}",
-                replay_status_flags(args)
-            )
-        })
+        .map(|id| format!("homeboy component show {id}"))
         .collect()
 }
 
@@ -1023,19 +1030,17 @@ fn partial_status(
     controller: ControllerStaleness,
     observations: StatusObservations,
     phase: &'static str,
-    args: &StatusArgs,
 ) -> CmdResult<StatusResult> {
     let omitted_components: Vec<_> = components[index..]
         .iter()
         .map(|component| component.id.clone())
         .collect();
-    let mut replay_commands = replay_component_commands(&degraded_components, args);
-    replay_commands.extend(omitted_components.iter().map(|id| {
-        format!(
-            "homeboy status --component {id}{}",
-            replay_status_flags(args)
-        )
-    }));
+    let mut replay_commands = replay_component_commands(&degraded_components);
+    replay_commands.extend(
+        omitted_components
+            .iter()
+            .map(|id| format!("homeboy component show {id}")),
+    );
     Ok((
         StatusResult::Summary(StatusOutput {
             command: "status",
@@ -1084,47 +1089,6 @@ struct StatusObservations {
 }
 
 /// Path override mode: inspect one checkout without requiring registry membership.
-fn run_path_status(
-    args: &StatusArgs,
-    controller: ControllerStaleness,
-    mut timer: StatusBudget,
-) -> CmdResult<StatusResult> {
-    let path = args.scope.path.as_deref();
-    timer.begin("resolve_path_component");
-    let mut component = component::resolve_effective(args.target.as_deref(), path, None)?;
-    if let Some(path) = path {
-        // An explicit ID gives this report its stable identity; `--path` is the
-        // checkout override and must remain the component's inspected source.
-        component.local_path = path.to_string();
-    }
-
-    if args.full {
-        let component_id = component.id.clone();
-        let component_path = component.local_path.clone();
-        let mut report = context::build_report_for_component(args.all, "status", component, path)?;
-        report.command = "status".to_string();
-        // The focused component may have been resolved through an explicit ID,
-        // but `--path` remains the context the operator asked to inspect.
-        if let Some(path) = path {
-            report.context.cwd = path.to_string();
-        }
-        if let Some(summary) = report
-            .components
-            .iter_mut()
-            .find(|summary| summary.id == component_id)
-        {
-            summary.path = component_path;
-        }
-        return Ok((StatusResult::Full(Box::new(report)), 0));
-    }
-
-    summarize_components(vec![component], args, timer, controller)
-}
-
-/// Project dashboard: show version drift across all components in a project.
-///
-/// Combines local version, remote (deployed) version, release state, upstream
-/// drift, and unreleased commit count into a single view per component.
 fn run_project_dashboard(
     project_id: &str,
     args: &StatusArgs,
@@ -1203,7 +1167,7 @@ fn run_project_dashboard(
                     unfinished_probes: Vec::new(),
                     current_probe: None,
                     replay_commands: vec![format!(
-                        "homeboy status {project_id}{}",
+                        "homeboy project status {project_id}{}",
                         replay_status_flags(args)
                     )],
                 }),
@@ -1428,7 +1392,7 @@ fn run_project_dashboard(
                 unfinished_probes: Vec::new(),
                 current_probe: None,
                 replay_commands: vec![format!(
-                    "homeboy status {project_id}{}",
+                    "homeboy project status {project_id}{}",
                     replay_status_flags(args)
                 )],
             }),
@@ -1499,30 +1463,9 @@ mod tests {
     static CWD_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     static STATUS_ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
-    fn status_args(project: Option<String>, path: String, full: bool) -> StatusArgs {
-        StatusArgs {
-            target: project,
-            scope: crate::commands::utils::args::ScopeArgs {
-                path: Some(path),
-                ..Default::default()
-            },
-            full,
-            uncommitted: false,
-            needs_release: false,
-            ready: false,
-            docs_only: false,
-            all: false,
-            global: false,
-            global_runners: Vec::new(),
-            outdated: false,
-            unreleased: false,
-            refresh: false,
-        }
-    }
-
     fn default_status_args() -> StatusArgs {
         StatusArgs {
-            scope: crate::commands::utils::args::ScopeArgs::default(),
+            scope: Default::default(),
             ..Default::default()
         }
     }
@@ -1589,8 +1532,11 @@ mod tests {
             ));
             assert_eq!(partial.degraded_components, vec![expected_component]);
             assert!(
-                partial.replay_commands.iter().any(|command| command
-                    == &format!("homeboy status --component {expected_component}")),
+                partial
+                    .replay_commands
+                    .iter()
+                    .any(|command| command
+                        == &format!("homeboy component show {expected_component}")),
                 "partial output must include a deterministic replay command"
             );
             let pid: i32 = fs::read_to_string(pid_file)
@@ -1761,15 +1707,15 @@ mod tests {
     #[test]
     fn isolated_probe_replays_its_scope_and_the_global_omitted_subsystems() {
         for argv in [
-            vec!["homeboy", "status", "--global"],
-            vec!["homeboy", "status", "--full"],
-            vec!["homeboy", "status", "--all"],
-            vec!["homeboy", "status", "--component", "core"],
+            vec!["homeboy", "project", "status", "--global"],
+            vec!["homeboy", "project", "status", "--full"],
+            vec!["homeboy", "project", "status", "--all"],
+            vec!["homeboy", "project", "status", "--rig", "core"],
         ] {
             assert_eq!(status_probe_argv(&parse_status(&argv)), argv);
         }
 
-        let args = parse_status(&["homeboy", "status", "--global"]);
+        let args = parse_status(&["homeboy", "project", "status", "--global"]);
         assert_eq!(
             status_probe_replay_commands(&args, None),
             [
@@ -1784,7 +1730,7 @@ mod tests {
 
     #[test]
     fn timed_out_full_probe_replays_only_unfinished_components() {
-        let args = parse_status(&["homeboy", "status", "--full"]);
+        let args = parse_status(&["homeboy", "project", "status", "--full"]);
         let progress = CommandProgress {
             phase: "calculate_release_state".to_string(),
             current: Some("slow-component".to_string()),
@@ -1797,15 +1743,15 @@ mod tests {
         assert_eq!(
             status_probe_replay_commands(&args, Some(&progress)),
             [
-                "homeboy status --component slow-component",
-                "homeboy status --component queued-component",
+                "homeboy component show slow-component",
+                "homeboy component show queued-component",
             ]
         );
     }
 
     #[test]
     fn timed_out_context_target_probe_names_provider_and_avoids_full_replay() {
-        let args = parse_status(&["homeboy", "status", "--full"]);
+        let args = parse_status(&["homeboy", "project", "status", "--full"]);
         let progress = CommandProgress {
             phase: "resolve_context_target".to_string(),
             current: Some("/workspace/blocked".to_string()),
@@ -1818,7 +1764,7 @@ mod tests {
         );
         assert_eq!(
             status_probe_replay_commands(&args, Some(&progress)),
-            ["homeboy status --global", "homeboy component list"]
+            ["homeboy project status --global", "homeboy component list"]
         );
     }
 
@@ -1835,7 +1781,7 @@ mod tests {
             env::set_current_dir(dir.path()).expect("set unregistered cwd");
 
             let started = Instant::now();
-            let result = run(parse_status(&["homeboy", "status", "--global"]));
+            let result = run(parse_status(&["homeboy", "project", "status", "--global"]));
             let elapsed = started.elapsed();
             env::set_current_dir(original_cwd).expect("restore cwd");
 
@@ -1873,7 +1819,7 @@ mod tests {
             }
 
             let started = Instant::now();
-            let (result, code) = run(parse_status(&["homeboy", "status", "--global"]))
+            let (result, code) = run(parse_status(&["homeboy", "project", "status", "--global"]))
                 .expect("global status succeeds");
             assert!(
                 started.elapsed().as_secs() < 2,
@@ -1923,7 +1869,6 @@ mod tests {
             stale_controller(),
             observations,
             "inspect_release_state",
-            &default_status_args(),
         )
         .expect("partial status succeeds");
 
@@ -1937,7 +1882,7 @@ mod tests {
         assert_eq!(partial.omitted_components, vec!["slow-component"]);
         assert_eq!(
             partial.replay_commands,
-            vec!["homeboy status --component slow-component"]
+            vec!["homeboy component show slow-component"]
         );
         assert_eq!(output.upstream_drift[0].component_id, "already-visited");
     }
@@ -2029,7 +1974,9 @@ mod tests {
             .expect("status invocation should parse")
             .command
         {
-            Commands::Status(args) => args,
+            Commands::Project(super::super::ProjectArgs {
+                command: ProjectCommand::Status(args),
+            }) => args,
             _ => panic!("expected status command"),
         }
     }
@@ -2037,35 +1984,47 @@ mod tests {
     #[test]
     fn status_scope_selectors_conflict_with_each_other() {
         for argv in [
-            vec!["homeboy", "status", "--project", "a", "--component", "b"],
-            vec!["homeboy", "status", "--component", "a", "--path", "/tmp/a"],
-            vec!["homeboy", "status", "--project", "a", "--workspace"],
-            vec!["homeboy", "status", "--project", "a", "--rig", "b"],
+            vec![
+                "homeboy",
+                "project",
+                "status",
+                "--project",
+                "a",
+                "--component",
+                "b",
+            ],
+            vec![
+                "homeboy",
+                "project",
+                "status",
+                "--component",
+                "a",
+                "--path",
+                "/tmp/a",
+            ],
+            vec![
+                "homeboy",
+                "project",
+                "status",
+                "--project",
+                "a",
+                "--workspace",
+            ],
+            vec![
+                "homeboy",
+                "project",
+                "status",
+                "--project",
+                "a",
+                "--rig",
+                "b",
+            ],
         ] {
             assert!(
                 Cli::try_parse_from(&argv).is_err(),
                 "conflicting status scopes should be rejected: {argv:?}"
             );
         }
-    }
-
-    #[test]
-    fn status_path_only_inspects_one_synthetic_component() {
-        crate::test_support::with_isolated_home(|_| {
-            let (_dir, repo) = make_git_repo("external-repo");
-            let args = status_args(None, repo.to_string_lossy().to_string(), false);
-
-            let (result, code) = run(args).expect("status --path succeeds");
-
-            assert_eq!(code, 0);
-            match result {
-                StatusResult::Summary(output) => {
-                    assert_eq!(output.total, 1);
-                    assert!(output.upstream_drift.is_empty());
-                }
-                _ => panic!("expected summary output"),
-            }
-        });
     }
 
     #[test]
@@ -2096,9 +2055,9 @@ mod tests {
                         dir.path().canonicalize().ok()
                     );
                     assert_eq!(output.context.status, "not_checked");
-                    assert_eq!(output.context.command, "homeboy status --full");
-                    assert!(output.action.contains("homeboy status --global"));
-                    assert!(output.action.contains("homeboy status --all"));
+                    assert_eq!(output.context.command, "homeboy project status --full");
+                    assert!(output.action.contains("homeboy project status --global"));
+                    assert!(output.action.contains("homeboy project status --all"));
                     assert!(!output.controller.detail.is_empty());
                 }
                 _ => panic!("expected unregistered context output"),
@@ -2136,7 +2095,7 @@ mod tests {
                 panic!("default status must remain a compact snapshot")
             };
             assert_eq!(output.context.status, "not_checked");
-            assert_eq!(output.context.command, "homeboy status --full");
+            assert_eq!(output.context.command, "homeboy project status --full");
         });
     }
 
@@ -2190,7 +2149,9 @@ mod tests {
                 StatusResult::Summary(_) => panic!("default status must not traverse inventory"),
                 StatusResult::Full(_) => panic!("expected summary status"),
                 StatusResult::Dashboard(_) => panic!("expected summary status"),
-                StatusResult::Global(_) => panic!("expected summary status"),
+                StatusResult::Global(_) | StatusResult::Health(_) => {
+                    panic!("expected summary status")
+                }
                 StatusResult::Isolated(_) => panic!("expected summary status"),
                 StatusResult::ProbeFallback(_) => panic!("expected summary status"),
             }
@@ -2228,25 +2189,6 @@ mod tests {
         ] {
             assert!(run(args).is_err());
         }
-    }
-
-    #[test]
-    fn component_replays_preserve_filter_and_refresh_flags() {
-        let args = StatusArgs {
-            refresh: true,
-            unreleased: true,
-            docs_only: true,
-            ..default_status_args()
-        };
-        let commands = replay_component_commands(
-            &std::collections::HashSet::from(["component-a".to_string()]),
-            &args,
-        );
-
-        assert_eq!(
-            commands,
-            vec!["homeboy status --component component-a --docs-only --unreleased --refresh"]
-        );
     }
 
     #[test]
@@ -2316,37 +2258,6 @@ mod tests {
             default_origin_branch(&repo.to_string_lossy(), &StatusBudget::new()).as_deref(),
             Some("origin/trunk")
         );
-    }
-
-    #[test]
-    fn status_id_with_path_full_uses_explicit_component_id() {
-        crate::test_support::with_isolated_home(|_| {
-            let (_dir, repo) = make_git_repo("wp-playground-checkout");
-            let args = status_args(
-                Some("wordpress-playground".to_string()),
-                repo.to_string_lossy().to_string(),
-                true,
-            );
-
-            let (result, code) = run(args).expect("status <id> --path --full succeeds");
-
-            assert_eq!(code, 0);
-            match result {
-                StatusResult::Full(report) => {
-                    assert_eq!(report.context.cwd, repo.to_string_lossy());
-                    assert_eq!(report.components.len(), 1);
-                    assert_eq!(report.components[0].id, "wordpress-playground");
-                    assert_eq!(
-                        std::path::Path::new(&report.context.cwd)
-                            .join(&report.components[0].path)
-                            .canonicalize()
-                            .expect("reported component path"),
-                        repo.canonicalize().expect("fixture component path")
-                    );
-                }
-                _ => panic!("expected full output"),
-            }
-        });
     }
 
     #[test]

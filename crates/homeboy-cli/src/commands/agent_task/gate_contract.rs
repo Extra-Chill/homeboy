@@ -78,7 +78,7 @@ pub(crate) fn validate_gate_contracts(
             if parse_error.kind() == ErrorKind::MissingRequiredArgument {
                 " supply the required arguments shown by `homeboy --help`; this gate is incomplete and was not admitted.".to_string()
             } else {
-                " inspect `homeboy contract manifest` for commands provided by this installed version.".to_string()
+                " inspect `homeboy extension contract manifest` for commands provided by this installed version.".to_string()
             }
         });
         return Err(Error::validation_invalid_argument(

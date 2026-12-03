@@ -1,14 +1,10 @@
-use clap::{Args, Subcommand};
+use clap::Args;
 use homeboy::core::engine::shell;
-use homeboy::core::server::{self, Server};
 use homeboy::core::server::{resolve_context, CommandObservation, SshClient, SshResolveArgs};
-use homeboy_engine_primitives::text::truncate_chars;
 use serde::Serialize;
-use serde_json::Value;
 use std::io::IsTerminal;
 use std::time::Duration;
 
-use super::output_runtime::{CommandPresentation, CommandRun};
 use super::CmdResult;
 
 #[derive(Args)]
@@ -50,40 +46,18 @@ pub struct SshArgs {
     /// Progress remains on stderr so `--raw` preserves remote stdout.
     #[arg(long)]
     pub timeout: Option<u64>,
-
-    #[command(subcommand)]
-    pub subcommand: Option<SshSubcommand>,
 }
 
 /// Whether this invocation requested raw stdout mode for a non-interactive
 /// remote command.
 pub(super) fn is_raw_command(args: &SshArgs) -> bool {
-    args.raw && args.subcommand.is_none() && !args.command.is_empty()
-}
-
-#[derive(Subcommand)]
-pub enum SshSubcommand {
-    /// List configured SSH server targets
-    List {
-        /// Return complete, redacted server configuration records.
-        #[arg(long)]
-        full: bool,
-    },
+    args.raw && !args.command.is_empty()
 }
 
 #[derive(Debug, Serialize)]
 #[serde(tag = "action")]
 pub enum SshOutput {
     Connect(SshConnectOutput),
-    List(SshListOutput),
-}
-
-/// An internally tagged enum variant must serialize as an object. Keeping the
-/// list payload in this wrapper also gives `--full` the same stable shape.
-#[derive(Debug, Clone, Serialize)]
-pub struct SshListOutput {
-    #[serde(flatten)]
-    payload: Value,
 }
 
 #[derive(Debug, Serialize)]
@@ -157,248 +131,118 @@ fn bounded_tail(value: &str) -> String {
 }
 
 pub fn run(args: SshArgs) -> CmdResult<SshOutput> {
-    match args.subcommand {
-        Some(SshSubcommand::List { full }) => {
-            let servers = server::list()?;
-            Ok((SshOutput::List(list_output(servers, full)), 0))
+    ssh_phase("target-resolution-start");
+    // Build resolve args based on simplified CLI args
+    let resolve_args = if args.as_server {
+        SshResolveArgs {
+            id: None,
+            project: None,
+            server: args.target.clone(),
         }
-        None => {
-            ssh_phase("target-resolution-start");
-            // Build resolve args based on simplified CLI args
-            let resolve_args = if args.as_server {
-                SshResolveArgs {
-                    id: None,
-                    project: None,
-                    server: args.target.clone(),
-                }
-            } else {
-                SshResolveArgs {
-                    id: args.target.clone(),
-                    project: None,
-                    server: None,
-                }
-            };
-            let result = resolve_context(&resolve_args).map_err(|error| {
-                let declared = std::env::var("HOMEBOY_DECLARED_SSH_TARGETS").ok();
-                let requested = args.target.as_deref().unwrap_or_default();
-                match declared.as_deref().filter(|value| !value.is_empty()) {
-                    Some(declared) if declared.split(',').any(|target| target == requested) => {
-                        homeboy::core::Error::validation_invalid_argument(
-                            "target",
-                            format!("declared SSH target `{requested}` is unavailable in this Lab job"),
-                            Some(requested.to_string()),
-                            Some(vec!["Verify the controller target configuration and rerun the Lab workload.".to_string()]),
-                        )
-                    }
-                    Some(declared) => homeboy::core::Error::validation_invalid_argument(
-                        "target",
-                        format!("SSH target `{requested}` is not declared by this Lab workload"),
-                        Some(requested.to_string()),
-                        Some(vec![
-                            format!("Declare `{requested}` in the rig requirements.broker_targets before offloading."),
-                            format!("Declared targets: {declared}"),
-                        ]),
-                    ),
-                    None => error,
-                }
-            })?;
-            ssh_phase("target-resolved");
-
-            let command_string: Option<String> = if args.command.is_empty() {
-                None
-            } else if args.command.len() == 1 {
-                // Preserve legacy behavior: a single string is treated as a raw shell command.
-                Some(args.command[0].clone())
-            } else {
-                // Multi-arg form (typically from `-- <cmd...>`): quote args safely.
-                // Note: this intentionally does NOT support shell operators; pass a single string for that.
-                Some(shell::quote_args(&args.command))
-            };
-
-            let effective_command = effective_remote_command(
-                effective_cwd(args.cwd.as_deref(), result.base_path.as_deref()),
-                command_string.as_deref(),
-            );
-
-            let mut client = SshClient::from_server(&result.server, &result.server_id)?;
-            if let Some(ref user_override) = args.user {
-                client.user = user_override.clone();
-            }
-
-            if !args.command.is_empty() {
-                // Non-interactive: capture output for JSON response
-                let cmd = effective_command.as_deref().ok_or_else(|| {
-                    homeboy::core::Error::internal_unexpected(
-                        "No command resolved for non-interactive SSH execution".to_string(),
-                    )
-                })?;
-                let timeout = command_timeout(args.timeout)?;
-                ssh_phase("command-start");
-                let output =
-                    execute_non_interactive(&client, cmd, timeout, std::io::stdin().is_terminal());
-                ssh_terminal_phase(&output);
-                ssh_phase("cleanup-finished");
-
-                Ok((
-                    SshOutput::Connect(connect_output_from_execution(
-                        &result.resolved_type,
-                        result.project_id.clone(),
-                        &result.server_id,
-                        args.cwd.clone(),
-                        effective_cwd(args.cwd.as_deref(), result.base_path.as_deref())
-                            .map(str::to_string),
-                        command_string.clone(),
-                        &output,
-                    )),
-                    output.exit_code,
-                ))
-            } else {
-                // Interactive: TTY passthrough
-                let exit_code = client.execute_interactive(effective_command.as_deref());
-
-                Ok((
-                    SshOutput::Connect(SshConnectOutput {
-                        resolved_type: result.resolved_type,
-                        project_id: result.project_id,
-                        server_id: result.server_id,
-                        requested_cwd: args.cwd.clone(),
-                        effective_cwd: effective_cwd(
-                            args.cwd.as_deref(),
-                            result.base_path.as_deref(),
-                        )
-                        .map(str::to_string),
-                        command: None,
-                        stdout: None,
-                        stderr: None,
-                        success: exit_code == 0,
-                        exit_code,
-                        result_classification: ssh_result_classification(exit_code == 0, exit_code),
-                        failure_reason: ssh_failure_reason(exit_code == 0, exit_code),
-                        phases: vec!["target-resolved".to_string()],
-                        timed_out: false,
-                    }),
-                    exit_code,
-                ))
-            }
+    } else {
+        SshResolveArgs {
+            id: args.target.clone(),
+            project: None,
+            server: None,
         }
-    }
-}
-
-const SSH_LIST_LIMIT: usize = 20;
-const SSH_LIST_TEXT_LIMIT: usize = 160;
-const SSH_LIST_PROJECTION_BYTES: usize = 8 * 1024;
-
-fn list_output(servers: Vec<Server>, full: bool) -> SshListOutput {
-    if full {
-        return SshListOutput {
-            payload: serde_json::json!({
-                "schema": "homeboy/ssh-list/v1",
-                "servers": homeboy::core::redaction::redact_json(
-                    &serde_json::to_value(servers).unwrap_or(Value::Null),
-                ),
-            }),
-        };
-    }
-
-    SshListOutput {
-        payload: bounded_list_envelope(compact_list_projection(&servers)),
-    }
-}
-
-fn compact_list_projection(servers: &[Server]) -> Value {
-    let total = servers.len();
-    let shown = servers
-        .iter()
-        .take(SSH_LIST_LIMIT)
-        .map(|server| {
-            serde_json::json!({
-                "id": truncate_chars(&server.id, SSH_LIST_TEXT_LIMIT, "..."),
-                "host": truncate_chars(&server.host, SSH_LIST_TEXT_LIMIT, "..."),
-                "user": truncate_chars(&server.user, SSH_LIST_TEXT_LIMIT, "..."),
-                "port": server.port,
-                "kind": server.kind.as_deref().map(|kind| truncate_chars(kind, SSH_LIST_TEXT_LIMIT, "...")),
-                "runner_configured": server.runner.is_some(),
-            })
-        })
-        .collect::<Vec<_>>();
-    serde_json::json!({
-        "schema": "homeboy/ssh-list/v1",
-        "operator_summary": {
-            "identity": "ssh list",
-            "state": if total == 0 { "empty" } else { "configured" },
-            "risk": Vec::<String>::new(),
-            "next_action": "homeboy ssh <server-id> -- <command>",
-        },
-        "servers": shown,
-        "truncation": {
-            "servers": {
-                "shown": shown.len(),
-                "omitted": total.saturating_sub(shown.len()),
-                "evidence_ref": "ssh:server-config",
-                "full_command": "homeboy ssh list --full",
-            }
-        }
-    })
-}
-
-/// Validate the rendered command envelope rather than trusting per-field caps.
-fn bounded_list_envelope(projection: Value) -> Value {
-    let projection = homeboy::core::redaction::redact_json(&projection);
-    let output = SshListOutput {
-        payload: projection.clone(),
     };
-    if list_envelope_bytes(&output).is_ok_and(|bytes| bytes <= SSH_LIST_PROJECTION_BYTES) {
-        return projection;
-    }
-    serde_json::json!({
-        "schema": "homeboy/ssh-list/v1",
-        "operator_summary": {
-            "identity": "ssh list",
-            "state": "configured",
-            "risk": ["configured target details exceed the default response budget"],
-            "next_action": "homeboy ssh list --full",
-        },
-        "servers": [],
-        "truncation": {
-            "servers": {
-                "shown": 0,
-                "omitted": "see_full_output",
-                "evidence_ref": "ssh:server-config",
-                "full_command": "homeboy ssh list --full",
+    let result = resolve_context(&resolve_args).map_err(|error| {
+        let declared = std::env::var("HOMEBOY_DECLARED_SSH_TARGETS").ok();
+        let requested = args.target.as_deref().unwrap_or_default();
+        match declared.as_deref().filter(|value| !value.is_empty()) {
+            Some(declared) if declared.split(',').any(|target| target == requested) => {
+                homeboy::core::Error::validation_invalid_argument(
+                    "target",
+                    format!("declared SSH target `{requested}` is unavailable in this Lab job"),
+                    Some(requested.to_string()),
+                    Some(vec!["Verify the controller target configuration and rerun the Lab workload.".to_string()]),
+                )
             }
+            Some(declared) => homeboy::core::Error::validation_invalid_argument(
+                "target",
+                format!("SSH target `{requested}` is not declared by this Lab workload"),
+                Some(requested.to_string()),
+                Some(vec![
+                    format!("Declare `{requested}` in the rig requirements.broker_targets before offloading."),
+                    format!("Declared targets: {declared}"),
+                ]),
+            ),
+            None => error,
         }
-    })
-}
+    })?;
+    ssh_phase("target-resolved");
 
-pub(crate) fn compact_list_command_run(
-    stdout_result: homeboy::core::Result<Value>,
-    exit_code: i32,
-) -> CommandRun {
-    let summary = stdout_result.as_ref().ok().and_then(render_list_summary);
-    CommandRun::from_stdout_result(stdout_result, exit_code).with_presentation(
-        CommandPresentation {
-            stdout: summary,
-            stderr: None,
-        },
-    )
-}
+    let command_string: Option<String> = if args.command.is_empty() {
+        None
+    } else if args.command.len() == 1 {
+        // Preserve legacy behavior: a single string is treated as a raw shell command.
+        Some(args.command[0].clone())
+    } else {
+        // Multi-arg form (typically from `-- <cmd...>`): quote args safely.
+        // Note: this intentionally does NOT support shell operators; pass a single string for that.
+        Some(shell::quote_args(&args.command))
+    };
 
-fn list_envelope_bytes(output: &SshListOutput) -> homeboy::core::Result<usize> {
-    let data = serde_json::to_value(SshOutput::List(output.clone()))?;
-    let run = compact_list_command_run(Ok(data), 0).with_identity(
-        &crate::commands::utils::response::CommandIdentity::with_operation("ssh", "list"),
+    let effective_command = effective_remote_command(
+        effective_cwd(args.cwd.as_deref(), result.base_path.as_deref()),
+        command_string.as_deref(),
     );
-    run.stdout_bytes()
-}
 
-pub(crate) fn render_list_summary(payload: &Value) -> Option<String> {
-    let summary = payload.get("operator_summary")?;
-    let count = payload.get("servers")?.as_array()?.len();
-    Some(format!(
-        "SSH targets\nStatus: {}\nTargets shown: {count}\nNext: {}",
-        summary.get("state")?.as_str()?,
-        summary.get("next_action")?.as_str()?,
-    ))
+    let mut client = SshClient::from_server(&result.server, &result.server_id)?;
+    if let Some(ref user_override) = args.user {
+        client.user = user_override.clone();
+    }
+
+    if !args.command.is_empty() {
+        // Non-interactive: capture output for JSON response
+        let cmd = effective_command.as_deref().ok_or_else(|| {
+            homeboy::core::Error::internal_unexpected(
+                "No command resolved for non-interactive SSH execution".to_string(),
+            )
+        })?;
+        let timeout = command_timeout(args.timeout)?;
+        ssh_phase("command-start");
+        let output = execute_non_interactive(&client, cmd, timeout, std::io::stdin().is_terminal());
+        ssh_terminal_phase(&output);
+        ssh_phase("cleanup-finished");
+
+        Ok((
+            SshOutput::Connect(connect_output_from_execution(
+                &result.resolved_type,
+                result.project_id.clone(),
+                &result.server_id,
+                args.cwd.clone(),
+                effective_cwd(args.cwd.as_deref(), result.base_path.as_deref()).map(str::to_string),
+                command_string.clone(),
+                &output,
+            )),
+            output.exit_code,
+        ))
+    } else {
+        // Interactive: TTY passthrough
+        let exit_code = client.execute_interactive(effective_command.as_deref());
+
+        Ok((
+            SshOutput::Connect(SshConnectOutput {
+                resolved_type: result.resolved_type,
+                project_id: result.project_id,
+                server_id: result.server_id,
+                requested_cwd: args.cwd.clone(),
+                effective_cwd: effective_cwd(args.cwd.as_deref(), result.base_path.as_deref())
+                    .map(str::to_string),
+                command: None,
+                stdout: None,
+                stderr: None,
+                success: exit_code == 0,
+                exit_code,
+                result_classification: ssh_result_classification(exit_code == 0, exit_code),
+                failure_reason: ssh_failure_reason(exit_code == 0, exit_code),
+                phases: vec!["target-resolved".to_string()],
+                timed_out: false,
+            }),
+            exit_code,
+        ))
+    }
 }
 
 fn connect_output_from_execution(
@@ -709,193 +553,6 @@ mod tests {
     use super::*;
     use crate::cli_surface::{Cli, Commands};
     use clap::Parser;
-    use std::collections::HashMap;
-
-    #[test]
-    fn list_projection_bounds_items_bytes_and_redacts_full_records() {
-        let servers = (0..(SSH_LIST_LIMIT + 5))
-            .map(|index| Server {
-                id: format!("server-{index}"),
-                aliases: Vec::new(),
-                host: "h".repeat(4_000),
-                user: "user".to_string(),
-                port: 22,
-                identity_file: None,
-                kind: None,
-                auth: None,
-                env: HashMap::from([("API_TOKEN".to_string(), "secret-value".to_string())]),
-                runner: None,
-            })
-            .collect::<Vec<_>>();
-        let compact = list_output(servers.clone(), false).payload;
-        let rendered = serde_json::to_string(&compact).expect("compact JSON");
-
-        assert_eq!(
-            compact["servers"].as_array().expect("servers").len(),
-            SSH_LIST_LIMIT
-        );
-        assert_eq!(compact["truncation"]["servers"]["omitted"], 5);
-        assert!(rendered.len() < 8 * 1024, "{rendered}");
-        assert_eq!(
-            render_list_summary(&compact).as_deref(),
-            Some("SSH targets\nStatus: configured\nTargets shown: 20\nNext: homeboy ssh <server-id> -- <command>")
-        );
-
-        let full = serde_json::to_string(&SshOutput::List(list_output(servers, true)))
-            .expect("full list serializes");
-        assert!(!full.contains("secret-value"), "{full}");
-    }
-
-    #[test]
-    fn list_projection_hard_bounds_oversized_ids_and_nested_runner_identity() {
-        let servers = vec![Server {
-            id: "id-".repeat(10_000),
-            aliases: vec!["alias-".repeat(10_000)],
-            host: "host-".repeat(10_000),
-            user: "user-".repeat(10_000),
-            port: 22,
-            identity_file: Some("identity-".repeat(10_000)),
-            kind: Some("kind-".repeat(10_000)),
-            auth: None,
-            env: HashMap::new(),
-            runner: Some(homeboy::core::server::ServerRunner {
-                workspace_root: Some("workspace-".repeat(10_000)),
-                ..Default::default()
-            }),
-        }];
-        let compact = list_output(servers.clone(), false);
-        assert!(list_envelope_bytes(&compact).unwrap() <= SSH_LIST_PROJECTION_BYTES);
-        let full = serde_json::to_string(&SshOutput::List(list_output(servers, true)))
-            .expect("full list serializes");
-        let round_trip: Value = serde_json::from_str(&full).expect("full list round trips");
-        assert_eq!(round_trip["action"], "List");
-        assert!(round_trip["servers"].is_array());
-    }
-
-    #[test]
-    fn list_projection_fuzzes_untrusted_text_without_exceeding_its_envelope_budget() {
-        for value in [
-            "x".repeat(10_000),
-            "\u{00e9}".repeat(10_000),
-            "\"\\\n".repeat(10_000),
-        ] {
-            let server = Server {
-                id: value.clone(),
-                aliases: vec![value.clone()],
-                host: value.clone(),
-                user: value.clone(),
-                port: 22,
-                identity_file: Some(value.clone()),
-                kind: Some(value),
-                auth: None,
-                env: HashMap::new(),
-                runner: None,
-            };
-            let compact = list_output(vec![server], false);
-            assert!(list_envelope_bytes(&compact).unwrap() <= SSH_LIST_PROJECTION_BYTES);
-        }
-    }
-
-    #[test]
-    fn list_projection_bounds_the_actual_tagged_command_result_wire_output() {
-        let output = list_output(
-            vec![Server {
-                id: "id-".repeat(10_000),
-                aliases: Vec::new(),
-                host: "host-".repeat(10_000),
-                user: "user-".repeat(10_000),
-                port: 22,
-                identity_file: None,
-                kind: Some("kind-".repeat(10_000)),
-                auth: None,
-                env: HashMap::new(),
-                runner: None,
-            }],
-            false,
-        );
-        let data = serde_json::to_value(SshOutput::List(output.clone())).expect("tagged data");
-        let run = compact_list_command_run(Ok(data), 0).with_identity(
-            &crate::commands::utils::response::CommandIdentity::with_operation("ssh", "list"),
-        );
-        let wire = serde_json::to_vec(&run.stdout_envelope()).expect("wire serializes");
-
-        assert!(wire.len() <= SSH_LIST_PROJECTION_BYTES);
-        let wire: Value = serde_json::from_slice(&wire).expect("wire round trips");
-        assert_eq!(wire["command"], "ssh");
-        assert_eq!(wire["operation"], "list");
-        assert_eq!(wire["data"]["action"], "List");
-        assert!(wire["presentation"]["stdout"].is_string());
-        assert_eq!(wire["data"]["servers"].as_array().unwrap().len(), 1);
-    }
-
-    #[test]
-    fn list_projection_falls_back_at_the_actual_wire_budget_boundary() {
-        let escaped = "\"\\\n".repeat(10_000);
-        let servers = (0..SSH_LIST_LIMIT)
-            .map(|index| Server {
-                id: format!("{index}-{escaped}"),
-                aliases: Vec::new(),
-                host: escaped.clone(),
-                user: escaped.clone(),
-                port: 22,
-                identity_file: None,
-                kind: Some(escaped.clone()),
-                auth: None,
-                env: HashMap::new(),
-                runner: None,
-            })
-            .collect();
-        let output = list_output(servers, false);
-
-        assert!(list_envelope_bytes(&output).unwrap() <= SSH_LIST_PROJECTION_BYTES);
-        assert!(output.payload["servers"].as_array().unwrap().is_empty());
-        assert_eq!(
-            output.payload["truncation"]["servers"]["omitted"],
-            "see_full_output"
-        );
-    }
-
-    #[test]
-    fn list_projection_uses_pretty_stdout_bytes_at_the_boundary() {
-        let (servers, compact, pretty) = (1..=SSH_LIST_TEXT_LIMIT)
-            .find_map(|length| {
-                let servers = (0..SSH_LIST_LIMIT)
-                    .map(|index| Server {
-                        id: format!("server-{index}-{}", "x".repeat(length)),
-                        aliases: Vec::new(),
-                        host: "h".repeat(length),
-                        user: "u".repeat(length),
-                        port: 22,
-                        identity_file: None,
-                        kind: Some("k".repeat(length)),
-                        auth: None,
-                        env: HashMap::new(),
-                        runner: None,
-                    })
-                    .collect::<Vec<_>>();
-                let output = SshListOutput {
-                    payload: compact_list_projection(&servers),
-                };
-                let data = serde_json::to_value(SshOutput::List(output)).ok()?;
-                let run = compact_list_command_run(Ok(data), 0).with_identity(
-                    &crate::commands::utils::response::CommandIdentity::with_operation(
-                        "ssh", "list",
-                    ),
-                );
-                let envelope = run.stdout_envelope();
-                let compact = serde_json::to_vec(&envelope).ok()?.len();
-                let pretty = envelope.stdout_json().ok()?.len();
-                (compact <= SSH_LIST_PROJECTION_BYTES && pretty > SSH_LIST_PROJECTION_BYTES)
-                    .then_some((servers, compact, pretty))
-            })
-            .expect("a compact-only boundary case");
-
-        assert!(compact <= SSH_LIST_PROJECTION_BYTES);
-        assert!(pretty > SSH_LIST_PROJECTION_BYTES);
-        let bounded = list_output(servers, false);
-        assert!(list_envelope_bytes(&bounded).unwrap() <= SSH_LIST_PROJECTION_BYTES);
-        assert!(bounded.payload["servers"].as_array().unwrap().is_empty());
-    }
 
     /// A cwd-rooted interactive session must hand back a shell, not run `cd` and quit.
     #[test]
@@ -1317,7 +974,6 @@ mod tests {
             cwd: None,
             raw,
             timeout: None,
-            subcommand: None,
         }
     }
 

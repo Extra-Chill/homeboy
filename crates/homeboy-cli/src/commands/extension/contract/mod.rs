@@ -22,11 +22,11 @@ use crate::command_contract::{
     RUNNER_ARTIFACT_MANIFEST_REF_SCHEMA, RUNNER_ARTIFACT_MANIFEST_SCHEMA,
     RUNNER_ARTIFACT_ROOT_DIR_SUFFIX, RUN_LOCATION_INDEX_SCHEMA,
 };
-use crate::commands::contract::loop_lifecycle::{
+use crate::commands::extension::contract::loop_lifecycle::{
     LoopEvidenceRecord, LoopIterationRecord, LoopRunRecord, LOOP_EVIDENCE_SCHEMA,
     LOOP_ITERATION_SCHEMA, LOOP_RUN_SCHEMA,
 };
-use crate::commands::{adapter, CmdResult};
+use crate::commands::CmdResult;
 use crate::core::artifact_ref::{validate_reviewer_facing_artifact_ref, ArtifactReference};
 use crate::core::artifacts::{validate_artifact_postprocess_plan, ArtifactManifest};
 use crate::core::evidence_manifest::{EvidenceManifest, EVIDENCE_MANIFEST_SCHEMA};
@@ -400,7 +400,8 @@ pub fn run(args: ContractArgs) -> CmdResult<ContractOutput> {
                     format!("unknown Homeboy core contract `{}`", args.schema_id_or_name),
                     Some(args.schema_id_or_name.clone()),
                     Some(vec![
-                        "Run `homeboy contract list` to inspect registered contracts.".to_string(),
+                        "Run `homeboy extension contract list` to inspect registered contracts."
+                            .to_string(),
                     ]),
                 )
             })?;
@@ -443,20 +444,6 @@ fn validate(args: ContractValidateArgs) -> Result<ContractValidateOutput> {
         file: display_path(&args.file),
         valid: true,
     })
-}
-
-pub(crate) fn adapter(
-    output_file_mode: CommandOutputFileMode,
-) -> adapter::TypedCommandAdapter<ContractArgs> {
-    adapter::TypedCommandAdapter::json_only(
-        CommandJsonFamily::Workspace,
-        output_file_mode,
-        run_json,
-    )
-}
-
-fn run_json(args: ContractArgs) -> adapter::JsonHandlerResult {
-    crate::commands::utils::response::map_cmd_result_to_json(run(args))
 }
 
 fn constants(contract_id: &str) -> CmdResult<ContractOutput> {
@@ -1349,7 +1336,7 @@ impl_contract_validation! {
 
 /// Bridge the evidence manifest's own structural validation into the shared
 /// contract-validation error envelope, so a producer can check a manifest with
-/// `homeboy contract validate` before attaching it to a run instead of finding
+/// `homeboy extension contract validate` before attaching it to a run instead of finding
 /// out from `evidence_manifest_errors` after the fact.
 fn validate_evidence_manifest(manifest: &EvidenceManifest) -> homeboy::core::Result<()> {
     manifest.validate().map_err(|message| {
@@ -1802,11 +1789,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(registry["schema"], COMMAND_REGISTRY_EXPORT_SCHEMA);
-        assert!(registry["commands"]
-            .as_array()
-            .unwrap()
+        let commands = registry["commands"].as_array().unwrap();
+        assert!(commands
             .iter()
-            .any(|command| command["name"] == "contract"));
+            .any(|command| command["name"] == "extension"));
+        assert!(!commands.iter().any(|command| command["name"] == "contract"));
 
         let catalog: Value = serde_json::from_str(
             &fs::read_to_string(tempdir.path().join("schema-catalog.json")).unwrap(),

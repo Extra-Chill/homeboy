@@ -13,14 +13,14 @@ Use project, deploy, and status commands when Homeboy is operating configured en
 Plain workspace status is git-state oriented:
 
 ```bash
-homeboy status
+homeboy project status
 ```
 
 Project status compares configured targets against latest release tags:
 
 ```bash
-homeboy status <project-id>
-homeboy status <project-id> --outdated
+homeboy project status <project-id>
+homeboy project status <project-id> --outdated
 ```
 
 Do not treat `ready_to_deploy` as proof that a target is behind. Use project status for the installed-version question.
@@ -71,6 +71,6 @@ Pair deployment evidence with release evidence when a reviewer needs to understa
 ## Reference
 
 - [deploy command](../commands/deploy.md)
-- [status command](../commands/status.md)
+- [status command](../commands/project.md#status-dashboard)
 - [project command](../commands/project.md)
 - [Capture evidence](capture-evidence.md)
