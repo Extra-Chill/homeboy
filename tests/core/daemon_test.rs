@@ -1890,7 +1890,7 @@ fn force_stop_lease_mismatch_cannot_signal_a_process() {
                 .message
                 .contains("exact process environment ownership checks")
     );
-    assert!(pid_is_running(child.id()));
+    assert!(process_is_running(child.id()));
     child.kill().expect("cleanup test process");
     child.wait().expect("reap test process");
 }
@@ -1921,7 +1921,7 @@ fn force_stop_with_active_jobs_keeps_the_lease_and_never_signals_an_unowned_pid(
         let result = result.expect("active jobs do not block a stop");
         assert!(!result.stopped);
     }
-    assert!(pid_is_running(child.id()));
+    assert!(process_is_running(child.id()));
     assert!(crate::paths::daemon_state_file()
         .expect("state path")
         .exists());
@@ -1952,7 +1952,7 @@ fn force_stop_matching_zero_job_stale_daemon_is_terminated_and_verified() {
         .os_evidence
         .contains("startup-token ownership revalidated"));
     assert!(evidence.os_evidence.contains("stopped with SIGTERM"));
-    assert!(!pid_is_running(pid));
+    assert!(!process_is_running(pid));
     assert!(!state_path().expect("state path").exists());
 }
 
@@ -1972,7 +1972,7 @@ fn force_stop_escalates_when_a_token_owned_daemon_ignores_sigterm() {
     assert!(result.stopped);
     let evidence = result.termination_evidence.expect("termination evidence");
     assert!(evidence.os_evidence.contains("stopped with SIGKILL"));
-    assert!(!pid_is_running(pid));
+    assert!(!process_is_running(pid));
 }
 
 /// A TERM-resistant daemon fixture: the exact single-process shape the CLI
@@ -2030,7 +2030,7 @@ fn ordinary_stop_escalates_a_term_resistant_daemon_whether_fresh_or_mixed_versio
         assert!(evidence
             .os_evidence
             .contains(&format!("daemon pid {daemon_pid} stopped with SIGKILL")));
-        assert!(!pid_is_running(daemon_pid));
+        assert!(!process_is_running(daemon_pid));
         assert!(!state_path().expect("state path").exists());
     }
 }
@@ -2060,15 +2060,15 @@ fn lease_bound_stop_recovers_only_the_exact_daemon_after_binary_rebuild() {
 
     let wrong_lease = stop_for_lease("other-lease").expect_err("wrong lease is rejected");
     assert!(wrong_lease.message.contains("expected lease `other-lease`"));
-    assert!(pid_is_running(owner_pid));
-    assert!(pid_is_running(unrelated_pid));
+    assert!(process_is_running(owner_pid));
+    assert!(process_is_running(unrelated_pid));
 
     let result = stop_for_lease(&state.lease_id).expect("replacement stops recorded lease");
 
     assert!(result.stopped);
     assert_eq!(result.pid, Some(owner_pid));
-    assert!(!pid_is_running(owner_pid));
-    assert!(pid_is_running(unrelated_pid));
+    assert!(!process_is_running(owner_pid));
+    assert!(process_is_running(unrelated_pid));
     assert!(!state_path().expect("state path").exists());
     unrelated.kill().expect("cleanup unrelated process");
     unrelated.wait().expect("reap unrelated process");
@@ -2087,7 +2087,7 @@ fn force_stop_matching_idle_lease_retires_a_reused_pid_without_signaling() {
 
     assert!(!result.stopped);
     assert!(result.already_absent);
-    assert!(pid_is_running(child.id()));
+    assert!(process_is_running(child.id()));
     assert!(!state_path().expect("state path").exists());
     child.kill().expect("cleanup test process");
     child.wait().expect("reap test process");
@@ -2109,7 +2109,7 @@ fn termination_revalidation_classifies_lost_ownership_as_absent_without_signalin
 
     assert_eq!(target, stop::ExactTerminationTarget::Absent);
     assert!(
-        pid_is_running(child.id()),
+        process_is_running(child.id()),
         "the unowned PID must not be signaled"
     );
     child.kill().expect("cleanup test process");
@@ -2136,7 +2136,7 @@ fn stop_retires_a_live_unowned_stale_lease_without_signaling() {
         assert_eq!(result.pid, Some(std::process::id()), "{label}");
         assert!(result.termination_evidence.is_none(), "{label}");
         assert!(result.already_absent, "{label}");
-        assert!(pid_is_running(std::process::id()));
+        assert!(process_is_running(std::process::id()));
         assert!(!state_path().expect("state path").exists(), "{label}");
     }
 }
@@ -2184,7 +2184,7 @@ fn stop_reports_corrupt_lease_without_signalling_pid() {
 
     let err = stop().expect_err("corrupt lease is rejected");
 
-    assert!(pid_is_running(std::process::id()));
+    assert!(process_is_running(std::process::id()));
     assert!(path.exists(), "corrupt lease should remain for remediation");
     assert!(err.message.contains("refusing to signal any pid"));
     assert!(err.message.contains(&path.display().to_string()));
@@ -2396,7 +2396,7 @@ fn cancelling_daemon_exec_job_terminates_process_tree() {
         .cancel(job_id, "test cancellation")
         .expect("cancel job");
     wait_for("cancelled daemon exec child to exit", || {
-        !crate::process::pid_is_running(child_pid as u32)
+        !homeboy_engine_primitives::command::process_is_running(child_pid as u32)
     });
 
     assert_eq!(store.get(job_id).expect("job").status, JobStatus::Cancelled);
@@ -2462,11 +2462,13 @@ fn wait_for_pid_file_with(
 #[cfg(unix)]
 fn assert_pid_exits(pid: libc::pid_t) {
     let deadline = Instant::now() + Duration::from_secs(2);
-    while crate::process::pid_is_running(pid as u32) && Instant::now() < deadline {
+    while homeboy_engine_primitives::command::process_is_running(pid as u32)
+        && Instant::now() < deadline
+    {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(
-        !crate::process::pid_is_running(pid as u32),
+        !homeboy_engine_primitives::command::process_is_running(pid as u32),
         "process {pid} remained live"
     );
 }

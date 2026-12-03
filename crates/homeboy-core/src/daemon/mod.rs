@@ -20,7 +20,8 @@ use crate::build_identity;
 use crate::error::{Error, ExecutableAction, RemoteCommandFailedDetails, Result, TargetDetails};
 use crate::http_api::{self, AnalysisJobRunner, HttpMethod, UnsupportedAnalysisJobRunner};
 use crate::paths;
-use crate::process::{pid_has_ownership_token, pid_is_running};
+use crate::process::pid_has_ownership_token;
+use homeboy_engine_primitives::command::process_is_running;
 use homeboy_lab_contract::lab::execution_envelope::lab_runner_workload_from_execution_envelope;
 use homeboy_runner_contract::{
     RunnerApiSubmitRequest, RunnerExecutionEnvelope, RUNNER_API_SUBMIT_REQUEST_SCHEMA,
@@ -7011,7 +7012,7 @@ mod tests {
     fn a_free_owner_lock_reports_a_present_lease_dead() {
         with_isolated_home(|_| {
             let state = write_state("127.0.0.1:31002".parse().unwrap(), None).expect("lease");
-            assert!(pid_is_running(state.pid));
+            assert!(process_is_running(state.pid));
 
             let status = read_status().expect("status");
 
@@ -7739,7 +7740,7 @@ fn claim_daemon_operation_lock_after_wait(path: &Path) -> Result<DaemonOperation
             let live: Vec<u32> = holders
                 .iter()
                 .copied()
-                .filter(|pid| pid_is_running(*pid))
+                .filter(|pid| process_is_running(*pid))
                 .collect();
             if !live.is_empty() {
                 let mut error = Error::internal_unexpected(format!(
@@ -7942,7 +7943,7 @@ fn owner_holder_is_live(holder: &DaemonOwnerHolder) -> bool {
                 Some(identity),
             ) == crate::process::ProcessIdentityState::Live
         }
-        None => pid_is_running(holder.pid),
+        None => process_is_running(holder.pid),
     }
 }
 

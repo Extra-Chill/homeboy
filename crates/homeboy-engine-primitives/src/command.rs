@@ -508,22 +508,33 @@ pub fn process_group_is_running(pgid: u32) -> std::result::Result<bool, String> 
 
 /// Whether a PID still names a process that can execute work.
 ///
-/// Linux retains an exited process as a zombie until its parent reaps it, and
-/// `kill(pid, 0)` still succeeds during that interval. Zombies cannot execute
-/// work, so lifecycle supervision and descendant cleanup treat them as exited.
+/// A permission-denied signal probe still establishes existence. On Linux
+/// and macOS, a process known to be a zombie is not running.
 pub fn process_is_running(pid: u32) -> bool {
-    if pid > i32::MAX as u32 {
+    if pid == 0 || pid > i32::MAX as u32 {
         return false;
     }
 
-    #[cfg(target_os = "linux")]
-    if let Some(state) = linux_process_state(pid) {
-        return state != 'Z';
-    }
-
     #[cfg(unix)]
-    unsafe {
-        libc::kill(pid as libc::pid_t, 0) == 0
+    {
+        if unsafe { libc::kill(pid as libc::pid_t, 0) } != 0
+            && io::Error::last_os_error().raw_os_error() != Some(libc::EPERM)
+        {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        if linux_process_state(pid) == Some('Z') {
+            return false;
+        }
+        #[cfg(target_os = "macos")]
+        if Command::new("/bin/ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .is_ok_and(|output| output.stdout.trim_ascii_start().starts_with(b"Z"))
+        {
+            return false;
+        }
+        true
     }
 
     #[cfg(not(unix))]
@@ -4393,6 +4404,36 @@ impl CapturedOutput {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn process_liveness() {
+        let mut child = Command::new("/usr/bin/true").spawn().expect("spawn child");
+        let pid = child.id();
+        let mut info = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
+        // Wait for exit without consuming the status; no race with the probe.
+        let observed = loop {
+            let result =
+                unsafe { libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED | libc::WNOWAIT) };
+            if result == 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                break result;
+            }
+        };
+        let zombie_running = process_is_running(pid);
+        assert!(child.wait().expect("reap child").success());
+        assert_eq!(observed, 0, "waitid must observe an unreaped child");
+
+        for (case, actual, expected) in [
+            ("self", process_is_running(std::process::id()), true),
+            ("reaped child", process_is_running(pid), false),
+            ("zombie child", zombie_running, false),
+            // An unprivileged caller normally gets EPERM for PID 1.
+            ("init", process_is_running(1), true),
+            ("PID zero", process_is_running(0), false),
+        ] {
+            assert_eq!(actual, expected, "{case}");
+        }
+    }
+
     /// Darwin answers EPERM when a process group holds only zombies. A
     /// supervisor that drains a gate whose shell just exited (unreaped) must
     /// treat that group as gone, not fail the gate with "Operation not

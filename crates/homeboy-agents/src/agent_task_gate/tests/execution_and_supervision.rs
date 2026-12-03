@@ -1345,7 +1345,7 @@ fn failed_durable_spawn_registration_reaps_the_isolated_gate_group() {
         .lock()
         .expect("child pid")
         .expect("durable registration received child pid");
-    assert!(!homeboy_core::process::pid_is_running(pid));
+    assert!(!homeboy_engine_primitives::command::process_is_running(pid));
 }
 
 /// Live heartbeats carry a bounded output tail; a private gate's tail is

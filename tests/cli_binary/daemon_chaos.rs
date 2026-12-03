@@ -63,7 +63,7 @@ fn status(bin: &Path, home: &Path) -> serde_json::Value {
 fn pid_alive(pid: i64) -> bool {
     // The test binary is a child subreaper, so killed daemons linger as
     // zombies until it reaps them. The production probe reads those as exited.
-    pid > 0 && homeboy_core::process::pid_is_running(pid as u32)
+    pid > 0 && homeboy_engine_primitives::command::process_is_running(pid as u32)
 }
 
 /// Wait until `predicate` holds for the daemon status, or panic with the last

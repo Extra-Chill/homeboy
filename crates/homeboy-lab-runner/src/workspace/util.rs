@@ -496,7 +496,7 @@ mod tests {
             .expect("numeric descendant pid");
         std::thread::sleep(Duration::from_millis(20));
         assert!(
-            !homeboy_core::process::pid_is_running(pid),
+            !homeboy_engine_primitives::command::process_is_running(pid),
             "timed workspace transport leaked descendant {pid}"
         );
     }

@@ -4554,7 +4554,7 @@ fn local_child_liveness(child: &LocalChildExecution) -> LocalChildLiveness {
                 }
             }
             LocalChildStartDiscriminator::Unsupported { evidence } => {
-                if crate::process::pid_is_running(process.pid) {
+                if homeboy_engine_primitives::command::process_is_running(process.pid) {
                     return LocalChildLiveness::Unsupported(format!(
                         "{evidence}; PID {} still exists and Homeboy cannot distinguish PID reuse on this platform",
                         process.pid
@@ -5141,6 +5141,8 @@ mod local_child_tests {
             .reconcile_dead_generation_jobs("successor-lease")
             .expect("reconcile PID reuse mismatch");
         assert_eq!(store.get(job.id).expect("job").status, JobStatus::Failed);
-        assert!(crate::process::pid_is_running(std::process::id()));
+        assert!(homeboy_engine_primitives::command::process_is_running(
+            std::process::id()
+        ));
     }
 }

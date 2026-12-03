@@ -709,7 +709,7 @@ pub fn retained_storage_inventory() -> Result<Vec<ControllerScratchRetainedResou
                     "resource is not explicitly reconstructable",
                     "unknown/unmanaged",
                 )
-            } else if homeboy_core::process::pid_is_running(resource.owner_pid) {
+            } else if homeboy_engine_primitives::command::process_is_running(resource.owner_pid) {
                 ("owner process is still running", "active")
             } else if resource.finalized_at.is_none() {
                 ("resource has not been finalized by its owning run", "stale")
@@ -1421,7 +1421,7 @@ fn cleanup_unlocked(
             reason: if recovery_pending {
                 "recovery will be re-evaluated on apply".to_string()
             } else if resource.lifecycle_state == "interrupted"
-                && !homeboy_core::process::pid_is_running(resource.owner_pid)
+                && !homeboy_engine_primitives::command::process_is_running(resource.owner_pid)
                 && recovery_evidence_is_current(resource)
             {
                 "interrupted_owner_dead".to_string()
@@ -1998,7 +1998,7 @@ fn cleanup_lifecycle_block_reason(
     if !terminal {
         return Ok(Some("owning run is still active".to_string()));
     }
-    if homeboy_core::process::pid_is_running(resource.owner_pid) {
+    if homeboy_engine_primitives::command::process_is_running(resource.owner_pid) {
         return Ok(Some("owner process is still running".to_string()));
     }
     // Derive the effective lifecycle instead of reconciling the row: an
@@ -2011,7 +2011,7 @@ fn cleanup_lifecycle_block_reason(
         ));
     }
     let interrupted_owner_dead = lifecycle_state == "interrupted"
-        && !homeboy_core::process::pid_is_running(resource.owner_pid)
+        && !homeboy_engine_primitives::command::process_is_running(resource.owner_pid)
         && recovery_evidence_is_current(resource);
     // Only the time-window comparison honors the override. All the guards above
     // (still-active run, running owner, not yet finalized) have already returned,

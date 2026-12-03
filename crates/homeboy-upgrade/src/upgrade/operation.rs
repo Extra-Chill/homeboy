@@ -1279,7 +1279,8 @@ pub(crate) fn freeze_prior_replacements(current_operation_id: &str) -> Result<()
         // and records its own terminal state.
         if run.id == current_operation_id
             || run.metadata_json.get("replacement").is_none()
-            || run_owner_pid(&run).is_some_and(homeboy_core::process::pid_is_running)
+            || run_owner_pid(&run)
+                .is_some_and(homeboy_engine_primitives::command::process_is_running)
         {
             continue;
         }

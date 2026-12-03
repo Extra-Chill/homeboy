@@ -275,7 +275,7 @@ impl InvocationChildRecord {
     }
 
     fn process_identity_matches(pid: u32, started_at: Option<&str>) -> bool {
-        if !crate::process::pid_is_running(pid) {
+        if !homeboy_engine_primitives::command::process_is_running(pid) {
             return false;
         }
         match (started_at, Self::process_started_at(pid)) {

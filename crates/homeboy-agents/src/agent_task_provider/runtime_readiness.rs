@@ -1421,7 +1421,7 @@ mod tests {
             .parse::<u32>()
             .expect("numeric probe pid");
         let cleanup_deadline = Instant::now() + Duration::from_secs(2);
-        while homeboy_core::process::pid_is_running(pid) {
+        while homeboy_engine_primitives::command::process_is_running(pid) {
             assert!(
                 Instant::now() < cleanup_deadline,
                 "readiness probe {pid} survived its absolute deadline"

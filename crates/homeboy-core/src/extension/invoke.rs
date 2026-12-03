@@ -1196,7 +1196,7 @@ mod tests {
             .parse::<u32>()
             .expect("numeric descendant pid");
         assert!(
-            !homeboy_core::process::pid_is_running(pid),
+            !homeboy_engine_primitives::command::process_is_running(pid),
             "session-escaping descendant {pid} outlived its capability owner"
         );
     }
@@ -1246,7 +1246,7 @@ mod tests {
         // message (#13128).
         assert!(output.stderr.contains("output pipes remained open"));
         assert!(
-            homeboy_core::process::pid_is_running(pid as u32),
+            homeboy_engine_primitives::command::process_is_running(pid as u32),
             "fixture escapee must outlive marker cleanup to prove incomplete discovery"
         );
 
@@ -1273,7 +1273,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(25));
         }
         assert!(
-            !homeboy_core::process::pid_is_running(pid as u32),
+            !homeboy_engine_primitives::command::process_is_running(pid as u32),
             "fixture escapee process group must be gone after cleanup"
         );
         assert!(

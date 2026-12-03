@@ -462,7 +462,7 @@ fn reservation_is_live(record: &CapacityReservationRecord) -> bool {
                 | crate::process::ProcessIdentityState::Unverifiable
         ),
         // Current writers can lack platform process-start inspection evidence.
-        None => crate::process::pid_is_running(record.owner_pid),
+        None => homeboy_engine_primitives::command::process_is_running(record.owner_pid),
     };
 
     // The lease remains durable diagnostic evidence. It must not evict a

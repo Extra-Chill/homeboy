@@ -1991,7 +1991,9 @@ impl ObservationStore {
                 break;
             }
             let run = row.map_err(sqlite_error("collect runner-exec recovery candidates"))?;
-            if crate::observation::run_owner_pid(&run).is_some_and(crate::process::pid_is_running) {
+            if crate::observation::run_owner_pid(&run)
+                .is_some_and(homeboy_engine_primitives::command::process_is_running)
+            {
                 continue;
             }
             candidates.push(run);

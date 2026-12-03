@@ -205,7 +205,7 @@ pub fn running_status_note(run: &RunRecord) -> Option<String> {
         );
     };
 
-    if crate::process::pid_is_running(owner_pid) {
+    if homeboy_engine_primitives::command::process_is_running(owner_pid) {
         None
     } else {
         Some(
