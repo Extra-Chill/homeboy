@@ -105,7 +105,7 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub allow_dirty_lab_workspace: bool,
 
-    /// Skip dependency hydration for Lab offloads and Cook attempt setup and promotion gates.
+    /// Skip dependency hydration for review, Lab offloads, and Cook setup and promotion gates.
     /// When set, Homeboy does not run detected provider installs (e.g.
     /// `composer install`, `npm ci`) during workspace dependency setup.
     #[arg(long, global = true)]

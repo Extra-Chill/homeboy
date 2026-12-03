@@ -1257,7 +1257,7 @@ fn synthetic_component_for_path(path: &str) -> Component {
 
 fn resolve_path_override(config_root: Option<&Path>, path: &str) -> Result<Component> {
     if let Some(component) =
-        registered_component_for_worktree_path(config_root, Path::new(path), None)?
+        registered_component_for_explicit_path(config_root, Path::new(path), None)?
     {
         return Ok(component);
     }
@@ -1288,6 +1288,22 @@ fn resolve_path_override(config_root: Option<&Path>, path: &str) -> Result<Compo
     }
 
     Ok(synthetic_component_for_path(path))
+}
+
+/// An explicit directory below the matched registration inherits its config,
+/// but remains the invocation's source path.
+fn registered_component_for_explicit_path(
+    config_root: Option<&Path>,
+    dir: &Path,
+    expected_id: Option<&str>,
+) -> Result<Option<Component>> {
+    let mut component = registered_component_for_worktree_path(config_root, dir, expected_id)?;
+    if let Some(component) = &mut component {
+        if path_is_at_or_inside(Path::new(&component.local_path), dir) {
+            component.local_path = dir.to_string_lossy().into_owned();
+        }
+    }
+    Ok(component)
 }
 
 /// Whether `component_id` names a component registered in the standalone/project
@@ -1670,7 +1686,7 @@ fn resolve_effective_inner(
     if let Some(id) = id {
         if let Some(path) = path_override {
             if let Some(component) =
-                registered_component_for_worktree_path(config_root, Path::new(path), Some(id))?
+                registered_component_for_explicit_path(config_root, Path::new(path), Some(id))?
             {
                 return Ok(component);
             }
@@ -1704,11 +1720,6 @@ fn resolve_effective_inner(
                 // Fallback: create a synthetic component when --path is
                 // explicitly provided but the directory has no homeboy.json.
                 // This supports ad-hoc operations on unregistered projects.
-                if let Some(component) =
-                    registered_component_for_worktree_path(config_root, Path::new(path), Some(id))?
-                {
-                    return Ok(component);
-                }
                 Ok(Component {
                     id: id.to_string(),
                     local_path: path.to_string(),

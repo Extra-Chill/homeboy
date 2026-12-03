@@ -16,7 +16,7 @@ mod stack_source;
 #[cfg(test)]
 mod stack_source_tests;
 mod submodules;
-mod tool_preflight;
+pub(crate) mod tool_preflight;
 pub use submodules::{
     hydrate_git_submodules, SUBMODULE_HYDRATION_PROVIDER_ID, SUBMODULE_HYDRATION_TIMEOUT,
 };
@@ -197,6 +197,8 @@ pub struct DependencyHydrationPolicy {
     pub is_cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
     pub on_progress: Arc<dyn Fn(&DependencyHydrationProgress) + Send + Sync>,
     pub environment: DependencyHydrationEnvironment,
+    /// Do not hydrate providers whose install directory is outside the target.
+    pub restrict_to_target: bool,
 }
 
 impl Default for DependencyHydrationPolicy {
@@ -208,6 +210,7 @@ impl Default for DependencyHydrationPolicy {
             is_cancelled: Arc::new(|| false),
             on_progress: Arc::new(|_| {}),
             environment: DependencyHydrationEnvironment::default(),
+            restrict_to_target: false,
         }
     }
 }
@@ -475,6 +478,9 @@ fn hydrate_declared_dependencies_unlocked(
         if hydration_deadline_expired(policy, deadline) {
             outcomes.push(deadline_hydration_outcome(policy, workspace, package_root));
             break;
+        }
+        if policy.restrict_to_target && !plan.install.cwd.starts_with(path) {
+            continue;
         }
         if let Some(candidate) =
             reuse_from.filter(|candidate| !plan.cache_key_files.is_empty() && candidate.is_dir())
@@ -2438,6 +2444,43 @@ esac
         });
     }
 
+    #[test]
+    fn pnpm_install_tolerates_package_manager_ranges_without_ignoring_exact_pins() {
+        crate::test_support::with_isolated_home(|home| {
+            write_builtin_dependency_adapters(home.path());
+            for (version, is_range) in [("^12.22.0", true), ("12.22.0+sha512.abc", false)] {
+                let package = tempfile::tempdir().unwrap();
+                let root = package.path();
+                std::fs::write(
+                    root.join("package.json"),
+                    format!(
+                        r#"{{"name":"fixture","packageManager":"pnpm@{version}","dependencies":{{"dep":"1.0.0"}}}}"#
+                    ),
+                )
+                .unwrap();
+                std::fs::write(root.join("pnpm-lock.yaml"), "").unwrap();
+                let plan = dependency_install_plan(root).unwrap();
+                let [step] = plan.as_slice() else {
+                    panic!("expected one pnpm step: {plan:?}");
+                };
+                let DependencyInstallInvocation::Argv { argv } = &step.invocation else {
+                    panic!("expected portable argv");
+                };
+                let (program, args) = argv.split_first().unwrap();
+                assert_eq!(
+                    tool_preflight::required_program(program, args).as_deref(),
+                    Some("pnpm")
+                );
+                let prefix = if is_range {
+                    tool_preflight::PNPM_RANGE_COREPACK_OVERRIDE
+                } else {
+                    ""
+                };
+                assert_eq!(argv[2], format!("{prefix}pnpm install --frozen-lockfile"));
+            }
+        });
+    }
+
     /// A fresh workspace with an already-installed lockfile restores the saved
     /// outputs instead of reinstalling; a different lockfile installs again.
     #[test]
@@ -2915,7 +2958,7 @@ esac
             on_progress: Arc::new(move |event| {
                 progress.lock().unwrap().push(event.phase.clone());
             }),
-            environment: DependencyHydrationEnvironment::default(),
+            ..Default::default()
         }
     }
 
@@ -3505,7 +3548,7 @@ esac
                     heartbeat_interval: Duration::from_millis(10),
                     is_cancelled: Arc::new(|| false),
                     on_progress: Arc::new(|_| {}),
-                    environment: DependencyHydrationEnvironment::default(),
+                    ..Default::default()
                 },
             )
             .expect("bounded hydration outcome");

@@ -620,6 +620,15 @@ impl AdapterDependencyProvider {
     fn install_command(&self, command: &AdapterCommand) -> DependencyProviderCommand {
         let mut resolved = self.command(command);
         resolved.cwd = self.adapter.install_path.clone();
+        if self.adapter.package_manager().id == "pnpm"
+            && crate::deps::tool_preflight::pnpm_uses_package_manager_range(&resolved.cwd)
+            && crate::deps::tool_preflight::required_program(&resolved.program, &resolved.args)
+                .as_deref()
+                == Some("pnpm")
+        {
+            resolved.args[1]
+                .insert_str(0, crate::deps::tool_preflight::PNPM_RANGE_COREPACK_OVERRIDE);
+        }
         resolved
     }
 
