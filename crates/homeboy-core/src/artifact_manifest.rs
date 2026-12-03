@@ -378,28 +378,22 @@ pub fn manifest_path(root: impl AsRef<Path>) -> PathBuf {
     root.as_ref().join(ARTIFACT_MANIFEST_FILE)
 }
 
-pub fn normalize_relative_artifact_path(relative: impl AsRef<Path>) -> Result<String> {
-    let relative = relative.as_ref();
-    // Artifact contracts cross operating-system boundaries, so treat Windows
-    // separators and drive prefixes as unsafe even when Homeboy runs on Unix.
-    let portable = relative.to_string_lossy().replace('\\', "/");
-    let relative = Path::new(&portable);
-    if relative.as_os_str().is_empty()
-        || relative.is_absolute()
-        || has_windows_drive_prefix(&portable)
-        || relative.components().any(disallowed_component)
-        || relative
-            .components()
-            .any(|component| matches!(component, Component::Normal(part) if part.eq_ignore_ascii_case(".git")))
-    {
-        return Err(Error::validation_invalid_argument(
-            "path",
-            "artifact path must be relative and stay within the artifact root",
-            Some(relative.to_string_lossy().to_string()),
-            None,
-        ));
-    }
-    Ok(slash_path(relative))
+pub fn validate_artifact_path(relative: impl AsRef<Path>) -> Result<String> {
+    let relative = relative.as_ref().to_string_lossy();
+    crate::paths::normalize_repo_path(&relative, crate::paths::RepoPathPolicy::Strict)
+        .filter(|path| {
+            !path
+                .split('/')
+                .any(|part| part.eq_ignore_ascii_case(".git"))
+        })
+        .ok_or_else(|| {
+            Error::validation_invalid_argument(
+                "path",
+                "artifact path must be relative and stay within the artifact root",
+                Some(relative.into_owned()),
+                None,
+            )
+        })
 }
 
 pub fn read_manifest_from_root(root: impl AsRef<Path>) -> Result<ArtifactManifest> {
@@ -549,7 +543,7 @@ fn validate_entry_shape(entry: &ArtifactManifestEntry) -> Result<()> {
 }
 
 fn validate_relative_artifact_path(relative: &str) -> Result<()> {
-    normalize_relative_artifact_path(relative)?;
+    validate_artifact_path(relative)?;
     Ok(())
 }
 
@@ -611,20 +605,6 @@ fn confined_existing_file(root_canonical: &Path, relative: &str) -> Result<PathB
         ));
     }
     Ok(canonical)
-}
-
-fn disallowed_component(component: Component<'_>) -> bool {
-    matches!(
-        component,
-        Component::Prefix(_) | Component::RootDir | Component::ParentDir | Component::CurDir
-    )
-}
-
-fn has_windows_drive_prefix(path: &str) -> bool {
-    path.as_bytes()
-        .get(1)
-        .is_some_and(|separator| *separator == b':')
-        && path.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
 }
 
 fn canonicalize_existing_dir(path: &Path, field: &str) -> Result<PathBuf> {
@@ -772,12 +752,11 @@ mod tests {
     #[test]
     fn normalizes_safe_relative_artifact_paths_and_rejects_unsafe_ones() {
         assert_eq!(
-            normalize_relative_artifact_path(Path::new("logs").join("output.txt"))
-                .expect("normalized path"),
+            validate_artifact_path(Path::new("logs").join("output.txt")).expect("normalized path"),
             "logs/output.txt"
         );
         assert_eq!(
-            normalize_relative_artifact_path("logs\\output.txt").expect("normalized path"),
+            validate_artifact_path("logs\\output.txt").expect("normalized path"),
             "logs/output.txt"
         );
         for path in [
@@ -790,7 +769,7 @@ mod tests {
             ".git/config",
             "artifacts/.git/config",
         ] {
-            let err = normalize_relative_artifact_path(path).expect_err("unsafe path");
+            let err = validate_artifact_path(path).expect_err("unsafe path");
             assert_eq!(err.code.as_str(), "validation.invalid_argument", "{path}");
         }
     }

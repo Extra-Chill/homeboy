@@ -41,7 +41,7 @@ Most commands can write JSON evidence while still printing human output:
 
 ```bash
 homeboy review --changed-since origin/main --output /tmp/homeboy-results/review.json
-homeboy bench my-project --output /tmp/homeboy-results/bench.json
+homeboy workload run --kind bench my-project --output /tmp/homeboy-results/bench.json
 homeboy runs show <run-id> --output /tmp/homeboy-results/run.json
 ```
 
@@ -49,6 +49,7 @@ That JSON is the handoff point for CI, scheduled automation, and coding agents.
 
 ## 4. Pick Your Next Path
 
+- I want to take a tracker issue through a verified pull request: [Cook a change](workflows/cook-a-change.md)
 - I want to review a branch: [Review a branch](workflows/review-a-branch.md)
 - I want to reproduce CI: [Reproduce CI](workflows/reproduce-ci.md)
 - I want benchmark, trace, fuzz, or run artifacts: [Capture evidence](workflows/capture-evidence.md)

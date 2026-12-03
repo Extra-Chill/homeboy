@@ -1,50 +1,80 @@
-//! Resolve a default extension test gate before Cook admission.
+//! Infer the test gate for a component that is alone in its checkout (#19945).
+//!
+//! [`super::run::apply_component_test_gate_for_siblings`] owns registration;
+//! this module only answers which `review test` commands apply. Cook never
+//! parses CI workflows itself: a linked-extension gate runs `review test`,
+//! which owns workflow-derived tests (#20136), and a package-marker gate names
+//! its extension so `review test` runs that extension natively.
 
 use super::{run::*, run_repository::cook_workspace_path};
+use homeboy::core::component::Component;
 use homeboy_core::{extension, git};
 use homeboy_extension_contract::ExtensionCapability;
 use std::collections::BTreeSet;
 
-pub(super) fn needs_extension_test_gate(args: &AgentTaskCookArgs) -> bool {
-    !args.gates.has_deterministic_gate()
-        && !args.gates.has_retained_contract()
-        && !args.gates.no_component_test_gate
-        && !args.no_finalize
-        && !args.dispatch.core.queue_only
+/// Whether Cook will infer a test gate for this request, so admission accepts
+/// a finalizing Cook without a caller gate. Asks the same owner that later
+/// registers the gate.
+pub(super) fn cook_infers_test_gate(args: &AgentTaskCookArgs) -> bool {
+    if !requests_inferred_test_gate(args) {
+        return false;
+    }
+    let Ok(Some(repository)) = resolve_cook_repository(&mut args.clone()) else {
+        return false;
+    };
+    let Ok(registered) = homeboy::core::component::inventory::registered_base() else {
+        return false;
+    };
+    let siblings = lint_components_in_checkout(&repository.component, registered);
+    let [component] = siblings.as_slice() else {
+        return false;
+    };
+    !single_component_test_gates(args, component).is_empty()
 }
 
-pub(super) fn apply_extension_test_gate(
-    args: &mut AgentTaskCookArgs,
-    repository: &ResolvedCookRepository,
-) {
-    if !needs_extension_test_gate(args) {
-        return;
+/// Caller gates and component `default_verify_gates` own verification; a
+/// read-only Cook needs none.
+fn requests_inferred_test_gate(args: &AgentTaskCookArgs) -> bool {
+    !args.gates.has_deterministic_gate() && !args.gates.no_component_test_gate && !args.no_finalize
+}
+
+/// The `review test` gates Cook infers for a single-component checkout: the
+/// component's linked test extension, or else one gate per changed package
+/// that matches exactly one test-capable extension's `test_package_markers`.
+pub(super) fn single_component_test_gates(
+    args: &AgentTaskCookArgs,
+    component: &Component,
+) -> Vec<String> {
+    if !requests_inferred_test_gate(args) || !component.default_verify_gates.is_empty() {
+        return Vec::new();
     }
-    let component = &repository.component;
-    if let Ok(Some(context)) = extension::resolve::resolve_execution_context_if_available(
+    let Ok(component_path) = component_gate_cwd(component) else {
+        return Vec::new();
+    };
+    if let Ok(Some(_)) = extension::resolve::resolve_execution_context_if_available(
         component,
         ExtensionCapability::Test,
     ) {
-        if let Ok(path) = component_gate_cwd(component) {
-            declare_gate(
-                args,
-                &component.id,
-                &path,
-                &context.extension_id,
-                "component extension",
-                false,
-            );
-        }
-        return;
+        return vec![component_test_gate(&component.id, &component_path)];
     }
+    package_marker_gates(args, component, &component_path)
+}
 
+fn package_marker_gates(
+    args: &AgentTaskCookArgs,
+    component: &Component,
+    component_path: &str,
+) -> Vec<String> {
     let supplied = supplied_checkout(args);
-    let checkout = supplied.as_ref().unwrap_or(&repository.root);
-    let Some(root) = git::repo_root(checkout) else {
-        return;
+    let Some(root) = supplied
+        .as_deref()
+        .or_else(|| Some(Path::new(&component.local_path)))
+        .and_then(git::repo_root)
+    else {
+        return Vec::new();
     };
     let Ok(manifests) = extension::catalog::load_all_extensions() else {
-        return;
+        return Vec::new();
     };
     let detectors: Vec<_> = manifests
         .iter()
@@ -54,7 +84,7 @@ pub(super) fn apply_extension_test_gate(
         })
         .collect();
     if detectors.is_empty() {
-        return;
+        return Vec::new();
     }
     let detect = |package: &Path| {
         let mut matches = detectors.iter().filter(|(_, markers)| {
@@ -81,11 +111,15 @@ pub(super) fn apply_extension_test_gate(
         .ok()
         .map(|_| *id)
     };
-    let Ok(component_path) = component_gate_cwd(component) else {
-        return;
+    let gate = |path: &Path, id: &str| {
+        let path = path.to_str().filter(|path| !path.is_empty()).unwrap_or(".");
+        format!(
+            "{} --extension {}",
+            component_test_gate(&component.id, path),
+            quote_args(&[id.to_string()])
+        )
     };
-    let component_root = root.join(&component_path);
-    let changed = pull_request_paths(args, repository)
+    let changed = pull_request_paths(args, component)
         .or_else(|| checkout_paths(args, &root, supplied.is_some()));
     if let Some(paths) = changed.filter(|paths| !paths.is_empty()) {
         let mut packages = BTreeSet::new();
@@ -95,8 +129,10 @@ pub(super) fn apply_extension_test_gate(
                 .components()
                 .all(|part| matches!(part, std::path::Component::Normal(_)))
             {
-                return;
+                return Vec::new();
             }
+            // Every changed path must belong to a detected package; otherwise
+            // a package-scoped gate would leave part of the change untested.
             let Some((package, id)) = root
                 .join(path)
                 .ancestors()
@@ -105,60 +141,32 @@ pub(super) fn apply_extension_test_gate(
                 .filter(|dir| dir.canonicalize().is_ok_and(|real| real == *dir))
                 .find_map(|dir| detect(dir).map(|id| (dir.to_path_buf(), id)))
             else {
-                return;
+                return Vec::new();
             };
             packages.insert((package, id));
         }
-        for (package, id) in packages {
-            let path = package
-                .strip_prefix(&root)
-                .expect("package is inside checkout");
-            let path = path.to_str().filter(|path| !path.is_empty()).unwrap_or(".");
-            declare_gate(
-                args,
-                &component.id,
-                path,
-                id,
-                "changed paths match package markers",
-                true,
-            );
-        }
-    } else if component_root
+        return packages
+            .into_iter()
+            .map(|(package, id)| {
+                gate(
+                    package
+                        .strip_prefix(&root)
+                        .expect("package is inside checkout"),
+                    id,
+                )
+            })
+            .collect();
+    }
+    let component_root = root.join(component_path);
+    if component_root
         .canonicalize()
         .is_ok_and(|real| real.starts_with(&root))
     {
         if let Some(id) = detect(&component_root) {
-            declare_gate(
-                args,
-                &component.id,
-                &component_path,
-                id,
-                "component matches package markers",
-                true,
-            );
+            return vec![gate(Path::new(component_path), id)];
         }
     }
-}
-
-fn declare_gate(
-    args: &mut AgentTaskCookArgs,
-    component: &str,
-    path: &str,
-    extension: &str,
-    reason: &str,
-    detected: bool,
-) {
-    let mut command = component_test_gate(component, path);
-    if detected {
-        command.push_str(&format!(
-            " --extension {}",
-            quote_args(&[extension.to_string()])
-        ));
-    }
-    args.gates.push_controller_verify(command.clone());
-    args.gates.inferred_test_gates.push(json!({
-        "command": command, "extension": extension, "path": path, "reason": reason,
-    }));
+    Vec::new()
 }
 
 fn supplied_checkout(args: &AgentTaskCookArgs) -> Option<PathBuf> {
@@ -227,10 +235,7 @@ fn nul_paths(bytes: &[u8]) -> Option<Vec<String>> {
     )
 }
 
-fn pull_request_paths(
-    args: &AgentTaskCookArgs,
-    resolved: &ResolvedCookRepository,
-) -> Option<Vec<String>> {
+fn pull_request_paths(args: &AgentTaskCookArgs, component: &Component) -> Option<Vec<String>> {
     let url = normalize_cook_task_url(args.dispatch.task_url.as_deref()?);
     let (repository, kind, number) = {
         let mut parts = url.strip_prefix("https://github.com/")?.split('/');
@@ -243,7 +248,7 @@ fn pull_request_paths(
         }
         (format!("{owner}/{repo}"), kind, number)
     };
-    let remote = super::run_repository::cook_component_repository_remote(&resolved.component)
+    let remote = super::run_repository::cook_component_repository_remote(component)
         .and_then(|url| canonical_remote_identity(&url))?;
     if remote != format!("git://github.com/{}", repository.to_ascii_lowercase()) {
         return None;

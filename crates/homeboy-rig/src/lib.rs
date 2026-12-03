@@ -17,7 +17,6 @@
 //! Deferred to later phases (see example-org/homeboy#1462+): extension-registered
 //! service kinds, spec sharing.
 
-pub mod app;
 mod artifact_index;
 mod capabilities;
 pub mod check;
@@ -41,22 +40,22 @@ mod service;
 mod source;
 pub mod spec;
 mod state;
-pub mod trace_experiment;
 mod workloads;
 
 #[cfg(test)]
 #[path = "../../../tests/core/rig/support.rs"]
 mod rig_test_support;
 
-pub use app::AppLauncherAction;
-pub use app::{AppLauncherOptions, AppLauncherReport};
 // Reachable through `RigRunArtifactIndex`'s public fields.
 pub use artifact_index::{
     for_run_with_artifacts as artifact_index_for_run_with_artifacts, RigRunArtifactIndex,
 };
 pub use artifact_index::{RigRunArtifactRef, RigRunFailedStepRef};
 
-pub use component_resolution::{component_ref, resolve_component, resolve_component_path};
+pub use component_resolution::{
+    component_ref, expand_rig_extension_settings, resolve_component, resolve_component_path,
+    resolve_workload_component,
+};
 pub use install::{
     default_materialize_source_root, discover_rigs, install, install_with_local_source_copy,
     materialize_rig_resource, materialize_rig_resource_with_default_source_root,
@@ -82,15 +81,14 @@ pub use pipeline::PipelineStepOutcome;
 pub use runner::{
     head_sha_and_branch, preflight_effective_component_checkouts, record_effective_component_path,
     run_bench_prepare, run_check, run_check_groups, run_check_groups_with_settings,
-    run_check_with_settings, run_down_with_settings, run_fuzz_prepare, run_lint, run_repair,
-    run_status, run_up, run_up_with_refs, run_up_with_refs_and_settings, snapshot_state,
-    BenchPrepareReport, CheckReport, DownReport, FuzzPrepareReport, RepairReport, RigStatusReport,
-    UpReport,
+    run_check_with_settings, run_down_with_settings, run_fuzz_prepare, run_lint, run_status,
+    run_up, run_up_with_refs, run_up_with_refs_and_settings, snapshot_state, BenchPrepareReport,
+    CheckReport, DownReport, FuzzPrepareReport, RigStatusReport, UpReport,
 };
-// Reachable through `RepairReport`/`RigStatusReport` public fields.
+// Reachable through `RigStatusReport` public fields.
 #[allow(unused_imports)] // consumed by `tests/core/rig/*` via the crate root
 pub use runner::SymlinkStatusState;
-pub use runner::{RepairResourceReport, RigComponentStatusReport, SymlinkStatusReport};
+pub use runner::{RigComponentStatusReport, SymlinkStatusReport};
 #[allow(unused_imports)] // consumed by `tests/core/rig/*` via the crate root
 pub(crate) use service::ServiceStatus;
 pub use source::{
@@ -103,8 +101,7 @@ pub use source::{
 };
 pub use spec::{
     normalize_dependency_materialization_steps, validate_dependency_materialization_steps,
-    AppLauncherPlatform, AppLauncherPreflight, AppLauncherSpec, CheckSpec,
-    DependencyMaterializationArtifactSpec, DependencyMaterializationLogSpec,
+    CheckSpec, DependencyMaterializationArtifactSpec, DependencyMaterializationLogSpec,
     DependencyMaterializationOutputKind, DependencyMaterializationOutputSpec,
     DependencyMaterializationSafety, DependencyMaterializationStepSpec, DiscoverSpec,
     ExecutableRequirementSpec, FilesystemAssertionKind, FilesystemAssertionSpec, LifecycleContract,
@@ -515,9 +512,9 @@ fn stale_source_error(config_root: &Path, id: &str, config_path: &Path) -> Optio
 
     Some(
         Error::validation_invalid_argument("rig_id", problem, Some(id.to_string()), None)
-            .with_hint("Run `homeboy rig sources list` to inspect installed rig sources")
+            .with_hint("Run `homeboy rig install list` to inspect installed rig sources")
             .with_hint(format!(
-                "Restore the source path or remove the stale source: homeboy rig sources remove {}",
+                "Restore the source path or remove the stale source: homeboy rig install remove {}",
                 metadata.package_path
             ))
             .with_hint(format!(

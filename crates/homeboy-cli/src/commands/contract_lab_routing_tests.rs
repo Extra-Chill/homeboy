@@ -13,19 +13,7 @@ fn parsed_command(args: &[&str]) -> Commands {
 
 #[test]
 fn commands_without_workloads_have_no_lab_route_contract() {
-    for args in [
-        ["homeboy", "status"].as_slice(),
-        // trace observe stays local to the observed target.
-        [
-            "homeboy",
-            "trace",
-            "observe",
-            "component",
-            "--watch-process",
-            "homeboy",
-        ]
-        .as_slice(),
-    ] {
+    for args in [["homeboy", "project", "status"].as_slice()] {
         assert!(
             parsed_command(args)
                 .lab_route_contract()
@@ -208,8 +196,8 @@ fn cook_and_fanout_coordinators_stay_controller_local() {
 fn rig_source_management_explains_lab_setup_boundary() {
     for args in [
         ["homeboy", "rig", "install", "./rig-package"].as_slice(),
-        ["homeboy", "rig", "update", "demo-rig"].as_slice(),
-        ["homeboy", "rig", "sources"].as_slice(),
+        ["homeboy", "rig", "install", "update", "demo-rig"].as_slice(),
+        ["homeboy", "rig", "install", "list"].as_slice(),
     ] {
         let command = parsed_command(args);
         let contract = command

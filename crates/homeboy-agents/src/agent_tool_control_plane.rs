@@ -11,7 +11,7 @@ use crate::agent_task::{
     AgentToolPolicy, AgentToolRequest, AgentToolResult, AgentToolResultStatus,
     AGENT_TOOL_RESULT_SCHEMA,
 };
-use homeboy_core::stream_capture::StreamCaptureMetadata;
+use homeboy_core::stream_capture::bound_captured_stream;
 use homeboy_core::{git, worktree};
 
 pub const AGENT_TOOL_DISPATCH_EVIDENCE_SCHEMA: &str = "homeboy/agent-tool-dispatch-evidence/v1";
@@ -19,38 +19,8 @@ pub const AGENT_TOOL_DISPATCH_EVIDENCE_SCHEMA: &str = "homeboy/agent-tool-dispat
 /// Maximum number of bytes retained per captured command stream when surfacing a
 /// control-plane tool failure. The dispatched commands' stdout/stderr are
 /// agent-influenced and otherwise unbounded, so the retained evidence is capped
-/// with truncation metadata before it lands in a diagnostic payload. Mirrors the
-/// bounded-capture pattern used by `agent_task_promotion` / runner exec captures
-/// (#5363).
+/// with truncation metadata before it lands in a diagnostic payload.
 const COMMAND_CAPTURE_LIMIT_BYTES: usize = 65_536;
-
-mod capture {
-    use super::*;
-
-    /// Bound a captured stream to a retained-byte cap, keeping the trailing bytes
-    /// (the most relevant tail for a failure message) and returning the retained
-    /// text plus truncation metadata. Mirrors the `bound_captured_stream` pattern in
-    /// `agent_task_promotion` so a pathological command cannot force an arbitrarily
-    /// large failure payload into memory or logs.
-    pub(crate) fn bound_captured_stream(
-        bytes: &[u8],
-        limit: usize,
-    ) -> (String, StreamCaptureMetadata) {
-        let seen = bytes.len();
-        let retained: &[u8] = if seen > limit {
-            &bytes[seen - limit..]
-        } else {
-            bytes
-        };
-        let metadata = StreamCaptureMetadata {
-            limit_bytes: limit,
-            seen_bytes: seen,
-            retained_bytes: retained.len(),
-            truncated: seen > retained.len(),
-        };
-        (String::from_utf8_lossy(retained).to_string(), metadata)
-    }
-}
 
 mod dispatch {
     use super::*;
@@ -723,7 +693,7 @@ mod workspace_paths {
         path: &str,
     ) -> Result<PathBuf, AgentTaskDiagnostic> {
         let joined = root.join(path);
-        let normalized = normalize_path(&joined);
+        let normalized = homeboy_core::paths::normalize_local_path(&joined);
         if !normalized.starts_with(root) {
             return Err(validation_error(
                 "path",
@@ -732,20 +702,6 @@ mod workspace_paths {
             ));
         }
         Ok(normalized)
-    }
-
-    pub(crate) fn normalize_path(path: &Path) -> PathBuf {
-        let mut normalized = PathBuf::new();
-        for component in path.components() {
-            match component {
-                std::path::Component::ParentDir => {
-                    normalized.pop();
-                }
-                std::path::Component::CurDir => {}
-                other => normalized.push(other.as_os_str()),
-            }
-        }
-        normalized
     }
 }
 
@@ -907,7 +863,6 @@ mod errors {
     }
 }
 
-pub(crate) use capture::*;
 pub use dispatch::*;
 pub(crate) use errors::*;
 pub(crate) use gh_helpers::*;
@@ -925,22 +880,6 @@ mod tests {
         AgentCommandPolicy, AgentCommandRule, AgentToolPolicyRule, AGENT_TOOL_POLICY_SCHEMA,
         AGENT_TOOL_REQUEST_SCHEMA,
     };
-
-    #[test]
-    fn bound_captured_stream_keeps_the_trailing_tail_only_past_the_limit() {
-        let (text, capture) = bound_captured_stream(b"all good", 64);
-        assert_eq!(text, "all good");
-        assert_eq!(capture.seen_bytes, 8);
-        assert_eq!(capture.retained_bytes, 8);
-        assert!(!capture.truncated);
-
-        let blob = format!("{}TAIL-ERR", "x".repeat(100));
-        let (text, capture) = bound_captured_stream(blob.as_bytes(), 8);
-        assert_eq!(text, "TAIL-ERR");
-        assert_eq!(capture.seen_bytes, blob.len());
-        assert_eq!(capture.retained_bytes, 8);
-        assert!(capture.truncated);
-    }
 
     #[test]
     fn command_error_bounds_oversized_streams_with_truncation_metadata() {

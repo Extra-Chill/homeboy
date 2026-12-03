@@ -361,7 +361,7 @@ fn ensure_running_failure_delete_error_routes_bytes_to_owned_cleanup() {
     .expect("store");
     let run = store
         .start_run(
-            homeboy_core::observation::NewRunRecord::builder("runner_connect_failure").build(),
+            homeboy_core::observation::NewRunRecordBuilder::new("runner_connect_failure").build(),
         )
         .expect("start run");
     let source = artifact_root.path().join("evidence.json");

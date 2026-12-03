@@ -190,9 +190,12 @@ fn deliver_once(subject_id: &str, event: &NotifyEvent) {
         )),
     );
     match delivery.disposition {
-        NotifyOutboxDisposition::Delivered | NotifyOutboxDisposition::Queued { .. } => {
+        NotifyOutboxDisposition::Delivered
+        | NotifyOutboxDisposition::Skipped
+        | NotifyOutboxDisposition::Queued { .. } => {
             // Atomic rename consumes the provisional marker. Queued events
-            // belong to the outbox now, even across daemon recovery.
+            // belong to the outbox now, even across daemon recovery, and a
+            // transport's intentional skip is its final answer.
             let _ = std::fs::rename(&claim, &confirmed);
         }
         NotifyOutboxDisposition::Dropped | NotifyOutboxDisposition::Rejected { .. } => {

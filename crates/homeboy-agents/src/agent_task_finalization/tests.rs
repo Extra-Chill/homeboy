@@ -74,8 +74,8 @@ pub(super) struct MockBackend {
     identity_error: bool,
     hydrate_error: bool,
     hydrate_run_id: Option<String>,
-    lifecycle: Option<AgentTaskPrDurableRun>,
-    gate_proof: Option<AgentTaskPrDurableGateProof>,
+    pub(super) lifecycle: Option<AgentTaskPrDurableRun>,
+    pub(super) gate_proof: Option<AgentTaskPrDurableGateProof>,
     committed: bool,
     pushed: bool,
     pub(super) created: bool,
@@ -220,6 +220,9 @@ impl AgentTaskPrFinalizationBackend for MockBackend {
 
     fn publication_base_sha(&mut self, _path: &str, _base: &str) -> Result<Option<String>> {
         self.publication_observed_after_pr_lookup = self.pr_lookup_complete;
+        if self.real_git {
+            return RealAgentTaskPrFinalizationBackend.publication_base_sha(_path, _base);
+        }
         Ok(self.publication_base_sha.clone())
     }
 
@@ -231,6 +234,23 @@ impl AgentTaskPrFinalizationBackend for MockBackend {
         _live_base_sha: &str,
     ) -> Option<u64> {
         self.publication_base_behind_by
+    }
+
+    fn reverify_on_publication_base(
+        &mut self,
+        options: &AgentTaskPrFinalizationOptions,
+        promotion: &crate::agent_task_promotion::AgentTaskPromotionReport,
+        live_base: &str,
+        original_commit: &str,
+        lifecycle_store: &crate::agent_task_lifecycle::AgentTaskLifecycleStore,
+    ) -> Result<AgentTaskReverifiedPublication> {
+        RealAgentTaskPrFinalizationBackend.reverify_on_publication_base(
+            options,
+            promotion,
+            live_base,
+            original_commit,
+            lifecycle_store,
+        )
     }
 
     fn validate_publication_identity(
@@ -416,8 +436,10 @@ impl AgentTaskPrFinalizationBackend for MockBackend {
     }
 }
 
+/// A gate that also fails on base does not verify the candidate (#19943), so
+/// an accepted inherited gate result never crosses the finalization boundary.
 #[test]
-fn publishes_with_accepted_inherited_gate_without_policy_opt_in() {
+fn refuses_accepted_inherited_gate_at_finalization() {
     let mut backend = MockBackend {
         changed_files: vec!["src/lib.rs".to_string()],
         ..Default::default()
@@ -430,19 +452,14 @@ fn publishes_with_accepted_inherited_gate_without_policy_opt_in() {
     inherited.status = HomeboyGateStatus::AcceptedInheritedFailure;
     options.normalized_gate_results.push(inherited);
 
-    let report = finalize_pr_with_backend(options, &mut backend).expect("publish non-regression");
-    assert_eq!(report.status.as_str(), "review_ready");
-    assert!(backend.created);
-    let inherited = report
-        .normalized_gate_results
-        .iter()
-        .find(|gate| gate.id == "baseline-check")
-        .expect("inherited evidence retained");
-    assert_eq!(
-        inherited.status,
-        HomeboyGateStatus::AcceptedInheritedFailure
+    let error = finalize_pr_with_backend(options, &mut backend)
+        .expect_err("baseline-red gate does not publish");
+    assert!(
+        error.message.contains("cargo test baseline_check"),
+        "{}",
+        error.message
     );
-    assert_eq!(inherited.name, "cargo test baseline_check");
+    assert!(!backend.created && !backend.committed && !backend.pushed);
 }
 
 #[test]
@@ -1889,20 +1906,21 @@ fn durable_finalization_rejects_red_gates_when_latest_producer_failed() {
 }
 
 #[test]
-fn durable_finalization_recovers_served_model_with_proven_inherited_gate() {
-    for (proven, served_model, refusal) in [
-        (true, Some("gpt-6.1-sol"), None),
-        (false, Some("gpt-6.1-sol"), Some("gates are not green")),
-        (true, None, None),
+fn durable_finalization_recovers_served_model_and_refuses_inherited_gate() {
+    // A gate the base also fails does not verify the candidate (#19943).
+    for (inherited_gate, served_model, refusal) in [
+        (false, Some("gpt-6.1-sol"), None),
+        (true, Some("gpt-6.1-sol"), Some("gates are not green")),
+        (false, None, None),
     ] {
         let mut gate_proof = successful_gate_proof();
         gate_proof.promotion.changed_files = vec!["src/lib.rs".to_string()];
-        let mut inherited =
-            serde_json::to_value(&gate_proof.promotion.deterministic_gates[0]).unwrap();
-        inherited["id"] = json!("inherited");
-        inherited["status"] = json!("accepted_inherited_failure");
-        inherited["exit_code"] = json!(1);
-        if proven {
+        if inherited_gate {
+            let mut inherited =
+                serde_json::to_value(&gate_proof.promotion.deterministic_gates[0]).unwrap();
+            inherited["id"] = json!("inherited");
+            inherited["status"] = json!("accepted_inherited_failure");
+            inherited["exit_code"] = json!(1);
             inherited["failure_evidence"] = json!({
                 "classification": "candidate_code", "summary": "baseline failure",
                 "command": "cargo test", "exit_code": 1, "agent_feedback": "inherited"
@@ -1911,15 +1929,15 @@ fn durable_finalization_recovers_served_model_with_proven_inherited_gate() {
                 "base_ref": "main", "exit_code": 1, "failure_fingerprint": "same",
                 "matches_candidate_failure": true, "result": "baseline_red"
             });
+            gate_proof
+                .promotion
+                .deterministic_gates
+                .push(serde_json::from_value(inherited).unwrap());
+            let mut normalized = gate_proof.promotion.gate_results[0].clone();
+            normalized.id = "inherited".to_string();
+            normalized.status = HomeboyGateStatus::AcceptedInheritedFailure;
+            gate_proof.promotion.gate_results.push(normalized);
         }
-        gate_proof
-            .promotion
-            .deterministic_gates
-            .push(serde_json::from_value(inherited).unwrap());
-        let mut normalized = gate_proof.promotion.gate_results[0].clone();
-        normalized.id = "inherited".to_string();
-        normalized.status = HomeboyGateStatus::AcceptedInheritedFailure;
-        gate_proof.promotion.gate_results.push(normalized);
         let mut lifecycle = successful_lifecycle("");
         lifecycle.lifecycle.execution.state = RunExecutionState::CandidateRecoverable;
         lifecycle.provider_runtime[0].state = ProviderRuntimeState::Failed;
@@ -1940,7 +1958,7 @@ fn durable_finalization_recovers_served_model_with_proven_inherited_gate() {
             assert!(error.message.contains(reason), "{}", error.message);
             assert!(!backend.committed && !backend.pushed && !backend.created);
         } else {
-            let report = result.expect("proven inherited failure with served model publishes");
+            let report = result.expect("green gates with served model publish");
             assert_eq!(report.review_dossier.ai_assistance.model, "GPT-5.5");
             assert!(backend.created);
         }
@@ -2231,7 +2249,7 @@ fn terminal_run(
     }
 }
 
-fn successful_lifecycle(model: &str) -> AgentTaskPrDurableRun {
+pub(super) fn successful_lifecycle(model: &str) -> AgentTaskPrDurableRun {
     terminal_run(
         RunExecutionState::Succeeded,
         vec![ProviderRuntimeLifecycle {
@@ -2325,7 +2343,7 @@ fn durable_succeeded_outcome(task_id: &str, metadata: serde_json::Value) -> Agen
     }
 }
 
-fn successful_gate_proof() -> AgentTaskPrDurableGateProof {
+pub(super) fn successful_gate_proof() -> AgentTaskPrDurableGateProof {
     AgentTaskPrDurableGateProof {
         run_id: "cook-3678".to_string(),
         promotion: serde_json::from_value(json!({
@@ -2707,4 +2725,101 @@ fn executed_model_is_stored_once_and_named_by_status_and_finalization() {
             );
         });
     }
+}
+
+/// A multi-component Cook commits and publishes each changed linked worktree,
+/// then links every PR, the primary included, in the declared merge order
+/// (#20274).
+#[test]
+fn linked_components_publish_in_declared_merge_order() {
+    use crate::agent_task_linked_components::{
+        publish_linked_pull_requests, AgentTaskLinkedComponent, AgentTaskLinkedComponents,
+        AgentTaskLinkedPrimary,
+    };
+    let (_guard, producer) =
+        homeboy_core::test_support::shared_committed_git_repo_fixture("linked-producer");
+    let base_sha = homeboy_core::git::rev_parse(&producer, "HEAD").expect("base sha");
+    homeboy_core::test_support::run_git_fixture_command(
+        &producer,
+        &["config", "user.name", "Homeboy Bot"],
+    );
+    homeboy_core::test_support::run_git_fixture_command(
+        &producer,
+        &["config", "user.email", "bot@example.test"],
+    );
+    std::fs::write(producer.join("contract.txt"), "v2\n").expect("change producer");
+    let (_unchanged_guard, unchanged) =
+        homeboy_core::test_support::shared_committed_git_repo_fixture("linked-unchanged");
+    let linked =
+        |component: &str, path: &std::path::Path, base_sha: String| AgentTaskLinkedComponent {
+            component: component.into(),
+            handle: format!("{component}@fix-1"),
+            path: path.display().to_string(),
+            branch: "fix/1".into(),
+            base: "main".into(),
+            base_sha,
+        };
+    let unchanged_sha = homeboy_core::git::rev_parse(&unchanged, "HEAD").expect("unchanged sha");
+    let components = AgentTaskLinkedComponents::new(
+        "consumer",
+        vec![
+            linked("producer", &producer, base_sha.clone()),
+            linked("docs", &unchanged, unchanged_sha),
+        ],
+    );
+    let mut backend = MockBackend {
+        existing_body: Some("Primary body".into()),
+        ..Default::default()
+    };
+
+    let publication = publish_linked_pull_requests(
+        &mut backend,
+        &components,
+        AgentTaskLinkedPrimary {
+            path: "/work/consumer",
+            pr: AgentTaskPrRef {
+                number: 7,
+                url: "https://github.com/Extra-Chill/consumer/pull/7".into(),
+                is_draft: false,
+            },
+            title: "fix: change the contract",
+        },
+    )
+    .expect("linked publication");
+
+    let order: Vec<_> = publication
+        .merge_order
+        .iter()
+        .map(|entry| {
+            (
+                entry.position,
+                entry.component.as_str(),
+                entry.status.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        order,
+        [
+            (1, "consumer", "primary"),
+            (2, "producer", "created"),
+            (3, "docs", "unchanged")
+        ]
+    );
+    let head = homeboy_core::git::rev_parse(&producer, "HEAD").expect("head sha");
+    assert_ne!(head, base_sha, "linked change committed");
+    assert_eq!(backend.pushed_commit_sha.as_deref(), Some(head.as_str()));
+    assert_eq!(
+        backend.create_calls, 1,
+        "unchanged component publishes nothing"
+    );
+    // The primary PR is rewritten last and names the linked PR in order.
+    assert!(backend.last_body.starts_with("Primary body"));
+    assert!(backend
+        .last_body
+        .contains("1. `consumer`: this pull request"));
+    assert!(backend
+        .last_body
+        .contains("2. `producer`: https://github.com/Extra-Chill/homeboy/pull/123"));
+    assert!(backend.last_body.contains("3. `docs`: no change"));
 }

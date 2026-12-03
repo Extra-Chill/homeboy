@@ -63,7 +63,7 @@ fn assert_contract(surface: &str, value: &Value) -> CookSummary {
 #[test]
 fn every_cook_read_surface_emits_the_same_cook_summary() {
     let record = gate_failed_record();
-    let expected = cook_summary::of_record(&record);
+    let expected = homeboy::agents::agent_task_service::cook_summary(&record);
     expected
         .validate()
         .expect("projection honours the contract");
@@ -108,7 +108,10 @@ fn every_cook_read_surface_emits_the_same_cook_summary() {
         "run_id": "run-1",
         "summary": "agent_task.gate_failed: cargo-test failed",
     });
-    cook_summary::attach(&mut diagnose, Some(cook_summary::of_record(&record)));
+    cook_summary::attach(
+        &mut diagnose,
+        Some(homeboy::agents::agent_task_service::cook_summary(&record)),
+    );
 
     // Cook launch output, compact and --full.
     let report = json!({

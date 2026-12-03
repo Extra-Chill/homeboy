@@ -1,7 +1,3 @@
-use std::io::Read;
-
-use homeboy_core::stream_capture::StreamCaptureMetadata;
-
 mod preflight;
 mod prepare;
 mod release_plan;
@@ -19,37 +15,10 @@ pub(super) use release_plan::{
 /// Maximum number of bytes retained when reading a version-target file out of a
 /// deploy artifact. The artifact is downloaded release content and therefore
 /// attacker-influenced, so the retained bytes are capped with truncation
-/// metadata rather than slurping an unbounded `read_to_string`. Mirrors the
-/// bounded-capture pattern used by `agent_task_promotion` / runner exec captures
-/// (#5363). The cap is generous: a real version manifest is a few kilobytes, so
+/// metadata rather than slurping an unbounded `read_to_string`. A real version
+/// manifest is a few kilobytes, so
 /// the trailing window still contains any plausible version string.
 const ARTIFACT_VERSION_READ_LIMIT_BYTES: usize = 65_536;
-
-/// Read at most `limit` bytes from `reader`, keeping the trailing tail (the most
-/// relevant window for a version string that lives near the end of a manifest)
-/// and returning the retained text plus truncation metadata. Mirrors the
-/// `bound_captured_stream` pattern in `agent_task_promotion` so artifact reads
-/// cannot grow without bound.
-fn bound_captured_read<R: Read>(
-    mut reader: R,
-    limit: usize,
-) -> std::io::Result<(String, StreamCaptureMetadata)> {
-    let mut bytes = Vec::new();
-    reader.read_to_end(&mut bytes)?;
-    let seen = bytes.len();
-    let retained: &[u8] = if seen > limit {
-        &bytes[seen - limit..]
-    } else {
-        &bytes
-    };
-    let metadata = StreamCaptureMetadata {
-        limit_bytes: limit,
-        seen_bytes: seen,
-        retained_bytes: retained.len(),
-        truncated: seen > retained.len(),
-    };
-    Ok((String::from_utf8_lossy(retained).to_string(), metadata))
-}
 
 #[cfg(test)]
 mod tests {
@@ -60,7 +29,7 @@ mod tests {
     use super::prepare::prepare_component_deploy;
     use super::release_plan::{release_artifact_plan, should_try_download_release_artifact};
     use super::strategies::{cleanup_deploy_build_artifact, post_deploy_expected_version};
-    use super::{bound_captured_read, ReleaseArtifactPlan};
+    use super::ReleaseArtifactPlan;
     use crate::types::{DeployConfig, PreparedDeployArtifact};
     use homeboy_core::component::{
         ArtifactInput, Component, ComponentScriptsConfig, VersionTarget,
@@ -68,23 +37,6 @@ mod tests {
     use homeboy_core::project::Project;
     use homeboy_test_support::git::run as git;
     use std::io::Write;
-
-    #[test]
-    fn bound_captured_read_keeps_trailing_tail_and_reports_truncation() {
-        let (text, capture) = bound_captured_read(&b"Version: 1.2.3"[..], 64).expect("read");
-        assert_eq!(text, "Version: 1.2.3");
-        assert_eq!(capture.retained_bytes, 14);
-        assert!(!capture.truncated);
-
-        // The version string lives at the END of the manifest, so the retained
-        // trailing tail must still surface it even when the head is dropped.
-        let blob = format!("{}Version: 9.9.9", "x".repeat(100));
-        let (text, capture) = bound_captured_read(blob.as_bytes(), 16).expect("read");
-        assert_eq!(capture.seen_bytes, blob.len());
-        assert_eq!(capture.retained_bytes, 16);
-        assert!(capture.truncated);
-        assert!(text.ends_with("Version: 9.9.9"));
-    }
 
     #[test]
     fn prepared_artifact_skips_local_build_and_drives_post_deploy_version() {

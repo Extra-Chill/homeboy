@@ -7,6 +7,7 @@ use homeboy_control_plane_contract::{
     ControlPlaneAction, CookSummary, CookSummaryBenchCompare, CookSummaryGate,
     COOK_SUMMARY_FAILING_TEST_LIMIT, COOK_SUMMARY_GATE_LIMIT, COOK_SUMMARY_SCHEMA,
 };
+use homeboy_engine_primitives::text::short_sha;
 use serde_json::Value;
 
 use super::cook_delivery::gate_name;
@@ -148,19 +149,16 @@ fn attempt_line(attempt: u32, record: &AgentTaskRunRecord, latest: bool) -> Stri
         "published".to_string()
     } else if !latest {
         if candidate_sha.is_some() {
-            "superseded"
+            format!("superseded ({})", state.status)
         } else {
-            "discarded"
+            "discarded".to_string()
         }
-        .to_string()
-    } else if candidate_sha.is_none() && state.terminal {
+    } else if candidate_sha.is_none() && !state.is_provisional() {
         "discarded".to_string()
     } else {
         state.status.to_string()
     };
-    let sha = candidate_sha
-        .map(|sha| sha.chars().take(12).collect::<String>())
-        .unwrap_or_else(|| "none".to_string());
+    let sha = candidate_sha.as_deref().map(short_sha).unwrap_or("none");
     let reason = (sha == "none")
         .then(|| {
             record
@@ -175,6 +173,50 @@ fn attempt_line(attempt: u32, record: &AgentTaskRunRecord, latest: bool) -> Stri
     format!("attempt {attempt}: {sha} · gates {gates} · {disposition}{reason}")
 }
 
+/// Lightweight polling view of a durable Cook or attempt, without hydrating
+/// gate reports, reading attempt history, or contacting the runner.
+#[derive(serde::Serialize)]
+pub struct CookStatusSummary {
+    pub state: String,
+    pub phase: String,
+    pub stop_reason: Option<String>,
+    pub pr_url: Option<String>,
+    pub published_sha: Option<String>,
+}
+
+pub fn cook_status_summary(id: &str) -> homeboy_core::Result<CookStatusSummary> {
+    let record = AgentTaskLifecycleStore::from_environment()?.read_cook_status_record(id)?;
+    let state = CookRunState::of(&record);
+    let delivery = CookDelivery::from_run_metadata(&record.metadata);
+    let publication = delivery
+        .as_ref()
+        .and_then(|delivery| delivery.publication.as_ref())
+        .filter(|publication| publication.published);
+    let stop_reason = if state.is_provisional() {
+        None
+    } else {
+        delivery
+            .as_ref()
+            .and_then(|delivery| delivery.blocker.as_ref())
+            .map(|blocker| format!("{}: {}", blocker.code.as_str(), blocker.message))
+            .or_else(|| {
+                publication
+                    .is_none()
+                    .then(|| why_no_pr(&state, None))
+                    .flatten()
+            })
+            .and_then(|reason| bounded_attempt_reason(&reason))
+    };
+    Ok(CookStatusSummary {
+        state: state.status.to_string(),
+        phase: state.phase.as_str().to_string(),
+        stop_reason,
+        pr_url: publication.and_then(|publication| publication.pr_url.clone()),
+        published_sha: publication
+            .and_then(|publication| publication.head_sha().map(str::to_string)),
+    })
+}
+
 fn project_summary(record: &AgentTaskRunRecord) -> CookSummary {
     let state = CookRunState::of(record);
     let delivery = CookDelivery::from_run_metadata(&record.metadata);
@@ -185,12 +227,7 @@ fn project_summary(record: &AgentTaskRunRecord) -> CookSummary {
         .as_ref()
         .and_then(|delivery| delivery.publication.as_ref());
     let head_sha = publication
-        .and_then(|publication| {
-            publication
-                .pushed_sha
-                .clone()
-                .or_else(|| publication.commit.clone())
-        })
+        .and_then(|publication| publication.head_sha().map(str::to_string))
         .or_else(|| {
             candidate
                 .and_then(|candidate| candidate.candidate.as_ref())
@@ -221,15 +258,15 @@ fn project_summary(record: &AgentTaskRunRecord) -> CookSummary {
         .as_ref()
         .and_then(CookDelivery::pr_url)
         .map(str::to_string);
-    let why_no_pr = pr_url
-        .is_none()
+    let terminal = !state.is_provisional();
+    let why_no_pr = (terminal && pr_url.is_none())
         .then(|| why_no_pr(&state, delivery.as_ref()))
         .flatten();
     CookSummary {
         schema: COOK_SUMMARY_SCHEMA.to_string(),
         status: state.status.to_string(),
         phase: state.phase.as_str().to_string(),
-        terminal: state.terminal,
+        terminal,
         head_sha: head_sha.filter(|sha| !sha.trim().is_empty()),
         base_sha: base_sha.filter(|sha| !sha.trim().is_empty()),
         gates: summary_gates(record, delivery.as_ref()),
@@ -243,10 +280,15 @@ fn project_summary(record: &AgentTaskRunRecord) -> CookSummary {
     }
 }
 
-/// `<status>` or `<status>: <reason>` from the Cook's persisted notification
-/// outcome (its start until a terminal outcome replaces it), so a rejected or
-/// unconfigured notification is visible
-/// on every Cook read instead of only in the transport's dead letters.
+/// `<status>`, `<status>: <reason>` or `<status>: <reason> (<details>)` from
+/// the Cook's persisted notification outcome (its start until a terminal
+/// outcome replaces it), so a rejected, unconfigured or failing notification is
+/// visible on every Cook read instead of only in the transport's dead letters.
+///
+/// A failed delivery names the transport's HTTP status and failure kind. A
+/// queued one reads its retry progress from the outbox, which owns redelivery:
+/// attempts made against the budget while it retries, and `dead_lettered` once
+/// the drain gave up.
 fn notification_line(
     store: &AgentTaskLifecycleStore,
     record: &AgentTaskRunRecord,
@@ -256,15 +298,50 @@ fn notification_line(
         .read_cook_notification_outcome(cook_id)
         .ok()
         .flatten()?;
-    let status = outcome.get("status").and_then(Value::as_str)?;
-    let reason = ["rejection_reason", "error_class", "suppression_reason"]
-        .iter()
-        .find_map(|key| outcome.get(*key).and_then(Value::as_str))
-        .filter(|_| status != "delivered");
-    Some(match reason {
+    let mut status = outcome.get("status").and_then(Value::as_str)?;
+    if status == "delivered" {
+        return Some(status.to_string());
+    }
+    let reason = [
+        "rejection_reason",
+        "error_class",
+        "suppression_reason",
+        "skip_reason",
+    ]
+    .iter()
+    .find_map(|key| outcome.get(*key).and_then(Value::as_str));
+    let failure = &outcome["transport_result"]["error"];
+    let mut details: Vec<String> = [
+        failure["http_status"]
+            .as_u64()
+            .map(|code| format!("HTTP {code}")),
+        failure["kind"].as_str().map(str::to_string),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let queued = outcome["outbox_entry_id"]
+        .as_str()
+        .filter(|_| status == "queued")
+        .and_then(homeboy_core::notify_outbox::entry_state);
+    if let Some((state, entry)) = queued {
+        if state == homeboy_core::notify_outbox::NotifyOutboxEntryState::DeadLettered {
+            status = "dead_lettered";
+        }
+        details.push(format!(
+            "{}/{} attempts",
+            entry.attempts,
+            homeboy_core::notify_outbox::MAX_ATTEMPTS
+        ));
+    }
+    let mut line = match reason {
         Some(reason) if reason != status => format!("{status}: {reason}"),
         _ => status.to_string(),
-    })
+    };
+    if !details.is_empty() {
+        line.push_str(&format!(" ({})", details.join(", ")));
+    }
+    Some(line)
 }
 
 /// The summary of the run `run_id` names, read without initializing or
@@ -352,7 +429,7 @@ fn summary_gates(
 /// A bench gate's verdict and artifact, from the evidence its gate report
 /// carries (#18869).
 fn bench_compare(gate: &Value) -> Option<CookSummaryBenchCompare> {
-    let evidence: homeboy_core::bench_compare::BenchCompareGateEvidence =
+    let evidence: homeboy_core::extension::workload::corpus::BenchCompareGateEvidence =
         serde_json::from_value(gate.get("bench_compare")?.clone()).ok()?;
     Some(CookSummaryBenchCompare {
         passed: evidence.passed,

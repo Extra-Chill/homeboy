@@ -967,7 +967,7 @@ fn managed_dead_lease_never_spawns_even_when_owner_lock_is_available() {
 #[test]
 fn managed_ownership_survives_missing_lease_and_unlocked_restart_window() {
     with_isolated_home(|_| {
-        let path = super::super::state_path().unwrap();
+        let path = crate::paths::daemon_state_file().unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         super::super::service_manager::record_owner(crate::daemon::DaemonServiceManager::Systemd)
             .unwrap();

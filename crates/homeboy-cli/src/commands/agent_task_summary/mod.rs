@@ -19,7 +19,7 @@ pub(crate) fn agent_task_summary_kind(args: &AgentTaskArgs) -> Option<AgentTaskS
     match &args.command {
         AgentTaskCommand::Cook(_) => Some(AgentTaskSummaryKind::Cook),
         AgentTaskCommand::Recover(_) => Some(AgentTaskSummaryKind::Recover),
-        AgentTaskCommand::Status(_) => Some(AgentTaskSummaryKind::Status),
+        AgentTaskCommand::Status(args) if !args.summary => Some(AgentTaskSummaryKind::Status),
         AgentTaskCommand::Review(_) => Some(AgentTaskSummaryKind::Review),
         AgentTaskCommand::Providers(_) => Some(AgentTaskSummaryKind::Providers),
         AgentTaskCommand::Capacity(_) => Some(AgentTaskSummaryKind::Capacity),
@@ -41,12 +41,28 @@ pub(crate) fn render_agent_task_summary(
         AgentTaskSummaryKind::Capacity => render_capacity_summary(payload),
     };
     summary.map(|mut summary| {
+        let revision = match kind {
+            AgentTaskSummaryKind::Cook => payload.pointer("/completion/published_revision"),
+            AgentTaskSummaryKind::Status => payload.get("published_revision"),
+            _ => None,
+        };
+        if let Some(revision) = revision.and_then(|value| {
+            serde_json::from_value::<homeboy::agents::agent_task_service::CookPublishedRevision>(
+                value.clone(),
+            )
+            .ok()
+        }) {
+            summary.truncate(summary.trim_end().len());
+            summary.push('\n');
+            summary.push_str(&revision.headline());
+        }
         if matches!(
             kind,
             AgentTaskSummaryKind::Cook
                 | AgentTaskSummaryKind::Status
                 | AgentTaskSummaryKind::Recover
-        ) && !summary.starts_with("Cook preview")
+        ) && payload["schema"] != homeboy::agents::agent_task_service::COOK_STATUS_BATCH_SCHEMA
+            && !summary.starts_with("Cook preview")
             && !summary.contains("Placement:")
         {
             summary.truncate(summary.trim_end().len());
@@ -807,11 +823,24 @@ fn render_cook_preview_summary(payload: &Value) -> Option<String> {
         format!("Model: {model}"),
         format!("Destination: {destination}"),
         format!("Gates: {public_gates} public, {private_gates} private"),
-        format!(
-            "Replay: {}",
-            homeboy::core::engine::shell::quote_args(&replay)
-        ),
     ];
+    if let Some(entries) = resolved.pointer("/gates/entries").and_then(Value::as_array) {
+        for gate in entries {
+            let Some(source) = gate["source"].as_str() else {
+                continue;
+            };
+            let program = if let Some(path) = gate["path"].as_str() {
+                let first_line = gate["first_line"].as_str().unwrap_or_default();
+                format!("{path}: {first_line}")
+            } else {
+                gate["command"].as_str().unwrap_or("<redacted>").to_string()
+            };
+            lines.push(format!(
+                "  {source}: {}",
+                program.replace('\r', "\\r").replace('\n', "\\n")
+            ));
+        }
+    }
     if let Some(limit) = resolved
         .pointer("/gates/timeout_seconds")
         .and_then(Value::as_u64)
@@ -821,25 +850,14 @@ fn render_cook_preview_summary(payload: &Value) -> Option<String> {
             .and_then(Value::as_u64)
             .map(|seconds| format!(", no-progress limit {seconds}s"))
             .unwrap_or_default();
-        lines.insert(
-            6,
-            format!(
-                "Gate limits: {limit}s per gate{no_progress} (on Lab, dependency setup counts toward the gate limit)"
-            ),
-        );
+        lines.push(format!(
+            "Gate limits: {limit}s per gate{no_progress} (on Lab, dependency setup counts toward the gate limit)"
+        ));
     }
-    if let Some(inferred) = resolved
-        .pointer("/gates/inferred_tests")
-        .and_then(Value::as_array)
-    {
-        for gate in inferred {
-            if let (Some(command), Some(reason)) =
-                (gate["command"].as_str(), gate["reason"].as_str())
-            {
-                lines.push(format!("Inferred test gate: {command} ({reason})"));
-            }
-        }
-    }
+    lines.push(format!(
+        "Replay: {}",
+        homeboy::core::engine::shell::quote_args(&replay)
+    ));
     if let Some(deferred) = resolved
         .pointer("/gate_contract_validation/deferred_public")
         .and_then(Value::as_array)
@@ -1063,16 +1081,34 @@ fn compact_status_text(text: &str, limit: usize) -> String {
 }
 
 #[test]
-fn partial_publication_status_names_partial_success() {
-    let payload = serde_json::json!({
-        "schema": "homeboy/control-plane-run/v1",
-        "run": "cook-partial",
-        "state": "succeeded",
-        "publication": {"state": "succeeded_partial", "id": "https://github.com/o/r/pull/1"}
-    });
-    assert!(render_status_summary(&payload)
-        .unwrap()
-        .starts_with("Agent task succeeded_partial\n"));
+fn status_headline_names_the_candidate_outcome() {
+    for (candidate, publication, headline) in [
+        (None, "succeeded_partial", "succeeded_partial"),
+        (
+            Some("gate_failed"),
+            "draft_published",
+            "finished: gates failed (draft published)",
+        ),
+        (
+            Some("gate_failed"),
+            "not_published",
+            "finished: gates failed",
+        ),
+        (Some("apply_ready"), "published", "succeeded"),
+    ] {
+        let payload = serde_json::json!({
+            "schema": "homeboy/control-plane-run/v1",
+            "run": "cook",
+            "state": "succeeded",
+            "candidate": candidate.map(|state| serde_json::json!({"state": state})),
+            "publication": {"state": publication, "id": "https://github.com/o/r/pull/1"}
+        });
+        let summary = render_status_summary(&payload).unwrap();
+        assert!(
+            summary.starts_with(&format!("Agent task {headline}\n")),
+            "{summary}"
+        );
+    }
 }
 
 const PSI_RESOURCES: [&str; 3] = ["cpu", "io", "memory"];
@@ -1221,27 +1257,90 @@ fn pressure_evidence_lines(lines: &mut Vec<String>, blocker: &Value, details: &V
     }
 }
 
+fn render_batch_status_summary(payload: &Value) -> Option<String> {
+    use std::fmt::Write;
+
+    let rows = payload["rows"].as_array()?;
+    let mut summary =
+        String::from("COOK ID\tSTATE\tPR URL\tGATES (passed/failed/pending)\tELAPSED");
+    for row in rows {
+        let gates = &row["gates"];
+        let gates = if gates.is_null() {
+            "-".to_string()
+        } else {
+            format!(
+                "{}/{}/{}",
+                gates["passed"], gates["failed"], gates["pending"]
+            )
+        };
+        let elapsed = row["elapsed_ms"]
+            .as_u64()
+            .map(|ms| format!("{:.3}s", ms as f64 / 1000.0))
+            .unwrap_or_else(|| "-".to_string());
+        let _ = write!(
+            summary,
+            "\n{}\t{}\t{}\t{gates}\t{elapsed}",
+            row["cook_id"].as_str().unwrap_or("-"),
+            row["state"].as_str().unwrap_or("unknown"),
+            row["pr_url"].as_str().unwrap_or("-"),
+        );
+    }
+    Some(summary)
+}
+
 fn render_status_summary(payload: &Value) -> Option<String> {
-    if string_value(payload, &["schema"])? != "homeboy/control-plane-run/v1" {
+    let schema = string_value(payload, &["schema"])?;
+    if schema == homeboy::agents::agent_task_service::COOK_STATUS_BATCH_SCHEMA {
+        return render_batch_status_summary(payload);
+    }
+    if schema != "homeboy/control-plane-run/v1" {
         return None;
     }
     let run_id = string_value(payload, &["run"])?;
     let state = string_value(payload, &["state"]).unwrap_or("unknown");
     // The headline and the JSON envelope's `status` both name the task's own
     // state from this one projection, so they cannot disagree (#18638).
-    let headline = if state == "succeeded"
-        && string_value(payload, &["publication", "state"]) == Some("succeeded_partial")
-    {
-        "succeeded_partial"
-    } else {
-        state
+    // A run that published a gate-failed candidate finished its work, but the
+    // candidate did not pass: say so instead of "succeeded".
+    let publication = string_value(payload, &["publication", "state"]);
+    let headline = match (
+        state,
+        string_value(payload, &["candidate", "state"]),
+        publication,
+    ) {
+        ("succeeded", Some("gate_failed"), Some("draft_published")) => {
+            "finished: gates failed (draft published)"
+        }
+        ("succeeded", Some("gate_failed"), _) => "finished: gates failed",
+        ("succeeded", _, Some("succeeded_partial")) => "succeeded_partial",
+        _ => state,
     };
     let mut lines = vec![format!("Agent task {headline}"), format!("Run: {run_id}")];
     if let Some(cook_id) = string_value(payload, &["cook_id"]) {
         lines.push(format!("Cook ID: {cook_id}"));
     }
     if let Some(phase) = string_value(payload, &["phase"]) {
-        lines.push(format!("Phase: {phase}"));
+        let qualifier = if payload["provisional"] == true {
+            " (provisional)"
+        } else {
+            ""
+        };
+        lines.push(format!("Phase: {phase}{qualifier}"));
+    }
+    if string_value(payload, &["owner", "kind"]) == Some("cook_continuation") {
+        if let Some(pid) = payload["live_phase"]["owner_pid"].as_u64() {
+            lines.push(format!("Terminal continuation worker: PID {pid}"));
+        }
+        if let Some(job) = string_value(payload, &["live_phase", "runner_job_id"]) {
+            lines.push(format!("Lab gate job: {job}"));
+        }
+        let phase = &payload["live_phase"];
+        if let (Some(retry), Some(limit)) = (
+            phase["continuation_retry"].as_u64(),
+            phase["continuation_retry_limit"].as_u64(),
+        ) {
+            lines.push(format!("Continuation retry: {retry} of {limit}"));
+        }
     }
     // What the Cook is waiting on before its provider starts (#19554).
     if let Some(line) = payload
@@ -1276,13 +1375,13 @@ fn render_status_summary(payload: &Value) -> Option<String> {
     if let Some(reference) = string_value(payload, &["candidate_ref"]) {
         lines.push(format!("Candidate ref: {reference}"));
     }
-    for key in ["gated_sha", "publication_sha", "tree"] {
-        if let Some(value) = string_value(payload, &[key]) {
-            lines.push(format!("{key}: {value}"));
+    if payload.get("published_revision").is_none() {
+        if let Some(sha) = string_value(payload, &["gated_sha"]) {
+            lines.push(format!("gated_sha: {sha}"));
         }
     }
-    if let Some(note) = string_value(payload, &["identity_note"]) {
-        lines.push(note.to_string());
+    if let Some(tree) = string_value(payload, &["tree"]) {
+        lines.push(format!("tree: {tree}"));
     }
     if let Some(path) = string_value(payload, &["candidate_repo_path"]) {
         lines.push(format!("Candidate repo: {path}"));
@@ -1416,6 +1515,14 @@ fn render_status_summary(payload: &Value) -> Option<String> {
 /// dependency installs that ran, as `status` records them (#19838).
 fn recorded_gate_and_hydration_lines(payload: &Value) -> Vec<String> {
     let mut lines = Vec::new();
+    let setup = &payload["failure"]["dependency_setup"];
+    if let Some(message) = string_value(setup, &["message"]) {
+        lines.push(message.to_string());
+        if let Some(tail) = string_value(setup, &["stderr_tail"]).filter(|tail| !tail.is_empty()) {
+            lines.push("Stderr tail:".to_string());
+            lines.extend(tail.lines().map(|line| format!("  {line}")));
+        }
+    }
     for failure in payload
         .get("gate_failures")
         .and_then(Value::as_array)
@@ -1450,8 +1557,11 @@ fn recorded_gate_and_hydration_lines(payload: &Value) -> Vec<String> {
         let root = string_value(step, &["package_root"])
             .map(|root| format!(" in {root}"))
             .unwrap_or_default();
+        let cache = string_value(step, &["cache"])
+            .map(|cache| format!(", cache {cache}"))
+            .unwrap_or_default();
         lines.push(format!(
-            "Dependency hydration: {} `{}`{root} (exit {})",
+            "Dependency hydration: {} `{}`{root} (exit {}{cache})",
             string_value(step, &["provider"]).unwrap_or("unknown"),
             string_value(step, &["command"]).unwrap_or_default(),
             step["exit_code"].as_i64().unwrap_or_default(),

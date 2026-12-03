@@ -19,7 +19,6 @@ pub use homeboy_rig as rig;
 // The optional Lab-offload runner subsystem lives in the homeboy-runner crate.
 // Re-exported as `runner` so CLI call sites reach it via `crate::runner::*` /
 // `homeboy::runner::*` and register its behavior with core at startup.
-pub use homeboy_fuzz as fuzz;
 pub use homeboy_lab_runner as runner;
 
 // Re-export the `log_status!` macro and is_zero serde helpers from homeboy-core

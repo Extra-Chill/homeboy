@@ -5,8 +5,9 @@
 //! the upgrade is still the old controller (#16845).
 //!
 //! Convergence is one decision over two observations: the target controller
-//! build and the configured remote binary's identity. Active jobs are
-//! re-adopted by the restarted daemon, so they never defer convergence.
+//! build and the configured remote binary's identity. Active jobs the
+//! restarted daemon would not re-adopt defer convergence: the install reports
+//! `deferred` with the restart command instead of interrupting them (#20228).
 //! Installation reuses the verified release path of `refresh-homeboy` pinned to the target's exact version tag, so it never
 //! resolves "latest" and never builds from source. That refresh owns its own
 //! runtime-promotion lease and replaces the daemon through its existing
@@ -56,6 +57,7 @@ pub(crate) fn converge_runner_binary_with(
         to: to.clone(),
         detail,
         path_binaries: Vec::new(),
+        readopted_jobs: 0,
     };
     // A dev or source build has no published release to install; the runner
     // binary is left alone and not even probed.
@@ -111,13 +113,25 @@ pub(crate) fn converge_runner_binary_with(
         ControllerReleaseInstall::Installed {
             identity,
             path_binaries,
+            readopted_jobs,
         } => RunnerBinaryConvergence {
             status: RunnerBinaryConvergenceStatus::Converged,
             from,
             to: identity.or(to),
             detail: None,
             path_binaries,
+            readopted_jobs,
         },
+        ControllerReleaseInstall::Deferred {
+            reason,
+            restart_command,
+        } => report(
+            RunnerBinaryConvergenceStatus::Deferred,
+            from,
+            Some(format!(
+                "daemon restart pending: {reason}; run `{restart_command}` once it is idle"
+            )),
+        ),
         ControllerReleaseInstall::Failed(detail) => {
             report(RunnerBinaryConvergenceStatus::Failed, from, Some(detail))
         }
@@ -185,6 +199,7 @@ mod tests {
             || ControllerReleaseInstall::Installed {
                 identity: Some("homeboy 0.439.0+abc1234".to_string()),
                 path_binaries: Vec::new(),
+                readopted_jobs: 0,
             },
         );
         assert_eq!(report.status, RunnerBinaryConvergenceStatus::Converged);

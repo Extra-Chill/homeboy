@@ -233,7 +233,7 @@ fn record(
 /// Absent declarations keep the historical posture (`manual`, no ttl). A
 /// `delete_after_ttl` policy without a ttl is contract-invalid, and emitting it
 /// would make the whole lifecycle index fail validation and disappear, so it
-/// degrades to `manual` here. `homeboy rig lint` reports the misdeclaration.
+/// degrades to `manual` here. `homeboy rig check --static` reports the misdeclaration.
 fn resolved_retention(
     retention: &RigResourceRetentionSpec,
 ) -> (ResourceCleanupPolicy, Option<String>) {

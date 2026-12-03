@@ -12,7 +12,6 @@ use crate::ci_config::*;
 use crate::extension_contract_producer::*;
 use crate::external_check_detail_resolver::*;
 use crate::external_storage_retention::*;
-use crate::fuzz_config::*;
 use crate::manifest_action_config::*;
 use crate::manifest_artifact_cleanup::*;
 use crate::manifest_capabilities::*;
@@ -22,7 +21,6 @@ use crate::manifest_toolchain_config::*;
 use crate::notification_transport_config::*;
 use crate::sidecar_config::*;
 use crate::test_drift::*;
-use crate::trace_config::*;
 
 /// Unified extension manifest decomposed into capability groups.
 ///
@@ -148,12 +146,6 @@ pub struct ExtensionManifest {
     pub lint: Option<LintConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub test: Option<TestConfig>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub bench: Option<BenchConfig>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub fuzz: Option<FuzzConfig>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub trace: Option<TraceConfig>,
     /// Extension-declared workload kinds, keyed by kind (#15840). Core runs
     /// whatever is declared here through `homeboy workload --kind <kind>`
     /// and never enumerates kinds itself.
@@ -337,17 +329,6 @@ impl ExtensionManifest {
             .is_some()
     }
 
-    pub fn has_bench(&self) -> bool {
-        self.bench
-            .as_ref()
-            .and_then(|c| c.extension_script.as_ref())
-            .is_some()
-    }
-
-    pub fn has_fuzz(&self) -> bool {
-        self.fuzz.is_some()
-    }
-
     /// Whether this extension declares any workload kind.
     pub fn has_workloads(&self) -> bool {
         !self.workloads.is_empty()
@@ -356,13 +337,6 @@ impl ExtensionManifest {
     /// The declaration for one workload kind.
     pub fn workload_kind(&self, kind: &str) -> Option<&crate::workload_kind::WorkloadKindConfig> {
         self.workloads.get(kind)
-    }
-
-    pub fn has_trace(&self) -> bool {
-        self.trace
-            .as_ref()
-            .and_then(|c| c.extension_script.as_ref())
-            .is_some()
     }
 
     pub fn lint_script(&self) -> Option<&str> {
@@ -389,54 +363,14 @@ impl ExtensionManifest {
             .and_then(|c| c.extension_script.as_deref())
     }
 
-    pub fn bench_script(&self) -> Option<&str> {
-        self.bench
-            .as_ref()
-            .and_then(|c| c.extension_script.as_deref())
-    }
-
-    pub fn fuzz_script(&self) -> Option<&str> {
-        self.fuzz
-            .as_ref()
-            .and_then(|c| c.extension_script.as_deref())
-    }
-
-    pub fn fuzz_workloads(&self) -> &[FuzzWorkloadConfig] {
-        self.fuzz
-            .as_ref()
-            .map(|fuzz| fuzz.workloads.as_slice())
-            .unwrap_or(&[])
-    }
-
-    pub fn trace_script(&self) -> Option<&str> {
-        self.trace
-            .as_ref()
-            .and_then(|c| c.extension_script.as_deref())
-    }
-
-    pub fn trace_runner_capabilities(&self) -> &[String] {
-        self.trace
-            .as_ref()
-            .map(|trace| trace.runner_capabilities.as_slice())
-            .unwrap_or(&[])
-    }
-
-    pub fn trace_toolchain_provenance(
-        &self,
-    ) -> &[crate::trace_config::TraceToolchainProvenanceConfig] {
-        self.trace
-            .as_ref()
-            .map(|trace| trace.toolchain_provenance.as_slice())
-            .unwrap_or(&[])
-    }
-
+    /// Browser-evidence adapters declared by any of this extension's
+    /// workload kinds (`workloads.<kind>.browser_evidence`).
     pub fn trace_browser_evidence(
         &self,
-    ) -> &[crate::trace_config::TraceBrowserEvidenceAdapterConfig] {
-        self.trace
-            .as_ref()
-            .map(|trace| trace.browser_evidence.as_slice())
-            .unwrap_or(&[])
+    ) -> impl Iterator<Item = &crate::trace_config::TraceBrowserEvidenceAdapterConfig> {
+        self.workloads
+            .values()
+            .flat_map(|kind| kind.browser_evidence.iter())
     }
 
     pub fn env_provider_script(&self) -> Option<&str> {

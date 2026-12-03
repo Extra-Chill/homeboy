@@ -23,6 +23,7 @@
 use super::{
     ComparisonBasis, DifferentialReport, DifferentialVerdict, RunOutcome, TestMeasurement,
 };
+use homeboy_engine_primitives::text::short_sha;
 
 /// Label column, padded to a common width so the two count lines align.
 const CANDIDATE_LABEL: &str = "candidate: ";
@@ -98,7 +99,7 @@ fn describe_baseline(report: &DifferentialReport) -> String {
             "{}   (cached, {} @ {}, recorded {})",
             describe_measurement(&evidence.measurement),
             report.reference,
-            short_revision(&evidence.revision),
+            short_sha(&evidence.revision),
             evidence.recorded_at
         ),
         None => format!(
@@ -111,7 +112,7 @@ fn describe_baseline(report: &DifferentialReport) -> String {
 
 fn requested_suffix(report: &DifferentialReport) -> String {
     match report.requested_revision.as_deref() {
-        Some(revision) => format!(" @ {}", short_revision(revision)),
+        Some(revision) => format!(" @ {}", short_sha(revision)),
         None => String::new(),
     }
 }
@@ -129,11 +130,4 @@ fn name_lines(names: &[String]) -> Vec<String> {
         ));
     }
     lines
-}
-
-/// First nine characters of a revision, matching the short form the rest of
-/// Homeboy's human-facing output uses. Sliced by character so a non-hex
-/// identifier cannot panic on a byte boundary.
-fn short_revision(revision: &str) -> String {
-    revision.chars().take(9).collect()
 }

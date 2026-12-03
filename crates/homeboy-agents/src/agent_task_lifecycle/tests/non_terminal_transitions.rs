@@ -164,49 +164,6 @@ fn planned_proxy(store: &AgentTaskLifecycleStore) {
     .expect("controller proxy planned");
 }
 
-/// A copy committed after another writer moved the run is rebased onto it
-/// when their changes do not overlap, so a long-running writer (Lab staging,
-/// recovery, gate finalization) does not lose its run to a concurrent
-/// heartbeat (#17777). Changes to the same field still conflict and write
-/// nothing.
-#[test]
-fn a_stale_annotation_rebases_unless_it_overlaps_the_concurrent_write() {
-    let context = homeboy_core::test_support::HermeticTestContext::new();
-    let store = AgentTaskLifecycleStore::new(context.path_roots());
-    planned_proxy(&store);
-    let mut stale = store.read_record(RUN_ID).expect("first reader");
-    let mut overlapping = stale.clone();
-    store
-        .mutate_record(RUN_ID, |record| {
-            record.metadata["concurrent_progress"] = serde_json::json!("kept");
-            true
-        })
-        .expect("concurrent writer commits");
-
-    stale.metadata["stale_annotation"] = serde_json::json!(true);
-    store
-        .commit_record(&mut stale)
-        .expect("a non-overlapping stale annotation rebases");
-    let stored = store.read_record(RUN_ID).expect("stored");
-    assert_eq!(stored.metadata["concurrent_progress"], "kept");
-    assert_eq!(stored.metadata["stale_annotation"], true);
-    assert_eq!(stale, stored, "the caller's copy is the committed record");
-
-    overlapping.metadata["concurrent_progress"] = serde_json::json!("clobbered");
-    let error = store
-        .commit_record(&mut overlapping)
-        .expect_err("an overlapping stale annotation conflicts");
-    assert_eq!(
-        error.details["reason_code"],
-        serde_json::json!(AGENT_TASK_TRANSITION_CONFLICT)
-    );
-    assert_eq!(
-        store.read_record(RUN_ID).expect("stored"),
-        stored,
-        "a refused commit writes nothing"
-    );
-}
-
 #[test]
 fn exhausted_transition_conflicts_are_retryable_controller_failures() {
     use crate::agent_task_lifecycle::{AgentTaskTransitionConflict, AgentTaskTransitionError};
@@ -227,8 +184,7 @@ fn exhausted_transition_conflicts_are_retryable_controller_failures() {
 }
 
 /// A typed advance from a stale snapshot rebases onto a concurrent progress
-/// write that won the CAS; the plain `commit_record` path is covered by
-/// `a_stale_annotation_rebases_unless_it_overlaps_the_concurrent_write`.
+/// write that won the CAS.
 #[test]
 fn a_stale_handoff_binding_preserves_concurrent_progress() {
     use crate::agent_task_lifecycle::{set_run_state, AgentTaskAdvance};
@@ -269,51 +225,12 @@ fn a_stale_handoff_binding_preserves_concurrent_progress() {
     assert_eq!(stored.runner_job_id(), Some(RUNNER_JOB_ID));
 }
 
-/// An annotation prepared before another writer advanced the run (recover's
-/// annotate racing the retry it just admitted) re-applies onto the advanced
-/// run instead of failing with an `expected_revision` conflict, and the run
-/// keeps running (#17777).
+/// Binding requires a running record with an accepted job.
 #[test]
-fn a_stale_annotation_rebases_over_a_concurrent_state_advance() {
-    use crate::agent_task_lifecycle::{start_run, AgentTaskAdvance};
-
+fn binding_requires_acceptance() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
     let store = AgentTaskLifecycleStore::new(context.path_roots());
     planned_proxy(&store);
-    let mut stale = store.read_record(RUN_ID).expect("recover reads the run");
-    assert_eq!(stale.state(), RunExecutionState::Queued);
-
-    let mut advanced = store.read_record(RUN_ID).expect("retry reads the run");
-    start_run(&mut advanced);
-    store
-        .advance_record(&mut advanced, AgentTaskAdvance::Start, |_, _| Ok(()))
-        .expect("the retry starts the run");
-    assert!(advanced.revision > stale.revision);
-
-    stale.metadata["recover_annotation"] = serde_json::json!("kept");
-    store
-        .commit_record(&mut stale)
-        .expect("the stale annotation re-applies onto the advanced run");
-    let stored = store.read_record(RUN_ID).expect("stored");
-    assert_eq!(stored.state(), RunExecutionState::Running);
-    assert_eq!(stored.metadata["recover_annotation"], "kept");
-    assert_eq!(stale, stored, "the caller's copy is the committed record");
-}
-
-/// State changes still require a typed transition, and binding requires a
-/// running record with an accepted job.
-#[test]
-fn annotations_cannot_start_a_run_and_binding_requires_acceptance() {
-    let context = homeboy_core::test_support::HermeticTestContext::new();
-    let store = AgentTaskLifecycleStore::new(context.path_roots());
-    planned_proxy(&store);
-
-    let mut running = store.read_record(RUN_ID).expect("queued proxy");
-    crate::agent_task_lifecycle::set_run_state(&mut running, RunExecutionState::Running);
-    let error = store
-        .commit_record(&mut running)
-        .expect_err("an annotation cannot start the run");
-    assert!(error.message.contains("the run state"), "{}", error.message);
 
     let mut requeued = store.read_record(RUN_ID).expect("queued proxy");
     let error = store
@@ -335,8 +252,7 @@ fn annotations_cannot_start_a_run_and_binding_requires_acceptance() {
 }
 
 /// The sealed Cook fields (#19768) change only through their own typed
-/// transition. A snapshot changing one is refused as an annotation and as any
-/// other typed advance, and committed by the advance that owns the field.
+/// transition. A different advance refuses the change.
 #[test]
 fn sealed_cook_fields_change_only_through_their_own_transition() {
     use crate::agent_task_lifecycle::{
@@ -383,10 +299,6 @@ fn sealed_cook_fields_change_only_through_their_own_transition() {
     for (field, change, owner, other) in cases {
         let mut prepared = store.read_record(RUN_ID).expect("stored");
         change(&mut prepared);
-        let error = store
-            .commit_record(&mut prepared.clone())
-            .expect_err("an annotation cannot change a sealed field");
-        assert!(error.message.contains(field), "{field}: {}", error.message);
         store
             .advance_record(&mut prepared.clone(), other, |_, _| Ok(()))
             .expect_err("another transition cannot change a sealed field");
@@ -496,9 +408,7 @@ fn sealed_attempt_fields_survive_later_annotations() {
     for (field, kind, change) in cases {
         let read_field =
             |record: &AgentTaskRunRecord| serde_json::to_value(record).unwrap()[field].clone();
-        let mut annotation = store.read_record(RUN_ID).unwrap();
-        let before = read_field(&annotation);
-        annotation.metadata["test_annotation"] = serde_json::json!(field);
+        let before = read_field(&store.read_record(RUN_ID).unwrap());
         store
             .advance_when(RUN_ID, kind, |record, write| {
                 change(record, write);
@@ -508,17 +418,15 @@ fn sealed_attempt_fields_survive_later_annotations() {
             .expect(field);
         let after = read_field(&store.read_record(RUN_ID).unwrap());
         assert_ne!(before, after, "{field}");
-        if field == "lab_handoff" {
-            // A handoff change invalidates the caller's read base rather than rebasing it.
-            store
-                .commit_record(&mut annotation)
-                .expect_err("handoff changed");
-            annotation = store.read_record(RUN_ID).unwrap();
-            annotation.metadata["test_annotation"] = serde_json::json!(field);
-        }
-        store
-            .commit_record(&mut annotation)
-            .expect("commit annotation");
+        let annotated = store
+            .mutate_record(RUN_ID, |record| {
+                assert_eq!(read_field(record), after, "{field}");
+                record.metadata["test_annotation"] = serde_json::json!(field);
+                true
+            })
+            .expect("commit annotation")
+            .expect("annotation changed the record");
+        assert_eq!(annotated.metadata["test_annotation"], field);
         assert_eq!(
             read_field(&store.read_record(RUN_ID).unwrap()),
             after,

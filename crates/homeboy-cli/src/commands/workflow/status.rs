@@ -1,11 +1,11 @@
 //! `homeboy workflow status <instance>`: a compact view of one instance.
 //!
-//! This reads the same daemon snapshot and cook-batch rollup `homeboy runs
+//! This reads the same durable snapshot and cook-batch rollup `homeboy runs
 //! show <instance>` reads; it only selects the fields an operator needs to
 //! find each child Cook: the instance state, every Cook id with its state and
 //! phase, its candidate or pull request, and the next action.
 
-use homeboy::core::daemon::LocalControllerJobClient;
+use homeboy::core::daemon::workflow_job::read_workflow_status;
 use serde_json::{json, Value};
 
 use super::super::runs::workflow::exit_code;
@@ -15,8 +15,7 @@ use crate::commands::agent_task::cook_batch::{batch_status_view, child_run};
 pub const WORKFLOW_STATUS_SCHEMA: &str = "homeboy/workflow-status/v1";
 
 pub(super) fn run(instance: &str) -> CmdResult<Value> {
-    let client = LocalControllerJobClient::connect()?;
-    let view = status_view(&batch_status_view(&client.workflow(instance)?));
+    let view = status_view(&batch_status_view(&read_workflow_status(instance)?));
     let code = exit_code(&view);
     Ok((view, code))
 }
@@ -42,7 +41,7 @@ pub(crate) fn status_view(view: &Value) -> Value {
             .map(|action| json!(action))
             .unwrap_or(Value::Null)
     };
-    json!({
+    let mut result = json!({
         "schema": WORKFLOW_STATUS_SCHEMA,
         "instance": instance,
         "workflow": view["workflow"],
@@ -53,7 +52,11 @@ pub(crate) fn status_view(view: &Value) -> Value {
         "next_action": next_action,
         "show_command": format!("homeboy runs show {instance}"),
         "cancel_command": format!("homeboy workflow cancel {instance}"),
-    })
+    });
+    if let Some(command) = view.get("ship_command") {
+        result["ship_command"] = command.clone();
+    }
+    result
 }
 
 fn batch_cook(child: &Value) -> Value {
@@ -280,6 +283,24 @@ mod tests {
             );
             assert_eq!(status["counts"]["succeeded"], 0);
             assert_eq!(status["counts"]["unknown"], 1);
+            assert!(status.get("ship_command").is_none());
+
+            homeboy::agents::agent_task_lifecycle::submit_plan(&plan, Some(&unreadable))
+                .expect("persist the second child's Cook run");
+            for (index, run) in [recorded, unreadable].into_iter().enumerate() {
+                homeboy::agents::agent_task_lifecycle::rewrite_record_for_test(&run, |record| {
+                    homeboy_agents::agent_task_service::set_cook_delivery_artifact_for_test(
+                        &mut record.metadata,
+                        "/finalization",
+                        json!({"status": "draft_published", "pr_url": format!("https://github.com/o/r/pull/{}", index + 1)}),
+                    );
+                }).expect("record PR publication");
+            }
+            let published = status_view(&batch_status_view(&snapshot));
+            assert_eq!(
+                published["ship_command"],
+                format!("homeboy agent-task ship --batch {instance}")
+            );
         });
     }
 

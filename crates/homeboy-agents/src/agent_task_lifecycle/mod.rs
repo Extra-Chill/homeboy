@@ -30,6 +30,7 @@ use lifecycle_store as store;
 
 mod acceptance_verifier;
 mod action_eligibility;
+mod admission_wait_owner;
 pub mod agent_task_handoff_event;
 pub mod agent_task_lifecycle_event;
 mod aggregate_transition;
@@ -37,6 +38,7 @@ pub(crate) mod artifact_materialization;
 mod cancellation;
 mod control_plane_identities;
 mod conversion;
+mod cook_base_gate;
 mod cook_baselines;
 mod cook_continuation;
 mod cook_delivery_writer;
@@ -80,6 +82,7 @@ pub use acceptance_verifier::{
     AgentTaskAcceptanceVerifier, AgentTaskAcceptanceVerifierProvenance,
 };
 pub use action_eligibility::*;
+pub use admission_wait_owner::*;
 pub(crate) use aggregate_transition::*;
 pub use cancellation::*;
 pub use control_plane_identities::{
@@ -87,14 +90,18 @@ pub use control_plane_identities::{
     canonical_fanout_mission, canonical_mission, split_transport_retry_suffix,
     CanonicalControlPlaneIdentities,
 };
+pub use cook_base_gate::*;
 pub use cook_continuation::*;
 pub use cook_effects::*;
 pub use cook_liveness::*;
 pub use cook_run_state::{
-    legal_actions, live_gate_owner, CookRunEvent, CookRunPhase, CookRunState, CookRunStatus,
-    LiveGateOwner, LIVE_GATE_HEARTBEAT_WINDOW_SECONDS,
+    legal_actions, live_gate_owner, CookDeclaration, CookRunEvent, CookRunPhase, CookRunState,
+    CookRunStatus, LiveGateOwner, UnsettledSuccess, LIVE_GATE_HEARTBEAT_WINDOW_SECONDS,
 };
 pub use detached_handoff::*;
+pub(crate) use durable_progress::{
+    record_promotion_gate_heartbeat_in_store, PromotionHeartbeatThrottle,
+};
 pub use durable_progress::{
     record_promotion_gate_start_in_store, record_promotion_progress_in_store, PromotionGatePosition,
 };
@@ -114,13 +121,13 @@ pub use lifecycle_record_ops::cook_attempt_run_id;
 pub use lifecycle_runner_projection::*;
 #[cfg(any(test, feature = "test-support"))]
 pub use lifecycle_store::observation_opens_for_test;
-pub use lifecycle_store::AgentTaskLifecycleStore;
 pub(crate) use lifecycle_store::{snapshot_from_run, AgentTaskRecordPageRecord, SealedWrite};
+pub use lifecycle_store::{AgentTaskLifecycleStore, RecordMutation};
 pub use lifecycle_transport_proxy::*;
 pub use logs_projection::*;
 pub use private_attachment::*;
 pub use records::*;
-pub use run_owner::{ProcessOwner, RunOwnerRole, StoredRunOwner};
+pub use run_owner::{DaemonJobOwner, ProcessOwner, RunOwnerRole, StoredRunOwner};
 #[cfg(any(test, feature = "test-support"))]
 pub use runner_continuation::{
     clear_runner_continuation_provider_for_test, RunnerContinuationTestGuard,

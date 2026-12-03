@@ -311,7 +311,7 @@ fn preview_replay_rewrites_repository_and_component_identity_without_losing_flag
         "--prompt",
         "fix it",
     ]);
-    args.dispatch.repo = Some("blocks-engine".to_string());
+    args.dispatch.repo.set_primary("blocks-engine".to_string());
     args.component = Some("php-transformer".to_string());
     let mut replay = vec![
         "homeboy".to_string(),
@@ -755,6 +755,7 @@ fn compiled_plan_preview_emits_placement_admission_schema() {
                 { "event": "cook_preview_progress", "phase": "base_preparation" },
                 { "event": "cook_preview_progress", "phase": "placement_projection" },
                 { "event": "cook_preview_progress", "phase": "gate_contract_validation" },
+                { "event": "cook_preview_progress", "phase": "gate_executable_preflight" },
                 { "event": "cook_preview_progress", "phase": "provider_preflight" },
                 { "event": "cook_preview_progress", "phase": "plan_compilation" },
             ])
@@ -779,8 +780,53 @@ fn compiled_plan_preview_emits_placement_admission_schema() {
     });
 }
 
+/// #20236: preview resolves gate executables like submission does, so a gate
+/// that needs a missing executable fails at preview, not after submission.
 #[test]
-fn inferred_extension_gate_is_scoped_and_disclosed_in_preview() {
+fn cook_preview_fails_when_a_gate_needs_a_missing_executable() {
+    crate::test_support::with_isolated_home(|_| {
+        let (repository, workspace) = linked_preview_workspace();
+        let _capacity = declare_preview_fixture_capacity(repository.path());
+        let mut args = cook(&[
+            "homeboy",
+            "agent-task",
+            "cook",
+            "--base",
+            "main",
+            "--preview",
+            "--backend",
+            "fixture",
+            "--repo",
+            "fixture-repository",
+            "--prompt",
+            "-",
+            "--to-worktree",
+            workspace.to_str().expect("UTF-8 workspace"),
+            "--no-finalize",
+            "--verify",
+            "pids=(); true & pids+=($!); homeboy-missing-executable-20236 --version",
+        ]);
+        args.prompt_snapshot = Some(super::super::args::CookPromptSnapshot {
+            content: "Inspect the task workspace.".to_string(),
+            source: "stdin".to_string(),
+            sha256: "sha256:fixture".to_string(),
+            size_bytes: "Inspect the task workspace.".len(),
+        });
+        let error = preview_cook(args, None).expect_err("preview must fail");
+        assert_eq!(
+            error.code,
+            homeboy::core::ErrorCode::GateRuntimeUnavailable,
+            "{error:?}"
+        );
+        assert_eq!(
+            error.details["executable"],
+            "homeboy-missing-executable-20236"
+        );
+    });
+}
+
+#[test]
+fn single_component_extension_test_gate_is_inferred_scoped_and_previewed() {
     crate::test_support::with_isolated_home(|_| {
         let (repository, workspace) = linked_preview_workspace();
         let _capacity = declare_preview_fixture_capacity(repository.path());
@@ -851,27 +897,36 @@ fn inferred_extension_gate_is_scoped_and_disclosed_in_preview() {
         std::fs::write(extension.join("test.sh"), "#!/bin/sh\nexit 0\n").unwrap();
         let (preview, code) = preview_cook(args.clone(), None).expect("preview with inferred gate");
         assert_eq!(code, 0, "{preview}");
-        let gate = &preview["resolved"]["gates"]["inferred_tests"][0];
-        assert_eq!(gate["path"], plugin);
-        assert_eq!(gate["extension"], "wordpress");
-        assert_eq!(gate["reason"], "changed paths match package markers");
-        assert_eq!(gate["command"], "homeboy --placement local review test jetpack-repo --path projects/plugins/wpcomsh --extension wordpress");
+        let command = "homeboy --placement local review test jetpack-repo --path projects/plugins/wpcomsh --extension wordpress";
+        let inferred: Vec<_> = preview["resolved"]["gates"]["entries"]
+            .as_array()
+            .expect("gate entries")
+            .iter()
+            .filter(|gate| gate["source"] == "extension-inferred")
+            .collect();
+        assert_eq!(inferred.len(), 1, "{preview}");
+        assert_eq!(inferred[0]["command"], command);
+        // The isolated gate home receives the detected, unlinked extension.
+        assert_eq!(
+            homeboy::agents::agent_task_gate::gate_test_extension_ids([command]),
+            ["wordpress"]
+        );
 
-        // The execution entry uses the same admission decision and carries
-        // the detected, unlinked extension into the isolated gate home.
-        let mut execution = args.clone();
-        validate_cook_routing_request(&mut execution, None).unwrap();
-        let gates: homeboy::agents::agent_task_gate::VerifyGateOptions =
-            execution.gates.clone().into();
-        assert_eq!(gates.gate_environment.named_extensions, ["wordpress"]);
-
+        // An explicit gate stays in control.
         let mut explicit = args.clone();
         explicit.gates.private_verify.push("true".into());
-        prepare_cook_request(&mut explicit, None).unwrap();
-        assert!(explicit.gates.verify.is_empty());
+        let (preview, _) = preview_cook(explicit, None).expect("explicit preview");
+        assert!(
+            !preview["resolved"]["gates"]["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|gate| gate["source"] == "extension-inferred"),
+            "{preview}"
+        );
 
-        // A repo-only PR can resolve its package on the source checkout without
-        // a materialized PR worktree or a per-plugin registration.
+        // A repo-only PR resolves its package from the PR file list, without a
+        // materialized worktree or a per-plugin registration.
         component.remote_url = Some("https://github.com/Automattic/jetpack.git".into());
         homeboy::core::component::write_standalone_component_config(&component).unwrap();
         let tracked = checkout.join(plugin);
@@ -898,19 +953,19 @@ fn inferred_extension_gate_is_scoped_and_disclosed_in_preview() {
         let mut pr = args.clone();
         pr.to_worktree = None;
         pr.dispatch.task_url = Some("https://github.com/Automattic/jetpack/pull/55711".into());
-        prepare_cook_request(&mut pr, None).unwrap();
-        assert_eq!(pr.gates.inferred_test_gates[0]["path"], plugin);
+        assert_eq!(
+            super::super::run_test_gate::single_component_test_gates(&pr, &component),
+            [command]
+        );
 
+        // A linked test extension tests the whole component.
         component.remote_url = None;
         component.extensions = Some([(String::from("wordpress"), Default::default())].into());
         homeboy::core::component::write_standalone_component_config(&component).unwrap();
-        let mut linked = args;
-        prepare_cook_request(&mut linked, None).unwrap();
         assert_eq!(
-            linked.gates.inferred_test_gates[0]["reason"],
-            "component extension"
+            super::super::run_test_gate::single_component_test_gates(&args, &component),
+            ["homeboy --placement local review test jetpack-repo --path ."]
         );
-        assert_eq!(linked.gates.inferred_test_gates[0]["path"], ".");
     });
 }
 

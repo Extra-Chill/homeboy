@@ -163,6 +163,25 @@ pub fn claim_runner_reconnect_attempt(dir: &Path, runner: &str, now: SystemTime)
     Ok(true)
 }
 
+/// A busy runner, with no hard readiness blocker. Also recognizes the
+/// structured details persisted by older controllers under validation errors.
+pub fn capacity_refusal(details: &serde_json::Value) -> bool {
+    [
+        &details["runner_availability"]["reasons"],
+        &details["readiness_reasons"],
+    ]
+    .into_iter()
+    .filter_map(serde_json::Value::as_array)
+    .any(|reasons| {
+        reasons.iter().any(|reason| reason == "capacity_reached")
+            && reasons_are_transient(
+                reasons
+                    .iter()
+                    .map(|reason| reason.as_str().unwrap_or_default()),
+            )
+    })
+}
+
 /// Classify a refusal by its error code and structured details.
 pub fn is_transient_refusal(code: &str, details: &serde_json::Value) -> bool {
     // Admission already consumed its entire budget. An outer substrate wait
@@ -305,6 +324,9 @@ pub fn wait_through<T>(
                     .min(Duration::from_millis(250)),
             );
         }
+        if cancelled() || started.elapsed() >= deadline {
+            return Err(record_wait(error, started.elapsed()));
+        }
         backoff = backoff.saturating_mul(2).min(MAX_BACKOFF);
     }
 }
@@ -401,7 +423,7 @@ mod tests {
             crate::observation::ObservationStore::open_initialized_at(dir.path().join("wait.db"))
                 .unwrap();
         let run = store
-            .start_run(crate::observation::NewRunRecord::builder("agent-task").build())
+            .start_run(crate::observation::NewRunRecordBuilder::new("agent-task").build())
             .unwrap();
         let _scope = crate::observation::phase_context::for_run(&store, &run.id);
         let refused = Cell::new(false);

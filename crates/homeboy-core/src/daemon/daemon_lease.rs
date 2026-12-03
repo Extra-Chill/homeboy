@@ -22,8 +22,8 @@ use super::{
 };
 #[cfg(test)]
 use crate::build_identity;
-use crate::process::pid_is_running;
 use crate::{Error, Result};
+use homeboy_engine_primitives::command::process_is_running;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DaemonLeaseValidation {
@@ -47,7 +47,7 @@ impl DaemonLeaseValidation {
 }
 
 pub(crate) fn daemon_state_identity(state_path: &Path, jobs_path: &Path) -> Result<String> {
-    let mut hasher = homeboy_engine_primitives::content_hash::sha256_hasher();
+    let mut hasher = homeboy_engine_primitives::content_hash::Sha256::default();
     hasher.update(b"daemon-state\0");
     hasher.update(state_path.to_string_lossy().as_bytes());
     hasher.update([0]);
@@ -70,7 +70,7 @@ pub(crate) fn daemon_state_identity(state_path: &Path, jobs_path: &Path) -> Resu
     // The job ledger lives in the observation store; its commit counter
     // changes with every job mutation.
     hasher.update(b"daemon-jobs-generation\0");
-    match crate::api_jobs::JobStore::store_generation_at_path(jobs_path)? {
+    match crate::api_jobs::sql_store::store_generation_at_path(jobs_path)? {
         Some(generation) => {
             hasher.update([1]);
             hasher.update(generation.to_le_bytes());
@@ -113,7 +113,7 @@ pub(crate) fn validate_lease_file(path: &Path) -> Result<DaemonLeaseValidation> 
         }
     };
 
-    let running = pid_is_running(state.pid);
+    let running = process_is_running(state.pid);
     // A dead owner is safe to recover even when its persisted schema is
     // unsupported. Keeping the parsed lease identity lets startup recovery
     // name the dead generation; a live invalid lease remains protected by schema validation.

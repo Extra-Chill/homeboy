@@ -280,6 +280,12 @@ fn resume_availability(
             "terminal runner evidence may be reprojected idempotently without reopening execution",
         );
     }
+    if let Some(waiting) = &state.waiting_owner {
+        return available(format!(
+            "live {}; recover takes the run over from it",
+            waiting.describe()
+        ));
+    }
     match state.phase {
         CookRunPhase::Queued => {
             if record.is_controller_pre_provider_phase()
@@ -641,17 +647,16 @@ mod tests {
         }
     }
 
-    /// Every stored owner role reads one liveness through `run_owner.rs`:
-    /// a live, a PID-reused (dead) and an unverifiable owner of each role get
-    /// the same answer from the owner itself and from the consumer that fences
-    /// on that role (#19767).
+    /// For each process role below, check the owner and its fencing consumer.
+    /// The runner's consumers are covered by the action eligibility table above.
     #[test]
     fn every_stored_owner_role_reads_one_liveness() {
         use super::super::run_owner::{live_run_owner_pid, OwnerLiveness};
         use super::super::{
-            annotate_local_provider_ownership, LocalOwnerLiveness, LocalProviderOwnerDecision,
+            annotate_local_provider_ownership, LocalProviderOwnerDecision, ProcessOwner,
             RunOwnerRole, StoredRunOwner,
         };
+        use crate::agent_task_scheduler::persisted_claim_is_recoverable_for_test;
         use crate::agent_task_service::replacement_gate_execution_owner_live;
         use serde_json::json;
 
@@ -674,19 +679,33 @@ mod tests {
             },
         };
         let evidence = [
-            ("live", pid, Some(identity), OwnerLiveness::Live),
-            ("reused PID", pid, Some(reused), OwnerLiveness::Dead),
-            ("unverifiable", u32::MAX, None, OwnerLiveness::Unverifiable),
+            ("live", pid, Some(identity), OwnerLiveness::Live, false),
+            (
+                "reused PID",
+                pid,
+                Some(reused.clone()),
+                OwnerLiveness::Dead,
+                false,
+            ),
+            (
+                "unverifiable",
+                u32::MAX,
+                None,
+                OwnerLiveness::Unverifiable,
+                false,
+            ),
+            (
+                "reused postprocess claim PID",
+                pid,
+                Some(reused),
+                OwnerLiveness::Dead,
+                true,
+            ),
         ];
         // What the role's consumer decides, as the owner liveness it observed.
         // Promotion and replacement gates only fence on a live owner, so
         // every other owner reads as dead to them.
         let consumer = |role: RunOwnerRole, record: &mut AgentTaskRunRecord| match role {
-            RunOwnerRole::Runner => match record.local_owner_liveness() {
-                LocalOwnerLiveness::Live => OwnerLiveness::Live,
-                LocalOwnerLiveness::Dead => OwnerLiveness::Dead,
-                _ => OwnerLiveness::Unverifiable,
-            },
             RunOwnerRole::Promotion | RunOwnerRole::CandidateAdoption => {
                 match live_run_owner_pid(record, role) {
                     Some(_) => OwnerLiveness::Live,
@@ -723,17 +742,31 @@ mod tests {
                     _ => OwnerLiveness::Dead,
                 }
             }
+            _ => unreachable!("not a process role"),
         };
-        for role in [
-            RunOwnerRole::Runner,
-            RunOwnerRole::Promotion,
-            RunOwnerRole::Provider,
-            RunOwnerRole::ReplacementGate,
-            RunOwnerRole::CandidateAdoption,
-        ] {
-            for (label, pid, start_identity, expected) in evidence.clone() {
+        for (label, pid, start_identity, expected, postprocess_claim) in evidence {
+            if postprocess_claim {
+                let owner = ProcessOwner {
+                    pid,
+                    start_identity,
+                    boot_id: None,
+                };
+                assert_eq!(owner.liveness(), expected, "{label}");
+                assert!(persisted_claim_is_recoverable_for_test(owner), "{label}");
+                continue;
+            }
+            for role in [
+                RunOwnerRole::Promotion,
+                RunOwnerRole::Provider,
+                RunOwnerRole::ReplacementGate,
+                RunOwnerRole::CandidateAdoption,
+            ] {
                 let mut record = record(RunExecutionState::Running);
-                record.set_run_owner_for_test(StoredRunOwner::for_test(role, pid, start_identity));
+                record.set_run_owner_for_test(StoredRunOwner::for_test(
+                    role,
+                    pid,
+                    start_identity.clone(),
+                ));
                 let owner = record.run_owner(role).expect("stored owner");
                 assert_eq!(owner.liveness(), expected, "{role:?} {label}");
                 let fences_only_live = matches!(
@@ -748,6 +781,43 @@ mod tests {
                     expected
                 };
                 assert_eq!(consumer(role, &mut record), answer, "{role:?} {label}");
+            }
+        }
+
+        let context = homeboy_core::test_support::HermeticTestContext::new();
+        let store = super::super::AgentTaskLifecycleStore::new(context.path_roots());
+        let jobs = homeboy_core::api_jobs::JobStore::open_without_reconciliation(
+            store.observation_db_path(),
+        )
+        .unwrap();
+        let live = jobs.create_running("owner-test").id;
+        let dead = jobs.create("owner-test").id;
+        jobs.cancel(dead, "finished").unwrap();
+        for role in [
+            RunOwnerRole::RecoveryStep,
+            RunOwnerRole::RuntimeAdmission,
+            RunOwnerRole::ContinuationScheduler,
+            RunOwnerRole::LabAdmission,
+        ] {
+            for (id, expected) in [
+                (live, OwnerLiveness::Live),
+                (dead, OwnerLiveness::Dead),
+                (uuid::Uuid::new_v4(), OwnerLiveness::Unverifiable),
+            ] {
+                let mut record = record(RunExecutionState::Running);
+                record.set_run_owner_for_test(StoredRunOwner::job(
+                    role,
+                    super::super::DaemonJobOwner::new(id.to_string()),
+                ));
+                let record: AgentTaskRunRecord =
+                    serde_json::from_value(serde_json::to_value(record).unwrap()).unwrap();
+                let owner = record.daemon_run_owner(role).expect("stored daemon owner");
+                assert_eq!(owner.job_id, id.to_string(), "{role:?}");
+                assert_eq!(
+                    owner.ledger_liveness(store.observation_db_path()),
+                    expected,
+                    "{role:?}"
+                );
             }
         }
     }

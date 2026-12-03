@@ -48,6 +48,9 @@ pub struct WorkloadKindConfig {
     /// without one still lists its declared workloads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub script: Option<String>,
+    /// Optional per-side evaluator for revision/corpus comparisons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub corpus_script: Option<String>,
     /// Environment variable names the runner reads, beyond the generic
     /// `HOMEBOY_WORKLOAD_*` contract. Declarative documentation for operators
     /// and contract checks; core does not forward undeclared host variables.
@@ -82,6 +85,10 @@ pub struct WorkloadKindConfig {
     /// Whether running a workload can mutate the environment it runs in.
     #[serde(default, skip_serializing_if = "WorkloadSafetyClass::is_read_only")]
     pub safety_class: WorkloadSafetyClass,
+    /// Adapters that read this kind's browser summaries and artifact maps
+    /// for `runs report browser-evidence-compare`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub browser_evidence: Vec<crate::trace_config::TraceBrowserEvidenceAdapterConfig>,
 }
 
 /// A statically declared workload.
@@ -144,6 +151,9 @@ impl WorkloadCompareConfig {
 pub struct WorkloadMetricPolicy {
     pub name: String,
     pub direction: Direction,
+    /// Apply this policy independently to `<case-id>/<name>` metrics.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub per_case: bool,
     /// Change, in percent of the baseline value, tolerated before the metric
     /// counts as regressed or improved. Absent means any change counts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -224,6 +234,7 @@ impl WorkloadKindConfig {
         }
         for (name, value) in [
             ("script", self.script.as_deref()),
+            ("corpus_script", self.corpus_script.as_deref()),
             ("replay_command", self.replay_command.as_deref()),
             ("minimize_command", self.minimize_command.as_deref()),
             ("result_schema", self.result_schema.as_deref()),

@@ -56,21 +56,9 @@ pub fn build_scenario_runner(options: ScenarioRunnerOptions<'_>) -> Result<Exten
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::write_extension_manifest;
     use homeboy_core::extension::resolve::resolve_execution_context_for_project;
     use homeboy_extension_contract::ExtensionCapability;
-    use std::path::Path;
-
-    fn write_extension_manifest(home: &Path, extension_id: &str, capability: &str) {
-        let extension_dir = home.join(".config/homeboy/extensions").join(extension_id);
-        std::fs::create_dir_all(&extension_dir).expect("extension dir");
-        std::fs::write(
-            extension_dir.join(format!("{extension_id}.json")),
-            format!(
-                r#"{{"name":"{extension_id}","version":"1.0.0","{capability}":{{"extension_script":"{capability}.sh"}}}}"#
-            ),
-        )
-        .expect("extension manifest");
-    }
 
     #[test]
     fn project_capability_context_applies_project_component_and_cli_settings() {

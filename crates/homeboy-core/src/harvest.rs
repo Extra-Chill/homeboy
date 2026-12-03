@@ -337,7 +337,7 @@ mod tests {
     use crate::test_support::run_git_command as git;
 
     fn install_managed_root_extension(root: &Path) {
-        crate::extension::catalog::save_manifest(&ExtensionManifest {
+        crate::config::save(&ExtensionManifest {
             id: "managed-host".to_string(),
             name: "Managed Host".to_string(),
             version: "1.0.0".to_string(),

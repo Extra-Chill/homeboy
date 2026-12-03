@@ -12,7 +12,6 @@
 //! re-exports in `crate::commands` (see `src/commands/mod.rs`), so callers
 //! import them unchanged.
 
-pub(crate) mod adapter;
 pub mod cli;
 pub(crate) mod key_artifacts;
 pub mod manifest;

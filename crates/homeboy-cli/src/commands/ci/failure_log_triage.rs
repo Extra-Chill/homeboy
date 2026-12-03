@@ -12,11 +12,12 @@ use std::collections::HashSet;
 use std::time::Instant;
 
 use super::external_check_detail_resolver::{
-    normalize_target_url, skipped_for_budget, HydratedDetail, ResolverDiagnostic, ResolverSession,
-    MAX_RESOLVERS, TOTAL_BUDGET,
+    skipped_for_budget, HydratedDetail, ResolverDiagnostic, ResolverSession, MAX_RESOLVERS,
+    TOTAL_BUDGET,
 };
 use homeboy::core::error::{Error, Result};
 use homeboy::core::git::GhClient;
+use homeboy_core::extension::external_check_detail_api::normalize_target_url;
 
 const DEFAULT_MAX_RUNS: usize = 5;
 const DEFAULT_MAX_SNIPPETS_PER_JOB: usize = 4;

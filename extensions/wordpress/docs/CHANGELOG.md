@@ -2,6 +2,68 @@
 
 All notable changes to the **wordpress** extension will be documented in this file.
 
+## [4.1.2] - 2026-12-06
+
+### Fixed
+- never downgrade a managed release symlink on a failed release-layout precondition
+
+## [4.1.1] - 2026-12-05
+
+### Changed
+- host-owned /placement/local policy replaces per-feature local_execution keys
+
+## [4.1.0] - 2026-12-05
+
+### Added
+- enable WP Codebox host shell for PHPUnit runs
+
+## [4.0.2] - 2026-12-05
+
+### Changed
+- slim homeboy rig to its lifecycle commands
+- delete the orphaned bench responsiveness sidecar chain
+
+## [4.0.1] - 2026-12-04
+
+### Changed
+- serve bench controls as workload settings and drop dead HOMEBOY_BENCH_* inputs
+
+## [4.0.0] - 2026-12-04
+
+### Changed
+- trace runs only as a workload kind
+- move benchmarks onto the generic workload engine
+- consolidate Homeboy commands under their owners
+- make fuzz an extension-declared workload
+
+### Fixed
+- resume interrupted WP Codebox release downloads
+
+## [3.58.18] - 2026-12-03
+
+### Fixed
+- install WP Codebox source from inside its checkout
+
+## [3.58.17] - 2026-12-03
+
+### Fixed
+- tolerate slow WP Codebox version probes and report the real cause
+
+## [3.58.16] - 2026-12-03
+
+### Fixed
+- reject non-object wp_config_defines and other object settings
+
+## [3.58.15] - 2026-12-03
+
+### Fixed
+- pin WP Codebox v0.35.3
+
+## [3.58.14] - 2026-12-03
+
+### Fixed
+- skip dependency reinstalls on unchanged setup
+
 ## [3.58.13] - 2026-12-02
 
 ### Fixed

@@ -43,6 +43,7 @@ pub(super) fn reuse(
     let source = &candidate.install.cwd;
     if baseline.provider_id != candidate.provider_id
         || baseline.install.argv() != candidate.install.argv()
+        || baseline.after_restore.is_some()
         || baseline.outputs != candidate.outputs
         || !declared_outputs_ready(source, &baseline.outputs)
     {
@@ -65,5 +66,10 @@ pub(super) fn reuse(
     }
     output_cache::key_file_digests(baseline)
         .is_some_and(|keys| output_cache::key_file_digests(candidate) == Some(keys))
-        && output_cache::copy_outputs(source, &baseline.install.cwd, &outputs)
+        && output_cache::copy_outputs(
+            source,
+            &baseline.install.cwd,
+            &outputs,
+            &output_cache::optional_paths(baseline),
+        )
 }

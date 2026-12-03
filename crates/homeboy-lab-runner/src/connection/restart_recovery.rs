@@ -48,7 +48,8 @@ impl RestartState {
 
     /// Whether a poller still waits on this restart: only while its holder is alive.
     fn in_progress(&self) -> bool {
-        self.phase == "restarting" && homeboy_core::process::pid_is_running(self.holder_pid)
+        self.phase == "restarting"
+            && homeboy_engine_primitives::command::process_is_running(self.holder_pid)
     }
 
     /// An unpublished restart stopped `previous_lease`; only that lease is refused.

@@ -248,8 +248,7 @@ mod tests {
             }))
             .expect("extension manifest");
             manifest.id = "registry".to_string();
-            homeboy_core::extension::catalog::save_manifest(&manifest)
-                .expect("save extension manifest");
+            homeboy_core::config::save(&manifest).expect("save extension manifest");
             let component = Component {
                 extensions: Some(std::collections::HashMap::from([(
                     "registry".to_string(),

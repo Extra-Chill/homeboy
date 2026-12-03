@@ -43,7 +43,7 @@ Opt in per component in `homeboy.json`:
 ```
 
 Before computing the next version, release previews the same implementation as
-`homeboy deps stack refresh`, using the component's declared `dependency_stack`.
+`homeboy component deps stack refresh`, using the component's declared `dependency_stack`.
 Each refreshed edge contributes `Update <package> to <version>` to the generated
 changelog. Nonbreaking updates alone are releasable (patch by default), even
 when HEAD is the previous release tag. Existing commit-derived bumps still apply.
@@ -67,7 +67,7 @@ unknown (`null`) range verdicts. It keeps those versions pinned and reports each
 skip and its reason in the release output and logs. Skipped updates do not trigger
 a release on their own; review them separately in the dependency-refresh PR.
 Unresolvable or failed edges still block release. This policy does not change
-`homeboy deps stack refresh`. In-release refresh does not run in `--head` or
+`homeboy component deps stack refresh`. In-release refresh does not run in `--head` or
 prepared-release resume mode.
 
 ## Cascade releases

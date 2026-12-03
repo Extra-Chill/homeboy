@@ -31,15 +31,14 @@ fn write_bench_extension(home: &Path) {
         r#"{
             "name": "Fixture Bench",
             "version": "0.0.0",
-            "structured_sidecars": { "bench.results": true },
-            "bench": { "extension_script": "bench-runner.sh" }
+            "workloads": { "bench": { "script": "bench-runner.sh" } }
         }"#,
     )
     .expect("write extension manifest");
     let script = extension_dir.join("bench-runner.sh");
     homeboy_test_support::write_executable(&script, r#"#!/bin/sh
-cat > "$HOMEBOY_BENCH_RESULTS_FILE" <<JSON
-{"component_id":"$HOMEBOY_COMPONENT_ID","iterations":${HOMEBOY_BENCH_ITERATIONS:-0},"scenarios":[{"id":"recovery","iterations":${HOMEBOY_BENCH_ITERATIONS:-0},"metrics":{"p95_ms":1.0}}],"metric_policies":{"p95_ms":{"direction":"lower_is_better"}}}
+cat > "$HOMEBOY_WORKLOAD_RESULTS_FILE" <<JSON
+{"schema":"homeboy/workload-result/v1","kind":"$HOMEBOY_WORKLOAD_KIND","status":"pass","cases":[{"case_id":"recovery","status":"pass"}],"metrics":{"recovery/p95_ms":1.0}}
 JSON
 "#, 0o755)
     .expect("write bench runner");
@@ -103,7 +102,7 @@ fn source_inventory_bounds_stale_worktrees_and_keeps_lossless_filtered_records()
     }
     fs::write(metadata_dir.join("broken.json"), "not json").expect("invalid metadata");
 
-    let args = ["rig", "sources", "list"];
+    let args = ["rig", "install", "list"];
     let output = run_homeboy(&context, &args);
     let compact = String::from_utf8(output.stdout.clone()).expect("compact text");
     assert_success(output, &args);
@@ -118,7 +117,7 @@ fn source_inventory_bounds_stale_worktrees_and_keeps_lossless_filtered_records()
     let artifact = root.path().join("sources.json");
     let args = [
         "rig",
-        "sources",
+        "install",
         "list",
         "--output",
         artifact.to_str().unwrap(),
@@ -133,7 +132,7 @@ fn source_inventory_bounds_stale_worktrees_and_keeps_lossless_filtered_records()
 
     let args = [
         "rig",
-        "sources",
+        "install",
         "list",
         "--stale",
         "--rig",
@@ -158,14 +157,14 @@ fn source_inventory_bounds_stale_worktrees_and_keeps_lossless_filtered_records()
         .expect("recorded config path");
     assert_eq!(source["next_action"], record["next_action"]);
     let action = source["next_action"].as_str().unwrap();
-    let args = ["rig", "sources", "list", "--stale", "--source", "worktree"];
+    let args = ["rig", "install", "list", "--stale", "--source", "worktree"];
     let output = run_homeboy(&context, &args);
     let stale_only = String::from_utf8(output.stdout.clone()).expect("stale view");
     assert_success(output, &args);
     assert!(stale_only.contains("Rig sources: 0 active, 101 stale"));
     assert!(!stale_only.contains("active-rig"));
 
-    let args = ["rig", "sources", "list", "--rig", "stale-rig"];
+    let args = ["rig", "install", "list", "--rig", "stale-rig"];
     let output = run_homeboy(&context, &args);
     let selected = String::from_utf8(output.stdout.clone()).expect("selected rig");
     assert_success(output, &args);
@@ -201,13 +200,14 @@ fn bench_repairs_missing_linked_rig_source_from_path_override() {
 
     let checkout_b_text = checkout_b.path().to_str().expect("checkout B path");
     let args = [
+        "workload",
+        "run",
+        "--kind",
         "bench",
         "--rig",
         "stale-rig",
         "--path",
         checkout_b_text,
-        "--iterations",
-        "1",
     ];
     assert_success(run_homeboy(&context, &args), &args);
 
@@ -240,13 +240,14 @@ fn bench_recovery_preserves_conflicting_user_owned_rig() {
     let output = run_homeboy(
         &context,
         &[
+            "workload",
+            "run",
+            "--kind",
             "bench",
             "--rig",
             "stale-rig",
             "--path",
             checkout_b_text,
-            "--iterations",
-            "1",
         ],
     );
 

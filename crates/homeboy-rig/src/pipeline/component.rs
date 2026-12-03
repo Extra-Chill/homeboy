@@ -1,7 +1,6 @@
 //! Component resolution plus build and extension pipeline steps.
 
 use super::super::spec::{ComponentSpec, RigSpec};
-use homeboy_core::component::Component;
 use homeboy_core::error::{Error, Result};
 
 pub(super) fn resolve_component_path(
@@ -22,12 +21,8 @@ pub(super) fn resolve_component_path(
     Ok((component.clone(), path))
 }
 
-fn resolve_rig_component(rig: &RigSpec, component_id: &str) -> Result<Component> {
-    super::super::resolve_component(rig, component_id)
-}
-
 pub(super) fn run_build_step(rig: &RigSpec, component_id: &str) -> Result<()> {
-    let component = resolve_rig_component(rig, component_id)?;
+    let component = super::super::resolve_component(rig, component_id)?;
     let (result, exit_code) = homeboy_core::extension::build::run_component(&component)?;
 
     if exit_code != 0 {

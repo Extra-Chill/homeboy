@@ -14,33 +14,6 @@ pub(super) fn required_str<'a>(value: &'a Value, field: &str) -> Result<&'a str>
     })
 }
 
-pub(super) fn requested_fuzz_run_id(detail: &Value) -> Option<&str> {
-    if detail.get("kind").and_then(Value::as_str) != Some("fuzz") {
-        return None;
-    }
-    detail
-        .get("command")
-        .and_then(Value::as_str)
-        .and_then(fuzz_run_id_from_command)
-}
-
-pub(super) fn fuzz_run_id_from_command(command: &str) -> Option<&str> {
-    let mut previous_was_run_id = false;
-    for token in command.split_whitespace() {
-        if previous_was_run_id {
-            return (!token.is_empty()).then_some(token);
-        }
-        if token == "--run-id" {
-            previous_was_run_id = true;
-            continue;
-        }
-        if let Some(value) = token.strip_prefix("--run-id=") {
-            return (!value.is_empty()).then_some(value);
-        }
-    }
-    None
-}
-
 pub(super) fn runner_metadata(runner: &Runner) -> Value {
     json!({
         "id": runner.id,

@@ -18,9 +18,5 @@ Core validation is intentionally shape-focused: it rejects unknown sidecar keys,
 
 `bench.results` and `trace.results` additionally validate known product-neutral browser/profile/trace evidence fields against the core browser evidence schemas. See [Browser Evidence Schemas](browser-evidence-schemas.md).
 
-Runtime helper distribution is also core-owned. Normal Homeboy extension execution injects `HOMEBOY_RUNTIME_*` helper paths, and direct invocations can resolve a helper with:
-
-```bash
-homeboy runtime helper path runner-prelude.sh
-homeboy runtime helper path HOMEBOY_RUNTIME_COMMAND_CAPTURE
-```
+Runtime helper distribution is also core-owned. Homeboy extension execution
+injects `HOMEBOY_RUNTIME_*` environment variables containing helper paths.

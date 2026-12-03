@@ -12,9 +12,6 @@
 //!    `run_lab_offload_inner`.
 //! 4. Translating runner failures into either a structured fallback outcome or
 //!    a precise validation error, via the helpers at the bottom of the file.
-//!
-//! Trace-target git-fetch calculation lives in `trace_fetch_refs`; this module
-//! only decides when those refs participate in workspace sync.
 
 mod dependency_package;
 mod errors;
@@ -110,9 +107,9 @@ use super::super::{
     prepare_git_lab_offload_changed_since, remote_runner_homeboy_path, rig_materialization,
     status_for_admission, LabRunnerGateDecision, MaterializedWorkspace, Runner,
     RunnerCapabilityPreflight, RunnerExecOptions, RunnerFileTransfer, RunnerStaleDaemonWarning,
-    RunnerStatusReport, RunnerTunnelMode, RunnerWorkspaceApplyOutput, RunnerWorkspaceOutputPaths,
-    RunnerWorkspaceSyncMode, RunnerWorkspaceSyncOptions, RunnerWorkspaceSyncOutput,
-    WorkspaceCleanupPolicy, WorkspaceTerminalOutcome,
+    RunnerStatusReport, RunnerTunnelMode, RunnerWorkspaceApplyOutput, RunnerWorkspaceSyncMode,
+    RunnerWorkspaceSyncOptions, RunnerWorkspaceSyncOutput, WorkspaceCleanupPolicy,
+    WorkspaceTerminalOutcome,
 };
 
 #[cfg(test)]
@@ -138,7 +135,6 @@ use super::secrets::{
     build_lab_secret_env_handoff_plan, merge_managed_service_secret_env,
     preflight_agent_task_runner_secret_env_plan, preflight_lab_secret_env_handoff,
 };
-use super::trace_fetch_refs::lab_offload_git_fetch_refs;
 use super::workspace_plan::{lab_workspace_sync_mode, preflight_required_git_checkout_workspace};
 #[cfg(test)]
 use super::workspace_plan::{

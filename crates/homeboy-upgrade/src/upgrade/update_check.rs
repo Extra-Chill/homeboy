@@ -196,7 +196,7 @@ pub(crate) fn is_disabled_by_config() -> bool {
 /// controller more than one minor release behind reads as a warning instead of
 /// a neutral "an update is available" note (#11483). Because this runs at the
 /// start of every non-upgrade command, it is also how a long-running command
-/// such as `cook` carries the same verdict `homeboy status` reports.
+/// such as `cook` carries the same verdict `homeboy project status` reports.
 ///
 /// When the assessment does not establish staleness — an unparseable version,
 /// or a "newer" release that semver does not agree is newer — the original

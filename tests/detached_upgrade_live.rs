@@ -47,13 +47,13 @@ fn caller_exit_does_not_strand_upgrade_behind_live_cook_pin() {
         let data = &admission["data"];
         assert_eq!(data["status"], "queued", "{admission}");
         let id = data["operation_id"].as_str().expect("operation identity");
-        let while_pinned = invoke(&["upgrade", "status", id]);
+        let while_pinned = invoke(&["self", "status", id]);
         let running: serde_json::Value =
             serde_json::from_slice(&while_pinned.stdout).expect("running JSON");
         assert_eq!(running["data"]["status"], "running", "{running}");
         std::thread::sleep(Duration::from_secs(2));
         let still_pinned: serde_json::Value =
-            serde_json::from_slice(&invoke(&["upgrade", "status", id]).stdout)
+            serde_json::from_slice(&invoke(&["self", "status", id]).stdout)
                 .expect("still pinned status JSON");
         assert_eq!(still_pinned["data"]["status"], "running", "{still_pinned}");
         let owner = still_pinned["data"]["owner_pid"]
@@ -64,7 +64,7 @@ fn caller_exit_does_not_strand_upgrade_behind_live_cook_pin() {
         let dead_worker_deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let previous: serde_json::Value =
-                serde_json::from_slice(&invoke(&["upgrade", "status", id]).stdout)
+                serde_json::from_slice(&invoke(&["self", "status", id]).stdout)
                     .expect("previous worker status JSON");
             if previous["data"]["status"] != "running" {
                 assert_eq!(previous["data"]["phase"], "interrupted", "{previous}");
@@ -100,7 +100,7 @@ fn caller_exit_does_not_strand_upgrade_behind_live_cook_pin() {
 
         let deadline = Instant::now() + Duration::from_secs(240);
         let terminal = loop {
-            let output = invoke(&["upgrade", "status", retry_id]);
+            let output = invoke(&["self", "status", retry_id]);
             let status: serde_json::Value =
                 serde_json::from_slice(&output.stdout).expect("status JSON");
             if status["data"]["status"] != "running" {
@@ -114,7 +114,7 @@ fn caller_exit_does_not_strand_upgrade_behind_live_cook_pin() {
         };
         assert_eq!(terminal["data"]["status"], "pass", "{terminal}");
         let previous: serde_json::Value =
-            serde_json::from_slice(&invoke(&["upgrade", "status", id]).stdout)
+            serde_json::from_slice(&invoke(&["self", "status", id]).stdout)
                 .expect("previous attempt remains terminal");
         assert_eq!(previous["data"]["status"], "error", "{previous}");
         assert_eq!(

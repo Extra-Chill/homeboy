@@ -8,6 +8,7 @@
 //! not extended.
 
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -21,6 +22,13 @@ use crate::notification_route::NotificationRoute;
 const TRANSPORT_OUTPUT_INSPECTION_LIMIT: usize = 256 * 1024;
 /// Bound on the transport diagnostic text folded into `NotifyOutcome::error`.
 const TRANSPORT_ERROR_TAIL_CHARS: usize = 800;
+/// How long one transport attempt may run before it is killed. It must stay
+/// below the outbox's in-flight reclaim lease: an attempt that outlives the
+/// lease is reclaimed and re-sent by another drainer while it is still live,
+/// and both copies arrive once the transport unblocks.
+pub(crate) const TRANSPORT_DEADLINE: Duration = Duration::from_secs(120);
+/// Output beyond this is not a transport result envelope.
+const TRANSPORT_CAPTURE_LIMIT: usize = 4 * 1024 * 1024;
 
 /// Schema emitted by transports that return structured delivery results.
 pub const NOTIFICATION_TRANSPORT_RESULT_SCHEMA: &str = "homeboy/notification-transport-result/v1";
@@ -416,6 +424,29 @@ impl NotifyOutcome {
     /// envelope, prose only, or an envelope whose status is not the expected
     /// confirmation. A silent success is not a delivery.
     pub fn unconfirmed(&self) -> bool {
+        self.exited_zero_undelivered() && !self.skipped()
+    }
+
+    /// The transport exited 0 and reported `status: skipped`: it deliberately
+    /// declined this event (for example progress on a host with no post
+    /// destination). A skip is final and successful non-delivery — never
+    /// retried, never dead-lettered, and never a confirmed delivery.
+    pub fn skipped(&self) -> bool {
+        self.exited_zero_undelivered()
+            && self
+                .result
+                .as_ref()
+                .is_some_and(|result| result["status"] == SKIPPED_STATUS)
+    }
+
+    /// The transport's `delivery.reason` for a skipped event.
+    pub fn skip_reason(&self) -> Option<&str> {
+        self.skipped()
+            .then(|| self.result.as_ref()?["delivery"]["reason"].as_str())
+            .flatten()
+    }
+
+    fn exited_zero_undelivered(&self) -> bool {
         !self.delivered
             && matches!(
                 self.delivery,
@@ -431,6 +462,8 @@ impl NotifyOutcome {
 const DELIVERED_STATUS: &str = "delivered";
 /// The result `status` a transport prints to confirm a dry run would deliver.
 const DRY_RUN_STATUS: &str = "dry_run";
+/// The result `status` a transport prints when it intentionally skips an event.
+const SKIPPED_STATUS: &str = "skipped";
 
 /// Find the unique installed declaration, shared by admission and delivery.
 pub(crate) fn declared_transport<'a>(
@@ -527,6 +560,15 @@ pub fn dry_run(event: &NotifyEvent) -> NotifyOutcome {
 }
 
 fn run_transport(event: &NotifyEvent, extra_args: &[&str], confirmation: &str) -> NotifyOutcome {
+    run_transport_within(event, extra_args, confirmation, TRANSPORT_DEADLINE)
+}
+
+fn run_transport_within(
+    event: &NotifyEvent,
+    extra_args: &[&str],
+    confirmation: &str,
+    deadline: Duration,
+) -> NotifyOutcome {
     let config = crate::defaults::load_config().notifications;
     let transport_id = event
         .transport
@@ -578,8 +620,20 @@ fn run_transport(event: &NotifyEvent, extra_args: &[&str], confirmation: &str) -
     }
 
     // Capture structured delivery results, not just the exit code.
-    match command.output() {
+    match crate::extension::invoke::deadline_process::execute_deadline_process(
+        command,
+        &[],
+        Instant::now() + deadline,
+        Duration::from_secs(5),
+        TRANSPORT_CAPTURE_LIMIT,
+        "notification transport",
+    ) {
         Ok(output) => {
+            let output = std::process::Output {
+                status: output.status,
+                stdout: output.stdout,
+                stderr: output.stderr,
+            };
             let result = parse_transport_result(&output.stdout);
             // Only the transport's own envelope confirms the event; an exit 0
             // with no envelope or prose only is unconfirmed, not delivered.
@@ -593,7 +647,7 @@ fn run_transport(event: &NotifyEvent, extra_args: &[&str], confirmation: &str) -
             let not_configured = !delivered
                 && terminal_rejection_result(result.as_ref())
                     .is_some_and(|rejection| rejection.reason_code == "not_configured");
-            NotifyOutcome {
+            let mut outcome = NotifyOutcome {
                 delivered,
                 event_kind: event.kind,
                 delivery: if not_configured {
@@ -607,15 +661,18 @@ fn run_transport(event: &NotifyEvent, extra_args: &[&str], confirmation: &str) -
                         payload_env: payload_env_names,
                     }
                 },
-                error: (!delivered).then(|| {
-                    if output.status.success() {
-                        unconfirmed_message(confirmation, result.as_ref(), &output)
-                    } else {
-                        transport_failure_message(&output)
-                    }
-                }),
+                error: None,
                 result,
+            };
+            // An intentional skip is a final answer, not a failure to explain.
+            if !outcome.delivered && !outcome.skipped() {
+                outcome.error = Some(if output.status.success() {
+                    unconfirmed_message(confirmation, outcome.result.as_ref(), &output)
+                } else {
+                    transport_failure_message(&output)
+                });
             }
+            outcome
         }
         Err(err) => NotifyOutcome {
             delivered: false,
@@ -628,7 +685,8 @@ fn run_transport(event: &NotifyEvent, extra_args: &[&str], confirmation: &str) -
                 payload_env: payload_env_names,
             },
             error: Some(format!(
-                "failed to run notification transport `{program}`: {err}"
+                "failed to run notification transport `{program}`: {}",
+                err.message
             )),
             result: None,
         },
@@ -730,7 +788,7 @@ mod tests {
             }))
             .unwrap();
         manifest.id = "test-transport".to_string();
-        crate::extension::catalog::save_manifest(&manifest).unwrap();
+        crate::config::save(&manifest).unwrap();
     }
 
     #[test]
@@ -1134,6 +1192,26 @@ mod tests {
             let error = outcome.error.expect("failure diagnostic");
             assert!(error.contains("auth_error"), "{error}");
             assert_eq!(outcome.result.expect("result")["status"], "failed");
+        });
+    }
+
+    /// A transport that hangs (a session sender waiting on a restarting bot)
+    /// is killed at the deadline and reported undelivered, so the outbox
+    /// retries it instead of a second drainer reclaiming a live attempt.
+    #[cfg(unix)]
+    #[test]
+    fn hung_transport_is_killed_at_the_deadline() {
+        crate::test_support::with_isolated_home(|_| {
+            install_transport("hung.transport", vec!["sh", "-c", "sleep 30"]);
+            let route = NotificationRoute::new("hung.transport", "thread:42").unwrap();
+            let event = NotifyEvent::run_completed_with_route("run-1", "fail", Some(&route));
+            let started = Instant::now();
+            let outcome =
+                run_transport_within(&event, &[], DELIVERED_STATUS, Duration::from_secs(1));
+            assert!(started.elapsed() < Duration::from_secs(10));
+            assert!(!outcome.delivered);
+            assert!(outcome.error.unwrap().contains("timed out"));
+            assert!(matches!(outcome.delivery, NotifyDelivery::Transport { .. }));
         });
     }
 

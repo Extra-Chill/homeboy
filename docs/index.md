@@ -19,6 +19,7 @@ homeboy self docs <topic>
 Task-oriented guides for using Homeboy:
 
 - [Workflows index](workflows/index.md)
+- [Cook a change](workflows/cook-a-change.md)
 - [Review a branch](workflows/review-a-branch.md)
 - [Reproduce CI](workflows/reproduce-ci.md)
 - [Capture evidence](workflows/capture-evidence.md)
@@ -77,5 +78,5 @@ Runbooks for operators and agents:
 
 ## Historical Reference
 
-- [Changelog](changelog.md)
+- [Changelog](../CHANGELOG.md)
 - [Cross-compilation](cross-compilation.md)

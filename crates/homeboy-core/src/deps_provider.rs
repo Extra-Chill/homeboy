@@ -68,10 +68,12 @@ pub(crate) struct DependencyProviderReusableState {
 #[derive(Debug, Clone)]
 pub(crate) struct DependencyProviderHydrationPlan {
     pub provider_id: String,
+    pub adapter_id: Option<String>,
     pub install: DependencyProviderCommand,
     pub install_success_exit_codes: Vec<i32>,
     pub reusable: Option<DependencyProviderReusableState>,
     pub outputs: Vec<DependencyInstallOutput>,
+    pub after_restore: Option<DependencyProviderCommand>,
     /// Files whose contents fully determine the install (lockfiles and
     /// manifests). Empty means the outputs cannot be cached by content.
     pub cache_key_files: Vec<PathBuf>,
@@ -392,7 +394,7 @@ pub(crate) fn resolve_dependency_providers_optional_with_control(
 /// A directory no provider matches reports no roots. When `allow_default` is
 /// false, installed adapters must match their declared selection files; a
 /// default fallback alone does not declare a descendant dependency root.
-pub(crate) fn dependency_selection_roots(path: &Path, allow_default: bool) -> Result<Vec<PathBuf>> {
+pub fn dependency_selection_roots(path: &Path, allow_default: bool) -> Result<Vec<PathBuf>> {
     let local_adapter_providers = AdapterDependencyProvider::load_local(path)?;
     if !local_adapter_providers.is_empty() {
         return Ok(local_adapter_providers
@@ -620,11 +622,80 @@ impl AdapterDependencyProvider {
     fn install_command(&self, command: &AdapterCommand) -> DependencyProviderCommand {
         let mut resolved = self.command(command);
         resolved.cwd = self.adapter.install_path.clone();
+        if self.adapter.package_manager().id == "pnpm"
+            && crate::deps::tool_preflight::pnpm_uses_package_manager_range(&resolved.cwd)
+            && crate::deps::tool_preflight::required_program(&resolved.program, &resolved.args)
+                .as_deref()
+                == Some("pnpm")
+        {
+            resolved.args[1]
+                .insert_str(0, crate::deps::tool_preflight::PNPM_RANGE_COREPACK_OVERRIDE);
+        }
+        if let Some(berry_command) = &command.berry_command {
+            if yarn_berry(&resolved.cwd) {
+                resolved.args[1] = berry_command.clone();
+            }
+        }
         resolved
     }
 
     fn install_outputs(&self) -> Result<Vec<DependencyInstallOutput>> {
         dependency_install_outputs(&self.adapter.package_manager().outputs)
+    }
+
+    fn after_restore(&self) -> Option<DependencyProviderCommand> {
+        let root = &self.adapter.install_path;
+        let manager = self.adapter.package_manager();
+        let script = manager.after_restore_script.as_deref()?;
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join("package.json")).ok()?).ok()?;
+        if manager.id != "yarn" || !yarn_berry(root) || !manifest["scripts"][script].is_string() {
+            return None;
+        }
+        Some(DependencyProviderCommand::new(
+            "yarn",
+            vec!["run".to_owned(), script.to_owned()],
+            root.clone(),
+        ))
+    }
+
+    fn cache_layout(&self) -> Result<(Vec<DependencyInstallOutput>, Vec<PathBuf>)> {
+        let mut outputs = self.install_outputs()?;
+        let mut key_files = self.adapter.cache_key_files();
+        if self.adapter.package_manager().id == "yarn" {
+            let root = &self.adapter.install_path;
+            // PnP may refer to an external archive store and cannot use the
+            // node_modules layout.
+            if yarn_berry(root) {
+                if !yarn_node_modules_linker(root) {
+                    return Ok((Vec::new(), Vec::new()));
+                }
+                // Yarn commands use this alongside node_modules/.yarn-state.yml.
+                outputs.push(DependencyInstallOutput {
+                    path: ".yarn/install-state.gz".to_owned(),
+                    kind: DependencyInstallOutputKind::File,
+                });
+            }
+            if !key_files.is_empty() {
+                let workspace = yarn_workspace_cache_inputs(root);
+                let assets = yarn_cache_assets(root);
+                if let (Some(workspace), Some(assets)) = (workspace, assets) {
+                    key_files.extend(assets);
+                    key_files.extend(
+                        workspace
+                            .iter()
+                            .map(|dir| root.join(dir).join("package.json")),
+                    );
+                    outputs.extend(workspace.iter().map(|dir| DependencyInstallOutput {
+                        path: dir.join("node_modules").display().to_string(),
+                        kind: DependencyInstallOutputKind::OptionalDirectory,
+                    }));
+                } else {
+                    key_files.clear();
+                }
+            }
+        }
+        Ok((outputs, key_files))
     }
 
     fn hydration_plan(
@@ -645,6 +716,7 @@ impl AdapterDependencyProvider {
         if install.requires_lockfile && !self.adapter.has_declared_lockfile() {
             return Ok(None);
         }
+        let (outputs, cache_key_files) = self.cache_layout()?;
         let reusable =
             manager
                 .commands
@@ -664,13 +736,15 @@ impl AdapterDependencyProvider {
                 });
         Ok(Some(DependencyProviderHydrationPlan {
             provider_id: manager.id.clone(),
+            adapter_id: Some(self.adapter.id.clone()),
             download_cache: manager.download_cache.clone(),
             download_auth: manager.download_auth.clone(),
             install: self.install_command(install),
             install_success_exit_codes: install.success_codes(),
             reusable,
-            outputs: self.install_outputs()?,
-            cache_key_files: self.adapter.cache_key_files(),
+            outputs,
+            cache_key_files,
+            after_restore: self.after_restore(),
         }))
     }
 
@@ -854,7 +928,10 @@ impl InstalledDependencyAdapter {
     /// file contents) or for a multi-package workspace, whose members get
     /// install outputs the adapter does not declare.
     fn cache_key_files(&self) -> Vec<PathBuf> {
-        if !self.has_declared_lockfile() || declares_workspace_members(&self.install_path) {
+        if !self.has_declared_lockfile()
+            || (self.package_manager().id != "yarn"
+                && declares_workspace_members(&self.install_path))
+        {
             return Vec::new();
         }
         self.lockfile_priority
@@ -1048,6 +1125,8 @@ struct AdapterProjectSignals {
 struct AdapterPackageManager {
     id: String,
     #[serde(default)]
+    after_restore_script: Option<String>,
+    #[serde(default)]
     download_cache: Option<DependencyDownloadCache>,
     #[serde(default)]
     download_auth: Option<DependencyDownloadAuth>,
@@ -1074,6 +1153,128 @@ enum DependencyAdapterOutputKind {
     Path,
     File,
     Directory,
+}
+
+fn yarn_berry(root: &Path) -> bool {
+    root.join(".yarnrc.yml").is_file()
+        || fs::read_to_string(root.join("package.json"))
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .and_then(|value| {
+                value["packageManager"]
+                    .as_str()?
+                    .strip_prefix("yarn@")?
+                    .split(|c: char| !c.is_ascii_digit())
+                    .next()?
+                    .parse::<u64>()
+                    .ok()
+            })
+            .is_some_and(|major| major >= 2)
+}
+
+fn yarn_node_modules_linker(root: &Path) -> bool {
+    fs::read_to_string(root.join(".yarnrc.yml")).is_ok_and(|raw| {
+        !raw.lines()
+            .any(|line| line.starts_with("installStatePath:"))
+            && raw.lines().any(|line| {
+                line.strip_prefix("nodeLinker:").is_some_and(|value| {
+                    value
+                        .split('#')
+                        .next()
+                        .unwrap_or_default()
+                        .trim()
+                        .trim_matches(['\'', '"'])
+                        == "node-modules"
+                })
+            })
+    })
+}
+
+/// Yarn patches, vendored releases and plugins can change the install without
+/// changing its manifests. Include them in addition to the manager version.
+fn yarn_cache_assets(root: &Path) -> Option<Vec<PathBuf>> {
+    let mut assets = Vec::new();
+    for relative in [".yarn/patches", ".yarn/releases", ".yarn/plugins"] {
+        let dir = root.join(relative);
+        if dir.is_symlink() || root.join(".yarn").is_symlink() {
+            return None;
+        }
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        };
+        for entry in entries {
+            let entry = entry.ok()?;
+            if !entry.file_type().ok()?.is_file() {
+                return None;
+            }
+            assets.push(entry.path());
+        }
+    }
+    assets.sort();
+    Some(assets)
+}
+
+/// Workspace members can have their own unhoisted node_modules. Include their
+/// manifests in the identity and preserve any such trees, not just the root.
+/// Unrecognized workspace patterns opt out rather than caching half an install.
+fn yarn_workspace_cache_inputs(root: &Path) -> Option<Vec<PathBuf>> {
+    let manifest: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(root.join("package.json")).ok()?).ok()?;
+    let Some(workspaces) = manifest.get("workspaces") else {
+        return Some(Vec::new());
+    };
+    let patterns = workspaces
+        .as_array()
+        .or_else(|| workspaces.get("packages")?.as_array())?;
+    let mut members = std::collections::BTreeSet::new();
+    for pattern in patterns {
+        let pattern = pattern
+            .as_str()?
+            .trim_start_matches("./")
+            .trim_end_matches('/');
+        if pattern.is_empty()
+            || pattern.contains(['!', '{', '}', '(', ')', '\\'])
+            || !Path::new(pattern)
+                .components()
+                .all(|part| matches!(part, std::path::Component::Normal(_)))
+        {
+            return None;
+        }
+        let absolute = format!("{}/{}", glob::Pattern::escape(root.to_str()?), pattern);
+        let options = glob::MatchOptions {
+            require_literal_separator: true,
+            require_literal_leading_dot: true,
+            ..Default::default()
+        };
+        for member in glob::glob_with(&absolute, options).ok()? {
+            let member = member.ok()?;
+            let relative = member.strip_prefix(root).ok()?;
+            if relative
+                .components()
+                .any(|part| part.as_os_str() == "node_modules")
+            {
+                continue;
+            }
+            if member.join("package.json").is_file() {
+                let mut paths = member.ancestors().take_while(|path| *path != root);
+                if paths.any(|path| {
+                    path.symlink_metadata()
+                        .map_or(true, |meta| meta.is_symlink())
+                }) {
+                    return None;
+                }
+                let raw = fs::read_to_string(member.join("package.json")).ok()?;
+                let manifest: serde_json::Value = serde_json::from_str(&raw).ok()?;
+                if manifest.get("workspaces").is_some() {
+                    return None;
+                }
+                members.insert(relative.to_path_buf());
+            }
+        }
+    }
+    Some(members.into_iter().collect())
 }
 
 /// Whether `root` is an npm/yarn (`package.json` `workspaces`) or pnpm
@@ -1166,6 +1367,8 @@ struct AdapterCommands {
 #[derive(Debug, Clone, Deserialize)]
 struct AdapterCommand {
     command: String,
+    #[serde(default)]
+    berry_command: Option<String>,
     #[serde(default)]
     success_exit_codes: Vec<i32>,
     #[serde(default)]
@@ -1364,6 +1567,7 @@ impl ManifestDependencyProvider {
         });
         Ok(Some(DependencyProviderHydrationPlan {
             provider_id: self.manifest.provider.clone(),
+            adapter_id: None,
             download_cache: None,
             download_auth: None,
             install: self.command(install, context, None, None),
@@ -1371,6 +1575,7 @@ impl ManifestDependencyProvider {
             reusable,
             outputs: self.install_outputs()?,
             cache_key_files: Vec::new(),
+            after_restore: None,
         }))
     }
 
@@ -1737,9 +1942,31 @@ impl ExtensionDependencyProvider {
             return Ok(None);
         }
         let output = self.run_controlled(context.component, context.path, &args, control)?;
-        let plan: ExtensionInstallCommandOutput =
+        let declaration: ExtensionInstallCommandOutput =
             parse_extension_output(&output.stdout, "deps install-command")?;
-        hydration_plan_from_extension_output(status.package_manager, context.path, plan)
+        let use_adapter_layout = declaration.use_adapter_layout;
+        let Some(mut plan) = hydration_plan_from_extension_output(
+            status.package_manager,
+            context.path,
+            declaration,
+        )?
+        else {
+            return Ok(None);
+        };
+        if use_adapter_layout {
+            if let Some(adapter) = AdapterDependencyProvider::load(context.path)?
+                .into_iter()
+                .find(|adapter| {
+                    adapter.adapter.package_manager().id == plan.provider_id
+                        && adapter.adapter.install_path == plan.install.cwd
+                })
+            {
+                (plan.outputs, plan.cache_key_files) = adapter.cache_layout()?;
+                plan.adapter_id = Some(adapter.adapter.id.clone());
+                plan.after_restore = adapter.after_restore();
+            }
+        }
+        Ok(Some(plan))
     }
 
     fn status_controlled(
@@ -1976,6 +2203,8 @@ struct ExtensionStatusOutput {
 struct ExtensionInstallCommandOutput {
     command: Vec<String>,
     #[serde(default)]
+    use_adapter_layout: bool,
+    #[serde(default)]
     success_exit_codes: Vec<i32>,
     #[serde(default)]
     reusable: Option<ExtensionReusableStateOutput>,
@@ -2064,6 +2293,7 @@ fn hydration_plan_from_extension_output(
         .collect::<Result<Vec<_>>>()?;
     Ok(Some(DependencyProviderHydrationPlan {
         provider_id,
+        adapter_id: None,
         download_cache: plan.download_cache,
         download_auth: None,
         install: DependencyProviderCommand::new(
@@ -2075,6 +2305,7 @@ fn hydration_plan_from_extension_output(
         reusable,
         outputs: dependency_install_outputs(&plan.outputs)?,
         cache_key_files,
+        after_restore: None,
     }))
 }
 
@@ -2575,6 +2806,7 @@ esac
             let provider = AdapterDependencyProvider { adapter: selected };
             let command = AdapterCommand {
                 command: "test -f package-lock.json".into(),
+                berry_command: None,
                 requires_lockfile: true,
                 ..serde_json::from_str("{\"command\":\"true\"}").unwrap()
             };

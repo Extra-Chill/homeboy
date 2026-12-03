@@ -1,3 +1,4 @@
+use homeboy_engine_primitives::text::short_sha;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -274,10 +275,6 @@ fn resolve_artifact_path(component_local_path: &str, artifact_path: &str) -> Pat
     } else {
         Path::new(component_local_path).join(path)
     }
-}
-
-fn short_sha(commit: &str) -> &str {
-    &commit[..8.min(commit.len())]
 }
 
 #[cfg(test)]

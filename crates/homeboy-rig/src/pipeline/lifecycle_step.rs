@@ -97,7 +97,7 @@ fn resolve_contract<'a>(
 }
 
 /// Stable ownership key for the handles a step captures.
-pub(crate) fn step_key(step_id: Option<&str>, component: Option<&str>) -> String {
+fn step_key(step_id: Option<&str>, component: Option<&str>) -> String {
     step_id
         .map(str::trim)
         .filter(|value| !value.is_empty())

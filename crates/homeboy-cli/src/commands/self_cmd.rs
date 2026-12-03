@@ -45,7 +45,10 @@ pub enum SelfCommand {
 }
 
 #[derive(Args)]
-pub struct SelfStatusArgs {}
+pub struct SelfStatusArgs {
+    /// Inspect this persisted upgrade operation instead of the active binary and latest upgrade
+    id: Option<String>,
+}
 
 #[derive(Args)]
 pub struct SelfIdentityArgs {}
@@ -129,10 +132,18 @@ pub struct PostprocessWorkerArgs {
 
 pub fn run(args: SelfArgs) -> CmdResult<Value> {
     match args.command {
-        SelfCommand::Status(_) => {
+        SelfCommand::Status(args) => {
+            if let Some(id) = args.id.as_deref() {
+                let upgrade = homeboy_upgrade::upgrade::load_upgrade_operation_status(Some(id))?;
+                return Ok((serde_json::to_value(upgrade)?, 0));
+            }
             let status = self_status::collect_status_read_only();
-            let json = serde_json::to_value(status)
-                .map_err(|e| homeboy::core::Error::internal_json(e.to_string(), None))?;
+            let mut json = serde_json::to_value(status)?;
+            json["placement_policy"] =
+                serde_json::to_value(homeboy::core::placement_policy::resolve())?;
+            if let Some(upgrade) = homeboy_upgrade::upgrade::latest_upgrade_operation_status()? {
+                json["upgrade"] = serde_json::to_value(upgrade)?;
+            }
             Ok((json, 0))
         }
         SelfCommand::Identity(_) => Ok((identity_report(), 0)),

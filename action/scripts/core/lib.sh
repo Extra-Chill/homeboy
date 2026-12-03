@@ -499,7 +499,7 @@ build_run_command() {
   if [[ "${cmd}" == bench* ]]; then
     local bench_args
     bench_args="$(printf '%s' "${cmd#bench}" | xargs)"
-    full_cmd="homeboy ${global_flags}bench ${component_id}"
+    full_cmd="homeboy ${global_flags}workload run --kind bench ${component_id}"
     [ -n "${bench_args}" ] && full_cmd="${full_cmd} ${bench_args}"
     full_cmd="${full_cmd} --path ${workspace}"
   elif [[ "${cmd}" == "review ci"* ]]; then
@@ -525,16 +525,10 @@ build_run_command() {
       full_cmd="${full_cmd} --rig ${BENCH_RIG}"
     fi
     if [ -n "${BENCH_SCENARIO:-}" ]; then
-      full_cmd="${full_cmd} --scenario ${BENCH_SCENARIO}"
-    fi
-    if [ -n "${BENCH_RUNS:-}" ]; then
-      full_cmd="${full_cmd} --runs ${BENCH_RUNS}"
+      full_cmd="${full_cmd} --workload ${BENCH_SCENARIO}"
     fi
     if [ -n "${BENCH_ITERATIONS:-}" ]; then
-      full_cmd="${full_cmd} --iterations ${BENCH_ITERATIONS}"
-    fi
-    if [ -n "${BENCH_REGRESSION_THRESHOLD:-}" ]; then
-      full_cmd="${full_cmd} --regression-threshold ${BENCH_REGRESSION_THRESHOLD}"
+      full_cmd="${full_cmd} --setting iterations=${BENCH_ITERATIONS}"
     fi
     full_cmd="${full_cmd}$(settings_json_flags)"
   fi

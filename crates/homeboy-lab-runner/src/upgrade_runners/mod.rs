@@ -18,7 +18,7 @@ pub(super) use commands::*;
 pub(super) use extensions::*;
 pub(super) use failure::*;
 pub(super) use orchestration::*;
-pub(super) use reporting::*;
+use reporting::*;
 pub(super) use service_binaries::*;
 pub(super) use version::*;
 
@@ -92,6 +92,10 @@ impl RunnerUpgradeProvider for RunnerUpgrade {
             extension_updates,
             promotion_lease,
         )
+    }
+
+    fn configured_runner_ids(&self) -> Result<Vec<String>> {
+        Ok(crate::list()?.into_iter().map(|runner| runner.id).collect())
     }
 
     fn check_configured_runners(

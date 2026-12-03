@@ -1,5 +1,8 @@
 //! Read-only Cook preview and replay projections.
 
+use homeboy::agents::agent_task_gate::AgentTaskGateVisibility;
+use sha2::{Digest, Sha256};
+
 use super::run::*;
 
 pub(crate) fn preview_cook(
@@ -49,6 +52,9 @@ pub(crate) fn preview_cook(
             let provision = provision_cook_destination(&args, repository.as_ref(), true)?;
             Ok::<_, homeboy::core::Error>((args, provision))
         })?;
+    let mut gates = cook_requested_gates(&args);
+    gates.select_extension_inputs()?;
+    args.gates.gate_extension_inputs = gates.gate_environment.extension_inputs.clone();
     project_preview_dirty_admission(&mut provision);
     let capacity_path = provision.get("path").and_then(Value::as_str).or_else(|| {
         args.repository_identity
@@ -95,6 +101,8 @@ pub(crate) fn preview_cook(
     }
     record_preview_phase(&mut progress, "placement_projection");
     let placement = preview_placement_policy_with_admission(&replay.argv);
+    apply_preview_gate_runner(&mut gates, &placement);
+    gates.preflight_gate_environment_features()?;
     let notification_resolution = homeboy::core::notification_route::current_resolution();
     reject_gates_unexecutable_under_resolved_placement(
         args.gates
@@ -153,6 +161,8 @@ pub(crate) fn preview_cook(
                 .cloned(),
             gate_workspace,
         )?);
+    record_preview_phase(&mut progress, "gate_executable_preflight");
+    preview_gate_executable_preflight(&args, &placement)?;
     if args.self_review.self_review.is_some() {
         record_preview_phase(&mut progress, "self_review_preflight");
         with_preview_heartbeat(&mut progress, "self_review_preflight", || {
@@ -267,8 +277,7 @@ pub(super) fn preflight_cook_gates(args: &AgentTaskCookArgs) -> homeboy::core::R
 fn cook_preflight_gates(
     args: &AgentTaskCookArgs,
 ) -> homeboy::core::Result<(homeboy::agents::agent_task_gate::VerifyGateOptions, PathBuf)> {
-    let mut gates: homeboy::agents::agent_task_gate::VerifyGateOptions = args.gates.clone().into();
-    args.self_review.apply_to(&mut gates);
+    let mut gates = cook_requested_gates(args);
     let workspace = cook_gate_preflight_workspace(args)?;
     gates.gate_environment.component_cwd = args
         .repository_identity
@@ -282,20 +291,46 @@ fn cook_preflight_gates(
     Ok((gates, workspace))
 }
 
-/// Preview defers gate preflight to submission, except the reviewer: one
-/// that cannot run at the Cook's placement is refused here (#19613).
+fn cook_requested_gates(
+    args: &AgentTaskCookArgs,
+) -> homeboy::agents::agent_task_gate::VerifyGateOptions {
+    let mut gates = args.gates.clone().into();
+    args.repro.apply_to(&mut gates);
+    args.self_review.apply_to(&mut gates);
+    gates
+}
+
+/// Preview resolves the executables gates invoke exactly as submission does,
+/// without running them (#20236).
+fn preview_gate_executable_preflight(
+    args: &AgentTaskCookArgs,
+    placement: &Value,
+) -> homeboy::core::Result<()> {
+    let (mut gates, workspace) = cook_preflight_gates(args)?;
+    apply_preview_gate_runner(&mut gates, placement);
+    gates.preflight_executables(&workspace)
+}
+
+/// Preview defers executing gate probes, except for the self-review reviewer (#19613).
 fn preview_self_review_preflight(
     args: &AgentTaskCookArgs,
     placement: &Value,
 ) -> homeboy::core::Result<()> {
     let (mut gates, workspace) = cook_preflight_gates(args)?;
+    apply_preview_gate_runner(&mut gates, placement);
+    gates.preflight_self_review(&workspace)
+}
+
+fn apply_preview_gate_runner(
+    gates: &mut homeboy::agents::agent_task_gate::VerifyGateOptions,
+    placement: &Value,
+) {
     if placement["selected"] == "lab" {
         gates.gate_environment.lab_runner = placement["selected_runner"]
             .as_str()
             .map(str::to_owned)
-            .or(gates.gate_environment.lab_runner);
+            .or_else(|| gates.gate_environment.lab_runner.clone());
     }
-    gates.preflight_self_review(&workspace)
 }
 
 pub(super) fn cook_gate_preflight_workspace(
@@ -343,6 +378,7 @@ pub(super) fn preflight_resolved_cook_gates(
                 .or(gates.gate_environment.lab_runner.clone());
         }
     }
+    gates.select_extension_inputs()?;
     gates.preflight(workspace)
 }
 
@@ -565,7 +601,81 @@ pub(super) fn cook_checkout_estimate_source(
     .map(str::to_string)
 }
 
+/// Project the candidate gate order and use snapshotted provenance rather than
+/// re-reading files or guessing from the contents of shell programs.
+fn cook_preview_gate_entries(args: &AgentTaskCookArgs) -> Vec<Value> {
+    let mut gates = cook_requested_gates(args);
+    gates.include_repro_in_candidate_gates();
+    let mut sources = gates.input_sources.iter().map(Some).collect::<Vec<_>>();
+    let mut entries = Vec::new();
+    for (visibility, programs) in [
+        (AgentTaskGateVisibility::Visible, &gates.verify),
+        (AgentTaskGateVisibility::Private, &gates.private_verify),
+    ] {
+        for (index, program) in programs.iter().enumerate() {
+            let digest = format!("sha256:{:x}", Sha256::digest(program.as_bytes()));
+            // Consume each matching source once. Inline and file inputs can
+            // contain identical commands and still represent separate gates.
+            let provenance = sources
+                .iter_mut()
+                .find(|source| {
+                    source.is_some_and(|source| {
+                        source.visibility == visibility && source.sha256 == digest
+                    })
+                })
+                .and_then(Option::take);
+            let kind = provenance.map(|source| source.source_kind.as_str());
+            if visibility == AgentTaskGateVisibility::Private {
+                let source = if kind == Some("file") {
+                    "private-verify-file"
+                } else {
+                    "private-verify"
+                };
+                entries.push(json!({"visibility": "private", "source": source}));
+                continue;
+            }
+            let (source, path) = if index >= args.gates.verify.len() {
+                let repro_index = args.repro.repro.iter().position(|repro| repro == program);
+                let path =
+                    repro_index.and_then(|index| args.repro.snapshotted_repro_files.get(&index));
+                (
+                    if path.is_some() {
+                        "repro-file"
+                    } else {
+                        "repro"
+                    },
+                    path,
+                )
+            } else {
+                let source = match kind {
+                    Some("file") => "verify-file",
+                    Some("verify-bench") => "verify-bench",
+                    Some("component-default") => "component-default",
+                    Some("extension-inferred") => "extension-inferred",
+                    Some("homeboy-injected") => "homeboy-injected",
+                    _ => "verify",
+                };
+                (source, provenance.and_then(|source| source.path.as_ref()))
+            };
+            let entry = match path {
+                Some(path) if matches!(source, "verify-file" | "repro-file") => json!({
+                    "visibility": "public", "source": source, "path": path,
+                    "first_line": program.lines().next().unwrap_or_default(),
+                }),
+                _ => json!({"visibility": "public", "source": source, "command": program}),
+            };
+            entries.push(entry);
+        }
+    }
+    entries
+}
+
 pub(super) fn cook_preview_resolved_request(args: &AgentTaskCookArgs, placement: Value) -> Value {
+    let gate_entries = cook_preview_gate_entries(args);
+    let private_gates = gate_entries
+        .iter()
+        .filter(|gate| gate["visibility"] == "private")
+        .count();
     serde_json::json!({
         "repository": cook_provision_repository(args),
         "component": cook_component_id(args),
@@ -585,10 +695,11 @@ pub(super) fn cook_preview_resolved_request(args: &AgentTaskCookArgs, placement:
         "workspace": null,
         "provider": null,
         "gates": {
-            "public": args.gates.verify.len(),
-            "inferred_tests": args.gates.inferred_test_gates,
-            "private": args.gates.private_verify.len(),
-            "toolchain_check": "The gate toolchain check runs when the Cook is submitted",
+            "public": gate_entries.len() - private_gates,
+            "private": private_gates,
+            "entries": gate_entries,
+            "extension_inputs": args.gates.gate_extension_inputs,
+            "toolchain_check": "Gate executables are resolved at preview; declared toolchain probes run when the Cook is submitted",
             // The effective per-gate limits a Lab runner enforces (#15792).
             // On Lab, dependency setup and the gate command share this one
             // time limit (#16938).
@@ -780,7 +891,10 @@ pub(crate) fn cook_replay_argv(args: &AgentTaskCookArgs) -> Vec<String> {
     if let Some(goal) = &args.goal {
         argv.extend(["--goal".to_string(), goal.clone()]);
     }
-    if let Some(repo) = &args.dispatch.repo {
+    if let Some(repo) = args.dispatch.repo.primary() {
+        argv.extend(["--repo".to_string(), repo.to_string()]);
+    }
+    for repo in args.dispatch.repo.linked() {
         argv.extend(["--repo".to_string(), repo.clone()]);
     }
     if let Some(component) = &args.component {
@@ -876,18 +990,22 @@ pub(crate) fn rewrite_cook_identity_replay_argv(
             index += 2;
             continue;
         }
+        // Only the first --repo is the primary identity; linked components
+        // keep their declared selectors.
         if replay[index] == "--repo" {
-            if let (Some(repo), Some(value)) =
-                (args.dispatch.repo.as_ref(), replay.get_mut(index + 1))
-            {
-                *value = repo.clone();
+            if let (false, Some(repo), Some(value)) = (
+                saw_repo,
+                args.dispatch.repo.primary(),
+                replay.get_mut(index + 1),
+            ) {
+                *value = repo.to_string();
                 saw_repo = true;
             }
             index += 2;
             continue;
         }
-        if replay[index].starts_with("--repo=") {
-            if let Some(repo) = &args.dispatch.repo {
+        if !saw_repo && replay[index].starts_with("--repo=") {
+            if let Some(repo) = args.dispatch.repo.primary() {
                 replay[index] = format!("--repo={repo}");
                 saw_repo = true;
             }
@@ -909,8 +1027,8 @@ pub(crate) fn rewrite_cook_identity_replay_argv(
         index += 1;
     }
     if !saw_repo {
-        if let Some(repo) = &args.dispatch.repo {
-            replay.extend(["--repo".to_string(), repo.clone()]);
+        if let Some(repo) = args.dispatch.repo.primary() {
+            replay.extend(["--repo".to_string(), repo.to_string()]);
         }
     }
     if !saw_component {

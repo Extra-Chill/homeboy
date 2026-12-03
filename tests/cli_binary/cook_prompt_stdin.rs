@@ -25,8 +25,8 @@ fn cook_rejects_empty_whitespace_padded_prompt_stdin_before_destination_or_provi
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stdout.contains("agent-task cook --prompt - received empty stdin")
-            || stderr.contains("agent-task cook --prompt - received empty stdin"),
+        stdout.contains("prompt input from stdin is empty")
+            || stderr.contains("prompt input from stdin is empty"),
         "stdout: {stdout}\nstderr: {stderr}"
     );
     assert!(

@@ -381,6 +381,7 @@ pub fn component_local_path_diagnostic(
 mod tests {
     use super::*;
     use crate::project::ProjectComponentAttachment;
+    use crate::test_support::write_standalone_component;
     use tempfile::TempDir;
 
     fn project_with_component(local_path: String) -> Project {
@@ -631,20 +632,6 @@ mod tests {
     // A missing/empty local_path is not a blocker when the component can
     // resolve from a GitHub Release without a checkout (#14782, #14795).
     // =========================================================================
-
-    fn write_standalone_component(home: &TempDir, component_id: &str, extra: serde_json::Value) {
-        let components_dir = home
-            .path()
-            .join(".config")
-            .join("homeboy")
-            .join("components");
-        std::fs::create_dir_all(&components_dir).expect("components dir");
-        std::fs::write(
-            components_dir.join(format!("{component_id}.json")),
-            extra.to_string(),
-        )
-        .expect("write standalone component config");
-    }
 
     #[test]
     fn project_wide_validation_passes_when_every_missing_local_path_is_checkout_less_eligible() {

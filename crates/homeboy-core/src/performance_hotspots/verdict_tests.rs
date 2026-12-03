@@ -1,5 +1,5 @@
 use super::*;
-use crate::observation::{NewRunRecord, ObservationStore, RunStatus};
+use crate::observation::{ObservationStore, RunStatus};
 use homeboy_engine_primitives::metric_comparison::CohortStatus;
 use homeboy_engine_primitives::phase_timing::PhaseTimer;
 use serde_json::json;
@@ -7,7 +7,7 @@ use std::time::Duration;
 
 fn cohort(store: &ObservationStore, version: &str, n: usize, ms: u64, failures: usize) {
     for i in 0..n {
-        let run = store.start_run(NewRunRecord::builder("agent-task")
+        let run = store.start_run(crate::observation::NewRunRecordBuilder::new("agent-task")
             .component_id("engine").homeboy_version(version)
             .metadata(json!({"agent_task_run":{"metadata":{"cook_controller_failure":{"message":"transport disconnected"}}}}))
             .build()).unwrap();
@@ -209,7 +209,7 @@ fn unclassified_rate_increase_is_evidence_with_enough_missions() {
     cohort(&store, "0.2.0", 19, 20_000, 0);
     let run = store
         .start_run(
-            NewRunRecord::builder("agent-task")
+            crate::observation::NewRunRecordBuilder::new("agent-task")
                 .component_id("engine")
                 .homeboy_version("0.2.0")
                 .build(),

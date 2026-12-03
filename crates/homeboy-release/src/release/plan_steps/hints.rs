@@ -7,7 +7,7 @@ use homeboy_core::component::Component;
 /// `git remote get-url origin` in the component's local_path, then parses
 /// it as a GitHub URL. Non-GitHub remotes (GitLab, self-hosted, etc.) fall
 /// through cleanly — the step simply isn't added to the plan.
-pub(in crate::release) fn github_release_applies(component: &Component) -> bool {
+pub fn github_release_applies(component: &Component) -> bool {
     let remote_url = component.remote_url.clone().or_else(|| {
         homeboy_core::git::release_download::detect_remote_url(std::path::Path::new(
             &component.local_path,

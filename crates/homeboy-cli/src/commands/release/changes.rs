@@ -141,7 +141,7 @@ pub fn run(args: ChangesArgs) -> CmdResult<ChangesCommandOutput> {
         err = err.with_hint("Specify one explicitly:");
     } else {
         err = err.with_hint(
-            "Run 'homeboy status --full' to see available components, or specify one explicitly:",
+            "Run 'homeboy project status --full' to see available components, or specify one explicitly:",
         );
     }
     err = err.with_hint("  homeboy release changes <component-id>");

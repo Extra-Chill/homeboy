@@ -11,9 +11,6 @@ pub enum ExtensionCapability {
     Lint,
     Test,
     Build,
-    Bench,
-    Fuzz,
-    Trace,
     Deps,
     /// An extension-declared workload kind (`workloads.<kind>`). The kind is
     /// data, not a variant: resolution goes through the `workload.<kind>`
@@ -51,21 +48,6 @@ impl ExtensionCapability {
                 has_manifest_support: ExtensionManifest::has_build,
                 script_path: ExtensionManifest::build_script,
             },
-            ExtensionCapability::Bench => ExtensionCapabilityDescriptor {
-                label: "bench",
-                has_manifest_support: ExtensionManifest::has_bench,
-                script_path: ExtensionManifest::bench_script,
-            },
-            ExtensionCapability::Fuzz => ExtensionCapabilityDescriptor {
-                label: "fuzz",
-                has_manifest_support: ExtensionManifest::has_fuzz,
-                script_path: ExtensionManifest::fuzz_script,
-            },
-            ExtensionCapability::Trace => ExtensionCapabilityDescriptor {
-                label: "trace",
-                has_manifest_support: ExtensionManifest::has_trace,
-                script_path: ExtensionManifest::trace_script,
-            },
             ExtensionCapability::Deps => ExtensionCapabilityDescriptor {
                 label: "deps",
                 has_manifest_support: ExtensionManifest::has_deps,
@@ -93,12 +75,10 @@ impl ExtensionCapability {
     }
 
     pub fn requires_script(self) -> bool {
-        // Fuzz supports manifest-only workload discovery; `fuzz run` validates
-        // its runner script before execution. A workload kind's script is
         // per kind and validated by `homeboy workload run`.
         !matches!(
             self,
-            ExtensionCapability::Build | ExtensionCapability::Fuzz | ExtensionCapability::Workload
+            ExtensionCapability::Build | ExtensionCapability::Workload
         )
     }
 }

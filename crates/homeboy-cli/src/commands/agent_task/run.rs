@@ -60,7 +60,7 @@ pub(super) fn apply_component_default_verify_gates(
     }
     let component_cwd = component_gate_cwd(component)?;
     for gate in component_default_gates(&component.default_verify_gates, &component_cwd) {
-        args.gates.push_controller_verify(gate);
+        args.gates.push_controller_verify(gate, "component-default");
     }
     homeboy::agents::agent_task_service::validate_reviewer_visible_gates(&args.gates.verify, None)
 }
@@ -177,8 +177,9 @@ fn changed_path_guarded_gate(base: &str, path: &str, gate: &str) -> String {
 /// Per-component CI tests every component a change touches, so Cook runs
 /// each sibling's Cook test gate (see [`component_cook_test_gate`]) when it
 /// declares test support and changed since the Cook base. Components a caller
-/// gate already tests are not run twice; single-component checkouts, retained
-/// gate contracts, and `--no-component-test-gate` add nothing.
+/// gate already tests are not run twice; retained gate contracts and
+/// `--no-component-test-gate` add nothing. A single-component checkout gets an
+/// extension-inferred gate instead (see [`apply_single_component_test_gate`]).
 pub(super) fn apply_component_test_gate(
     args: &mut AgentTaskCookArgs,
     retained_gate_contract: bool,
@@ -201,8 +202,11 @@ pub(super) fn apply_component_test_gate_for_siblings(
     args: &mut AgentTaskCookArgs,
     siblings: &[homeboy::core::component::Component],
 ) -> homeboy::core::Result<()> {
-    if siblings.len() < 2 || args.gates.no_component_test_gate {
+    if args.gates.no_component_test_gate {
         return Ok(());
+    }
+    if let [component] = siblings {
+        return apply_single_component_test_gate(args, component);
     }
     let uncovered: Vec<_> = siblings
         .iter()
@@ -223,8 +227,52 @@ pub(super) fn apply_component_test_gate_for_siblings(
     }
     // Promotion binds this token to the harvested candidate's recorded base SHA.
     let gate = changed_component_test_gate(&uncovered, "__HOMEBOY_COOK_BASE_SHA__")?;
-    args.gates.push_controller_verify(gate);
+    let source = if uncovered.iter().all(|component| {
+        component.default_verify_gates.is_empty()
+            && !component.has_script(homeboy_extension_contract::ExtensionCapability::Test)
+    }) {
+        "extension-inferred"
+    } else {
+        "homeboy-injected"
+    };
+    args.gates.push_controller_verify(gate, source);
     Ok(())
+}
+
+/// A component alone in its checkout gets its inferred test gate only when the
+/// caller supplied no gate (#19945). Admission accepted the Cook on that
+/// inference, so a finalizing Cook that cannot resolve it here is refused
+/// rather than published without verification.
+fn apply_single_component_test_gate(
+    args: &mut AgentTaskCookArgs,
+    component: &homeboy::core::component::Component,
+) -> homeboy::core::Result<()> {
+    let admitted_on_inference =
+        !args.gates.has_deterministic_gate() && !args.repro.is_declared() && !args.no_finalize;
+    let gates = super::run_test_gate::single_component_test_gates(args, component);
+    if gates.is_empty() && admitted_on_inference {
+        return Err(missing_cook_verify_gate_error());
+    }
+    for gate in gates {
+        args.gates
+            .push_controller_verify(gate, "extension-inferred");
+    }
+    Ok(())
+}
+
+/// The refusal for a finalizing Cook with no gate to prove its candidate.
+pub(super) fn missing_cook_verify_gate_error() -> homeboy::core::Error {
+    homeboy::core::Error::validation_invalid_argument(
+        "verify",
+        "agent-task cook requires at least one deterministic --verify or --private-verify gate before it can commit, push, and open a PR",
+        None,
+        Some(vec![
+            "Provide a deterministic verification gate, e.g. --verify \"homeboy review test <component>\"."
+                .to_string(),
+            "Use --no-finalize for a read-only Cook that will not commit, push, or open a PR."
+                .to_string(),
+        ]),
+    )
 }
 
 /// Whether a caller gate already runs `review test <id>` (or `homeboy test <id>`).
@@ -856,14 +904,12 @@ pub(crate) use super::run_disclosure::detached_cook_route_less_warning;
 pub(crate) use super::run_disclosure::durable_cook_identity_lines;
 #[cfg(test)]
 pub(super) use super::run_disclosure::format_resolved_execution_placement_line;
-pub(crate) use super::run_execution::admit_task_cook_slice;
 pub(crate) use super::run_execution::compile_cook_plan;
 pub(crate) use super::run_execution::cook_prompt_ref;
 pub(super) use super::run_execution::default_cook_prompt_from_task_url;
 #[allow(unused_imports)] // Preserve the existing run module path.
 pub(super) use super::run_execution::dispatch_args_for_cook;
 pub(crate) use super::run_execution::preflight_cook_execution_request;
-pub(crate) use super::run_execution::prepare_cook_request;
 pub(crate) use super::run_execution::promotion_provider;
 #[allow(unused_imports)] // Preserve the existing run module path.
 pub(crate) use super::run_execution::record_cook_provision;
@@ -878,9 +924,10 @@ pub(super) use super::run_execution::validate_cook_provider_execution_plan;
 pub(super) use super::run_execution::validate_cook_source_authority;
 #[cfg(test)]
 pub(super) use super::run_execution::validate_cook_subjects;
+pub(crate) use super::run_execution::{precheck_cook_submission, prepare_cook_request};
 pub(crate) use super::run_execution::{run_cook, CookEntryContext};
 pub(crate) use super::run_execution::{
-    validate_cook_request_with_provenance, validate_cook_routing_request,
+    validate_cook_request_with_provenance, validate_cook_reviewer_visible_gates,
 };
 #[cfg(test)]
 pub(super) use super::run_preview::append_preview_lifecycle_replay_argv;

@@ -2,16 +2,6 @@ use homeboy_core::plan::{PlanStep, PlanValues};
 
 pub(super) type StepConfig = PlanValues;
 
-pub(super) fn ready_step(
-    id: &str,
-    step_type: &str,
-    label: impl Into<String>,
-    needs: Vec<String>,
-    config: StepConfig,
-) -> PlanStep {
-    PlanStep::ready_labeled(id, step_type, label, needs, config)
-}
-
 pub(super) fn disabled_step(
     id: &str,
     step_type: &str,

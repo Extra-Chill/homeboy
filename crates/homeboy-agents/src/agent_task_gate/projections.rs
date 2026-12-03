@@ -55,6 +55,19 @@ pub fn lab_non_execution_cause(receipt: &serde_json::Value) -> Option<String> {
         "Lab gate did not execute: [{}]",
         text("error_code").unwrap_or("unknown")
     );
+    // The rejected argument names what to fix: `field: problem` (#20111).
+    let detail = |key: &str| {
+        receipt
+            .pointer(&format!("/diagnostic/details/{key}"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.is_empty())
+    };
+    if let Some(problem) = detail("problem") {
+        match detail("field") {
+            Some(field) => cause.push_str(&format!(" {field}: {problem}")),
+            None => cause.push_str(&format!(" {problem}")),
+        }
+    }
     let located = [
         text("stage").map(|stage| format!("stage {stage}")),
         text("job_id").map(|job| format!("job {job}")),

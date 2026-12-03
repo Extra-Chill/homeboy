@@ -29,6 +29,9 @@ pub(crate) struct RemovedCommand {
     pub removed_in: &'static str,
 }
 
+/// Release that slimmed `homeboy rig` to its lifecycle commands (#20211).
+const RIG_LIFECYCLE_SLIM_RELEASE: &str = "0.530.0";
+
 const NO_REPLACEMENT_HINT: &str =
     "Homeboy no longer ships this command; drop the call or move the workflow out of Homeboy.";
 
@@ -159,6 +162,60 @@ pub(crate) static REMOVED_COMMANDS: &[RemovedCommand] = &[
         replacement: None,
         hint: NO_REPLACEMENT_HINT,
         removed_in: "0.438.0",
+    },
+    RemovedCommand {
+        path: &["rig", "lint"],
+        replacement: Some("homeboy rig check <rig> --static"),
+        hint: "Static package lint is `rig check --static`; add `--all` to lint every rig in a local package.",
+        removed_in: RIG_LIFECYCLE_SLIM_RELEASE,
+    },
+    RemovedCommand {
+        path: &["rig", "package"],
+        replacement: Some("homeboy rig check <package> --static --all"),
+        hint: "Package-wide lint is `rig check --static --all` against the package directory or a rig.json path.",
+        removed_in: RIG_LIFECYCLE_SLIM_RELEASE,
+    },
+    RemovedCommand {
+        path: &["rig", "repair"],
+        replacement: Some("homeboy rig up <rig>"),
+        hint: "`rig up` is idempotent; re-running it restores declared symlinks, shared paths, and services.",
+        removed_in: RIG_LIFECYCLE_SLIM_RELEASE,
+    },
+    RemovedCommand {
+        path: &["rig", "materialize"],
+        replacement: Some("homeboy rig show <rig.json> --resolved"),
+        hint: "`rig show --resolved` reads a rig.json and emits the normalized, hashed document.",
+        removed_in: RIG_LIFECYCLE_SLIM_RELEASE,
+    },
+    RemovedCommand {
+        path: &["rig", "update"],
+        replacement: Some("homeboy rig install update <rig>"),
+        hint: "Source updates live under `rig install update` (rig ID, `--source`, or `--all`).",
+        removed_in: RIG_LIFECYCLE_SLIM_RELEASE,
+    },
+    RemovedCommand {
+        path: &["rig", "sources"],
+        replacement: Some("homeboy rig install list"),
+        hint: "Installed sources are listed with `rig install list`, refreshed with `rig install update --source`, and removed with `rig install remove`.",
+        removed_in: RIG_LIFECYCLE_SLIM_RELEASE,
+    },
+    RemovedCommand {
+        path: &["rig", "release-lock"],
+        replacement: Some("homeboy runs resources --release-lock <rig>"),
+        hint: "Rig lease diagnostics and release live under `runs resources`; pass `--force` to reclaim a wedged live holder.",
+        removed_in: RIG_LIFECYCLE_SLIM_RELEASE,
+    },
+    RemovedCommand {
+        path: &["rig", "artifact"],
+        replacement: Some("homeboy runs artifact register"),
+        hint: "Command steps register local evidence with `runs artifact register --kind <kind> --path <path>`.",
+        removed_in: RIG_LIFECYCLE_SLIM_RELEASE,
+    },
+    RemovedCommand {
+        path: &["rig", "app"],
+        replacement: None,
+        hint: "No rig package declares a desktop app launcher; the `app_launcher` field and `rig app` were deleted.",
+        removed_in: RIG_LIFECYCLE_SLIM_RELEASE,
     },
 ];
 
@@ -332,5 +389,81 @@ mod tests {
         let error = parse_error(&args);
         assert_eq!(error.kind(), clap::error::ErrorKind::InvalidSubcommand);
         assert!(find_removed_command(&error, &args).is_none());
+    }
+
+    /// `homeboy rig` keeps only its lifecycle commands, and every folded or
+    /// deleted path answers with a typed removal naming its replacement.
+    #[test]
+    fn rig_keeps_lifecycle_commands_and_names_each_fold() {
+        let rig = Cli::command_with_scoped_lab_args()
+            .find_subcommand("rig")
+            .expect("rig command")
+            .clone();
+        let visible = rig
+            .get_subcommands()
+            .filter(|command| !command.is_hide_set() && command.get_name() != "help")
+            .map(|command| command.get_name().to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            visible,
+            ["list", "show", "up", "check", "down", "status", "install"]
+        );
+
+        let cases: [(&[&str], Value); 9] = [
+            (
+                &["rig", "lint", "demo"],
+                json!("homeboy rig check <rig> --static"),
+            ),
+            (
+                &["rig", "package", "lint", "."],
+                json!("homeboy rig check <package> --static --all"),
+            ),
+            (&["rig", "repair", "demo"], json!("homeboy rig up <rig>")),
+            (
+                &["rig", "materialize", "rig.json"],
+                json!("homeboy rig show <rig.json> --resolved"),
+            ),
+            (
+                &["rig", "update", "demo"],
+                json!("homeboy rig install update <rig>"),
+            ),
+            (
+                &["rig", "sources", "list"],
+                json!("homeboy rig install list"),
+            ),
+            (
+                &["rig", "release-lock", "demo"],
+                json!("homeboy runs resources --release-lock <rig>"),
+            ),
+            (
+                &["rig", "artifact", "register"],
+                json!("homeboy runs artifact register"),
+            ),
+            (&["rig", "app", "install", "demo"], Value::Null),
+        ];
+        for (path, replacement) in cases {
+            let args = argv(&[&["homeboy"], path].concat());
+            let removed = find_removed_command(&parse_error(&args), &args)
+                .unwrap_or_else(|| panic!("{path:?} must be a registered removal"));
+            assert_eq!(removed.path, &path[..2]);
+            let envelope = serde_json::to_value(removed.envelope()).expect("serialize envelope");
+            assert_eq!(
+                envelope["diagnostics"]["details"]["replacement"],
+                replacement
+            );
+            if let Some(replacement) = replacement.as_str() {
+                let words = replacement
+                    .split_whitespace()
+                    .filter(|word| !word.starts_with('<') && !word.starts_with('-'))
+                    .collect::<Vec<_>>();
+                let mut command = Cli::command_with_scoped_lab_args();
+                for word in &words[1..] {
+                    command = command
+                        .find_subcommand(word)
+                        .unwrap_or_else(|| panic!("replacement `{replacement}` must parse"))
+                        .clone();
+                }
+            }
+        }
     }
 }

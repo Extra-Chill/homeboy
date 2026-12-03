@@ -46,6 +46,22 @@ const RUNNER_SYSTEM_DIRS: &[&str] = &[
     "/sbin",
 ];
 
+/// Check for a regular file and, on Unix, at least one execute bit.
+pub fn is_executable_file(path: &Path) -> bool {
+    let Ok(metadata) = path.metadata() else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        metadata.is_file()
+    }
+}
+
 /// Builds the PATH for local command steps and extension executions.
 ///
 /// The caller's inherited `PATH` comes first, verbatim and in order; discovered
@@ -63,19 +79,6 @@ pub fn resolve_command_on_path(command: &str, path: &OsStr) -> Option<PathBuf> {
         .filter(|directory| !directory.as_os_str().is_empty())
         .map(|directory| directory.join(command))
         .find(|candidate| is_executable_file(candidate))
-}
-
-#[cfg(unix)]
-fn is_executable_file(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    fs::metadata(path)
-        .map(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
-        .unwrap_or(false)
-}
-
-#[cfg(not(unix))]
-fn is_executable_file(path: &Path) -> bool {
-    path.is_file()
 }
 
 /// Builds the PATH for commands a Lab runner executes on its own host.

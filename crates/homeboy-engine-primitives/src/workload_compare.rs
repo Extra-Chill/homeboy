@@ -9,7 +9,7 @@
 //!   [`crate::baseline`] primitive;
 //! - the `--baseline` / `--ignore-baseline` / `--ratchet` lifecycle
 //!   ([`apply_baseline_flags`]);
-//! - the pairwise comparison behind `homeboy fuzz compare` and
+//! - the pairwise comparison behind `homeboy workload compare --kind fuzz` and
 //!   `homeboy runs compare --kind <kind> --from-run .. --to-run ..`
 //!   ([`compare`]).
 

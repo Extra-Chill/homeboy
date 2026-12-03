@@ -11,15 +11,10 @@ use crate::lab_contract::{
     LabCommandContract, LabCommandPortability, LabCommandRouteContract, LabSourcePathMode,
     LabWorkspaceModePolicy,
 };
-use crate::observation::records::RunEvidenceCommands;
-use crate::observation::RunStatus;
 use crate::{Error, ErrorCode, Result};
 
-pub const DEFAULT_LAB_DISPATCH_TIMEOUT_SECS: u64 = 9 * 60;
 /// Periodic "still dispatching" announcement during a bounded Lab dispatch.
 const LAB_DISPATCH_HEARTBEAT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
-pub const LAB_DISPATCH_TIMEOUT_ENV: &str = "HOMEBOY_LAB_DISPATCH_TIMEOUT_SECS";
-pub const LAB_TRACE_DISPATCH_TIMEOUT_ENV: &str = "HOMEBOY_LAB_TRACE_DISPATCH_TIMEOUT_SECS";
 
 /// Bound terminal projections so nested command envelopes cannot consume an
 /// operator's terminal context. The complete envelope remains in `--output`.
@@ -141,9 +136,7 @@ pub fn captured_pressure_severity() -> Option<String> {
     crate::resource_policy_context::captured_context().map(|context| context.severity)
 }
 
-/// Phase tag used for Lab trace dispatch observation metadata payloads. Kept in
-/// core so the routing service owns the observation envelope shape rather than
-/// the CLI adapter.
+/// Phase tag carried by Lab dispatch heartbeat events.
 const LAB_DISPATCH_PHASE: &str = "route_lab_dispatch";
 
 pub struct LabRoutingRequest<'a> {
@@ -216,80 +209,6 @@ pub(crate) fn route_lab_offload(
     crate::lab_offload::execute_lab_offload(request)
 }
 
-/// Retrieval guidance for a persisted Homeboy run, derived solely from a run id.
-///
-/// Lives in core so the Lab routing service can render run-retrieval guidance
-/// into offload output without depending on CLI command modules. The CLI trace
-/// adapter re-exports this type for backward compatibility.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PersistedRunRetrieval {
-    pub run_id: String,
-    pub commands: RunEvidenceCommands,
-    pub export_command: String,
-}
-
-impl PersistedRunRetrieval {
-    pub fn for_run(run_id: &str) -> Self {
-        Self {
-            run_id: run_id.to_string(),
-            commands: RunEvidenceCommands::for_run_id(run_id),
-            export_command: format!(
-                "homeboy runs export --run {run_id} --output homeboy-run-{run_id}"
-            ),
-        }
-    }
-
-    pub fn to_json(&self) -> serde_json::Value {
-        json!({
-            "persisted_run_id": self.run_id,
-            "id_scope": "persisted_homeboy_run",
-            "retrieval_commands": {
-                "evidence": self.commands.evidence_command,
-                "artifacts": self.commands.artifacts_command,
-                "export": self.export_command,
-            }
-        })
-    }
-}
-
-/// Observation lifecycle for a Lab dispatch, implemented by the CLI adapter.
-///
-/// The core routing service owns the *control flow* (when to finish, which
-/// [`RunStatus`] applies, and the metadata envelope) while the adapter owns the
-/// *implementation* (persisting trace runs). This keeps observation wiring out
-/// of `commands/route.rs` while avoiding a core dependency on CLI command
-/// modules.
-pub trait LabDispatchObserver {
-    /// The run id of the active dispatch observation, if one was started.
-    fn run_id(&self) -> Option<&str>;
-
-    /// Finish the observation with the given status and metadata, returning the
-    /// persisted run retrieval guidance when a run was recorded.
-    fn finish(
-        self: Box<Self>,
-        status: RunStatus,
-        metadata: serde_json::Value,
-    ) -> Option<PersistedRunRetrieval>;
-}
-
-/// No-op observer used when a command does not participate in Lab dispatch
-/// observation (everything except `trace`).
-pub struct NoopLabDispatchObserver;
-
-impl LabDispatchObserver for NoopLabDispatchObserver {
-    fn run_id(&self) -> Option<&str> {
-        None
-    }
-
-    fn finish(
-        self: Box<Self>,
-        _status: RunStatus,
-        _metadata: serde_json::Value,
-    ) -> Option<PersistedRunRetrieval> {
-        None
-    }
-}
-
 /// Typed output of an offloaded Lab dispatch, ready for the CLI adapter to
 /// render to stdout/stderr/exit-code and optional `--output` file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -311,17 +230,16 @@ pub enum LabRouteOutcome {
     Offloaded(LabRouteOutput),
 }
 
-/// Orchestrate a Lab dispatch end-to-end: run the offload, drive the dispatch
-/// observation lifecycle, and transform the runner outcome into typed output.
+/// Orchestrate a Lab dispatch end-to-end: run the offload and transform the
+/// runner outcome into typed output.
 ///
 /// This is the core entrypoint that lets `commands/route.rs` stay a thin
-/// adapter: it builds the [`LabRoutingRequest`], supplies a runner id and an
-/// observer, and renders the returned [`LabRouteOutcome`]. All status-decision
-/// and output-shaping policy lives here.
+/// adapter: it builds the [`LabRoutingRequest`], supplies a runner id, and
+/// renders the returned [`LabRouteOutcome`]. All output-shaping policy lives
+/// here.
 pub fn dispatch_lab_offload(
     request: LabRoutingRequest<'_>,
     runner_id: Option<&str>,
-    observer: Box<dyn LabDispatchObserver>,
 ) -> Result<LabRouteOutcome> {
     let preserve_result_payload = request
         .command
@@ -330,7 +248,6 @@ pub fn dispatch_lab_offload(
     lab_offload_outcome_to_route_outcome(
         route_lab_offload(request),
         runner_id,
-        observer,
         preserve_result_payload,
     )
 }
@@ -338,67 +255,25 @@ pub fn dispatch_lab_offload(
 fn lab_offload_outcome_to_route_outcome(
     outcome: Result<crate::lab_offload::LabOffloadOutcome>,
     runner_id: Option<&str>,
-    observer: Box<dyn LabDispatchObserver>,
     preserve_result_payload: bool,
 ) -> Result<LabRouteOutcome> {
-    match outcome {
-        Err(err) => {
-            let _ = observer.finish(
-                RunStatus::Error,
-                lab_dispatch_metadata(
-                    runner_id,
-                    "error",
-                    json!({
-                        "error": {
-                            "code": err.code.as_str(),
-                            "message": err.message,
-                            "details": err.details,
-                            "hints": err.hints,
-                        }
-                    }),
-                ),
-            );
-            Err(err)
-        }
-        Ok(crate::lab_offload::LabOffloadOutcome::RunLocal {
-            metadata, messages, ..
-        }) => {
-            let _ = observer.finish(
-                RunStatus::Skipped,
-                lab_dispatch_metadata(
-                    runner_id,
-                    "run_local",
-                    json!({
-                        "metadata": metadata,
-                        "messages": messages,
-                    }),
-                ),
-            );
+    match outcome? {
+        crate::lab_offload::LabOffloadOutcome::RunLocal { messages, .. } => {
             for message in messages {
                 eprintln!("{message}");
             }
             Ok(LabRouteOutcome::RunLocal)
         }
-        Ok(crate::lab_offload::LabOffloadOutcome::Offloaded {
+        crate::lab_offload::LabOffloadOutcome::Offloaded {
             stdout,
             stderr,
             exit_code,
             output_file_content,
             ..
-        }) => {
+        } => {
             if preserve_result_payload {
                 validate_runner_provider_scope(&stdout, runner_id)?;
             }
-            let mut finish_metadata = json!({ "exit_code": exit_code });
-            attach_handoff_metadata(&mut finish_metadata, &stdout);
-            let retrieval = observer.finish(
-                if exit_code == 0 {
-                    RunStatus::Pass
-                } else {
-                    RunStatus::Fail
-                },
-                lab_dispatch_metadata(runner_id, "offloaded_complete", finish_metadata),
-            );
             // A terminal child may return its command result as captured stdout
             // rather than a downloaded file. Preserve it before terminal-only
             // rendering strips the envelope (including review readiness).
@@ -409,7 +284,6 @@ fn lab_offload_outcome_to_route_outcome(
                 &stderr,
                 runner_id,
                 exit_code,
-                retrieval.as_ref(),
                 preserve_result_payload,
             );
             Ok(LabRouteOutcome::Offloaded(LabRouteOutput {
@@ -419,37 +293,17 @@ fn lab_offload_outcome_to_route_outcome(
                 output_file_content,
             }))
         }
-        Ok(crate::lab_offload::LabOffloadOutcome::InFlight {
+        crate::lab_offload::LabOffloadOutcome::InFlight {
             stdout,
             stderr,
             exit_code,
             output_file_content,
             ..
-        }) => {
-            // A detached handoff ends the *local* run. This process is about to
-            // exit and will never write to the record again, so leaving it
-            // `Running` created a phantom that nothing would ever close — and
-            // that reconciliation was then structurally forbidden to touch,
-            // pinning its run dir and artifacts forever (#11107).
-            //
-            // `HandedOff` states exactly what happened: the dispatch this run
-            // observes reached its end successfully, and the dispatched work
-            // continues under the remote handles carried across below.
-            let mut finish_metadata = json!({
-                "exit_code": exit_code,
-                "local_disposition": "handed_off",
-                "remote_work_continues": true,
-            });
-            attach_handoff_metadata(&mut finish_metadata, &stdout);
-            attach_in_flight_handoff_metadata(&mut finish_metadata, &stdout);
-            let retrieval = observer.finish(
-                RunStatus::HandedOff,
-                lab_dispatch_metadata(runner_id, "detached_handoff", finish_metadata),
-            );
-            let stdout = stdout_with_in_flight_status(&stdout, retrieval.as_ref());
+        } => {
+            let stdout = stdout_with_in_flight_status(&stdout);
             let output_file_content = output_file_content
                 .as_deref()
-                .map(|content| stdout_with_in_flight_status(content, retrieval.as_ref()))
+                .map(stdout_with_in_flight_status)
                 .or_else(|| Some(stdout.clone()));
             Ok(LabRouteOutcome::InFlight(LabRouteOutput {
                 stdout,
@@ -648,7 +502,6 @@ fn compact_lab_terminal_output(
     stderr: &str,
     runner_id: Option<&str>,
     exit_code: i32,
-    retrieval: Option<&PersistedRunRetrieval>,
     preserve_result_payload: bool,
 ) -> (String, String) {
     if preserve_result_payload {
@@ -657,22 +510,13 @@ fn compact_lab_terminal_output(
         }
     }
     let Some(mut rendered) = compact_command_result_output(stdout) else {
-        return (
-            stdout_with_persisted_run_retrieval(stdout, retrieval),
-            stderr.to_string(),
-        );
+        return (stdout.to_string(), stderr.to_string());
     };
 
     if let Some(runner_id) = runner_id {
         rendered = format!("Lab runner: {runner_id}\n{rendered}");
     }
     rendered.push_str(&format!("\nExit status: {exit_code}"));
-    if let Some(retrieval) = retrieval {
-        rendered.push_str(&format!(
-            "\nEvidence: homeboy runs show {}",
-            retrieval.run_id
-        ));
-    }
     rendered.push('\n');
 
     // The runner's failure prose repeats staging and transport details already
@@ -777,22 +621,15 @@ fn bound_terminal_output(mut value: String) -> String {
 }
 
 /// Render a detached-handoff envelope, annotating it with the remote work that
-/// continues and with the terminal disposition of the local record.
-///
-/// `status: "running"` describes the *remote* job, which really is running. The
-/// nested `local_observation` block is what stops a reader inferring that the
-/// controller-side run is also still open — it is not, and has not been since
-/// the handoff arm started finishing it as `handed_off` (#11107).
-fn stdout_with_in_flight_status(stdout: &str, retrieval: Option<&PersistedRunRetrieval>) -> String {
+/// continues. `status: "running"` describes the *remote* job.
+fn stdout_with_in_flight_status(stdout: &str) -> String {
     let mut value = serde_json::from_str::<serde_json::Value>(stdout).unwrap_or_else(|_| {
         json!({
             "status": "running",
             "output": stdout,
         })
     });
-    let run_id = retrieval
-        .map(|retrieval| retrieval.run_id.clone())
-        .or_else(|| metadata_path_string(&value, &["identity", "run_id"]))
+    let run_id = metadata_path_string(&value, &["identity", "run_id"])
         .or_else(|| metadata_path_string(&value, &["persisted_run_id"]))
         .or_else(|| metadata_path_string(&value, &["durable_run_id"]));
     let runner_id = metadata_path_string(&value, &["identity", "runner_id"])
@@ -811,22 +648,6 @@ fn stdout_with_in_flight_status(stdout: &str, retrieval: Option<&PersistedRunRet
             "runner_job_id": runner_job_id,
         });
         if let Some(in_flight_object) = in_flight.as_object_mut() {
-            if let Some(retrieval) = retrieval {
-                in_flight_object.insert("homeboy_persisted_run".to_string(), retrieval.to_json());
-                in_flight_object.insert(
-                    "watch_command".to_string(),
-                    serde_json::Value::String(format!("homeboy runs watch {}", retrieval.run_id)),
-                );
-                in_flight_object.insert(
-                    "local_observation".to_string(),
-                    json!({
-                        "run_id": retrieval.run_id,
-                        "status": RunStatus::HandedOff.as_str(),
-                        "terminal": true,
-                        "note": "The controller-side dispatch record is settled; the outcome of the dispatched command belongs to the remote work named here.",
-                    }),
-                );
-            }
             if let (Some(runner_id), Some(runner_job_id)) = (runner_id, runner_job_id) {
                 in_flight_object.insert(
                     "runner_job_watch_command".to_string(),
@@ -837,9 +658,6 @@ fn stdout_with_in_flight_status(stdout: &str, retrieval: Option<&PersistedRunRet
             }
         }
         object.insert("homeboy_in_flight".to_string(), in_flight);
-        if let Some(retrieval) = retrieval {
-            object.insert("homeboy_persisted_run".to_string(), retrieval.to_json());
-        }
     }
     serde_json::to_string_pretty(&value)
         .map(|mut rendered| {
@@ -849,182 +667,12 @@ fn stdout_with_in_flight_status(stdout: &str, retrieval: Option<&PersistedRunRet
         .unwrap_or_else(|_| stdout.to_string())
 }
 
-fn attach_handoff_metadata(metadata: &mut serde_json::Value, stdout: &str) {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(stdout) else {
-        return;
-    };
-    if value.get("schema").and_then(serde_json::Value::as_str)
-        != Some(crate::lab_contract::LAB_RUNNER_HANDOFF_ENVELOPE_SCHEMA)
-    {
-        return;
-    }
-    let Some(object) = metadata.as_object_mut() else {
-        return;
-    };
-    for (target, path) in [
-        ("runner_id", &["identity", "runner_id"][..]),
-        ("runner_job_id", &["identity", "runner_job_id"][..]),
-        ("job_id", &["job_id"][..]),
-        ("durable_run_id", &["durable_run_id"][..]),
-        ("handoff_id", &["identity", "handoff_id"][..]),
-    ] {
-        if let Some(value) = metadata_path_string(&value, path) {
-            object.insert(target.to_string(), serde_json::Value::String(value));
-        }
-    }
-    if let Some(commands) = value.get("follow_commands") {
-        object.insert("follow_commands".to_string(), commands.clone());
-    }
-    if let Some(evidence) = value.get("evidence") {
-        object.insert("evidence".to_string(), evidence.clone());
-    }
-}
-
-/// Carry the remote handles of a detached handoff into the finish metadata of
-/// the local observation.
-///
-/// Three different in-flight envelopes reach the handoff arm — the runner-exec
-/// handoff schema, the daemon-disconnect envelope, and the staging-controller
-/// envelope — and [`attach_handoff_metadata`] only understands the first.
-/// Without the other two, a settled handoff record would name no remote
-/// continuation at all, which is the difference between a terminal state and a
-/// dead end.
-///
-/// Never overwrites a key an earlier extractor already resolved: the typed
-/// handoff schema is the more authoritative source when both are present.
-fn attach_in_flight_handoff_metadata(metadata: &mut serde_json::Value, stdout: &str) {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(stdout) else {
-        return;
-    };
-    let Some(object) = metadata.as_object_mut() else {
-        return;
-    };
-
-    for (target, paths) in [
-        (
-            "durable_run_id",
-            &[
-                &["data", "durable_run_id"][..],
-                &["durable_run_id"][..],
-                &["identity", "run_id"][..],
-            ][..],
-        ),
-        (
-            "runner_job_id",
-            &[
-                &["identity", "runner_job_id"][..],
-                &["data", "job_id"][..],
-                &["job_id"][..],
-            ][..],
-        ),
-        (
-            "runner_id",
-            &[
-                &["identity", "runner_id"][..],
-                &["data", "runner_id"][..],
-                &["runner_id"][..],
-            ][..],
-        ),
-        (
-            "controller_job_id",
-            &[
-                &["data", "controller_job_id"][..],
-                &["controller_job_id"][..],
-            ][..],
-        ),
-        (
-            "remote_status",
-            &[&["data", "status"][..], &["status"][..]][..],
-        ),
-    ] {
-        if object.contains_key(target) {
-            continue;
-        }
-        let resolved = paths
-            .iter()
-            .find_map(|path| metadata_path_string(&value, path));
-        if let Some(resolved) = resolved {
-            object.insert(target.to_string(), serde_json::Value::String(resolved));
-        }
-    }
-
-    if !object.contains_key("retrieval_commands") {
-        if let Some(commands) = value
-            .pointer("/data/retrieval_commands")
-            .or_else(|| value.get("retrieval_commands"))
-        {
-            object.insert("retrieval_commands".to_string(), commands.clone());
-        }
-    }
-}
-
 fn metadata_path_string(value: &serde_json::Value, path: &[&str]) -> Option<String> {
     let mut current = value;
     for segment in path {
         current = current.get(*segment)?;
     }
     current.as_str().map(str::to_string)
-}
-
-fn lab_dispatch_metadata(
-    runner_id: Option<&str>,
-    status: &str,
-    extra: serde_json::Value,
-) -> serde_json::Value {
-    let mut dispatch = json!({
-        "phase": LAB_DISPATCH_PHASE,
-        "runner_id": runner_id,
-        "status": status,
-    });
-    if let (Some(object), Some(extra)) = (dispatch.as_object_mut(), extra.as_object()) {
-        for (key, value) in extra {
-            object.insert(key.clone(), value.clone());
-        }
-    }
-    json!({ "lab_dispatch": dispatch })
-}
-
-/// Render offloaded stdout, attaching persisted-run retrieval guidance when a
-/// run was recorded. Owned by core so the transformation is testable without constructing a clap `Cli`.
-pub(crate) fn stdout_with_persisted_run_retrieval(
-    stdout: &str,
-    retrieval: Option<&PersistedRunRetrieval>,
-) -> String {
-    let Some(retrieval) = retrieval else {
-        return stdout.to_string();
-    };
-
-    if let Ok(mut value) = serde_json::from_str::<serde_json::Value>(stdout) {
-        if let Some(object) = value.as_object_mut() {
-            object.insert("homeboy_persisted_run".to_string(), retrieval.to_json());
-        }
-        if let Ok(mut rendered) = serde_json::to_string_pretty(&value) {
-            rendered.push('\n');
-            return rendered;
-        }
-    }
-
-    let mut rendered = stdout.to_string();
-    if !rendered.ends_with('\n') {
-        rendered.push('\n');
-    }
-    rendered.push('\n');
-    rendered.push_str("# Homeboy persisted run\n\n");
-    rendered.push_str(&format!(
-        "- **Persisted Homeboy run ID:** `{}`\n",
-        retrieval.run_id
-    ));
-    rendered.push_str("- **ID scope:** runtime, temp, and artifact identifiers above are offload context; use the persisted Homeboy run ID for local retrieval.\n");
-    rendered.push_str("- **Retrieve evidence:** `");
-    rendered.push_str(&retrieval.commands.evidence_command);
-    rendered.push_str("`\n");
-    rendered.push_str("- **List artifacts:** `");
-    rendered.push_str(&retrieval.commands.artifacts_command);
-    rendered.push_str("`\n");
-    rendered.push_str("- **Export run bundle:** `");
-    rendered.push_str(&retrieval.export_command);
-    rendered.push_str("`\n");
-    rendered
 }
 
 pub fn lab_offload_command_from_contract(
@@ -1092,10 +740,6 @@ pub fn lab_route_plan_from_route_contract(route_contract: LabCommandRouteContrac
     plan
 }
 
-pub fn lab_trace_dispatch_timeout() -> Duration {
-    lab_dispatch_timeout()
-}
-
 /// The bounded dispatch budget for an explicitly runner-scoped provider
 /// catalog read. Operators may widen or narrow it with
 /// [`LAB_PROVIDER_DISCOVERY_DISPATCH_TIMEOUT_ENV`]; it never inherits the
@@ -1109,15 +753,6 @@ pub fn lab_provider_discovery_dispatch_timeout() -> Duration {
         .unwrap_or_else(|| {
             Duration::from_secs(DEFAULT_LAB_PROVIDER_DISCOVERY_DISPATCH_TIMEOUT_SECS)
         })
-}
-
-fn lab_dispatch_timeout() -> Duration {
-    std::env::var(LAB_DISPATCH_TIMEOUT_ENV)
-        .or_else(|_| std::env::var(LAB_TRACE_DISPATCH_TIMEOUT_ENV))
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-        .map(Duration::from_secs)
-        .unwrap_or_else(|| Duration::from_secs(DEFAULT_LAB_DISPATCH_TIMEOUT_SECS))
 }
 
 pub fn is_lab_offload_subprocess() -> bool {
@@ -1241,55 +876,20 @@ mod tests {
     };
     use crate::lab_contract::{
         LabCommandContract, LabCommandPortability, LabRoutingPolicy, LabSourcePathMode,
-        LAB_CAPABILITY_PLAYWRIGHT, LAB_TRACE_EXTRA_CAPABILITIES,
+        LAB_CAPABILITY_PLAYWRIGHT,
     };
     use crate::plan::{HomeboyPlan, PlanKind};
-    use std::sync::{Mutex, MutexGuard, OnceLock};
-
-    struct EnvGuard {
-        previous: Option<String>,
-        _guard: MutexGuard<'static, ()>,
-    }
-
-    impl EnvGuard {
-        fn set(value: &str) -> Self {
-            let guard = env_lock().lock().unwrap_or_else(|err| err.into_inner());
-            let previous = std::env::var(LAB_TRACE_DISPATCH_TIMEOUT_ENV).ok();
-            std::env::set_var(LAB_TRACE_DISPATCH_TIMEOUT_ENV, value);
-            Self {
-                previous,
-                _guard: guard,
-            }
-        }
-    }
-
-    impl Drop for EnvGuard {
-        fn drop(&mut self) {
-            match &self.previous {
-                Some(value) => std::env::set_var(LAB_TRACE_DISPATCH_TIMEOUT_ENV, value),
-                None => std::env::remove_var(LAB_TRACE_DISPATCH_TIMEOUT_ENV),
-            }
-        }
-    }
-
-    fn env_lock() -> &'static Mutex<()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
-    }
 
     fn lab_contract() -> LabCommandContract {
         LabCommandContract {
-            hot_label: "trace",
+            hot_label: "workload",
             portability: LabCommandPortability::Portable,
             source_path_mode: LabSourcePathMode::CwdOrPathFlag,
             workspace_mode_policy: LabWorkspaceModePolicy::GitCheckoutRequired,
             capture_mutation_patch: true,
             mutation_flag: Some("--keep-overlay"),
-            extra_required_capabilities: LAB_TRACE_EXTRA_CAPABILITIES
-                .iter()
-                .map(|capability| (*capability).to_string())
-                .collect(),
-            secret_env_sources: crate::lab_contract::LAB_TRACE_SECRET_ENV_SOURCES,
+            extra_required_capabilities: vec![LAB_CAPABILITY_PLAYWRIGHT.to_string()],
+            secret_env_sources: crate::lab_contract::LAB_NO_SECRET_ENV_SOURCES,
             routing_policy: LabRoutingPolicy {
                 default_lab_offload: true,
                 infer_source_path_tools: false,
@@ -1309,7 +909,7 @@ mod tests {
             vec!["wordpress".to_string(), "playwright".to_string()],
         );
 
-        assert_eq!(command.hot_label, "trace");
+        assert_eq!(command.hot_label, "workload");
         assert!(command.is_portable());
         assert!(command.routing_policy.default_lab_offload);
         assert_eq!(
@@ -1333,7 +933,7 @@ mod tests {
                 .into_route_contract(vec!["wordpress".to_string(), "playwright".to_string()]),
         );
 
-        assert_eq!(plan.label, "trace");
+        assert_eq!(plan.label, "workload");
         assert_eq!(plan.portability, CommandPortability::Portable);
         assert_eq!(plan.local_only_reason(), None);
         assert_eq!(
@@ -1468,58 +1068,6 @@ mod tests {
     }
 
     #[test]
-    fn trace_dispatch_timeout_reads_env_override() {
-        let _env = EnvGuard::set("7");
-
-        assert_eq!(lab_trace_dispatch_timeout(), Duration::from_secs(7));
-    }
-
-    #[test]
-    fn offloaded_json_success_and_error_stdout_label_persisted_homeboy_run_id() {
-        let retrieval = PersistedRunRetrieval::for_run("trace-run-123");
-
-        let stdout = stdout_with_persisted_run_retrieval(
-            r#"{"success":true,"data":{"runtime_id":"runtime-abc","artifact_id":"artifact-xyz"}}"#,
-            Some(&retrieval),
-        );
-        let json: serde_json::Value = serde_json::from_str(&stdout).expect("json stdout");
-
-        assert_eq!(json["data"]["runtime_id"], "runtime-abc");
-        assert_eq!(json["data"]["artifact_id"], "artifact-xyz");
-        assert_eq!(
-            json["homeboy_persisted_run"]["persisted_run_id"],
-            "trace-run-123"
-        );
-        assert_eq!(
-            json["homeboy_persisted_run"]["retrieval_commands"]["evidence"],
-            "homeboy runs evidence trace-run-123"
-        );
-        assert_eq!(
-            json["homeboy_persisted_run"]["retrieval_commands"]["artifacts"],
-            "homeboy runs artifacts trace-run-123"
-        );
-        assert_eq!(
-            json["homeboy_persisted_run"]["retrieval_commands"]["export"],
-            "homeboy runs export --run trace-run-123 --output homeboy-run-trace-run-123"
-        );
-
-        let stdout = stdout_with_persisted_run_retrieval(
-            r#"{"success":false,"error":{"code":"remote.command_failed","message":"failed","details":{"temp_id":"tmp-1"}}}"#,
-            Some(&PersistedRunRetrieval::for_run("trace-run-err")),
-        );
-        let json: serde_json::Value = serde_json::from_str(&stdout).expect("json stdout");
-        assert_eq!(json["error"]["details"]["temp_id"], "tmp-1");
-        assert_eq!(
-            json["homeboy_persisted_run"]["persisted_run_id"],
-            "trace-run-err"
-        );
-        assert_eq!(
-            json["homeboy_persisted_run"]["id_scope"],
-            "persisted_homeboy_run"
-        );
-    }
-
-    #[test]
     fn automatic_lab_success_projects_nested_result_with_bounded_terminal_output() {
         let nested = format!(
             r#"{{"schema":"homeboy/command-result/v3","command":"fuzz","operation":"run","success":true,"status":"passed","run":{{"id":"fuzz-1"}},"refs":{{"jobs":[{{"id":"job-1"}}]}},"summary":"campaign passed","data":{{"campaign":"{}"}}}}"#,
@@ -1530,7 +1078,6 @@ mod tests {
             "verbose transport diagnostics",
             Some("homeboy-lab"),
             0,
-            Some(&PersistedRunRetrieval::for_run("fuzz-1")),
             false,
         );
 
@@ -1538,7 +1085,6 @@ mod tests {
         assert!(stdout.contains("Run: fuzz-1"));
         assert!(stdout.contains("Job: job-1"));
         assert!(stdout.contains("Summary: campaign passed"));
-        assert!(stdout.contains("Evidence: homeboy runs show fuzz-1"));
         assert!(stdout.len() <= COMPACT_COMMAND_RESULT_LIMIT_BYTES);
         assert!(!stdout.contains("\"campaign\""));
         assert!(stderr.is_empty());
@@ -1559,7 +1105,7 @@ mod tests {
         }"#;
 
         let (stdout, stderr) =
-            compact_lab_terminal_output(nested, "", Some("homeboy-lab"), 0, None, false);
+            compact_lab_terminal_output(nested, "", Some("homeboy-lab"), 0, false);
 
         assert!(stdout.contains("Comparison means:"));
         assert!(stdout.contains("visual/baseline: mean_ms=12"));
@@ -1579,7 +1125,6 @@ mod tests {
             "workspace setup prose\nworkspace setup prose\n",
             Some("homeboy-lab"),
             1,
-            None,
             false,
         );
 
@@ -1596,7 +1141,6 @@ mod tests {
             "raw Node stack trace\nraw Node stack trace\n",
             Some("homeboy-lab"),
             1,
-            Some(&PersistedRunRetrieval::for_run("fuzz-fail")),
             false,
         );
 
@@ -1641,7 +1185,7 @@ mod tests {
     fn lab_provider_catalog_preserves_remote_rows_and_scope() {
         let nested = r#"{"schema":"homeboy/command-result/v3","command":"agent-task","operation":"providers","success":true,"status":"passed","data":{"schema":"homeboy/agent-task-providers/v1","observed_scope":{"location":"runner","runner_id":"homeboy-lab"},"scope":{"shown":0,"matched":0,"total":0},"providers":[]}}"#;
         let (stdout, stderr) =
-            compact_lab_terminal_output(nested, "", Some("homeboy-lab"), 0, None, true);
+            compact_lab_terminal_output(nested, "", Some("homeboy-lab"), 0, true);
 
         let value: serde_json::Value = serde_json::from_str(&stdout).expect("provider payload");
         assert_eq!(value["observed_scope"]["location"], "runner");
@@ -1679,12 +1223,7 @@ mod tests {
     /// The local dispatch record is finished as handed off, because the
     /// process that owns it is about to exit (#11107).
     #[test]
-    fn detached_handoff_maps_to_in_flight_output_and_finishes_run_as_handed_off() {
-        let finished = std::sync::Arc::new(std::sync::Mutex::new(None));
-        let observer = Box::new(RecordingObserver {
-            run_id: Some("dispatch-run-7448".to_string()),
-            finished: finished.clone(),
-        });
+    fn detached_handoff_maps_to_in_flight_output_with_remote_handles() {
         let stdout = r#"{
             "schema":"homeboy/runner-exec-handoff/v1",
             "status":"running",
@@ -1693,10 +1232,7 @@ mod tests {
                 "runner_job_id":"job-7448",
                 "run_id":"agent-task-7448"
             },
-            "job_id":"job-7448",
-            "follow_commands":{
-                "job_logs":"homeboy runner job logs homeboy-lab job-7448 --follow"
-            }
+            "job_id":"job-7448"
         }"#;
 
         let outcome = lab_offload_outcome_to_route_outcome(
@@ -1708,7 +1244,6 @@ mod tests {
                 output_file_content: Some(stdout.to_string()),
             }),
             Some("homeboy-lab"),
-            observer,
             false,
         )
         .expect("route outcome");
@@ -1720,152 +1255,16 @@ mod tests {
         let json: serde_json::Value = serde_json::from_str(&output.stdout).expect("json stdout");
         assert_eq!(json["status"], "running");
         assert_eq!(json["homeboy_in_flight"]["status"], "running");
-        assert_eq!(
-            json["homeboy_in_flight"]["homeboy_persisted_run"]["persisted_run_id"],
-            "dispatch-run-7448"
-        );
-        assert_eq!(
-            json["homeboy_in_flight"]["watch_command"],
-            "homeboy runs watch dispatch-run-7448"
-        );
+        assert_eq!(json["homeboy_in_flight"]["run_id"], "agent-task-7448");
         assert_eq!(
             json["homeboy_in_flight"]["runner_job_watch_command"],
             "homeboy runner job logs homeboy-lab job-7448 --follow"
         );
-
-        // The envelope must not leave a reader thinking the controller-side run
-        // is still open. It is settled, and says so next to the remote handles.
-        assert_eq!(
-            json["homeboy_in_flight"]["local_observation"]["status"],
-            "handed_off"
-        );
-        assert_eq!(
-            json["homeboy_in_flight"]["local_observation"]["terminal"],
-            true
-        );
-        assert_eq!(
-            json["homeboy_in_flight"]["local_observation"]["run_id"],
-            "dispatch-run-7448"
-        );
-
-        // The handoff must finish the local observation row.
-        let recorded = finished.lock().unwrap().clone();
-        let (status, metadata) = recorded.expect("handoff finishes the local observation");
-        assert_eq!(status, RunStatus::HandedOff);
-        assert!(status.is_terminal(), "a phantom row is not an outcome");
-        assert_eq!(metadata["lab_dispatch"]["status"], "detached_handoff");
-        assert_eq!(metadata["lab_dispatch"]["local_disposition"], "handed_off");
-        assert_eq!(metadata["lab_dispatch"]["remote_work_continues"], true);
-
-        // The settled record still has to say where the work went, or it is a
-        // dead end rather than a terminal state.
-        assert_eq!(metadata["lab_dispatch"]["runner_id"], "homeboy-lab");
-        assert_eq!(metadata["lab_dispatch"]["runner_job_id"], "job-7448");
-        assert_eq!(
-            metadata["lab_dispatch"]["durable_run_id"],
-            "agent-task-7448"
-        );
-        assert_eq!(
-            metadata["lab_dispatch"]["follow_commands"]["job_logs"],
-            "homeboy runner job logs homeboy-lab job-7448 --follow"
-        );
-    }
-
-    /// The daemon-disconnect envelope is not the typed handoff schema, so
-    /// `attach_handoff_metadata` cannot read it. Its remote handles still have
-    /// to survive into the terminal record — this is the envelope that produced
-    /// the `exit 0` / `"success": true` phantom in the field.
-    #[test]
-    fn daemon_disconnect_handoff_carries_its_remote_handles_into_the_terminal_record() {
-        let finished = std::sync::Arc::new(std::sync::Mutex::new(None));
-        let observer = Box::new(RecordingObserver {
-            run_id: Some("dispatch-run-disconnect".to_string()),
-            finished: finished.clone(),
-        });
-        let stdout = r#"{
-            "success": true,
-            "data": {
-                "status": "remote_in_flight",
-                "durable_run_id": "agent-task-9001",
-                "runner_id": "homeboy-lab",
-                "job_id": "job-9001",
-                "retrieval_commands": {
-                    "status": "homeboy agent-task status agent-task-9001"
-                }
-            }
-        }"#;
-
-        let outcome = lab_offload_outcome_to_route_outcome(
-            Ok(crate::lab_offload::LabOffloadOutcome::InFlight {
-                plan: test_plan(),
-                stdout: stdout.to_string(),
-                stderr: String::new(),
-                exit_code: 0,
-                output_file_content: Some(stdout.to_string()),
-            }),
-            Some("homeboy-lab"),
-            observer,
-            false,
-        )
-        .expect("route outcome");
-
-        assert!(matches!(outcome, LabRouteOutcome::InFlight(_)));
-        let recorded = finished.lock().unwrap().clone();
-        let (status, metadata) = recorded.expect("handoff finishes the local observation");
-        assert_eq!(status, RunStatus::HandedOff);
-        assert_eq!(
-            metadata["lab_dispatch"]["durable_run_id"],
-            "agent-task-9001"
-        );
-        assert_eq!(metadata["lab_dispatch"]["runner_job_id"], "job-9001");
-        assert_eq!(metadata["lab_dispatch"]["runner_id"], "homeboy-lab");
-        assert_eq!(
-            metadata["lab_dispatch"]["remote_status"],
-            "remote_in_flight"
-        );
-        assert_eq!(
-            metadata["lab_dispatch"]["retrieval_commands"]["status"],
-            "homeboy agent-task status agent-task-9001"
-        );
-    }
-
-    /// A handoff with no observation started must not fabricate one. The Noop
-    /// observer returns no retrieval, and the envelope degrades to the remote
-    /// handles alone rather than claiming a local run id that does not exist.
-    #[test]
-    fn detached_handoff_without_an_observation_records_nothing_locally() {
-        let outcome = lab_offload_outcome_to_route_outcome(
-            Ok(crate::lab_offload::LabOffloadOutcome::InFlight {
-                plan: test_plan(),
-                stdout: r#"{"status":"running","job_id":"job-3","runner_id":"homeboy-lab"}"#
-                    .to_string(),
-                stderr: String::new(),
-                exit_code: 0,
-                output_file_content: None,
-            }),
-            Some("homeboy-lab"),
-            Box::new(NoopLabDispatchObserver),
-            false,
-        )
-        .expect("route outcome");
-
-        let LabRouteOutcome::InFlight(output) = outcome else {
-            panic!("expected in-flight outcome");
-        };
-        let json: serde_json::Value = serde_json::from_str(&output.stdout).expect("json stdout");
-        assert_eq!(json["homeboy_in_flight"]["status"], "running");
-        assert!(json["homeboy_in_flight"]["local_observation"].is_null());
         assert!(json["homeboy_persisted_run"].is_null());
     }
 
     #[test]
-    fn terminal_offload_maps_to_terminal_output_and_finishes_run() {
-        let finished = std::sync::Arc::new(std::sync::Mutex::new(None));
-        let observer = Box::new(RecordingObserver {
-            run_id: Some("dispatch-run-terminal".to_string()),
-            finished: finished.clone(),
-        });
-
+    fn terminal_offload_maps_to_terminal_output() {
         let outcome = lab_offload_outcome_to_route_outcome(
             Ok(crate::lab_offload::LabOffloadOutcome::Offloaded {
                 plan: test_plan(),
@@ -1875,7 +1274,6 @@ mod tests {
                 output_file_content: None,
             }),
             Some("homeboy-lab"),
-            observer,
             false,
         )
         .expect("route outcome");
@@ -1884,15 +1282,7 @@ mod tests {
             panic!("expected terminal offload outcome");
         };
         assert_eq!(output.exit_code, 0);
-        let json: serde_json::Value = serde_json::from_str(&output.stdout).expect("json stdout");
-        assert_eq!(
-            json["homeboy_persisted_run"]["persisted_run_id"],
-            "dispatch-run-terminal"
-        );
-        let recorded = finished.lock().unwrap().clone();
-        let (status, metadata) = recorded.expect("observer finished");
-        assert_eq!(status, RunStatus::Pass);
-        assert_eq!(metadata["lab_dispatch"]["status"], "offloaded_complete");
+        assert_eq!(output.stdout, r#"{"success":true}"#);
     }
 
     fn test_plan() -> HomeboyPlan {
@@ -1900,93 +1290,7 @@ mod tests {
     }
 
     #[test]
-    fn offloaded_text_stdout_appends_persisted_run_retrieval_commands() {
-        let retrieval = PersistedRunRetrieval::for_run("trace-run-text");
-
-        let stdout = stdout_with_persisted_run_retrieval(
-            "runtime_id=runtime-abc\nartifact_id=artifact-xyz\n",
-            Some(&retrieval),
-        );
-
-        assert!(stdout.contains("runtime_id=runtime-abc"));
-        assert!(stdout.contains("artifact_id=artifact-xyz"));
-        assert!(stdout.contains("**Persisted Homeboy run ID:** `trace-run-text`"));
-        assert!(stdout.contains("`homeboy runs evidence trace-run-text`"));
-        assert!(stdout.contains("`homeboy runs artifacts trace-run-text`"));
-        assert!(stdout.contains(
-            "`homeboy runs export --run trace-run-text --output homeboy-run-trace-run-text`"
-        ));
-
-        assert_eq!(
-            stdout_with_persisted_run_retrieval("{\"ok\":true}\n", None),
-            "{\"ok\":true}\n"
-        );
-    }
-
-    #[test]
-    fn handoff_stdout_metadata_records_queryable_runner_identity() {
-        let mut metadata = serde_json::json!({ "exit_code": 0 });
-        attach_handoff_metadata(
-            &mut metadata,
-            r#"{
-                "schema":"homeboy/runner-exec-handoff/v1",
-                "identity":{
-                    "runner_id":"homeboy-lab",
-                    "runner_job_id":"job-7167",
-                    "handoff_id":"runner:homeboy-lab:job:job-7167"
-                },
-                "job_id":"job-7167",
-                "durable_run_id":"agent-task-dispatch-7167",
-                "follow_commands":{
-                    "job_logs":"homeboy runner job logs homeboy-lab job-7167 --follow"
-                }
-            }"#,
-        );
-
-        assert_eq!(metadata["runner_id"], "homeboy-lab");
-        assert_eq!(metadata["runner_job_id"], "job-7167");
-        assert_eq!(metadata["job_id"], "job-7167");
-        assert_eq!(metadata["durable_run_id"], "agent-task-dispatch-7167");
-        assert_eq!(metadata["handoff_id"], "runner:homeboy-lab:job:job-7167");
-        assert_eq!(
-            metadata["follow_commands"]["job_logs"],
-            "homeboy runner job logs homeboy-lab job-7167 --follow"
-        );
-    }
-
-    /// Observer that records the finishing status/metadata so the orchestration
-    /// control flow can be asserted without persisting a real trace run.
-    #[derive(Default)]
-    struct RecordingObserver {
-        run_id: Option<String>,
-        finished: std::sync::Arc<std::sync::Mutex<Option<(RunStatus, serde_json::Value)>>>,
-    }
-
-    impl LabDispatchObserver for RecordingObserver {
-        fn run_id(&self) -> Option<&str> {
-            self.run_id.as_deref()
-        }
-
-        fn finish(
-            self: Box<Self>,
-            status: RunStatus,
-            metadata: serde_json::Value,
-        ) -> Option<PersistedRunRetrieval> {
-            *self.finished.lock().unwrap() = Some((status, metadata));
-            self.run_id.as_deref().map(PersistedRunRetrieval::for_run)
-        }
-    }
-
-    #[test]
-    fn dispatch_without_lab_command_runs_locally_and_finishes_skipped() {
-        // A non-Lab command (`command: None`) routes to a local run and drives
-        // the observer to a `Skipped` finish without offloading.
-        let finished = std::sync::Arc::new(std::sync::Mutex::new(None));
-        let observer = Box::new(RecordingObserver {
-            run_id: None,
-            finished: finished.clone(),
-        });
-
+    fn dispatch_without_lab_command_runs_locally() {
         let outcome = dispatch_lab_offload(
             LabRoutingRequest {
                 placement_decision: compatibility_placement_decision(
@@ -2019,15 +1323,9 @@ mod tests {
                 job_overrides: crate::lab_offload::LabJobOverrides::default(),
             },
             None,
-            observer,
         )
         .unwrap();
 
         assert_eq!(outcome, LabRouteOutcome::RunLocal);
-        let recorded = finished.lock().unwrap().clone();
-        let (status, metadata) = recorded.expect("observer finished");
-        assert_eq!(status, RunStatus::Skipped);
-        assert_eq!(metadata["lab_dispatch"]["phase"], LAB_DISPATCH_PHASE);
-        assert_eq!(metadata["lab_dispatch"]["status"], "run_local");
     }
 }

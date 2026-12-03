@@ -1,29 +1,30 @@
 //! `homeboy rig` command — CLI surface for the rig primitive.
+//!
+//! One subcommand per lifecycle step: list, show, up, check, down, status,
+//! install.
 
+mod install;
 mod output;
-mod sources;
 
 pub use output::RigCommandOutput;
 
-use clap::{Args, Subcommand, ValueEnum};
+use clap::{Args, Subcommand};
 
 use homeboy::core::error::posix_quote_arg;
 use homeboy::rig;
 use homeboy::runner::runners;
 
+use self::install::{RigInstallArgs, RigInstallCommand};
 use self::output::{
-    RigAppOutput, RigArtifactRegisterOutput, RigCheckOutput, RigDownOutput, RigInstallOutput,
-    RigInstalledSummary, RigListOutput, RigReleaseLockOutput, RigRepairOutput, RigRunOutput,
-    RigShowOutput, RigSourceSummary, RigStatusOutput, RigSummary, RigUpOutput, RigUpPlanOutput,
-    RigUpPlanStep, RigUpdateOutput,
+    RigCheckOutput, RigDownOutput, RigListOutput, RigShowOutput, RigSourceSummary, RigStatusOutput,
+    RigSummary, RigUpOutput, RigUpPlanOutput, RigUpPlanStep,
 };
-use super::bench::RigRunBenchOptions;
 use super::utils::args::SettingArgs;
 use super::{CmdResult, CommandReport};
 use crate::command_contract::{
     CommandPortabilityContract, LabCommandContract, LAB_NO_EXTRA_CAPABILITIES, RIG_CHECK_LAB_LABEL,
-    RIG_RUN_LAB_LABEL, RIG_SOURCE_MANAGEMENT_LAB_LABEL,
-    RIG_SOURCE_MANAGEMENT_LAB_UNSUPPORTED_REASON, RIG_UP_LAB_UNSUPPORTED_REASON,
+    RIG_SOURCE_MANAGEMENT_LAB_LABEL, RIG_SOURCE_MANAGEMENT_LAB_UNSUPPORTED_REASON,
+    RIG_UP_LAB_UNSUPPORTED_REASON,
 };
 use std::path::Path;
 
@@ -40,32 +41,37 @@ impl RigArgs {
     pub(crate) fn is_hot_resource_command(&self) -> bool {
         matches!(
             self.command,
-            RigCommand::Up { .. } | RigCommand::Check { .. }
+            RigCommand::Up { .. }
+                | RigCommand::Check {
+                    static_only: false,
+                    ..
+                }
         )
     }
 
     pub(crate) fn is_runner_source_management_command(&self) -> bool {
-        matches!(
-            self.command,
-            RigCommand::Install { .. } | RigCommand::Update { .. } | RigCommand::Sources { .. }
-        )
+        matches!(self.command, RigCommand::Install(_))
     }
 
     pub(crate) fn source_list_json(&self) -> Option<bool> {
         match &self.command {
-            RigCommand::Sources { command: None } => Some(false),
-            RigCommand::Sources {
-                command: Some(sources::RigSourcesCommand::List(args)),
-            } => Some(args.json),
+            RigCommand::Install(RigInstallArgs {
+                command: Some(RigInstallCommand::List(args)),
+                ..
+            }) => Some(args.json),
             _ => None,
         }
     }
 
     pub(crate) fn runner_install_request(&self) -> Option<(&str, Option<&str>, bool)> {
         match &self.command {
-            RigCommand::Install {
-                source, id, all, ..
-            } => Some((source, id.as_deref(), *all)),
+            RigCommand::Install(RigInstallArgs {
+                command: None,
+                source: Some(source),
+                id,
+                all,
+                ..
+            }) => Some((source, id.as_deref(), *all)),
             _ => None,
         }
     }
@@ -108,7 +114,11 @@ impl RigArgs {
 
     pub(crate) fn portability_contract(&self) -> CommandPortabilityContract {
         let portable_target = match &self.command {
-            RigCommand::Check { target, .. } => Some((target.as_str(), RIG_CHECK_LAB_LABEL)),
+            RigCommand::Check {
+                target,
+                static_only: false,
+                ..
+            } => Some((target.as_str(), RIG_CHECK_LAB_LABEL)),
             RigCommand::Up {
                 source: Some(_), ..
             } => {
@@ -132,14 +142,6 @@ impl RigArgs {
             };
             return CommandPortabilityContract::lab(contract);
         }
-        if matches!(self.command, RigCommand::Run(_)) {
-            return CommandPortabilityContract::lab(LabCommandContract::portable(
-                RIG_RUN_LAB_LABEL,
-                None,
-                true,
-                LAB_NO_EXTRA_CAPABILITIES,
-            ));
-        }
         if self.is_hot_resource_command() {
             return CommandPortabilityContract::lab(LabCommandContract::local_only(
                 "rig up",
@@ -157,7 +159,7 @@ impl RigArgs {
 }
 
 fn disposable_rig(rig_id: &str) -> bool {
-    super::bench::bench_config_root()
+    homeboy::core::paths::homeboy()
         .and_then(|root| rig::load(&root, rig_id))
         .is_ok_and(|spec| spec.is_disposable())
 }
@@ -173,20 +175,20 @@ fn rig_check_uses_linked_local_source(rig_id: &str) -> bool {
 enum RigCommand {
     /// List all declared rigs
     List,
-    /// Show a rig spec
+    /// Show a rig spec, or a rig.json file's normalized spec with --resolved
     Show {
-        /// Rig ID
-        rig_id: String,
-    },
-    /// Read and normalize a rig spec, resolving its local inheritance chain.
-    Materialize {
-        /// Path to a rig.json file
-        rig_path: std::path::PathBuf,
-        /// Directory that inherited templates must remain within. Defaults to the package root for rigs/<id>/rig.json, otherwise the rig directory.
+        /// Rig ID, or with --resolved a path to a rig.json file
+        target: String,
+        /// Read the rig.json at TARGET and resolve its local `extends` chain
+        /// into the normalized, hashed rig document.
         #[arg(long)]
+        resolved: bool,
+        /// Directory that inherited templates must remain within. Defaults to the package root for rigs/<id>/rig.json, otherwise the rig directory.
+        #[arg(long, requires = "resolved")]
         source_root: Option<std::path::PathBuf>,
     },
-    /// Materialize a rig: run its `up` pipeline
+    /// Materialize a rig: run its `up` pipeline. Idempotent, so re-running it
+    /// repairs declared drift.
     Up {
         /// Rig ID
         rig_id: String,
@@ -211,32 +213,17 @@ enum RigCommand {
         id: Option<String>,
         /// Override the rig's primary component checkout path for this check.
         /// Uses bench.default_component when present, otherwise the rig's only component.
-        #[arg(long, value_name = "CHECKOUT")]
+        #[arg(long, value_name = "CHECKOUT", conflicts_with = "static_only")]
         path: Option<String>,
-    },
-    /// Lint a rig package without touching the environment.
-    ///
-    /// Runs ONLY the env-independent package lint (conflict markers, JSON
-    /// validity, and `extends` template materialization) — no requirements and
-    /// no live `check` probes. This is the entry point CI uses to validate a
-    /// rig package where no component checkouts exist.
-    Lint {
-        /// Rig ID, local package path, or direct rig.json path
-        target: String,
-        /// Select a rig from a local package path containing multiple rigs
-        #[arg(long)]
-        id: Option<String>,
-        /// Lint every rig discovered in a local package path
-        #[arg(long)]
+        /// Run only the env-independent package lint (conflict markers, JSON
+        /// validity, `extends` materialization): no requirements and no live
+        /// probes. This is the entry point CI uses where no checkouts exist.
+        #[arg(long = "static")]
+        static_only: bool,
+        /// With --static, lint every rig and package-level manifest under the
+        /// local package path (or the package owning a rig.json path).
+        #[arg(long, requires = "static_only", conflicts_with = "id")]
         all: bool,
-        /// Output format. `json` uses Homeboy's standard command-result envelope.
-        #[arg(long, value_enum)]
-        format: Option<RigLintFormat>,
-    },
-    /// Validate rig package artifacts without touching the environment.
-    Package {
-        #[command(subcommand)]
-        command: RigPackageCommand,
     },
     /// Tear down a rig: stop services and run its `down` pipeline
     Down {
@@ -245,182 +232,13 @@ enum RigCommand {
         #[command(flatten)]
         setting_args: SettingArgs,
     },
-    /// Repair safe declared drift without running the full `up` pipeline
-    Repair {
-        /// Rig ID
-        rig_id: String,
-    },
-    /// Refresh, check, and benchmark a rig profile end-to-end
-    Run(RigRunArgs),
     /// Show current state of a rig: running services, last up/check
     Status {
         /// Rig ID
         rig_id: String,
     },
-    /// Release a stuck active-run lock (rig lease) so a new run can proceed.
-    ///
-    /// By default the lock is only released when its holder is provably gone or
-    /// past its TTL. Pass `--force` to reclaim a lock whose holder is still
-    /// alive but wedged. Releasing the lock frees the local guardrail; it does
-    /// not terminate the holder process.
-    ReleaseLock {
-        /// Rig ID
-        rig_id: String,
-        /// Reclaim the lock even if its holder process is still alive.
-        #[arg(long)]
-        force: bool,
-    },
-    /// Install rigs from a local package path or git URL
-    Install {
-        /// Git URL or local path containing rig.json or rigs/<id>/rig.json
-        source: String,
-        /// Install a specific rig from a multi-rig package
-        #[arg(long)]
-        id: Option<String>,
-        /// Install every rig in the package
-        #[arg(long)]
-        all: bool,
-        /// Explicitly refresh an existing matching rig install. Refuses user-owned conflicts.
-        #[arg(long)]
-        reinstall: bool,
-        /// Copy a local package into durable rig registry storage instead of linking it.
-        #[arg(long)]
-        copy_local_source: bool,
-    },
-    /// Update rigs installed from git-backed rig packages
-    Update {
-        /// Rig ID to update. Updates the source package that owns this rig.
-        rig_id: Option<String>,
-        /// Update every installed git-backed rig source package
-        #[arg(long)]
-        all: bool,
-    },
-    /// Inspect or remove installed rig sources
-    Sources {
-        #[command(subcommand)]
-        command: Option<sources::RigSourcesCommand>,
-    },
-    /// Install, update, or remove this rig's desktop app launcher.
-    App {
-        #[command(subcommand)]
-        command: RigAppCommand,
-    },
-    /// Register local command-step evidence with the enclosing rig run.
-    Artifact {
-        #[command(subcommand)]
-        command: RigArtifactCommand,
-    },
-}
-
-#[derive(Subcommand)]
-enum RigArtifactCommand {
-    /// Register an existing local file or directory with the current rig run.
-    Register {
-        /// Stable artifact kind used by run artifact readers.
-        #[arg(long)]
-        kind: String,
-        /// Existing local file or directory to retain.
-        #[arg(long)]
-        path: std::path::PathBuf,
-        /// Versioned format identifier for the retained artifact.
-        #[arg(long)]
-        schema: Option<String>,
-    },
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
-enum RigLintFormat {
-    Json,
-}
-
-#[derive(Subcommand)]
-enum RigAppCommand {
-    /// Generate and install this rig's configured launcher.
-    Install {
-        /// Rig ID
-        rig_id: String,
-        /// Print generated paths without writing files.
-        #[arg(long)]
-        dry_run: bool,
-    },
-    /// Regenerate this rig's configured launcher.
-    Update {
-        /// Rig ID
-        rig_id: String,
-        /// Print generated paths without writing files.
-        #[arg(long)]
-        dry_run: bool,
-    },
-    /// Remove this rig's configured launcher.
-    Uninstall {
-        /// Rig ID
-        rig_id: String,
-        /// Print generated paths without deleting files.
-        #[arg(long)]
-        dry_run: bool,
-    },
-}
-
-#[derive(Subcommand)]
-enum RigPackageCommand {
-    /// Lint every rig and package-level manifest under a local package path.
-    Lint {
-        /// Local package directory containing rig.json or rigs/<id>/rig.json
-        manifest_path: std::path::PathBuf,
-    },
-}
-
-#[derive(Args)]
-struct RigRunArgs {
-    /// Rig ID
-    rig_id: String,
-
-    /// Rig-defined bench profile to run
-    #[arg(long, value_name = "PROFILE")]
-    profile: String,
-
-    /// Optional component ID override for rigs with multiple bench components
-    #[arg(long, value_name = "COMPONENT")]
-    component: Option<String>,
-
-    /// Override the component checkout path for this invocation
-    #[arg(long)]
-    path: Option<String>,
-
-    /// Iterations per scenario. Forwarded to the bench runner.
-    #[arg(long, default_value_t = 10)]
-    iterations: u64,
-
-    /// Warmup iterations to run before measured iterations.
-    #[arg(long, value_name = "N", allow_hyphen_values = true)]
-    warmup: Option<u64>,
-
-    /// Number of repetitions (independent substrate spawns).
-    #[arg(long, default_value_t = 1, value_name = "COUNT", value_parser = crate::commands::parse_runs_count)]
-    runs: u64,
-
-    /// Caller-supplied stable proof label for this run.
-    #[arg(long = "run-id", value_name = "ID")]
-    run_id: Option<String>,
-
-    /// Directory shared across bench runner instances.
-    #[arg(long, value_name = "DIR")]
-    shared_state: Option<std::path::PathBuf>,
-
-    /// Number of concurrent bench runner instances.
-    #[arg(long, default_value_t = 1)]
-    concurrency: u32,
-
-    #[command(flatten)]
-    setting_args: SettingArgs,
-
-    /// Print compact machine-readable bench summary.
-    #[arg(long)]
-    json_summary: bool,
-
-    /// Additional arguments to pass to the bench runner (must follow --)
-    #[arg(last = true)]
-    args: Vec<String>,
+    /// Install rigs from a local package path or git URL, or manage installed sources
+    Install(RigInstallArgs),
 }
 
 pub(crate) fn source_list_command_run(args: RigArgs) -> super::output_runtime::CommandRun {
@@ -430,7 +248,7 @@ pub(crate) fn source_list_command_run(args: RigArgs) -> super::output_runtime::C
     let result = run(args);
     let summary = match &result {
         Ok((RigCommandOutput::Sources(output), _)) => match &output.report {
-            output::RigSourcesReport::List(report) => Some(sources::render_list(report)),
+            output::RigSourcesReport::List(report) => Some(install::render_list(report)),
             _ => None,
         },
         _ => None,
@@ -452,11 +270,16 @@ pub fn run(args: RigArgs) -> CmdResult<RigCommandOutput> {
     let config_root = roots.config();
     match args.command {
         RigCommand::List => list(config_root),
-        RigCommand::Show { rig_id } => show(config_root, &rig_id),
-        RigCommand::Materialize {
-            rig_path,
+        RigCommand::Show {
+            target,
+            resolved: false,
+            ..
+        } => show(config_root, &target),
+        RigCommand::Show {
+            target,
+            resolved: true,
             source_root,
-        } => materialize(&rig_path, source_root.as_deref()),
+        } => show_resolved(Path::new(&target), source_root.as_deref()),
         RigCommand::Up {
             rig_id,
             source,
@@ -471,55 +294,26 @@ pub fn run(args: RigArgs) -> CmdResult<RigCommandOutput> {
             &refs,
             &setting_args,
         ),
-        RigCommand::Check { target, id, path } => {
-            check(config_root, &target, id.as_deref(), path.as_deref())
-        }
-        RigCommand::Lint {
+        RigCommand::Check {
             target,
             id,
+            static_only: true,
             all,
-            format,
-        } => lint(config_root, &target, id.as_deref(), all, format),
-        RigCommand::Package { command } => package(command),
+            ..
+        } => check_static(config_root, &target, id.as_deref(), all),
+        RigCommand::Check {
+            target, id, path, ..
+        } => check(config_root, &target, id.as_deref(), path.as_deref()),
         RigCommand::Down {
             rig_id,
             setting_args,
         } => down(config_root, &rig_id, &setting_args),
-        RigCommand::Repair { rig_id } => repair(config_root, &rig_id),
-        RigCommand::Run(args) => run_profile(config_root, args),
         RigCommand::Status { rig_id } => status(config_root, &rig_id),
-        RigCommand::ReleaseLock { rig_id, force } => release_lock(&rig_id, force),
-        RigCommand::Install {
-            source,
-            id,
-            all,
-            reinstall,
-            copy_local_source,
-        } => install(&source, id.as_deref(), all, reinstall, copy_local_source),
-        RigCommand::Update { rig_id, all } => update(rig_id.as_deref(), all),
-        RigCommand::Sources { command } => sources::run(command),
-        RigCommand::App { command } => app(config_root, command),
-        RigCommand::Artifact { command } => artifact(command),
+        RigCommand::Install(args) => install::run(args),
     }
 }
 
-fn artifact(command: RigArtifactCommand) -> CmdResult<RigCommandOutput> {
-    match command {
-        RigArtifactCommand::Register { kind, path, schema } => Ok((
-            RigCommandOutput::ArtifactRegister(RigArtifactRegisterOutput {
-                command: "rig.artifact.register",
-                registration: rig::register_current_run_artifact_with_schema(
-                    &kind,
-                    path,
-                    schema.as_deref(),
-                )?,
-            }),
-            0,
-        )),
-    }
-}
-
-fn materialize(
+fn show_resolved(
     rig_path: &std::path::Path,
     source_root: Option<&std::path::Path>,
 ) -> CmdResult<RigCommandOutput> {
@@ -529,39 +323,15 @@ fn materialize(
     };
     Ok((
         RigCommandOutput::Materialize(CommandReport {
-            command: "rig.materialize",
+            command: "rig.show.resolved",
             report,
         }),
         0,
     ))
 }
 
-fn package(command: RigPackageCommand) -> CmdResult<RigCommandOutput> {
-    match command {
-        RigPackageCommand::Lint { manifest_path } => package_lint(&manifest_path),
-    }
-}
-
-fn package_lint(manifest_path: &std::path::Path) -> CmdResult<RigCommandOutput> {
-    let lint_root = rig_package_lint_root(manifest_path);
-    let report = rig::lint::run_package_lint_at(&lint_root)?;
-    let exit_code = if report.failed == 0 { 0 } else { 1 };
-    Ok((
-        RigCommandOutput::Check(RigCheckOutput {
-            command: "rig.package.lint",
-            report: homeboy::rig::CheckReport {
-                component_refs: Default::default(),
-                rig_id: lint_root.to_string_lossy().to_string(),
-                run_id: None,
-                pipeline: report,
-                success: exit_code == 0,
-                artifact_index: None,
-            },
-        }),
-        exit_code,
-    ))
-}
-
+/// The package root `rig check --static --all` lints: a rig.json path resolves
+/// to the package that owns it, a directory is linted as given.
 fn rig_package_lint_root(path: &std::path::Path) -> std::path::PathBuf {
     if path.is_file() && path.file_name().and_then(|name| name.to_str()) == Some("rig.json") {
         if path
@@ -581,20 +351,6 @@ fn rig_package_lint_root(path: &std::path::Path) -> std::path::PathBuf {
         return path.parent().unwrap_or(path).to_path_buf();
     }
     path.to_path_buf()
-}
-
-fn release_lock(rig_id: &str, force: bool) -> CmdResult<RigCommandOutput> {
-    // Boundary: this is the entry point for one unit of work, so the config
-    // root is resolved once here rather than inside the helpers below (#7505).
-    let roots = homeboy::core::paths::PathRoots::from_environment()?;
-    let outcome = rig::release_active_run_lease(roots.config(), rig_id, force)?;
-    Ok((
-        RigCommandOutput::ReleaseLock(RigReleaseLockOutput {
-            command: "rig.release_lock",
-            report: outcome,
-        }),
-        0,
-    ))
 }
 
 fn list(config_root: &Path) -> CmdResult<RigCommandOutput> {
@@ -624,78 +380,6 @@ fn list(config_root: &Path) -> CmdResult<RigCommandOutput> {
         .collect::<homeboy::core::Result<Vec<_>>>()?;
 
     Ok((RigCommandOutput::List(RigListOutput::new(summaries)), 0))
-}
-
-fn install(
-    source: &str,
-    id: Option<&str>,
-    all: bool,
-    _reinstall: bool,
-    copy_local_source: bool,
-) -> CmdResult<RigCommandOutput> {
-    // Boundary: one `homeboy rig install` is one unit of work (#7505).
-    let roots = homeboy::core::paths::PathRoots::from_environment()?;
-    let result =
-        rig::install_with_local_source_copy(roots.config(), source, id, all, copy_local_source)?;
-    Ok((
-        RigCommandOutput::Install(RigInstallOutput {
-            command: "rig.install",
-            source: result.source,
-            package_path: result.package_path.to_string_lossy().to_string(),
-            linked: result.linked,
-            source_revision: result.source_revision,
-            source_dirty: result.source_dirty,
-            source_content_hash: result.source_content_hash,
-            installed: result
-                .installed
-                .into_iter()
-                .map(|rig| RigInstalledSummary {
-                    id: rig.id,
-                    description: rig.description,
-                    path: rig.path.to_string_lossy().to_string(),
-                    spec_path: rig.spec_path.to_string_lossy().to_string(),
-                    spec_sha256: rig.spec_sha256,
-                    source_revision: rig.source_revision,
-                })
-                .collect(),
-        }),
-        0,
-    ))
-}
-
-fn update(rig_id: Option<&str>, all: bool) -> CmdResult<RigCommandOutput> {
-    // Boundary: this is the entry point for one unit of work, so the config
-    // root is resolved once here rather than inside the helpers below (#7505).
-    let roots = homeboy::core::paths::PathRoots::from_environment()?;
-    let config_root = roots.config();
-    let report = match (rig_id, all) {
-        (Some(_), true) => {
-            return Err(homeboy::core::Error::validation_invalid_argument(
-                "rig_id",
-                "Pass either a rig ID or --all, not both",
-                rig_id.map(str::to_string),
-                None,
-            ))
-        }
-        (Some(id), false) => rig::update_source_for_rig(config_root, id)?,
-        (None, true) => rig::update_all_sources(config_root)?,
-        (None, false) => {
-            return Err(homeboy::core::Error::validation_invalid_argument(
-                "rig_id",
-                "Pass a rig ID or --all",
-                None,
-                None,
-            ))
-        }
-    };
-
-    Ok((
-        RigCommandOutput::Update(RigUpdateOutput {
-            command: "rig.update",
-            report,
-        }),
-        0,
-    ))
 }
 
 fn show(config_root: &Path, rig_id: &str) -> CmdResult<RigCommandOutput> {
@@ -915,19 +599,7 @@ fn check(
     id: Option<&str>,
     path_override: Option<&str>,
 ) -> CmdResult<RigCommandOutput> {
-    let mut rig = if std::path::Path::new(target).exists() {
-        rig::load_local_source(target, id)?
-    } else {
-        if id.is_some() {
-            return Err(homeboy::core::Error::validation_invalid_argument(
-                "id",
-                "--id is only valid when checking a local package path",
-                id.map(str::to_string),
-                None,
-            ));
-        }
-        rig::load(config_root, target)?
-    };
+    let mut rig = load_check_target(config_root, target, id)?;
     if let Some(path) = path_override {
         apply_check_path_override(&mut rig, path)?;
     }
@@ -951,71 +623,71 @@ fn check(
     ))
 }
 
-fn lint(
+fn check_static(
     config_root: &Path,
     target: &str,
     id: Option<&str>,
     all: bool,
-    _format: Option<RigLintFormat>,
 ) -> CmdResult<RigCommandOutput> {
     if all {
-        if id.is_some() {
-            return Err(homeboy::core::Error::validation_invalid_argument(
-                "id",
-                "Pass either --id or --all, not both",
-                id.map(str::to_string),
-                None,
-            ));
-        }
-        let path = std::path::Path::new(target);
-        if !path.is_dir() {
+        let root = rig_package_lint_root(std::path::Path::new(target));
+        if !root.is_dir() {
             return Err(homeboy::core::Error::validation_invalid_argument(
                 "target",
-                "rig lint --all requires a local package directory",
+                "rig check --static --all requires a local package directory or rig.json path",
                 Some(target.to_string()),
                 None,
             ));
         }
-        let report = rig::lint::run_package_lint_at(path)?;
-        let exit_code = if report.failed == 0 { 0 } else { 1 };
+        let pipeline = rig::lint::run_package_lint_at(&root)?;
+        let success = pipeline.failed == 0;
         return Ok((
             RigCommandOutput::Check(RigCheckOutput {
-                command: "rig.lint",
+                command: "rig.check.static",
                 report: homeboy::rig::CheckReport {
                     component_refs: Default::default(),
-                    rig_id: target.to_string(),
+                    rig_id: root.to_string_lossy().to_string(),
                     run_id: None,
-                    pipeline: report,
-                    success: exit_code == 0,
+                    pipeline,
+                    success,
                     artifact_index: None,
                 },
             }),
-            exit_code,
+            if success { 0 } else { 1 },
         ));
     }
 
-    let rig = if std::path::Path::new(target).exists() {
-        rig::load_local_source(target, id)?
-    } else {
-        if id.is_some() {
-            return Err(homeboy::core::Error::validation_invalid_argument(
-                "id",
-                "--id is only valid when linting a local package path",
-                id.map(str::to_string),
-                None,
-            ));
-        }
-        rig::load(config_root, target)?
-    };
+    let rig = load_check_target(config_root, target, id)?;
     let report = rig::run_lint(&rig)?;
     let exit_code = if report.success { 0 } else { 1 };
     Ok((
         RigCommandOutput::Check(RigCheckOutput {
-            command: "rig.lint",
+            command: "rig.check.static",
             report,
         }),
         exit_code,
     ))
+}
+
+/// Load the rig a `rig check` targets: a local package / rig.json path, or an
+/// installed rig ID (which takes no `--id`).
+fn load_check_target(
+    config_root: &Path,
+    target: &str,
+    id: Option<&str>,
+) -> homeboy::core::Result<rig::RigSpec> {
+    if std::path::Path::new(target).exists() {
+        return rig::load_local_source(target, id);
+    }
+    if id.is_some() {
+        return Err(homeboy::core::Error::validation_invalid_argument(
+            "id",
+            "--id is only valid when checking a local package path",
+            id.map(str::to_string),
+            None,
+        ));
+    }
+    rig::load(config_root, target)
 }
 
 fn apply_check_path_override(rig: &mut rig::RigSpec, path: &str) -> homeboy::core::Result<()> {
@@ -1048,7 +720,6 @@ fn apply_check_path_override(rig: &mut rig::RigSpec, path: &str) -> homeboy::cor
             Some(path.to_string()),
             Some(vec![
                 "Add bench.default_component to the rig spec".to_string(),
-                "Run homeboy bench --rig <rig> --path <checkout> for bench workflows".to_string(),
             ]),
         ));
     };
@@ -1106,125 +777,12 @@ fn materialized_setting_env_args(
     Ok(settings)
 }
 
-fn repair(config_root: &Path, rig_id: &str) -> CmdResult<RigCommandOutput> {
-    let rig = rig::load(config_root, rig_id)?;
-    let report = rig::run_repair(&rig)?;
-    let exit_code = if report.success { 0 } else { 1 };
-    Ok((
-        RigCommandOutput::Repair(RigRepairOutput {
-            command: "rig.repair",
-            report,
-        }),
-        exit_code,
-    ))
-}
-
-fn run_profile(config_root: &Path, args: RigRunArgs) -> CmdResult<RigCommandOutput> {
-    // Boundary: one rig run is one unit of work (#7505).
-    let roots = homeboy::core::paths::PathRoots::from_environment()?;
-    let source_update = refresh_rig_source_if_materialized(roots.config(), &args.rig_id)?;
-    let rig = rig::load(config_root, &args.rig_id)?;
-    let bench_options = rig_run_bench_options(args);
-    let profile = bench_options.profile.clone();
-    let bench_invocation = bench_options.bench_plan();
-
-    let (bench, bench_exit_code) = super::bench::run_rig_profile(bench_options)?;
-    Ok((
-        RigCommandOutput::Run(Box::new(RigRunOutput {
-            command: "rig.run",
-            rig_id: rig.id,
-            profile,
-            source_update,
-            bench_invocation,
-            bench: Some(bench),
-        })),
-        bench_exit_code,
-    ))
-}
-
-fn refresh_rig_source_if_materialized(
-    config_root: &Path,
-    rig_id: &str,
-) -> homeboy::core::Result<Option<rig::RigSourceUpdateResult>> {
-    let Some(metadata) = rig::read_source_metadata(rig_id) else {
-        return Ok(None);
-    };
-    if metadata.linked {
-        return Ok(None);
-    }
-    Ok(Some(rig::update_source_for_rig(config_root, rig_id)?))
-}
-
-fn rig_run_bench_options(args: RigRunArgs) -> RigRunBenchOptions {
-    RigRunBenchOptions {
-        rig_id: args.rig_id,
-        profile: args.profile,
-        component: args.component,
-        path: args.path,
-        iterations: args.iterations,
-        warmup: args.warmup,
-        runs: args.runs,
-        run_id: args.run_id,
-        shared_state: args.shared_state,
-        concurrency: args.concurrency,
-        settings: args.setting_args,
-        json_summary: args.json_summary,
-        passthrough_args: args.args,
-    }
-}
-
 fn status(config_root: &Path, rig_id: &str) -> CmdResult<RigCommandOutput> {
     let rig = rig::load(config_root, rig_id)?;
     let report = rig::run_status(&rig)?;
     Ok((
         RigCommandOutput::Status(RigStatusOutput {
             command: "rig.status",
-            report,
-        }),
-        0,
-    ))
-}
-
-fn app(config_root: &Path, command: RigAppCommand) -> CmdResult<RigCommandOutput> {
-    match command {
-        RigAppCommand::Install { rig_id, dry_run } => app_install(config_root, &rig_id, dry_run),
-        RigAppCommand::Update { rig_id, dry_run } => app_update(config_root, &rig_id, dry_run),
-        RigAppCommand::Uninstall { rig_id, dry_run } => {
-            app_uninstall(config_root, &rig_id, dry_run)
-        }
-    }
-}
-
-fn app_install(config_root: &Path, rig_id: &str, dry_run: bool) -> CmdResult<RigCommandOutput> {
-    let rig = rig::load(config_root, rig_id)?;
-    let report = rig::app::install(&rig, rig::AppLauncherOptions { dry_run })?;
-    Ok((
-        RigCommandOutput::App(RigAppOutput {
-            command: "rig.app.install",
-            report,
-        }),
-        0,
-    ))
-}
-
-fn app_update(config_root: &Path, rig_id: &str, dry_run: bool) -> CmdResult<RigCommandOutput> {
-    let rig = rig::load(config_root, rig_id)?;
-    let report = rig::app::update(&rig, rig::AppLauncherOptions { dry_run })?;
-    Ok((
-        RigCommandOutput::App(RigAppOutput {
-            command: "rig.app.update",
-            report,
-        }),
-        0,
-    ))
-}
-
-fn app_uninstall(config_root: &Path, rig_id: &str, dry_run: bool) -> CmdResult<RigCommandOutput> {
-    let rig = rig::load(config_root, rig_id)?;
-    let report = rig::app::uninstall(&rig, rig::AppLauncherOptions { dry_run })?;
-    Ok((
-        RigCommandOutput::App(RigAppOutput {
-            command: "rig.app.uninstall",
             report,
         }),
         0,
@@ -1337,70 +895,6 @@ mod tests {
     }
 
     #[test]
-    fn rig_run_builds_canonical_bench_invocation() {
-        let args = RigRunArgs {
-            rig_id: "static-site-importer-fixture-matrix".to_string(),
-            profile: "fixture-matrix".to_string(),
-            component: None,
-            path: Some("/tmp/static-site-importer".to_string()),
-            iterations: 3,
-            warmup: Some(1),
-            runs: 2,
-            run_id: Some("proof-7118".to_string()),
-            shared_state: Some(std::path::PathBuf::from("/tmp/homeboy-shared")),
-            concurrency: 4,
-            setting_args: SettingArgs {
-                settings_json_file: vec![],
-                setting: vec![("bench_env.CORPUS_SIZE".to_string(), "44".to_string())],
-                setting_json: vec![(
-                    "artifact_env".to_string(),
-                    serde_json::json!({ "KEEP": "1" }),
-                )],
-            },
-            json_summary: true,
-            args: vec!["--full".to_string()],
-        };
-
-        let plan = rig_run_bench_options(args).bench_plan();
-
-        assert_eq!(
-            plan.command,
-            vec![
-                "homeboy",
-                "bench",
-                "--rig",
-                "static-site-importer-fixture-matrix",
-                "--profile",
-                "fixture-matrix",
-                "--iterations",
-                "3",
-                "--path",
-                "/tmp/static-site-importer",
-                "--warmup",
-                "1",
-                "--runs",
-                "2",
-                "--run-id",
-                "proof-7118",
-                "--shared-state",
-                "/tmp/homeboy-shared",
-                "--concurrency",
-                "4",
-                "--setting",
-                "bench_env.CORPUS_SIZE=44",
-                "--setting-json",
-                "artifact_env={\"KEEP\":\"1\"}",
-                "--json-summary",
-                "--",
-                "--full",
-            ]
-            .into_iter()
-            .map(str::to_string)
-            .collect::<Vec<_>>()
-        );
-    }
-
-    #[test]
     fn check_path_override_uses_bench_default_component() {
         crate::test_support::with_isolated_home(|home| {
             let declared_component = tempfile::TempDir::new().expect("declared component");
@@ -1492,7 +986,7 @@ mod tests {
             rig::default_materialize_source_root(&rig_path),
             package.path()
         );
-        let (output, exit_code) = materialize(&rig_path, None).expect("materialize rig");
+        let (output, exit_code) = show_resolved(&rig_path, None).expect("show --resolved rig");
 
         assert_eq!(exit_code, 0);
         let output = serde_json::to_value(output).expect("serialize output");
@@ -1515,7 +1009,7 @@ mod tests {
     }
 
     #[test]
-    fn lint_runs_package_lint_only_ignoring_requirements() {
+    fn check_static_runs_package_lint_only_ignoring_requirements() {
         crate::test_support::with_isolated_home(|home| {
             write_rig(
                 home.path(),
@@ -1536,23 +1030,17 @@ mod tests {
             assert_eq!(check_exit, 1, "missing requirement should fail rig check");
 
             // The lint command skips requirements entirely and succeeds.
-            let (output, exit_code) = lint(
-                &test_config_root(),
-                "lint-cmd",
-                None,
-                false,
-                Some(RigLintFormat::Json),
-            )
-            .expect("rig lint runs");
+            let (output, exit_code) = check_static(&test_config_root(), "lint-cmd", None, false)
+                .expect("rig check --static runs");
             assert_eq!(exit_code, 0);
             let json = serde_json::to_value(output).expect("serialize lint output");
-            assert_eq!(json["payload"]["command"], "rig.lint");
+            assert_eq!(json["payload"]["command"], "rig.check.static");
             assert_eq!(json["payload"]["success"], true);
         });
     }
 
     #[test]
-    fn lint_rejects_id_for_installed_rig_id() {
+    fn check_static_rejects_id_for_installed_rig_id() {
         crate::test_support::with_isolated_home(|home| {
             write_rig(
                 home.path(),
@@ -1560,13 +1048,8 @@ mod tests {
                 serde_json::json!({ "id": "lint-id-guard" }),
             );
 
-            let err = match lint(
-                &test_config_root(),
-                "lint-id-guard",
-                Some("alpha"),
-                false,
-                None,
-            ) {
+            let err = match check_static(&test_config_root(), "lint-id-guard", Some("alpha"), false)
+            {
                 Ok(_) => panic!("--id against an installed rig id should fail"),
                 Err(err) => err,
             };
@@ -1576,7 +1059,7 @@ mod tests {
     }
 
     #[test]
-    fn lint_all_runs_package_lint_for_multi_rig_package() {
+    fn check_static_all_runs_package_lint_for_multi_rig_package() {
         let temp = tempfile::TempDir::new().expect("package");
         for id in ["alpha", "beta"] {
             let rig_dir = temp.path().join("rigs").join(id);
@@ -1588,23 +1071,22 @@ mod tests {
             .expect("write rig");
         }
 
-        let (output, exit_code) = lint(
+        let (output, exit_code) = check_static(
             &test_config_root(),
             &temp.path().to_string_lossy(),
             None,
             true,
-            Some(RigLintFormat::Json),
         )
-        .expect("rig lint --all runs");
+        .expect("rig check --static --all runs");
 
         assert_eq!(exit_code, 0);
         let json = serde_json::to_value(output).expect("serialize lint output");
-        assert_eq!(json["payload"]["command"], "rig.lint");
+        assert_eq!(json["payload"]["command"], "rig.check.static");
         assert_eq!(json["payload"]["success"], true);
     }
 
     #[test]
-    fn lint_all_reports_static_package_violations_without_live_evaluation() {
+    fn check_static_all_reports_static_package_violations_without_live_evaluation() {
         let temp = tempfile::TempDir::new().expect("package");
         let rig_dir = temp.path().join("rigs").join("static-only");
         fs::create_dir_all(&rig_dir).expect("rig dir");
@@ -1624,14 +1106,13 @@ mod tests {
         )
         .expect("write conflict");
 
-        let (output, exit_code) = lint(
+        let (output, exit_code) = check_static(
             &test_config_root(),
             &temp.path().to_string_lossy(),
             None,
             true,
-            Some(RigLintFormat::Json),
         )
-        .expect("rig lint returns a static failure report");
+        .expect("rig check --static returns a static failure report");
 
         assert_eq!(exit_code, 1);
         let json = serde_json::to_value(output).expect("serialize lint output");

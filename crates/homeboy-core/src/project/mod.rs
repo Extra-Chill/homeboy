@@ -15,7 +15,6 @@ pub mod pins;
 mod readiness;
 mod remote_path_ownership;
 pub mod report;
-mod status;
 mod types;
 
 pub use component::{
@@ -52,12 +51,10 @@ pub use remote_path_ownership::{remote_path_conflicts, RemotePathClaimant, Remot
 pub use report::{
     build_components_output, build_create_output, build_delete_output, build_init_output,
     build_list_output, build_path_resolution_output, build_pin_output, build_remove_output,
-    build_rename_output, build_set_output, build_show_output, build_status_output, list_report,
-    show_report, status_report, ProjectComponentVersion, ProjectListItem, ProjectListReport,
-    ProjectPathResolutionReport, ProjectReportExtra, ProjectReportOutput, ProjectShowReport,
-    ProjectStatusReport,
+    build_rename_output, build_set_output, build_show_output, list_report, show_report,
+    ProjectListItem, ProjectListReport, ProjectPathResolutionReport, ProjectReportExtra,
+    ProjectReportOutput, ProjectShowReport,
 };
-pub use status::{collect_status, ProjectComponentStatus, ProjectStatusSnapshot};
 pub use types::*;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -273,9 +270,9 @@ pub fn init_project_dir(id: &str) -> Result<PathBuf> {
     }
 
     let project = load(id)?;
-    local_files::local().ensure_dir(&dir)?;
+    local_files::LocalFs::new().ensure_dir(&dir)?;
     let content = config::to_string_pretty(&project)?;
-    local_files::local().write(&config_path, &content)?;
+    local_files::LocalFs::new().write(&config_path, &content)?;
 
     Ok(dir)
 }

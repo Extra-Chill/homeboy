@@ -32,8 +32,13 @@ pub const QUEUED_OWNER_DEADLINE_MS: u64 = 30 * 60 * 1000;
 /// Prefix of the reason recorded on a job reaped for owner silence.
 pub(crate) const QUEUED_OWNER_ABANDONED_REASON: &str = "queued_owner_abandoned";
 
-/// Maximum silence for a foreground exec, including admitted children.
-pub const ATTACHED_EXEC_DEADLINE_MS: u64 = 10_000;
+/// Owner silence after which a foreground (attached) exec, including an
+/// admitted child, is abandoned. The client renews about once a second over
+/// the same daemon transport its poller uses, and that poller rides out
+/// outages of up to 15 minutes (#20221). The deadline outlasts such an outage,
+/// so a stalled tunnel never cancels a job whose controller is alive, while a
+/// killed client's job is still cancelled in bounded time (#19199).
+pub const ATTACHED_EXEC_DEADLINE_MS: u64 = 16 * 60 * 1000;
 
 impl JobStore {
     pub(crate) fn attach_exec(&self, id: Uuid) -> Result<()> {
@@ -307,6 +312,36 @@ mod tests {
             store.reconcile_abandoned_queued_jobs().unwrap();
             assert_eq!(store.get(attached.id).unwrap().status, JobStatus::Cancelled);
             assert!(!store.get(detached.id).unwrap().status.is_terminal());
+        });
+    }
+
+    #[test]
+    fn attached_owner_survives_a_renewal_outage_shorter_than_the_deadline() {
+        crate::test_support::with_isolated_home(|home| {
+            let store = JobStore::open_without_reconciliation(
+                &home.path().join(crate::paths::OBSERVATION_DB_FILENAME),
+            )
+            .unwrap();
+            let quiet = store.create_running("runner.exec");
+            store.attach_exec(quiet.id).unwrap();
+            // A live controller whose renewal path stalled for a minute, far
+            // past the old 10s lease (#20221).
+            let last_beat = timestamp_ms() - 60_000;
+            store
+                .durable_transaction(|inner| {
+                    inner
+                        .jobs
+                        .get_mut(&quiet.id)
+                        .unwrap()
+                        .attached_exec_heartbeat_ms = Some(last_beat);
+                    Ok(())
+                })
+                .unwrap();
+            assert!(!store.attached_exec_diagnostics()[0]["owner_missing"]
+                .as_bool()
+                .unwrap());
+            store.reconcile_abandoned_queued_jobs().unwrap();
+            assert_eq!(store.get(quiet.id).unwrap().status, JobStatus::Running);
         });
     }
 

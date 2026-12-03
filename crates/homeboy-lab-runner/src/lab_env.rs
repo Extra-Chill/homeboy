@@ -58,6 +58,7 @@ fn subprocess_lab_offload_metadata(lab_metadata: &serde_json::Value) -> serde_js
         "dispatch_schema": lab_metadata.get("schema"),
         "runner_id": lab_metadata.get("runner_id"),
         "runner_mode": lab_metadata.get("runner_mode"),
+        "selection_reason": lab_metadata.get("selection_reason"),
         "status": lab_metadata.get("status"),
         "remote_workspace": lab_metadata.get("remote_workspace"),
         "sync_mode": lab_metadata.get("sync_mode"),

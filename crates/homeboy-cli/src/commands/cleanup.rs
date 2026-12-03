@@ -43,6 +43,7 @@ use super::CmdResult;
 mod cook_baselines;
 #[cfg(test)]
 mod disk_reclaim_tests;
+mod retention_output;
 mod storage_maintenance;
 pub(crate) use storage_maintenance::register_storage_maintenance;
 
@@ -139,7 +140,8 @@ struct AutomaticRetentionControllerOutput {
 /// the scan limit; the newest release of every repository is structurally
 /// unreachable; and everything it can remove is a local copy of bytes already
 /// published to an immutable GitHub Release tag.
-const AUTOMATIC_RETENTION_CATEGORIES: [CleanupCategoryArg; 10] = [
+const AUTOMATIC_RETENTION_CATEGORIES: [CleanupCategoryArg; 11] = [
+    CleanupCategoryArg::CookBaselines,
     CleanupCategoryArg::TerminalRuns,
     CleanupCategoryArg::PersistedRunArtifacts,
     CleanupCategoryArg::OrphanedArtifactBytes,
@@ -172,11 +174,7 @@ const AUTOMATIC_RETENTION_CATEGORIES: [CleanupCategoryArg; 10] = [
     dead_code,
     reason = "Partition table asserted by every_cleanup_category_is_either_swept_unattended_or_held_out_with_a_reason."
 )]
-const AUTOMATIC_RETENTION_OUT_OF_SCOPE: [(CleanupCategoryArg, &str); 6] = [
-    (
-        CleanupCategoryArg::CookBaselines,
-        "manual cursor only; baseline Git safety probes and removal can consume a full category turn",
-    ),
+const AUTOMATIC_RETENTION_OUT_OF_SCOPE: [(CleanupCategoryArg, &str); 5] = [
     (
         CleanupCategoryArg::RunnerDownloads,
         "may hold inputs a running job still needs",
@@ -1991,12 +1989,21 @@ fn automatic_repo_artifacts(
         match cleanup::try_run_automatic_artifact_retention_in_root(data, roots, deadline, cursor) {
             Ok(Some(output)) => {
                 pass.set_repo_artifacts_cursor(output.next_cursor.clone());
-                serde_json::to_value(output).map_err(|error| {
+                let status = if output.failure_count > 0 {
+                    "partial_failure"
+                } else if !output.scan_complete {
+                    "partial"
+                } else {
+                    "completed"
+                };
+                let mut value = serde_json::to_value(output).map_err(|error| {
                     homeboy::core::Error::internal_json(
                         error.to_string(),
                         Some("serialize automatic artifact retention".to_string()),
                     )
-                })?
+                })?;
+                value["status"] = Value::from(status);
+                value
             }
             Ok(None) => serde_json::json!({
                 "status": "busy",
@@ -2036,7 +2043,9 @@ fn automatic_retention() -> CmdResult<Value> {
         older_than_days: None,
         runtime_tmp_managed_older_than_days: None,
         limit: None,
-        full: false,
+        // Capture the actual pass, not a replay that might see different rows.
+        // Category children already spool full evidence outside their stdout cap.
+        full: true,
         cursor: None,
         command: None,
     };
@@ -2070,56 +2079,61 @@ fn automatic_retention() -> CmdResult<Value> {
                 }
                 started
             }
-            owner => match budget.admit(CLEANUP_CATEGORY_MINIMUM_BUDGET) {
-                CleanupPhaseAdmission::Deferred(reason) => {
-                    let deferred = deferred_phase_value(&reason);
-                    match owner {
-                        AutomaticRetentionPhase::RepoArtifacts => repo_artifacts = deferred,
-                        AutomaticRetentionPhase::CargoTargets => cargo_targets_value = deferred,
-                        _ => runtime_tmp = deferred,
+            owner => {
+                match budget.admit(CLEANUP_CATEGORY_MINIMUM_BUDGET) {
+                    CleanupPhaseAdmission::Deferred(reason) => {
+                        let deferred = deferred_phase_value(&reason);
+                        match owner {
+                            AutomaticRetentionPhase::RepoArtifacts => repo_artifacts = deferred,
+                            AutomaticRetentionPhase::CargoTargets => cargo_targets_value = deferred,
+                            _ => runtime_tmp = deferred,
+                        }
+                        false
                     }
-                    false
-                }
-                CleanupPhaseAdmission::Run(deadline) => {
-                    let deadline = cleanup_category_deadline(false, deadline);
-                    match owner {
-                        AutomaticRetentionPhase::RepoArtifacts => {
-                            repo_artifacts = automatic_repo_artifacts(&mut pass, &data, deadline)?;
-                        }
-                        AutomaticRetentionPhase::CargoTargets => {
-                            let output = cleanup::run_automatic_cargo_retention(deadline)?;
-                            cargo_targets_value =
-                                serde_json::to_value(&output).map_err(|error| {
-                                    homeboy::core::Error::internal_json(
-                                        error.to_string(),
-                                        Some("serialize automatic cargo retention".to_string()),
-                                    )
-                                })?;
-                            cargo_targets = Some(output);
-                        }
-                        _ => {
-                            runtime_tmp =
-                                match cleanup::run_automatic_runtime_temp_retention(deadline) {
-                                    Ok(output) => serde_json::to_value(output.runtime_tmp)
-                                        .map_err(|error| {
-                                            homeboy::core::Error::internal_json(
-                                                error.to_string(),
-                                                Some(
-                                                    "serialize automatic runtime-temp retention"
-                                                        .to_string(),
-                                                ),
-                                            )
-                                        })?,
+                    CleanupPhaseAdmission::Run(deadline) => {
+                        let deadline = cleanup_category_deadline(false, deadline);
+                        match owner {
+                            AutomaticRetentionPhase::RepoArtifacts => {
+                                repo_artifacts =
+                                    automatic_repo_artifacts(&mut pass, &data, deadline)?;
+                            }
+                            AutomaticRetentionPhase::CargoTargets => {
+                                let output = cleanup::run_automatic_cargo_retention(deadline)?;
+                                cargo_targets_value =
+                                    serde_json::to_value(&output).map_err(|error| {
+                                        homeboy::core::Error::internal_json(
+                                            error.to_string(),
+                                            Some("serialize automatic cargo retention".to_string()),
+                                        )
+                                    })?;
+                                cargo_targets = Some(output);
+                            }
+                            _ => {
+                                runtime_tmp = match cleanup::run_automatic_runtime_temp_retention(
+                                    deadline,
+                                ) {
+                                    Ok(output) => {
+                                        let mut value = serde_json::to_value(output.runtime_tmp)
+                                            .map_err(|error| {
+                                                homeboy::core::Error::internal_json(
+                                                    error.to_string(),
+                                                    Some("serialize automatic runtime-temp retention".into()),
+                                                )
+                                            })?;
+                                        value["status"] = Value::from(output.status);
+                                        value
+                                    }
                                     Err(error) => serde_json::json!({
                                         "status": "retained",
                                         "reason": error.message,
                                     }),
                                 };
+                            }
                         }
+                        true
                     }
-                    true
                 }
-            },
+            }
         };
         if started {
             rotation.ran.push(phase.name());
@@ -2188,8 +2202,9 @@ fn automatic_retention() -> CmdResult<Value> {
             Some("serialize automatic retention output".to_string()),
         )
     })?;
+    let exit_code = (status == "partial_failure") as i32;
     pass.finish(status, next_phase)?;
-    Ok((value, (status == "partial_failure") as i32))
+    Ok((retention_output::present(value, exit_code)?, exit_code))
 }
 
 fn cleanup_inventory(args: CleanupArgs) -> homeboy::core::Result<CleanupInventoryResult> {
@@ -2275,7 +2290,7 @@ fn observe_cleanup<T>(
     failed: impl FnOnce(&T) -> bool,
 ) -> homeboy::core::Result<T> {
     let observation = homeboy::core::observation::ActiveObservation::start(
-        homeboy::core::observation::NewRunRecord::builder("cleanup").build(),
+        homeboy::core::observation::NewRunRecordBuilder::new("cleanup").build(),
     )
     .map_err(|error| {
         homeboy::core::log_status!("observe", "phase timing persistence failed: {}", error)
@@ -2710,7 +2725,7 @@ fn run_cleanup_category(
                 deadline,
                 CleanupCategoryCommandOverrides::default(),
                 || {
-                    let mut output = runs_service::cleanup_orphaned_artifact_bytes(
+                    let output = runs_service::cleanup_orphaned_artifact_bytes(
                         OrphanedArtifactBytesCleanupOptions {
                             apply,
                             // Orphaned artifacts have no cursor. Restricting their source
@@ -2718,11 +2733,6 @@ fn run_cleanup_category(
                             // always receives the configured retention limit.
                             limit: policy.scan_limit(),
                         },
-                    )?;
-                    runs_service::present_orphaned_artifact_bytes_cleanup(
-                        &mut output,
-                        args.full,
-                        cleanup_replay_command(&args, true, true),
                     )?;
                     category_from_output(
                         ORPHANED_ARTIFACT_BYTES_METADATA,
@@ -2840,7 +2850,7 @@ fn run_cleanup_category(
                     specialist: specialist_command.as_deref(),
                 },
                 || {
-                    let mut output = engine::temp::cleanup_runtime_tmp_bounded(
+                    let output = engine::temp::cleanup_runtime_tmp_bounded(
                         engine::temp::RuntimeTempCleanupOptions {
                             apply,
                             older_than_days: policy.runtime_tmp_days,
@@ -2859,12 +2869,6 @@ fn run_cleanup_category(
                             // with the cleanup lock still on disk (#14221).
                             deadline: runtime_tmp_scan_deadline(deadline),
                         },
-                    )?;
-                    engine::temp::present_runtime_temp_cleanup(
-                        &mut output,
-                        args.full,
-                        cleanup_replay_command(&args, false, false),
-                        cleanup_replay_command(&args, true, true),
                     )?;
                     let has_more = output.has_more;
                     let next_cursor = output.next_cursor.clone();
@@ -4860,7 +4864,10 @@ fn persisted_artifacts_category(
         applied_count: persisted.removed_record_count + resources.applied_count,
         skipped_count: persisted.skipped_count + resources.skipped_count,
         estimated_bytes: persisted.totals.planned_size_bytes,
-        reclaimed_bytes: persisted.totals.removed_size_bytes,
+        reclaimed_bytes: persisted
+            .totals
+            .removed_size_bytes
+            .saturating_add(resources.reclaimed_bytes),
     };
     let mut category = category_from_output(
         PERSISTED_RUN_ARTIFACTS_METADATA,
@@ -5637,13 +5644,15 @@ mod tests {
 
     #[test]
     fn cleanup_apply_respects_executor_evidence_ttl_and_run_status() {
-        use homeboy::core::observation::{NewRunRecord, ObservationStore, RunStatus};
+        use homeboy::core::observation::{ObservationStore, RunStatus};
 
         homeboy::test_support::with_isolated_home(|_| {
             let store = ObservationStore::open_initialized().expect("observation store");
             let start_run = || {
                 store
-                    .start_run(NewRunRecord::builder("agent-task").build())
+                    .start_run(
+                        homeboy::core::observation::NewRunRecordBuilder::new("agent-task").build(),
+                    )
                     .expect("start run")
             };
             let expired = start_run();
@@ -5657,10 +5666,11 @@ mod tests {
             let evidence_root = homeboy::core::artifacts::root()
                 .expect("artifact root")
                 .join("agent-task/executor-evidence");
+            let payload = b"{\"result\":\"pass\"}";
             let evidence = |run_id: &str, days_old: u64| {
                 let dir = evidence_root.join(run_id);
                 std::fs::create_dir_all(dir.join("task")).expect("create evidence directory");
-                std::fs::write(dir.join("task/executor-result.json"), "{}")
+                std::fs::write(dir.join("task/executor-result.json"), payload)
                     .expect("write evidence");
                 std::fs::File::open(&dir)
                     .expect("open evidence directory")
@@ -5696,9 +5706,13 @@ mod tests {
                     if apply { 2 } else { 0 },
                     "{category:#}"
                 );
-                // The resource lifecycle report carries counts, not the full index.
+                let expected_bytes = if apply { 2 * payload.len() as u64 } else { 0 };
+                assert_eq!(category["reclaimed_bytes"], expected_bytes);
+                assert_eq!(result.output["reclaimed_bytes"], expected_bytes);
+                // The resource lifecycle report carries a summary, not the full index.
                 let lifecycle = &category["output"]["resource_lifecycle"];
                 assert_eq!(lifecycle["resource_count"], 4);
+                assert_eq!(lifecycle["reclaimed_bytes"], expected_bytes);
                 assert!(!lifecycle
                     .as_object()
                     .expect("resource lifecycle")
@@ -5794,7 +5808,9 @@ mod tests {
             let store = homeboy::core::observation::ObservationStore::open_initialized().unwrap();
             for _ in 0..2 {
                 let run = store
-                    .start_run(homeboy::core::observation::NewRunRecord::builder("fixture").build())
+                    .start_run(
+                        homeboy::core::observation::NewRunRecordBuilder::new("fixture").build(),
+                    )
                     .unwrap();
                 store
                     .finish_run(&run.id, homeboy::core::observation::RunStatus::Fail, None)
@@ -6584,7 +6600,7 @@ mod tests {
             (CleanupCategoryArg::RunnerBinaryCaches, true),
             (CleanupCategoryArg::LeakedTestHomes, true),
             (CleanupCategoryArg::ReleaseArtifacts, true),
-            (CleanupCategoryArg::CookBaselines, false),
+            (CleanupCategoryArg::CookBaselines, true),
             (CleanupCategoryArg::RunnerDownloads, false),
             (CleanupCategoryArg::TaskWorktrees, false),
             (CleanupCategoryArg::SharedCargoTargets, false),
@@ -7391,7 +7407,9 @@ mod tests {
                 homeboy::core::observation::ObservationStore::open_initialized().expect("store");
             for _ in 0..30 {
                 let run = store
-                    .start_run(homeboy::core::observation::NewRunRecord::builder("bench").build())
+                    .start_run(
+                        homeboy::core::observation::NewRunRecordBuilder::new("bench").build(),
+                    )
                     .expect("start");
                 store
                     .finish_run(&run.id, homeboy::core::observation::RunStatus::Pass, None)

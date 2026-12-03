@@ -39,16 +39,24 @@ pub fn validate_graph(component: &Component) -> Result<()> {
 /// of them, so including them would split one package across several keys.
 /// Environment overrides are build inputs; source lifetime is execution
 /// metadata and stays out of the key.
-fn build_inputs(component: &Component) -> serde_json::Value {
+fn build_inputs(component: &Component) -> Result<serde_json::Value> {
+    // Deploy planning can make an extension's artifact pattern explicit and
+    // absolute, while an exact-ref checkout can discover it from the extension
+    // again. Hash the effective layout relative to the component in both cases.
+    let artifact = component::resolve_artifact(component)?;
+    let artifact = artifact.map(|pattern| Path::new(&component.local_path).join(pattern));
+    let layout = artifact
+        .as_deref()
+        .map(|path| path.strip_prefix(&component.local_path).unwrap_or(path));
     let env: BTreeMap<&String, &String> = component
         .env
         .iter()
         .filter(|(name, _)| name.as_str() != "HOMEBOY_BUILD_SOURCE_DISPOSABLE")
         .collect();
-    serde_json::json!({
+    Ok(serde_json::json!({
         "env": env,
         "id": component.id,
-        "build_artifact": component.build_artifact,
+        "build_artifact": layout,
         "build_command": component.build_command,
         "extensions": component.extensions,
         "capability_extensions": component.capability_extensions,
@@ -56,7 +64,7 @@ fn build_inputs(component: &Component) -> serde_json::Value {
         "package_artifacts": component.package_artifacts,
         "scripts": component.scripts,
         "version_targets": component.version_targets,
-    })
+    }))
 }
 
 pub fn content_key(component: &Component) -> Option<String> {
@@ -80,10 +88,10 @@ fn key(component: &Component, trail: &mut Vec<PathBuf>) -> Option<String> {
     if index.is_empty() {
         return None;
     }
-    let mut hash = homeboy_engine_primitives::content_hash::sha256_hasher();
+    let mut hash = homeboy_engine_primitives::content_hash::Sha256::default();
     hash.update(b"homeboy-package-v2\0");
     hash.update(index);
-    hash.update(serde_json::to_vec(&build_inputs(component)).ok()?);
+    hash.update(serde_json::to_vec(&build_inputs(component).ok()?).ok()?);
     let resolved = resolve_build_command(component).ok()?;
     trail.push(root.clone());
     let mut ids: Vec<_> = component.extensions.as_ref()?.keys().collect();
@@ -257,5 +265,38 @@ pub fn store(component: &Component, key: &str) {
     };
     if stored {
         let _ = fs::rename(temp.path(), root.join(key));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_inputs_hash_artifact_layout_not_checkout_path() {
+        let root = tempfile::tempdir().unwrap();
+        let mut component = Component {
+            local_path: root.path().join("component").to_string_lossy().into_owned(),
+            build_artifact: Some("build/package.zip".into()),
+            ..Component::default()
+        };
+        let original = build_inputs(&component).unwrap();
+        let relocated = root.path().join("snapshot");
+        component.local_path = relocated.to_string_lossy().into_owned();
+        component.build_artifact = Some(
+            relocated
+                .join("build/package.zip")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        assert_eq!(original, build_inputs(&component).unwrap());
+
+        for other in [
+            root.path().join("build/package.zip"),
+            "dist/package.zip".into(),
+        ] {
+            component.build_artifact = Some(other.to_string_lossy().into_owned());
+            assert_ne!(original, build_inputs(&component).unwrap());
+        }
     }
 }

@@ -605,7 +605,7 @@ fn daemon_exec_injects_extension_env_and_redacts_provider_secret() {
         r#"{"id":"fixture","name":"Fixture","version":"1.2.3","env_provider":{"script":"env.sh","secret_env":["FIXTURE_SECRET"]}}"#,
     )
     .expect("manifest");
-    homeboy_test_support::write_executable(extension.path().join("env.sh"), "#!/bin/sh\ntest -n \"$HOMEBOY_ENV_PROVIDER_COMMAND_PAYLOAD\" || exit 23\nprintf '%s\\n' '{\"FIXTURE_RUNTIME\":\"runner-local\",\"HOMEBOY_ACTIVE_RUN_ID\":\"provider-active\",\"HOMEBOY_RUN_ID\":\"provider-homeboy\",\"HOMEBOY_BENCH_RUN_ID\":\"provider-bench\",\"WORKFLOW_BENCH_RUN_ID\":\"provider-workflow\"}'\n", 0o755)
+    homeboy_test_support::write_executable(extension.path().join("env.sh"), "#!/bin/sh\ntest -n \"$HOMEBOY_ENV_PROVIDER_COMMAND_PAYLOAD\" || exit 23\nprintf '%s\\n' '{\"FIXTURE_RUNTIME\":\"runner-local\",\"HOMEBOY_ACTIVE_RUN_ID\":\"provider-active\",\"HOMEBOY_RUN_ID\":\"provider-homeboy\",\"WORKFLOW_BENCH_RUN_ID\":\"provider-workflow\"}'\n", 0o755)
     .expect("provider");
 
     homeboy_core::extension::lifecycle::install(
@@ -618,7 +618,7 @@ fn daemon_exec_injects_extension_env_and_redacts_provider_secret() {
         serde_json::json!({
             "runner_id": "lab-local",
             "cwd": std::env::current_dir().expect("cwd"),
-            "command": ["sh", "-c", "test \"$FIXTURE_RUNTIME\" = runner-local && test -n \"$FIXTURE_SECRET\" && printf '%s|%s|%s|%s|%s' \"$FIXTURE_SECRET\" \"$HOMEBOY_ACTIVE_RUN_ID\" \"$HOMEBOY_RUN_ID\" \"$HOMEBOY_BENCH_RUN_ID\" \"${WORKFLOW_BENCH_RUN_ID-unset}\""],
+            "command": ["sh", "-c", "test \"$FIXTURE_RUNTIME\" = runner-local && test -n \"$FIXTURE_SECRET\" && printf '%s|%s|%s|%s' \"$FIXTURE_SECRET\" \"$HOMEBOY_ACTIVE_RUN_ID\" \"$HOMEBOY_RUN_ID\" \"${WORKFLOW_BENCH_RUN_ID-unset}\""],
             "extension_env_providers": ["fixture"]
         }),
         "daemon-explicit-run",
@@ -662,7 +662,7 @@ fn daemon_exec_injects_extension_env_and_redacts_provider_secret() {
     assert!(!result.to_string().contains("runner-secret"));
     assert_eq!(
         result["stdout"],
-        "[REDACTED]|daemon-explicit-run|daemon-explicit-run|daemon-explicit-run|unset"
+        "[REDACTED]|daemon-explicit-run|daemon-explicit-run|unset"
     );
     let hints = result["diagnostic_hints"]
         .as_array()
@@ -675,7 +675,6 @@ fn daemon_exec_injects_extension_env_and_redacts_provider_secret() {
     for name in [
         "HOMEBOY_ACTIVE_RUN_ID",
         "HOMEBOY_RUN_ID",
-        "HOMEBOY_BENCH_RUN_ID",
         "WORKFLOW_BENCH_RUN_ID",
     ] {
         assert!(hint.contains(name), "{hint}");

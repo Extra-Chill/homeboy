@@ -99,6 +99,47 @@ fn unresolved_component_lint_base_is_unavailable_without_verdict() {
     );
     assert!(report.failure_evidence.is_none());
     assert_eq!(report.exit_code, 0);
+    let summary = HomeboyGateResult::from(report).summary;
+    assert!(
+        summary.contains(
+            "Lab gate did not execute: [validation.invalid_argument] gate.base: recorded Cook base 0000000000000000000000000000000000000000 is unavailable"
+        ),
+        "{summary}"
+    );
+}
+
+/// A lint base the shell computes at runtime is not a revision Homeboy can
+/// pre-resolve from the program text; the gate runs and resolves it (#20111).
+#[test]
+fn shell_expanded_component_lint_base_executes_the_gate() {
+    for command in [
+        "B=$(git merge-base origin/main HEAD); HOMEBOY_LINT_BASE=$B homeboy review lint x",
+        "HOMEBOY_LINT_BASE=`git merge-base origin/main HEAD` homeboy review lint x",
+    ] {
+        assert_eq!(
+            super::super::component_lint_base(command),
+            None,
+            "{command}"
+        );
+    }
+    assert_eq!(
+        super::super::component_lint_base("HOMEBOY_LINT_BASE=abc123 homeboy review lint x"),
+        Some("abc123")
+    );
+    let workspace = tempfile::tempdir().unwrap();
+    let report = super::super::run_gate_command_with_timeout(
+        workspace.path(),
+        1,
+        "B=unresolved; HOMEBOY_LINT_BASE=$B true",
+        super::super::AgentTaskGateVisibility::Visible,
+        super::super::AgentTaskGateRevealPolicy::FullEvidence,
+        workspace.path(),
+        std::time::Duration::from_secs(10),
+        &super::super::AgentTaskGateEnvironmentPolicy::default(),
+        &[],
+    )
+    .unwrap();
+    assert_eq!(report.status, super::super::AgentTaskGateStatus::Succeeded);
 }
 
 /// A bash-only gate program under dash dies on line 1 with exit 2 on the
@@ -172,6 +213,62 @@ fn homeboy_setup_errors_are_not_candidate_failures() {
             AgentTaskGateFailureClassification::CandidateCode
         );
     }
+}
+
+/// #20251: a lint runner that failed on infrastructure (PHPStan's `No files
+/// found to analyse.` exits 1) is rendered by `homeboy review lint` with the
+/// documented infrastructure exit code, so the gate classifies it as the
+/// environment and never as a candidate rejection.
+#[test]
+fn lint_infrastructure_failure_envelope_is_an_environment_gate_failure() {
+    use homeboy_core::extension::lint::{report, LintRunWorkflowResult};
+    use homeboy_core::finding::FindingProducerSummary;
+    let (output, exit_code) = report::from_main_workflow(LintRunWorkflowResult {
+        status: "error".to_string(),
+        component: "fixture".to_string(),
+        exit_code: 1,
+        harness_error: false,
+        infrastructure_failure: true,
+        autofix: None,
+        hints: None,
+        baseline_comparison: None,
+        baseline_provenance: None,
+        formatting_findings: None,
+        findings: Some(Vec::new()),
+        producer_summaries: vec![FindingProducerSummary::new(
+            "homeboy-extension-runner",
+            "error",
+        )],
+        summary: None,
+        self_check_capture: None,
+        cargo_target: None,
+        extension_phase_timings: Vec::new(),
+    });
+    assert_eq!(
+        exit_code,
+        homeboy_extension_contract::PHASE_INFRASTRUCTURE_EXIT_CODE
+    );
+    let stdout = serde_json::json!({ "success": false, "data": output }).to_string();
+    let evidence = gate_failure_evidence(
+        "homeboy review lint fixture --changed-since origin/main",
+        exit_code,
+        &stdout,
+        "",
+        None,
+    );
+    assert_eq!(
+        evidence.classification,
+        AgentTaskGateFailureClassification::Environment,
+        "{}",
+        evidence.summary
+    );
+    assert!(
+        evidence
+            .summary
+            .contains("lint runner infrastructure failure"),
+        "{}",
+        evidence.summary
+    );
 }
 
 /// A Homeboy gate that fails its own capability preflight never checked
@@ -1487,7 +1584,9 @@ fn cook_cargo_gates_skip_fmt_and_reuse_check_without_seeding() {
             let observations =
                 homeboy_core::observation::ObservationStore::open_initialized().unwrap();
             let run = observations
-                .start_run(homeboy_core::observation::NewRunRecord::builder("agent-task").build())
+                .start_run(
+                    homeboy_core::observation::NewRunRecordBuilder::new("agent-task").build(),
+                )
                 .unwrap();
             let _scope = homeboy_core::observation::phase_context::for_run(&observations, &run.id);
             let mut policy = AgentTaskGateEnvironmentPolicy::default();

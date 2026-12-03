@@ -2,7 +2,7 @@
 //! execution (#14730).
 //!
 //! [`crate::refresh_lab_runner_readiness_for_admission`] is a pure
-//! observation: it is the answer many read-only callers (`homeboy status`,
+//! observation: it is the answer many read-only callers (`homeboy project status`,
 //! `runner status`, diagnostics) depend on being safe to call from any
 //! context, including one that must never open a tunnel as a side effect of
 //! merely asking a question (`connection::status_until` documents this split
