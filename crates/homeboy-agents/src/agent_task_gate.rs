@@ -584,6 +584,24 @@ impl VerifyGateOptions {
         }
     }
 
+    /// Resolve explicit Homeboy command overrides before persisting a new gate policy.
+    pub fn select_extension_inputs(&mut self) -> Result<()> {
+        select_command_extension_inputs(self)
+    }
+
+    /// Check the same source closure the gate would materialize, without copying it.
+    pub fn validate_extension_inputs(&self) -> Result<()> {
+        let policy = &self.gate_environment;
+        if policy.extension_inputs.is_empty() {
+            return Ok(());
+        }
+        if !policy.isolate_home {
+            return Err(extension_inputs_require_isolated_home());
+        }
+        inspect_extension_inputs(Path::new("gate-home"), &policy.extension_inputs)?;
+        Ok(())
+    }
+
     /// The repository directories these gates operate in, for scoping a
     /// materialized workspace's dependency installs to what the gates need.
     /// `None` (keep every install) without declared command gates, with a

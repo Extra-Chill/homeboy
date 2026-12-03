@@ -64,6 +64,11 @@ pub(crate) fn prepare_cook_request(
     // gate requirement.
     validate_cook_request(args, provenance, PrTitlePolicy::for_component(component))?;
     apply_component_default_verify_gates(args, component)?;
+    // Queued Lab admission also prepares here, before it persists a replay.
+    let mut gates: homeboy::agents::agent_task_gate::VerifyGateOptions = args.gates.clone().into();
+    args.repro.apply_to(&mut gates);
+    gates.select_extension_inputs()?;
+    args.gates.gate_extension_inputs = gates.gate_environment.extension_inputs;
     repository
 }
 

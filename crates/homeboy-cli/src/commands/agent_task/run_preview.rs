@@ -49,6 +49,10 @@ pub(crate) fn preview_cook(
             let provision = provision_cook_destination(&args, repository.as_ref(), true)?;
             Ok::<_, homeboy::core::Error>((args, provision))
         })?;
+    let mut gates = cook_requested_gates(&args);
+    gates.select_extension_inputs()?;
+    gates.validate_extension_inputs()?;
+    args.gates.gate_extension_inputs = gates.gate_environment.extension_inputs;
     project_preview_dirty_admission(&mut provision);
     let capacity_path = provision.get("path").and_then(Value::as_str).or_else(|| {
         args.repository_identity
@@ -267,8 +271,7 @@ pub(super) fn preflight_cook_gates(args: &AgentTaskCookArgs) -> homeboy::core::R
 fn cook_preflight_gates(
     args: &AgentTaskCookArgs,
 ) -> homeboy::core::Result<(homeboy::agents::agent_task_gate::VerifyGateOptions, PathBuf)> {
-    let mut gates: homeboy::agents::agent_task_gate::VerifyGateOptions = args.gates.clone().into();
-    args.self_review.apply_to(&mut gates);
+    let mut gates = cook_requested_gates(args);
     let workspace = cook_gate_preflight_workspace(args)?;
     gates.gate_environment.component_cwd = args
         .repository_identity
@@ -280,6 +283,15 @@ fn cook_preflight_gates(
             args.repository_identity.as_ref(),
         );
     Ok((gates, workspace))
+}
+
+fn cook_requested_gates(
+    args: &AgentTaskCookArgs,
+) -> homeboy::agents::agent_task_gate::VerifyGateOptions {
+    let mut gates = args.gates.clone().into();
+    args.repro.apply_to(&mut gates);
+    args.self_review.apply_to(&mut gates);
+    gates
 }
 
 /// Preview defers gate preflight to submission, except the reviewer: one
@@ -343,6 +355,7 @@ pub(super) fn preflight_resolved_cook_gates(
                 .or(gates.gate_environment.lab_runner.clone());
         }
     }
+    gates.select_extension_inputs()?;
     gates.preflight(workspace)
 }
 
@@ -587,6 +600,7 @@ pub(super) fn cook_preview_resolved_request(args: &AgentTaskCookArgs, placement:
         "gates": {
             "public": args.gates.verify.len(),
             "private": args.gates.private_verify.len(),
+            "extension_inputs": args.gates.gate_extension_inputs,
             "toolchain_check": "The gate toolchain check runs when the Cook is submitted",
             // The effective per-gate limits a Lab runner enforces (#15792).
             // On Lab, dependency setup and the gate command share this one
