@@ -599,6 +599,7 @@ pub(super) fn cook_preview_resolved_request(args: &AgentTaskCookArgs, placement:
         "provider": null,
         "gates": {
             "public": args.gates.verify.len(),
+            "inferred_tests": args.gates.inferred_test_gates,
             "private": args.gates.private_verify.len(),
             "extension_inputs": args.gates.gate_extension_inputs,
             "toolchain_check": "The gate toolchain check runs when the Cook is submitted",

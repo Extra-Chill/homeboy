@@ -356,9 +356,9 @@ pub(crate) const PROVIDER_EVIDENCE_DECLARATION: &str = "JSON object with require
 #[derive(Args, Debug, Clone, PartialEq)]
 pub struct VerifyGateArgs {
     /// Deterministic verification command that must pass before the cook
-    /// promotes its work (e.g. `--verify "cargo fmt --check"`). Required unless
-    /// `--private-verify` is given — a cook that cannot verify its work cannot
-    /// promote it. Runs from the repo root. Repeat to require multiple gates;
+    /// promotes its work (e.g. `--verify "cargo fmt --check"`). When omitted,
+    /// Cook can infer a test gate from a test-capable extension. Runs from
+    /// the repo root. Repeat to require multiple gates;
     /// every one must pass. Its output is included in the review evidence.
     #[arg(long = "verify", value_name = "COMMAND")]
     pub verify: Vec<String>,
@@ -404,6 +404,8 @@ pub struct VerifyGateArgs {
     /// private entries retain no source path.
     #[arg(long = "gate-input-source", value_name = "JSON", value_parser = parse_gate_input_source)]
     pub input_sources: Vec<AgentTaskGateInputSource>,
+    #[arg(skip)]
+    pub(crate) inferred_test_gates: Vec<serde_json::Value>,
     /// How much of a `--private-verify` gate's output to reveal: `summary-only`
     /// (default) shows just pass/fail; other policies expose more detail.
     #[arg(
@@ -464,12 +466,13 @@ pub struct VerifyGateArgs {
     /// candidate that fails the component's own CI lint cannot open a PR.
     #[arg(long = "no-component-lint-gate")]
     pub no_component_lint_gate: bool,
-    /// Do not add the changed-component test gate. By default, in a checkout
+    /// Do not infer extension test gates or add the changed-component test gate.
+    /// In a checkout
     /// with several registered components, Cook runs
     /// `homeboy review test <component> --path <repository-relative-component>`
     /// for each component that declares test support and changed since the
     /// Cook base, unless a caller gate already runs that component's
-    /// `review test`. Single-component checkouts are unaffected.
+    /// `review test`. The changed-component gate is not added to single-component checkouts.
     #[arg(long = "no-component-test-gate")]
     pub no_component_test_gate: bool,
     /// Environment for gate commands: `inherit` (default) extends the current
@@ -841,6 +844,12 @@ impl From<VerifyGateArgs> for VerifyGateOptions {
     fn from(args: VerifyGateArgs) -> Self {
         let gate_timeout_seconds = args.effective_gate_timeout_seconds();
         let gate_no_progress_timeout_seconds = args.effective_gate_no_progress_timeout_seconds();
+        let named_extensions = homeboy::agents::agent_task_gate::gate_test_extension_ids(
+            args.verify
+                .iter()
+                .chain(&args.private_verify)
+                .map(String::as_str),
+        );
         Self {
             verify: args.verify,
             verify_ci: args.verify_ci,
@@ -897,7 +906,7 @@ impl From<VerifyGateArgs> for VerifyGateOptions {
                 component_cwd: None,
                 extension_inputs: args.gate_extension_inputs,
                 extension_sources: Vec::new(),
-                named_extensions: Vec::new(),
+                named_extensions,
                 data_inputs: args.gate_inputs,
             },
             gate_toolchains: args

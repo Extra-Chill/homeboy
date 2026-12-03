@@ -58,10 +58,10 @@ pub(crate) fn prepare_cook_request(
         .ok()
         .and_then(|repo| repo.as_ref())
         .map(|repo| &repo.component);
-    // Admission judges the operator's request, exactly as the CLI entry check
-    // does, so preview and the real run share one verdict (#19773). Component
-    // default gates are added afterwards and never satisfy the publication
-    // gate requirement.
+    if let Ok(Some(repo)) = &repository {
+        super::run_test_gate::apply_extension_test_gate(args, repo);
+    }
+    // Configured shell defaults still do not satisfy publication admission (#19773).
     validate_cook_request(args, provenance, PrTitlePolicy::for_component(component))?;
     apply_component_default_verify_gates(args, component)?;
     // Queued Lab admission also prepares here, before it persists a replay.
@@ -124,7 +124,25 @@ pub(crate) fn validate_cook_request_with_provenance(
     args: &AgentTaskCookArgs,
     provenance: Option<&crate::cli_surface::CommandArgumentProvenance>,
 ) -> homeboy::core::Result<()> {
-    validate_cook_request(args, provenance, cook_title_policy(args))
+    validate_cook_routing_request(&mut args.clone(), provenance)
+}
+
+/// Resolve a test gate before resource policy decides where the attempt runs.
+pub(crate) fn validate_cook_routing_request(
+    args: &mut AgentTaskCookArgs,
+    provenance: Option<&crate::cli_surface::CommandArgumentProvenance>,
+) -> homeboy::core::Result<()> {
+    validate_cook_source_authority(args, provenance)?;
+    default_cook_prompt_from_task_url(args);
+    let title_policy = cook_title_policy(args);
+    if super::run_test_gate::needs_extension_test_gate(args) {
+        // This early check must not rewrite the repository selector or discard
+        // the execution path's own repository diagnostics.
+        if let Ok(Some(repo)) = resolve_cook_repository(&mut args.clone()) {
+            super::run_test_gate::apply_extension_test_gate(args, &repo);
+        }
+    }
+    validate_cook_request(args, provenance, title_policy)
 }
 
 fn validate_cook_request(
@@ -310,7 +328,8 @@ pub(crate) fn run_cook(
         progress,
         provenance,
     } = context;
-    let retained_gate_contract = args.gates.has_retained_contract();
+    let retained_gate_contract =
+        args.gates.has_retained_contract() && args.gates.inferred_test_gates.is_empty();
     snapshot_cook_prompt(&mut args)?;
     let repository = prepare_cook_request(&mut args, provenance)?;
     admit_task_cook_slice(&mut args)?;
