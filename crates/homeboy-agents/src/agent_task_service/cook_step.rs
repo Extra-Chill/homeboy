@@ -386,6 +386,14 @@ pub(super) fn workflow_cook_progress(cook_id: &str) -> Option<Value> {
 
 fn observe_launch_exit(cook_id: &str, exit: &StepTerminalDelivery) -> Result<()> {
     let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
+    // A workflow `cook` step's child writes its own Cook record. A child that
+    // exited without one was refused at admission: nothing exists to
+    // reconcile, and no later writer will create it. A detached launch's
+    // parent is recorded before its step is submitted, so its absence stays
+    // a retryable lifecycle failure.
+    if !exit.key.starts_with(COOK_LAUNCH_STEP_KEY_PREFIX) && !store.record_exists(cook_id)? {
+        return Ok(());
+    }
     let parent = store.read_record(cook_id)?;
     if exit.cancelled {
         // A workflow `cook` step derives its Cook ID from its own step key, so
