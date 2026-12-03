@@ -6639,7 +6639,7 @@ fn run_plan_record_run_id_persists_running_status_before_executor_runs() {
         assert_eq!(
             observed
                 .run_owner(homeboy::agents::agent_task_lifecycle::RunOwnerRole::Runner)
-                .map(|owner| owner.process.pid),
+                .and_then(|owner| owner.pid()),
             Some(std::process::id())
         );
         assert!(observed.totals.is_none());
@@ -8269,6 +8269,109 @@ fn diagnose_names_an_accepted_inherited_gate_failure_and_its_output() {
             diagnosis["dependency_hydration_steps"][0]["provider"],
             "pnpm"
         );
+    });
+}
+
+#[test]
+fn npm_dependency_setup_artifact_explains_diagnose_and_status() {
+    let cause = "Playwright does not support firefox on ubuntu26.04-x64";
+    assert_dependency_setup_artifact(
+        json!({
+            "provider_id": "npm", "command": ["npm", "ci"], "exit_code": 1,
+            "stdout": "progress\n".repeat(9000),
+            "stderr": format!("npm error code 1\nnpm error path /workspace/node_modules/playwright\nnpm error command failed\nnpm error {cause}\n{}final npm log hint\n", "stack frame\n".repeat(10))
+        }),
+        "npm ci",
+        "playwright",
+        &["playwright"],
+        &format!("npm error {cause}"),
+        "final npm log hint",
+    );
+}
+
+#[test]
+fn yarn_dependency_setup_artifact_explains_diagnose_and_status() {
+    // Reconstructed from the BET-125 diagnostic excerpts for run lab-gate-4e45240e.
+    assert_dependency_setup_artifact(
+        json!({
+            "provider_id": "yarn", "command": ["yarn", "install", "--frozen-lockfile"], "exit_code": 1,
+            "stdout": include_str!("../fixtures/yarn-berry-build-failure.txt"),
+            "stderr": "! Corepack is about to download https://repo.yarnpkg.com/4.18.1/packages/yarnpkg-cli/bin/yarn.js\n",
+        }),
+        "yarn install --frozen-lockfile",
+        "@playwright/browser-chromium",
+        &[
+            "@playwright/browser-chromium",
+            "@playwright/browser-firefox",
+        ],
+        "Error: ERROR: Playwright does not support chromium on ubuntu26.04-x64",
+        "@playwright/browser-chromium@npm:1.57.0 couldn't be built successfully",
+    );
+}
+
+fn assert_dependency_setup_artifact(
+    outcome: Value,
+    command: &str,
+    package: &str,
+    packages: &[&str],
+    error_line: &str,
+    tail_hint: &str,
+) {
+    with_temp_home(|| {
+        let run_id = "run-playwright-setup-failure";
+        agent_task_lifecycle::submit_plan(&test_plan(), Some(run_id)).unwrap();
+        let store = homeboy::core::observation::ObservationStore::open_initialized().unwrap();
+        let lab = store
+            .start_run(homeboy::core::observation::NewRunRecordBuilder::new("runner-exec").build())
+            .unwrap();
+        let fixture = tempfile::NamedTempFile::new().unwrap();
+        let diagnostic = json!({"code": "dependency_step_failed", "details": {
+            "stage": "dependency_setup", "cause": {"outcome": outcome}
+        }});
+        std::fs::write(fixture.path(), diagnostic.to_string()).unwrap();
+        let artifact = store
+            .record_artifact(&lab.id, "lab-gate-diagnostic", fixture.path())
+            .unwrap();
+        let reference = homeboy::core::artifact_ref::artifact_uri(&lab.id, &artifact.id);
+        agent_task_lifecycle::record_promotion(run_id, json!({
+            "schema": "homeboy/agent-task-promotion-report/v1", "status": "gate_failed",
+            "deterministic_gates": [{"id": "gate-1", "status": "unavailable",
+                "lab_receipt": {"error_code": "dependency_step_failed", "stage": "dependency_setup", "artifact_ref": reference}}]
+        })).unwrap();
+        let (diagnosis, _) = diagnose(DiagnoseArgs {
+            run_id: run_id.into(),
+            full: false,
+        })
+        .unwrap();
+        let (value, _) = status(StatusArgs {
+            run_id: run_id.into(),
+            ..Default::default()
+        })
+        .unwrap();
+        for output in [&diagnosis, &value] {
+            let setup = &output["failure"]["dependency_setup"];
+            assert_eq!(setup["adapter"], outcome["provider_id"], "{output}");
+            assert_eq!(setup["command"], command);
+            assert_eq!(setup["exit_code"], 1);
+            assert_eq!(setup["package"], package);
+            assert_eq!(setup["packages"], json!(packages));
+            assert_eq!(setup["error_line"], error_line);
+            let tail = setup["stderr_tail"].as_str().unwrap();
+            assert_eq!(tail.lines().count(), 5);
+            assert!(tail.contains(tail_hint), "{tail}");
+            assert!(!tail.contains("Corepack"), "{tail}");
+            assert!(!tail.contains("browser-firefox"), "{tail}");
+        }
+        let human = crate::commands::agent_task_summary::render_agent_task_summary(
+            crate::commands::agent_task_summary::AgentTaskSummaryKind::Status,
+            &value,
+        )
+        .unwrap();
+        for rendered in [diagnosis["summary"].as_str().unwrap(), &human] {
+            assert!(rendered.contains(error_line), "{rendered}");
+            assert!(rendered.contains(tail_hint), "{rendered}");
+            assert!(rendered.contains(&packages.join(", ")), "{rendered}");
+        }
     });
 }
 

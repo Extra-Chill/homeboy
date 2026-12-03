@@ -186,6 +186,15 @@ pub fn fence_cook_mission_in_store(
     cook_id: &str,
     reason: Option<&str>,
 ) -> Result<bool> {
+    fence_cook_mission_as_in_store(lifecycle_store, cook_id, "controller", reason)
+}
+
+pub(crate) fn fence_cook_mission_as_in_store(
+    lifecycle_store: &AgentTaskLifecycleStore,
+    cook_id: &str,
+    actor: &str,
+    reason: Option<&str>,
+) -> Result<bool> {
     let cook_id = sanitize_run_id(cook_id);
     let fenced = lifecycle_store.with_store_lock(|| {
         let mut fenced = false;
@@ -195,6 +204,7 @@ pub fn fence_cook_mission_in_store(
             }
             index.cancellation_fence = Some(json!({
                 "state": "cancelled",
+                "actor": actor,
                 "cancelled_at": now_timestamp(),
                 "reason": reason.unwrap_or("cancel requested"),
             }));
@@ -231,7 +241,7 @@ pub(crate) fn request_cook_continuation_cancel(
     run_id: &str,
 ) -> Result<bool> {
     let mut accepted = false;
-    store.advance_cook_continuation(run_id, |_, continuation| {
+    store.advance_cook_continuation(run_id, |_, continuation, _| {
         let Some(work) = continuation.work.as_mut() else {
             return false;
         };
@@ -308,7 +318,7 @@ pub fn cook_cancellation_fence(
 /// the candidate's own attempt retires it; a mission cancel never does.
 fn retire_candidate_in_store(store: &AgentTaskLifecycleStore, run_id: &str) -> Result<bool> {
     Ok(store
-        .mutate_record_locked_without_terminal_projection(run_id, |record| {
+        .mutate_record(run_id, |record| {
             if record.state() != RunExecutionState::CandidateRecoverable {
                 return false;
             }
@@ -620,7 +630,7 @@ fn cancel_resolved_run_in_store(
                 None,
             ));
         }
-        match super::run_owner::process_observation(&child.observed_owner()) {
+        match child.observation() {
             homeboy_core::process::ProcessIdentityState::Live => {
                 let termination = homeboy_core::process::terminate_process_tree(
                     pid,
@@ -999,7 +1009,7 @@ fn cancel_resolved_run_in_store(
                     metadata.insert(
                         "live_cancellation".to_string(),
                         json!({
-                            "owner_pid": termination.owner_pid,
+                            (crate::agent_task_lifecycle::run_owner::OWNER_PID_DETAIL): termination.owner_pid,
                             "descendant_pids": termination.descendant_pids,
                             "signalled_pids": termination.signalled_pids,
                             "signal": termination.signal,
@@ -1026,7 +1036,7 @@ fn cancel_resolved_run_in_store(
                         "live_cancellation_unsupported".to_string(),
                         json!({
                             "reason": unsupported.reason,
-                            "owner_pid": unsupported.owner_pid,
+                            (crate::agent_task_lifecycle::run_owner::OWNER_PID_DETAIL): unsupported.owner_pid,
                             "runner_id": unsupported.runner_id,
                             "runner_job_id": unsupported.runner_job_id,
                             "recovery_commands": unsupported.recovery_commands,
@@ -1883,11 +1893,12 @@ mod tests {
                 Some(attempt_id),
             )
             .expect("persist attempt");
-            store::mutate_record(attempt_id, |record| {
-                set_run_state(record, RunExecutionState::Succeeded);
-                true
-            })
-            .expect("terminalize attempt before index publication");
+            test_lifecycle_store()
+                .mutate_record(attempt_id, |record| {
+                    set_run_state(record, RunExecutionState::Succeeded);
+                    true
+                })
+                .expect("terminalize attempt before index publication");
 
             install_after_initial_cancellation_for_test(move || {
                 record_cook_attempt_in_store(&test_lifecycle_store(), cook_id, 1, attempt_id)
@@ -1919,11 +1930,12 @@ mod tests {
                     .expect("index attempt");
                 let attempt_id_for_hook = attempt_id.clone();
                 install_before_resolved_cancellation_for_test(move || {
-                    store::mutate_record(&attempt_id_for_hook, |record| {
-                        set_run_state(record, RunExecutionState::Succeeded);
-                        true
-                    })
-                    .expect("attempt finishes after alias resolve");
+                    test_lifecycle_store()
+                        .mutate_record(&attempt_id_for_hook, |record| {
+                            set_run_state(record, RunExecutionState::Succeeded);
+                            true
+                        })
+                        .expect("attempt finishes after alias resolve");
                 });
                 if persistence_error {
                     install_resolved_cancel_error_for_test(Error::internal_unexpected(
@@ -1968,11 +1980,12 @@ mod tests {
                     Some(&attempt_id),
                 )
                 .expect("persist attempt");
-                store::mutate_record(&attempt_id, |record| {
-                    set_run_state(record, terminal_state.clone());
-                    true
-                })
-                .expect("terminalize reserved child");
+                test_lifecycle_store()
+                    .mutate_record(&attempt_id, |record| {
+                        set_run_state(record, terminal_state.clone());
+                        true
+                    })
+                    .expect("terminalize reserved child");
                 record_cook_attempt_in_store(&test_lifecycle_store(), &cook_id, 1, &attempt_id)
                     .expect("publish terminal child as the Cook alias");
 
@@ -2021,17 +2034,20 @@ mod tests {
                 identity,
             )
             .expect("persist child identity");
-            store::mutate_record(cook_id, |record| {
-                record
-                    .detached_handoff_for_test()
-                    .child
-                    .as_mut()
-                    .unwrap()
-                    .start_identity =
-                    Some(homeboy_core::process::ProcessStartIdentity::Linux { starttime_ticks: 0 });
-                true
-            })
-            .expect("replace identity with a mismatched fixture");
+            test_lifecycle_store()
+                .mutate_record(cook_id, |record| {
+                    record
+                        .detached_handoff_for_test()
+                        .child
+                        .as_mut()
+                        .unwrap()
+                        .start_identity =
+                        Some(homeboy_core::process::ProcessStartIdentity::Linux {
+                            starttime_ticks: 0,
+                        });
+                    true
+                })
+                .expect("replace identity with a mismatched fixture");
 
             assert!(cancel_run(cook_id, None).is_err());
             assert_eq!(

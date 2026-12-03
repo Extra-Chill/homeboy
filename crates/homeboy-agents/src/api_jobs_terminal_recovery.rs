@@ -6,8 +6,7 @@
 //! the agent-task subsystem directly.
 
 use homeboy_core::api_jobs::agent_task_terminal_recovery::{
-    recovered_terminal_job, register_agent_task_terminal_recovery_provider,
-    AgentTaskTerminalRecoveryProvider,
+    register_agent_task_terminal_recovery_provider, AgentTaskTerminalRecoveryProvider,
 };
 use homeboy_core::api_jobs::{
     DaemonLinkedDurableRunState, JobArtifactMetadata, JobStatus, RecoveredTerminalJob,
@@ -63,7 +62,7 @@ impl AgentTaskTerminalRecoveryProvider for AgentTaskTerminalRecoveryProviderImpl
             "exit_code": result.exit_code,
             "aggregate": result.value,
         });
-        Some(recovered_terminal_job(
+        Some(RecoveredTerminalJob::new(
             status,
             terminal_result,
             run_id,

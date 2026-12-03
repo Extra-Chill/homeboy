@@ -4,6 +4,7 @@ use homeboy_core::extension::catalog::{discover_extensions, DiscoveredExtension}
 use homeboy_core::extension::lifecycle;
 use homeboy_core::extension::lifecycle::is_git_url;
 use homeboy_core::{build_identity, git};
+use homeboy_engine_primitives::text::short_sha;
 use semver::Version;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -3099,7 +3100,7 @@ fn synthetic_snapshot_provenance(source_path: &Path) -> Option<(String, bool)> {
         "false" => false,
         _ => return None,
     };
-    Some((source_head[..12].to_string(), dirty))
+    Some((short_sha(source_head).to_owned(), dirty))
 }
 
 // Match homeboy-product-identity's build-time snapshot provenance contract.

@@ -965,7 +965,7 @@ pub(super) fn compact_section_count(value: &Value) -> usize {
 pub(crate) fn compact_cook_report(value: Value, full: bool) -> Value {
     let summary = cook_report_run_id(&value)
         .as_deref()
-        .and_then(crate::commands::agent_task::cook_summary::of_run);
+        .and_then(homeboy::agents::agent_task_service::cook_summary_for_run);
     compact_cook_report_with_summary(value, full, summary)
 }
 

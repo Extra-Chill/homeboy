@@ -56,7 +56,10 @@ pub use artifact_index::{
 };
 pub use artifact_index::{RigRunArtifactRef, RigRunFailedStepRef};
 
-pub use component_resolution::{component_ref, resolve_component, resolve_component_path};
+pub use component_resolution::{
+    component_ref, expand_rig_extension_settings, resolve_component, resolve_component_path,
+    resolve_workload_component,
+};
 pub use install::{
     default_materialize_source_root, discover_rigs, install, install_with_local_source_copy,
     materialize_rig_resource, materialize_rig_resource_with_default_source_root,

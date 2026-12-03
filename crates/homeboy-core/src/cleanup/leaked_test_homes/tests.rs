@@ -5,9 +5,6 @@ use std::time::Duration;
 use super::*;
 
 /// A conclusively dead PID: spawn a child, reap it, and reuse its id.
-///
-/// Not PID 0 — `kill(0, 0)` addresses the caller's whole process group and
-/// therefore reports *alive*, which would make every test using it vacuous.
 fn dead_pid() -> u32 {
     let mut child = std::process::Command::new("true")
         .spawn()
@@ -15,7 +12,7 @@ fn dead_pid() -> u32 {
     let pid = child.id();
     child.wait().expect("reap short-lived child");
     assert!(
-        !crate::process::pid_is_running(pid),
+        !homeboy_engine_primitives::command::process_is_running(pid),
         "reaped child must read as dead"
     );
     pid
@@ -27,7 +24,7 @@ fn home(name: &str, owner_pid: Option<u32>, age_seconds: u64, size_bytes: u64) -
         size_bytes,
         age_seconds,
         owner_pid,
-        owner_alive: owner_pid.is_some_and(owner_is_alive),
+        owner_alive: owner_pid.is_some_and(homeboy_engine_primitives::command::process_is_running),
         verdict: LeakedTestHomeVerdict::OwnerAlive,
         reapable: false,
         removed: false,

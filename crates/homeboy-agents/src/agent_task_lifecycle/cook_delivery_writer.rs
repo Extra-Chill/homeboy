@@ -70,7 +70,10 @@ pub(crate) fn record_cook_delivery(
         }
         let prepared = Box::new(prepared);
         Some(if prepared.state() == current.state() {
-            AgentTaskTransition::Annotate { prepared }
+            AgentTaskTransition::Advance {
+                kind: AgentTaskAdvance::CookDelivery,
+                prepared,
+            }
         } else {
             AgentTaskTransition::CommitRecord { prepared }
         })

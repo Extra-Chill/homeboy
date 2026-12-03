@@ -26,6 +26,7 @@ use homeboy_core::notification_payload::{
 use homeboy_core::notification_route::{self, NotificationRoute};
 use homeboy_core::notify::{terminal_rejection_result, NotifyDelivery, NotifyEvent, NotifyOutcome};
 use homeboy_core::notify_outbox::{self, NotifyOnceMarker, NotifyOutboxDisposition};
+use homeboy_engine_primitives::text::short_sha;
 use serde_json::{json, Map, Value};
 
 use crate::agent_task_service::AgentTaskCookReport;
@@ -641,12 +642,7 @@ pub(crate) fn base_drift_fact(finalization: &Value) -> Option<String> {
     let behind_by = target["publication_base_behind_by"]
         .as_u64()
         .filter(|count| *count > 0)?;
-    let short = |key: &str| {
-        target[key]
-            .as_str()
-            .map(|sha| sha.chars().take(12).collect::<String>())
-            .unwrap_or_else(|| "unknown".to_string())
-    };
+    let short = |key: &str| target[key].as_str().map(short_sha).unwrap_or("unknown");
     let base = target["base"].as_str().unwrap_or("base");
     Some(format!(
         "base_behind_by: {behind_by} (gated {}, {base} tip {})",

@@ -1,0 +1,158 @@
+//! Repair the v32 payloads written before #19981 removed `Scheduled`.
+//! This is a data repair, not a schema upgrade or a lifecycle transition.
+
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::{json, Value};
+
+use super::metadata_payloads::{load_metadata_reference, REFERENCE};
+use super::{begin_control_plane_write, sqlite_error, ObservationStore};
+use crate::api_jobs::JobStatus;
+use crate::{Error, Result};
+
+// The schema version lives in schema_migrations. Reserve user_version for
+// within-schema data repairs, which must commit with their rewritten rows.
+const REPAIRED_VERSION: i64 = 1;
+const OPERATION: &str = "migrate legacy Cook continuation schedulers";
+
+pub(super) fn mark_repaired(connection: &Connection) -> Result<()> {
+    connection
+        .pragma_update(None, "user_version", REPAIRED_VERSION)
+        .map_err(sqlite_error(OPERATION))
+}
+
+pub(super) fn needs_repair(connection: &Connection) -> rusqlite::Result<bool> {
+    connection.pragma_query_value(None, "user_version", |row| {
+        Ok(row.get::<_, i64>(0)? < REPAIRED_VERSION)
+    })
+}
+
+impl ObservationStore {
+    pub(super) fn migrate_cook_schedulers(&self) -> Result<()> {
+        if !needs_repair(&self.connection).map_err(sqlite_error(OPERATION))?
+            || !super::schema::is_current_schema(&self.connection)?
+        {
+            return Ok(());
+        }
+        // Keep payloads published by the rewrite safe from the sweeper until
+        // the transaction that references them has committed.
+        let _payload_guard = self.metadata_payload_lock(false)?;
+        let tx = begin_control_plane_write(&self.connection, OPERATION)?;
+        if needs_repair(&tx).map_err(sqlite_error(OPERATION))? {
+            let mut candidates = tx.prepare(
+                "SELECT id, metadata_json FROM runs WHERE kind = 'agent-task' AND (
+                    json_extract(metadata_json, '$.agent_task_run.cook_continuation.scheduler.status') = 'scheduled'
+                    OR json_type(metadata_json, '$.metadata_payload') IS NOT NULL
+                    OR json_type(metadata_json, '$.agent_task_run.metadata_payload') IS NOT NULL
+                    OR json_type(metadata_json, '$.agent_task_run.cook_continuation.metadata_payload') IS NOT NULL
+                    OR json_type(metadata_json, '$.agent_task_run.cook_continuation.scheduler.metadata_payload') IS NOT NULL
+                )",
+            ).map_err(sqlite_error(OPERATION))?;
+            let mut rows = candidates.query([]).map_err(sqlite_error(OPERATION))?;
+            // Stage only the replacements. Updating runs while traversing its
+            // indexes could otherwise cause the cursor to skip or repeat rows.
+            let mut replacements = Vec::new();
+            while let Some(row) = rows.next().map_err(sqlite_error(OPERATION))? {
+                let id: String = row.get(0).map_err(sqlite_error(OPERATION))?;
+                let raw: String = row.get(1).map_err(sqlite_error(OPERATION))?;
+                let mut metadata = serde_json::from_str(&raw)
+                    .map_err(|error| Error::internal_json(error.to_string(), Some(id.clone())))?;
+                if repair_scheduler(self, &tx, &mut metadata)? {
+                    replacements.push((id, self.serialize_run_metadata(&metadata)?));
+                }
+            }
+            for (id, metadata) in replacements {
+                tx.execute(
+                    "UPDATE runs SET metadata_json = ?1 WHERE id = ?2",
+                    params![metadata, id],
+                )
+                .map_err(sqlite_error(OPERATION))?;
+            }
+            mark_repaired(&tx)?;
+        }
+        tx.commit().map_err(sqlite_error(OPERATION))
+    }
+}
+
+fn inline_reference(store: &ObservationStore, value: &mut Value) -> Result<()> {
+    if value.get(REFERENCE).is_some() {
+        if let Some(payload) = load_metadata_reference(value, &store.artifact_root()?)? {
+            *value = (*payload).clone();
+        }
+    }
+    Ok(())
+}
+
+fn repair_scheduler(
+    store: &ObservationStore,
+    connection: &Connection,
+    metadata: &mut Value,
+) -> Result<bool> {
+    inline_reference(store, metadata)?;
+    let Some(record) = metadata.get_mut("agent_task_run") else {
+        return Ok(false);
+    };
+    inline_reference(store, record)?;
+    let Some(continuation) = record.get_mut("cook_continuation") else {
+        return Ok(false);
+    };
+    inline_reference(store, continuation)?;
+    let Some(scheduler) = continuation.get_mut("scheduler") else {
+        return Ok(false);
+    };
+    inline_reference(store, scheduler)?;
+    if scheduler["status"] != "scheduled" {
+        return Ok(false);
+    }
+    let job_id = scheduler["job_id"]
+        .as_str()
+        .and_then(|id| id.parse::<uuid::Uuid>().ok());
+    let status = job_id
+        .map(|id| {
+            connection
+                .query_row(
+                    "SELECT status FROM daemon_jobs WHERE job_id = ?1",
+                    [id.to_string()],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(sqlite_error(OPERATION))
+        })
+        .transpose()?
+        .flatten();
+    if status.as_deref() == Some(JobStatus::Failed.as_str()) {
+        *scheduler = json!({
+            "status": "failed",
+            "error_code": "continuation_scheduler_job_failed",
+            "message": format!("Cook continuation scheduler job {} failed", scheduler["job_id"].as_str().unwrap_or_default()),
+        });
+    } else {
+        continuation
+            .as_object_mut()
+            .expect("scheduler is an object field")
+            .remove("scheduler");
+    }
+    if let (Some(job_id), Some(status)) = (job_id, status.as_deref()) {
+        if status == JobStatus::Queued.as_str() || status == JobStatus::Running.as_str() {
+            // #19981's StoredRunOwner wire shape. Never replace a scheduler
+            // already bound by a newer writer or disturb any other role.
+            let owners = record
+                .as_object_mut()
+                .expect("continuation is an object field")
+                .entry("run_owners")
+                .or_insert_with(|| json!([]));
+            inline_reference(store, owners)?;
+            let owners = owners.as_array_mut().ok_or_else(|| {
+                Error::internal_unexpected(
+                    "Cannot migrate Cook continuation scheduler: run_owners is not an array",
+                )
+            })?;
+            if !owners
+                .iter()
+                .any(|owner| owner["role"] == "continuation_scheduler")
+            {
+                owners.push(json!({"role": "continuation_scheduler", "job_id": job_id}));
+            }
+        }
+    }
+    Ok(true)
+}

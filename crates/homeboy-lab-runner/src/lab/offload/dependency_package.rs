@@ -175,7 +175,7 @@ fn create_archive(
 }
 
 fn output_identity(workspace: &Path, entries: &[DependencyEntry]) -> Result<String> {
-    let mut hasher = homeboy_engine_primitives::content_hash::sha256_hasher();
+    let mut hasher = homeboy_engine_primitives::content_hash::Sha256::default();
     for entry in entries {
         let name = entry
             .path

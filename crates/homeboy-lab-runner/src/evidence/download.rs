@@ -142,6 +142,11 @@ fn download_direct_runner_artifact(
     output: Option<PathBuf>,
     intent: RunnerDownloadIntent,
 ) -> Result<RemoteArtifactDownload> {
+    let local_url = connected_artifact_daemon(token)?;
+    fetch_daemon_artifact(&local_url, artifact_root, token, output, intent)
+}
+
+fn connected_artifact_daemon(token: &RemoteArtifactToken) -> Result<String> {
     let runner = load(&token.runner_id)?;
     let connected = status(&token.runner_id)?;
     let Some(session) = connected.session.filter(|_| connected.connected) else {
@@ -164,7 +169,38 @@ fn download_direct_runner_artifact(
             ]),
         ));
     };
-    fetch_daemon_artifact(local_url, artifact_root, token, output, intent)
+    Ok(local_url.to_string())
+}
+
+/// Read a small runner artifact without creating a download on disk.
+pub fn read_remote_artifact(path: &str, max_bytes: u64) -> Result<Vec<u8>> {
+    let token = RemoteArtifactToken::parse(path)?;
+    let local_url = connected_artifact_daemon(&token)?;
+    let response = open_daemon_artifact(&local_url, &token, ARTIFACT_CONNECT_TIMEOUT)?;
+    let expected_sha256 = header_string(response.headers(), ARTIFACT_SHA256_HEADER);
+    let size = response.content_length();
+    let mut reader = HashingReader::new(response);
+    let mut bytes = Vec::new();
+    reader
+        .by_ref()
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| {
+            artifact_body_read_error(&error.to_string(), io_error_is_timeout(&error))
+        })?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(Error::invalid_argument(
+            "artifact_id",
+            format!("artifact exceeds the {max_bytes} byte read limit"),
+        ));
+    }
+    verify_artifact_body(
+        expected_sha256.as_deref(),
+        size,
+        &format!("{:x}", reader.hasher.finalize()),
+        bytes.len() as u64,
+    )?;
+    Ok(bytes)
 }
 
 /// Stream one artifact from a connected daemon into place, verified.
@@ -185,9 +221,26 @@ pub(super) fn fetch_daemon_artifact(
     // and surfaced as reqwest's opaque "error decoding response body",
     // stranding a finished Lab candidate (Extra-Chill/homeboy#16842). Bound
     // connection setup tightly and give the transfer itself room.
+    let mut response = open_daemon_artifact(local_url, token, ARTIFACT_TRANSFER_TIMEOUT)?;
+    let headers = response.headers().clone();
+    store_daemon_artifact(
+        &mut response,
+        &headers,
+        artifact_root,
+        token,
+        output,
+        intent,
+    )
+}
+
+fn open_daemon_artifact(
+    local_url: &str,
+    token: &RemoteArtifactToken,
+    timeout: std::time::Duration,
+) -> Result<reqwest::blocking::Response> {
     let client = Client::builder()
         .connect_timeout(ARTIFACT_CONNECT_TIMEOUT)
-        .timeout(ARTIFACT_TRANSFER_TIMEOUT)
+        .timeout(timeout)
         .build()
         .map_err(|err| Error::internal_unexpected(format!("build daemon HTTP client: {err}")))?;
     let path = format!(
@@ -195,16 +248,17 @@ pub(super) fn fetch_daemon_artifact(
         encode_uri_component(&token.run_id),
         encode_uri_component(&token.artifact_id)
     );
-    let mut response = client
+    let response = client
         .get(format!("{}{}", local_url.trim_end_matches('/'), path))
         .send()
         .map_err(|err| {
             Error::internal_unexpected(format!("query runner daemon: {err}")).with_retryable(true)
         })?;
     let status = response.status();
-    let headers = response.headers().clone();
     if !status.is_success() {
-        let body = response.text().unwrap_or_default();
+        let mut body = Vec::new();
+        let _ = response.take(4096).read_to_end(&mut body);
+        let body = String::from_utf8_lossy(&body);
         return Err(Error::validation_invalid_argument(
             "artifact_id",
             format!(
@@ -216,8 +270,19 @@ pub(super) fn fetch_daemon_artifact(
             None,
         ));
     }
-    let expected_sha256 = header_string(&headers, ARTIFACT_SHA256_HEADER);
-    let expected_size = header_string(&headers, header::CONTENT_LENGTH.as_str())
+    Ok(response)
+}
+
+fn store_daemon_artifact(
+    response: &mut reqwest::blocking::Response,
+    headers: &header::HeaderMap,
+    artifact_root: &Path,
+    token: &RemoteArtifactToken,
+    output: Option<PathBuf>,
+    intent: RunnerDownloadIntent,
+) -> Result<RemoteArtifactDownload> {
+    let expected_sha256 = header_string(headers, ARTIFACT_SHA256_HEADER);
+    let expected_size = header_string(headers, header::CONTENT_LENGTH.as_str())
         .map(|value| {
             value.trim().parse::<u64>().map_err(|err| {
                 Error::internal_unexpected(format!(
@@ -229,7 +294,7 @@ pub(super) fn fetch_daemon_artifact(
 
     // `Content-Disposition` is parsed by splitting on `;` and trimming quotes,
     // so the value reaching here is whatever the daemon sent, `../` included.
-    let remote_file_name = content_disposition_filename(&headers).filter(|name| !name.is_empty());
+    let remote_file_name = content_disposition_filename(headers).filter(|name| !name.is_empty());
     let placement = resolve_placement(artifact_root, token, output, remote_file_name.as_deref())?;
     let output_path = placement.output_path;
     let parent = output_path
@@ -249,7 +314,7 @@ pub(super) fn fetch_daemon_artifact(
         )
     })?;
 
-    let mut reader = HashingReader::new(&mut response);
+    let mut reader = HashingReader::new(response);
     let mut writer = io::BufWriter::new(temp.as_file());
     let copied = io::copy(&mut reader, &mut writer).and_then(|copied| {
         writer.flush()?;
@@ -295,7 +360,7 @@ pub(super) fn fetch_daemon_artifact(
         record_download_intent(cache_dir, intent, &token.artifact_id);
     }
 
-    let content_type = header_string(&headers, header::CONTENT_TYPE.as_str());
+    let content_type = header_string(headers, header::CONTENT_TYPE.as_str());
     Ok(RemoteArtifactDownload {
         output_path,
         content_type: content_type.clone(),
@@ -360,7 +425,7 @@ impl<R> HashingReader<R> {
     fn new(inner: R) -> Self {
         Self {
             inner,
-            hasher: homeboy_engine_primitives::content_hash::sha256_hasher(),
+            hasher: homeboy_engine_primitives::content_hash::Sha256::default(),
             read_failed: false,
         }
     }

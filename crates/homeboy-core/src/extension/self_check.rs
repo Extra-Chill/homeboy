@@ -4,6 +4,7 @@ use homeboy_core::error::{Error, Result};
 use homeboy_core::observation::ActiveObservation;
 use homeboy_core::stream_capture::StreamCaptureMetadata;
 use homeboy_core::validation_progress::{write_command_artifact, ValidationProgressRecorder};
+use homeboy_engine_primitives::bounded_io::{append_tail, read_bounded_observing, CaptureMode};
 use homeboy_extension_contract::{ExtensionCapability, SelfCheckCaptureMetadata};
 use std::io::{Read, Write};
 use std::path::Path;
@@ -270,20 +271,12 @@ impl BoundedCapture {
 
     fn push_bytes(&mut self, bytes: &[u8]) {
         self.seen = self.seen.saturating_add(bytes.len());
-        self.retained.extend_from_slice(bytes);
-        if self.retained.len() > self.limit {
-            let drop_len = self.retained.len() - self.limit;
-            self.retained.drain(..drop_len);
-        }
+        append_tail(&mut self.retained, bytes, self.limit);
     }
 
     fn push_capture(&mut self, capture: BoundedCapture) {
         self.seen = self.seen.saturating_add(capture.seen);
-        self.retained.extend_from_slice(&capture.retained);
-        if self.retained.len() > self.limit {
-            let drop_len = self.retained.len() - self.limit;
-            self.retained.drain(..drop_len);
-        }
+        append_tail(&mut self.retained, &capture.retained, self.limit);
     }
 
     fn to_string_lossy(&self) -> String {
@@ -367,12 +360,15 @@ fn execute_local_self_check_command(
         .map(|pipe| thread::spawn(move || capture_stream(pipe, passthrough, true)));
 
     let status = child.wait();
-    let stdout = stdout_handle
-        .and_then(|handle| handle.join().ok())
-        .unwrap_or_else(|| BoundedCapture::new(SELF_CHECK_CAPTURE_LIMIT_BYTES));
-    let stderr = stderr_handle
-        .and_then(|handle| handle.join().ok())
-        .unwrap_or_else(|| BoundedCapture::new(SELF_CHECK_CAPTURE_LIMIT_BYTES));
+    let stdout = stdout_handle.and_then(|handle| handle.join().ok());
+    let stderr = stderr_handle.and_then(|handle| handle.join().ok());
+    let finish = |capture: Option<std::io::Result<BoundedCapture>>| {
+        capture.unwrap_or_else(|| Ok(BoundedCapture::new(SELF_CHECK_CAPTURE_LIMIT_BYTES)))
+    };
+    let (stdout, stderr) = match (finish(stdout), finish(stderr)) {
+        (Ok(stdout), Ok(stderr)) => (stdout, stderr),
+        (Err(error), _) | (_, Err(error)) => return self_check_spawn_error(error),
+    };
 
     match status {
         Ok(status) => SelfCheckCommandOutput {
@@ -467,32 +463,34 @@ fn self_check_spawn_error(error: std::io::Error) -> SelfCheckCommandOutput {
     }
 }
 
-fn capture_stream<R: Read>(mut src: R, passthrough: bool, stderr: bool) -> BoundedCapture {
-    let mut captured = BoundedCapture::new(SELF_CHECK_CAPTURE_LIMIT_BYTES);
-    let mut buf = [0u8; 4096];
-
-    loop {
-        match src.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                if passthrough {
-                    if stderr {
-                        let mut sink = std::io::stderr();
-                        let _ = sink.write_all(&buf[..n]);
-                        let _ = sink.flush();
-                    } else {
-                        let mut sink = std::io::stdout();
-                        let _ = sink.write_all(&buf[..n]);
-                        let _ = sink.flush();
-                    }
+fn capture_stream(
+    src: impl Read,
+    passthrough: bool,
+    stderr: bool,
+) -> std::io::Result<BoundedCapture> {
+    let capture = read_bounded_observing(
+        src,
+        SELF_CHECK_CAPTURE_LIMIT_BYTES,
+        CaptureMode::Tail,
+        |chunk| {
+            if passthrough {
+                if stderr {
+                    let mut sink = std::io::stderr();
+                    let _ = sink.write_all(chunk);
+                    let _ = sink.flush();
+                } else {
+                    let mut sink = std::io::stdout();
+                    let _ = sink.write_all(chunk);
+                    let _ = sink.flush();
                 }
-                captured.push_bytes(&buf[..n]);
             }
-            Err(_) => break,
-        }
-    }
-
-    captured
+        },
+    )?;
+    Ok(BoundedCapture {
+        limit: SELF_CHECK_CAPTURE_LIMIT_BYTES,
+        seen: capture.seen_bytes,
+        retained: capture.bytes,
+    })
 }
 
 #[cfg(test)]

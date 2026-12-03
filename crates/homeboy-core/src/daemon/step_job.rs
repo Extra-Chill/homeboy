@@ -2645,7 +2645,9 @@ mod tests {
                 .trim()
                 .parse()
                 .unwrap();
-            assert!(crate::process::pid_is_running(grandchild));
+            assert!(homeboy_engine_primitives::command::process_is_running(
+                grandchild
+            ));
             crate::daemon::cancel_controller_job(
                 harness.job().unwrap().id,
                 "test cancellation",
@@ -2655,7 +2657,7 @@ mod tests {
             let job = harness.wait_until_terminal().unwrap();
             assert_eq!(job.status, crate::api_jobs::JobStatus::Cancelled);
             let deadline = Instant::now() + Duration::from_secs(10);
-            while crate::process::pid_is_running(grandchild) {
+            while homeboy_engine_primitives::command::process_is_running(grandchild) {
                 assert!(
                     Instant::now() < deadline,
                     "grandchild survived cancellation"
@@ -2681,8 +2683,9 @@ mod tests {
     #[ignore = "inner half of cancelling_a_step_kills_its_whole_cgroup_with_zero_survivors"]
     fn delegated_step_cancel_kills_detached_descendants() {
         use crate::job_cgroup::test_support::{
-            alive, assert_job_cgroups_removed, inside_delegated_scope, survivors, unique_sleep,
+            assert_job_cgroups_removed, inside_delegated_scope, survivors, unique_sleep,
         };
+        use homeboy_engine_primitives::command::process_is_running;
         if !inside_delegated_scope() {
             return;
         }
@@ -2732,7 +2735,10 @@ mod tests {
             let job = harness.wait_until_terminal().unwrap();
 
             assert_eq!(job.status, crate::api_jobs::JobStatus::Cancelled);
-            assert!(!alive(detached), "cancel left detached child {detached}");
+            assert!(
+                !process_is_running(detached),
+                "cancel left detached child {detached}"
+            );
             assert_eq!(survivors(&sleep), Vec::<String>::new());
             assert_job_cgroups_removed(jobs);
         });
@@ -3383,7 +3389,7 @@ mod tests {
                 step_child_authorization(&path, id, &child).unwrap(),
                 StepChildAuthorization::Authorized
             );
-            let before = crate::api_jobs::JobStore::store_generation_at_path(&path).unwrap();
+            let before = crate::api_jobs::sql_store::store_generation_at_path(&path).unwrap();
             let mut other_pid = child.clone();
             other_pid.pid = pid + 1;
             assert_eq!(
@@ -3391,7 +3397,7 @@ mod tests {
                 StepChildAuthorization::Inert
             );
             assert_eq!(
-                crate::api_jobs::JobStore::store_generation_at_path(&path).unwrap(),
+                crate::api_jobs::sql_store::store_generation_at_path(&path).unwrap(),
                 before,
                 "authorization must be read-only"
             );

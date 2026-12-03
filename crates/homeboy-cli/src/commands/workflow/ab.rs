@@ -6,6 +6,7 @@
 //! repository, or on a Lab runner (`workflow run --on`) against one
 //! Git or snapshot workspace per commit. `ab-step` is the recipe's step verb.
 
+use homeboy_engine_primitives::text::short_sha;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -353,7 +354,7 @@ fn sync_commit(runner: &str, repo: &Path, sha: &str) -> Result<(String, &'static
         .prefix("homeboy-ab-")
         .tempdir()
         .map_err(|error| Error::internal_io(error.to_string(), None))?;
-    let checkout = staging.path().join(&sha[..12.min(sha.len())]);
+    let checkout = staging.path().join(short_sha(&sha));
     let checkout_arg = checkout.display().to_string();
     homeboy_core::git::run_git_trimmed(
         repo,

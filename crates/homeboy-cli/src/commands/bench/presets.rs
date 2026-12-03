@@ -3,7 +3,7 @@ use homeboy::rig::{self, RigSourceContext, RigSpec};
 use serde::Serialize;
 use serde_json::Value;
 
-use super::{bench_config_root, matrix, ordered_rig_ids, BenchRunArgs, SettingArgs};
+use super::{matrix, ordered_rig_ids, BenchRunArgs, SettingArgs};
 
 pub(super) fn effective_settings(args: &BenchRunArgs, spec: &RigSpec) -> Result<SettingArgs> {
     let mut settings = args.setting_args.clone();
@@ -69,7 +69,7 @@ struct RigSettingsPlan {
 }
 
 pub(super) fn plan(args: &BenchRunArgs) -> Result<BenchPlan> {
-    let config_root = bench_config_root()?;
+    let config_root = homeboy::core::paths::homeboy()?;
     let rigs = ordered_rig_ids(args)
         .into_iter()
         .map(|rig_id| {

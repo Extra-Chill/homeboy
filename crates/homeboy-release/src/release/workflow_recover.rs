@@ -8,13 +8,14 @@ use homeboy_core::error::{Error, Result};
 use homeboy_core::git;
 use homeboy_core::plan::PlanStep;
 use homeboy_engine_primitives::shell::quote_path;
+use homeboy_engine_primitives::text::short_sha;
 
 use super::advanced_remote;
 use super::changelog_history;
 use super::context::load_component;
 use super::scope::ReleaseScope;
 use super::types::{ReleaseCommandInput, ReleaseCommandResult, ReleaseOptions, ReleasePlan};
-use super::workflow::{release_execution_plan, short_sha};
+use super::workflow::release_execution_plan;
 
 /// `--recover` repairs Git state only. Keep the remaining release lifecycle
 /// explicit so an orchestration result cannot mistake a pushed tag for a
@@ -1319,7 +1320,7 @@ pub(super) fn diagnose_orphan_tag(local_path: &str, tag: &str) -> Option<String>
          `git show {}`. To delete a misplaced tag locally and on origin: \
          `git tag -d {} && git push origin :refs/tags/{}`",
         tag,
-        &tag_commit[..8.min(tag_commit.len())],
+        short_sha(&tag_commit),
         subject,
         tag,
         tag,

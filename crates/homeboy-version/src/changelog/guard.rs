@@ -14,7 +14,7 @@
 //! run may author generated output.
 
 use homeboy_core::execution::ChangeArtifactProvenance;
-use std::path::{Component as PathComponent, Path, PathBuf};
+use homeboy_core::paths::{normalize_repo_path, RepoPathPolicy};
 
 /// Outcome of checking a changeset against the changelog-edit guard.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,11 +77,12 @@ pub(crate) fn detect_changelog_edit(
         return None;
     }
 
-    let normalized_target = normalize_relative_path(target)?;
+    let normalized_target = normalize_repo_path(target, RepoPathPolicy::Strict)?;
 
-    let matched = changed_files
-        .iter()
-        .find(|candidate| paths_match(&normalized_target, candidate))?;
+    let matched = changed_files.iter().find(|candidate| {
+        normalize_repo_path(candidate.trim(), RepoPathPolicy::Strict)
+            .is_some_and(|path| path.eq_ignore_ascii_case(&normalized_target))
+    })?;
 
     Some(ChangelogGuardViolation {
         path: matched.clone(),
@@ -115,55 +116,6 @@ rewrites this file during `homeboy release` — hand-editing it is overwritten a
 makes the changelog a multi-PR merge-conflict surface. Revert the changelog edit \
 and describe the change in the commit message instead."
     )
-}
-
-/// True when `normalized_target` (a normalized relative changelog path) refers
-/// to the same file as `candidate` (a changed-file path from a git diff).
-fn paths_match(normalized_target: &Path, candidate: &str) -> bool {
-    match normalize_relative_path(candidate) {
-        Some(normalized_candidate) => {
-            paths_eq_ignore_case(normalized_target, &normalized_candidate)
-        }
-        None => false,
-    }
-}
-
-/// Normalize a relative path by dropping `.` components and collapsing
-/// redundant separators, without resolving symlinks or touching the
-/// filesystem. Returns `None` for empty or purely `.`-valued inputs.
-fn normalize_relative_path(raw: &str) -> Option<PathBuf> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-
-    let mut normalized = PathBuf::new();
-    for component in Path::new(trimmed).components() {
-        match component {
-            PathComponent::CurDir => {}
-            other => normalized.push(other.as_os_str()),
-        }
-    }
-
-    if normalized.as_os_str().is_empty() {
-        None
-    } else {
-        Some(normalized)
-    }
-}
-
-/// Case-insensitive path equality across components. Changelog filenames are
-/// cased inconsistently across repos (`CHANGELOG.md`, `changelog.md`), so the
-/// guard should not miss an edit purely because of casing differences between
-/// the configured target and the changed path.
-fn paths_eq_ignore_case(a: &Path, b: &Path) -> bool {
-    let a_components = homeboy_core::paths::path_component_strings(a);
-    let b_components = homeboy_core::paths::path_component_strings(b);
-    a_components.len() == b_components.len()
-        && a_components
-            .iter()
-            .zip(b_components.iter())
-            .all(|(a_str, b_str)| a_str.eq_ignore_ascii_case(b_str))
 }
 
 #[cfg(test)]

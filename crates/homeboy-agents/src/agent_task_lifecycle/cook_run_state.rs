@@ -22,10 +22,8 @@ use homeboy_lifecycle_contract::RunExecutionState;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::run_owner::{
-    live_run_owner_pid, run_owner_liveness, OwnerLiveness, RunOwner, RunOwnerRole, SupervisorJobs,
-};
-use super::AgentTaskRunRecord;
+use super::run_owner::{live_run_owner_pid, OwnerLiveness, RunOwnerRole, SupervisorJobs};
+use super::{AgentTaskRunRecord, StoredRunOwner};
 use crate::agent_task_service::AgentTaskLiveness;
 
 use crate::agent_task_service::CookContinuationState as Continuation;
@@ -195,8 +193,7 @@ pub(crate) fn classify_liveness(
     if record.owner_process_is_running()
         || crate::agent_task_service::live_cook_continuation(record).is_some()
         || record.has_live_execution_step_owner()
-        || RunOwner::execution_supervisor(record, live)
-            .is_some_and(|owner| run_owner_liveness(&owner) == OwnerLiveness::Live)
+        || live.has_live_supervisor(record)
     {
         return AgentTaskLiveness::Active;
     }
@@ -227,13 +224,14 @@ pub(crate) fn classify_liveness(
         return AgentTaskLiveness::Active;
     }
 
-    match record.local_owner_liveness() {
-        crate::agent_task_lifecycle::LocalOwnerLiveness::Live => return AgentTaskLiveness::Active,
-        crate::agent_task_lifecycle::LocalOwnerLiveness::Unverifiable => {
-            return AgentTaskLiveness::Unreconciled;
-        }
-        crate::agent_task_lifecycle::LocalOwnerLiveness::Dead => return AgentTaskLiveness::Stale,
-        crate::agent_task_lifecycle::LocalOwnerLiveness::Absent => {}
+    match record
+        .run_owner(RunOwnerRole::Runner)
+        .map(StoredRunOwner::liveness)
+    {
+        Some(OwnerLiveness::Live) => return AgentTaskLiveness::Active,
+        Some(OwnerLiveness::Unverifiable) => return AgentTaskLiveness::Unreconciled,
+        Some(OwnerLiveness::Dead) => return AgentTaskLiveness::Stale,
+        None => {}
     }
 
     if record.runner_disconnected() {
@@ -608,9 +606,25 @@ impl CookRunState {
         record: &AgentTaskRunRecord,
     ) -> bool {
         let state = Self::of(record);
+        if crate::agent_task_service::recovery_step_owner(record).is_some_and(|owner| {
+            owner.ledger_liveness(store.observation_db_path()) == OwnerLiveness::Live
+        }) {
+            return true;
+        }
         state.is_provisional()
             && (state.live_owner
                 || record.has_live_execution_step_owner()
+                || (Self::accepted_lab_handoff(record) && record.has_fresh_update())
+                || record
+                    .daemon_run_owner(RunOwnerRole::LabAdmission)
+                    .is_some_and(|owner| {
+                        owner.scope.as_deref() == record.runner_id()
+                            && owner.lease_expires_at_ms.is_some_and(|expires| {
+                                i64::try_from(expires).is_ok_and(|expires| {
+                                    expires > chrono::Utc::now().timestamp_millis()
+                                })
+                            })
+                    })
                 || crate::agent_task_service::cook_driver_owns_unspawned_attempt(store, record))
     }
 
@@ -1140,6 +1154,36 @@ mod tests {
             CookRunState::of(&record(RunExecutionState::Failed, serde_json::json!({})))
                 .with_cook_index_fence(true);
         assert!(legal_actions(&fenced_failure).is_empty());
+    }
+
+    #[test]
+    fn live_attempt_follows_only_the_current_typed_recovery_owner() {
+        let context = homeboy_core::test_support::HermeticTestContext::new();
+        let store = super::super::AgentTaskLifecycleStore::new(context.path_roots());
+        let jobs = homeboy_core::api_jobs::JobStore::open_without_reconciliation(
+            store.observation_db_path(),
+        )
+        .unwrap();
+        let job = jobs.create_running("recovery-step");
+        let mut record = record(
+            RunExecutionState::CandidateRecoverable,
+            serde_json::json!({"execution_scheduling": {"current_intent_id": "current"}}),
+        );
+        for (intent, expected) in [("superseded", false), ("current", true)] {
+            record.set_run_owner_for_test(StoredRunOwner::job(
+                RunOwnerRole::RecoveryStep,
+                super::super::DaemonJobOwner {
+                    scope: Some(intent.into()),
+                    ..super::super::DaemonJobOwner::new(job.id.to_string())
+                },
+            ));
+            assert_eq!(
+                CookRunState::is_live_attempt_in_store(&store, &record),
+                expected
+            );
+        }
+        jobs.cancel(job.id, "finished").unwrap();
+        assert!(!CookRunState::is_live_attempt_in_store(&store, &record));
     }
 
     #[test]

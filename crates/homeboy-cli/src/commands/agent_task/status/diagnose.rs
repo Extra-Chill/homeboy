@@ -365,9 +365,7 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
     });
     crate::commands::agent_task::cook_summary::attach(
         &mut value,
-        Some(crate::commands::agent_task::cook_summary::of_record(
-            &record,
-        )),
+        Some(homeboy::agents::agent_task_service::cook_summary(&record)),
     );
     attach_gate_cleanup_warnings(&mut value, &record);
     attach_recorded_gate_and_hydration_evidence(&mut value, &record);
@@ -558,7 +556,7 @@ fn diagnose_live_cook(record: &AgentTaskRunRecord) -> CmdResult<Value> {
     super::super::candidate_location::attach_candidate_location(&mut value, record);
     super::super::cook_summary::attach(
         &mut value,
-        Some(super::super::cook_summary::of_record(record)),
+        Some(homeboy::agents::agent_task_service::cook_summary(record)),
     );
     Ok((value, 0))
 }
@@ -813,7 +811,18 @@ fn recorded_gate_failure(record: &AgentTaskRunRecord) -> Option<Value> {
     let fence = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()
         .ok()
         .and_then(|store| agent_task_lifecycle::cook_cancellation_fence(&store, record));
-    agent_task_service::gate_failure_projection(&report, fence.as_ref())
+    let mut failure = agent_task_service::gate_failure_projection(&report, fence.as_ref())?;
+    if failure["termination"] != "cancelled" {
+        let (_, gate) = agent_task_service::first_rejecting_gate(&report)?;
+        if let Some(setup) = super::dependency_failure::project(gate) {
+            failure["error_code"] = json!("dependency_step_failed");
+            failure["message"] = setup["message"].clone();
+            failure["exit_code"] = setup["exit_code"].clone();
+            failure["output_tail"] = setup["stderr_tail"].clone();
+            failure["dependency_setup"] = setup;
+        }
+    }
+    Some(failure)
 }
 
 pub(super) fn project_gate_failure(value: &mut Value, failure: Option<Value>) {
@@ -833,8 +842,14 @@ pub(super) fn project_gate_failure(value: &mut Value, failure: Option<Value>) {
             .filter(|ids| !ids.is_empty())
             .map(|ids| format!("; failed tests: {}", ids.join(", ")))
             .unwrap_or_default();
+        let stderr = failure
+            .pointer("/dependency_setup/stderr_tail")
+            .and_then(Value::as_str)
+            .filter(|tail| !tail.is_empty())
+            .map(|tail| format!("\nStderr tail:\n{tail}"))
+            .unwrap_or_default();
         value["summary"] = json!(format!(
-            "gate {}: {}{failed_tests}; artifact: {}",
+            "gate {}: {}{failed_tests}; artifact: {}{stderr}",
             failure["gate"].as_str().unwrap_or("unknown"),
             failure["error_code"]
                 .as_str()

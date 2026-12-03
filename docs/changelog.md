@@ -4,6 +4,62 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.519.16] - 2026-12-03
+
+### Changed
+- consolidate Git common-dir, repo paths, and SHA display
+
+### Fixed
+- project --extension extensions into isolated Cook gates
+
+## [0.519.15] - 2026-12-03
+
+### Fixed
+- reject a blank prompt from any source before dispatch
+- name the failed gate's reason per attempt and the generated-path contract on dirty trees
+- surface dependency setup failures and keep artifact downloads out of cwd
+- queue Cook feedback without waiting for recovery
+- explain why Cook regating is refused
+- migrate legacy Cook continuation schedulers
+
+## [0.519.14] - 2026-12-03
+
+### Changed
+- remove redundant forwarding functions
+
+## [0.519.13] - 2026-12-03
+
+### Fixed
+- unify PID liveness checks
+
+## [0.519.12] - 2026-12-03
+
+### Changed
+- unify owner liveness and remove locked write twins
+
+### Fixed
+- treat runner capacity_reached as retryable admission, not invalid input
+
+## [0.519.11] - 2026-12-03
+
+### Changed
+- consolidate lifecycle record annotations
+
+## [0.519.10] - 2026-12-03
+
+### Fixed
+- run extension setup after toolchain provisioning
+
+## [0.519.9] - 2026-12-03
+
+### Fixed
+- bound automatic-retention workflow output
+
+## [0.519.8] - 2026-12-03
+
+### Changed
+- store slice 3 daemon custody in typed run owners
+
 ## [0.519.7] - 2026-12-03
 
 ### Fixed

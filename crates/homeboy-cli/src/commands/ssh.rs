@@ -2,6 +2,7 @@ use clap::{Args, Subcommand};
 use homeboy::core::engine::shell;
 use homeboy::core::server::{self, Server};
 use homeboy::core::server::{resolve_context, CommandObservation, SshClient, SshResolveArgs};
+use homeboy_engine_primitives::text::truncate_chars;
 use serde::Serialize;
 use serde_json::Value;
 use std::io::IsTerminal;
@@ -311,11 +312,11 @@ fn compact_list_projection(servers: &[Server]) -> Value {
         .take(SSH_LIST_LIMIT)
         .map(|server| {
             serde_json::json!({
-                "id": bounded_text(&server.id, SSH_LIST_TEXT_LIMIT),
-                "host": bounded_text(&server.host, SSH_LIST_TEXT_LIMIT),
-                "user": bounded_text(&server.user, SSH_LIST_TEXT_LIMIT),
+                "id": truncate_chars(&server.id, SSH_LIST_TEXT_LIMIT, "..."),
+                "host": truncate_chars(&server.host, SSH_LIST_TEXT_LIMIT, "..."),
+                "user": truncate_chars(&server.user, SSH_LIST_TEXT_LIMIT, "..."),
                 "port": server.port,
-                "kind": server.kind.as_deref().map(|kind| bounded_text(kind, SSH_LIST_TEXT_LIMIT)),
+                "kind": server.kind.as_deref().map(|kind| truncate_chars(kind, SSH_LIST_TEXT_LIMIT, "...")),
                 "runner_configured": server.runner.is_some(),
             })
         })
@@ -388,10 +389,6 @@ fn list_envelope_bytes(output: &SshListOutput) -> homeboy::core::Result<usize> {
         &crate::commands::utils::response::CommandIdentity::with_operation("ssh", "list"),
     );
     run.stdout_bytes()
-}
-
-fn bounded_text(value: &str, limit: usize) -> String {
-    homeboy_engine_primitives::text::truncate_chars(value, limit, "...")
 }
 
 pub(crate) fn render_list_summary(payload: &Value) -> Option<String> {

@@ -499,7 +499,7 @@ fn sanitize_header_value(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::observation::NewRunRecord;
+
     use crate::test_support::HomeGuard;
 
     #[test]
@@ -509,7 +509,7 @@ mod tests {
         let store = ObservationStore::open_initialized().expect("store");
         let run = store
             .start_run(
-                NewRunRecord::builder("runner-exec")
+                crate::observation::NewRunRecordBuilder::new("runner-exec")
                     .command("homeboy runner exec")
                     .homeboy_version("test-version")
                     .build(),

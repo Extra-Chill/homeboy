@@ -7,6 +7,7 @@
 //! Keeping filesystem mutation and run-artifact persistence here means the
 //! command entry points never accumulate orchestration weight.
 
+use homeboy::core::engine::local_files::write_json_file;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -143,14 +144,6 @@ pub(crate) fn prepare_output_dir(output_dir: &Path) -> homeboy::core::Result<()>
     })
 }
 
-/// Serialize `value` to pretty JSON and write it to `path`.
-pub(crate) fn write_json_artifact<T: Serialize>(
-    path: &Path,
-    value: &T,
-) -> homeboy::core::Result<()> {
-    homeboy::core::engine::local_files::write_json_file(path, value)
-}
-
 /// Persist the full compare artifact set into `output_dir`, returning the
 /// resolved artifact paths. Owns every filesystem write so the command layer
 /// only assembles the in-memory comparison.
@@ -165,9 +158,9 @@ pub(crate) fn persist_compare_artifacts<B: Serialize, C: Serialize, M: Serialize
         summary: output_dir.join("summary.md"),
         pair: output_dir.join("compare.pair.json"),
     };
-    write_json_artifact(&paths.baseline, set.baseline_aggregate)?;
-    write_json_artifact(&paths.candidate, set.candidate_aggregate)?;
-    write_json_artifact(&paths.compare, set.compare)?;
+    write_json_file(&paths.baseline, set.baseline_aggregate)?;
+    write_json_file(&paths.candidate, set.candidate_aggregate)?;
+    write_json_file(&paths.compare, set.compare)?;
     std::fs::write(&paths.summary, set.summary_markdown).map_err(|err| {
         homeboy::core::Error::internal_io(
             format!(
@@ -179,16 +172,6 @@ pub(crate) fn persist_compare_artifacts<B: Serialize, C: Serialize, M: Serialize
         )
     })?;
     Ok(paths)
-}
-
-/// Persist the first-class compare pair artifact to `path`, returning the
-/// artifact unchanged so the command layer can embed it in observation
-/// metadata. This is the canonical evidence index for a compare run.
-pub(crate) fn persist_compare_pair_artifact(
-    path: &Path,
-    pair: &ComparePairArtifact,
-) -> homeboy::core::Result<()> {
-    write_json_artifact(path, pair)
 }
 
 /// Create the output directory for a compare-bundle run (and its scenario
@@ -258,7 +241,7 @@ pub(crate) fn write_compare_bundle_error_scenario(
         "scenario_id": scenario,
         "failure": failure,
     });
-    write_json_artifact(&scenario_dir.join("scenario.compare.json"), &value)?;
+    write_json_file(&scenario_dir.join("scenario.compare.json"), &value)?;
     write_compare_bundle_text(
         &scenario_dir.join("scenario.compare.md"),
         &format!(

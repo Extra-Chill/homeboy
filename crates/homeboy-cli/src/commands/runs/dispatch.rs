@@ -10,8 +10,8 @@ use homeboy::core::paths::PathRoots;
 use homeboy::core::Error;
 
 use super::types::{
-    RunsArgs, RunsArtifactArgs, RunsArtifactCommand, RunsArtifactGetArgs, RunsArtifactsArgs,
-    RunsCommand, RunsOutput,
+    RunsArgs, RunsArtifactArgs, RunsArtifactCommand, RunsArtifactGetArgs, RunsArtifactShowArgs,
+    RunsArtifactsArgs, RunsCommand, RunsOutput,
 };
 use super::CmdResult;
 use super::{
@@ -137,6 +137,15 @@ impl RunsArgs {
             command => return Err(Self { command, ..self }),
         };
         Ok(RunsMarkdown(markdown))
+    }
+
+    pub(crate) fn into_artifact_show(self) -> Result<RunsArtifactShowArgs, Self> {
+        match self.command {
+            RunsCommand::Artifact(RunsArtifactArgs {
+                command: RunsArtifactCommand::Show(args),
+            }) => Ok(args),
+            _ => Err(self),
+        }
     }
 
     pub(crate) fn is_bundle_export(&self) -> bool {

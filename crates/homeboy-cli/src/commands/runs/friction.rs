@@ -220,7 +220,7 @@ mod tests {
             let store = ObservationStore::open_initialized().unwrap();
             store
                 .start_run_with_id(
-                    homeboy::core::observation::NewRunRecord::builder("agent-task").build(),
+                    homeboy::core::observation::NewRunRecordBuilder::new("agent-task").build(),
                     cook.to_string(),
                 )
                 .unwrap();

@@ -1599,7 +1599,7 @@ mod tests {
                 .parse()
                 .expect("numeric pid");
             assert!(
-                !homeboy::core::process::pid_is_running(pid as u32),
+                !homeboy_engine_primitives::command::process_is_running(pid as u32),
                 "status must terminate Git descendants"
             );
         });

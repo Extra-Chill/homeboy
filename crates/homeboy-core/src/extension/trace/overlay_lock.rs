@@ -243,42 +243,11 @@ fn read_trace_overlay_lock_record(lock_path: &Path) -> TraceOverlayLockRecord {
 }
 
 fn trace_overlay_lock_status(holder: &TraceOverlayLockHolder) -> TraceOverlayLockStatus {
-    if process_is_alive(holder.pid) {
+    if homeboy_engine_primitives::command::process_is_running(holder.pid) {
         TraceOverlayLockStatus::Active
     } else {
         TraceOverlayLockStatus::Stale
     }
-}
-
-#[cfg(unix)]
-fn process_is_alive(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
-    }
-    unsafe {
-        if libc::kill(pid as libc::pid_t, 0) == 0 {
-            return true;
-        }
-        last_errno() == libc::EPERM
-    }
-}
-
-#[cfg(all(unix, any(target_os = "linux", target_os = "android")))]
-unsafe fn last_errno() -> i32 {
-    unsafe { *libc::__errno_location() }
-}
-
-#[cfg(all(
-    unix,
-    any(target_os = "macos", target_os = "ios", target_os = "freebsd")
-))]
-unsafe fn last_errno() -> i32 {
-    unsafe { *libc::__error() }
-}
-
-#[cfg(not(unix))]
-fn process_is_alive(_pid: u32) -> bool {
-    true
 }
 
 pub(super) fn normalize_component_path(component_path: &Path) -> PathBuf {

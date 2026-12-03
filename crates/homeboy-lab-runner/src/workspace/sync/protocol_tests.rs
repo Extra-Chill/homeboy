@@ -125,7 +125,12 @@ fn commit_rejects_corrupt_bytes_before_publishing_anything() {
             .contains("digest mismatch")
     );
     assert!(!destination.exists());
-    assert!(!Path::new(&workspace_metadata_path(destination.to_str().unwrap())).exists());
+    assert!(!Path::new(
+        &homeboy_lab_contract::lab::handoff::runner_workspace_metadata_path(
+            destination.to_str().unwrap()
+        )
+    )
+    .exists());
 }
 
 #[test]
@@ -153,7 +158,12 @@ fn interrupted_commit_replay_converges_without_replacing_another_lease() {
     assert!(materialization_commit_controlled(incoming.path(), &control).is_err());
     assert!(destination.exists());
     assert!(
-        Path::new(&workspace_metadata_path(destination.to_str().unwrap())).exists(),
+        Path::new(
+            &homeboy_lab_contract::lab::handoff::runner_workspace_metadata_path(
+                destination.to_str().unwrap()
+            )
+        )
+        .exists(),
         "metadata precedes visibility"
     );
     // A reconnect re-sends the immutable stream. The existing complete tree is

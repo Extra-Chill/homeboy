@@ -691,11 +691,36 @@ fn attach_readiness_evidence(
     error.details["readiness_state"] = serde_json::json!(readiness.state);
     error.details["readiness_reasons"] = serde_json::json!(readiness.reasons);
     error.details["lab_readiness"] = serde_json::json!(readiness);
+    if let Some(capacity) = runner_capacity_error(readiness) {
+        return capacity;
+    }
     if readiness.state == READINESS_UNOBSERVED {
         error.details["admission_wait"] = serde_json::json!(READINESS_UNOBSERVED);
         error = error.with_retryable(true);
     }
     error
+}
+
+/// A busy runner is temporarily unable to admit a workload, not invalid input.
+pub fn runner_capacity_error(readiness: &LabReadinessSnapshot) -> Option<crate::Error> {
+    let details = serde_json::json!({
+        "runner_id": readiness.selected_runner_id,
+        "readiness_state": readiness.state,
+        "readiness_reasons": readiness.reasons,
+        "lab_readiness": readiness,
+    });
+    crate::substrate_wait::capacity_refusal(&details).then(|| {
+        crate::Error::new(
+            crate::ErrorCode::RunnerCapacityBusy,
+            format!(
+                "Lab runner `{}` is at capacity ({})",
+                readiness.selected_runner_id.as_deref().unwrap_or("unknown"),
+                readiness.reasons.join(", ")
+            ),
+            details,
+        )
+        .with_retryable(true)
+    })
 }
 
 /// The refusal for an explicitly selected runner without admitted readiness.

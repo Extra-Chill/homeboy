@@ -3,9 +3,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-#[path = "src/git_watch_paths.rs"]
-mod git_watch_paths;
-
 fn main() {
     let manifest_dir =
         PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR missing"));
@@ -16,7 +13,6 @@ fn main() {
     let manifest = root.join("Cargo.toml");
 
     println!("cargo:rerun-if-changed=../../Cargo.toml");
-    println!("cargo:rerun-if-changed=src/git_watch_paths.rs");
     println!(
         "cargo:rustc-env=HOMEBOY_PRODUCT_VERSION={}",
         root_package_version(&manifest)
@@ -69,15 +65,22 @@ fn rerun_if_changed_when_present(root: &Path, path: &Path) {
 
 fn emit_git_identity(root: &Path) {
     let git_dir = resolve_git_dir(root).unwrap_or_else(|| root.join(".git"));
-    let common_dir = git_common_dir(root, &git_dir).unwrap_or_else(|| git_dir.clone());
-    let head = fs::read_to_string(git_dir.join("HEAD")).ok();
-    for path in git_watch_paths::git_watch_paths(
-        &git_dir,
-        &common_dir,
-        head.as_deref(),
-        "refs/notes/homeboy-snapshot",
-    ) {
-        rerun_if_changed_when_present(root, &path);
+    // Ask Git where each shared ref lives without resolving repository identity
+    // in this build script (which runs before homeboy-core can be built).
+    let git_path = |name: &str| {
+        git_output(root, &["rev-parse", "--git-path", name])
+            .map(|path| root.join(path))
+            .unwrap_or_else(|| git_dir.join(name))
+    };
+    let head_path = git_dir.join("HEAD");
+    rerun_if_changed_when_present(root, &head_path);
+    for name in ["packed-refs", "refs/notes/homeboy-snapshot"] {
+        rerun_if_changed_when_present(root, &git_path(name));
+    }
+    if let Ok(head) = fs::read_to_string(head_path) {
+        if let Some(reference) = head.trim().strip_prefix("ref: ") {
+            rerun_if_changed_when_present(root, &git_path(reference));
+        }
     }
 
     // `.git/index` is deliberately NOT declared. This build script runs
@@ -178,16 +181,6 @@ fn synthetic_snapshot_provenance(root: &Path) -> Option<SyntheticSnapshotProvena
     Some(SyntheticSnapshotProvenance {
         commit: source_head.to_string(),
         dirty,
-    })
-}
-
-fn git_common_dir(root: &Path, _git_dir: &Path) -> Option<PathBuf> {
-    let common_dir = git_output(root, &["rev-parse", "--git-common-dir"])?;
-    let common_dir = PathBuf::from(common_dir);
-    Some(if common_dir.is_absolute() {
-        common_dir
-    } else {
-        root.join(common_dir).canonicalize().ok()?
     })
 }
 

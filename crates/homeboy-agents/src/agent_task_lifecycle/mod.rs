@@ -115,13 +115,13 @@ pub use lifecycle_record_ops::cook_attempt_run_id;
 pub use lifecycle_runner_projection::*;
 #[cfg(any(test, feature = "test-support"))]
 pub use lifecycle_store::observation_opens_for_test;
-pub use lifecycle_store::AgentTaskLifecycleStore;
 pub(crate) use lifecycle_store::{snapshot_from_run, AgentTaskRecordPageRecord, SealedWrite};
+pub use lifecycle_store::{AgentTaskLifecycleStore, RecordMutation};
 pub use lifecycle_transport_proxy::*;
 pub use logs_projection::*;
 pub use private_attachment::*;
 pub use records::*;
-pub use run_owner::{ProcessOwner, RunOwnerRole, StoredRunOwner};
+pub use run_owner::{DaemonJobOwner, ProcessOwner, RunOwnerRole, StoredRunOwner};
 #[cfg(any(test, feature = "test-support"))]
 pub use runner_continuation::{
     clear_runner_continuation_provider_for_test, RunnerContinuationTestGuard,

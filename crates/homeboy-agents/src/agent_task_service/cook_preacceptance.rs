@@ -69,30 +69,12 @@ pub(super) fn resolve_before_provisioning(
         run_id,
         "lab_preacceptance",
         || {
-            // A runner momentarily full of short-lived gate jobs is busy, not
-            // broken: wait through transient refusals the way the Lab handoff
-            // does instead of terminalizing the Cook (#19733). Hard refusals
-            // still fail on the first attempt.
-            Ok(homeboy_core::substrate_wait::wait_through(
-                "Cook Lab preacceptance",
-                homeboy_core::substrate_wait::SUBSTRATE_WAIT_DEADLINE,
-                || super::cook_spine::provider_lookup_cancelled(lifecycle, cook_id, run_id),
-                |error, waited| {
-                    let _ = report_cook_progress(
-                        lifecycle,
-                        observer,
-                        cook_id,
-                        run_id,
-                        "lab_preacceptance",
-                        1,
-                        Some(&format!(
-                            "waiting through retryable runner condition (waited {}s): {}",
-                            waited.as_secs(),
-                            error.message
-                        )),
-                    );
-                },
-                || dispatcher.prepare_for_cook(),
+            Ok(prepare_through_admission(
+                lifecycle,
+                observer,
+                cook_id,
+                run_id,
+                dispatcher.as_ref(),
             ))
         },
     )?;
@@ -112,6 +94,7 @@ pub(super) fn resolve_before_provisioning(
     receipt.error_code = Some(error.code.as_str().to_string());
     let record = lifecycle.read_record(run_id)?;
     if !matches!(decision.requested, Placement::Auto | Placement::LabOrLocal)
+        || homeboy_core::substrate_wait::capacity_refusal(&error.details)
         || !decision.permits_local_fallback()
         || runner.source != RunnerSelectionSource::Policy
         || !dispatcher.allows_preacceptance_fallback()
@@ -144,6 +127,54 @@ pub(super) fn resolve_before_provisioning(
     options.provider_transport.attempt_dispatcher = None;
     lifecycle.record_lab_preacceptance(run_id, receipt)?;
     record_local_outcome(lifecycle, run_id, &decision)
+}
+
+/// Prepare transport while the Cook still owns the queued attempt. Both
+/// dispatcher paths use the existing Lab admission deadline and backoff.
+pub(super) fn prepare_through_admission(
+    lifecycle: &AgentTaskLifecycleStore,
+    observer: Option<&CookProgressObserver<'_>>,
+    cook_id: &str,
+    run_id: &str,
+    dispatcher: &dyn AgentTaskCookAttemptDispatcher,
+) -> Result<()> {
+    let started_at = chrono::Utc::now().to_rfc3339();
+    let mut waited = false;
+    let result = homeboy_core::substrate_wait::wait_through(
+        "Cook Lab admission",
+        homeboy_core::substrate_wait::SUBSTRATE_WAIT_DEADLINE,
+        || super::cook_spine::provider_lookup_cancelled(lifecycle, cook_id, run_id),
+        |error, _| {
+            waited = true;
+            let _ = lifecycle.mutate_record(run_id, |record| {
+                record.metadata["lab_admission_wait"] = serde_json::json!({
+                    "status": "pending_resource_admission",
+                    "started_at": started_at,
+                    "blocker": error.message,
+                });
+                true
+            });
+            let _ = report_cook_progress(
+                lifecycle,
+                observer,
+                cook_id,
+                run_id,
+                "lab_preacceptance",
+                1,
+                Some(&error.message),
+            );
+        },
+        || dispatcher.prepare_for_cook(),
+    );
+    if waited {
+        let _ = lifecycle.mutate_record(run_id, |record| {
+            record
+                .metadata
+                .as_object_mut()
+                .is_some_and(|metadata| metadata.remove("lab_admission_wait").is_some())
+        });
+    }
+    result
 }
 
 fn record_local_outcome(

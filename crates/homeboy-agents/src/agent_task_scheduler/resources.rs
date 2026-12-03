@@ -38,24 +38,12 @@ pub(super) fn resource_is_busy(
 impl AgentTaskScheduleSupport {
     pub(crate) fn workspace_key(request: &AgentTaskRequest) -> Option<String> {
         let root = request.workspace.root.as_deref()?;
-        let git_identity = homeboy_core::git::run_git_output(
-            Path::new(root),
-            &[
-                "rev-parse",
-                "--show-toplevel",
-                "--path-format=absolute",
-                "--git-common-dir",
-            ],
-            "identify scheduler worktree",
-        );
-        if let Ok(output) = git_identity {
-            if output.status.success() {
-                let identity = String::from_utf8_lossy(&output.stdout);
-                let mut lines = identity.lines();
-                if let (Some(top_level), Some(common_dir)) = (lines.next(), lines.next()) {
-                    return Some(format!("git:{top_level}:{common_dir}"));
-                }
-            }
+        let path = Path::new(root);
+        if let (Some(top_level), Ok(common_dir)) = (
+            homeboy_core::git::toplevel(path),
+            homeboy_core::git::git_common_dir(path, None),
+        ) {
+            return Some(format!("git:{top_level}:{}", common_dir.display()));
         }
         Some(format!(
             "path:{}",

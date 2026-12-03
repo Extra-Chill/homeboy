@@ -56,46 +56,27 @@ if [[ "${1:-}" = */packages/cli/dist/index.js ]]; then
     exit 0
 fi
 shift
-prefix=""
-args=()
-while [ "$#" -gt 0 ]; do
-    case "$1" in
-        --prefix)
-            prefix="${2:-}"
-            shift 2
-            ;;
-        *)
-            args+=("$1")
-            shift
-            ;;
-    esac
-done
-[ -n "$prefix" ] || { echo "missing --prefix" >&2; exit 2; }
-printf '%s\n' "${args[*]}" >> "$NPM_CALLS"
+if [[ "${PWD##*/}" != .wp-codebox-candidate.* ]] || [ ! -d .git ] || [ ! -f package-lock.json ]; then
+    echo "expected npm to run inside the staged checkout, got $PWD" >&2
+    exit 2
+fi
+printf '%s\n' "$*" >> "$NPM_CALLS"
 if [ -n "${EXPECTED_WP_CODEBOX_SOURCE_SHA:-}" ]; then
     [ "${WP_CODEBOX_SOURCE_SHA:-}" = "$EXPECTED_WP_CODEBOX_SOURCE_SHA" ] || { echo "npm inherited stale WP_CODEBOX_SOURCE_SHA: ${WP_CODEBOX_SOURCE_SHA:-}" >&2; exit 2; }
     [ "${WP_CODEBOX_SOURCE_REF:-}" = "$EXPECTED_WP_CODEBOX_SOURCE_REF" ] || { echo "npm did not receive requested WP_CODEBOX_SOURCE_REF: ${WP_CODEBOX_SOURCE_REF:-}" >&2; exit 2; }
 fi
-case "${args[*]}" in
-    ci*)
-        case " ${args[*]} " in
-            *" --include=optional "*) ;;
-            *)
-                echo "expected npm ci to include optional dependencies: ${args[*]}" >&2
-                exit 2
-                ;;
-        esac
-        touch "${prefix}/npm-install-ran"
+case "$*" in
+    "ci --include=optional --no-fund --no-audit")
+        touch npm-install-ran
         ;;
     "run build")
-        if [ -e "${prefix}/packages/cli/dist/index.js" ]; then
+        if [ -e packages/cli/dist/index.js ]; then
             echo "stale CLI build output survived cache cleanup" >&2
             exit 2
         fi
-        mkdir -p "${prefix}/node_modules/@automattic/wp-codebox-core/dist"
-        mkdir -p "${prefix}/packages/cli/dist"
-        printf '%s\n' 'built' > "${prefix}/node_modules/@automattic/wp-codebox-core/dist/index.js"
-        cat > "${prefix}/packages/cli/dist/index.js" <<'CLI'
+        mkdir -p node_modules/@automattic/wp-codebox-core/dist packages/cli/dist
+        printf '%s\n' 'built' > node_modules/@automattic/wp-codebox-core/dist/index.js
+        cat > packages/cli/dist/index.js <<'CLI'
 #!/usr/bin/env node
 const fs = require('node:fs');
 const path = require('node:path');
@@ -110,15 +91,15 @@ if (process.argv.includes('--version')) process.stdout.write(`${version}\n`);
 else if (process.argv.slice(-3).join(' ') === 'runtime descriptor --json') process.stdout.write(`${JSON.stringify(descriptor)}\n`);
 else process.exit(1);
 CLI
-        printf '%s\n' "// $(git -C "$prefix" rev-parse HEAD)" >> "${prefix}/packages/cli/dist/index.js"
-        chmod +x "${prefix}/packages/cli/dist/index.js"
+        printf '%s\n' "// $(git rev-parse HEAD)" >> packages/cli/dist/index.js
+        chmod +x packages/cli/dist/index.js
         if [ "${WAIT_FOR_BUILD:-}" = '1' ]; then
             touch "${UPDATE_READY}"
             while [ ! -f "${UPDATE_RELEASE}" ]; do sleep 0.01; done
         fi
         ;;
     *)
-        echo "unexpected npm args: ${args[*]}" >&2
+        echo "unexpected npm args: $*" >&2
         exit 2
         ;;
 esac
@@ -357,11 +338,11 @@ case "$DRY_RUN_OUTPUT" in
 esac
 
 PATH_WITHOUT_FAKE_BIN="$(printf '%s' "$PATH" | tr ':' '\n' | grep -v -F "$FAKE_BIN" | paste -sd ':' -)"
-OUTPUT="$(PATH="$PATH_WITHOUT_FAKE_BIN" "$SCRIPT" --source "$REMOTE_REPO" --ref "$INITIAL_SHA" --cache-dir "$CACHE_DIR" --npm "${FAKE_BIN}/npm")"
+OUTPUT="$(cd "$WORK_DIR" && PATH="$PATH_WITHOUT_FAKE_BIN" "$SCRIPT" --source "$REMOTE_REPO" --ref "$INITIAL_SHA" --cache-dir "${WORK_DIR}/relative-npm/source" --npm ./bin/npm)"
 case "$OUTPUT" in
     *"WP Codebox cache SHA: ${INITIAL_SHA}"*) ;;
     *)
-        echo "Expected absolute npm path run to succeed" >&2
+        echo "Expected relative npm path run to succeed" >&2
         echo "$OUTPUT" >&2
         exit 1
         ;;

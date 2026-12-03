@@ -1,4 +1,5 @@
 use clap::{Args, CommandFactory, Subcommand};
+use homeboy_engine_primitives::text::truncate_chars;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -735,11 +736,11 @@ fn bounded_status_projection(status: &DaemonStatus) -> Value {
         .map(|job| {
             json!({
                 "job_id": job.job_id,
-                "operation": bounded_text(&job.operation),
+                "operation": truncate_chars(&job.operation, COMPACT_STATUS_TEXT_LIMIT, "..."),
                 "status": job.status,
                 "disposition": job.disposition,
                 "child_pid": job.child_pid,
-                "linked_durable_run_id": job.linked_durable_run_id.as_deref().map(bounded_text),
+                "linked_durable_run_id": job.linked_durable_run_id.as_deref().map(|value| truncate_chars(value, COMPACT_STATUS_TEXT_LIMIT, "...")),
             })
         })
         .collect::<Vec<_>>();
@@ -757,14 +758,14 @@ fn bounded_status_projection(status: &DaemonStatus) -> Value {
         "fresh": status.fresh,
         "reachable": status.reachable,
         "admits_work": status.admits_work(),
-        "summary": bounded_text(&status.summary),
+        "summary": truncate_chars(&status.summary, COMPACT_STATUS_TEXT_LIMIT, "..."),
         "daemon": {
             "lease_id": status.freshness.lease_id,
             "pid": status.freshness.pid,
-            "address": status.state.as_ref().map(|state| bounded_text(&state.address)),
-            "active_build": status.freshness.daemon_build_identity.as_deref().map(bounded_text),
-            "active_version": status.freshness.daemon_version.as_deref().map(bounded_text),
-            "desired_build": bounded_text(&homeboy::core::build_identity::current().display),
+            "address": status.state.as_ref().map(|state| truncate_chars(&state.address, COMPACT_STATUS_TEXT_LIMIT, "...")),
+            "active_build": status.freshness.daemon_build_identity.as_deref().map(|value| truncate_chars(value, COMPACT_STATUS_TEXT_LIMIT, "...")),
+            "active_version": status.freshness.daemon_version.as_deref().map(|value| truncate_chars(value, COMPACT_STATUS_TEXT_LIMIT, "...")),
+            "desired_build": truncate_chars(&homeboy::core::build_identity::current().display, COMPACT_STATUS_TEXT_LIMIT, "..."),
             "service_manager": status.service_manager(),
         },
         "owner_lock": status.owner_lock,
@@ -773,7 +774,7 @@ fn bounded_status_projection(status: &DaemonStatus) -> Value {
             "stale_reason_code": status.freshness.stale_reason_code,
             "restartable": status.freshness.restartable,
             "replacement_blocked": status.replacement_blocked,
-            "blocker": status.replacement_blocked_reason.as_deref().map(bounded_text),
+            "blocker": status.replacement_blocked_reason.as_deref().map(|value| truncate_chars(value, COMPACT_STATUS_TEXT_LIMIT, "...")),
             "next_actions": next_actions,
         },
         "active_jobs": active_jobs,
@@ -803,10 +804,6 @@ fn status_projection_bytes(projection: &Value) -> usize {
     serde_json::to_vec(&DaemonOutput::Status(projection.clone()))
         .expect("daemon status output serializes")
         .len()
-}
-
-fn bounded_text(value: &str) -> String {
-    homeboy_engine_primitives::text::truncate_chars(value, COMPACT_STATUS_TEXT_LIMIT, "...")
 }
 
 /// Resolve the recovery for the local daemon and either print it or run it.

@@ -1,6 +1,7 @@
+use homeboy_core::paths::{normalize_repo_path, RepoPathPolicy};
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Component as PathComponent, Path};
+use std::path::Path;
 use std::time::Duration;
 
 use serde::ser::SerializeStruct;
@@ -135,7 +136,7 @@ impl<'de> Deserialize<'de> for Manifest {
 
 impl Manifest {
     pub(super) fn digest(&self) -> String {
-        let mut hash = homeboy_engine_primitives::content_hash::sha256_hasher();
+        let mut hash = homeboy_engine_primitives::content_hash::Sha256::default();
         for (path, entry) in &self.entries {
             hash.update(path.as_bytes());
             hash.update([0]);
@@ -151,7 +152,7 @@ impl Manifest {
 
     pub(super) fn validate(&self) -> Result<(), Error> {
         for (path, entry) in &self.entries {
-            if normalize_path(path)? != *path {
+            if manifest_path_key(path)? != *path {
                 return Err(manifest_entry_error(
                     "receipt manifest contains an invalid entry",
                     path,
@@ -710,7 +711,7 @@ fn normalize_single_file_path(path: &Path) -> Result<String, Error> {
                 path.display().to_string(),
             )
         })?;
-    normalize_path(file_name)
+    manifest_path_key(file_name)
 }
 
 /// A failure reading or interpreting the canonical package archive, naming the
@@ -741,7 +742,7 @@ fn archive_manifest(path: &Path, exclusions: &[String]) -> Result<Manifest, Erro
             )
         })?;
         if !entry.is_dir() {
-            names.push(normalize_path(entry.name())?);
+            names.push(manifest_path_key(entry.name())?);
         }
     }
     let root = archive_root(&names);
@@ -756,7 +757,7 @@ fn archive_manifest(path: &Path, exclusions: &[String]) -> Result<Manifest, Erro
         if entry.is_dir() {
             continue;
         }
-        let name = normalize_path(entry.name())?;
+        let name = manifest_path_key(entry.name())?;
         let relative = root
             .as_deref()
             .and_then(|root| {
@@ -783,7 +784,7 @@ fn archive_manifest(path: &Path, exclusions: &[String]) -> Result<Manifest, Erro
         } else {
             TreeEntryKind::File
         };
-        let mut hash = homeboy_engine_primitives::content_hash::sha256_hasher();
+        let mut hash = homeboy_engine_primitives::content_hash::Sha256::default();
         let value = if kind == TreeEntryKind::Symlink {
             let mut target = String::new();
             std::io::Read::read_to_string(&mut entry, &mut target).map_err(|error| {
@@ -1112,7 +1113,7 @@ fn parse_remote_manifest(output: &str, exclusions: &[String]) -> Result<Manifest
         let value = fields
             .next()
             .ok_or_else(|| malformed_remote_field("value", line))?;
-        let path = normalize_path(path).map_err(|_| malformed_remote_field("path", path))?;
+        let path = manifest_path_key(path).map_err(|_| malformed_remote_field("path", path))?;
         if ignored(&path, exclusions) {
             continue;
         }
@@ -1194,39 +1195,24 @@ fn ignored(path: &str, exclusions: &[String]) -> bool {
     content_diff::excluded(path, exclusions) || content_diff::runtime_artifact(path)
 }
 
+fn manifest_path_key(path: &str) -> Result<String, Error> {
+    if !path
+        .bytes()
+        .any(|byte| matches!(byte, b'\0' | b'\n' | b'\r' | b'\t'))
+    {
+        if let Some(key) = normalize_repo_path(path, RepoPathPolicy::Strict) {
+            return Ok(key);
+        }
+    }
+    Err(unsafe_manifest_path(path))
+}
+
 fn unsafe_manifest_path(path: &str) -> Error {
     Error::invalid_argument_for(
         "manifest_path",
         format!("unsafe manifest path '{path}'"),
         path,
     )
-}
-
-fn normalize_path(path: &str) -> Result<String, Error> {
-    let path = path.replace('\\', "/");
-    if path.starts_with('/')
-        || path
-            .bytes()
-            .any(|byte| matches!(byte, b'\0' | b'\n' | b'\r' | b'\t'))
-    {
-        return Err(unsafe_manifest_path(&path));
-    }
-    let mut parts = Vec::new();
-    for part in path.split('/') {
-        match part {
-            "" | "." => continue,
-            ".." => return Err(unsafe_manifest_path(&path)),
-            _ => parts.push(part),
-        }
-    }
-    if parts.is_empty()
-        || Path::new(&path)
-            .components()
-            .any(|part| matches!(part, PathComponent::Prefix(_)))
-    {
-        return Err(unsafe_manifest_path(&path));
-    }
-    Ok(parts.join("/"))
 }
 
 /// A symlink the manifest refuses to record, naming both the entry that holds
@@ -1547,7 +1533,7 @@ mod tests {
     /// it is carried structurally rather than dropped.
     #[test]
     fn rejected_manifest_entries_name_the_offending_path() {
-        let unsafe_path = normalize_path("../outside").expect_err("traversal rejected");
+        let unsafe_path = manifest_path_key("../outside").expect_err("traversal rejected");
         assert_eq!(
             unsafe_path.details.get("id").and_then(|id| id.as_str()),
             Some("../outside")
@@ -1952,10 +1938,6 @@ mod tests {
             &[("./plugin//main.php", "one"), ("plugin/main.php", "two")],
         );
         assert!(archive_manifest(&package, &[]).is_err());
-        assert_eq!(
-            normalize_path("./plugin//main.php/").expect("normal path"),
-            "plugin/main.php"
-        );
 
         let traversal = temp.path().join("traversal.zip");
         write_zip(&traversal, &[("plugin/../outside", "bad")]);

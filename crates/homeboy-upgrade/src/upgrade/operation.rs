@@ -14,8 +14,8 @@ use serde_json::{json, Value};
 
 use homeboy_core::error::{Error, Result};
 use homeboy_core::observation::{
-    run_owner_pid, running_status_note, ActiveObservation, NewRunRecord, ObservationStore,
-    RunListFilter, RunRecord, RunStatus,
+    run_owner_pid, running_status_note, ActiveObservation, ObservationStore, RunListFilter,
+    RunRecord, RunStatus,
 };
 
 use super::runner_upgrade_provider::RunnerConvergenceProgress;
@@ -129,7 +129,7 @@ impl UpgradeOperation {
     pub fn start(command: impl Into<String>) -> Self {
         let metadata = initial_metadata();
         let observation = ActiveObservation::start_best_effort(
-            NewRunRecord::builder(UPGRADE_OPERATION_KIND)
+            homeboy_core::observation::NewRunRecordBuilder::new(UPGRADE_OPERATION_KIND)
                 .component_id("homeboy")
                 .command(command.into())
                 .current_homeboy_version()
@@ -160,7 +160,7 @@ impl UpgradeOperation {
     pub fn start_durable(command: impl Into<String>) -> Result<Self> {
         let metadata = initial_metadata();
         let observation = ActiveObservation::start(
-            NewRunRecord::builder(UPGRADE_OPERATION_KIND)
+            homeboy_core::observation::NewRunRecordBuilder::new(UPGRADE_OPERATION_KIND)
                 .component_id("homeboy")
                 .command(command.into())
                 .current_homeboy_version()
@@ -1279,7 +1279,8 @@ pub(crate) fn freeze_prior_replacements(current_operation_id: &str) -> Result<()
         // and records its own terminal state.
         if run.id == current_operation_id
             || run.metadata_json.get("replacement").is_none()
-            || run_owner_pid(&run).is_some_and(homeboy_core::process::pid_is_running)
+            || run_owner_pid(&run)
+                .is_some_and(homeboy_engine_primitives::command::process_is_running)
         {
             continue;
         }

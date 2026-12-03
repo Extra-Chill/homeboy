@@ -909,25 +909,8 @@ fn cargo_target_repository_identity(source_path: &Path) -> String {
         return remote_url;
     }
 
-    let common_dir = crate::git::run_git_output(
-        source_path.as_ref(),
-        &["rev-parse", "--git-common-dir"],
-        "git",
-    )
-    .ok()
-    .filter(|output| output.status.success())
-    .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
-    .filter(|value| !value.is_empty());
-    common_dir
-        .map(PathBuf::from)
-        .map(|path| {
-            if path.is_absolute() {
-                path
-            } else {
-                source_path.join(path)
-            }
-        })
-        .and_then(|path| fs::canonicalize(path).ok())
+    crate::git::git_common_dir(source_path.as_ref(), None)
+        .ok()
         .unwrap_or_else(|| source_path.to_path_buf())
         .to_string_lossy()
         .to_string()

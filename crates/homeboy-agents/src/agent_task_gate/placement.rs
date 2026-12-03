@@ -1223,7 +1223,7 @@ pub fn gate_execute_failure(receipt: &LabGateReceipt) -> Option<serde_json::Valu
 }
 
 pub(super) fn rebuild_terminal_step(report: &mut AgentTaskGateReport) {
-    report.step = PlanStep::builder(
+    report.step = homeboy_core::plan::PlanStepBuilder::new(
         report.id.clone(),
         "agent_task.gate",
         match report.status {
@@ -1261,7 +1261,7 @@ fn fail_for_workspace_mutation(
         mutation.differing_paths.join(", ")
     };
     let explanation = format!(
-        "the gate modified tracked files: {paths}; Lab gates must leave the candidate tree unchanged"
+        "the gate modified tracked files: {paths}; Lab gates must leave the candidate tree unchanged (build outputs the repository marks `linguist-generated` in .gitattributes are restored after each gate)"
     );
     report.stderr = if report.stderr.is_empty() {
         explanation.clone()

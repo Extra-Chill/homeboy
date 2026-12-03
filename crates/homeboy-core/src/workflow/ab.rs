@@ -7,6 +7,7 @@
 //! cancelling the instance stops both), a `verdict` step compares them, and an
 //! `always` `cleanup` step removes the checkouts.
 
+use homeboy_engine_primitives::text::short_sha;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -307,7 +308,7 @@ pub fn render_summary(verdict: &Value) -> String {
     let short = |side: &str| {
         verdict[side]["sha"]
             .as_str()
-            .map(|sha| sha.chars().take(12).collect::<String>())
+            .map(short_sha)
             .unwrap_or_default()
     };
     let run_id = |side: &str| verdict[side]["run_id"].as_str().unwrap_or("-").to_string();

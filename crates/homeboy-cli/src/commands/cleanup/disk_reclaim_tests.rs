@@ -192,6 +192,97 @@ fn automatic_retention_resumes_repo_artifacts_across_registered_roots() {
     });
 }
 
+#[test]
+fn automatic_retention_output_fits_workflow_step() {
+    use homeboy::core::daemon::workflow_job::MAX_OUTPUT_BYTES;
+
+    with_isolated_home(|home| {
+        let mut config = defaults::load_config();
+        config.retention.limit = 2;
+        config.retention.runtime_tmp_days = 2;
+        defaults::save_config(&config).expect("save retention policy");
+
+        let root = engine::temp::runtime_tmp_root().expect("runtime root");
+        std::fs::create_dir_all(&root).unwrap();
+        // Fresh entries are inspected but do not use the mutation budget.
+        let fresh = 750;
+        for index in 0..fresh {
+            std::fs::write(
+                root.join(format!("a-{index:04}-{}", "x".repeat(200))),
+                b"fresh",
+            )
+            .unwrap();
+        }
+        // Both the aggregate runtime-tmp category and the dedicated owner
+        // get a turn. Leave enough expired entries for the latter to page.
+        for index in 0..5 {
+            let path = root.join(format!("z-{index}"));
+            std::fs::write(&path, b"old").unwrap();
+            std::fs::File::open(path)
+                .unwrap()
+                .set_modified(SystemTime::now() - Duration::from_secs(3 * 86_400))
+                .unwrap();
+        }
+
+        let mut args = args_for(false, vec![]);
+        args.command = Some(CleanupCommand::AutomaticRetention);
+        let result = run(args, homeboy::cli_surface::Placement::Local);
+        let (output, exit_code) = result.expect("automatic retention");
+        assert_eq!(exit_code, 0);
+        let step_output = home.path().join("step-output.json");
+        crate::commands::utils::response::write_json_to_file_for_identity(
+            &Ok(output.clone()),
+            step_output.to_str().unwrap(),
+            exit_code,
+            &crate::commands::utils::response::CommandIdentity {
+                command: "cleanup".into(),
+                operation: Some("automatic-retention".into()),
+            },
+            None,
+        );
+        let bytes = std::fs::metadata(step_output).unwrap().len();
+        assert!(
+            bytes < MAX_OUTPUT_BYTES,
+            "workflow output was {bytes} bytes"
+        );
+
+        let runtime = &output["cleanup"]["runtime_tmp"];
+        assert_eq!(runtime["cleanup"]["inspected_count"], fresh + 2);
+        assert_eq!(runtime["cleanup"]["removed_count"], 2);
+        assert_eq!(runtime["reclaimed_bytes"], 6);
+        assert!(runtime["next_cursor"].is_string());
+        let detail = std::fs::read(output["detail_file"].as_str().expect("detail file")).unwrap();
+        assert!(detail.len() > MAX_OUTPUT_BYTES as usize);
+        let detail: Value = serde_json::from_slice(&detail).unwrap();
+        let nested = |value: &Value| -> (usize, u64) {
+            let row = category(&value["cleanup"]["categories"], "runtime_tmp");
+            (
+                row["output"]["rows"].as_array().unwrap().len(),
+                row["output"]["rows_truncation"]["omitted_items"]
+                    .as_u64()
+                    .unwrap_or_default(),
+            )
+        };
+        let (shown, omitted) = nested(&output);
+        assert!(shown <= OutputBudget::COLLECTION.max_items);
+        assert_eq!(shown as u64 + omitted, (fresh + 2) as u64);
+        assert_eq!(nested(&detail), (fresh + 2, 0));
+
+        let full_runtime = &detail["cleanup"]["runtime_tmp"];
+        assert_eq!(runtime["next_cursor"], full_runtime["next_cursor"]);
+        let rows = runtime["cleanup"]["rows"].as_array().unwrap().len();
+        assert!(rows <= OutputBudget::COLLECTION.max_items);
+        assert_eq!(
+            full_runtime["cleanup"]["rows"].as_array().unwrap().len(),
+            fresh + 2
+        );
+        assert_eq!(
+            runtime["cleanup"]["rows_truncation"]["omitted_items"],
+            fresh + 2 - rows
+        );
+    });
+}
+
 fn write_retention_target(worktree: &Path) -> PathBuf {
     let target = worktree.join("target");
     std::fs::create_dir_all(&target).unwrap();

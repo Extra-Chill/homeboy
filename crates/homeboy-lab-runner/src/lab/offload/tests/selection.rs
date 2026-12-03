@@ -3,10 +3,10 @@ use super::*;
 #[test]
 fn real_offload_persists_selection_and_failed_preflight_spans() {
     crate::test_support::with_isolated_home(|_| {
-        use homeboy_core::observation::{NewRunRecord, ObservationStore, ACTIVE_RUN_ID_ENV};
+        use homeboy_core::observation::{ObservationStore, ACTIVE_RUN_ID_ENV};
         let store = ObservationStore::open_initialized().expect("store");
         let run = store
-            .start_run(NewRunRecord::builder("test").build())
+            .start_run(homeboy_core::observation::NewRunRecordBuilder::new("test").build())
             .expect("run");
         let prior = std::env::var_os(ACTIVE_RUN_ID_ENV);
         std::env::set_var(ACTIVE_RUN_ID_ENV, &run.id);

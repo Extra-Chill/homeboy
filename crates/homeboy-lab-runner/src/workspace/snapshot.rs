@@ -142,13 +142,6 @@ pub(super) fn snapshot_content_controlled(
     )
 }
 
-/// Return Git exclusion pathspecs with the same root and glob semantics as the
-/// snapshot traversal. A malformed Git pathspec is deliberately left to Git to
-/// reject so callers that validate provenance fail closed.
-pub(crate) fn snapshot_git_exclude_pathspecs(excludes: &[String]) -> Vec<String> {
-    homeboy_core::source_snapshot::git_exclude_pathspecs(excludes)
-}
-
 /// Stable v2 digest of the files a snapshot materializes, portable across
 /// controller and runner paths and also used as `snapshot_identity`.
 /// The declared permission policy is part of the algorithm marker so a digest
@@ -301,7 +294,7 @@ fn content_hash_root(path: &Path) -> Result<std::path::PathBuf> {
 // The content identity encoding. The walk and Git respelling both hash
 // through these encoders so the two can never disagree on the format.
 fn content_identity_hasher(algorithm: &str) -> Sha256 {
-    let mut hasher = homeboy_engine_primitives::content_hash::sha256_hasher();
+    let mut hasher = homeboy_engine_primitives::content_hash::Sha256::default();
     hasher.update(algorithm.as_bytes());
     hasher.update(b"\0");
     hasher
@@ -489,7 +482,7 @@ impl ContentHashTraversal<'_> {
                 hash_file_entry_header(self.hasher, &relative, hash_executable, metadata.len());
                 self.stats.files += 1;
                 self.stats.bytes = self.stats.bytes.saturating_add(metadata.len());
-                let mut file_hash = homeboy_engine_primitives::content_hash::sha256_hasher();
+                let mut file_hash = homeboy_engine_primitives::content_hash::Sha256::default();
                 let bytes = read_open_file_chunks(file, self.control, |chunk| {
                     self.hasher.update(chunk);
                     file_hash.update(chunk);
@@ -1800,7 +1793,7 @@ pub(crate) fn replay_artifact_identity(path: &Path, excludes: &[String]) -> Resu
     let mut policy = excludes.to_vec();
     policy.sort();
     policy.dedup();
-    let mut hasher = homeboy_engine_primitives::content_hash::sha256_hasher();
+    let mut hasher = homeboy_engine_primitives::content_hash::Sha256::default();
     hasher.update(b"homeboy/lab-replay-artifact/v1\0");
     hasher.update(content.as_bytes());
     hasher.update(b"\0");
@@ -1950,7 +1943,7 @@ pub(super) fn stream_snapshot_controlled(
 const SNAPSHOT_COPY_CHUNK_BYTES: usize = 64 * 1024;
 
 pub(super) fn snapshot_file_sha256(path: &Path, control: &WorkspaceControl) -> Result<String> {
-    let mut hash = homeboy_engine_primitives::content_hash::sha256_hasher();
+    let mut hash = homeboy_engine_primitives::content_hash::Sha256::default();
     read_file_chunks(path, control, |chunk| {
         hash.update(chunk);
         Ok(())

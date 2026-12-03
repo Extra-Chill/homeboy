@@ -8,12 +8,11 @@
 //! Each fact is stored once. The attempt's run ID, its outcome, its executor
 //! evidence and its artifact projection are read from their owners, so the
 //! continuation holds only what it alone decides: the owed work's stage,
-//! budget and generation, and the consumer job it was handed to.
+//! budget and generation, and why scheduling could not start. The consumer
+//! job is a stored run owner.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-
-use super::run_owner::{run_owner_liveness, OwnerLiveness, RunOwner};
 
 /// Continuation a terminal Cook attempt owes, and how its consumer was
 /// scheduled. Either half may be absent; an empty continuation is not stored.
@@ -22,7 +21,7 @@ pub struct CookContinuation {
     /// The owed work. Absent until a terminal attempt enqueues it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work: Option<CookContinuationWork>,
-    /// The consumer job the work was handed to, or why scheduling stopped.
+    /// Scheduling outcome. The job identity lives in the run owner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scheduler: Option<CookContinuationScheduler>,
 }
@@ -100,7 +99,7 @@ impl CookContinuationWork {
     /// drivers.
     pub fn claim_abandoned(&self) -> bool {
         self.owner_pid()
-            .is_some_and(|pid| run_owner_liveness(&RunOwner::process(pid)) != OwnerLiveness::Live)
+            .is_some_and(|pid| !homeboy_engine_primitives::command::process_is_running(pid))
     }
 
     /// The claim held by a live owner.
@@ -109,13 +108,10 @@ impl CookContinuationWork {
     }
 }
 
-/// The consumer job a pending continuation was handed to, or why a
-/// scheduling pass could not queue it.
+/// Outcome of a scheduling pass.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum CookContinuationScheduler {
-    /// A controller job consumes the pending work.
-    Scheduled { job_id: String },
     /// The attempt's artifact projection is not ready; its status lives in
     /// the projection itself.
     AwaitingArtifactProjection { reason: String },
@@ -184,12 +180,11 @@ mod tests {
                         owner_pid: 1,
                         cancel_requested: false,
                     })),
-                    scheduler: Some(CookContinuationScheduler::Scheduled { job_id: "7".into() }),
+                    scheduler: None,
                 },
                 serde_json::json!({
                     "work": {"cook_id": "cook", "state": "claimed", "claim_identity": "1-x",
-                             "owner_pid": 1, "retries": 1, "generation": 2},
-                    "scheduler": {"status": "scheduled", "job_id": "7"},
+                             (super::super::run_owner::OWNER_PID_DETAIL): 1, "retries": 1, "generation": 2},
                 }),
             ),
             (

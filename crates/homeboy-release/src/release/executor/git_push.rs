@@ -6,6 +6,7 @@
 
 use homeboy_core::component::Component;
 use homeboy_core::error::{Error, Result};
+use homeboy_engine_primitives::text::short_sha;
 
 use super::super::advanced_remote::{
     push_release_branch, rebase_onto_advanced_remote_and_push, AdvancedRemoteRecovery,
@@ -289,7 +290,7 @@ fn recover_advanced_remote_push(
         "release",
         "Rebasing release commit onto advanced remote {} ({})...",
         branch,
-        &remote_commit[..remote_commit.len().min(8)]
+        short_sha(&remote_commit)
     );
     rebase_onto_advanced_remote_and_push(
         component,

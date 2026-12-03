@@ -131,7 +131,7 @@ Installs an extension into Homeboy's extensions directory.
 
 ```sh
 homeboy extension refresh <installed-id>
-homeboy extension refresh <source> [--id <extension_id>] [--ref <git-ref>]
+homeboy extension refresh <source> [--id <extension_id>] [--ref <git-ref>] [--skip-setup]
 ```
 
 Refreshes an installed extension and reruns setup. Refresh by ID reuses the
@@ -139,6 +139,9 @@ recorded source and requested ref; `--ref` can override the saved ref for Git
 URLs. A live local link refreshed by ID stays linked. An explicit local path
 creates a managed snapshot so the install survives cleanup of the input
 checkout. Use `install --replace` to switch a snapshot to a live link.
+With `--skip-setup`, refresh only materializes the tree. Run
+`homeboy extension setup <installed-id>` once the required runtimes are on PATH.
+A later setup failure does not roll back the tree installed by `--skip-setup`.
 
 For a checkout containing multiple extensions, supply `--id` to resolve the
 manifest from the checkout root. Older snapshots that recorded only the

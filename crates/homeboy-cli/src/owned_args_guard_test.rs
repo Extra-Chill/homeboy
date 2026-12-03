@@ -46,10 +46,6 @@ const ACKNOWLEDGED_RAW_ARGV_FLAG_SCANS: &[(&str, &str)] = &[
         "scans past the separator: a forwarded runner flag can satisfy this predicate",
     ),
     (
-        "cli_runtime.rs::is_runs_list_runner_option",
-        "scans past the separator: a forwarded runner flag can satisfy this predicate",
-    ),
-    (
         "cli_runtime.rs::is_top_level_version_request",
         "cannot be reached through a separator: an exact two-element slice pattern",
     ),

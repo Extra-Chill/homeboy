@@ -41,27 +41,29 @@ fn test_run_self_check_lint_workflow() {
 
 #[test]
 fn test_run_main_lint_workflow() {
-    let dir = tempfile::tempdir().expect("temp dir");
-    std::process::Command::new("git")
-        .args(["init"])
-        .current_dir(dir.path())
-        .output()
-        .expect("git init should run");
-    let run_dir = RunDir::create().expect("run dir");
-    let mut args = lint_args();
-    args.changed_only = true;
+    homeboy_core::test_support::with_isolated_home(|_| {
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::process::Command::new("git")
+            .args(["init"])
+            .current_dir(dir.path())
+            .output()
+            .expect("git init should run");
+        let run_dir = RunDir::create().expect("run dir");
+        let mut args = lint_args();
+        args.changed_only = true;
 
-    let result = run_main_lint_workflow(
-        &component(&dir.path().to_string_lossy()),
-        dir.path(),
-        args,
-        &run_dir,
-    )
-    .expect("unchanged git repo should skip lint runner");
+        let result = run_main_lint_workflow(
+            &component(&dir.path().to_string_lossy()),
+            dir.path(),
+            args,
+            &run_dir,
+        )
+        .expect("unchanged git repo should skip lint runner");
 
-    assert_eq!(result.status, "passed");
-    assert_eq!(result.exit_code, 0);
-    assert!(result.findings.is_none());
+        assert_eq!(result.status, "passed");
+        assert_eq!(result.exit_code, 0);
+        assert!(result.findings.is_none());
+    });
 }
 
 fn routed_lint_component(home: &Path, source: &Path, script: &str) -> Component {

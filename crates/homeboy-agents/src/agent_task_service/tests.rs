@@ -242,7 +242,7 @@ fn execution_step_admission_writers_commit_replacement_intents_atomically() {
         assert!(agent_task_lifecycle::defer_cook_runtime_admission_in_store(
             &store,
             "step-admission",
-            serde_json::json!({"pid": 1})
+            None,
         )
         .unwrap());
         let deferred = current_intent(&store, "step-admission");
@@ -317,7 +317,7 @@ fn execution_step_ordinary_retry_is_atomic_and_exact_executor_is_once_and_stale_
         assert!(agent_task_lifecycle::defer_cook_runtime_admission_in_store(
             &store,
             &retry.run_id,
-            serde_json::json!({})
+            None
         )
         .unwrap());
         let current = current_intent(&store, &retry.run_id);
@@ -407,7 +407,7 @@ fn execution_step_failed_writer_and_sqlite_conflict_leave_no_intent_or_lifecycle
         assert!(agent_task_lifecycle::defer_cook_runtime_admission_in_store(
             &store,
             "step-conflict",
-            serde_json::json!({})
+            None,
         )
         .is_err());
         assert_eq!(current_intent(&store, "step-conflict").epoch, 1);
@@ -700,7 +700,7 @@ fn execution_step_admission_failure_notifies_the_durable_route_once() {
             }),
         ).unwrap();
         manifest.id = "admission-test".into();
-        homeboy_core::extension::catalog::save_manifest(&manifest).unwrap();
+        homeboy_core::config::save(&manifest).unwrap();
         let store = test_lifecycle_store();
         let id = "admission-terminal-route";
         homeboy_core::notification_route::with_current(Some(route), || prepare_empty_admission(id));
@@ -1391,11 +1391,10 @@ fn execution_step_materialized_zero_execution_requeues_and_can_be_claimed_again(
         assert!(queued.metadata.get("interrupted_owner").is_none());
         assert_eq!(queued.provider_executions_consumed(), 0);
         assert_eq!(
-            queued.metadata["cook_runtime_admission"]["reason"],
-            "execution_step_interrupted"
-        );
-        assert_eq!(
-            queued.metadata["cook_runtime_admission"]["job_id"],
+            queued
+                .daemon_run_owner(agent_task_lifecycle::RunOwnerRole::RuntimeAdmission)
+                .unwrap()
+                .job_id,
             delivery.job_id
         );
         assert_eq!(
@@ -1478,7 +1477,7 @@ fn execution_step_materialized_provider_progress_still_interrupts_owner() {
         let record = store.read_record(child).unwrap();
         assert!(record.state().is_terminal());
         assert!(record.metadata["interrupted_owner"].is_object());
-        assert!(record.metadata.get("cook_runtime_admission").is_none());
+        assert!(record.metadata["execution_scheduling"]["runtime_deferred"].is_null());
     });
 }
 
@@ -1499,7 +1498,7 @@ fn execution_step_materialized_recovery_exhaustion_retains_interrupted_diagnosti
         let record = store.read_record(child).unwrap();
         assert_eq!(record.state(), RunExecutionState::Failed);
         assert!(record.metadata["interrupted_owner"].is_object());
-        assert!(record.metadata.get("cook_runtime_admission").is_none());
+        assert!(record.metadata["execution_scheduling"]["runtime_deferred"].is_null());
     });
 }
 
@@ -1517,12 +1516,10 @@ fn execution_step_published_admission_delivery_preserves_child_deferral_custody(
         .unwrap();
         agent_task_lifecycle::submit_plan_in_store(&store, &test_plan(), Some(child)).unwrap();
         agent_task_lifecycle::record_cook_attempt_in_store(&store, parent, 1, child).unwrap();
-        assert!(agent_task_lifecycle::defer_cook_runtime_admission_in_store(
-            &store,
-            child,
-            serde_json::json!({"operation": "promotion"})
-        )
-        .unwrap());
+        assert!(
+            agent_task_lifecycle::defer_cook_runtime_admission_in_store(&store, child, None)
+                .unwrap()
+        );
         let before = store.read_record(child).unwrap();
         delivery.outcome = homeboy_core::daemon::step_job::StepTerminalOutcome::Exited;
         delivery.exit_code = Some(75);

@@ -64,7 +64,9 @@ fn register_driver() {
 fn lease_store(lease_id: &str) -> JobStore {
     JobStore::open_without_reconciliation(paths::observation_db().expect("jobs path"))
         .expect("durable store")
-        .with_daemon_scope(daemon_scope_for_state_path(&state_path().expect("state")))
+        .with_daemon_scope(daemon_scope_for_state_path(
+            &crate::paths::daemon_state_file().expect("state"),
+        ))
         .with_daemon_lease(lease_id.to_string())
 }
 
@@ -170,7 +172,7 @@ fn reservation_holds_admission_without_failing_and_release_resumes() {
 fn daemon_plan_during_a_drain_lists_the_holder_jobs() {
     with_isolated_home(|_| {
         register_driver();
-        let path = state_path().expect("state path");
+        let path = crate::paths::daemon_state_file().expect("state path");
         let _lock = acquire_daemon_owner_lock_at(&path, Duration::ZERO).expect("serve lock");
         write_test_lease("holder-lease");
         let store = lease_store("holder-lease");

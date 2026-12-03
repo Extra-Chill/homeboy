@@ -2854,6 +2854,38 @@ fn preflight_hot_command_with_input(
             } else {
                 None
             };
+            // A pin chooses the runner, not whether it has room right now.
+            // Wait before making the immutable placement decision; never mark
+            // busy readiness as admitted or fall back to controller execution.
+            if let (Some(runner), Some(readiness)) = (cli.runner.as_deref(), lab_readiness.as_ref())
+            {
+                if matches!(&cli.command, Commands::Review(review)
+                    if matches!(&review.command, Some(crate::commands::review::ReviewCommand::Test(_))))
+                    && crate::core::parsed_command_preflight::runner_capacity_error(
+                        &resource_policy::lab_readiness_snapshot(readiness),
+                    )
+                    .is_some()
+                {
+                    match wait_for_review_runner_capacity(
+                        runner,
+                        readiness.clone(),
+                        live_lab_readiness,
+                    ) {
+                        Ok(ready) => lab_readiness = Some(ready),
+                        Err(error) => {
+                            let code =
+                                crate::commands::utils::response::exit_code_for_error(error.code);
+                            output_runtime::emit_json_result_for_identity(
+                                Err(error),
+                                output_file,
+                                code,
+                                command_identity,
+                            );
+                            return Some(code);
+                        }
+                    }
+                }
+            }
             // For `--placement auto` specifically, a disconnected runner gets
             // one bounded reconnect attempt before this command commits to
             // local execution. Explicit `--runner`/`--placement lab` pin their
@@ -3130,6 +3162,32 @@ fn should_refresh_terminal_lab_inventory(
         })
         && resource_policy::evaluate_with_runner_hint(hot_command, resources, lab_readiness)
             .is_some()
+}
+
+fn wait_for_review_runner_capacity(
+    runner: &str,
+    initial: crate::runner::runners::LabRunnerReadiness,
+    refresh: impl Fn(Option<&str>) -> crate::core::Result<crate::runner::runners::LabRunnerReadiness>,
+) -> crate::core::Result<crate::runner::runners::LabRunnerReadiness> {
+    use crate::core::{foreground_wait, parsed_command_preflight, substrate_wait};
+    let mut initial = Some(initial);
+    foreground_wait::with_foreground_wait(Default::default(), || {
+        substrate_wait::wait_through(
+            "Review test Lab admission",
+            substrate_wait::SUBSTRATE_WAIT_DEADLINE,
+            || false,
+            |_, _| {},
+            || {
+                let readiness = initial.take().map_or_else(|| refresh(Some(runner)), Ok)?;
+                match parsed_command_preflight::runner_capacity_error(
+                    &resource_policy::lab_readiness_snapshot(&readiness),
+                ) {
+                    Some(error) => Err(error),
+                    None => Ok(readiness),
+                }
+            },
+        )
+    })
 }
 
 fn live_lab_readiness(
@@ -3747,7 +3805,7 @@ fn is_interactive_shell() -> bool {
 }
 
 fn normalize_runs_runner_options(cli: &mut Cli, normalized_args: &[String]) {
-    if is_runs_list_runner_option(normalized_args)
+    if crate::commands::route::is_runs_list_runner_option(normalized_args)
         || matches!(&cli.command, Commands::Runs(args) if args.is_artifacts())
         || is_runs_artifact_get_runner_option(normalized_args)
         || matches!(&cli.command, Commands::Runs(args) if args.is_artifact_get())
@@ -3790,20 +3848,6 @@ fn explicit_runner_from_args(args: &[String]) -> Option<String> {
         }
     }
     None
-}
-
-fn is_runs_list_runner_option(args: &[String]) -> bool {
-    let Some(runs_index) = args.iter().position(|arg| arg == "runs") else {
-        return false;
-    };
-    let Some(list_index) = args.iter().position(|arg| arg == "list") else {
-        return false;
-    };
-
-    list_index > runs_index
-        && args.iter().enumerate().any(|(index, arg)| {
-            index > list_index && (arg == "--runner" || arg.starts_with("--runner="))
-        })
 }
 
 fn is_runs_artifact_get_runner_option(args: &[String]) -> bool {

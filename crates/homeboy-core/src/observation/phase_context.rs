@@ -91,7 +91,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = ObservationStore::open_initialized_at(dir.path().join("timing.db")).unwrap();
         let run = store
-            .start_run(super::super::NewRunRecord::builder("test").build())
+            .start_run(super::super::NewRunRecordBuilder::new("test").build())
             .unwrap();
         let _scope = for_run(&store, &run.id);
         let context = current();
@@ -122,7 +122,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = ObservationStore::open_initialized_at(dir.path().join("timing.db")).unwrap();
         let run = store
-            .start_run(super::super::NewRunRecord::builder("agent-task").build())
+            .start_run(super::super::NewRunRecordBuilder::new("agent-task").build())
             .unwrap();
         // Only the execution boundary knows about the store. Recovery and gates
         // (including a named worker) use the same context-free leaf API.
@@ -200,7 +200,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = ObservationStore::open_initialized_at(dir.path().join("guards.db")).unwrap();
         let run = store
-            .start_run(super::super::NewRunRecord::builder("bench").build())
+            .start_run(super::super::NewRunRecordBuilder::new("bench").build())
             .unwrap();
         {
             let _phase = store.phase_timer(&run.id).into_guard("bench");

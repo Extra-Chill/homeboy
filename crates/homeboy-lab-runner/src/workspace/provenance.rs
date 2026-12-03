@@ -5,8 +5,8 @@ use homeboy_core::observation::{LAB_OFFLOAD_METADATA_ENV, SOURCE_SNAPSHOT_METADA
 use homeboy_core::source_snapshot::SourceSnapshot;
 
 use super::snapshot::{
-    snapshot_git_exclude_pathspecs, workspace_content_hash_for_policy,
-    workspace_content_manifest_for_policy, WorkspaceContentManifest, WorkspaceContentManifestEntry,
+    workspace_content_hash_for_policy, workspace_content_manifest_for_policy,
+    WorkspaceContentManifest, WorkspaceContentManifestEntry,
 };
 use super::workspace_content_hash_algorithm;
 
@@ -283,7 +283,9 @@ fn git_status_ignoring_snapshot_excludes(
         "--".to_string(),
         ".".to_string(),
     ];
-    args.extend(snapshot_git_exclude_pathspecs(&provenance.sync_excludes));
+    args.extend(homeboy_core::source_snapshot::git_exclude_pathspecs(
+        &provenance.sync_excludes,
+    ));
     let args = args.iter().map(String::as_str).collect::<Vec<_>>();
     git_with_env(workspace, &args, &[])
 }
@@ -1007,7 +1009,9 @@ fn git_status_ignoring_snapshot_excludes_raw(
         "--".to_string(),
         ".".to_string(),
     ];
-    args.extend(snapshot_git_exclude_pathspecs(excludes));
+    args.extend(homeboy_core::source_snapshot::git_exclude_pathspecs(
+        excludes,
+    ));
     let args = args.iter().map(String::as_str).collect::<Vec<_>>();
     git_with_env(workspace, &args, &[])
 }

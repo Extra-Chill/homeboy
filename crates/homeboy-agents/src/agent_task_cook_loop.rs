@@ -2,6 +2,7 @@ use crate::agent_task_prompt_template::{
     apply_prompt_template, merge_homeboy_facts, replace_metadata_keeping_prompt_base,
     PromptPurpose, HOMEBOY_CONTEXT_INPUT_KEY,
 };
+use homeboy_engine_primitives::text::truncate_bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -1259,24 +1260,28 @@ fn bounded_diagnostics(
         .filter(|record| record_is_complete(record) && identities.insert(record.identity.clone()))
         .take(MAX_FAILURE_DIAGNOSTICS)
         .map(|record| AgentTaskCookLoopFailureDiagnostic {
-            schema: bounded_text(&record.schema, MAX_DIAGNOSTIC_FIELD_BYTES),
-            identity: bounded_text(&record.identity, MAX_DIAGNOSTIC_FIELD_BYTES),
-            summary: bounded_text(&record.summary, MAX_DIAGNOSTIC_FIELD_BYTES),
+            schema: truncate_bytes(&record.schema, MAX_DIAGNOSTIC_FIELD_BYTES, ""),
+            identity: truncate_bytes(&record.identity, MAX_DIAGNOSTIC_FIELD_BYTES, ""),
+            summary: truncate_bytes(&record.summary, MAX_DIAGNOSTIC_FIELD_BYTES, ""),
             source_location: record
                 .source_location
                 .as_deref()
-                .map(|value| bounded_text(value, MAX_DIAGNOSTIC_FIELD_BYTES)),
+                .map(|value| truncate_bytes(value, MAX_DIAGNOSTIC_FIELD_BYTES, "")),
             suggested_actions: record
                 .suggested_actions
                 .iter()
                 .take(MAX_DIAGNOSTIC_ACTIONS)
-                .map(|action| bounded_text(action, MAX_DIAGNOSTIC_FIELD_BYTES))
+                .map(|action| truncate_bytes(action, MAX_DIAGNOSTIC_FIELD_BYTES, ""))
                 .collect(),
             producer: AgentTaskGateDiagnosticProducer {
-                id: bounded_text(&record.producer.id, MAX_DIAGNOSTIC_FIELD_BYTES),
-                schema: bounded_text(&record.producer.schema, MAX_DIAGNOSTIC_FIELD_BYTES),
+                id: truncate_bytes(&record.producer.id, MAX_DIAGNOSTIC_FIELD_BYTES, ""),
+                schema: truncate_bytes(&record.producer.schema, MAX_DIAGNOSTIC_FIELD_BYTES, ""),
             },
-            full_evidence_ref: bounded_text(&record.full_evidence_ref, MAX_DIAGNOSTIC_FIELD_BYTES),
+            full_evidence_ref: truncate_bytes(
+                &record.full_evidence_ref,
+                MAX_DIAGNOSTIC_FIELD_BYTES,
+                "",
+            ),
         })
         .collect()
 }
@@ -1288,17 +1293,6 @@ fn record_is_complete(record: &AgentTaskGateDiagnosticRecord) -> bool {
         && !record.producer.id.is_empty()
         && !record.producer.schema.is_empty()
         && !record.full_evidence_ref.is_empty()
-}
-
-fn bounded_text(text: &str, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
-        return text.to_string();
-    }
-    let mut end = max_bytes;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text[..end].to_string()
 }
 
 fn gate_evidence_ref(run_id: &str, gate_id: &str) -> String {

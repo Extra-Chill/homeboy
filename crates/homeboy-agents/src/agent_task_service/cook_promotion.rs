@@ -2163,7 +2163,7 @@ pub(crate) fn replacement_gate_execution_owner_live(
 fn owns_replacement_gate(record: &agent_task_lifecycle::AgentTaskRunRecord) -> bool {
     record
         .run_owner(ReplacementGate)
-        .is_some_and(|owner| owner.process.pid == std::process::id())
+        .is_some_and(|owner| owner.pid() == Some(std::process::id()))
 }
 
 /// Written immediately before the first replacement gate command executes.
@@ -2292,7 +2292,7 @@ impl AdmittedGateJob {
         serde_json::json!({
             "runner_id": self.runner_id,
             "job_id": self.job_id,
-            "owner_pid": self.owner_pid,
+            (crate::agent_task_lifecycle::run_owner::OWNER_PID_DETAIL): self.owner_pid,
             "status": self.state.status,
             "running": self.running(),
             "adoptable": self.adoptable(),
@@ -2321,7 +2321,7 @@ fn dead_owner_admitted_gate_jobs(
     }
     let owner_pid = record
         .run_owner(ReplacementGate)
-        .map(|owner| owner.process.pid);
+        .and_then(|owner| owner.pid());
     let jobs = entry["jobs"].as_array()?;
     Some(
         jobs.iter()

@@ -183,7 +183,7 @@ pub(super) fn plan_component_deploys(
         }
     } else {
         steps.push(
-            PlanStep::builder(
+            homeboy_core::plan::PlanStepBuilder::new(
                 "deploy.selection",
                 "deploy_selection",
                 PlanStepStatus::Missing,
@@ -472,11 +472,15 @@ fn deploy_step(
     status: PlanStepStatus,
     selection_reason: &str,
 ) -> homeboy_core::plan::PlanStepBuilder {
-    PlanStep::builder(format!("deploy.{component_id}"), "deploy_component", status)
-        .label(format!("Deploy {component_id}"))
-        .scope(vec![component_id.to_string()])
-        .input_value("component_id", serde_json::json!(component_id))
-        .input_value("selection_reason", serde_json::json!(selection_reason))
+    homeboy_core::plan::PlanStepBuilder::new(
+        format!("deploy.{component_id}"),
+        "deploy_component",
+        status,
+    )
+    .label(format!("Deploy {component_id}"))
+    .scope(vec![component_id.to_string()])
+    .input_value("component_id", serde_json::json!(component_id))
+    .input_value("selection_reason", serde_json::json!(selection_reason))
 }
 
 fn selection_mode(config: &DeployConfig) -> &'static str {

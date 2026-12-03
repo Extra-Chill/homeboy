@@ -72,7 +72,7 @@ mod tests {
     fn test_store() -> homeboy::core::observation::ObservationStore {
         homeboy::core::observation::ObservationStore::open_initialized().expect("observation store")
     }
-    use homeboy::core::observation::{NewFindingRecord, NewRunRecord, ObservationStore};
+    use homeboy::core::observation::{NewFindingRecord, ObservationStore};
     use homeboy::test_support::with_isolated_home;
     use serde_json::json;
 
@@ -81,7 +81,7 @@ mod tests {
     fn labeled_run(store: &ObservationStore, label: &str) -> String {
         store
             .start_run(
-                NewRunRecord::builder("bench")
+                homeboy::core::observation::NewRunRecordBuilder::new("bench")
                     .component_id("homeboy")
                     .command(format!("homeboy bench homeboy --run-id {label}"))
                     .cwd_path(std::path::Path::new("/tmp/homeboy-fixture"))

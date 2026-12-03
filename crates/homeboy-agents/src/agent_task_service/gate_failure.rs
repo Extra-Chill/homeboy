@@ -9,13 +9,7 @@ use serde_json::{json, Value};
 /// stopped without a verdict under that fence was cancelled, not starved of
 /// its environment.
 pub fn gate_failure_projection(promotion: &Value, cancellation: Option<&Value>) -> Option<Value> {
-    let gates = promotion.get("deterministic_gates")?.as_array()?;
-    let (index, gate) = gates.iter().enumerate().find(|(_, gate)| {
-        matches!(
-            gate["status"].as_str(),
-            Some("failed" | "failure" | "unavailable" | "deferred")
-        )
-    })?;
+    let (index, gate) = first_rejecting_gate(promotion)?;
     Some(project_gate(
         promotion,
         index,
@@ -23,6 +17,21 @@ pub fn gate_failure_projection(promotion: &Value, cancellation: Option<&Value>) 
         cancellation,
         GATE_FAILURE_OUTPUT_TAIL_LINES,
     ))
+}
+
+/// The retained gate selected by the failure projection.
+pub fn first_rejecting_gate(promotion: &Value) -> Option<(usize, &Value)> {
+    promotion
+        .get("deterministic_gates")?
+        .as_array()?
+        .iter()
+        .enumerate()
+        .find(|(_, gate)| {
+            matches!(
+                gate["status"].as_str(),
+                Some("failed" | "failure" | "unavailable" | "deferred")
+            )
+        })
 }
 
 /// Output lines the rejecting gate's projection retains.

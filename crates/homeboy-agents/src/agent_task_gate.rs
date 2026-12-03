@@ -584,6 +584,24 @@ impl VerifyGateOptions {
         }
     }
 
+    /// Resolve explicit Homeboy command overrides before persisting a new gate policy.
+    pub fn select_extension_inputs(&mut self) -> Result<()> {
+        select_command_extension_inputs(self)
+    }
+
+    /// Check the same source closure the gate would materialize, without copying it.
+    pub fn validate_extension_inputs(&self) -> Result<()> {
+        let policy = &self.gate_environment;
+        if policy.extension_inputs.is_empty() {
+            return Ok(());
+        }
+        if !policy.isolate_home {
+            return Err(extension_inputs_require_isolated_home());
+        }
+        inspect_extension_inputs(Path::new("gate-home"), &policy.extension_inputs)?;
+        Ok(())
+    }
+
     /// The repository directories these gates operate in, for scoping a
     /// materialized workspace's dependency installs to what the gates need.
     /// `None` (keep every install) without declared command gates, with a
@@ -1661,7 +1679,7 @@ impl AgentTaskGateReport {
         .visibility(visibility)
         .reveal_policy(reveal_policy)
         .retryable(status == AgentTaskGateStatus::Failed);
-        let step = PlanStep::builder(
+        let step = homeboy_core::plan::PlanStepBuilder::new(
             id.clone(),
             "agent_task.gate",
             match status {
@@ -1744,11 +1762,15 @@ impl AgentTaskGateReport {
         .visibility(visibility)
         .reveal_policy(reveal_policy)
         .retryable(false);
-        let step = PlanStep::builder(id.clone(), "agent_task.gate", PlanStepStatus::Skipped)
-            .inputs(PlanValues::new().json("command", &command))
-            .output_value("skip_reason", serde_json::json!(&skip_reason))
-            .gate_result(gate_result)
-            .build();
+        let step = homeboy_core::plan::PlanStepBuilder::new(
+            id.clone(),
+            "agent_task.gate",
+            PlanStepStatus::Skipped,
+        )
+        .inputs(PlanValues::new().json("command", &command))
+        .output_value("skip_reason", serde_json::json!(&skip_reason))
+        .gate_result(gate_result)
+        .build();
         Self {
             schema: AGENT_TASK_GATE_REPORT_SCHEMA.to_string(),
             step,
@@ -1873,17 +1895,21 @@ impl AgentTaskGateReport {
         .visibility(self.visibility)
         .reveal_policy(self.reveal_policy)
         .retryable(false);
-        self.step = PlanStep::builder(self.id.clone(), "agent_task.gate", PlanStepStatus::Success)
-            .inputs(PlanValues::new().json("command", &self.command))
-            .output_value("exit_code", serde_json::json!(self.exit_code))
-            .output_value("accepted_inherited_failure", serde_json::json!(true))
-            .output_value("baseline_red", serde_json::json!(true))
-            .output_value(
-                "failure_origin",
-                serde_json::json!("inherited_infrastructure"),
-            )
-            .gate_result(gate_result)
-            .build();
+        self.step = homeboy_core::plan::PlanStepBuilder::new(
+            self.id.clone(),
+            "agent_task.gate",
+            PlanStepStatus::Success,
+        )
+        .inputs(PlanValues::new().json("command", &self.command))
+        .output_value("exit_code", serde_json::json!(self.exit_code))
+        .output_value("accepted_inherited_failure", serde_json::json!(true))
+        .output_value("baseline_red", serde_json::json!(true))
+        .output_value(
+            "failure_origin",
+            serde_json::json!("inherited_infrastructure"),
+        )
+        .gate_result(gate_result)
+        .build();
     }
 }
 
@@ -1943,7 +1969,8 @@ fn gate_report_schema() -> String {
 }
 
 fn default_gate_step() -> PlanStep {
-    PlanStep::builder("gate", "agent_task.gate", PlanStepStatus::Skipped).build()
+    homeboy_core::plan::PlanStepBuilder::new("gate", "agent_task.gate", PlanStepStatus::Skipped)
+        .build()
 }
 
 /// The captured output of a failed `homeboy review test` over a large suite

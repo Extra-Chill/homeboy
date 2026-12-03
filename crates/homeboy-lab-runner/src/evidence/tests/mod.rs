@@ -20,9 +20,7 @@ use homeboy_core::api_jobs::{
     RunnerJobProjection,
 };
 use homeboy_core::error::{Error, ErrorCode};
-use homeboy_core::observation::{
-    runs_service, ArtifactRecord, NewRunRecord, ObservationStore, RunRecord,
-};
+use homeboy_core::observation::{runs_service, ArtifactRecord, ObservationStore, RunRecord};
 
 use super::detail::{
     explicit_observation_run_ids, remote_detail_artifacts, remote_detail_to_run_record,
@@ -172,7 +170,7 @@ fn controller_terminal_metadata_uses_exact_visual_artifact_shape_and_validates_b
         );
         let store = ObservationStore::open_initialized().expect("store");
         let run = store
-            .start_run(NewRunRecord::builder("runner-exec").build())
+            .start_run(homeboy_core::observation::NewRunRecordBuilder::new("runner-exec").build())
             .expect("run");
         let source_dir = home.path().join("visual-compare/37-art-gallery-exhibition");
         fs::create_dir_all(&source_dir).expect("visual artifact directory");
@@ -241,7 +239,7 @@ fn controller_terminal_metadata_keeps_fetch_fallback_without_public_origin() {
         std::env::remove_var("HOMEBOY_PUBLIC_ARTIFACT_BASE_URL");
         let store = ObservationStore::open_initialized().expect("store");
         let run = store
-            .start_run(NewRunRecord::builder("runner-exec").build())
+            .start_run(homeboy_core::observation::NewRunRecordBuilder::new("runner-exec").build())
             .expect("run");
         let path = home.path().join("report.txt");
         fs::write(&path, b"controller bytes").expect("artifact");
@@ -272,7 +270,7 @@ fn controller_terminal_metadata_keeps_verified_bytes_when_public_alias_returns_4
         let public_url = serve_public_alias(404);
         let store = ObservationStore::open_initialized().expect("store");
         let run = store
-            .start_run(NewRunRecord::builder("runner-exec").build())
+            .start_run(homeboy_core::observation::NewRunRecordBuilder::new("runner-exec").build())
             .expect("run");
         let path = home.path().join("report.txt");
         let bytes = b"controller bytes";

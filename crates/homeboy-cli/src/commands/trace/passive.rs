@@ -5,7 +5,7 @@ use homeboy::core::engine::execution_context::{self, ResolveOptions};
 use homeboy::core::engine::run_dir::{self, RunDir};
 use homeboy::core::git::short_head_revision_at;
 use homeboy::core::io::{write_output_file_atomically, OutputWriteOptions};
-use homeboy::core::observation::{ActiveObservation, NewRunRecord, RunStatus};
+use homeboy::core::observation::{ActiveObservation, RunStatus};
 use homeboy::core::Error;
 use homeboy_core::extension::trace::{
     PassiveTraceCapture, TraceArtifact, TraceCommandOutput, TracePassiveOutput, TraceProbeConfig,
@@ -29,7 +29,7 @@ pub(super) fn run(args: PassiveTraceArgs) -> CmdResult<TraceCommandOutput> {
     let run_dir = RunDir::create()?;
     let trace_path = run_dir.step_file(run_dir::files::TRACE_RESULTS);
     let observation = ActiveObservation::start(
-        NewRunRecord::builder("observe")
+        homeboy::core::observation::NewRunRecordBuilder::new("observe")
             .component_id(ctx.component_id.clone())
             .command(observe_command(&args))
             .cwd_path(&ctx.source_path)

@@ -113,7 +113,7 @@ impl Serialize for FuzzOperationFamily {
     where
         S: Serializer,
     {
-        serializer.serialize_str(fuzz_operation_family_name(*self))
+        serializer.serialize_str(self.as_str())
     }
 }
 
@@ -145,20 +145,22 @@ impl<'de> Deserialize<'de> for FuzzOperationFamily {
     }
 }
 
-fn fuzz_operation_family_name(family: FuzzOperationFamily) -> &'static str {
-    match family {
-        FuzzOperationFamily::Read => "read",
-        FuzzOperationFamily::Create => "create",
-        FuzzOperationFamily::Update => "update",
-        FuzzOperationFamily::Delete => "delete",
-        FuzzOperationFamily::List => "list",
-        FuzzOperationFamily::Search => "search",
-        FuzzOperationFamily::Navigate => "navigate",
-        FuzzOperationFamily::Render => "render",
-        FuzzOperationFamily::Query => "query",
-        FuzzOperationFamily::Load => "load",
-        FuzzOperationFamily::Submit => "submit",
-        FuzzOperationFamily::PerformanceProbe => "performance_probe",
+impl FuzzOperationFamily {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Create => "create",
+            Self::Update => "update",
+            Self::Delete => "delete",
+            Self::List => "list",
+            Self::Search => "search",
+            Self::Navigate => "navigate",
+            Self::Render => "render",
+            Self::Query => "query",
+            Self::Load => "load",
+            Self::Submit => "submit",
+            Self::PerformanceProbe => "performance_probe",
+        }
     }
 }
 

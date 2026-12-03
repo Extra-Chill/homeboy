@@ -15,9 +15,9 @@ use std::time::Duration;
 use crate::error::{Error, Result};
 use crate::execution_contract::encode_uri_component;
 use crate::process::{
-    pid_has_ownership_token, pid_is_running, signal_pid, wait_for_pid_exit, SIGNAL_KILL,
-    SIGNAL_TERMINATE,
+    pid_has_ownership_token, signal_pid, wait_for_pid_exit, SIGNAL_KILL, SIGNAL_TERMINATE,
 };
+use homeboy_engine_primitives::command::process_is_running;
 use serde::Serialize;
 
 use super::acquire_daemon_job_admission_fence;
@@ -64,7 +64,7 @@ fn failed_startup_guard_reaps_its_exact_launcher_even_with_a_corrupt_lease() {
             }
             drop(attempt);
             assert!(
-                !pid_is_running(pid),
+                !process_is_running(pid),
                 "unpublished owned launcher must be reaped"
             );
             let mut status = 0;
@@ -372,7 +372,7 @@ pub(super) fn terminate_service_managed_daemon(state: &super::DaemonState) -> Re
         &super::DaemonLeaseIdentity::from_state(state),
     )?;
     if current.pid != state.pid
-        || !pid_is_running(state.pid)
+        || !process_is_running(state.pid)
         || !super::probe_daemon_owner_lock_at(&path)?
             .holder()
             .is_some_and(|holder| holder.published(&current))
@@ -427,7 +427,7 @@ pub fn ensure_running_with_replacement_operation(
         .state
         .filter(|state| state.startup_token == operation_id)
     {
-        if pid_is_running(state.pid) {
+        if process_is_running(state.pid) {
             return Ok(DaemonStartResult {
                 pid: state.pid,
                 address: state.address,
@@ -479,7 +479,7 @@ pub struct DaemonAttestAbsentResult {
 pub fn attest_absent(job_ids: &[uuid::Uuid]) -> Result<DaemonAttestAbsentResult> {
     let _lock = acquire_daemon_operation_lock()?;
     let _admission_fence = acquire_daemon_job_admission_fence()?;
-    let state_path = super::state_path()?;
+    let state_path = crate::paths::daemon_state_file()?;
     let owner_lock = try_acquire_daemon_owner_lock()?;
     let (live_lease_id, ownership_proof) = if owner_lock.is_some() {
         (
@@ -529,7 +529,7 @@ fn ensure_running_locked(addr: &str) -> Result<DaemonStartResult> {
     ensure_running_with_operations(
         acquire_daemon_operation_lock,
         read_status,
-        pid_is_running,
+        process_is_running,
         || start_or_return_live_unlocked(addr),
     )
 }
@@ -537,7 +537,7 @@ fn ensure_running_locked(addr: &str) -> Result<DaemonStartResult> {
 fn ensure_running_with_operations<Lock, AcquireLock, ReadStatus, PidIsRunning, Start>(
     acquire_lock: AcquireLock,
     read_status: ReadStatus,
-    pid_is_running: PidIsRunning,
+    probe_pid: PidIsRunning,
     start: Start,
 ) -> Result<DaemonStartResult>
 where
@@ -549,7 +549,7 @@ where
     let _lock = acquire_lock()?;
     let status = read_status()?;
     if let Some(state) = status.state {
-        if status.reachable && pid_is_running(state.pid) {
+        if status.reachable && probe_pid(state.pid) {
             return Ok(DaemonStartResult {
                 pid: state.pid,
                 address: state.address,
@@ -947,7 +947,7 @@ fn cleanup_startup_lease_at_path(startup_token: &str, state_path: &Path) -> Resu
     };
     if let Some(state) = state.filter(|state| state.startup_token == startup_token) {
         let identity = super::DaemonLeaseIdentity::from_state(&state);
-        if !pid_is_running(state.pid) {
+        if !process_is_running(state.pid) {
             super::remove_lease_if_identity_matches(state_path, &identity)?;
             cleanup.push(format!(
                 "startup cleanup observed an exit race and removed the stale token lease for pid {}",
@@ -994,7 +994,7 @@ fn terminate_token_owned_startup_process(
         startup_token,
         super::FORCE_STOP_WAIT,
         |pid, token| pid_has_ownership_token(pid, DAEMON_STARTUP_TOKEN_ENV, token),
-        pid_is_running,
+        process_is_running,
         signal_pid,
         wait_for_pid_exit,
     )
