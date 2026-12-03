@@ -2,6 +2,11 @@
 
 All notable changes to the **wordpress** extension will be documented in this file.
 
+## [3.58.15] - 2026-12-03
+
+### Fixed
+- pin WP Codebox v0.35.3
+
 ## [3.58.14] - 2026-12-03
 
 ### Fixed
