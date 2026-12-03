@@ -62,6 +62,10 @@ pub const STEP_LOG_FILE: &str = "step.log";
 /// The exit status atomically recorded by the child wrapper, including when
 /// its supervising daemon has restarted.
 pub const STEP_EXIT_FILE: &str = "exit.json";
+/// `step_outcome` of a step whose child ended by a signal rather than an
+/// exit: the wrapper records every exit in [`STEP_EXIT_FILE`], so a child
+/// that left no record was killed (#19282).
+pub const STEP_OUTCOME_SIGNALED: &str = "terminated_by_signal";
 /// The step's exact usage from its job cgroup, read before the cgroup goes.
 const STEP_USAGE_FILE: &str = "usage.json";
 
@@ -409,6 +413,9 @@ struct StepJobCheckpoint {
     child: Option<StepChild>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     exit_code: Option<i32>,
+    /// The signal that ended the child, when this daemon reaped it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    exit_signal: Option<i32>,
 }
 
 impl StepJobCheckpoint {
@@ -419,6 +426,7 @@ impl StepJobCheckpoint {
             phase: StepPhase::Waiting,
             child: None,
             exit_code: None,
+            exit_signal: None,
         }
     }
 
@@ -870,6 +878,8 @@ impl ControllerJobDriver for StepJobDriver {
                 "diagnostic": controller_job_driver::public_io_diagnostic(error),
                 "exit_code": error.details.get("exit_code").cloned().unwrap_or(Value::Null),
                 "step_outcome": error.details.get("step_outcome").cloned().unwrap_or(Value::Null),
+                "exit_signal": error.details.get("exit_signal").cloned().unwrap_or(Value::Null),
+                "log_bytes": error.details.get("log_bytes").cloned().unwrap_or(Value::Null),
                 "wait_reason": error.details.get("wait_reason").cloned().unwrap_or(Value::Null),
                 "runner_id": error.details.get("runner_id").cloned().unwrap_or(Value::Null),
                 "step_child": error.details.get("step_child").cloned().unwrap_or(Value::Null),
@@ -1191,6 +1201,7 @@ fn run_step(mut checkpoint: StepJobCheckpoint, job: &ControllerJobHandle) -> Res
         match process.try_wait() {
             Ok(Some(status)) => {
                 checkpoint.exit_code = status.code();
+                checkpoint.exit_signal = std::os::unix::process::ExitStatusExt::signal(&status);
                 break;
             }
             Ok(None) => std::thread::sleep(SUPERVISE_POLL),
@@ -1233,12 +1244,34 @@ fn finish(job_id: &str, checkpoint: StepJobCheckpoint) -> Result<Value> {
             error.details["exit_code"] = json!(code);
             Err(error)
         }
-        None => {
-            let mut error = Error::internal_unexpected("step child exit status is unknown");
-            error.details["step_outcome"] = json!("exit_status_unknown");
-            Err(error)
-        }
+        None => Err(signaled_step_error(job_id, checkpoint.exit_signal)),
     }
+}
+
+/// A child that ended without an exit status was killed: by `signal` when
+/// this daemon reaped it, otherwise before its wrapper could record an exit
+/// (a daemon adopting a child cannot observe the signal). The error names
+/// the outcome and what the child wrote, so an empty log is explained.
+fn signaled_step_error(job_id: &str, signal: Option<i32>) -> Error {
+    let log_bytes = step_job_dir(job_id)
+        .ok()
+        .and_then(|dir| std::fs::metadata(dir.join(STEP_LOG_FILE)).ok())
+        .map(|metadata| metadata.len());
+    let killed = match signal {
+        Some(signal) => format!("step child was killed by signal {signal}"),
+        None => "step child was killed before it recorded an exit status (its process tree was \
+                 signalled, e.g. when the daemon that launched it stopped)"
+            .to_string(),
+    };
+    let output = match log_bytes {
+        Some(0) => "; it wrote no output",
+        _ => "",
+    };
+    let mut error = Error::internal_unexpected(format!("{killed}{output}"));
+    error.details["step_outcome"] = json!(STEP_OUTCOME_SIGNALED);
+    error.details["exit_signal"] = json!(signal);
+    error.details["log_bytes"] = json!(log_bytes);
+    error
 }
 
 /// The cause a failed step child reported (#16273). A Homeboy command child
@@ -2896,6 +2929,87 @@ mod tests {
                 error["message"].as_str(),
                 Some("step child exited with status 1: adopted child crashed")
             );
+        });
+    }
+
+    /// A step whose wrapper is killed records how it ended, never "unknown"
+    /// (#19282): the reaping daemon names the signal, and an adopting daemon,
+    /// which cannot observe it, still reports the kill and the empty log.
+    #[test]
+    fn a_killed_step_wrapper_reports_its_signal_and_empty_log() {
+        with_isolated_home(|home| {
+            let kill_wrapper = "sleep 1; kill -9 $PPID";
+            let error_of = |store: &crate::api_jobs::JobStore| {
+                store.pending_step_terminal_deliveries().unwrap()[0]
+                    .error
+                    .clone()
+                    .expect("step error")
+            };
+
+            let harness = step_harness(
+                &request(kill_wrapper, EnvMaterializationPlan::default()),
+                home.path(),
+            );
+            harness.start_via_controller_boundary().unwrap();
+            let job = harness.wait_until_terminal().unwrap();
+            assert_eq!(job.status, crate::api_jobs::JobStatus::Failed);
+            let error = error_of(harness.store());
+            assert_eq!(
+                error["message"].as_str(),
+                Some("step child was killed by signal 9; it wrote no output")
+            );
+            assert_eq!(error["data"]["step_outcome"], STEP_OUTCOME_SIGNALED);
+            assert_eq!(error["data"]["exit_signal"], 9);
+
+            let path = home.path().join("adopted-step-jobs.sqlite");
+            let request = request(kill_wrapper, EnvMaterializationPlan::default());
+            let harness = ControllerJobHarness::durable(
+                Arc::new(StepJobDriver),
+                to_value(&request).unwrap(),
+                &path,
+                "original-lease",
+            )
+            .unwrap();
+            let dir = step_job_dir(&harness.handle().job_id()).unwrap();
+            std::fs::create_dir_all(&dir).unwrap();
+            let log = std::fs::File::create(dir.join(STEP_LOG_FILE)).unwrap();
+            let mut process = step_command(&request, &dir)
+                .stdout(Stdio::from(log.try_clone().unwrap()))
+                .stderr(Stdio::from(log))
+                .spawn()
+                .unwrap();
+            let mut checkpoint = StepJobCheckpoint::waiting(request);
+            checkpoint.phase = StepPhase::Running;
+            checkpoint.child = Some(StepChild {
+                pid: process.id(),
+                start_identity: crate::process::process_start_identity(process.id())
+                    .unwrap()
+                    .unwrap(),
+            });
+            harness
+                .handle()
+                .checkpoint(to_value(&checkpoint).unwrap())
+                .unwrap();
+            let restarted = harness.reopen(&path, "replacement-lease").unwrap();
+            let reaper = std::thread::spawn(move || process.wait());
+            restarted.recover_after_restart();
+            let job = restarted.wait_until_terminal().unwrap();
+            reaper.join().unwrap().unwrap();
+            assert_eq!(job.status, crate::api_jobs::JobStatus::Failed);
+            let error = error_of(restarted.store());
+            assert!(
+                error["message"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("step child was killed before it recorded an exit status"),
+                "{error}"
+            );
+            assert!(error["message"]
+                .as_str()
+                .unwrap()
+                .ends_with("; it wrote no output"));
+            assert_eq!(error["data"]["step_outcome"], STEP_OUTCOME_SIGNALED);
+            assert_eq!(error["data"]["log_bytes"], 0);
         });
     }
 

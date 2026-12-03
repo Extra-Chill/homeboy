@@ -555,8 +555,8 @@ fn execution_step_unknown_exit_preserves_missing_publication_context() {
         delivery.outcome = homeboy_core::daemon::step_job::StepTerminalOutcome::Failed;
         delivery.exit_code = None;
         delivery.error = Some(serde_json::json!({
-            "message": "step child exit status is unknown; refusing to report success",
-            "data": {"step_outcome": "exit_status_unknown"}
+            "message": "step child was killed by signal 9",
+            "data": {"step_outcome": "terminated_by_signal"}
         }));
         consume_execution_terminal_in_store(&store, &delivery).unwrap();
         let record = store.read_record("signal-exit").unwrap();
@@ -1370,8 +1370,8 @@ fn published_interrupted_delivery(
     let mut delivery = terminal_delivery(&current_intent(store, parent));
     delivery.outcome = homeboy_core::daemon::step_job::StepTerminalOutcome::Failed;
     delivery.error = Some(serde_json::json!({
-        "message": "step child exit status is unknown",
-        "details": {"step_outcome": "exit_status_unknown"}
+        "message": "step child was killed before it recorded an exit status",
+        "details": {"step_outcome": "terminated_by_signal"}
     }));
     delivery
 }
