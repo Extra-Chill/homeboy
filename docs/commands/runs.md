@@ -404,10 +404,10 @@ homeboy runs import --from-gh-actions \
 
 ### Durable Cook discovery
 
-`homeboy runs list --kind agent-task` returns the lifecycle discovery payload unchanged (not observation run records). `--active` adds liveness triage buckets, record health, and per-record reconciliation guidance. Record health counts readable and invalid lifecycle snapshots and samples why invalid rows were excluded. It does not repair those rows; inspect them with `homeboy runs show <run-id>`.
+`homeboy runs list --kind agent-task` returns the lifecycle discovery payload unchanged (not observation run records). `--kind cook` is an alias. `--active` adds liveness triage buckets, record health, and per-record reconciliation guidance. Record health counts readable and invalid lifecycle snapshots and samples why invalid rows were excluded. It does not repair those rows; inspect them with `homeboy runs show <run-id>`.
 
 Both modes default to 20 newest rows; `--limit 1` selects the newest match. Bounded pages inspect at most 100 physical rows and return at most 100 matches. `requested_limit` preserves a supplied limit above 100; `limit` reports the effective ceiling. Continue incomplete searches using `--cursor <next_cursor>` and the same filters. `--full` opts out of bounded pagination and conflicts with `--limit` and `--cursor`.
 
-Cook list filters: `--repo`, `--task-url`, `--run-placement`, `--parent-id`, `--branch`, `--workspace`, `--status` (queued/running/succeeded/failed/cancelled), and `--since` (RFC3339 or relative age). Active mode accepts only `--limit`, `--cursor`, `--branch`, and `--full`. Cook-only flags are rejected without `--kind agent-task`. Observation-only filters are rejected for Cook discovery.
+Cook list filters: `--repo`, `--task-url`, `--run-placement`, `--parent-id`, `--branch`, `--workspace`, `--status` (queued/running/succeeded/failed/cancelled), and `--since` (RFC3339 or relative age). `--repo`, `--task-url`, `--run-placement`, `--parent-id`, `--branch`, `--cursor`, and `--full` imply `--kind agent-task` when `--kind` is omitted and cannot be combined with other kinds. For example, `homeboy runs list --repo example-org/my-repo` lists durable Cook records for that repository. Active mode accepts only `--limit`, `--cursor`, `--branch`, and `--full`; with `--active` alone, specify `--kind agent-task` or `--kind cook`. Observation-only filters are rejected for Cook discovery.
 
 Fleet repair is `homeboy agent-task reconcile --all`: preview by default, mutation only with `--apply`. Use `agent-task reconcile <run-id>` for one run/group.
