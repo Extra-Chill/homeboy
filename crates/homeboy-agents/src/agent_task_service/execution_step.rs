@@ -876,8 +876,8 @@ pub(super) fn consume_execution_terminal_in_store(
             // whose exit status could not be observed. Parsed command failures
             // above remain authoritative.
             delivery.error.clone().filter(|error| {
-                error["data"]["step_outcome"] != "exit_status_unknown"
-                    && error["details"]["step_outcome"] != "exit_status_unknown"
+                error["data"]["step_outcome"] != step_job::STEP_OUTCOME_SIGNALED
+                    && error["details"]["step_outcome"] != step_job::STEP_OUTCOME_SIGNALED
             })
         });
     let reason = diagnostic
@@ -950,8 +950,8 @@ pub(super) fn consume_execution_terminal_in_store(
                 && (delivery.child.is_some()
                     || delivery.outcome == StepTerminalOutcome::Exited
                     || delivery.error.as_ref().is_some_and(|error| {
-                        error["data"]["step_outcome"] == "exit_status_unknown"
-                            || error["details"]["step_outcome"] == "exit_status_unknown"
+                        error["data"]["step_outcome"] == step_job::STEP_OUTCOME_SIGNALED
+                            || error["details"]["step_outcome"] == step_job::STEP_OUTCOME_SIGNALED
                     }))));
     let mut interrupted_attempt = None;
     let committed = store.transition_when(subject, |stored, write| {
