@@ -275,11 +275,18 @@ impl AgentTaskLifecycleStore {
         ObservationStore::open_initialized_in_roots(&self.roots)
     }
 
+    fn lock_is_held(&self) -> bool {
+        let lock_path = self.data_root().join("agent-task-runs/lifecycle.lock");
+        LIFECYCLE_LOCK_PATHS.with(|paths| paths.borrow().contains(&lock_path))
+    }
+
     /// Serialize lifecycle and Cook mutations, including nested store operations.
     ///
     /// Lock ordering: config → lifecycle store → subordinate stores/SQLite.
     /// Resolve config before entering this section; never acquire config locks
-    /// (including config read locks) while holding the lifecycle lock.
+    /// (including config read locks) while holding the lifecycle lock. Nested
+    /// annotations, advances and transitions leave terminal projection to the
+    /// outer transaction after it unlocks.
     pub fn with_store_lock<T>(&self, operation: impl FnOnce() -> Result<T>) -> Result<T> {
         let lock_path = self.roots.data().join("agent-task-runs/lifecycle.lock");
         LIFECYCLE_LOCK_PATHS.with(|paths| {
@@ -336,21 +343,17 @@ impl AgentTaskLifecycleStore {
 
             record.updated_at = Some(super::now_timestamp());
             super::start_run(&mut record);
-            self.advance_record_locked_without_terminal_projection(
-                record,
-                AgentTaskAdvance::Start,
-                |record, write| {
-                    record.record_runner_metadata(write, false);
-                    if let Some(intent_id) =
-                        record.metadata["execution_scheduling"]["current_intent_id"].as_str()
-                    {
-                        let step = execution_step_process(intent_id)?;
-                        record.execution_custody_mut(write).step = Some(step);
-                    }
-                    Ok(())
-                },
-            )
-            .map(Some)
+            self.advance_record(&mut record, AgentTaskAdvance::Start, |record, write| {
+                record.record_runner_metadata(write, false);
+                if let Some(intent_id) =
+                    record.metadata["execution_scheduling"]["current_intent_id"].as_str()
+                {
+                    let step = execution_step_process(intent_id)?;
+                    record.execution_custody_mut(write).step = Some(step);
+                }
+                Ok(())
+            })
+            .map(|()| Some(record))
         })
     }
 
@@ -364,16 +367,12 @@ impl AgentTaskLifecycleStore {
                 return Ok(false);
             }
             super::set_run_state(&mut record, super::RunExecutionState::Running);
-            self.advance_record_locked_without_terminal_projection(
-                record,
-                AgentTaskAdvance::Start,
-                |record, write| {
-                    record.record_runner_metadata(write, false);
-                    record.execution_custody_mut(write).step =
-                        Some(execution_step_process(&intent.intent_id)?);
-                    Ok(())
-                },
-            )?;
+            self.advance_record(&mut record, AgentTaskAdvance::Start, |record, write| {
+                record.record_runner_metadata(write, false);
+                record.execution_custody_mut(write).step =
+                    Some(execution_step_process(&intent.intent_id)?);
+                Ok(())
+            })?;
             Ok(true)
         })
     }
@@ -1377,12 +1376,24 @@ impl AgentTaskLifecycleStore {
     ) -> Result<()> {
         seal(record, &SealedWrite(()))?;
         let mut prepared = record.clone();
-        super::workspace_claims::renew_record_workspace_owner_in_store(
-            &super::workspace_claims::workspace_claim_store_at(self.data_root()),
-            &mut prepared,
-        )?;
+        let nested = self.lock_is_held();
+        // Admission and supervisor inheritance inside a larger transaction
+        // bind custody without changing the workspace lease.
+        if !nested
+            || !matches!(
+                kind,
+                AgentTaskAdvance::Start | AgentTaskAdvance::InheritExecutionSupervisor
+            )
+        {
+            super::workspace_claims::renew_record_workspace_owner_in_store(
+                &super::workspace_claims::workspace_claim_store_at(self.data_root()),
+                &mut prepared,
+            )?;
+        }
         let committed = self.with_store_lock(|| self.commit_advance_locked(&prepared, kind))?;
-        self.project_terminal_record_after_unlock(&committed.run_id)?;
+        if !nested {
+            self.project_terminal_record_after_unlock(&committed.run_id)?;
+        }
         *record = committed.with_read_base();
         Ok(())
     }
@@ -1420,17 +1431,6 @@ impl AgentTaskLifecycleStore {
         self.project_terminal_record_after_unlock(&committed.run_id)?;
         record.revision = committed.revision;
         Ok(())
-    }
-
-    /// [`Self::advance_record`] for a caller that owns the lifecycle lock.
-    pub(crate) fn advance_record_locked_without_terminal_projection(
-        &self,
-        mut record: AgentTaskRunRecord,
-        kind: AgentTaskAdvance,
-        seal: impl FnOnce(&mut AgentTaskRunRecord, &SealedWrite) -> Result<()>,
-    ) -> Result<AgentTaskRunRecord> {
-        seal(&mut record, &SealedWrite(()))?;
-        self.commit_advance_locked(&record, kind)
     }
 
     fn commit_advance_locked(
@@ -1590,8 +1590,7 @@ impl AgentTaskLifecycleStore {
         run_id: &str,
         mutate: impl FnOnce(&mut AgentTaskRunRecord) -> M,
     ) -> Result<Option<AgentTaskRunRecord>> {
-        let lock_path = self.data_root().join("agent-task-runs/lifecycle.lock");
-        let nested = LIFECYCLE_LOCK_PATHS.with(|paths| paths.borrow().contains(&lock_path));
+        let nested = self.lock_is_held();
         let record = self.with_store_lock(|| {
             let mut record = self.read_record(run_id)?;
             let guard = RecordWriteGuard::annotation(&record);
@@ -1639,15 +1638,14 @@ impl AgentTaskLifecycleStore {
         transition: AgentTaskTransition,
     ) -> std::result::Result<AgentTaskRunRecord, AgentTaskTransitionError> {
         let run_id = sanitize_run_id(run_id);
+        let nested = self.lock_is_held();
         let committed = self.with_store_lock(|| {
-            self.transition_locked_without_terminal_projection(
-                &run_id,
-                expected_revision,
-                transition,
-            )
+            self.apply_transition_locked(self.read_record(&run_id)?, expected_revision, transition)
         })?;
         let committed = committed.map_err(AgentTaskTransitionError::Conflict)?;
-        self.project_terminal_record_after_unlock(&committed.run_id)?;
+        if !nested {
+            self.project_terminal_record_after_unlock(&committed.run_id)?;
+        }
         Ok(committed)
     }
 
@@ -1662,43 +1660,33 @@ impl AgentTaskLifecycleStore {
     pub(crate) fn transition_when(
         &self,
         run_id: &str,
-        decide: impl FnMut(&AgentTaskRunRecord, &SealedWrite) -> Option<AgentTaskTransition>,
-    ) -> Result<Option<AgentTaskRunRecord>> {
-        let run_id = sanitize_run_id(run_id);
-        let committed = self.with_store_lock(|| {
-            self.transition_when_locked_without_terminal_projection(&run_id, decide)
-        })?;
-        if let Some(record) = committed.as_ref() {
-            self.project_terminal_record_after_unlock(&record.run_id)?;
-        }
-        Ok(committed)
-    }
-
-    /// The locked body of [`Self::transition_when`], for callers that already
-    /// own this store's lifecycle lock. Terminal authority is projected by the
-    /// caller only after the lock is released.
-    pub(crate) fn transition_when_locked_without_terminal_projection(
-        &self,
-        run_id: &str,
         mut decide: impl FnMut(&AgentTaskRunRecord, &SealedWrite) -> Option<AgentTaskTransition>,
     ) -> Result<Option<AgentTaskRunRecord>> {
-        let mut attempts = 0;
-        loop {
-            let current = self.read_record(run_id)?;
-            let Some(transition) = decide(&current, &SealedWrite(())) else {
-                return Ok(None);
-            };
-            let revision = current.revision;
-            match self.apply_transition_locked(current, revision, transition)? {
-                Ok(committed) => return Ok(Some(committed)),
-                Err(conflict) => {
-                    attempts += 1;
-                    if attempts >= TRANSITION_RETRY_ATTEMPTS {
-                        return Err(AgentTaskTransitionError::Conflict(conflict).into());
+        let run_id = sanitize_run_id(run_id);
+        let nested = self.lock_is_held();
+        let committed = self.with_store_lock(|| {
+            let mut attempts = 0;
+            loop {
+                let current = self.read_record(&run_id)?;
+                let Some(transition) = decide(&current, &SealedWrite(())) else {
+                    return Ok(None);
+                };
+                let revision = current.revision;
+                match self.apply_transition_locked(current, revision, transition)? {
+                    Ok(committed) => return Ok(Some(committed)),
+                    Err(conflict) => {
+                        attempts += 1;
+                        if attempts >= TRANSITION_RETRY_ATTEMPTS {
+                            return Err(AgentTaskTransitionError::Conflict(conflict).into());
+                        }
                     }
                 }
             }
+        })?;
+        if let Some(record) = committed.as_ref().filter(|_| !nested) {
+            self.project_terminal_record_after_unlock(&record.run_id)?;
         }
+        Ok(committed)
     }
 
     /// Commit a terminal record prepared from a caller-held snapshot, at that
@@ -1720,8 +1708,8 @@ impl AgentTaskLifecycleStore {
                 let transition = AgentTaskTransition::CommitRecord {
                     prepared: Box::new(prepared.clone()),
                 };
-                match self.transition_locked_without_terminal_projection(
-                    &prepared.run_id,
+                match self.apply_transition_locked(
+                    self.read_record(&prepared.run_id)?,
                     expected,
                     transition,
                 )? {
@@ -1745,30 +1733,6 @@ impl AgentTaskLifecycleStore {
             self.project_terminal_record_after_unlock(&record.run_id)?;
         }
         Ok(committed)
-    }
-
-    /// Commit a terminal record/aggregate pair decided, under this store's
-    /// lifecycle lock, from the record at `record.revision`. The compare-and-swap
-    /// refuses the commit if a writer outside the lock moved the run since;
-    /// the conflict is surfaced and nothing is written (#15718).
-    ///
-    /// Artifact and workspace authority projection must happen only after the
-    /// caller releases the lock.
-    pub(crate) fn commit_terminal_aggregate_locked_without_terminal_projection(
-        &self,
-        record: &AgentTaskRunRecord,
-        aggregate: &AgentTaskAggregate,
-    ) -> Result<AgentTaskRunRecord> {
-        let transition = AgentTaskTransition::ProjectAggregate {
-            prepared: Box::new(record.clone()),
-            aggregate: Box::new(aggregate.clone()),
-        };
-        self.transition_locked_without_terminal_projection(
-            &record.run_id,
-            record.revision,
-            transition,
-        )?
-        .map_err(|conflict| AgentTaskTransitionError::Conflict(conflict).into())
     }
 
     /// Commit a terminal aggregate projection prepared from a caller-held
@@ -1795,8 +1759,8 @@ impl AgentTaskLifecycleStore {
                     prepared: Box::new(prepared.clone()),
                     aggregate: Box::new(aggregate.clone()),
                 };
-                match self.transition_locked_without_terminal_projection(
-                    &prepared.run_id,
+                match self.apply_transition_locked(
+                    self.read_record(&prepared.run_id)?,
                     expected,
                     transition,
                 )? {
@@ -1819,17 +1783,6 @@ impl AgentTaskLifecycleStore {
         })?;
         self.project_terminal_record_after_unlock(&committed.run_id)?;
         Ok(committed)
-    }
-
-    /// The locked body of [`Self::transition`]. Terminal authority is
-    /// projected by the caller only after the lock is released.
-    pub(crate) fn transition_locked_without_terminal_projection(
-        &self,
-        run_id: &str,
-        expected_revision: u64,
-        transition: AgentTaskTransition,
-    ) -> Result<std::result::Result<AgentTaskRunRecord, AgentTaskTransitionConflict>> {
-        self.apply_transition_locked(self.read_record(run_id)?, expected_revision, transition)
     }
 
     fn apply_transition_locked(

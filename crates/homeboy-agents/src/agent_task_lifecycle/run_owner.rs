@@ -38,6 +38,10 @@ impl ProcessOwner {
         }
     }
 
+    pub(crate) fn liveness(&self) -> OwnerLiveness {
+        self.observation().into()
+    }
+
     pub(crate) fn observation(&self) -> ProcessIdentityState {
         homeboy_core::process::process_identity_state_with_start_identity(
             self.pid,
@@ -170,9 +174,7 @@ impl StoredRunOwner {
 
     pub(crate) fn liveness(&self) -> OwnerLiveness {
         self.process_owner()
-            .map_or(OwnerLiveness::Unverifiable, |process| {
-                process.observation().into()
-            })
+            .map_or(OwnerLiveness::Unverifiable, ProcessOwner::liveness)
     }
 }
 
@@ -281,16 +283,6 @@ impl SupervisorJobs {
     }
 }
 
-/// Detached custody falls back to its lease only without usable identity.
-pub(crate) fn detached_process_liveness(owner: Option<&ProcessOwner>) -> Option<bool> {
-    let owner = owner.filter(|owner| owner.start_identity.is_some())?;
-    match OwnerLiveness::from(owner.observation()) {
-        OwnerLiveness::Live => Some(true),
-        OwnerLiveness::Dead => Some(false),
-        OwnerLiveness::Unverifiable => None,
-    }
-}
-
 impl From<&ExecutionStepProcess> for ProcessOwner {
     fn from(step: &ExecutionStepProcess) -> Self {
         Self {
@@ -314,22 +306,8 @@ pub(crate) fn has_live_execution_step_owner(record: &AgentTaskRunRecord) -> bool
     record.current_execution_step_process().is_some_and(|step| {
         step.job_id.is_some()
             && (step.process_start_identity.is_none()
-                || OwnerLiveness::from(ProcessOwner::from(step).observation())
-                    != OwnerLiveness::Dead)
+                || ProcessOwner::from(step).liveness() != OwnerLiveness::Dead)
     })
-}
-
-pub(crate) fn local_owner_liveness(record: &AgentTaskRunRecord) -> super::LocalOwnerLiveness {
-    use super::LocalOwnerLiveness;
-    match record
-        .run_owner(RunOwnerRole::Runner)
-        .map(StoredRunOwner::liveness)
-    {
-        None => LocalOwnerLiveness::Absent,
-        Some(OwnerLiveness::Live) => LocalOwnerLiveness::Live,
-        Some(OwnerLiveness::Dead) => LocalOwnerLiveness::Dead,
-        Some(OwnerLiveness::Unverifiable) => LocalOwnerLiveness::Unverifiable,
-    }
 }
 
 /// The live stored owner's PID while it holds the run in `role`.

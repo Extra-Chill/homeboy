@@ -115,7 +115,7 @@ pub fn record_interrupted_local_owner_in_store(
         // merely unverifiable is still interrupted: nothing else would ever
         // terminalize it once its observer is gone.
         if matches!(decision, LocalProviderOwnerDecision::StayRunning)
-            && record.local_owner_liveness() == LocalOwnerLiveness::Live
+            && record.owner_process_is_running()
         {
             let committed = lifecycle_store
                 .mutate_record(&record.run_id, |stored| {
@@ -334,8 +334,14 @@ fn record_interrupted_local_owner_locked(
     // Decided under the lifecycle lock from the record read at `record.revision`;
     // the compare-and-swap refuses it if a writer outside the lock moved the
     // run since (#15718).
-    let record = lifecycle_store
-        .commit_terminal_aggregate_locked_without_terminal_projection(&record, &aggregate)?;
+    let record = lifecycle_store.transition(
+        &record.run_id,
+        record.revision,
+        AgentTaskTransition::ProjectAggregate {
+            prepared: Box::new(record.clone()),
+            aggregate: Box::new(aggregate.clone()),
+        },
+    )?;
     Ok((record, Some(aggregate)))
 }
 
@@ -678,8 +684,14 @@ fn record_pre_execution_failure_locked(
         );
     }
     // Compare-and-swap at the revision this locked decision was read at (#15718).
-    let failed_record = lifecycle_store
-        .commit_terminal_aggregate_locked_without_terminal_projection(&failed_record, &aggregate)?;
+    let failed_record = lifecycle_store.transition(
+        &failed_record.run_id,
+        failed_record.revision,
+        AgentTaskTransition::ProjectAggregate {
+            prepared: Box::new(failed_record.clone()),
+            aggregate: Box::new(aggregate.clone()),
+        },
+    )?;
     Ok((failed_record, Some(aggregate)))
 }
 
@@ -859,14 +871,14 @@ fn record_transport_follow_up_failure_in_store(
         set_run_state(&mut record, RunExecutionState::CandidateRecoverable);
         record.updated_at = Some(now_timestamp());
         lifecycle_store
-            .transition_locked_without_terminal_projection(
+            .transition(
                 &record.run_id.clone(),
                 record.revision,
                 AgentTaskTransition::CommitRecord {
                     prepared: Box::new(record),
                 },
-            )?
-            .map_err(|conflict| AgentTaskTransitionError::Conflict(conflict).into())
+            )
+            .map_err(Into::into)
     } else {
         Ok(lifecycle_store
             .mutate_record(&record.run_id, annotate)?
