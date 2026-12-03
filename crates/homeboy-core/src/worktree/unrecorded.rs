@@ -439,6 +439,112 @@ pub(super) fn status(id: &str) -> Result<Option<WorktreeStatusOutput>> {
     }))
 }
 
+/// Clear an unrecorded linked checkout of `source` that occupies a task
+/// worktree path being created (#20023). A clean checkout whose `HEAD` is
+/// contained upstream is removed. Any other checkout first has its tracked
+/// changes, untracked files, and unpushed commits snapshotted as one commit
+/// under `refs/homeboy/preserved/`, then is removed. Ignored files are build
+/// output and are not kept. `None` leaves the path untouched: it is not a
+/// linked checkout of `source`, or something is still using it.
+pub(super) fn retire_orphan_at_admission(
+    source: &Path,
+    path: &Path,
+) -> Result<Option<WorktreeOrphanDisposition>> {
+    let deadline = Some(std::time::Instant::now() + std::time::Duration::from_secs(30));
+    let Some(orphan) = discover(&path.to_string_lossy(), deadline)? else {
+        return Ok(None);
+    };
+    if orphan.primary_checkout != canonical_or_raw(source)
+        || crate::cleanup::cargo_build_lock_is_held(&orphan.worktree)
+    {
+        return Ok(None);
+    }
+    let safety = orphan.safety_report(deadline)?;
+    if safety.primary_checkout
+        || !safety.path_contained
+        || safety
+            .reasons
+            .iter()
+            .any(|reason| reason == LIVE_CWD_REASON)
+    {
+        return Ok(None);
+    }
+    let preserved_ref = (!safety.safe)
+        .then(|| orphan.preserve(deadline))
+        .transpose()?;
+    remove_linked_checkout(
+        &orphan.primary_checkout,
+        &orphan.worktree,
+        !safety.safe,
+        deadline,
+    )?;
+    Ok(Some(WorktreeOrphanDisposition {
+        path: orphan.worktree.display().to_string(),
+        action: if safety.safe {
+            WorktreeOrphanAction::Reclaimed
+        } else {
+            WorktreeOrphanAction::Preserved
+        },
+        reasons: safety
+            .reasons
+            .into_iter()
+            .skip(1)
+            .filter(|reason| !reason.starts_with("reclaimable:"))
+            .collect(),
+        preserved_ref,
+    }))
+}
+
+impl UnrecordedWorktree {
+    /// Snapshot the checkout's work as a commit on `HEAD` through a private
+    /// index, leaving the checkout's own index and files untouched.
+    fn preserve(&self, deadline: Option<std::time::Instant>) -> Result<String> {
+        let index = self.git_dir.join("homeboy-preserve.index");
+        let identity = |key: &str, value: &str| (key.to_string(), value.to_string());
+        let env = [
+            identity("GIT_INDEX_FILE", &index.display().to_string()),
+            identity("GIT_AUTHOR_NAME", "Homeboy"),
+            identity("GIT_AUTHOR_EMAIL", "homeboy@localhost"),
+            identity("GIT_COMMITTER_NAME", "Homeboy"),
+            identity("GIT_COMMITTER_EMAIL", "homeboy@localhost"),
+        ];
+        let git = |args: &[&str], context: &str| {
+            git::run_git_with_env(&self.worktree, args, context, &env)
+        };
+        let snapshot = (|| -> Result<String> {
+            if !self.head.is_empty() {
+                git(&["read-tree", "HEAD"], "git read-tree HEAD")?;
+            }
+            git(&["add", "-A", "--", "."], "git add orphan changes")?;
+            let tree = git(&["write-tree"], "git write-tree")?;
+            let message = format!(
+                "homeboy: preserve orphaned task worktree {}",
+                self.worktree.display()
+            );
+            let mut args = vec!["commit-tree", tree.trim(), "-m", &message];
+            if !self.head.is_empty() {
+                args.extend(["-p", &self.head]);
+            }
+            git(&args, "git commit-tree")
+        })();
+        let _ = fs::remove_file(&index);
+        let commit = snapshot?;
+        let name = self
+            .worktree
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let reference = format!("refs/homeboy/preserved/{name}/{}", now_ms());
+        run_inventory_git_until(
+            &self.worktree,
+            &["update-ref", &reference, commit.trim()],
+            "git update-ref preserved orphan",
+            deadline,
+        )?;
+        Ok(reference)
+    }
+}
+
 /// Remove an unrecorded worktree that passes every safety check.
 pub(super) fn remove(
     options: &WorktreeRemoveOptions,

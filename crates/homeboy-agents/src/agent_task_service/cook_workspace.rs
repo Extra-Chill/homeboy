@@ -1195,11 +1195,15 @@ pub(super) fn materialize_pending_cook_workspace(
             .map(str::to_string);
     }
     let provider = homeboy_core::worktree_provider::NativeWorktreeProvider;
-    let destination = match provider.resolve(&options.workspace.to_worktree)? {
-        Some(ownership) => {
-            homeboy_core::worktree_provider::WorktreeProvisionDestination { ownership }
+    let (destination, orphan) = match provider.resolve(&options.workspace.to_worktree)? {
+        Some(ownership) => (
+            homeboy_core::worktree_provider::WorktreeProvisionDestination { ownership },
+            None,
+        ),
+        None => {
+            let provision = provision_pending_cook_workspace(lifecycle_store, options)?;
+            (provision.destination, provision.orphan)
         }
-        None => provision_pending_cook_workspace(lifecycle_store, options)?.destination,
     };
     if destination.ownership.handle != options.workspace.to_worktree {
         return Err(Error::validation_invalid_argument(
@@ -1241,6 +1245,12 @@ pub(super) fn materialize_pending_cook_workspace(
         Value::String("native".to_string());
     options.identity.initial_plan.metadata["cook_provision"]["action"] =
         Value::String("existing".to_string());
+    // The Cook's own record says what happened to a checkout it displaced.
+    if let Some(orphan) = orphan {
+        options.identity.initial_plan.metadata["cook_provision"]["orphan"] =
+            serde_json::to_value(orphan)
+                .map_err(|error| Error::internal_json(error.to_string(), None))?;
+    }
     options.workspace.source_worktree_path = Some(target);
     agent_task_lifecycle::persist_controller_plan_in_store(
         lifecycle_store,
