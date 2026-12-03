@@ -4,6 +4,12 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.520.2] - 2026-12-03
+
+### Fixed
+- ship sealed gate extension packages without snapshot excludes
+- let recover replace a recovery step whose job already finished
+
 ## [0.520.1] - 2026-12-03
 
 ### Fixed
