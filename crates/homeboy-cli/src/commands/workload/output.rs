@@ -19,6 +19,14 @@ pub enum WorkloadOutput {
     Replay(WorkloadCaseOutput),
     Minimize(WorkloadCaseOutput),
     Inspect(WorkloadInspectOutput),
+    Validate(WorkloadValidateOutput),
+}
+
+#[derive(Serialize)]
+pub struct WorkloadValidateOutput {
+    pub command: &'static str,
+    pub result_file: String,
+    pub result: WorkloadResult,
 }
 
 /// The cause of a nonzero exit, lifted into the command envelope's

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use crate::commands::{
     agent_task, bench, cleanup, component, config, contract, control_plane, daemon, deploy,
-    extension, fuzz, git, harvest, project, refactor, release, review, rig, runner, runs, scratch,
+    extension, git, harvest, project, refactor, release, review, rig, runner, runs, scratch,
     self_cmd, server, source, ssh, status, trace, upgrade, workflow, workload, worktree,
 };
 
@@ -193,8 +193,6 @@ pub enum Commands {
     Server(server::ServerArgs),
     /// Run performance benchmarks for a component
     Bench(bench::BenchArgs),
-    /// Run generic fuzz workloads for a component
-    Fuzz(fuzz::FuzzArgs),
     /// Capture black-box behavioral traces for a component
     #[command(
         after_help = "Command-shaped trace modes:\n  homeboy trace list --profiles\n  homeboy trace <component> list\n  homeboy trace compare before.json after.json\n  homeboy trace compare <component> <scenario> --baseline-target <target> --candidate <target>\n  homeboy trace matrix <component> <scenario> --axis name=value1,value2\n  homeboy trace compare-variant --rig <rig-id> --scenario <scenario>\n  homeboy trace compare-bundle --component <component> --scenario <scenario>\n  homeboy trace overlay-locks --stale"

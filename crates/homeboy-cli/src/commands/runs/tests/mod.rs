@@ -1067,7 +1067,7 @@ fn runner_job_artifact_listing_includes_related_lab_run_artifacts() {
             started_at: "2026-06-12T00:00:01Z".to_string(),
             finished_at: Some("2026-06-12T00:10:00Z".to_string()),
             status: "fail".to_string(),
-            command: Some("homeboy fuzz".to_string()),
+            command: Some("homeboy workload run --kind fuzz".to_string()),
             cwd: Some("/srv/homeboy/woocommerce".to_string()),
             homeboy_version: None,
             git_sha: None,

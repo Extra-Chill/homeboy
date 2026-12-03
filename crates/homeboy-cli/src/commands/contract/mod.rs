@@ -56,10 +56,6 @@ use crate::core::secret_env_plan::{
     SECRET_ENV_MATERIALIZED_HANDOFF_SCHEMA, SECRET_ENV_PLAN_SCHEMA,
 };
 use crate::core::{Error, ErrorCode, Result};
-use crate::fuzz::{
-    FuzzEvidenceContract, FuzzProof, FuzzWorkload, FUZZ_EVIDENCE_CONTRACT_SCHEMA,
-    FUZZ_PROOF_SCHEMA, FUZZ_WORKLOAD_SCHEMA,
-};
 
 mod examples;
 use examples::*;
@@ -1269,7 +1265,6 @@ static CONTRACT_SCHEMAS: &[ContractSchema] = &[
         SECRET_ENV_MATERIALIZED_HANDOFF_SCHEMA,
         SecretEnvMaterializedHandoff
     ),
-    contract_schema!(FUZZ_WORKLOAD_SCHEMA, Value),
     contract_schema!(
         RESOURCE_CLEANUP_INTENT_SCHEMA,
         ResourceCleanupIntentContract
@@ -1284,8 +1279,6 @@ static CONTRACT_SCHEMAS: &[ContractSchema] = &[
     contract_schema!(PATH_MATERIALIZATION_PLAN_SCHEMA, PathMaterializationPlan),
     contract_schema!(RUN_OUTCOME_ENVELOPE_SCHEMA, RunOutcomeEnvelope),
     contract_schema!(EVIDENCE_MANIFEST_SCHEMA, EvidenceManifest),
-    contract_schema!(FUZZ_EVIDENCE_CONTRACT_SCHEMA, FuzzEvidenceContract),
-    contract_schema!(FUZZ_PROOF_SCHEMA, FuzzProof),
 ];
 
 trait ContractValidation: DeserializeOwned {
@@ -1329,22 +1322,6 @@ impl_contract_validation! {
     ResourceLifecycleIndex => RESOURCE_LIFECYCLE_INDEX_SCHEMA, |value| value.validate();
     HostMutationLifecycle => HOST_MUTATION_LIFECYCLE_SCHEMA, |value| value.validate();
     EvidenceManifest => EVIDENCE_MANIFEST_SCHEMA, |value| validate_evidence_manifest(&value);
-    FuzzEvidenceContract => FUZZ_EVIDENCE_CONTRACT_SCHEMA, |value| value.validate();
-    FuzzProof => FUZZ_PROOF_SCHEMA, |value| validate_fuzz_proof(&value);
-    Value => FUZZ_WORKLOAD_SCHEMA, |value| {
-        FuzzWorkload::from_value(value).map_err(|message| {
-            homeboy::core::Error::new(
-                homeboy::core::ErrorCode::ValidationInvalidArgument,
-                "Contract validation failed",
-                serde_json::json!({
-                    "schema": FUZZ_WORKLOAD_SCHEMA,
-                    "valid": false,
-                    "error": message,
-                }),
-            )
-        })?;
-        Ok(())
-    };
 }
 
 /// Bridge the evidence manifest's own structural validation into the shared
@@ -1363,32 +1340,6 @@ fn validate_evidence_manifest(manifest: &EvidenceManifest) -> homeboy::core::Res
             }),
         )
     })
-}
-
-/// Check a candidate fuzz reviewer proof.
-fn validate_fuzz_proof(proof: &FuzzProof) -> homeboy::core::Result<()> {
-    validate_schema_field(FUZZ_PROOF_SCHEMA, &proof.schema)?;
-    let error = if proof.run_id.trim().is_empty() {
-        Some("run_id is required")
-    } else if proof.component.role != "component" {
-        Some("component.role must be `component`")
-    } else if proof.rig.as_ref().is_some_and(|rig| rig.role != "rig") {
-        Some("rig.role must be `rig`")
-    } else {
-        None
-    };
-    match error {
-        None => proof.evidence.validate(),
-        Some(error) => Err(homeboy::core::Error::new(
-            homeboy::core::ErrorCode::ValidationInvalidArgument,
-            "Contract validation failed",
-            serde_json::json!({
-                "schema": FUZZ_PROOF_SCHEMA,
-                "valid": false,
-                "error": error,
-            }),
-        )),
-    }
 }
 
 fn deserialize_contract<T: DeserializeOwned>(
@@ -1499,45 +1450,6 @@ mod tests {
                 }),
             ),
             (
-                Some("fuzz-evidence-contract"),
-                FUZZ_EVIDENCE_CONTRACT_SCHEMA,
-                json!({
-                    "schema": FUZZ_EVIDENCE_CONTRACT_SCHEMA,
-                    "complete": false,
-                    "violations": [{
-                        "schema": FUZZ_EVIDENCE_CONTRACT_SCHEMA,
-                        "code": "artifact_ref_missing",
-                        "message": "declared artifact is absent from the fuzz artifact root",
-                        "declared_ref": "results.json",
-                        "resolution_base": "/run/fuzz-artifacts",
-                        "producer_contract": "HOMEBOY_FUZZ_ARTIFACTS_DIR"
-                    }]
-                }),
-            ),
-            (
-                Some("fuzz-proof"),
-                FUZZ_PROOF_SCHEMA,
-                json!({
-                    "schema": FUZZ_PROOF_SCHEMA,
-                    "source": "run_metadata",
-                    "run_id": "studio-pr-4356-homeboy-v6",
-                    "status": "pass",
-                    "verdict": {
-                        "overall": true,
-                        "workload": "passed",
-                        "evidence": "complete"
-                    },
-                    "component": { "role": "component", "id": "studio" },
-                    "execution": {},
-                    "gates": { "total": 4, "passed": 4, "failed": 0 },
-                    "evidence": {
-                        "schema": FUZZ_EVIDENCE_CONTRACT_SCHEMA,
-                        "complete": true
-                    },
-                    "markdown": "## Fuzz proof\n"
-                }),
-            ),
-            (
                 None,
                 SECRET_ENV_PLAN_SCHEMA,
                 json!({
@@ -1639,18 +1551,6 @@ mod tests {
             ),
             (
                 None,
-                FUZZ_WORKLOAD_SCHEMA,
-                json!({
-                    "schema": FUZZ_WORKLOAD_SCHEMA,
-                    "id": "http-corpus",
-                    "label": "HTTP corpus",
-                    "safety_class": "read_only",
-                    "surface_ids": ["http-api"],
-                    "operations": ["parse"]
-                }),
-            ),
-            (
-                None,
                 RESOURCE_CLEANUP_INTENT_SCHEMA,
                 json!({
                     "schema": RESOURCE_CLEANUP_INTENT_SCHEMA,
@@ -1695,35 +1595,6 @@ mod tests {
                     "interpretation": { "summary": "" }
                 }),
                 "interpretation.summary",
-            ),
-            (
-                FUZZ_EVIDENCE_CONTRACT_SCHEMA,
-                json!({
-                    "schema": FUZZ_EVIDENCE_CONTRACT_SCHEMA,
-                    "complete": true,
-                    "violations": [{
-                        "schema": FUZZ_EVIDENCE_CONTRACT_SCHEMA,
-                        "code": "artifact_ref_missing",
-                        "message": "absent"
-                    }]
-                }),
-                "complete is true but violations were declared",
-            ),
-            (
-                FUZZ_PROOF_SCHEMA,
-                json!({
-                    "schema": FUZZ_PROOF_SCHEMA,
-                    "source": "run_metadata",
-                    "run_id": "run-1",
-                    "status": "pass",
-                    "verdict": { "overall": true, "workload": "passed", "evidence": "complete" },
-                    "component": { "role": "rig" },
-                    "execution": {},
-                    "gates": { "total": 0, "passed": 0, "failed": 0 },
-                    "evidence": { "schema": FUZZ_EVIDENCE_CONTRACT_SCHEMA, "complete": true },
-                    "markdown": ""
-                }),
-                "component.role",
             ),
             (
                 PATH_MATERIALIZATION_PLAN_SCHEMA,

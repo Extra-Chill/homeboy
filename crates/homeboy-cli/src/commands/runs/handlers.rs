@@ -812,7 +812,6 @@ pub(crate) fn artifacts_from_args(
                 directory_publication: Vec::new(),
                 preview_entrypoints: Vec::new(),
                 matrix_summary: None,
-                fuzz_result_envelopes: Vec::new(),
                 pull: None,
             }),
             0,
@@ -831,10 +830,6 @@ pub(crate) fn artifacts_from_args(
     })?;
     let matrix_summary =
         homeboy::core::artifacts::summarize_matrix_artifacts(&run_id, &artifacts, &findings);
-    let fuzz_result_envelopes = artifacts
-        .iter()
-        .filter_map(homeboy::fuzz::inspect_fuzz_result_envelope_artifact)
-        .collect();
     let directory_publication = directory_publication_guidance_for_artifacts(&artifacts);
     let resource_lifecycle_index = resource_lifecycle_index_from_artifacts(&artifacts)?;
     let pull = if args.pull {
@@ -858,7 +853,6 @@ pub(crate) fn artifacts_from_args(
             directory_publication,
             preview_entrypoints,
             matrix_summary,
-            fuzz_result_envelopes,
             pull,
         }),
         0,

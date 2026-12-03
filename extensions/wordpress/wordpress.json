@@ -36,8 +36,6 @@
     "bench.responsiveness": true,
     "trace.results": true,
     "fix.results": true,
-    "fuzz.results": true,
-    "fuzz.artifacts": true,
     "annotations": true
   },
   "diagnostics": {
@@ -475,23 +473,6 @@
         "legacy_field": "wp_codebox",
         "env_keys": ["HOMEBOY_WP_CODEBOX_BIN", "HOMEBOY_SETTINGS_WP_CODEBOX_BIN"]
       }
-    ]
-  },
-  "fuzz": {
-    "extension_script": "scripts/fuzz/fuzz-runner.cjs",
-    "capabilities": ["wordpress-fuzz-runner", "wp-codebox-fuzz-suite", "wp-codebox-fuzz-run", "wordpress-fuzz-coverage-aggregate"],
-    "env": [
-      "HOMEBOY_FUZZ_EXECUTION_REQUEST_FILE",
-      "HOMEBOY_FUZZ_WORKLOAD_PATH",
-      "HOMEBOY_FUZZ_WORKLOAD_ID",
-      "HOMEBOY_FUZZ_RUN_ID",
-      "HOMEBOY_FUZZ_SEED",
-      "HOMEBOY_FUZZ_MAX_DURATION",
-      "HOMEBOY_SETTINGS_JSON",
-      "HOMEBOY_SETTINGS_WP_CODEBOX_BIN",
-      "HOMEBOY_WP_CODEBOX_BIN",
-      "WP_CODEBOX_BIN",
-      "WP_CODEBOX_FUZZ_WORKLOAD_ROOT"
     ]
   },
   "workloads": {

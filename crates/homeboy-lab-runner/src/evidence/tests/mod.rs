@@ -43,7 +43,7 @@ use super::tokens::{
     is_reportable_artifact_evidence_path, is_retrievable_runner_artifact, runner_artifact_token,
     RemoteArtifactToken,
 };
-use super::util::{fuzz_run_id_from_command, runner_exec_run_label};
+use super::util::runner_exec_run_label;
 
 #[test]
 fn runner_execution_record_resolves_its_authoritative_job_identity() {
@@ -1489,7 +1489,7 @@ fn test_remote_fuzz_artifacts_become_controller_owned_before_runner_cleanup() {
         started_at: "2026-05-16T00:00:00Z".to_string(),
         finished_at: Some("2026-05-16T00:00:01Z".to_string()),
         status: "pass".to_string(),
-        command: Some("homeboy fuzz run component-a".to_string()),
+        command: Some("homeboy workload run --kind fuzz component-a".to_string()),
         cwd: Some("/srv/component-a".to_string()),
         metadata_json: json!({}),
         ..Default::default()
@@ -1553,119 +1553,7 @@ fn test_remote_fuzz_artifacts_become_controller_owned_before_runner_cleanup() {
 }
 
 #[test]
-fn test_remote_fuzz_run_mirrors_under_requested_run_id_with_lab_links() {
-    let job_id = Uuid::new_v4();
-    let runner = ssh_runner();
-    let job = Job {
-        id: job_id,
-        operation: "exec".to_string(),
-        status: JobStatus::Succeeded,
-        created_at_ms: 1_700_000_000_000,
-        updated_at_ms: 1_700_000_001_000,
-        started_at_ms: Some(1_700_000_000_000),
-        finished_at_ms: Some(1_700_000_001_000),
-        event_count: 0,
-        source_snapshot: None,
-        path_materialization_plan: None,
-        stale_reason: None,
-        daemon_lease_id: None,
-        target_runner_id: None,
-        target_project_id: None,
-        claim_id: None,
-        claimed_by_runner_id: None,
-        claimed_at_ms: None,
-        claim_expires_at_ms: None,
-        artifacts: vec![JobArtifactMetadata {
-            id: "job-artifact-1".to_string(),
-            name: Some("job-log.txt".to_string()),
-            path: Some("runner-artifact://lab/runner-job/job-artifact-1".to_string()),
-            url: None,
-            mime: None,
-            size_bytes: None,
-            sha256: None,
-            metadata: None,
-        }],
-        runner_job_projection: None,
-    };
-    let detail = json!({
-        "id": "remote-campaign-run",
-        "kind": "fuzz",
-        "component_id": "component-a",
-        "started_at": "2026-05-16T00:00:00Z",
-        "finished_at": "2026-05-16T00:00:01Z",
-        "status": "pass",
-        "command": "homeboy fuzz run component-a --workload parser --run-id requested-proof",
-        "cwd": "/srv/homeboy/component-a",
-        "metadata": {
-            "campaign_id": "campaign-123"
-        },
-        "artifacts": [{
-            "id": "fuzz-results",
-            "kind": "fuzz_results",
-            "type": "file",
-            "created_at": "2026-05-16T00:00:01Z"
-        }]
-    });
-
-    let run = remote_detail_to_run_record(&detail, &runner, Some(&job)).expect("run record");
-    let artifacts = remote_detail_artifacts(&detail, &runner, &run.id).expect("artifacts");
-
-    assert_eq!(run.id, "requested-proof");
-    assert_eq!(run.metadata_json["lab"]["local_run_id"], "requested-proof");
-    assert_eq!(
-        run.metadata_json["lab"]["remote_run_id"],
-        "remote-campaign-run"
-    );
-    assert_eq!(
-        run.metadata_json["lab"]["remote_job_id"],
-        job_id.to_string()
-    );
-    assert_eq!(
-        run.metadata_json["lab"]["remote_workspace"],
-        "/srv/homeboy/component-a"
-    );
-    assert_eq!(
-        run.metadata_json["lab"]["fuzz"]["campaign_id"],
-        "campaign-123"
-    );
-    assert_eq!(
-        run.metadata_json["lab"]["fuzz"]["local_run_id"],
-        "requested-proof"
-    );
-    assert_eq!(
-        run.metadata_json["lab"]["artifact_refs"][0]["artifact_id"],
-        "job-artifact-1"
-    );
-    assert_eq!(artifacts[0].run_id, "requested-proof");
-    assert_eq!(artifacts[0].artifact_type, "remote_file");
-    assert_eq!(
-        artifacts[0].metadata_json["local_run_id"],
-        "requested-proof"
-    );
-    assert_eq!(
-        artifacts[0].metadata_json["remote_run_id"],
-        "remote-campaign-run"
-    );
-    assert_eq!(
-        artifacts[0].path,
-        "runner-artifact://lab/remote-campaign-run/fuzz-results"
-    );
-}
-
-#[test]
-fn test_fuzz_run_id_from_command_accepts_split_and_equals_forms() {
-    assert_eq!(
-        fuzz_run_id_from_command("homeboy fuzz run component --run-id proof-1"),
-        Some("proof-1")
-    );
-    assert_eq!(
-        fuzz_run_id_from_command("homeboy fuzz run component --run-id=proof-2"),
-        Some("proof-2")
-    );
-}
-
-#[test]
-fn test_primary_mirrored_run_prefers_fuzz_run_identity() {
+fn test_primary_mirrored_run_prefers_workload_run_identity() {
     let runner_exec = RunRecord {
         id: "runner-exec-lab-job".to_string(),
         kind: "runner-exec".to_string(),
@@ -1678,6 +1566,7 @@ fn test_primary_mirrored_run_prefers_fuzz_run_identity() {
     let fuzz = RunRecord {
         id: "requested-proof".to_string(),
         kind: "fuzz".to_string(),
+        metadata_json: json!({"workload_compare": {}}),
         ..runner_exec.clone()
     };
 
@@ -1763,7 +1652,7 @@ fn terminal_mirroring_imports_only_the_submitted_overlapping_job_run_and_artifac
     for (job, run_id) in [(&mut first, "first-run"), (&mut second, "second-run")] {
         job.runner_job_projection = Some(RunnerJobProjection {
             runner_id: "lab".to_string(),
-            command: "homeboy fuzz run".to_string(),
+            command: "homeboy workload run --kind fuzz".to_string(),
             cwd: Some("/srv/homeboy/project".to_string()),
             source: "runner-daemon".to_string(),
             kind: "runner.exec".to_string(),

@@ -3166,7 +3166,7 @@ mod tests {
             let run = store
                 .start_run(
                     crate::observation::NewRunRecordBuilder::new("fuzz")
-                        .command("homeboy fuzz run component-a")
+                        .command("homeboy workload run --kind fuzz component-a")
                         .cwd_path(home.path())
                         .build(),
                 )

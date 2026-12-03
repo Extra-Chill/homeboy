@@ -2378,58 +2378,6 @@ mod tests {
     }
 
     #[test]
-    fn disconnected_portable_fuzz_requires_lab_recovery_without_local_rerun() {
-        let _lock = env_lock();
-        let _ci = EnvVarGuard::remove("GITHUB_ACTIONS");
-        let command = Cli::parse_from([
-            "homeboy",
-            "fuzz",
-            "run",
-            "--rig",
-            "studio",
-            "--workload",
-            "db-dropin",
-        ]);
-        let hot = hot_command(&command.command).expect("fuzz run is resource managed");
-        assert!(hot.lab_offload_supported, "rig-backed fuzz run is portable");
-
-        let disconnected = LabRunnerReadiness {
-            state: crate::runner::runners::LabRunnerReadinessState::Disconnected,
-            selected_runner_id: Some("homeboy-lab".to_string()),
-            available_runner_ids: Vec::new(),
-            reasons: vec!["runner is disconnected".to_string()],
-            remediation_commands: vec!["homeboy runner reconnect homeboy-lab".to_string()],
-        };
-        let warning = evaluate_with_runner_hint(
-            hot,
-            &resources(ResourceRecommendation::Hot),
-            Some(&disconnected),
-        )
-        .expect("hot controller warns");
-        let error = non_interactive_preflight_error(
-            &warning,
-            false,
-            false,
-            admission_recovery(
-                &["homeboy".to_string(), "fuzz".to_string(), "run".to_string()],
-                Some(&disconnected),
-            ),
-            false,
-        )
-        .expect("disconnected Lab refuses local execution");
-
-        assert_eq!(
-            error.details["rerun_command"].as_str(),
-            Some("homeboy fuzz run")
-        );
-        assert!(error.details.get("resume_command").is_none());
-        assert!(error
-            .message
-            .contains("homeboy runner reconnect homeboy-lab"));
-        assert!(error.message.contains("requires a ready Lab runner"));
-    }
-
-    #[test]
     fn stale_configured_lab_recovery_includes_evidence_backed_runner_repair() {
         let recovery = admission_recovery(
             &["homeboy".to_string(), "audit".to_string()],

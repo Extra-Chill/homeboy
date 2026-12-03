@@ -96,7 +96,6 @@ pub(crate) use handlers::run_summary;
 #[cfg(test)]
 pub(crate) use handlers::show_run_in_store;
 use homeboy::core::observation::runs_service::require_run;
-pub(crate) use hotspots::fuzz_hotspot_lines;
 #[cfg(test)]
 pub(crate) use types::RunsArtifactGetArgs;
 use types::DEFAULT_LIMIT;

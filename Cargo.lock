@@ -798,7 +798,6 @@ dependencies = [
  "homeboy-deploy",
  "homeboy-engine-primitives",
  "homeboy-extension-contract",
- "homeboy-fuzz",
  "homeboy-lab-contract",
  "homeboy-lab-runner",
  "homeboy-lifecycle-contract",
@@ -975,17 +974,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "homeboy-fuzz"
-version = "0.1.0"
-dependencies = [
- "homeboy-core",
- "homeboy-engine-primitives",
- "serde",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
 name = "homeboy-lab-contract"
 version = "0.1.0"
 dependencies = [
@@ -1012,7 +1000,6 @@ dependencies = [
  "homeboy-core",
  "homeboy-engine-primitives",
  "homeboy-extension-contract",
- "homeboy-fuzz",
  "homeboy-lab-contract",
  "homeboy-lifecycle-contract",
  "homeboy-product-identity",

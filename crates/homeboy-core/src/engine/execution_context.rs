@@ -800,7 +800,7 @@ mod tests {
                 id: "script-owned".to_string(),
                 local_path: dir.path().to_string_lossy().to_string(),
                 scripts: Some(crate::component::ComponentScriptsConfig {
-                    fuzz: vec!["node fuzz-runner.mjs".to_string()],
+                    bench: vec!["node bench-runner.mjs".to_string()],
                     ..Default::default()
                 }),
                 ..Component::default()
@@ -808,18 +808,18 @@ mod tests {
             let options = ResolveOptions::with_capability(
                 "script-owned",
                 None,
-                ExtensionCapability::Fuzz,
+                ExtensionCapability::Bench,
                 Vec::new(),
             );
 
             let ctx = resolve_with_component(&options, Some(component))
-                .expect("component scripts should satisfy fuzz context");
+                .expect("component scripts should satisfy bench context");
 
             assert_eq!(ctx.extension_id, None);
             assert_eq!(ctx.extension_path, None);
             assert_eq!(
                 ctx.component
-                    .script_commands(ExtensionCapability::Fuzz)
+                    .script_commands(ExtensionCapability::Bench)
                     .len(),
                 1
             );

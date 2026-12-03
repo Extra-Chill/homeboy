@@ -439,7 +439,7 @@ function mapLayoutSweepSummaryToWorkloadResult(summary, options = {}) {
 
 /**
  * Wrap a mapped layout-sweep result in a minimal `homeboy/fuzz-campaign/v1`
- * envelope so `homeboy fuzz compare` can operate on two campaigns from the
+ * envelope so `homeboy workload compare --kind fuzz` can operate on two campaigns from the
  * same workload.
  * @param {Object} options               Campaign options.
  * @param {string} [options.id]          Campaign id. Defaults to the declaration id.

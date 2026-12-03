@@ -39,7 +39,7 @@ mod lab_local_execution_tests {
             assert_eq!(config.lab_local_execution_denial("bench"), bench);
             assert_eq!(config.lab_local_execution_denial("lint"), lint);
             assert_eq!(config.lab_local_execution_denial("test"), test);
-            assert_eq!(config.lab_local_execution_denial("fuzz doctor"), None);
+            assert_eq!(config.lab_local_execution_denial("workload list"), None);
         }
     }
 }
@@ -57,7 +57,7 @@ impl HomeboyConfig {
     /// Return the config key that denies local execution for a portable command.
     /// An explicitly configured Lab policy takes precedence over the legacy bench key.
     pub fn lab_local_execution_denial(&self, command: &str) -> Option<&'static str> {
-        if !matches!(command, "lint" | "test" | "bench" | "fuzz" | "trace") {
+        if !matches!(command, "lint" | "test" | "bench" | "workload" | "trace") {
             return None;
         }
         match &self.lab.local_execution {

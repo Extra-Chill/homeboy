@@ -5,7 +5,7 @@
 //! resolved from a freshly built checkout. Those values are produced by the
 //! extension's env provider but, historically, were only materialized live
 //! during the same process that ran setup. A subsequent capability execution
-//! (such as `homeboy fuzz run`) on the same runner started a fresh process and
+//! (such as `homeboy workload run --kind fuzz`) on the same runner started a fresh process and
 //! re-derived the env from scratch, which could fail if the live derivation
 //! depended on transient setup state.
 //!

@@ -70,7 +70,7 @@ assert.deepEqual(manifest.test.secret_env_projections, [
 	},
 ], 'external WP Codebox database identity names are projected through Homeboy test secret resolution');
 
-const fuzzEnv = new Set(manifest.fuzz.env);
+const fuzzEnv = new Set(manifest.workloads.fuzz.env);
 for (const envKey of ['HOMEBOY_SETTINGS_JSON', 'HOMEBOY_SETTINGS_WP_CODEBOX_BIN', 'HOMEBOY_WP_CODEBOX_BIN', 'WP_CODEBOX_BIN']) {
 	assert.ok(
 		fuzzEnv.has(envKey),

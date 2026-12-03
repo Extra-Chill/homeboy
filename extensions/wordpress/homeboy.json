@@ -165,7 +165,6 @@
       "node tests/benchmark-matrix-report-smoke.js",
       "node tests/browser-request-coverage-smoke.js",
       "node tests/codebox-memory-report-smoke.js",
-      "node tests/core-fuzz-plan-boundary-smoke.js",
       "node tests/db-inventory-smoke.js",
       "bash tests/dependency-plugin-preflight-smoke.sh",
       "node tests/env-provider-smoke.js",
