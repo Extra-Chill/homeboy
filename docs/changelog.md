@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.519.17] - 2026-12-03
+
+### Changed
+- consolidate bounded I/O and shared helpers
+
 ## [0.519.16] - 2026-12-03
 
 ### Changed
