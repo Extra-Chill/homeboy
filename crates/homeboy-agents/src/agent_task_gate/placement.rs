@@ -1161,10 +1161,9 @@ pub(super) fn dispatch(
             );
             return Ok(non_execution_report(request, &error));
         }
-        let failed = result
-            .setup
-            .iter()
-            .any(|outcome| outcome.status == homeboy_core::deps::DependencyHydrationStatus::Failed);
+        let failed_setup = result.setup.iter().find(|outcome| {
+            outcome.status == homeboy_core::deps::DependencyHydrationStatus::Failed
+        });
         let cancelled = result.setup.iter().any(|outcome| {
             outcome.termination == homeboy_core::deps::DependencyHydrationTermination::Cancelled
         });
@@ -1177,9 +1176,12 @@ pub(super) fn dispatch(
                 .lab_receipt
                 .as_ref()
                 .is_some_and(|receipt| receipt["retryable"] == true);
+        let retry = failed_setup.map_or(execution_unavailable, |outcome| {
+            outcome.stopped_by_watchdog()
+        });
         setup_attempts.extend(result.setup.iter().cloned());
         receipt = Some(result);
-        if !(failed || execution_unavailable)
+        if !retry
             || cancelled
             || supervision.is_some_and(|policy| (policy.is_cancelled)())
             || attempt == 1
@@ -1196,7 +1198,7 @@ pub(super) fn dispatch(
         ));
     }
     // The runner owns dependency setup for its gates: a failed setup never ran
-    // the gate, so it is retryable gate setup, not candidate code (#16262).
+    // the gate, so it is unavailable verification, not candidate code (#16262).
     if let Some(failed) = receipt
         .setup
         .iter()
@@ -1209,6 +1211,7 @@ pub(super) fn dispatch(
         if failed.termination == homeboy_core::deps::DependencyHydrationTermination::TimedOut {
             error.message = format!("{}; {}", error.message, failed.reason);
         }
+        error.details["stage"] = serde_json::json!("dependency_setup");
         error.details["artifact_ref"] = serde_json::json!(receipt.artifact_ref);
         let mut report = non_execution_report(request, &error);
         report.timeout = receipt.report.timeout;
@@ -1753,7 +1756,13 @@ fn execute_with_context_and_resources(
     let setup = if request.preflight_only || !environment.hydrate_dependencies {
         Vec::new()
     } else {
-        match hydrate_lab_gate_workspace(cwd, &environment, &supervision, budget.limit, &request) {
+        match hydrate_lab_gate_workspace(
+            cwd,
+            &environment,
+            &supervision,
+            budget.limit,
+            &request,
+        ) {
             Ok(mut setup) => {
                 budget.name_spent_setup(&mut setup);
                 setup
@@ -2068,15 +2077,11 @@ fn failed_lab_gate_setup_receipt(
     };
     setup_error.details["gate_disposition"] = serde_json::json!("unavailable");
     setup_error.details["stage"] = serde_json::json!("dependency_setup");
-    if setup.iter().any(|outcome| {
-        outcome.status == homeboy_core::deps::DependencyHydrationStatus::Failed
-            && matches!(
-                outcome.termination,
-                homeboy_core::deps::DependencyHydrationTermination::NoProgress
-                    | homeboy_core::deps::DependencyHydrationTermination::TimedOut
-            )
-    }) {
-        setup_error.retryable = Some(true);
+    if let Some(failed) = setup
+        .iter()
+        .find(|outcome| outcome.status == homeboy_core::deps::DependencyHydrationStatus::Failed)
+    {
+        setup_error.retryable = Some(failed.stopped_by_watchdog());
     }
     let mut report = non_execution_report(request, &setup_error);
     report.environment.lab_runner = Some(request.runner_id.clone());
@@ -3561,6 +3566,7 @@ mod tests {
             previous: Arc<dyn LabGateTransport>,
             calls: Arc<std::sync::atomic::AtomicUsize>,
             clears_on_retry: bool,
+            deterministic: bool,
         }
         impl LabGateTransport for FailedSetupTransport {
             fn declared_runner(&self, command: &str) -> Result<Option<String>> {
@@ -3611,9 +3617,9 @@ mod tests {
                         download_auth: Default::default(),
                         install_attempts: 1,
             output_cache: None,
-                        termination: if recovered { homeboy_core::deps::DependencyHydrationTermination::Completed } else { homeboy_core::deps::DependencyHydrationTermination::NoProgress },
+                        termination: if recovered { homeboy_core::deps::DependencyHydrationTermination::Completed } else if self.deterministic { homeboy_core::deps::DependencyHydrationTermination::ExitFailure } else { homeboy_core::deps::DependencyHydrationTermination::NoProgress },
                         status: if recovered { homeboy_core::deps::DependencyHydrationStatus::Succeeded } else { homeboy_core::deps::DependencyHydrationStatus::Failed },
-                        exit_code: None,
+                        exit_code: self.deterministic.then_some(3),
                         stdout: String::new(),
                         stderr: "boom".to_string(),
                         missing_outputs: Vec::new(),
@@ -3622,13 +3628,14 @@ mod tests {
             }
         }
         homeboy_core::test_support::with_isolated_home(|_| {
-            for clears_on_retry in [false, true] {
+            for (clears_on_retry, deterministic) in [(false, false), (true, false), (false, true)] {
                 let previous = active_transport();
                 let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
                 register_lab_gate_transport(Arc::new(FailedSetupTransport {
                     previous,
                     calls: calls.clone(),
                     clears_on_retry,
+                    deterministic,
                 }));
                 let temp = tempfile::tempdir().unwrap();
                 repository(temp.path());
@@ -3649,8 +3656,9 @@ mod tests {
                     &[],
                 )
                 .expect("setup produces a non-execution report, not candidate failure");
-                assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
-                assert_eq!(report.setup.len(), 2);
+                let expected = if deterministic { 1 } else { 2 };
+                assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), expected);
+                assert_eq!(report.setup.len(), expected);
                 assert_eq!(
                     report.status,
                     if clears_on_retry {
@@ -3666,8 +3674,13 @@ mod tests {
                     assert_eq!(diagnostic["details"]["step_id"], "promotion.gate_setup");
                     assert_eq!(
                         diagnostic["details"]["cause"]["outcome"]["termination"],
-                        "no_progress"
+                        if deterministic {
+                            "exit_failure"
+                        } else {
+                            "no_progress"
+                        }
                     );
+                    assert_eq!(report.non_retryable_lab_failure(), deterministic);
                     assert!(report.failure_evidence.is_none());
                 }
             }

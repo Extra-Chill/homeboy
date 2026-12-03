@@ -15875,6 +15875,40 @@ fn promotion_setup_retry_policy() {
     }
 }
 
+#[test]
+fn deterministic_lab_dependency_failure_does_not_regate() {
+    let context = homeboy_core::test_support::HermeticTestContext::new();
+    let store = AgentTaskLifecycleStore::new(context.path_roots());
+    let options = compile_options("deterministic-lab-setup");
+    let calls = std::cell::Cell::new(0);
+    let mut effects = CookSideEffects::for_test(
+        |_, _, run_id| {
+            calls.set(calls.get() + 1);
+            let mut report = promotion(run_id);
+            report.status = AgentTaskPromotionStatus::Gate(GateVerdict::GateEnvironmentUnavailable);
+            let gate = &mut report.deterministic_gates[0];
+            gate.status = crate::agent_task_gate::AgentTaskGateStatus::Unavailable;
+            gate.lab_receipt = Some(serde_json::json!({
+                "error_code": "dependency_step_failed",
+                "stage": "dependency_setup",
+                "retryable": false,
+            }));
+            Ok(report)
+        },
+        |_, _, _, _| Ok(Value::Null),
+    );
+    let report = super::promote_with_gate_setup_retries(
+        &mut effects,
+        &store,
+        &options,
+        "deterministic-lab-setup-run",
+        |_, _, _, _| panic!("deterministic install must not back off"),
+    )
+    .unwrap();
+    assert_eq!(calls.get(), 1);
+    assert!(report.status.gate_deferred());
+}
+
 /// A cancel that lands while a promotion's gates run ends the promotion: the
 /// gate it stopped does not re-gate the cancelled mission. A regate started on
 /// an already-cancelled mission still runs its declared re-gates.

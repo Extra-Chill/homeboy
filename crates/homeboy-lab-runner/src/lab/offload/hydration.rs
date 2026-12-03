@@ -776,6 +776,26 @@ fn exec_hydration(
     if let Some(error) = hydration_cancellation_error(output.job.as_ref()) {
         return Err(error);
     }
+    if exit_code < 0 || output.is_in_flight() {
+        return Err(Error::new(
+            ErrorCode::RunnerLabTransportFailure,
+            "Lab dependency hydration did not return a command exit status",
+            serde_json::json!({"job_id": output.job_id}),
+        )
+        .with_retryable(true));
+    }
+    if let Some(guard) = output
+        .metrics
+        .as_ref()
+        .and_then(|metrics| metrics.guard_violation.as_ref())
+    {
+        return Err(Error::new(
+            ErrorCode::ResourceCapacityReserve,
+            guard.operator_message(),
+            serde_json::json!({"job_id": output.job_id, "guard_violation": guard}),
+        )
+        .with_retryable(true));
+    }
     Ok((output, exit_code))
 }
 
@@ -941,32 +961,34 @@ const DETAIL_OUTPUT_CHARS: usize = 2_000;
 
 /// Build the pre-executor failure for a hydration step that exited non-zero.
 ///
-/// A provider install that fails in the materialized runner workspace is a
-/// runner environment fault (`dependency_step_failed`, retryable), not a
-/// caller mistake. `classification = "workspace_setup"` keeps it distinct from
-/// a provider/agent execution failure. The message carries a bounded excerpt
-/// so status and diagnose show the cause, not only the exit code.
+/// A real install exit stops the attempt. Keep both streams: a package manager
+/// can name the failing package in stdout and print the error in stderr.
 pub fn hydration_failure_error(remote_path: &str, step: &LabWorkspaceHydrationStep) -> Error {
-    let (source, output) = if step.stderr.trim().is_empty() {
-        ("stdout", &step.stdout)
-    } else {
-        ("stderr", &step.stderr)
+    let excerpts = |limit| {
+        [("stdout", &step.stdout), ("stderr", &step.stderr)]
+            .into_iter()
+            .filter(|(_, text)| !text.trim().is_empty())
+            .map(|(stream, text)| {
+                let text = homeboy_core::redaction::redact_string(text);
+                format!("{stream}: {}", bounded_output(&text, limit))
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
     };
-    let detail_output = bounded_output(output, DETAIL_OUTPUT_CHARS);
-    let excerpt = if detail_output.is_empty() {
-        "The provider install produced no output.".to_string()
-    } else {
-        format!("{source}: {detail_output}")
+    let excerpt = match excerpts(DETAIL_OUTPUT_CHARS) {
+        text if text.is_empty() => "The provider install produced no output.".to_string(),
+        text => text,
     };
-    let message_output = bounded_output(output, MESSAGE_OUTPUT_CHARS);
-    let cause = if message_output.is_empty() {
-        "with no output".to_string()
+    let cause = excerpts(MESSAGE_OUTPUT_CHARS);
+    let cause = if cause.is_empty() {
+        "with no output".into()
     } else {
-        format!("({source}: {message_output})")
+        format!("({cause})")
     };
-    let command = step.command.join(" ");
+    let argv = homeboy_core::redaction::redact_argv(&step.command);
+    let command = argv.join(" ");
     let mut error = Error::new(
-        ErrorCode::DependencyStepFailed,
+        ErrorCode::DependencyHydrationFailed,
         format!(
             "Lab workspace dependency hydration failed: provider `{}` exited {} {cause} in `{remote_path}`",
             step.provider_id, step.exit_code,
@@ -975,16 +997,18 @@ pub fn hydration_failure_error(remote_path: &str, step: &LabWorkspaceHydrationSt
             "field": "lab_workspace_dependency_hydration",
             "classification": "workspace_setup",
             "schema": HYDRATION_SCHEMA,
+            "pre_execution_phase": "dependency_hydration",
             "workspace": remote_path,
+            "package_root": step.package_root,
             "provider_id": step.provider_id,
-            "command": step.command,
+            "command": argv,
             "exit_code": step.exit_code,
             "cache": step.cache,
             "output_tail": excerpt,
             "job_id": step.job_id,
         }),
     )
-    .with_retryable(true);
+    .with_retryable(false);
     for hint in [
         format!("command: {command}"),
         excerpt,
@@ -1359,10 +1383,10 @@ mod tests {
         let long = format!("{head}\n{}\n{tail}\n", "dépendance 🦀\n".repeat(200));
         let exact = "🦀".repeat(DETAIL_OUTPUT_CHARS);
         for (stderr, stdout, source, message_truncated, detail_truncated) in [
-            (short.as_str(), "ignored stdout", "stderr", false, false),
-            (long.as_str(), "ignored stdout", "stderr", true, true),
+            (short.as_str(), "", "stderr", false, false),
+            (long.as_str(), "", "stderr", true, true),
             (" \n", long.as_str(), "stdout", true, true),
-            (exact.as_str(), "ignored stdout", "stderr", true, false),
+            (exact.as_str(), "", "stderr", true, false),
             ("", "", "stdout", false, false),
         ] {
             let step = LabWorkspaceHydrationStep {
@@ -2293,7 +2317,7 @@ esac
         crate::test_support::with_isolated_home(|_| {
             let path_guard = FakeBinGuard::install(
                 "fixture-tool",
-                "#!/bin/sh\nprintf 'fixture failure' >&2\nexit 2\n",
+                "#!/bin/sh\nprintf '@fixture/browser@1.0.0 failed to build\\n'\nprintf 'fixture failure' >&2\nexit 2\n",
             );
             crate::create(&path_guard.local_runner_spec("lab-local"), false)
                 .expect("create local runner");
@@ -2316,9 +2340,13 @@ esac
             )
             .expect_err("failing install fails hydration");
 
-            assert_eq!(error.code, ErrorCode::DependencyStepFailed);
-            assert_eq!(error.retryable, Some(true));
-            assert!(error.message.contains("(stderr: fixture failure)"));
+            assert_eq!(error.code, ErrorCode::DependencyHydrationFailed);
+            assert_eq!(error.retryable, Some(false));
+            assert!(error
+                .message
+                .contains("@fixture/browser@1.0.0 failed to build"));
+            assert!(error.message.contains("stderr: fixture failure"));
+            assert_eq!(error.details["pre_execution_phase"], "dependency_hydration");
             assert_eq!(error.details["classification"], "workspace_setup");
             assert_eq!(error.details["provider_id"], "declared-provider");
             assert_eq!(error.details["exit_code"], 2);

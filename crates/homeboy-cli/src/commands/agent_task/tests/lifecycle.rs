@@ -864,7 +864,10 @@ fn status_and_diagnose_project_lab_dependency_hydration_failure_output() {
         .expect("diagnose hydration failure");
 
         let cause = "ERR_PNPM_OUTDATED_LOCKFILE Cannot install with frozen-lockfile";
-        assert_eq!(status_value["blocker"]["code"], "dependency_step_failed");
+        assert_eq!(
+            status_value["blocker"]["code"],
+            "dependency_hydration_failed"
+        );
         assert!(
             status_value["blocker"]["message"]
                 .as_str()
@@ -873,7 +876,7 @@ fn status_and_diagnose_project_lab_dependency_hydration_failure_output() {
         );
         assert_eq!(
             diagnosis["root_cause"]["details"]["error_code"],
-            "dependency_step_failed"
+            "dependency_hydration_failed"
         );
         assert!(
             diagnosis["root_cause"]["message"]

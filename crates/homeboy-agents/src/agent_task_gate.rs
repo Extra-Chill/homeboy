@@ -1887,6 +1887,30 @@ impl AgentTaskGateReport {
                 .is_some_and(telemetry::host_contended)
     }
 
+    /// A typed non-execution that will not improve when retried on this placement.
+    pub(crate) fn non_retryable_lab_failure(&self) -> bool {
+        self.lab_receipt
+            .as_ref()
+            .is_some_and(|receipt| receipt["retryable"] == false)
+    }
+
+    /// Project a deterministic Lab install failure when this gate is running
+    /// as an admission check, rather than judging a provider candidate.
+    pub(crate) fn lab_dependency_hydration_error(&self) -> Option<Error> {
+        let receipt = self.lab_receipt.as_ref()?;
+        if !self.non_retryable_lab_failure()
+            || receipt["error_code"] != homeboy_core::ErrorCode::DependencyStepFailed.as_str()
+            || receipt["stage"] != "dependency_setup"
+        {
+            return None;
+        }
+        Some(Error::new(
+            homeboy_core::ErrorCode::DependencyHydrationFailed,
+            receipt["diagnostic"]["message"].as_str().unwrap_or("Lab dependency hydration failed"),
+            serde_json::json!({"pre_execution_phase": "dependency_hydration", "artifact_ref": receipt["artifact_ref"]}),
+        ).with_retryable(false))
+    }
+
     /// Whether the gate environment failed before the command reached a
     /// verdict (a structured Homeboy setup error, a missing tool, disk or
     /// toolchain exhaustion). Like a supervision stop, this is infrastructure:
