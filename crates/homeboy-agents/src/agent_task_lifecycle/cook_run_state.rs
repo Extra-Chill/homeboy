@@ -22,8 +22,8 @@ use homeboy_lifecycle_contract::RunExecutionState;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::run_owner::{live_run_owner_pid, RunOwnerRole, SupervisorJobs};
-use super::AgentTaskRunRecord;
+use super::run_owner::{live_run_owner_pid, OwnerLiveness, RunOwnerRole, SupervisorJobs};
+use super::{AgentTaskRunRecord, StoredRunOwner};
 use crate::agent_task_service::AgentTaskLiveness;
 
 use crate::agent_task_service::CookContinuationState as Continuation;
@@ -224,13 +224,14 @@ pub(crate) fn classify_liveness(
         return AgentTaskLiveness::Active;
     }
 
-    match record.local_owner_liveness() {
-        crate::agent_task_lifecycle::LocalOwnerLiveness::Live => return AgentTaskLiveness::Active,
-        crate::agent_task_lifecycle::LocalOwnerLiveness::Unverifiable => {
-            return AgentTaskLiveness::Unreconciled;
-        }
-        crate::agent_task_lifecycle::LocalOwnerLiveness::Dead => return AgentTaskLiveness::Stale,
-        crate::agent_task_lifecycle::LocalOwnerLiveness::Absent => {}
+    match record
+        .run_owner(RunOwnerRole::Runner)
+        .map(StoredRunOwner::liveness)
+    {
+        Some(OwnerLiveness::Live) => return AgentTaskLiveness::Active,
+        Some(OwnerLiveness::Unverifiable) => return AgentTaskLiveness::Unreconciled,
+        Some(OwnerLiveness::Dead) => return AgentTaskLiveness::Stale,
+        None => {}
     }
 
     if record.runner_disconnected() {

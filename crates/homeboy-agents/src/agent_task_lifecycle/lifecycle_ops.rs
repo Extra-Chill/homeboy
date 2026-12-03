@@ -1,6 +1,7 @@
 use super::acceptance_verifier::{
     validate_acceptance_requirement, validate_attestation, with_acceptance_verifier,
 };
+use super::run_owner::OwnerLiveness;
 use super::*;
 use homeboy_core::cook_status::{CookStatus, GateVerdict};
 use homeboy_core::process::ProcessStartIdentity;
@@ -266,8 +267,16 @@ fn detached_process_is_live(
     handoff: &DetachedHandoff,
     now: chrono::DateTime<chrono::Utc>,
 ) -> bool {
-    super::run_owner::detached_process_liveness(owner)
-        .unwrap_or_else(|| handoff.deadline.is_some_and(|deadline| deadline > now))
+    match owner
+        .filter(|owner| owner.start_identity.is_some())
+        .map(ProcessOwner::liveness)
+    {
+        Some(OwnerLiveness::Live) => true,
+        Some(OwnerLiveness::Dead) => false,
+        Some(OwnerLiveness::Unverifiable) | None => {
+            handoff.deadline.is_some_and(|deadline| deadline > now)
+        }
+    }
 }
 
 fn detached_cook_launcher_is_live(
@@ -661,27 +670,23 @@ pub fn recover_unmaterialized_cook_input_publication_in_store(
                 Error::internal_io(error.to_string(), Some(staging.display().to_string()))
             })?;
         }
-        let updated = store.transition_when_locked_without_terminal_projection(
-            &cook_id,
-            |stored, write| {
-                let mut prepared = stored.clone();
-                let admission =
-                    prepared
-                        .unmaterialized_admission_mut(write)
-                        .filter(|admission| {
-                            admission.state == UnmaterializedAdmissionState::PreparingInputs
-                        })?;
-                admission.state = admission.requested_state;
-                admission.binding["input_publication"]["state"] = json!("published");
-                admission.binding["input_publication"]["published_at"] =
-                    json!(chrono::Utc::now().to_rfc3339());
-                prepared.updated_at = Some(now_timestamp());
-                Some(AgentTaskTransition::Advance {
-                    kind: AgentTaskAdvance::DetachedHandoff,
-                    prepared: Box::new(prepared),
-                })
-            },
-        )?;
+        let updated = store.transition_when(&cook_id, |stored, write| {
+            let mut prepared = stored.clone();
+            let admission = prepared
+                .unmaterialized_admission_mut(write)
+                .filter(|admission| {
+                    admission.state == UnmaterializedAdmissionState::PreparingInputs
+                })?;
+            admission.state = admission.requested_state;
+            admission.binding["input_publication"]["state"] = json!("published");
+            admission.binding["input_publication"]["published_at"] =
+                json!(chrono::Utc::now().to_rfc3339());
+            prepared.updated_at = Some(now_timestamp());
+            Some(AgentTaskTransition::Advance {
+                kind: AgentTaskAdvance::DetachedHandoff,
+                prepared: Box::new(prepared),
+            })
+        })?;
         Ok(updated.unwrap_or(current))
     })
 }
@@ -846,7 +851,7 @@ pub fn update_unmaterialized_cook_placement_in_store(
             record.updated_at = Some(now_timestamp());
             true
         };
-        let updated = store.transition_when_locked_without_terminal_projection(&cook_id, |stored, write| {
+        let updated = store.transition_when(&cook_id, |stored, write| {
             let mut prepared = stored.clone();
             authorize_local(&mut prepared, write).then(|| AgentTaskTransition::Advance {
                 kind: AgentTaskAdvance::DetachedHandoff,
@@ -1232,13 +1237,7 @@ pub(crate) fn apply_cook_handoff_event(
             metadata: Default::default(),
         })
     };
-    let record = match event {
-        // `record_cook_attempt_in_store` already holds the store lock.
-        Complete(_) => {
-            lifecycle_store.transition_when_locked_without_terminal_projection(cook_id, decide)?
-        }
-        _ => lifecycle_store.transition_when(cook_id, decide)?,
-    };
+    let record = lifecycle_store.transition_when(cook_id, decide)?;
     let (message, existing) = match (record, event) {
         (Some(record), _) => {
             // Explicit handoff failures own the terminal announcement. Lease expiry
@@ -1322,23 +1321,20 @@ pub fn reopen_cancelled_detached_cook_handoff_for_candidate_in_store(
         else {
             return Ok(false);
         };
-        let reopened = lifecycle_store.transition_when_locked_without_terminal_projection(
-            &cook_id,
-            |stored, write| {
-                let mut handoff = stored.detached_handoff()?.clone();
-                handoff.admission = DetachedAdmission::Materialized;
-                handoff.attempt_run_id = Some(child_run_id.clone());
-                handoff.materializing_attempt_run_id = None;
-                let mut parent = stored.clone();
-                parent.set_detached_handoff(write, Some(handoff));
-                release_launcher_ownership(&mut parent, write);
-                parent.updated_at = Some(now_timestamp());
-                Some(AgentTaskTransition::Advance {
-                    kind: AgentTaskAdvance::DetachedHandoff,
-                    prepared: Box::new(parent),
-                })
-            },
-        )?;
+        let reopened = lifecycle_store.transition_when(&cook_id, |stored, write| {
+            let mut handoff = stored.detached_handoff()?.clone();
+            handoff.admission = DetachedAdmission::Materialized;
+            handoff.attempt_run_id = Some(child_run_id.clone());
+            handoff.materializing_attempt_run_id = None;
+            let mut parent = stored.clone();
+            parent.set_detached_handoff(write, Some(handoff));
+            release_launcher_ownership(&mut parent, write);
+            parent.updated_at = Some(now_timestamp());
+            Some(AgentTaskTransition::Advance {
+                kind: AgentTaskAdvance::DetachedHandoff,
+                prepared: Box::new(parent),
+            })
+        })?;
         Ok(reopened.is_some())
     })
 }
@@ -4024,7 +4020,7 @@ pub(crate) fn annotate_local_provider_ownership(
         .run_owner(super::RunOwnerRole::Provider)
         .and_then(super::StoredRunOwner::process_owner)
         .map(ProcessOwner::observation);
-    let runner_live = record.local_owner_liveness() == LocalOwnerLiveness::Live;
+    let runner_live = record.owner_process_is_running();
     let Some(executions) = record
         .metadata
         .get_mut("provider_executions")
@@ -6538,8 +6534,8 @@ pub(crate) fn record_cook_attempt_locked_in_store(
     };
     if let Some(job_id) = inherited_job {
         annotate(&mut record);
-        lifecycle_store.advance_record_locked_without_terminal_projection(
-            record,
+        lifecycle_store.advance_record(
+            &mut record,
             AgentTaskAdvance::InheritExecutionSupervisor,
             |record, write| {
                 record.execution_custody_mut(write).supervisor =
