@@ -2642,6 +2642,18 @@ fn bind_operator_revision(
             "source_run_id": source.run_id,
             "operator_feedback": true,
         });
+        // This rework starts from the reviewed workspace/PR, not from the
+        // immutable baseline that a previous gate-fix attempt repaired.
+        if !task.metadata.is_object() {
+            task.metadata = serde_json::json!({});
+        }
+        task.metadata["cook_loop"] = serde_json::json!({
+            "kind": crate::agent_task_cook_loop::OPERATOR_FEEDBACK_KIND,
+            "source_run_id": source.run_id,
+        });
+        task.instructions =
+            crate::agent_task_cook_loop::strip_gate_failure_prompt_section(&task.instructions)
+                .to_string();
         task.policy.grant_workspace_read_tool();
     }
     Ok(())

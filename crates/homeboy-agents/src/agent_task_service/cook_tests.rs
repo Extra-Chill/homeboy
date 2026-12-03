@@ -6954,8 +6954,6 @@ fn recover_failed_published_feedback_successor() {
 }
 
 fn recover_published_cook_from_feedback() {
-    use homeboy_control_plane_contract::*;
-
     homeboy_core::test_support::with_isolated_home(|_| {
         let cook_id = "cook-published-recover";
         let pr = "https://github.com/example/fixture/pull/1";
@@ -7008,6 +7006,17 @@ fn recover_published_cook_from_feedback() {
         task.workspace.root = Some(destination.display().to_string());
         task.workspace.task_url = Some(issue.into());
         task.executor.model = Some("fixture-model".into());
+        // The published attempt was itself a gate retry. Its baseline belongs
+        // to the earlier repair, not to the feedback filed on the PR head.
+        task.metadata["cook_loop"] = serde_json::json!({"kind": "deterministic-gate-feedback"});
+        task.instructions.push_str(
+            "\n\n## Homeboy cook loop: deterministic gate failure output\n\nEarlier failure",
+        );
+        task.inputs["cook_loop"]["candidate_commit"] = serde_json::json!({
+            "base_sha": git(&destination, &["rev-parse", "HEAD^"]),
+            "candidate_sha": head,
+            "tree_sha": git(&destination, &["rev-parse", "HEAD^{tree}"]),
+        });
         options.retry_policy.max_attempts = 2;
         let original = persist_initial_recipe(&options).unwrap();
         super::super::materialize_initial_cook_attempt(&options).unwrap();
@@ -7022,32 +7031,17 @@ fn recover_published_cook_from_feedback() {
             serde_json::json!({"status": "draft_published", "pr_url": pr}),
         )
         .unwrap();
-        let feedback =
-            crate::agent_task_feedback::CookFeedbackStore::from_current_data_root().unwrap();
-        feedback
-            .submit(
-                cook_id,
-                &head,
-                "reviewer",
-                "pr",
-                "Address findings",
-                "review-1",
-            )
-            .unwrap();
-        let request = ControlPlaneActionRequest {
-            schema: CONTROL_PLANE_ACTION_REQUEST_SCHEMA.into(),
-            effect_id: action_effect_id("test", cook_id, "recover", "published"),
-            idempotency_key: "published".into(),
-            action: ControlPlaneAction::Recover,
-            actor: "test".into(),
-            confirmed: true,
-            expected_updated_at: None,
-            parameters: ControlPlaneActionPayload::recover(),
-        };
-        let ack = crate::orchestration::execute_action_from_current_environment(cook_id, &request)
-            .unwrap();
-        assert_eq!(ack.outcome, ControlPlaneActionOutcome::Succeeded, "{ack:?}");
-        let report = &ack.result.data["report"];
+        let receipt = super::super::submit_cook_feedback(super::super::CookFeedbackSubmission {
+            cook_id: cook_id.into(),
+            candidate: Some(head.clone()),
+            author: "reviewer".into(),
+            source: "ci".into(),
+            text: "Address findings".into(),
+            idempotency_key: None,
+        })
+        .unwrap();
+        assert_eq!(receipt["state"], "queued");
+        let report = published_review_feedback::dispatch_feedback(&receipt);
         assert_eq!(report["cook_id"], cook_id);
         assert_eq!(report["step"]["kind"], "retry");
         let successor = report["run_id"].as_str().expect("retry successor ID");
@@ -7074,6 +7068,8 @@ fn recover_published_cook_from_feedback() {
         .unwrap();
         let task = &replay.identity.initial_plan.tasks[0];
         assert_eq!(task.inputs["cook_loop"]["operator_feedback"], true);
+        assert_eq!(task.metadata["cook_loop"]["kind"], "operator-feedback");
+        assert_eq!(task.instructions, "complete the task");
         assert_eq!(task.workspace.task_url.as_deref(), Some(pr));
         let intent = current_intent(&test_lifecycle_store(), successor);
         let code = crate::agent_task_service::execute_execution_step(
@@ -7107,6 +7103,8 @@ fn recover_published_cook_from_feedback() {
             git(remote.path(), &["show", "candidate:published"]),
             "original work"
         );
+        let feedback =
+            crate::agent_task_feedback::CookFeedbackStore::from_current_data_root().unwrap();
         assert_eq!(
             feedback.list(cook_id).unwrap()[0]
                 .consumed_by_attempt_id
@@ -7127,6 +7125,10 @@ impl AgentTaskExecutorAdapter for PublishedFeedbackExecutor {
         assert_eq!(
             request.inputs["homeboy"]["cook_feedback"][0]["text"],
             "Address findings"
+        );
+        assert_eq!(
+            request.inputs["homeboy"]["cook_feedback"][0]["candidate_sha"],
+            self.0
         );
         let root = Path::new(request.workspace.root.as_deref().unwrap());
         assert_eq!(
@@ -18513,7 +18515,7 @@ mod published_review_feedback {
             .payload
     }
 
-    fn dispatch_feedback(receipt: &Value) -> Value {
+    pub(super) fn dispatch_feedback(receipt: &Value) -> Value {
         match advance_feedback(feedback_work(receipt)).unwrap() {
             WorkJobStep::Complete(report) => report,
             WorkJobStep::Continue { .. } => panic!("terminal source should admit rework"),

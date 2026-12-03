@@ -1641,8 +1641,10 @@ An in-flight attempt can pick up the finding at dispatch. Otherwise the queued
 continuation waits for the live owner to finish before planning recovery. For
 published work, recovery checks that the PR is still open and reworks its
 existing branch, preserving the issue context, destination and publication
-recipe. A feedback attempt that fails before provider execution can still be
-replaced in the same budget slot. Normal gates and publication apply. A queued
+recipe. Submitted CI and review findings start an operator-feedback rework,
+not a replay of the previous attempt's gate-repair baseline. A feedback attempt
+that fails before provider execution can still be replaced in the same budget
+slot. Normal gates and publication apply. A queued
 receipt confirms storage, not that GitHub accepted the rework or that another
 attempt has started. If recovery cannot proceed, the finding remains in the
 ledger for inspection.
