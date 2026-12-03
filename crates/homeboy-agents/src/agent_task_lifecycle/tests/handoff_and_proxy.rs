@@ -1094,13 +1094,6 @@ fn accepted_handoff_replays_idempotently_and_rejects_a_different_identity() {
     assert_eq!(stored.runner_job_id(), Some("job-immutable"));
 }
 
-/// `reconcile_transport_proxy_snapshot_in_store` is a pure alias for
-/// `reconcile_runner_job_snapshot_in_store`, whose binding write, aggregate
-/// idempotence read, and terminal commit are all rooted. The bind reaches
-/// `record_detached_lab_run_in_store`, which still carries the default Lab
-/// offload submission — but it cannot fire here, because the planned proxy has
-/// already written the record, so acceptance reads it rather than falling
-/// through to `submit_plan_in_store`.
 #[test]
 fn preacceptance_snapshot_binds_replacement_job_from_planned_execution_record() {
     // Issue #9382: a durable Lab-offloaded run interrupted *before* acceptance
@@ -1156,7 +1149,7 @@ fn preacceptance_snapshot_binds_replacement_job_from_planned_execution_record() 
     snapshot.events.clear();
     let replacement_job_id = snapshot.job.id.to_string();
 
-    reconcile_transport_proxy_snapshot_in_store(&lifecycle_store, &mut record, &snapshot)
+    reconcile_runner_job_snapshot_in_store(&lifecycle_store, &mut record, &snapshot)
         .expect("replacement runner snapshot binds the planned execution record");
 
     assert_eq!(record.state(), RunExecutionState::Running);
@@ -1193,9 +1186,8 @@ fn runner_snapshot_rejects_conflicting_bound_lab_job_identity() {
     snapshot.job.target_runner_id = Some("homeboy-lab".to_string());
     snapshot.events.clear();
 
-    let error =
-        reconcile_transport_proxy_snapshot_in_store(&lifecycle_store, &mut record, &snapshot)
-            .expect_err("different runner snapshot job is rejected");
+    let error = reconcile_runner_job_snapshot_in_store(&lifecycle_store, &mut record, &snapshot)
+        .expect_err("different runner snapshot job is rejected");
 
     assert_eq!(error.code, ErrorCode::ValidationInvalidArgument);
     assert!(error.message.contains("does not match controller job"));
@@ -1618,7 +1610,7 @@ fn preacceptance_snapshot_binds_planned_runner_job_before_validation() {
         snapshot.job.target_runner_id = target_runner_id.map(str::to_owned);
         snapshot.events.clear();
 
-        reconcile_transport_proxy_snapshot_in_store(&lifecycle_store, &mut record, &snapshot)
+        reconcile_runner_job_snapshot_in_store(&lifecycle_store, &mut record, &snapshot)
             .expect("accepted daemon snapshot binds before validation");
 
         let accepted_job_id = snapshot.job.id.to_string();
@@ -1989,7 +1981,9 @@ fn runner_terminal_reconciliation_is_idempotent_and_preserves_execution_owner() 
             homeboy_core::api_jobs::JobStatus::Succeeded,
             &[],
         );
-        store::write_record(&record).expect("terminal record");
+        test_lifecycle_store()
+            .write_record(&record)
+            .expect("terminal record");
         let receipt = resolve_workspace_terminal_authority(
             "agent-task-terminal-proxy",
             "homeboy-lab",

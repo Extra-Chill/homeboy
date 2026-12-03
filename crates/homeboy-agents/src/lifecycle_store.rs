@@ -49,7 +49,7 @@ impl Drop for LifecycleLockGuard {
 /// ([`AgentTaskLifecycleStore::transition_when`],
 /// [`AgentTaskLifecycleStore::advance_record`],
 /// [`AgentTaskLifecycleStore::advance_cook_continuation`]), so a
-/// `mutate_record` or `commit_record` caller cannot change those fields.
+/// `mutate_record` caller cannot change those fields.
 pub(crate) struct SealedWrite(());
 
 #[cfg(any(test, feature = "test-support"))]
@@ -68,6 +68,24 @@ impl SealedWrite {
 #[derive(Clone, Debug)]
 pub struct AgentTaskLifecycleStore {
     roots: paths::PathRoots,
+}
+
+/// Whether an annotation writes or also renews its live workspace lease.
+#[derive(Clone, Copy)]
+pub enum RecordMutation {
+    Skip,
+    Write,
+    RenewWorkspace,
+}
+
+impl From<bool> for RecordMutation {
+    fn from(write: bool) -> Self {
+        if write {
+            Self::Write
+        } else {
+            Self::Skip
+        }
+    }
 }
 
 impl AgentTaskLifecycleStore {
@@ -1339,8 +1357,7 @@ impl AgentTaskLifecycleStore {
     }
 
     /// Replace a record unconditionally, ignoring its revision. Test fixtures
-    /// only: production commits a snapshot through [`Self::commit_record`] or a
-    /// typed [`Self::transition`], both fenced on the revision it was read at.
+    /// only: production writes use [`Self::mutate_record`] or typed transitions.
     #[cfg(any(test, feature = "test-support"))]
     pub fn write_record(&self, record: &AgentTaskRunRecord) -> Result<()> {
         self.write_record_with_aggregate(
@@ -1350,24 +1367,8 @@ impl AgentTaskLifecycleStore {
         .map(|_| ())
     }
 
-    /// Commit a snapshot the caller read and annotated, at the revision it was
-    /// read at (#15718). Concurrent non-overlapping progress is rebased with
-    /// bounded retries. Incompatible changes or exhausted retries return an
-    /// `agent_task_transition_conflict` without overwriting the other writer.
-    ///
-    /// The annotation may not change the run state, the Lab handoff,
-    /// execution custody or workspace ownership; those move only through
-    /// [`Self::advance_record`] or a terminal transition. The caller's
-    /// revision is synced to the committed one, so it can keep using `record`.
-    pub fn commit_record(&self, record: &mut AgentTaskRunRecord) -> Result<()> {
-        self.commit_prepared(record, None, true)
-    }
-
-    /// Commit a typed non-terminal state or ownership change prepared from
-    /// the record at `record.revision`. `seal` makes the transition's changes
-    /// to sealed fields, with the [`SealedWrite`] their setters require.
-    /// Fenced exactly like [`Self::commit_record`] and validated against the
-    /// record it replaces.
+    /// Commit a typed non-terminal change at `record.revision`, validating it
+    /// against the stored record. Non-overlapping concurrent writes can rebase.
     pub(crate) fn advance_record(
         &self,
         record: &mut AgentTaskRunRecord,
@@ -1375,7 +1376,15 @@ impl AgentTaskLifecycleStore {
         seal: impl FnOnce(&mut AgentTaskRunRecord, &SealedWrite) -> Result<()>,
     ) -> Result<()> {
         seal(record, &SealedWrite(()))?;
-        self.commit_prepared(record, Some(kind), true)
+        let mut prepared = record.clone();
+        super::workspace_claims::renew_record_workspace_owner_in_store(
+            &super::workspace_claims::workspace_claim_store_at(self.data_root()),
+            &mut prepared,
+        )?;
+        let committed = self.with_store_lock(|| self.commit_advance_locked(&prepared, kind))?;
+        self.project_terminal_record_after_unlock(&committed.run_id)?;
+        *record = committed.with_read_base();
+        Ok(())
     }
 
     /// Import a record and aggregate whose authority is another store (a Lab
@@ -1413,36 +1422,6 @@ impl AgentTaskLifecycleStore {
         Ok(())
     }
 
-    fn commit_prepared(
-        &self,
-        record: &mut AgentTaskRunRecord,
-        kind: Option<AgentTaskAdvance>,
-        emit_events: bool,
-    ) -> Result<()> {
-        let mut prepared = record.clone();
-        super::workspace_claims::renew_record_workspace_owner_in_store(
-            &super::workspace_claims::workspace_claim_store_at(self.data_root()),
-            &mut prepared,
-        )?;
-        let committed =
-            self.with_store_lock(|| self.commit_prepared_locked(&prepared, kind, emit_events))?;
-        self.project_terminal_record_after_unlock(&committed.run_id)?;
-        // The committed record may carry another writer's rebased changes;
-        // the caller keeps using it as the base of its next commit.
-        *record = committed.with_read_base();
-        Ok(())
-    }
-
-    /// [`Self::commit_record`] for a caller that owns the lifecycle lock and
-    /// decided from a record read under it. Terminal authority is projected
-    /// by the caller after the lock is released.
-    pub(crate) fn commit_record_locked_without_terminal_projection(
-        &self,
-        record: &AgentTaskRunRecord,
-    ) -> Result<AgentTaskRunRecord> {
-        self.commit_prepared_locked(record, None, true)
-    }
-
     /// [`Self::advance_record`] for a caller that owns the lifecycle lock.
     pub(crate) fn advance_record_locked_without_terminal_projection(
         &self,
@@ -1451,16 +1430,15 @@ impl AgentTaskLifecycleStore {
         seal: impl FnOnce(&mut AgentTaskRunRecord, &SealedWrite) -> Result<()>,
     ) -> Result<AgentTaskRunRecord> {
         seal(&mut record, &SealedWrite(()))?;
-        self.commit_prepared_locked(&record, Some(kind), true)
+        self.commit_advance_locked(&record, kind)
     }
 
-    fn commit_prepared_locked(
+    fn commit_advance_locked(
         &self,
         prepared: &AgentTaskRunRecord,
-        kind: Option<AgentTaskAdvance>,
-        emit_events: bool,
+        kind: AgentTaskAdvance,
     ) -> Result<AgentTaskRunRecord> {
-        if kind == Some(AgentTaskAdvance::Submit) {
+        if kind == AgentTaskAdvance::Submit {
             // A submission may create the row, so there is no stored record
             // to validate against; the fence alone proves it replaces exactly
             // the record the submission merged from (revision 0: none).
@@ -1469,27 +1447,21 @@ impl AgentTaskLifecycleStore {
                 prepared,
                 read_mirrored_aggregate_in_store(self, &prepared.run_id)?,
                 true,
-                emit_events,
+                true,
                 RecordWriteGuard::annotation(prepared),
             );
         }
         let mut candidate = prepared.clone();
         let mut attempts = 0;
         loop {
-            let transition = match kind {
-                Some(kind) => AgentTaskTransition::Advance {
-                    kind,
-                    prepared: Box::new(candidate.clone()),
-                },
-                None => AgentTaskTransition::Annotate {
-                    prepared: Box::new(candidate.clone()),
-                },
+            let transition = AgentTaskTransition::Advance {
+                kind,
+                prepared: Box::new(candidate.clone()),
             };
             let conflict = match self.apply_transition_locked(
                 self.read_record(&candidate.run_id)?,
                 candidate.revision,
                 transition,
-                emit_events,
             )? {
                 Ok(committed) => return Ok(committed),
                 Err(conflict) => conflict,
@@ -1609,47 +1581,44 @@ impl AgentTaskLifecycleStore {
         )
     }
 
-    pub fn mutate_record(
+    /// Apply an annotation to the current run under the lifecycle lock.
+    /// Return `false` for no write or `RecordMutation::RenewWorkspace` to renew
+    /// a live workspace lease with the write. A nested transaction owns its
+    /// own terminal projection.
+    pub fn mutate_record<M: Into<RecordMutation>>(
         &self,
         run_id: &str,
-        mutate: impl FnOnce(&mut AgentTaskRunRecord) -> bool,
+        mutate: impl FnOnce(&mut AgentTaskRunRecord) -> M,
     ) -> Result<Option<AgentTaskRunRecord>> {
+        let lock_path = self.data_root().join("agent-task-runs/lifecycle.lock");
+        let nested = LIFECYCLE_LOCK_PATHS.with(|paths| paths.borrow().contains(&lock_path));
         let record = self.with_store_lock(|| {
-            self.mutate_record_locked_without_terminal_projection(run_id, mutate)
+            let mut record = self.read_record(run_id)?;
+            let guard = RecordWriteGuard::annotation(&record);
+            match mutate(&mut record).into() {
+                RecordMutation::Skip => return Ok(None),
+                RecordMutation::Write => {}
+                RecordMutation::RenewWorkspace => {
+                    super::workspace_claims::renew_record_workspace_owner_in_store(
+                        &super::workspace_claims::workspace_claim_store_at(self.data_root()),
+                        &mut record,
+                    )?;
+                }
+            }
+            write_record_fenced(
+                self,
+                &record,
+                read_mirrored_aggregate_in_store(self, run_id)?,
+                true,
+                true,
+                guard,
+            )
+            .map(|record| Some(record.with_read_base()))
         })?;
-        if let Some(record) = record.as_ref() {
-            self.project_terminal_record_after_unlock(&record.run_id)?;
+        if !nested && record.is_some() {
+            self.project_terminal_record_after_unlock(run_id)?;
         }
         Ok(record)
-    }
-
-    pub(crate) fn mutate_record_locked_without_terminal_projection(
-        &self,
-        run_id: &str,
-        mutate: impl FnOnce(&mut AgentTaskRunRecord) -> bool,
-    ) -> Result<Option<AgentTaskRunRecord>> {
-        // The read self-heals this row's own resource projection if missing,
-        // so a legacy row does not defer that repair to an unrelated read.
-        //
-        // The mutation is applied to a record read under the lifecycle lock and
-        // committed at the revision it was read at, so it can never replace a
-        // write it did not see (#15718). It is not validated as an annotation:
-        // the decision is made from the fresh record, which is what a typed
-        // transition would validate against. Sealed fields cannot change
-        // here: their setters need a SealedWrite.
-        let mut record = self.read_record(run_id)?;
-        if !mutate(&mut record) {
-            return Ok(None);
-        }
-        write_record_fenced(
-            self,
-            &record,
-            read_mirrored_aggregate_in_store(self, &record.run_id)?,
-            true,
-            true,
-            RecordWriteGuard::annotation(&record),
-        )
-        .map(Some)
     }
 
     /// Commit a typed terminal transition only while the stored run revision
@@ -1720,7 +1689,7 @@ impl AgentTaskLifecycleStore {
                 return Ok(None);
             };
             let revision = current.revision;
-            match self.apply_transition_locked(current, revision, transition, true)? {
+            match self.apply_transition_locked(current, revision, transition)? {
                 Ok(committed) => return Ok(Some(committed)),
                 Err(conflict) => {
                     attempts += 1;
@@ -1860,12 +1829,7 @@ impl AgentTaskLifecycleStore {
         expected_revision: u64,
         transition: AgentTaskTransition,
     ) -> Result<std::result::Result<AgentTaskRunRecord, AgentTaskTransitionConflict>> {
-        self.apply_transition_locked(
-            self.read_record(run_id)?,
-            expected_revision,
-            transition,
-            true,
-        )
+        self.apply_transition_locked(self.read_record(run_id)?, expected_revision, transition)
     }
 
     fn apply_transition_locked(
@@ -1873,7 +1837,6 @@ impl AgentTaskLifecycleStore {
         stored: AgentTaskRunRecord,
         expected_revision: u64,
         transition: AgentTaskTransition,
-        emit_events: bool,
     ) -> Result<std::result::Result<AgentTaskRunRecord, AgentTaskTransitionConflict>> {
         let name = transition.name();
         let event = transition.records_event().then_some(name);
@@ -1901,7 +1864,7 @@ impl AgentTaskLifecycleStore {
             &next,
             aggregate,
             true,
-            emit_events,
+            true,
             RecordWriteFence::Revision(&guard),
         )? {
             GuardedRecordWrite::Conflict {
@@ -2064,20 +2027,6 @@ pub(super) fn write_aggregate(run_id: &str, aggregate: &AgentTaskAggregate) -> R
 
 pub(super) fn read_aggregate(run_id: &str) -> Result<AgentTaskAggregate> {
     default_store()?.read_aggregate(run_id)
-}
-
-#[cfg(test)]
-pub(super) fn write_record(record: &AgentTaskRunRecord) -> Result<()> {
-    default_store()?.write_record(record)
-}
-
-/// Serialize a record read-modify-write so independent lifecycle projections do
-/// not replace metadata written by another controller operation.
-pub(super) fn mutate_record(
-    run_id: &str,
-    mutate: impl FnOnce(&mut AgentTaskRunRecord) -> bool,
-) -> Result<Option<AgentTaskRunRecord>> {
-    default_store()?.mutate_record(run_id, mutate)
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -2689,7 +2638,7 @@ pub(super) fn read_record_bounded(run_id: &str) -> Result<AgentTaskRunRecord> {
 }
 
 /// Bypass typed record validation solely to seed corruption-recovery fixtures.
-/// Production writes use `commit_record` or a typed transition; normal test
+/// Production writes use `mutate_record` or a typed transition; normal test
 /// rewrites use `write_record`.
 #[cfg(any(test, feature = "test-support"))]
 pub(super) fn inject_raw_record_metadata_for_corruption_test(

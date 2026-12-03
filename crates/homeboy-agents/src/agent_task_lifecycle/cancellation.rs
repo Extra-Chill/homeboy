@@ -290,7 +290,7 @@ pub fn cook_cancellation_fence(
 /// the candidate's own attempt retires it; a mission cancel never does.
 fn retire_candidate_in_store(store: &AgentTaskLifecycleStore, run_id: &str) -> Result<bool> {
     Ok(store
-        .mutate_record_locked_without_terminal_projection(run_id, |record| {
+        .mutate_record(run_id, |record| {
             if record.state() != RunExecutionState::CandidateRecoverable {
                 return false;
             }
@@ -1859,11 +1859,12 @@ mod tests {
                 Some(attempt_id),
             )
             .expect("persist attempt");
-            store::mutate_record(attempt_id, |record| {
-                set_run_state(record, RunExecutionState::Succeeded);
-                true
-            })
-            .expect("terminalize attempt before index publication");
+            test_lifecycle_store()
+                .mutate_record(attempt_id, |record| {
+                    set_run_state(record, RunExecutionState::Succeeded);
+                    true
+                })
+                .expect("terminalize attempt before index publication");
 
             install_after_initial_cancellation_for_test(move || {
                 record_cook_attempt_in_store(&test_lifecycle_store(), cook_id, 1, attempt_id)
@@ -1895,11 +1896,12 @@ mod tests {
                     .expect("index attempt");
                 let attempt_id_for_hook = attempt_id.clone();
                 install_before_resolved_cancellation_for_test(move || {
-                    store::mutate_record(&attempt_id_for_hook, |record| {
-                        set_run_state(record, RunExecutionState::Succeeded);
-                        true
-                    })
-                    .expect("attempt finishes after alias resolve");
+                    test_lifecycle_store()
+                        .mutate_record(&attempt_id_for_hook, |record| {
+                            set_run_state(record, RunExecutionState::Succeeded);
+                            true
+                        })
+                        .expect("attempt finishes after alias resolve");
                 });
                 if persistence_error {
                     install_resolved_cancel_error_for_test(Error::internal_unexpected(
@@ -1944,11 +1946,12 @@ mod tests {
                     Some(&attempt_id),
                 )
                 .expect("persist attempt");
-                store::mutate_record(&attempt_id, |record| {
-                    set_run_state(record, terminal_state.clone());
-                    true
-                })
-                .expect("terminalize reserved child");
+                test_lifecycle_store()
+                    .mutate_record(&attempt_id, |record| {
+                        set_run_state(record, terminal_state.clone());
+                        true
+                    })
+                    .expect("terminalize reserved child");
                 record_cook_attempt_in_store(&test_lifecycle_store(), &cook_id, 1, &attempt_id)
                     .expect("publish terminal child as the Cook alias");
 
@@ -1997,17 +2000,20 @@ mod tests {
                 identity,
             )
             .expect("persist child identity");
-            store::mutate_record(cook_id, |record| {
-                record
-                    .detached_handoff_for_test()
-                    .child
-                    .as_mut()
-                    .unwrap()
-                    .start_identity =
-                    Some(homeboy_core::process::ProcessStartIdentity::Linux { starttime_ticks: 0 });
-                true
-            })
-            .expect("replace identity with a mismatched fixture");
+            test_lifecycle_store()
+                .mutate_record(cook_id, |record| {
+                    record
+                        .detached_handoff_for_test()
+                        .child
+                        .as_mut()
+                        .unwrap()
+                        .start_identity =
+                        Some(homeboy_core::process::ProcessStartIdentity::Linux {
+                            starttime_ticks: 0,
+                        });
+                    true
+                })
+                .expect("replace identity with a mismatched fixture");
 
             assert!(cancel_run(cook_id, None).is_err());
             assert_eq!(

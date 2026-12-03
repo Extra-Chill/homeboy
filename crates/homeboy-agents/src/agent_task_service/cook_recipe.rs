@@ -5282,7 +5282,7 @@ mod tests {
     }
 
     #[test]
-    fn stale_terminal_annotation_preserves_enqueued_continuation() {
+    fn terminal_annotation_preserves_enqueued_continuation() {
         let context = homeboy_core::test_support::HermeticTestContext::new();
         let store = CookRecipeStore::new(context.path_roots());
         store.persist_recipe(&recipe()).unwrap();
@@ -5298,13 +5298,16 @@ mod tests {
                 true
             })
             .unwrap();
-        let mut stale = lifecycle.read_record("run").unwrap();
         store.enqueue_terminal_continuation("cook", "run").unwrap();
-        stale.ensure_metadata_object().insert(
-            "lifecycle".into(),
-            serde_json::json!({"cleanup": {"status": "completed"}}),
-        );
-        lifecycle.commit_record(&mut stale).unwrap();
+        lifecycle
+            .mutate_record("run", |record| {
+                record.ensure_metadata_object().insert(
+                    "lifecycle".into(),
+                    serde_json::json!({"cleanup": {"status": "completed"}}),
+                );
+                true
+            })
+            .unwrap();
         assert!(matches!(
             work_of(&lifecycle.read_record("run").unwrap()).stage,
             CookContinuationStage::Pending { .. }
