@@ -2,6 +2,11 @@
 
 All notable changes to the **wordpress** extension will be documented in this file.
 
+## [3.58.18] - 2026-12-03
+
+### Fixed
+- install WP Codebox source from inside its checkout
+
 ## [3.58.17] - 2026-12-03
 
 ### Fixed
