@@ -8752,3 +8752,68 @@ fn failed_admission_step_publishes_the_cook_reports_declared_cause() {
         "{summary}"
     );
 }
+
+/// #20062: a Cook that declared a gate and requested publication, whose
+/// attempt settled `succeeded` with no gate result and no pull request, is
+/// neither succeeded nor "candidate verified"; status and diagnose name the
+/// missing gate evidence.
+#[test]
+fn succeeded_attempt_without_declared_gate_evidence_names_it_in_status_and_diagnose() {
+    with_temp_home(|| {
+        let cook = "gate-evidence-cook";
+        let run = "gate-evidence-attempt-1";
+        persist_recipe_only_cook(cook, run);
+        let recipes =
+            homeboy::agents::agent_task_service::CookRecipeStore::from_current_data_root().unwrap();
+        let mut recipe = recipes.load_recipe(cook).unwrap();
+        recipe.gate_policy["verify"] = json!(["cargo test"]);
+        recipe.finalization["no_finalize"] = json!(false);
+        recipes.persist_recipe(&recipe).unwrap();
+        agent_task_lifecycle::submit_plan(&recipe.attempts[0].plan, Some(run)).unwrap();
+        agent_task_lifecycle::record_cook_attempt_in_store(&test_lifecycle_store(), cook, 1, run)
+            .unwrap();
+        agent_task_lifecycle::rewrite_record_for_test(run, |record| {
+            record.set_state_for_test(RunExecutionState::Succeeded);
+            record.candidate = Some(homeboy::agents::agent_task::AgentTaskCandidate {
+                base_sha: "c".repeat(40),
+                candidate_sha: "a".repeat(40),
+                tree_sha: "d".repeat(40),
+            });
+        })
+        .unwrap();
+
+        let (status_value, _) = status(StatusArgs {
+            run_id: run.into(),
+            exact: true,
+            interval: "5s".into(),
+            timeout: "30m".into(),
+            ..Default::default()
+        })
+        .expect("status");
+        assert_eq!(status_value["state"], "candidate_recoverable");
+        assert_eq!(
+            status_value["cook_summary"]["status"],
+            "candidate_recoverable"
+        );
+        let why = status_value["cook_summary"]["why_no_pr"]
+            .as_str()
+            .expect("why_no_pr");
+        assert!(why.contains("missing gate evidence"), "{why}");
+        assert!(!why.contains("candidate verified"), "{why}");
+
+        let (diagnosis, _) = diagnose(DiagnoseArgs {
+            run_id: run.into(),
+            full: false,
+        })
+        .expect("diagnose");
+        assert_eq!(diagnosis["diagnosis_outcome"], "root_cause_identified");
+        assert_eq!(
+            diagnosis["root_cause"]["class"],
+            "agent_task.gate_evidence_missing"
+        );
+        assert!(diagnosis["summary"]
+            .as_str()
+            .unwrap()
+            .contains("missing gate evidence"));
+    });
+}

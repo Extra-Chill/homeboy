@@ -2906,15 +2906,6 @@ fn run_promotion_gates_inner(
         None,
         Some("cleaning promotion gate resources".to_string()),
     );
-    let has_gate_failure = deterministic_gates
-        .iter()
-        .any(|gate| gate.status == AgentTaskGateStatus::Failed);
-    let has_gate_deferral = deterministic_gates.iter().any(|gate| {
-        matches!(
-            gate.status,
-            AgentTaskGateStatus::Deferred | AgentTaskGateStatus::Unavailable
-        )
-    });
     let gate_results = deterministic_gates
         .iter()
         .cloned()
@@ -2939,7 +2930,7 @@ fn run_promotion_gates_inner(
         }
     }
     Ok(PromotionGateRun {
-        status: status_for_report(options.dry_run, has_gate_failure, has_gate_deferral),
+        status: status_for_report(options.dry_run, &deterministic_gates),
         deterministic_gates,
         gate_results,
         dependencies_materialized: destination_gate_setup
@@ -5021,9 +5012,21 @@ fn is_git_transport_failure(stderr: &str) -> bool {
 
 fn status_for_report(
     dry_run: bool,
-    has_gate_failure: bool,
-    has_gate_deferral: bool,
+    gates: &[crate::agent_task_gate::AgentTaskGateReport],
 ) -> AgentTaskPromotionStatus {
+    // A gate whose environment failed before reaching a verdict (a missing
+    // tool, failed setup) is unavailable verification, not a candidate
+    // rejection (#20167).
+    let has_gate_failure = gates
+        .iter()
+        .any(|gate| gate.status == AgentTaskGateStatus::Failed && !gate.environment_unavailable());
+    let has_gate_deferral = gates.iter().any(|gate| {
+        gate.environment_unavailable()
+            || matches!(
+                gate.status,
+                AgentTaskGateStatus::Deferred | AgentTaskGateStatus::Unavailable
+            )
+    });
     if dry_run {
         AgentTaskPromotionStatus::DryRun
     } else if has_gate_failure {
@@ -5347,6 +5350,41 @@ fn validate_workspace_handle(handle: &str) -> Result<()> {
 #[cfg(test)]
 mod gate_setup_message_tests {
     use super::*;
+
+    /// A gate that exited because its environment could not run the tool is
+    /// unavailable verification; only a candidate verdict rejects (#20167).
+    #[test]
+    fn environment_failures_roll_up_as_unavailable_not_failed() {
+        use crate::agent_task_gate::{
+            AgentTaskGateEnvironment, AgentTaskGateFailureEvidence, AgentTaskGateReport,
+            AgentTaskGateRevealPolicy, AgentTaskGateVisibility,
+        };
+        let gate = |command: &str, exit_code: i32, stderr: &str| {
+            let evidence =
+                crate::agent_task_gate::gate_failure_evidence(command, exit_code, "", stderr, None);
+            AgentTaskGateReport::new(
+                "gate-1",
+                vec!["sh".to_string(), "-c".to_string(), command.to_string()],
+                exit_code,
+                "",
+                stderr,
+                Some::<AgentTaskGateFailureEvidence>(evidence),
+                AgentTaskGateVisibility::Visible,
+                AgentTaskGateRevealPolicy::FullEvidence,
+                AgentTaskGateEnvironment::default(),
+            )
+        };
+        let missing_tool = gate("composer lint", 127, "sh: 1: phpcs: not found");
+        let failing_test = gate("composer test", 1, "FAILURES! Tests: 3, Failures: 1.");
+        assert_eq!(
+            status_for_report(false, std::slice::from_ref(&missing_tool)),
+            AgentTaskPromotionStatus::Gate(GateVerdict::GateEnvironmentUnavailable)
+        );
+        assert_eq!(
+            status_for_report(false, &[missing_tool, failing_test]),
+            AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed)
+        );
+    }
     use homeboy_core::deps::{
         DependencyHydrationOutcome, DependencyHydrationStatus, DependencyHydrationTermination,
     };
