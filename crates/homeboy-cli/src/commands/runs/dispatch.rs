@@ -276,6 +276,23 @@ pub fn run(args: RunsArgs) -> CmdResult<RunsOutput> {
         };
         return super::cook::discover(list).map(|(value, code)| (RunsOutput::Cook(value), code));
     }
+    // Lease release and in-step artifact registration act on the rig lease and
+    // the active run's manifest; neither reads the observation store.
+    if let RunsCommand::Resources(resources::RunsResourcesArgs {
+        release_lock: Some(rig_id),
+        force,
+        ..
+    }) = &args.command
+    {
+        let roots = PathRoots::from_environment()?;
+        return resources::release_rig_lock(roots.config(), rig_id, *force);
+    }
+    if let RunsCommand::Artifact(RunsArtifactArgs {
+        command: RunsArtifactCommand::Register(register),
+    }) = &args.command
+    {
+        return handlers::artifact_register(register);
+    }
     // Durable events must not depend on opening the observation store.
     if let RunsCommand::Logs(args) = args.command {
         return super::logs(args).map(|(events, code)| (RunsOutput::Cook(events), code));

@@ -102,7 +102,7 @@ fn source_inventory_bounds_stale_worktrees_and_keeps_lossless_filtered_records()
     }
     fs::write(metadata_dir.join("broken.json"), "not json").expect("invalid metadata");
 
-    let args = ["rig", "sources", "list"];
+    let args = ["rig", "install", "list"];
     let output = run_homeboy(&context, &args);
     let compact = String::from_utf8(output.stdout.clone()).expect("compact text");
     assert_success(output, &args);
@@ -117,7 +117,7 @@ fn source_inventory_bounds_stale_worktrees_and_keeps_lossless_filtered_records()
     let artifact = root.path().join("sources.json");
     let args = [
         "rig",
-        "sources",
+        "install",
         "list",
         "--output",
         artifact.to_str().unwrap(),
@@ -132,7 +132,7 @@ fn source_inventory_bounds_stale_worktrees_and_keeps_lossless_filtered_records()
 
     let args = [
         "rig",
-        "sources",
+        "install",
         "list",
         "--stale",
         "--rig",
@@ -157,14 +157,14 @@ fn source_inventory_bounds_stale_worktrees_and_keeps_lossless_filtered_records()
         .expect("recorded config path");
     assert_eq!(source["next_action"], record["next_action"]);
     let action = source["next_action"].as_str().unwrap();
-    let args = ["rig", "sources", "list", "--stale", "--source", "worktree"];
+    let args = ["rig", "install", "list", "--stale", "--source", "worktree"];
     let output = run_homeboy(&context, &args);
     let stale_only = String::from_utf8(output.stdout.clone()).expect("stale view");
     assert_success(output, &args);
     assert!(stale_only.contains("Rig sources: 0 active, 101 stale"));
     assert!(!stale_only.contains("active-rig"));
 
-    let args = ["rig", "sources", "list", "--rig", "stale-rig"];
+    let args = ["rig", "install", "list", "--rig", "stale-rig"];
     let output = run_homeboy(&context, &args);
     let selected = String::from_utf8(output.stdout.clone()).expect("selected rig");
     assert_success(output, &args);

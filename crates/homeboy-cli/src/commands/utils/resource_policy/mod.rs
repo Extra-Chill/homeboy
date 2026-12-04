@@ -1429,8 +1429,8 @@ mod tests {
     fn rig_source_management_keeps_lab_diagnostics_without_resource_admission() {
         for args in [
             ["homeboy", "rig", "install", "./rig-package"].as_slice(),
-            ["homeboy", "rig", "update", "demo-rig"].as_slice(),
-            ["homeboy", "rig", "sources"].as_slice(),
+            ["homeboy", "rig", "install", "update", "demo-rig"].as_slice(),
+            ["homeboy", "rig", "install", "list"].as_slice(),
         ] {
             let cli = Cli::parse_from(args);
             let portability = cli.command.portability_contract();

@@ -190,11 +190,7 @@ pub fn update_all_sources(config_root: &Path) -> Result<RigSourceUpdateResult> {
     Ok(aggregate)
 }
 
-pub fn update_source(config_root: &Path, selector: Option<&str>) -> Result<RigSourceUpdateResult> {
-    let Some(selector) = selector else {
-        return update_all_sources(config_root);
-    };
-
+pub fn update_source(config_root: &Path, selector: &str) -> Result<RigSourceUpdateResult> {
     let matches = matching_sources(list_sources(config_root)?.sources, selector);
 
     if matches.is_empty() {
@@ -429,7 +425,7 @@ fn group_source_entries(config_root: &Path, entries: SourceEntries) -> Result<Ri
         }
         if source.stale_reason.is_some() {
             let action = format!(
-                "homeboy rig sources remove -- {}",
+                "homeboy rig install remove -- {}",
                 shell_arg(&source.package_path)
             );
             for rig in &mut source.rigs {

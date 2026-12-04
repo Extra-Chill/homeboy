@@ -51,7 +51,6 @@ mod lifecycle {
             bench: None,
             fuzz: None,
             trace: Default::default(),
-            app_launcher: None,
             bench_workloads: HashMap::new(),
             trace_workloads: HashMap::new(),
             fuzz_workloads: Default::default(),

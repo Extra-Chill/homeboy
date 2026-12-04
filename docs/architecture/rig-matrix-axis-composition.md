@@ -231,7 +231,7 @@ No generated config files are written under `~/.config/homeboy/rigs/` in v1.
 
 Reasons:
 
-- It keeps `rig install` and `rig update` unchanged: packages install one base
+- It keeps `rig install` and `rig install update` unchanged: packages install one base
   spec, not N generated files.
 - It prevents stale generated variants after package updates.
 - It keeps review diffs small: package authors review base + axes, not generated
@@ -383,7 +383,7 @@ For `homeboy rig install <repo.git//subpath>`:
 - `${package.root}` continues to resolve from that source metadata when derived
   variants run.
 
-For `homeboy rig update`:
+For `homeboy rig install update`:
 
 - Update pulls the package and refreshes the base linked config.
 - No generated variant files need refresh.
