@@ -1235,18 +1235,6 @@ fn replay_gate_failures_on_base(
         .iter()
         .filter(|gate| awaits_base_comparison(gate, declared))
         .count();
-    if unresolved == 0 {
-        return Ok(());
-    }
-    // A repository root this host cannot reach (e.g. a runner-only path) is a
-    // controller failure, not per-gate baseline evidence: surface it before
-    // the per-gate probes can record it as an inconclusive comparison.
-    repository_root.canonicalize().map_err(|error| {
-        Error::internal_io(
-            error.to_string(),
-            Some("canonicalize Cook gate repository root".to_string()),
-        )
-    })?;
     let mut compared = 0;
     for (offset, gate) in gates.iter_mut().enumerate() {
         if !awaits_base_comparison(gate, declared) {
@@ -1281,6 +1269,18 @@ fn replay_gate_failures_on_base(
                 "candidate gate declares package artifacts without recorded digests".into(),
             );
             continue;
+        }
+        // A recorded baseline needs no repository. On a miss, a repository
+        // root this host cannot reach (e.g. a runner-only path) is a
+        // controller failure, not per-gate evidence: surface it before the
+        // probe can record it as an inconclusive comparison.
+        if recorded_baseline(store, gate, &key)?.is_none() {
+            repository_root.canonicalize().map_err(|error| {
+                Error::internal_io(
+                    error.to_string(),
+                    Some("canonicalize Cook gate repository root".to_string()),
+                )
+            })?;
         }
         let (facts, reused) = match observe_baseline(store, gate, &key, &probe)? {
             Ok(observation) => observation,
@@ -1353,7 +1353,7 @@ fn replay_gate_failures_on_base(
 /// Baseline locks live beside the observation store whose records they guard:
 /// sibling Cooks sharing a store share the lock, and an injected store never
 /// resolves the ambient Homeboy data root.
-fn baseline_lock_root(store: &ObservationStore) -> Result<std::path::PathBuf> {
+pub(crate) fn baseline_lock_root(store: &ObservationStore) -> Result<std::path::PathBuf> {
     store
         .database_path()
         .parent()

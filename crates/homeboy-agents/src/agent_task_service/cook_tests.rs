@@ -4561,9 +4561,7 @@ fn cook_baseline_admission_reuses_completed_observation_across_cooks() {
         // Make taking an admission lock impossible. The second Cook must hit
         // the complete admission record, not just reuse individual gate results
         // after preparing a base checkout.
-        let lock_root = homeboy_core::artifacts::root()
-            .unwrap()
-            .join("cook-baseline-locks");
+        let lock_root = super::super::cook_baseline::baseline_lock_root(&store).unwrap();
         std::fs::remove_dir_all(&lock_root).unwrap();
         std::fs::write(&lock_root, []).unwrap();
         let second =
