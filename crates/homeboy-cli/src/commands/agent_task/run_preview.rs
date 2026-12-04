@@ -1,5 +1,8 @@
 //! Read-only Cook preview and replay projections.
 
+use homeboy::agents::agent_task_gate::AgentTaskGateVisibility;
+use sha2::{Digest, Sha256};
+
 use super::run::*;
 
 pub(crate) fn preview_cook(
@@ -585,7 +588,81 @@ pub(super) fn cook_checkout_estimate_source(
     .map(str::to_string)
 }
 
+/// Project the candidate gate order and use snapshotted provenance rather than
+/// re-reading files or guessing from the contents of shell programs.
+fn cook_preview_gate_entries(args: &AgentTaskCookArgs) -> Vec<Value> {
+    let mut gates = cook_requested_gates(args);
+    gates.include_repro_in_candidate_gates();
+    let mut sources = gates.input_sources.iter().map(Some).collect::<Vec<_>>();
+    let mut entries = Vec::new();
+    for (visibility, programs) in [
+        (AgentTaskGateVisibility::Visible, &gates.verify),
+        (AgentTaskGateVisibility::Private, &gates.private_verify),
+    ] {
+        for (index, program) in programs.iter().enumerate() {
+            let digest = format!("sha256:{:x}", Sha256::digest(program.as_bytes()));
+            // Consume each matching source once. Inline and file inputs can
+            // contain identical commands and still represent separate gates.
+            let provenance = sources
+                .iter_mut()
+                .find(|source| {
+                    source.is_some_and(|source| {
+                        source.visibility == visibility && source.sha256 == digest
+                    })
+                })
+                .and_then(Option::take);
+            let kind = provenance.map(|source| source.source_kind.as_str());
+            if visibility == AgentTaskGateVisibility::Private {
+                let source = if kind == Some("file") {
+                    "private-verify-file"
+                } else {
+                    "private-verify"
+                };
+                entries.push(json!({"visibility": "private", "source": source}));
+                continue;
+            }
+            let (source, path) = if index >= args.gates.verify.len() {
+                let repro_index = args.repro.repro.iter().position(|repro| repro == program);
+                let path =
+                    repro_index.and_then(|index| args.repro.snapshotted_repro_files.get(&index));
+                (
+                    if path.is_some() {
+                        "repro-file"
+                    } else {
+                        "repro"
+                    },
+                    path,
+                )
+            } else {
+                let source = match kind {
+                    Some("file") => "verify-file",
+                    Some("verify-bench") => "verify-bench",
+                    Some("component-default") => "component-default",
+                    Some("extension-inferred") => "extension-inferred",
+                    Some("homeboy-injected") => "homeboy-injected",
+                    _ => "verify",
+                };
+                (source, provenance.and_then(|source| source.path.as_ref()))
+            };
+            let entry = match path {
+                Some(path) if matches!(source, "verify-file" | "repro-file") => json!({
+                    "visibility": "public", "source": source, "path": path,
+                    "first_line": program.lines().next().unwrap_or_default(),
+                }),
+                _ => json!({"visibility": "public", "source": source, "command": program}),
+            };
+            entries.push(entry);
+        }
+    }
+    entries
+}
+
 pub(super) fn cook_preview_resolved_request(args: &AgentTaskCookArgs, placement: Value) -> Value {
+    let gate_entries = cook_preview_gate_entries(args);
+    let private_gates = gate_entries
+        .iter()
+        .filter(|gate| gate["visibility"] == "private")
+        .count();
     serde_json::json!({
         "repository": cook_provision_repository(args),
         "component": cook_component_id(args),
@@ -605,8 +682,9 @@ pub(super) fn cook_preview_resolved_request(args: &AgentTaskCookArgs, placement:
         "workspace": null,
         "provider": null,
         "gates": {
-            "public": args.gates.verify.len(),
-            "private": args.gates.private_verify.len(),
+            "public": gate_entries.len() - private_gates,
+            "private": private_gates,
+            "entries": gate_entries,
             "extension_inputs": args.gates.gate_extension_inputs,
             "toolchain_check": "The gate toolchain check runs when the Cook is submitted",
             // The effective per-gate limits a Lab runner enforces (#15792).

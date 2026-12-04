@@ -171,7 +171,12 @@ pub(crate) fn capacity_with_catalog(
             )
             .ok()
             .map(|snapshot| LabAdmissionFacts {
-                active_slots: snapshot.summary.active_job_count,
+                // Held slots exclude queued daemon jobs, matching the
+                // `capacity_reached` predicate (#19863).
+                active_slots: snapshot
+                    .summary
+                    .held_slot_count
+                    .or(snapshot.summary.active_job_count),
                 accepts_jobs: snapshot
                     .summary
                     .accepts_jobs

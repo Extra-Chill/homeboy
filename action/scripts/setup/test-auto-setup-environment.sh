@@ -79,4 +79,67 @@ if [ "$(cat "${tmp}/calls.log")" != "${expected_calls}" ]; then
   exit 1
 fi
 
+# The CLI still owns package-manager selection; exercise the action's retry
+# boundary with a stub CLI that delegates the install to a stub package manager.
+cat > "${tmp}/bin/homeboy" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+[ "$*" = "component setup --path ${COMPONENT_DIR}" ]
+exec "${INSTALL_TOOL}" install
+STUB
+cat > "${tmp}/bin/npm" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$*" >> "${INSTALL_CALL_LOG}"
+if [ "$(wc -l < "${INSTALL_CALL_LOG}")" -gt "${INSTALL_FAILURES}" ]; then
+  exit 0
+fi
+printf '%s\n' "${INSTALL_ERROR}" >&2
+exit 42
+STUB
+cp "${tmp}/bin/npm" "${tmp}/bin/pnpm"
+cp "${tmp}/bin/npm" "${tmp}/bin/composer"
+# Record backoff without waiting in the test.
+cat > "${tmp}/bin/sleep" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${BACKOFF_LOG}"
+STUB
+chmod +x "${tmp}/bin/sleep"
+
+assert_install() {
+  local tool="$1" failures="$2" diagnostic="$3" expected_status="$4" expected_calls="$5" expected_message="$6"
+  local status=0 output
+  : > "${tmp}/install-calls.log"
+  : > "${tmp}/backoff.log"
+  output="$(PATH="${tmp}/bin:${PATH}" AUTO_SETUP=true PORTABLE_EXTENSION='' \
+    COMPONENT_DIR="${tmp}/component" INSTALL_TOOL="${tool}" INSTALL_FAILURES="${failures}" \
+    INSTALL_ERROR="${diagnostic}" INSTALL_CALL_LOG="${tmp}/install-calls.log" \
+    BACKOFF_LOG="${tmp}/backoff.log" bash "${script}" 2>&1)" || status=$?
+  if [ "${status}" -ne "${expected_status}" ] || \
+    [ "$(wc -l < "${tmp}/install-calls.log")" -ne "${expected_calls}" ] || \
+    [[ "${output}" != *"${diagnostic}"* || "${output##*$'\n'}" != *"${expected_message}"* ]]; then
+    printf 'FAIL: %s install: expected exit %s, %s calls, and final message containing %s; got exit %s and output:\n%s\n' \
+      "${tool}" "${expected_status}" "${expected_calls}" "${expected_message}" "${status}" "${output}" >&2
+    exit 1
+  fi
+  [ "$(wc -l < "${tmp}/backoff.log")" -eq "$((expected_calls - 1))" ]
+}
+
+assert_install npm 1 $'npm warn ERESOLVE overriding peer dependency\nnpm error code EIDLETIMEOUT' \
+  0 2 'Auto-setup complete'
+assert_install npm 3 'npm error code EIDLETIMEOUT' 42 3 'transient network failure after 3 attempts (exit 42).'
+mapfile -t backoffs < "${tmp}/backoff.log"
+[ "${backoffs[0]}" -gt 0 ]
+[ "${backoffs[1]}" -gt "${backoffs[0]}" ]
+assert_install npm 3 'npm error code EUSAGE: package.json and package-lock.json are not in sync' \
+  42 1 'deterministic failure (exit 42).'
+assert_install npm 3 $'npm http fetch GET https://registry.npmjs.org/foo: 503\nnpm error code ERESOLVE' \
+  42 1 'deterministic failure (exit 42).'
+assert_install pnpm 1 'ERR_PNPM_FETCH_503 GET https://registry.npmjs.org/foo: Service Unavailable' \
+  0 2 'Auto-setup complete'
+assert_install composer 1 'curl error 28 while downloading https://repo.packagist.org/packages.json' \
+  0 2 'Auto-setup complete'
+assert_install composer 1 'The download failed (HTTP/2 500)' \
+  0 2 'Auto-setup complete'
+
 echo 'Auto-setup environment tests passed'

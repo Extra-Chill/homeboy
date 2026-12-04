@@ -27,7 +27,6 @@ fn extension_capability_owns_labels_and_scripts() {
             }
         },
         "build": { "extension_script": "build.sh" },
-        "trace": { "extension_script": "trace.sh" },
         "deps": { "extension_script": "deps.sh" }
     }))
     .unwrap();
@@ -61,7 +60,6 @@ fn extension_capability_owns_labels_and_scripts() {
         (ExtensionCapability::Lint, "lint", "lint.sh", true),
         (ExtensionCapability::Test, "test", "test.sh", true),
         (ExtensionCapability::Build, "build", "build.sh", false),
-        (ExtensionCapability::Trace, "trace", "trace.sh", true),
         (ExtensionCapability::Deps, "deps", "deps.sh", true),
     ] {
         assert_eq!(capability.label(), label);
@@ -76,8 +74,8 @@ fn extension_manifest_parses_trace_browser_evidence_adapters() {
     let manifest: ExtensionManifest = serde_json::from_value(serde_json::json!({
         "name": "Example",
         "version": "0.0.0",
-        "trace": {
-            "extension_script": "trace.sh",
+        "workloads": { "trace": {
+            "script": "trace.sh",
             "browser_evidence": [{
                 "id": "custom-provider.browser-summary",
                 "summary_aliases": [{
@@ -90,11 +88,11 @@ fn extension_manifest_parses_trace_browser_evidence_adapters() {
                 }],
                 "artifact_maps": [{ "field": "files" }]
             }]
-        }
+        } }
     }))
     .unwrap();
 
-    let adapters = manifest.trace_browser_evidence();
+    let adapters: Vec<_> = manifest.trace_browser_evidence().collect();
     assert_eq!(adapters.len(), 1);
     assert_eq!(adapters[0].id, "custom-provider.browser-summary");
     assert_eq!(
@@ -186,6 +184,40 @@ fn extension_manifest_accepts_real_extension_fixture_shapes() {
     }
 }
 
+/// Trace runs only as an extension-declared workload kind: each bundled
+/// provider declares it under `workloads.trace`, never as a top-level key,
+/// and the declared adapter ships with the extension.
+#[test]
+fn bundled_providers_declare_trace_only_as_a_workload_kind() {
+    let extensions_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extensions");
+    for (extension_id, raw) in [
+        (
+            "nodejs",
+            include_str!("../../../../extensions/nodejs/nodejs.json"),
+        ),
+        (
+            "wordpress",
+            include_str!("../../../../extensions/wordpress/wordpress.json"),
+        ),
+    ] {
+        let manifest: ExtensionManifest = serde_json::from_str(raw)
+            .unwrap_or_else(|err| panic!("{extension_id} manifest should parse: {err}"));
+
+        assert!(
+            !manifest.extra.contains_key("trace"),
+            "{extension_id} still declares a top-level trace key"
+        );
+        let script = manifest
+            .workload_kind("trace")
+            .and_then(|kind| kind.script.as_deref())
+            .unwrap_or_else(|| panic!("{extension_id} declares no trace workload script"));
+        assert!(
+            extensions_root.join(extension_id).join(script).is_file(),
+            "{extension_id} trace workload script {script} is missing"
+        );
+    }
+}
+
 #[test]
 fn managed_preview_ships_helpers_without_manifest_registrations() {
     let manifest: ExtensionManifest = serde_json::from_str(include_str!(
@@ -194,7 +226,7 @@ fn managed_preview_ships_helpers_without_manifest_registrations() {
     .expect("bundled managed-preview manifest should parse");
 
     assert!(manifest.extra.is_empty(), "{:?}", manifest.extra);
-    assert!(manifest.trace.is_none());
+    assert!(manifest.workloads.is_empty());
 }
 
 #[test]

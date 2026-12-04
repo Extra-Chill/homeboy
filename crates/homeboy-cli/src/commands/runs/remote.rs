@@ -704,7 +704,11 @@ mod tests {
                 "homeboy workload run --kind bench alpha",
                 "2026-07-20T00:00:00Z",
             ),
-            summary("r2", "homeboy trace beta", "2026-07-23T00:00:00Z"),
+            summary(
+                "r2",
+                "homeboy workload run --kind trace beta",
+                "2026-07-23T00:00:00Z",
+            ),
         ];
         let mut args = list_args();
         args.command_contains = Some("trace".to_string());
@@ -718,7 +722,11 @@ mod tests {
                 "homeboy workload run --kind bench alpha",
                 "2026-07-20T00:00:00Z",
             ),
-            summary("r2", "homeboy trace beta", "2026-07-23T00:00:00Z"),
+            summary(
+                "r2",
+                "homeboy workload run --kind trace beta",
+                "2026-07-23T00:00:00Z",
+            ),
         ];
         let mut args = list_args();
         args.since = Some("2026-07-22T00:00:00Z".to_string());

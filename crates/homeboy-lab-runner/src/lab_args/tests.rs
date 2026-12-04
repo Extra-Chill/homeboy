@@ -193,6 +193,28 @@ mod lab_arg_rewrite_tests {
     }
 
     #[test]
+    fn runner_rewrite_consumes_review_no_wait_but_preserves_passthrough() {
+        let input = args(&[
+            "homeboy",
+            "review",
+            "test",
+            "fixture",
+            "--no-wait",
+            "--",
+            "--no-wait",
+        ]);
+        let expected = args(&["homeboy", "review", "test", "fixture", "--", "--no-wait"]);
+        assert_eq!(
+            rewrite_lab_offload_args(&input, "/runner/project", &[], None),
+            expected
+        );
+        assert_eq!(
+            rewrite_runner_resident_lab_offload_args(&input, None),
+            expected
+        );
+    }
+
+    #[test]
     fn rewrite_maps_structured_output_to_runner_path() {
         let input = args(&[
             "homeboy",

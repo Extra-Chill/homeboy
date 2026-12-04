@@ -240,7 +240,6 @@ pub mod self_cmd;
 pub mod server;
 pub mod ssh;
 pub mod test;
-pub mod trace;
 pub mod upgrade;
 pub mod utils;
 pub mod workflow;

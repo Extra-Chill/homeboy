@@ -5,8 +5,7 @@ use homeboy::core::command_execution_plan::CommandSourceMaterialization;
 use homeboy::core::component::{self, TargetSpec};
 use homeboy::core::git;
 use homeboy::core::lab_routing::{
-    self, ExecutionPlacementOutcomeTarget, LabDispatchObserver, LabRouteOutcome, LabRoutingRequest,
-    NoopLabDispatchObserver,
+    self, ExecutionPlacementOutcomeTarget, LabRouteOutcome, LabRoutingRequest,
 };
 use homeboy::core::parsed_command_preflight::controller_execution_denied_error as lab_policy_unavailable;
 use homeboy::core::redaction::RedactionPolicy;
@@ -383,7 +382,6 @@ fn dispatch_materialized_lab_command(
         && detach_after_handoff
         && run_handoff.is_none()
         && retry_handoff.is_none();
-    let observer = lab_dispatch_observer(cli, &normalized_args, route_runner_id);
 
     let capture_mutation_patch = cli.command.lab_offload_captures_mutation_patch();
     let mutation_flag = cli.command.lab_offload_mutation_flag();
@@ -438,8 +436,7 @@ fn dispatch_materialized_lab_command(
             )
         })
         .transpose()?;
-    // Only durable agent-task handoffs own placement outcomes. Dispatch
-    // observations (trace and detached fanout) persist through their observers.
+    // Only durable agent-task handoffs own placement outcomes.
     let placement_outcome_target = placement_outcome_target(
         retry_handoff
             .as_ref()
@@ -525,7 +522,6 @@ fn dispatch_materialized_lab_command(
             job_overrides,
         },
         route_runner_id,
-        observer,
     )
     .map_err(|error| match retry_handoff.as_ref() {
         Some(handoff) => {
@@ -555,23 +551,53 @@ fn dispatch_materialized_lab_command(
             }
             Ok(None)
         }
-        LabRouteOutcome::InFlight(output) | LabRouteOutcome::Offloaded(output) => {
-            if !output.stderr.is_empty() {
-                eprint!("{}", output.stderr);
+        LabRouteOutcome::InFlight(mut output) => {
+            if cli.review_no_wait().is_some() {
+                add_review_lab_handoff_commands(
+                    &mut output,
+                    &preflight.normalized_args,
+                    durable_run_id,
+                );
             }
-            if let Some(path) = output_file {
-                write_offloaded_stdout(
-                    path,
-                    output
-                        .output_file_content
-                        .as_deref()
-                        .unwrap_or(&output.stdout),
-                )?;
-            }
-            print!("{}", output.stdout);
-            Ok(Some(output.exit_code))
+            emit_lab_route_output(output, output_file)
+        }
+        LabRouteOutcome::Offloaded(output) => emit_lab_route_output(output, output_file),
+    }
+}
+
+fn add_review_lab_handoff_commands(
+    output: &mut homeboy::core::lab_routing::LabRouteOutput,
+    argv: &[String],
+    durable_run_id: Option<&str>,
+) {
+    for content in std::iter::once(&mut output.stdout).chain(output.output_file_content.iter_mut())
+    {
+        if let Ok(serde_json::Value::Object(object)) = serde_json::from_str(content) {
+            let mut handoff = serde_json::Value::Object(object);
+            crate::commands::review::add_handoff_commands(&mut handoff, argv, durable_run_id);
+            *content = format!("{handoff:#}\n");
         }
     }
+}
+
+fn emit_lab_route_output(
+    output: homeboy::core::lab_routing::LabRouteOutput,
+    output_file: Option<&str>,
+) -> homeboy::core::Result<Option<i32>> {
+    if !output.stderr.is_empty() {
+        eprint!("{}", output.stderr);
+    }
+    if let Some(path) = output_file {
+        write_offloaded_stdout(
+            path,
+            output
+                .output_file_content
+                .as_deref()
+                .unwrap_or(&output.stdout),
+        )?;
+    }
+    print!("{}", output.stdout);
+    Ok(Some(output.exit_code))
 }
 
 pub(crate) fn run_runner_provider_query(
@@ -2828,7 +2854,7 @@ fn reject_deferred_terminal_wait(
         .flat_map(|readiness| readiness.remediation_commands.iter().cloned())
         .collect::<Vec<_>>();
     hints.push("Run the same --wait command with an eligible ready runner or in CI, or retry when controller resource admission permits execution.".to_string());
-    hints.push("Omit --wait only to request durable asynchronous deferral; that acknowledgment is not terminal test verification.".to_string());
+    hints.push("Use --no-wait instead of --wait to request durable asynchronous deferral; that acknowledgment is not terminal test verification.".to_string());
     let mut error = Error::validation_invalid_argument(
         "wait",
         format!("review test --wait cannot obtain terminal execution evidence: controller resource admission refused execution and no eligible ready runner was admitted (readiness: {state}); no tests executed and nothing was queued"),
@@ -2906,7 +2932,7 @@ fn defer_until_runner_eligible(
         homeboy::core::daemon::LocalControllerJobClient::connect_current_build_recovering_idle()?;
     let job_id = local_detach::submit_step(&client, &request)?;
     let job = client.status(&job_id)?;
-    Ok(serde_json::json!({
+    let mut handoff = serde_json::json!({
         "schema": RUNNER_WAIT_STEP_SCHEMA,
         "status": "deferred",
         "command": "review test",
@@ -2919,7 +2945,11 @@ fn defer_until_runner_eligible(
             "watch_command": format!("homeboy daemon jobs watch {job_id}"),
             "ci_alternative": "Run the same command in CI or configure a ready Homeboy runner.",
         },
-    }))
+    });
+    // A deferred step has a daemon job ID, not a run ID. Its existing daemon
+    // watch command remains the way to observe that job without resubmitting.
+    crate::commands::review::add_handoff_commands(&mut handoff, &preflight.normalized_args, None);
+    Ok(handoff)
 }
 
 /// The step argv (after the program): the portable command pinned to the
@@ -2944,7 +2974,16 @@ fn runner_wait_step_args(
     for name in &overrides.secret_env_names {
         args.extend(["--runner-secret-env".to_string(), name.clone()]);
     }
-    args.extend(portable_args.iter().skip(1).cloned());
+    let (owned, passthrough) =
+        portable_args.split_at(crate::command_capability::homeboy_owned_args(portable_args).len());
+    args.extend(
+        owned
+            .iter()
+            .skip(1)
+            .filter(|arg| *arg != "--no-wait")
+            .cloned(),
+    );
+    args.extend_from_slice(passthrough);
     args
 }
 
@@ -3465,7 +3504,6 @@ impl crate::agents::agent_task_service::AgentTaskCookAttemptDispatcher
                             job_overrides: self.job_overrides.clone(),
                         },
                         Some(&self.runner_id),
-                        Box::new(NoopLabDispatchObserver),
                     );
                     match outcome {
                         Err(error) if agent_task_lifecycle::preacceptance_retry_safe(run_id)? => {
@@ -4080,9 +4118,6 @@ fn source_path_for_generic_detached_lab_handoff(args: &[String]) -> homeboy::cor
 }
 
 fn lab_route_dispatch_timeout(command: &Commands) -> Option<std::time::Duration> {
-    if matches!(command, Commands::Trace(_)) {
-        return Some(lab_routing::lab_trace_dispatch_timeout());
-    }
     // An explicitly runner-scoped provider catalog read is still a diagnostic
     // read. Bound its dispatch so `--runner <id>` degrades to a labelled
     // dispatch-timeout error, with durable runner/job identity to follow, well
@@ -4823,25 +4858,6 @@ fn has_lab_changed_files_json(args: &[String]) -> bool {
     args.iter().any(|arg| {
         arg == "--lab-changed-files-json" || arg.starts_with("--lab-changed-files-json=")
     })
-}
-
-/// Build the Lab dispatch observer for the parsed command. Only `trace`
-/// participates in dispatch observation; every other command uses the no-op
-/// observer. The core routing service owns the observation lifecycle; this
-/// adapter only supplies the implementation.
-fn lab_dispatch_observer(
-    cli: &Cli,
-    normalized_args: &[String],
-    runner_id: Option<&str>,
-) -> Box<dyn LabDispatchObserver> {
-    match &cli.command {
-        Commands::Trace(args) => {
-            crate::commands::trace::start_lab_dispatch_observation(args, normalized_args, runner_id)
-                .map(|observation| Box::new(observation) as Box<dyn LabDispatchObserver>)
-                .unwrap_or_else(|| Box::new(NoopLabDispatchObserver))
-        }
-        _ => Box::new(NoopLabDispatchObserver),
-    }
 }
 
 fn placement_outcome_target<'a>(

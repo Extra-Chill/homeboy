@@ -41,7 +41,6 @@ mod service;
 mod source;
 pub mod spec;
 mod state;
-pub mod trace_experiment;
 mod workloads;
 
 #[cfg(test)]

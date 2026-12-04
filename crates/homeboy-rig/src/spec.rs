@@ -128,8 +128,8 @@ pub struct RigSpec {
     /// Out-of-tree trace workloads keyed by extension id.
     ///
     /// These are private, rig-owned workloads that should run alongside the
-    /// component's in-tree trace discovery when `homeboy trace --rig <id>` is
-    /// invoked. Values support the same `~`, `${env.NAME}`, and
+    /// component's in-tree trace discovery when
+    /// `homeboy workload run --kind trace --rig <id>` is invoked. Values support the same `~`, `${env.NAME}`, and
     /// `${components.<id>.path}` expansion as other rig path fields, plus
     /// `${package.root}` for rigs installed from a package source.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]

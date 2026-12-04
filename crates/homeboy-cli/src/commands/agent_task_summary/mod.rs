@@ -808,11 +808,24 @@ fn render_cook_preview_summary(payload: &Value) -> Option<String> {
         format!("Model: {model}"),
         format!("Destination: {destination}"),
         format!("Gates: {public_gates} public, {private_gates} private"),
-        format!(
-            "Replay: {}",
-            homeboy::core::engine::shell::quote_args(&replay)
-        ),
     ];
+    if let Some(entries) = resolved.pointer("/gates/entries").and_then(Value::as_array) {
+        for gate in entries {
+            let Some(source) = gate["source"].as_str() else {
+                continue;
+            };
+            let program = if let Some(path) = gate["path"].as_str() {
+                let first_line = gate["first_line"].as_str().unwrap_or_default();
+                format!("{path}: {first_line}")
+            } else {
+                gate["command"].as_str().unwrap_or("<redacted>").to_string()
+            };
+            lines.push(format!(
+                "  {source}: {}",
+                program.replace('\r', "\\r").replace('\n', "\\n")
+            ));
+        }
+    }
     if let Some(limit) = resolved
         .pointer("/gates/timeout_seconds")
         .and_then(Value::as_u64)
@@ -822,13 +835,14 @@ fn render_cook_preview_summary(payload: &Value) -> Option<String> {
             .and_then(Value::as_u64)
             .map(|seconds| format!(", no-progress limit {seconds}s"))
             .unwrap_or_default();
-        lines.insert(
-            6,
-            format!(
-                "Gate limits: {limit}s per gate{no_progress} (on Lab, dependency setup counts toward the gate limit)"
-            ),
-        );
+        lines.push(format!(
+            "Gate limits: {limit}s per gate{no_progress} (on Lab, dependency setup counts toward the gate limit)"
+        ));
     }
+    lines.push(format!(
+        "Replay: {}",
+        homeboy::core::engine::shell::quote_args(&replay)
+    ));
     if let Some(deferred) = resolved
         .pointer("/gate_contract_validation/deferred_public")
         .and_then(Value::as_array)

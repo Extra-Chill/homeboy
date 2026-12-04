@@ -1233,21 +1233,21 @@ fn lab_offload_subprocess_skips_recursive_lab_routing() {
         "homeboy",
         "--runner",
         "homeboy-lab",
+        "workload",
+        "run",
+        "--kind",
         "trace",
-        "--rig",
-        "gutenberg-pattern-preview-assets",
         "gutenberg",
-        "pattern-preview-assets",
     ]);
     let normalized = [
         "homeboy".to_string(),
         "--runner".to_string(),
         "homeboy-lab".to_string(),
+        "workload".to_string(),
+        "run".to_string(),
+        "--kind".to_string(),
         "trace".to_string(),
-        "--rig".to_string(),
-        "gutenberg-pattern-preview-assets".to_string(),
         "gutenberg".to_string(),
-        "pattern-preview-assets".to_string(),
     ];
 
     let outcome = route_after_parse_with_provenance(&cli, &normalized, None, None).unwrap();
@@ -1445,18 +1445,11 @@ fn agent_task_doctor_runner_option_routes_locally() {
 
 #[test]
 fn lab_dispatch_timeouts_read_env_overrides() {
-    let _env = EnvGuard::set_many(&[
-        (lab_routing::LAB_TRACE_DISPATCH_TIMEOUT_ENV, Some("7")),
-        (
-            lab_routing::LAB_PROVIDER_DISCOVERY_DISPATCH_TIMEOUT_ENV,
-            Some("11"),
-        ),
-    ]);
-
-    assert_eq!(
-        lab_routing::lab_trace_dispatch_timeout(),
-        std::time::Duration::from_secs(7)
+    let _env = EnvGuard::set(
+        lab_routing::LAB_PROVIDER_DISCOVERY_DISPATCH_TIMEOUT_ENV,
+        "11",
     );
+
     assert_eq!(
         lab_routing::lab_provider_discovery_dispatch_timeout(),
         std::time::Duration::from_secs(11)
@@ -1467,17 +1460,10 @@ fn lab_dispatch_timeouts_read_env_overrides() {
 fn lab_route_dispatch_timeout_bounds_reads_but_not_detached_handoffs() {
     // An explicit `--runner` provider read still has to answer inside a
     // caller's patience rather than waiting out the generic workload budget
-    // (#9763); detached handoffs are not bounded by the trace budget.
+    // (#9763); detached handoffs are not bounded.
     let _env = EnvGuard::remove(lab_routing::LAB_PROVIDER_DISCOVERY_DISPATCH_TIMEOUT_ENV);
-    let trace = Some(lab_routing::lab_trace_dispatch_timeout());
     let providers = Some(lab_routing::lab_provider_discovery_dispatch_timeout());
-    assert!(
-        providers.unwrap()
-            < std::time::Duration::from_secs(lab_routing::DEFAULT_LAB_DISPATCH_TIMEOUT_SECS),
-        "provider discovery must not inherit the generic workload dispatch budget"
-    );
     for (argv, expected) in [
-        (vec!["homeboy", "trace", "list"], trace),
         (vec!["homeboy", "review", "lint"], None),
         (
             vec![

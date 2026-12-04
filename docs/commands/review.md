@@ -7,8 +7,8 @@ Run scoped lint + test in a single invocation against PR-style changes.
 Before lint or test starts, review persists its observation and writes a
 newline-delimited `homeboy/review-lifecycle/v1` JSON event to stderr. The event
 contains the canonical `run_id` and exact `runs show`, `runs watch`, and `runs
-cancel` commands. Stdout remains the existing final result envelope. If the
-foreground client is interrupted, attach without starting duplicate work:
+cancel` commands. If the foreground client is interrupted, attach without
+starting duplicate work:
 
 ```bash
 homeboy review --run-id <run-id>
@@ -51,11 +51,22 @@ debugging aids, not proof. See
 
 ## Individual Quality Gates
 
+`review lint` and `review test` wait for the final result when stdout is a
+terminal. Use `--no-wait` to opt out. With piped or redirected stdout, eligible
+runs hand off durably by default; pass `--wait` to get the terminal result and
+exit status. Placement and eligibility for durable handoff are unchanged.
+
+A run handoff includes `watch_command` and `logs_command` for the existing run,
+and `wait_command` to repeat the invocation in waiting mode. Use watch or logs
+to inspect the original run without starting another one. For a detached local
+review, `runs logs` shows the latest persisted progress and any stage results or
+terminal error, not a stream of the worker's output.
+
 Review lint rejects manual changes to configured version fields unless authorized
 by release provenance or `release.manual_version_targets`. Dependency and lockfile
 changes are allowed when configured versions remain unchanged, including derived
-and extension-declared lockfiles. `release.manual_release_lockfiles` remains
-accepted for compatibility but is no longer needed to exempt lockfile edits.
+and extension-declared lockfiles. `release.manual_release_lockfiles` is
+accepted but has no effect; lockfile edits need no exemption.
 
 ### Independent AI review
 
@@ -237,8 +248,8 @@ accepts jobs, then runs the same command with `--runner <id> --wait` from the
 source workspace. It prints `homeboy/runner-wait-step/v1` with `status:
 "deferred"` and the `job_id`; inspect it with `homeboy daemon jobs show <id>
 --full`. An identical deferral of unchanged workspace content converges on the
-same step. With `--wait` the command fails instead, because a queued step is
-not a test result.
+same step. When waiting (by default on a terminal, or with `--wait`), the
+command fails instead, because a queued step is not a test result.
 
 ### `review build`
 
@@ -468,4 +479,3 @@ homeboy review my-plugin --changed-since=main --report=pr-comment
 ## Related
 
 - `homeboy review lint <component> --fix` — apply the extension's lint fixers after review identifies fixable findings
-- Issue [#1500](https://github.com/Extra-Chill/homeboy/issues/1500) — design and motivation

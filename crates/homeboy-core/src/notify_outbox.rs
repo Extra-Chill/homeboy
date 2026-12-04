@@ -764,6 +764,39 @@ pub fn inflight_entries_in_root(config_root: &Path) -> Vec<NotifyOutboxEntry> {
     read_dir_entries(&inflight_dir_in_root(config_root))
 }
 
+/// Where a queued notification stands now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotifyOutboxEntryState {
+    /// Pending or mid-attempt: the drain is still retrying it with backoff.
+    Retrying,
+    /// The drain gave up on it after its attempt budget or a terminal rejection.
+    DeadLettered,
+}
+
+/// The current state of the entry `entry_id`, or `None` once the drain
+/// delivered it (or a dead letter aged out). Lets a producer that recorded
+/// `queued` report retry progress from the outbox instead of a stale copy.
+pub fn entry_state(entry_id: &str) -> Option<(NotifyOutboxEntryState, NotifyOutboxEntry)> {
+    let config_root = ambient_config_root()?;
+    let file = format!("{entry_id}.json");
+    [
+        (
+            pending_dir_in_root(&config_root),
+            NotifyOutboxEntryState::Retrying,
+        ),
+        (
+            inflight_dir_in_root(&config_root),
+            NotifyOutboxEntryState::Retrying,
+        ),
+        (
+            dead_letter_dir_in_root(&config_root),
+            NotifyOutboxEntryState::DeadLettered,
+        ),
+    ]
+    .into_iter()
+    .find_map(|(dir, state)| read_entry(&dir.join(&file)).map(|entry| (state, entry)))
+}
+
 fn read_dir_entries_opt(dir: Option<PathBuf>) -> Vec<NotifyOutboxEntry> {
     dir.map(|dir| read_dir_entries(&dir)).unwrap_or_default()
 }

@@ -667,7 +667,10 @@ esac
         // Admission, then a continuation re-entering the same boundary.
         for _ in 0..2 {
             cook_started(&store, cook_id, run_id, "task", None, "main", 3, "claude");
-            assert_eq!(status().as_deref(), Some("rejected: invalid_route"));
+            assert_eq!(
+                status().as_deref(),
+                Some("rejected: invalid_route (input_error)")
+            );
             assert!(!marker("notification-started").exists());
         }
 
@@ -680,7 +683,10 @@ esac
         assert_eq!(outcome["route_classification"], "explicit");
         assert_eq!(outcome["status"], "rejected");
         assert_eq!(outcome["transport_result"]["status"], "rejected");
-        assert_eq!(status().as_deref(), Some("rejected: invalid_route"));
+        assert_eq!(
+            status().as_deref(),
+            Some("rejected: invalid_route (input_error)")
+        );
         assert!(!marker("notification").exists());
         assert!(!cook_terminal_announced(cook_id));
         let calls = std::fs::read_to_string(&calls).unwrap();
@@ -1011,6 +1017,62 @@ fn a_terminal_outcome_survives_a_transport_outage() {
             homeboy_core::notify_outbox::drain(chrono::Utc::now() + chrono::Duration::seconds(60));
         assert_eq!(drained.delivered, 1, "{drained:?}");
         assert!(homeboy_core::notify_outbox::pending_entries().is_empty());
+    });
+}
+
+/// #20076: a failing transport's HTTP status, failure kind and the retry
+/// attempts are on the Cook's status rather than a bare non-delivery, and the
+/// line follows the outbox through its retries to the dead letter.
+#[test]
+fn failed_terminal_delivery_reports_its_reason_and_retry_progress_on_cook_status() {
+    homeboy_core::test_support::with_isolated_home(|_| {
+        install_transport(
+            "test.http-503",
+            vec!["sh", "-c", "printf '%s\\n' '{\"status\":\"failed\",\"attempts\":1,\"error\":{\"kind\":\"delivery_error\",\"message\":\"Discord returned 503.\",\"http_status\":503}}'; exit 1"],
+        );
+        set_default_transport("test.http-503");
+        let plan = crate::agent_task_scheduler::AgentTaskPlan::new("notify-plan", Vec::new());
+        crate::agent_task_lifecycle::submit_plan(&plan, Some("run-1")).expect("durable run");
+        test_lifecycle_store()
+            .mutate_record("run-1", |record| {
+                record.metadata["cook_id"] = serde_json::json!("cook-abc");
+                true
+            })
+            .expect("index cook");
+        let line = || {
+            crate::agent_task_service::cook_summary_for_run("run-1")
+                .and_then(|summary| summary.notification)
+        };
+
+        cook_terminal(&report("durable_failure", None), None, 1);
+        let delivery = latest_delivery("cook-abc");
+        assert_eq!(delivery["transport_result"]["error"]["http_status"], 503);
+        assert_eq!(
+            delivery["transport_result"]["error"]["kind"],
+            "delivery_error"
+        );
+        assert!(delivery["transport_result"]["error"]["message"].is_null());
+        assert_eq!(
+            line().as_deref(),
+            Some("queued: transport_rejected (HTTP 503, delivery_error, 1/8 attempts)")
+        );
+
+        let mut now = chrono::Utc::now();
+        now += chrono::Duration::seconds(60);
+        assert_eq!(homeboy_core::notify_outbox::drain(now).retrying, 1);
+        assert_eq!(
+            line().as_deref(),
+            Some("queued: transport_rejected (HTTP 503, delivery_error, 2/8 attempts)")
+        );
+
+        for _ in 2..homeboy_core::notify_outbox::MAX_ATTEMPTS {
+            now += chrono::Duration::seconds(3_600);
+            homeboy_core::notify_outbox::drain(now);
+        }
+        assert_eq!(
+            line().as_deref(),
+            Some("dead_lettered: transport_rejected (HTTP 503, delivery_error, 8/8 attempts)")
+        );
     });
 }
 

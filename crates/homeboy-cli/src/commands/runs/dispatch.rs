@@ -264,11 +264,11 @@ pub fn run(args: RunsArgs) -> CmdResult<RunsOutput> {
             0,
         ));
     }
-    if args.workflow_reader_id().is_some() || args.workflow_discovery() {
-        return super::workflow::run(args);
-    }
     if let RunsCommand::List(list) = &args.command {
         super::cook::validate_discovery(list)?;
+    }
+    if args.workflow_reader_id().is_some() || args.workflow_discovery() {
+        return super::workflow::run(args);
     }
     if args.cook_discovery() {
         let RunsCommand::List(list) = args.command else {

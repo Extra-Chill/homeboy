@@ -5,8 +5,6 @@ Design for deriving rig variants from one base rig plus explicit axis overlays.
 Status: design proposal. The matrix inspection verb and the selectors below
 are not part of the current CLI surface.
 
-Tracked by Extra-Chill/homeboy#1844.
-
 ## Problem
 
 Rigs currently model one fully-materialized environment each. That is the right
@@ -174,8 +172,8 @@ For agent-runner fan-out, matrix expansion should also be representable as a
 generic `core::agent_task` plan. The plan-only shape is
 `homeboy/agent-task-matrix-plan/v1`: each cartesian cell becomes an
 `AgentTaskRequest` with stable `task_id`, `parent_plan_id`, `group_key`, and
-matrix axis metadata. Once the generic scheduler and executor adapter contracts
-from #3208 and #3209 exist, that same plan is the handoff boundary for executing
+matrix axis metadata. Once generic scheduler and executor adapter contracts
+exist, that same plan is the handoff boundary for executing
 cells without adding a bench-specific scheduler.
 
 ## Derived Rig Identity

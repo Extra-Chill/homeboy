@@ -55,6 +55,9 @@ wait
             .current_dir(root)
             .env("PATH", &path)
             .env("HOME", root)
+            // The Action runs inside GitHub Actions, where host resource
+            // pressure does not refuse non-interactive extension setup.
+            .env("GITHUB_ACTIONS", "true")
             .env("HOMEBOY_CONFIG_ROOT", root.join("config"))
             .env("HOMEBOY_DATA_DIR", root.join("data"))
             .env("HOMEBOY_DIFFERENTIAL_GATING", "false")

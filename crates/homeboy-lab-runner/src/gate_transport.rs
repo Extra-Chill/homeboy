@@ -1186,8 +1186,8 @@ fn execute_owned(
                 request.runner_id
             )));
         }
-        Err(error) => {
-            let cancelled_terminal = settle_gate_observation_failure(
+        Err(error) => 'settled: {
+            let settlement = settle_gate_observation_failure(
                 error.clone(),
                 job_id,
                 stop_requested.get(),
@@ -1208,6 +1208,12 @@ fn execute_owned(
                     )
                 },
             )?;
+            let cancelled_terminal = match settlement {
+                // The job finished before the cancel landed: its own
+                // terminal record is the gate's verdict.
+                GateObservationSettlement::Finished(terminal) => break 'settled terminal,
+                GateObservationSettlement::Cancelled(terminal) => terminal,
+            };
             for workspace in [&mut snapshot_workspace, &mut candidate_workspace] {
                 workspace.terminal(crate::WorkspaceTerminalOutcome::Cancelled);
             }
@@ -1614,23 +1620,48 @@ fn receipt_download_recovers_the_real_receipt_after_a_retryable_failure() {
     );
 }
 
+/// How a gate job settled after the controller asked to stop it.
+enum GateObservationSettlement {
+    /// The job is cancelled on the runner and has no verdict.
+    Cancelled(crate::execution::DaemonTerminalObservation),
+    /// The job reached `Succeeded` or `Failed` on its own before the cancel
+    /// landed; its terminal record is the gate's verdict (#16830).
+    Finished(crate::execution::DaemonTerminalObservation),
+}
+
 /// Observation alone never authorizes stopping a remote job. Only an explicit
 /// supervision stop (including a heartbeat failure) or the gate deadline does.
 /// Until cancellation and terminal observation both succeed, workspace handles
 /// remain admitted and are retained for reconciliation on drop.
-fn settle_gate_observation_failure<T>(
+///
+/// The job's observed terminal status decides the settlement, not the cancel
+/// response: a cancel the daemon refuses because the job already finished
+/// still yields that job's verdict.
+fn settle_gate_observation_failure(
     error: Error,
     job_id: &str,
     stop_requested: bool,
     cancel: impl FnOnce() -> Result<()>,
-    observe_terminal: impl FnOnce() -> Result<T>,
-) -> Result<T> {
+    observe_terminal: impl FnOnce() -> Result<crate::execution::DaemonTerminalObservation>,
+) -> Result<GateObservationSettlement> {
     let deadline = error.details.get("daemon_terminal_wait_timeout").is_some();
     if !stop_requested && !deadline {
         return Err(gate_observation_error(error, job_id));
     }
-    cancel().map_err(|error| gate_observation_error(error, job_id))?;
-    observe_terminal().map_err(|error| gate_observation_error(error, job_id))
+    let cancelled = cancel();
+    let terminal = match (cancelled, observe_terminal()) {
+        (_, Ok(terminal)) => terminal,
+        (Err(error), Err(_)) | (Ok(()), Err(error)) => {
+            return Err(gate_observation_error(error, job_id))
+        }
+    };
+    Ok(match terminal.job.status {
+        homeboy_core::api_jobs::JobStatus::Succeeded
+        | homeboy_core::api_jobs::JobStatus::Failed => {
+            GateObservationSettlement::Finished(terminal)
+        }
+        _ => GateObservationSettlement::Cancelled(terminal),
+    })
 }
 
 /// Gate payloads keep the `gate.receipt` contract; private gates withhold the

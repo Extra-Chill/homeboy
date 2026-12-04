@@ -217,8 +217,16 @@ JSON
 SH
 chmod +x "$fixture/scripts/trace/shell-scenario.sh"
 
-manifest="$(php -r '$json = json_decode(file_get_contents($argv[1]), true); echo $json["trace"]["extension_script"] ?? "";' "${EXTENSION_PATH}/wordpress.json")"
-assert_contains "$manifest" "scripts/trace/trace-runner.sh" "manifest trace extension script"
+manifest="$(php -r '$json = json_decode(file_get_contents($argv[1]), true); echo isset($json["trace"]) ? "legacy" : ($json["workloads"]["trace"]["script"] ?? "");' "${EXTENSION_PATH}/wordpress.json")"
+assert_contains "$manifest" "scripts/workload/trace-workload.sh" "manifest trace workload script"
+
+workload_list="$fixture/workload-list.json"
+HOMEBOY_EXTENSION_PATH="$EXTENSION_PATH" HOMEBOY_COMPONENT_PATH="$fixture" HOMEBOY_COMPONENT_ID="trace-fixture" \
+HOMEBOY_WORKLOAD_KIND=trace HOMEBOY_WORKLOAD_LIST_ONLY=1 HOMEBOY_WORKLOAD_RESULTS_FILE="$workload_list" \
+HOMEBOY_WORKLOAD_ARTIFACT_DIR="$fixture/workload-list-artifacts" \
+    bash "${EXTENSION_PATH}/scripts/workload/trace-workload.sh" >/dev/null
+assert_contains "$(cat "$workload_list")" '"id": "php-scenario"' "workload list PHP scenario"
+assert_contains "$(cat "$workload_list")" '"id": "shell-scenario"' "workload list shell scenario"
 
 list_output="$(HOMEBOY_EXTENSION_PATH="$EXTENSION_PATH" HOMEBOY_COMPONENT_PATH="$fixture" HOMEBOY_COMPONENT_ID="trace-fixture" HOMEBOY_TRACE_LIST_ONLY=1 bash "$RUNNER")"
 assert_contains "$list_output" '"component_id": "trace-fixture"' "list mode envelope component"

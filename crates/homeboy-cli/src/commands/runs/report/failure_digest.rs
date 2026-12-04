@@ -4,10 +4,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-mod trace;
-
-use trace::render_trace_section;
-
 const LINT_FINDING_DIGEST_LIMIT: usize = 10;
 
 #[derive(Args, Debug, Clone)]
@@ -94,9 +90,6 @@ fn render_failure_digest(context: &FailureDigestContext) -> String {
     if command_failed(&context.results, "test") {
         render_test_section(&mut out, &context.output_dir, &context.run_url);
     }
-    if command_reported(&context.results, "trace") {
-        render_trace_section(&mut out, &context.output_dir, &context.run_url);
-    }
 
     render_failure_origin_section(&mut out, context);
     render_autofix_section(&mut out, context);
@@ -136,10 +129,6 @@ mod detail {
                 | "executed_with_findings"
                 | "execution_failed"
         )
-    }
-
-    pub(crate) fn command_reported(results: &Map<String, Value>, command: &str) -> bool {
-        results.contains_key(command)
     }
 
     fn command_names_from_csv(raw: &str) -> BTreeSet<String> {

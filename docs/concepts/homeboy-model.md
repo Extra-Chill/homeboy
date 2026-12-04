@@ -19,7 +19,7 @@ homeboy review lint
 homeboy review test
 homeboy review
 homeboy workload run --kind bench
-homeboy trace
+homeboy workload run --kind trace
 homeboy release
 ```
 

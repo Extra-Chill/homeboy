@@ -53,9 +53,9 @@ For comparisons across rigs or histories, keep the run id and inspect it through
 Use traces for black-box behavior and scenario timing:
 
 ```bash
-homeboy trace my-component list
-homeboy trace my-component checkout-flow --baseline
-homeboy trace my-component checkout-flow --repeat 5 --aggregate spans
+homeboy workload list --kind trace my-component
+homeboy workload run --kind trace my-component --workload checkout-flow --baseline
+homeboy runs show <run-id>
 ```
 
 Trace output is most useful when paired with persisted artifacts or a Markdown report that can be attached to a PR or issue.
@@ -94,7 +94,6 @@ For repeatable PR evidence, prefer committing the fixture or declaring the path 
 ## Reference
 
 - [bench command](../commands/workload.md)
-- [trace command](../commands/trace.md)
 - [workload command](../commands/workload.md)
 - [runs command](../commands/runs.md)
 - [JSON output contract](../architecture/output-system.md)
