@@ -49,7 +49,11 @@ fn cook_pr_refs_resolve_for_linked_worktree_and_repo_preview_with_fake_gh() {
     let bin = tempfile::tempdir().expect("fake gh bin");
     let gh = bin.path().join("gh");
     let pr = r#"{"base":{"ref":"release","repo":{"default_branch":"release"}},"head":{"ref":"feature"}}"#;
-    let pr_script = format!("#!/bin/sh\nprintf '%s' '{pr}'\n");
+    let pr_view =
+        r#"{"number":1895,"state":"OPEN","baseRefName":"release","headRefName":"feature"}"#;
+    let pr_script = format!(
+        "#!/bin/sh\ncase \"$1 $2\" in 'pr view') printf '%s' '{pr_view}';; *) printf '%s' '{pr}';; esac\n"
+    );
     homeboy_test_support::write_executable(&gh, &pr_script, 0o755).expect("fake gh");
 
     crate::test_support::with_isolated_home(|_| {
@@ -174,7 +178,7 @@ fn cook_pr_refs_resolve_for_linked_worktree_and_repo_preview_with_fake_gh() {
             "origin",
             "https://github.com/example/repo.git",
         ]);
-        std::fs::write(&gh, format!("#!/bin/sh\ncase \"$1 $2\" in 'api graphql') printf '[{{\"state\":\"OPEN\",\"url\":\"https://github.com/example/repo/pull/1895\"}}]';; 'api repos/example/repo/pulls/1895') printf '%s' '{pr}';; *) exit 99;; esac\n")).unwrap();
+        std::fs::write(&gh, format!("#!/bin/sh\ncase \"$1 $2\" in 'api graphql') printf '[{{\"state\":\"OPEN\",\"url\":\"https://github.com/example/repo/pull/1895\"}}]';; 'api repos/example/repo/pulls/1895') printf '%s' '{pr}';; 'pr view') printf '%s' '{pr_view}';; *) exit 99;; esac\n")).unwrap();
         let mut issue = parse(&["--workspace", "repository@not-created"]);
         issue.dispatch.task_url = Some("https://github.com/example/repo/issues/7".into());
         let resolved = {

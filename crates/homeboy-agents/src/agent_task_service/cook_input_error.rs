@@ -18,18 +18,42 @@ use super::cook_admission_key::ADMITTED_COOK_DETAIL;
 /// not open.
 const PULL_REQUEST_STATE_DETAIL: &str = "pull_request_state";
 
-/// Build the admission refusal when GitHub confirms the PR is no longer open.
-pub fn closed_cook_pull_request(url: &str, state: &str) -> Option<homeboy_core::Error> {
-    if !matches!(state, "MERGED" | "CLOSED") {
-        return None;
-    }
-    let mut error = homeboy_core::Error::invalid_argument_for(
-        "task_url",
-        format!("Pull request is {}", state.to_ascii_lowercase()),
-        url,
-    );
-    error.details[PULL_REQUEST_STATE_DETAIL] = state.into();
-    Some(error)
+/// Build the refusal when GitHub confirms the PR is no longer open: a merged
+/// PR is `pr_already_merged`, a closed one `pr_closed` (#20067).
+pub fn closed_cook_pull_request(
+    url: &str,
+    state: &str,
+    merged_at: Option<&str>,
+) -> Option<homeboy_core::Error> {
+    let merged_at = merged_at.filter(|at| !at.is_empty());
+    let (code, observed) = match state {
+        "MERGED" => (
+            homeboy_core::ErrorCode::PrAlreadyMerged,
+            merged_at.map_or_else(|| "merged".to_string(), |at| format!("merged at {at}")),
+        ),
+        "CLOSED" => (homeboy_core::ErrorCode::PrClosed, "is closed".to_string()),
+        _ => return None,
+    };
+    let number = url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(url)
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or_default();
+    let message = format!("PR #{number} {observed}; nothing to cook");
+    Some(homeboy_core::Error::new(
+        code,
+        message.clone(),
+        serde_json::json!({
+            "field": "task_url",
+            "problem": message,
+            "id": url,
+            PULL_REQUEST_STATE_DETAIL: state,
+            "merged_at": merged_at,
+        }),
+    ))
 }
 
 /// A recorded Cook failure caused by its input rather than its execution.

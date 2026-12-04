@@ -792,7 +792,11 @@ pub(super) fn cook_pull_request_refs(url: &str) -> homeboy::core::Result<(String
         (_, Some("closed")) => "CLOSED",
         _ => "OPEN",
     };
-    if let Some(error) = homeboy::agents::agent_task_service::closed_cook_pull_request(url, state) {
+    if let Some(error) = homeboy::agents::agent_task_service::closed_cook_pull_request(
+        url,
+        state,
+        pr["merged_at"].as_str(),
+    ) {
         return Err(error);
     }
     let branch = |value: &'_ Value| {

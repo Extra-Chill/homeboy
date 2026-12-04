@@ -2101,7 +2101,7 @@ fn published_feedback_pr_state(pr: &str, state: &Value) -> Result<()> {
     match state["state"].as_str() {
         Some("OPEN") => Ok(()),
         observed => Err(
-            super::closed_cook_pull_request(pr, observed.unwrap_or_default()).unwrap_or_else(
+            super::closed_cook_pull_request(pr, observed.unwrap_or_default(), None).unwrap_or_else(
                 || {
                     Error::invalid_argument_for(
                         "cook_feedback",

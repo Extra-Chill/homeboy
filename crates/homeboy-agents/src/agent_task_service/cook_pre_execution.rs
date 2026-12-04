@@ -708,6 +708,10 @@ pub(crate) fn pre_execution_failure_report(
     // already carry the specific cause — the git command, its exit status,
     // and its stderr, for a `committed_harvest_*` reason code — report that
     // instead of the wrapper alone.
+    let task_pr_terminal = matches!(
+        error.code,
+        homeboy_core::ErrorCode::PrAlreadyMerged | homeboy_core::ErrorCode::PrClosed
+    );
     let error_message = error.to_string();
     let cause = failure.detail.as_deref().unwrap_or(&error_message);
     // The stop reason is what an operator sees before reading deeper run
@@ -737,7 +741,9 @@ pub(crate) fn pre_execution_failure_report(
         disposition: CookDisposition::Terminal,
         attempts,
         finalization: None,
-        stop_reason: Some(if post_provider {
+        stop_reason: Some(if task_pr_terminal {
+            error.message.clone()
+        } else if post_provider {
             format!("post-provider continuation failure: {cause}")
         } else {
             format!(
@@ -752,7 +758,9 @@ pub(crate) fn pre_execution_failure_report(
     } else {
         failure.phase
     };
-    report.value.terminal_failure_classification = if post_provider {
+    report.value.terminal_failure_classification = if task_pr_terminal {
+        Some(error.code.as_str().to_string())
+    } else if post_provider {
         Some("controller_failure".to_string())
     } else {
         failure.classification

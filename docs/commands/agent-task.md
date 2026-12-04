@@ -30,7 +30,10 @@ is ignored. With no qualifying PR, it
 chooses a fresh issue-derived branch (adding `-2`, `-3`, … when an earlier
 attempt occupied the default name), rather than adopting closed or merged work.
 Several open linked PRs are refused with their URLs; select one with
-`--task-url <PR URL>`. If the PR already has a publishing Cook in this
+`--task-url <PR URL>`. Cook checks a task PR at admission and again before
+provider dispatch. A merged or closed PR stops the Cook with `pr_already_merged`
+or `pr_closed`, respectively, without starting the pending provider attempt.
+If the PR already has a publishing Cook in this
 installation, `cook` refuses before admission and prints the command to submit
 feedback to that Cook. Use that command instead of creating a second Cook on
 the same branch. Cook refuses stacked PRs (PRs targeting a non-default

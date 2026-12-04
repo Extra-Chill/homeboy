@@ -8543,6 +8543,97 @@ fn cook_dispatch_capacity_waits_without_terminalizing_the_attempt() {
 }
 
 #[test]
+fn cook_stops_when_task_pr_is_terminal_at_admission_or_dispatch() {
+    homeboy_core::test_support::with_isolated_home(|home| {
+        let bin = home.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let _path = homeboy_core::test_support::EnvVarGuard::set(
+            "PATH",
+            format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+        );
+        let response = home.path().join("task-pr.json");
+        let _response = homeboy_core::test_support::EnvVarGuard::set("TASK_PR_RESPONSE", &response);
+        homeboy_test_support::write_executable(
+            &bin.join("gh"),
+            "#!/bin/sh\n[ \"$1 $2 $3\" = 'pr view https://github.com/example/fixture/pull/42' ] || exit 1\ncat \"$TASK_PR_RESPONSE\"\n",
+            0o755,
+        ).unwrap();
+        let lifecycle = AgentTaskLifecycleStore::from_environment().unwrap();
+        let recipes = CookRecipeStore::from_current_data_root().unwrap();
+        for (id, initial, terminal, code, message) in [
+            (
+                "merged-at-admission",
+                "MERGED",
+                "MERGED",
+                "pr_already_merged",
+                "PR #42 merged at 2026-12-02T05:40:00Z; nothing to cook",
+            ),
+            (
+                "merged-in-queue",
+                "OPEN",
+                "MERGED",
+                "pr_already_merged",
+                "PR #42 merged at 2026-12-02T05:40:00Z; nothing to cook",
+            ),
+            (
+                "closed-in-queue",
+                "OPEN",
+                "CLOSED",
+                "pr_closed",
+                "PR #42 is closed; nothing to cook",
+            ),
+        ] {
+            let set_state = |state| {
+                std::fs::write(
+                    &response,
+                    serde_json::json!({
+                        "number": 42, "state": state,
+                        "mergedAt": (state == "MERGED").then_some("2026-12-02T05:40:00Z"),
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+            };
+            set_state(initial);
+            let observer = |event: &CookProgressEvent<'_>| {
+                if event.phase == "provider_start" {
+                    set_state(terminal);
+                }
+                Ok(())
+            };
+            let dispatcher = Arc::new(RecordingDetachedAttemptDispatcher {
+                dispatches: Arc::new(AtomicUsize::new(0)),
+            });
+            let mut options = batch_cook_options(id, dispatcher.clone());
+            options.identity.initial_plan.tasks[0].workspace.task_url =
+                Some("https://github.com/example/fixture/pull/42".into());
+            let run_id = options.identity.initial_run_id.clone();
+            let result = CookService::run(
+                options,
+                CookRuntime::production_with_observer(
+                    Arc::new(UnusedExecutor),
+                    &recipes,
+                    &lifecycle,
+                    &observer,
+                ),
+            )
+            .unwrap();
+            assert_eq!(
+                result.value.stop_reason.as_deref(),
+                Some(message),
+                "{id}: {:?}",
+                result.value
+            );
+            let record = lifecycle.read_record(&run_id).unwrap();
+            assert_eq!(record.metadata["pre_execution_failure"]["error_code"], code);
+            assert_eq!(dispatcher.dispatches.load(Ordering::SeqCst), 0);
+            assert_eq!(record.provider_executions_consumed(), 0);
+            assert!(record.runner_job_id().is_none());
+        }
+    });
+}
+
+#[test]
 fn cook_pins_runtime_generation_before_preparing_transport() {
     homeboy_core::test_support::with_isolated_home(|_| {
         let observed_pin = Arc::new(AtomicBool::new(false));
