@@ -105,6 +105,28 @@ pub fn gate_admission_reason(
     }
 }
 
+/// Readiness jobs ([`crate::runner_pressure::READINESS_ADMISSION_CLASS`]) a
+/// runner holds at once. They never run the gate command, so they bypass full
+/// gate slots, runner job capacity, CPU weight and bulk CPU/IO pressure; this
+/// small bound keeps the lane itself from overloading the host (#20123).
+pub const READINESS_LANE_SLOTS: usize = 2;
+
+/// A readiness job waits for one of the [`READINESS_LANE_SLOTS`].
+pub const READINESS_SLOT_REASON: &str = "readiness_slot";
+
+/// Why a readiness job must wait, or `None` to admit it. `active` is the
+/// number of other readiness jobs holding a child. Only the memory guard and
+/// the lane bound hold it; full gate capacity and CPU pressure never do.
+pub fn readiness_admission_reason(
+    pressure: &crate::runner_pressure::RunnerPressure,
+    thresholds: &crate::runner_pressure::PressureThresholds,
+    active: usize,
+) -> Option<String> {
+    pressure
+        .convergence_admission_reason(thresholds)
+        .or_else(|| (active >= READINESS_LANE_SLOTS).then(|| READINESS_SLOT_REASON.to_string()))
+}
+
 /// Environment a Lab gate job declares its CPU demand in, as a count of
 /// logical CPUs. The controller sets it on every Lab gate submission; direct
 /// runner jobs without it reserve no CPU weight (they hold only a child slot).

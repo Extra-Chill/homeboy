@@ -1012,11 +1012,20 @@ fn execute_owned(
             Some(request.timeout_seconds),
             homeboy_agents::agent_task_gate::lab_parent_job_id().as_deref(),
         ));
-    // The Lab reserves this CPU demand for the gate, not one slot (#19800).
-    options.env.insert(
-        homeboy_core::lab_capacity::LAB_GATE_CPU_WEIGHT_ENV.to_string(),
-        homeboy_core::lab_capacity::declared_gate_cpu_weight().to_string(),
-    );
+    if request.preflight_only {
+        // A readiness probe never runs the gate command: the Lab admits it
+        // through its bounded readiness lane, not full gate capacity (#20123).
+        options.env.insert(
+            homeboy_core::runner_pressure::ADMISSION_CLASS_ENV.to_string(),
+            homeboy_core::runner_pressure::READINESS_ADMISSION_CLASS.to_string(),
+        );
+    } else {
+        // The Lab reserves this CPU demand for the gate, not one slot (#19800).
+        options.env.insert(
+            homeboy_core::lab_capacity::LAB_GATE_CPU_WEIGHT_ENV.to_string(),
+            homeboy_core::lab_capacity::declared_gate_cpu_weight().to_string(),
+        );
+    }
     // Materialization evidence for the receipt, known before the job exists,
     // so a later controller adopting the finished job records the same (#18727).
     let materialization = serde_json::json!({
