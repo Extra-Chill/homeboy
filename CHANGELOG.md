@@ -4,6 +4,18 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.529.7] - 2026-12-04
+
+### Changed
+- resolve checkout-less release components once, concurrently
+
+### Fixed
+- release CLI-absorbed breaking commits as minor when the action contract holds
+- materialize Lab gate workspaces from the pinned candidate, not the live checkout
+- admit preflight-only gate jobs in a light lane and reuse passing preflights
+- rename adopts the id the checkout manifest declares
+- keep a re-raised controller failure's typed cause
+
 ## [0.529.6] - 2026-12-04
 
 ### Fixed
