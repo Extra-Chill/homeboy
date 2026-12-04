@@ -6,7 +6,6 @@ Exceptions:
 
 - `homeboy self docs` prints raw markdown (or newline-delimited topic names for `homeboy self docs list`).
 - `homeboy review --report pr-comment` prints a raw markdown PR-comment report.
-- `homeboy trace --report markdown` prints a raw markdown trace report.
 - `homeboy runs compare` prints raw markdown unless `--output` is provided.
 - `homeboy runs report failure-digest` prints raw markdown because markdown is currently the only report format.
 - `homeboy ssh` connect mode uses interactive passthrough output.
@@ -15,8 +14,7 @@ For raw markdown commands, `--output <path>` still writes a JSON file when the
 command supports output artifacts. The generic output-file shape is the normal
 success envelope with `data` set to the rendered markdown string. Commands with
 special output artifacts keep their documented artifact contract: `review`
-writes the stable review artifact, and `trace --json-summary` writes the trace
-summary artifact.
+writes the stable review artifact.
 
 ## Top-level envelope
 

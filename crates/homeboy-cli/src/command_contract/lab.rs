@@ -201,7 +201,6 @@ const LAB_VISIBLE_COMMAND_PATHS: &[&[&str]] = &[
     &["review"],
     &["review", "lint"],
     &["review", "test"],
-    &["trace"],
     &["workload", "run"],
     &["rig", "check"],
     &["worktree", "cleanup"],

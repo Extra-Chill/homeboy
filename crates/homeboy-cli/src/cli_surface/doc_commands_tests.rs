@@ -62,7 +62,7 @@ fn documented_commands_exist_in_live_cli() {
         ("homeboy is a CLI", None),
         ("`homeboy config get retention`", None),
         ("`homeboy review my-component`", None),
-        ("`homeboy trace compare before.json after.json`", None),
+        ("`homeboy workload compare --kind trace`", None),
         ("`homeboy wp plugin list`", None),
         (
             "`homeboy not-a-command`",

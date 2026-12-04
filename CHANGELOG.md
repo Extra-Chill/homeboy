@@ -4,6 +4,15 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.527.0] - 2026-12-04
+
+### Added
+- wait for lint/test results at a terminal and name follow-up commands in handoffs
+- derive test gates from GitHub PR workflows when a component has none
+
+### Fixed
+- stop suggesting recovery for Cook input errors
+
 ## [0.526.0] - 2026-12-04
 
 ### Added

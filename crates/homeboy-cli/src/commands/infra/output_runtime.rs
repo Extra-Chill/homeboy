@@ -7,8 +7,8 @@ use std::sync::{Mutex, OnceLock};
 use crate::cli_surface::{CommandArgumentProvenance, Commands};
 use crate::command_contract::CommandOutputFileMode;
 
+use crate::commands::review;
 use crate::commands::utils::response::{self as output, CommandIdentity};
-use crate::commands::{review, trace};
 
 #[derive(Debug)]
 pub(crate) struct CookOutputLease {
@@ -443,8 +443,7 @@ impl CommandRun {
         mode: CommandOutputFileMode,
     ) -> &homeboy::core::Result<Value> {
         match mode {
-            CommandOutputFileMode::TraceJsonSummaryArtifact
-            | CommandOutputFileMode::GenericEnvelope => self
+            CommandOutputFileMode::GenericEnvelope => self
                 .output_file_result
                 .as_ref()
                 .unwrap_or(&self.stdout_result),
@@ -568,10 +567,9 @@ pub fn run_command(
         }
     };
     output_service.emit_run(
-        run_json(
+        crate::commands::json_output::run_command_output(
             *command,
             spec,
-            output_file_mode,
             output_file,
             &provenance,
             placement,
@@ -615,41 +613,6 @@ pub(crate) fn validate_output_file_path(path: &str) -> Option<homeboy::core::Err
     ))
 }
 
-pub(crate) fn run_json(
-    command: Commands,
-    spec: &crate::command_contract::CommandSpec,
-    mode: CommandOutputFileMode,
-    output_file: Option<&str>,
-    provenance: &CommandArgumentProvenance,
-    placement: crate::cli_surface::Placement,
-) -> CommandRun {
-    match (mode, command) {
-        (CommandOutputFileMode::TraceJsonSummaryArtifact, Commands::Trace(args)) => {
-            let (stdout_result, exit_code, output_file_result) =
-                trace::run_json_with_output_artifact(args);
-
-            CommandRun {
-                command: "trace".to_string(),
-                operation: None,
-                stdout_result,
-                exit_code,
-                output_file_result,
-                presentation: CommandPresentation::default(),
-                raw_stdout: None,
-                raw_completion_stderr: None,
-                output_file_already_written: false,
-            }
-        }
-        (_, command) => crate::commands::json_output::run_command_output(
-            command,
-            spec,
-            output_file,
-            provenance,
-            placement,
-        ),
-    }
-}
-
 pub fn write_output_file(
     run: &CommandRun,
     mode: CommandOutputFileMode,
@@ -666,8 +629,7 @@ pub fn write_output_file(
                 output::write_json_to_file(&run.stdout_result, path, run.exit_code);
             }
         }
-        CommandOutputFileMode::TraceJsonSummaryArtifact
-        | CommandOutputFileMode::GenericEnvelope => {
+        CommandOutputFileMode::GenericEnvelope => {
             // Raw stdout/stderr are terminal streams. Their bounded evidence is
             // supplied explicitly by the raw command, not duplicated in the
             // structured envelope's presentation fields.
@@ -719,22 +681,6 @@ fn presentation_envelope(
 mod tests {
     use super::*;
     use serde_json::json;
-
-    fn run_with_output_file_result(
-        output_file_result: Option<homeboy::core::Result<Value>>,
-    ) -> CommandRun {
-        CommandRun {
-            command: "test".to_string(),
-            operation: None,
-            stdout_result: Ok(json!({ "kind": "stdout" })),
-            exit_code: 0,
-            output_file_result,
-            presentation: CommandPresentation::default(),
-            raw_stdout: None,
-            raw_completion_stderr: None,
-            output_file_already_written: false,
-        }
-    }
 
     fn runtime_evidence_result() -> Value {
         json!({
@@ -833,26 +779,6 @@ mod tests {
         );
         assert_eq!(json["data"]["stderr_tail"], "bounded stderr");
         assert!(json.get("presentation").is_none());
-    }
-
-    #[test]
-    fn trace_output_file_prefers_summary_artifact_and_falls_back_to_stdout() {
-        for (summary, expected) in [
-            (
-                Some(Ok(json!({ "kind": "summary" }))),
-                json!({ "kind": "summary" }),
-            ),
-            (None, json!({ "kind": "stdout" })),
-        ] {
-            let run = run_with_output_file_result(summary);
-
-            assert_eq!(
-                run.output_file_result(CommandOutputFileMode::TraceJsonSummaryArtifact)
-                    .as_ref()
-                    .unwrap(),
-                &expected
-            );
-        }
     }
 
     #[test]

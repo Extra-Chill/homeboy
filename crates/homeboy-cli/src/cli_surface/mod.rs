@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use crate::commands::{
     agent_task, cleanup, component, config, daemon, deploy, extension, git, harvest, project,
-    release, review, rig, runner, runs, scratch, self_cmd, server, ssh, trace, upgrade, workflow,
+    release, review, rig, runner, runs, scratch, self_cmd, server, ssh, upgrade, workflow,
     workload, worktree,
 };
 
@@ -79,8 +79,8 @@ pub struct Cli {
     pub require_environment: Option<homeboy_runner_contract::RunnerEnvironmentRequirement>,
 
     /// Observe eligible durable work until terminal completion and return its
-    /// exit status. By default, return after verified durable controller handoff
-    /// with run identity and inspection commands. Placement is independent.
+    /// exit status. Review lint and test do this by default on a terminal;
+    /// otherwise eligible work returns after durable handoff. Placement is independent.
     // Recover shadows this global option with a value-taking variant. Clap
     // propagates matched values by ID, so both variants must use the same type.
     #[arg(long, global = true, num_args = 0, default_missing_value = "30m", value_parser = crate::commands::utils::watch::parse_duration_arg)]
@@ -142,6 +142,30 @@ impl Cli {
         self.wait.is_none()
     }
 
+    /// Resolve the observation default from the initiating client's stdout.
+    /// Report whether to forward an implicit `--wait` with the invocation.
+    pub fn resolve_wait_default(&mut self, stdout_is_terminal: bool) -> bool {
+        if self.wait.is_some() || !stdout_is_terminal {
+            return false;
+        }
+        if self.review_no_wait() != Some(false) {
+            return false;
+        }
+        self.wait = Some(std::time::Duration::from_secs(30 * 60));
+        true
+    }
+
+    pub(crate) fn review_no_wait(&self) -> Option<bool> {
+        match &self.command {
+            Commands::Review(args) => match &args.command {
+                Some(review::ReviewCommand::Lint(args)) => Some(args.no_wait),
+                Some(review::ReviewCommand::Test(args)) => Some(args.no_wait),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// Builds the user-facing command tree with Lab options shown only where
     /// the Lab portability contract can honor them.
     pub(crate) fn command_with_scoped_lab_args() -> Command {
@@ -152,6 +176,12 @@ impl Cli {
         matches: &ArgMatches,
     ) -> Result<(Self, &'static crate::command_contract::CommandSpec), clap::Error> {
         let cli = Self::from_arg_matches(matches)?;
+        if cli.wait.is_some() && cli.review_no_wait() == Some(true) {
+            return Err(clap::Error::raw(
+                clap::error::ErrorKind::ArgumentConflict,
+                "--wait cannot be used with --no-wait",
+            ));
+        }
         let spec = matches
             .subcommand_name()
             .and_then(crate::command_contract::registered_command)
@@ -191,11 +221,6 @@ pub enum Commands {
     Ssh(ssh::SshArgs),
     /// Manage SSH server configurations
     Server(server::ServerArgs),
-    /// Capture black-box behavioral traces for a component
-    #[command(
-        after_help = "Command-shaped trace modes:\n  homeboy trace list --profiles\n  homeboy trace <component> list\n  homeboy trace compare before.json after.json\n  homeboy trace compare <component> <scenario> --baseline-target <target> --candidate <target>\n  homeboy trace matrix <component> <scenario> --axis name=value1,value2\n  homeboy trace compare-variant --rig <rig-id> --scenario <scenario>\n  homeboy trace compare-bundle --component <component> --scenario <scenario>\n  homeboy trace overlay-locks --stale"
-    )]
-    Trace(trace::TraceArgs),
     /// Run, compare, replay and inspect extension-declared workload kinds
     Workload(workload::WorkloadArgs),
     /// Deploy components to remote server
@@ -1216,6 +1241,47 @@ mod tests {
             cli.detach_after_handoff(),
             "forwarded --wait belongs to the tool"
         );
+    }
+
+    #[test]
+    fn review_wait_default_resolves_from_stdout_and_explicit_flags() {
+        for phase in ["lint", "test"] {
+            for tty in [false, true] {
+                for flag in [None, Some("--wait"), Some("--no-wait")] {
+                    let argv = ["homeboy", "review", phase, "fixture"]
+                        .into_iter()
+                        .chain(flag);
+                    let matches = Cli::command_with_scoped_lab_args()
+                        .try_get_matches_from(argv)
+                        .unwrap();
+                    let (mut cli, _) = Cli::from_registered_arg_matches(&matches).unwrap();
+                    assert_eq!(cli.resolve_wait_default(tty), flag.is_none() && tty);
+                    assert_eq!(
+                        cli.detach_after_handoff(),
+                        match flag {
+                            Some("--wait") => false,
+                            Some("--no-wait") => true,
+                            _ => !tty,
+                        }
+                    );
+                }
+            }
+            let matches = Cli::command_with_scoped_lab_args()
+                .try_get_matches_from(["homeboy", "--wait", "review", phase, "--no-wait"])
+                .unwrap();
+            assert!(matches!(
+                Cli::from_registered_arg_matches(&matches),
+                Err(error) if error.kind() == clap::error::ErrorKind::ArgumentConflict
+            ));
+        }
+        let mut cli = Cli::try_parse_from(["homeboy", "review", "fixture"]).unwrap();
+        assert!(!cli.resolve_wait_default(true));
+        assert!(cli.detach_after_handoff());
+
+        let mut cli =
+            Cli::try_parse_from(["homeboy", "review", "test", "fixture", "--", "--no-wait"])
+                .unwrap();
+        assert!(cli.resolve_wait_default(true));
     }
 
     #[test]
