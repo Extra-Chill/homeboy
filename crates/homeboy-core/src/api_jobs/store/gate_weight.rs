@@ -9,9 +9,9 @@ use super::{JobStatus, JobStore, JobStoreInner, StoredJob};
 use crate::lab_capacity::{GateHost, LAB_GATE_CPU_WEIGHT_ENV};
 
 /// CPUs `stored` reserves on a `cpus`-CPU runner; zero for any job that is
-/// not a Lab gate declaring its demand.
+/// not a Lab gate declaring its demand or that runs in the readiness lane.
 fn reserved_weight(stored: &StoredJob, cpus: usize) -> usize {
-    if !crate::lab_capacity::is_gate(&stored.job) {
+    if !crate::lab_capacity::is_gate(&stored.job) || super::readiness_lane::is_readiness(stored) {
         return 0;
     }
     let declared = stored

@@ -1545,6 +1545,10 @@ pub(super) fn preflight(
         timeout_seconds: timeout.as_secs().max(1),
         no_progress_timeout_seconds: timeout.as_secs().max(1),
     };
+    // A Cook retrying admission reuses the readiness it already proved (#20123).
+    if super::preflight_reuse::reuse(&request)? {
+        return Ok(());
+    }
     // Anything the transport returns before a receipt exists never judged
     // readiness: type it as the transport's non-execution, exactly as a gate
     // dispatch does, so Cook can tell it from a runner that is not ready.
@@ -1591,6 +1595,7 @@ pub(super) fn preflight(
             serde_json::json!({"gate_disposition":"unavailable", "stage":"readiness", "artifact_ref":receipt.artifact_ref, "diagnostic":diagnostic}),
         ));
     }
+    super::preflight_reuse::record_pass(&request);
     Ok(())
 }
 
@@ -2502,6 +2507,123 @@ mod tests {
             );
             gates.preflight(checkout.path()).unwrap();
             assert_eq!(ready_jobs.load(SeqCst), 1);
+        });
+    }
+
+    #[test]
+    fn cook_admission_retry_reuses_a_passing_preflight_without_a_new_lab_job() {
+        // #20123: one Cook re-admitting with an unchanged requirement set must
+        // not queue another readiness job behind full gates on the Lab.
+        struct ReadyRunner {
+            previous: Arc<dyn LabGateTransport>,
+            ready_jobs: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl LabGateTransport for ReadyRunner {
+            fn gate_runner_capabilities(&self, runner_id: &str) -> Result<GateRunnerCapabilities> {
+                if runner_id != "reuse-runner" {
+                    return self.previous.gate_runner_capabilities(runner_id);
+                }
+                Ok(GateRunnerCapabilities {
+                    version: Some("0.519.6".to_string()),
+                    optional: homeboy_lab_contract::runner_optional_capabilities(),
+                })
+            }
+
+            fn execute(
+                &self,
+                cwd: &Path,
+                request: &LabGateRequest,
+                supervision: Option<&GateSupervision>,
+            ) -> Result<LabGateReceipt> {
+                if request.runner_id != "reuse-runner" {
+                    return self.previous.execute(cwd, request, supervision);
+                }
+                assert!(request.preflight_only);
+                self.ready_jobs
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                execute_with_context(request.clone(), cwd, &runner_context(&request.runner_id))
+            }
+        }
+        use std::sync::atomic::Ordering::SeqCst;
+        homeboy_core::test_support::with_isolated_home(|home| {
+            let ready_jobs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            register_lab_gate_transport(Arc::new(ReadyRunner {
+                previous: active_transport(),
+                ready_jobs: ready_jobs.clone(),
+            }));
+            let observation = homeboy_core::observation::ObservationStore::open_initialized_at(
+                home.path().join("cook-observations.db"),
+            )
+            .unwrap();
+            let run = observation
+                .start_run(
+                    homeboy_core::observation::NewRunRecordBuilder::new("agent-task").build(),
+                )
+                .unwrap();
+            let checkout = tempfile::tempdir().unwrap();
+            repository(checkout.path());
+            let source = tempfile::tempdir().unwrap();
+            fs::write(source.path().join("target"), "extension content").unwrap();
+            let mut gates = VerifyGateOptions {
+                gate_environment: AgentTaskGateEnvironmentPolicy {
+                    isolate_home: true,
+                    hydrate_dependencies: false,
+                    hydrate_rust_cache: false,
+                    lab_runner: Some("reuse-runner".into()),
+                    extension_inputs: vec![AgentTaskGateExtensionInput {
+                        id: "fixture".into(),
+                        source: source.path().display().to_string(),
+                        identity: None,
+                        sealed_manifest: None,
+                    }],
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let cook = |cook_id: &str| {
+                super::super::preflight_reuse::enter_cook_scope(
+                    cook_id,
+                    Some((observation.database_path().to_path_buf(), run.id.clone())),
+                )
+            };
+
+            {
+                let _cook = cook("cook-a");
+                gates.preflight(checkout.path()).unwrap();
+                assert_eq!(ready_jobs.load(SeqCst), 1);
+                // The admission retry: same runner and requirement set.
+                gates.preflight(checkout.path()).unwrap();
+                assert_eq!(ready_jobs.load(SeqCst), 1, "no new Lab job is submitted");
+            }
+            let artifacts = observation.list_artifacts(&run.id).unwrap();
+            assert_eq!(artifacts.len(), 1);
+            assert_eq!(
+                artifacts[0].kind,
+                super::super::preflight_reuse::PREFLIGHT_REUSE_ARTIFACT
+            );
+            let evidence = &artifacts[0].metadata_json;
+            assert_eq!(evidence["cook_id"], "cook-a");
+            assert_eq!(evidence["runner_id"], "reuse-runner");
+            assert_eq!(evidence["lab_job_submitted"], false);
+
+            // Another Cook, or a changed requirement set, preflights afresh.
+            {
+                let _cook = cook("cook-b");
+                gates.preflight(checkout.path()).unwrap();
+            }
+            assert_eq!(ready_jobs.load(SeqCst), 2);
+            gates
+                .gate_environment
+                .variables
+                .insert("GATE_FLAVOR".into(), "changed".into());
+            {
+                let _cook = cook("cook-a");
+                gates.preflight(checkout.path()).unwrap();
+            }
+            assert_eq!(ready_jobs.load(SeqCst), 3);
+            // Outside a Cook nothing is reused.
+            gates.preflight(checkout.path()).unwrap();
+            assert_eq!(ready_jobs.load(SeqCst), 4);
         });
     }
 

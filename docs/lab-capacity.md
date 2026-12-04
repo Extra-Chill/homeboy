@@ -140,6 +140,23 @@ reservation transaction, so admitted weight never exceeds the CPU count. The
 daemon `/capacity` response reports `gate_reserve.cpu_weight` with `cpus`,
 `load_average_1m`, and the `reserved` weight.
 
+## Readiness lane
+
+Preflight-only gate jobs (Cook toolchain and gate-environment readiness probes)
+never run the gate command. The controller submits them with
+`HOMEBOY_RUNNER_ADMISSION_CLASS=readiness` and no CPU weight. The daemon admits
+them outside full gate admission: they ignore gate slots, the runner
+concurrency limit, gate CPU weight, and bulk CPU/IO pressure, and they do not
+count against any of these. They keep the memory pressure check. At most two
+readiness jobs hold a child at once; others wait with
+`pending_admission_reason: readiness_slot`.
+
+Within one Cook, a passing Lab preflight for the same runner, toolchain
+requirements, package artifacts, and gate environment (including the
+environment features it requires) is reused for 30 minutes across admission
+retries and attempts. No new Lab job is submitted. Each reuse is recorded on
+the Cook's run as an `agent_task_gate_preflight_reuse` artifact (Refs #20123).
+
 ## Reserved gate lane
 
 Set `HOMEBOY_LAB_GATE_RESERVE=<n>` in the executing daemon environment to reserve

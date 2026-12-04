@@ -39,6 +39,9 @@ mod gate_weight;
 #[cfg(test)]
 mod gate_weight_tests;
 pub(super) mod queued_observers;
+mod readiness_lane;
+#[cfg(test)]
+mod readiness_lane_tests;
 mod reconciliation;
 pub(super) mod terminal_delivery;
 
@@ -3405,7 +3408,7 @@ impl JobStore {
         let reserve = crate::lab_capacity::gate_reserve(&crate::lab_capacity::allowed_cpus());
         let gate_host = crate::lab_capacity::GateHost::observe();
         let live_waiters = self.live_admission_waiters();
-        let (thresholds, convergence, previous, gate, active, weighted_wait) = {
+        let (thresholds, class, previous, gate, active, weighted_wait) = {
             let inner = self.inner.lock().expect("job store mutex poisoned");
             let stored = self.read_stored_job(&inner, job_id, false)?;
             if stored.job.status != JobStatus::Queued {
@@ -3418,28 +3421,28 @@ impl JobStore {
                 .find_map(|data| data.get("pressure_thresholds"))
                 .and_then(|value| serde_json::from_value(value.clone()).ok())
                 .unwrap_or_default();
-            let convergence = stored
-                .events
-                .iter()
-                .filter_map(|event| event.data.as_ref())
-                .find_map(|data| data.get("admission_class"))
-                .and_then(Value::as_str)
-                == Some(crate::runner_pressure::CONVERGENCE_ADMISSION_CLASS);
+            let class = readiness_lane::admission_class(&stored).map(str::to_owned);
+            let readiness = readiness_lane::is_readiness(&stored);
             (
                 thresholds,
-                convergence,
+                class,
                 stored.pending_admission_reason.clone(),
                 crate::lab_capacity::is_gate(&stored.job),
-                inner
-                    .jobs
-                    .values()
-                    .filter(|candidate| {
-                        crate::lab_capacity::is_gate(&candidate.job)
-                            && !candidate.job.status.is_terminal()
-                            && candidate.local_child.is_some()
-                            && candidate.job.id != job_id
-                    })
-                    .count(),
+                if readiness {
+                    Self::active_readiness_jobs(&inner, job_id)
+                } else {
+                    inner
+                        .jobs
+                        .values()
+                        .filter(|candidate| {
+                            crate::lab_capacity::is_gate(&candidate.job)
+                                && !candidate.job.status.is_terminal()
+                                && candidate.local_child.is_some()
+                                && candidate.job.id != job_id
+                                && !readiness_lane::is_readiness(candidate)
+                        })
+                        .count()
+                },
                 Self::weighted_gate_wait(&inner, job_id, &gate_host, &live_waiters),
             )
         };
@@ -3458,7 +3461,12 @@ impl JobStore {
                 pressure.admission_reason = None;
             }
         }
-        if convergence {
+        if class.as_deref() == Some(crate::runner_pressure::READINESS_ADMISSION_CLASS) {
+            // A readiness probe never runs the gate command: full gate slots,
+            // CPU weight and bulk pressure never queue it (#20123).
+            pressure.admission_reason =
+                crate::lab_capacity::readiness_admission_reason(&pressure, &thresholds, active);
+        } else if class.as_deref() == Some(crate::runner_pressure::CONVERGENCE_ADMISSION_CLASS) {
             // A runner refresh clears the build skew that pressured work is
             // waiting on; queueing it behind that pressure never converges
             // (#18376). Process capacity is still reserved by the caller.
@@ -3595,8 +3603,12 @@ impl JobStore {
                             .pending_admission_reason
                             .as_deref()
                             .is_some_and(|reason| {
-                                matches!(reason, "pressure" | "gate_slot")
-                                    || crate::lab_capacity::is_weighted_gate_reason(reason)
+                                matches!(
+                                    reason,
+                                    "pressure"
+                                        | "gate_slot"
+                                        | crate::lab_capacity::READINESS_SLOT_REASON
+                                ) || crate::lab_capacity::is_weighted_gate_reason(reason)
                             })
                 })
                 .map(|stored| stored.job.id)
@@ -3966,7 +3978,16 @@ impl JobStore {
                 }
             }
             let reserve = crate::lab_capacity::gate_reserve(&crate::lab_capacity::allowed_cpus());
-            let reserved_gate = !reserve.is_empty() && crate::lab_capacity::is_gate(&job.job);
+            // Readiness jobs hold only a readiness lane slot (#20123).
+            let readiness = readiness_lane::is_readiness(job);
+            if readiness
+                && Self::active_readiness_jobs(inner, job_id)
+                    >= crate::lab_capacity::READINESS_LANE_SLOTS
+            {
+                return Ok(false);
+            }
+            let reserved_gate =
+                !readiness && !reserve.is_empty() && crate::lab_capacity::is_gate(&job.job);
             let mut gate_slot = None;
             if reserved_gate {
                 // The durable child reservation is the slot: count and reserve
@@ -3979,6 +4000,7 @@ impl JobStore {
                             && !candidate.job.status.is_terminal()
                             && candidate.local_child.is_some()
                             && crate::lab_capacity::is_gate(&candidate.job)
+                            && !readiness_lane::is_readiness(candidate)
                     })
                     .collect::<Vec<_>>();
                 let slots = crate::lab_capacity::gate_slots(&reserve);
@@ -3998,11 +4020,14 @@ impl JobStore {
                     return Ok(false);
                 }
             }
-            if let Some((runner_id, capacity)) = runner_capacity.filter(|_| !reserved_gate) {
+            if let Some((runner_id, capacity)) =
+                runner_capacity.filter(|_| !reserved_gate && !readiness)
+            {
                 let active = inner.jobs.values().filter(|candidate| {
                     candidate.job.id != job_id
                         && matches!(candidate.job.status, JobStatus::Queued | JobStatus::Running)
                         && candidate.local_child.is_some()
+                        && !readiness_lane::is_readiness(candidate)
                         && candidate
                             .local_runner
                             .as_ref()
