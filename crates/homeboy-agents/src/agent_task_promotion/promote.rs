@@ -2245,10 +2245,13 @@ fn run_promotion_gates(
     // One gate round: toolchain admission and every gate command share it.
     let _identities = crate::agent_task_gate::placement::runner_identity_scope();
     let operation = || {
+        // Gates and their dependency setup run in the destination, but their
+        // writes belong to the gate round, not the candidate. Every round,
+        // passing or failing, leaves the destination as it found it so a
+        // later Cook reusing this worktree is not refused at admission
+        // (#20217).
         let snapshot = if !options.dry_run && worktree_path.is_dir() {
-            Some(crate::agent_task_candidate_tree::workspace_tree(
-                worktree_path,
-            )?)
+            Some(GateWorkspaceSnapshot::capture(worktree_path)?)
         } else {
             None
         };
@@ -2275,13 +2278,8 @@ fn run_promotion_gates(
             gates.apply_input_source_labels(&options.gates.input_sources);
             gates
         });
-        if result
-            .as_ref()
-            .map_or(true, |gates| gates.status.gate_failed())
-        {
-            if let Some(snapshot) = snapshot {
-                restore_failed_gate_workspace(worktree_path, &snapshot)?;
-            }
+        if let Some(snapshot) = snapshot {
+            snapshot.restore(worktree_path)?;
         }
         result
     };
@@ -2296,10 +2294,43 @@ fn run_promotion_gates(
     }
 }
 
+/// The destination as a gate round found it: its working tree and its index.
+struct GateWorkspaceSnapshot {
+    tree: String,
+    index: Option<String>,
+}
+
+impl GateWorkspaceSnapshot {
+    fn capture(root: &Path) -> Result<Self> {
+        Ok(Self {
+            tree: crate::agent_task_candidate_tree::workspace_tree(root)?,
+            // An index Git cannot write as a tree (unmerged entries) was not
+            // staged by a gate round; leave it alone.
+            index: run_git_trimmed(root, &["write-tree"]).ok(),
+        })
+    }
+
+    /// Undo every gate-written change, including paths a gate staged.
+    fn restore(&self, root: &Path) -> Result<()> {
+        restore_gate_workspace(root, &self.tree)?;
+        let Some(index) = self.index.as_deref() else {
+            return Ok(());
+        };
+        if run_git_trimmed(root, &["write-tree"]).ok().as_deref() != Some(index) {
+            homeboy_core::git::run_git(
+                root,
+                &["read-tree", index],
+                "restore promotion gate destination index",
+            )?;
+        }
+        Ok(())
+    }
+}
+
 /// Undo only gate-written workspace changes, including newly created paths.
 /// A private index keeps the destination's staged candidate untouched, while
 /// read-tree restores deletions, file modes and symlinks from the snapshot.
-fn restore_failed_gate_workspace(root: &Path, snapshot: &str) -> Result<()> {
+fn restore_gate_workspace(root: &Path, snapshot: &str) -> Result<()> {
     let current = crate::agent_task_candidate_tree::workspace_tree(root)?;
     let index = homeboy_core::git::private_index(root)?;
     let env = vec![(
@@ -2403,7 +2434,7 @@ mod failed_gate_workspace_tests {
         std::fs::write(root.join("user-file"), "gate output\n").unwrap();
         std::fs::remove_file(root.join("tracked")).unwrap();
         std::fs::write(root.join("generated"), "gate output\n").unwrap();
-        restore_failed_gate_workspace(root, &snapshot).unwrap();
+        restore_gate_workspace(root, &snapshot).unwrap();
         assert_eq!(
             std::fs::read_to_string(root.join("user-file")).unwrap(),
             "user bytes\n"
@@ -2752,7 +2783,7 @@ fn run_promotion_gates_inner(
                 // As with post-round replay, probe the candidate without gate-written
                 // changes. Do not carry writes from the failed gate or its probes
                 // into the successor gates if the failure turns out to be inherited.
-                restore_failed_gate_workspace(worktree_path, snapshot)?;
+                restore_gate_workspace(worktree_path, snapshot)?;
                 emit_promotion_progress(
                     "gate",
                     Some(gate.id.clone()),
@@ -2782,7 +2813,7 @@ fn run_promotion_gates_inner(
                     gate.status,
                     AgentTaskGateStatus::Succeeded | AgentTaskGateStatus::AcceptedInheritedFailure
                 ) {
-                    restore_failed_gate_workspace(worktree_path, snapshot)?;
+                    restore_gate_workspace(worktree_path, snapshot)?;
                 }
             }
         }
@@ -3291,7 +3322,9 @@ mod lab_gate_binding_tests {
             for phase in ["gate", "gate.destination_setup", "gate.destination_execute"] {
                 assert!(spans.span(phase).is_some(), "missing {phase}");
             }
-            assert!(package.join("hydration-count").is_file());
+            // The gate saw the package's hydration output; the round then
+            // leaves the destination as it found it (#20217).
+            assert!(!package.join("hydration-count").exists());
             assert!(!repo.join("hydration-count").exists());
             assert_eq!(
                 report.deterministic_gates[0].status,
