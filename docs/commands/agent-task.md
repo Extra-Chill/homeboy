@@ -616,8 +616,11 @@ to this command instead of recreating GitHub publication logic locally.
 admission idempotent. While a Cook admitted with that key is in flight, another
 submission with the same key admits nothing and returns that Cook's `cook_id`,
 `latest_run_id` and status. Once the Cook is terminal, the key is free again.
-The check and claim run under one durable per-key lock held through admission,
-so concurrent submitters admit exactly one Cook.
+An existing claim is checked before runner readiness, and a Cook waiting for
+runner eligibility still owns its key. The durable check and claim run under
+one per-key lock held through admission, so concurrent submitters admit exactly
+one Cook. A duplicate response includes the existing Cook ID on stdout's first
+line.
 
 #### One In-Flight Cook Per Task URL
 
@@ -629,8 +632,9 @@ fragment, trailing slash and case. Terminal Cooks (succeeded, failed, cancelled,
 or `candidate_recoverable` with no live owner) do not block a fresh Cook. Cooks
 that both name an explicit `--head` and push different heads are separate slices
 of one task and run in parallel. A Cook still pending resource admission counts
-as in flight, and the check runs at submit, so a refusal exits non-zero before
-anything is admitted; a replayed admission is never refused later. A Cook
+as in flight. A duplicate is refused before checking runner eligibility, exits
+non-zero, and includes the existing Cook ID on stdout's first line. Replaying
+an already admitted Cook does not repeat the task-slice decision. A Cook
 without `--head` whose prompt differs from every in-flight Cook for an issue URL
 runs as its own slice on a derived head, `fix/issue-<n>-<repo>-<prompt hash>`.
 The same prompt, or an explicit `--head` matching an in-flight Cook's, is

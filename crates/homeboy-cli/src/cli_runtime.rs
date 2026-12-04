@@ -1607,6 +1607,55 @@ impl CliRuntime {
             return std::process::ExitCode::from(2);
         }
 
+        // Cook identity belongs to the controller's durable state, not to
+        // placement. Refuse duplicates before acquiring a handoff or observing
+        // runner readiness, and carry a derived slice head into any replay.
+        if let Commands::AgentTask(agent_task) = &mut cli.command {
+            if let crate::commands::agent_task::AgentTaskCommand::Cook(cook) =
+                &mut agent_task.command
+            {
+                if !cook.preview {
+                    match crate::commands::agent_task::run::precheck_cook_submission(
+                        cook,
+                        &mut normalized,
+                    ) {
+                        Ok(None) => {}
+                        Ok(Some(report)) => {
+                            match output_runtime::emit_existing_keyed_cook(
+                                &report,
+                                output_file.as_deref(),
+                            ) {
+                                Ok(code) => {
+                                    return std::process::ExitCode::from(exit_code_to_u8(code))
+                                }
+                                Err(err) => {
+                                    output_runtime::emit_json_result_for_identity(
+                                        Err(err),
+                                        output_file.as_deref(),
+                                        2,
+                                        &command_identity,
+                                    );
+                                    return std::process::ExitCode::from(2);
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            if err.details.get(homeboy::agents::agent_task_service::CONCURRENT_TASK_COOK_DETAIL).is_some() {
+                                output_runtime::emit_duplicate_cook_result(
+                                    Err(err), output_file.as_deref(), 2, &command_identity,
+                                );
+                            } else {
+                                output_runtime::emit_json_result_for_identity(
+                                    Err(err), output_file.as_deref(), 2, &command_identity,
+                                );
+                            }
+                            return std::process::ExitCode::from(2);
+                        }
+                    }
+                }
+            }
+        }
+
         // Startup creates the handoff parent before routing or supervision.
         // Bind the explicit route now so a daemon settling that parent can
         // still notify even if no attempt was ever materialized.

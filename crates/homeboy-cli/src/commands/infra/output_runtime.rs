@@ -590,6 +590,44 @@ pub(crate) fn emit_json_result_for_identity(
     OutputService::new(output_file).emit_json_result_for_identity(result, exit_code, identity);
 }
 
+pub(crate) fn emit_existing_keyed_cook(
+    report: &homeboy::agents::agent_task_service::AgentTaskCookReport,
+    output_file: Option<&str>,
+) -> homeboy::core::Result<i32> {
+    let value = serde_json::to_value(report)
+        .map_err(|error| homeboy::core::Error::internal_json(error.to_string(), None))?;
+    Ok(emit_duplicate_cook_result(
+        Ok(value),
+        output_file,
+        0,
+        &CommandIdentity::with_operation("agent-task", "cook"),
+    ))
+}
+
+/// Keep the existing Cook identity on stdout's first line without adding a
+/// non-JSON prefix or changing the command-result envelope.
+pub(crate) fn emit_duplicate_cook_result(
+    result: homeboy::core::Result<Value>,
+    output_file: Option<&str>,
+    exit_code: i32,
+    identity: &CommandIdentity,
+) -> i32 {
+    let mut run = CommandRun::from_stdout_result(result, exit_code).with_identity(identity);
+    let envelope = run.stdout_envelope();
+    let stdout = if output::human_output() {
+        envelope.summary_text()
+    } else {
+        None
+    };
+    run.raw_stdout = Some(match stdout {
+        Some(summary) => Ok(summary),
+        None => serde_json::to_string(&envelope)
+            .map(|json| format!("{json}\n"))
+            .map_err(|error| homeboy::core::Error::internal_json(error.to_string(), None)),
+    });
+    OutputService::new(output_file).emit_run(run, CommandOutputFileMode::GenericEnvelope)
+}
+
 pub(crate) fn validate_output_file_path(path: &str) -> Option<homeboy::core::Error> {
     let value = path.trim();
     let looks_like_format = matches!(

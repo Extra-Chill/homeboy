@@ -1307,6 +1307,114 @@ fn detached_cook_admission_does_not_schedule_unrelated_recovery_records() {
 }
 
 #[test]
+fn duplicate_cook_returns_existing_id_before_runner_admission() {
+    let context = HermeticTestContext::new();
+    let lifecycle = AgentTaskLifecycleStore::new(context.path_roots());
+    let task_url = "https://github.com/example/fixture/issues/20068";
+    let head = "fix/duplicate";
+    let cook_id = "existing-duplicate-cook";
+    agent_task_lifecycle::record_unmaterialized_cook_admission_in_store(
+        &lifecycle,
+        cook_id,
+        serde_json::json!({"head": head, "source": {"task_refs": [task_url]}}),
+        "queued",
+        "fixture awaiting a runner",
+    )
+    .expect("seed in-flight Cook");
+
+    let mut command = context.command(TestBinary::HomeboyFixture);
+    command.args([
+        "--placement",
+        "lab",
+        "agent-task",
+        "cook",
+        "--backend",
+        "fixture",
+        "--task-url",
+        task_url,
+        "--head",
+        head,
+        "--no-finalize",
+    ]);
+    let output = bounded_output(command);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = std::str::from_utf8(&output.stdout).expect("Cook stdout");
+    assert_eq!(output.status.code(), Some(2), "{stdout}\n{stderr}");
+    assert!(
+        !stderr.contains("checking runner resource admission"),
+        "{stderr}"
+    );
+    assert!(
+        stdout
+            .lines()
+            .next()
+            .is_some_and(|line| line.contains(cook_id)),
+        "{stdout}"
+    );
+    let envelope: serde_json::Value = serde_json::from_str(stdout).expect("Cook refusal JSON");
+    assert_eq!(
+        envelope["diagnostics"]["details"]["concurrent_task_cook"]["cook_id"],
+        cook_id
+    );
+}
+
+#[test]
+fn duplicate_cook_admission_key_reuses_pending_cook() {
+    let context = HermeticTestContext::new();
+    let (_checkout_guard, checkout) =
+        homeboy_core::test_support::shared_committed_git_repo_fixture("duplicate-admission-key");
+    let submit = || {
+        let mut command = context.command(TestBinary::HomeboyFixture);
+        command
+            .args([
+                "--placement",
+                "lab",
+                "agent-task",
+                "cook",
+                "--backend",
+                "fixture",
+                "--repo",
+            ])
+            .arg(&checkout)
+            .args([
+                "--base",
+                "main",
+                "--head",
+                "fix/key",
+                "--prompt",
+                "keyed Cook",
+                "--no-finalize",
+                "--admission-key",
+                "fixture-key",
+            ]);
+        let output = bounded_output(command);
+        assert!(output.status.success(), "{output:?}");
+        output
+    };
+    let first = submit();
+    let pending: serde_json::Value = serde_json::from_slice(&first.stdout).expect("admission JSON");
+    let cook_id = pending["cook_id"].as_str().expect("pending Cook id");
+    assert_eq!(pending["status"], "pending_resource_admission");
+
+    let duplicate = submit();
+    let stderr = String::from_utf8_lossy(&duplicate.stderr);
+    let stdout = std::str::from_utf8(&duplicate.stdout).expect("Cook stdout");
+    assert!(
+        !stderr.contains("checking runner resource admission"),
+        "{stderr}"
+    );
+    assert!(
+        stdout
+            .lines()
+            .next()
+            .is_some_and(|line| line.contains(cook_id)),
+        "{stdout}"
+    );
+    let envelope: serde_json::Value = serde_json::from_str(stdout).expect("keyed Cook result JSON");
+    assert_eq!(envelope["data"]["cook_id"], cook_id);
+}
+
+#[test]
 fn required_lab_route_without_a_selected_runner_fails_deterministically() {
     let context = HermeticTestContext::new();
     let mut command = context.command(TestBinary::HomeboyFixture);
