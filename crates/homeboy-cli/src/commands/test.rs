@@ -59,6 +59,10 @@ pub struct TestArgs {
     #[command(flatten)]
     pub extension_override: ExtensionOverrideArgs,
 
+    /// Return after durable handoff even when stdout is a terminal.
+    #[arg(long)]
+    pub no_wait: bool,
+
     /// Skip linting before running tests
     #[arg(long)]
     pub skip_lint: bool,
@@ -144,6 +148,7 @@ impl TestArgs {
             release_readiness_source: None,
             review_exact_test_ids: None,
             extension_override: ExtensionOverrideArgs::default(),
+            no_wait: false,
             skip_lint: false,
             coverage: false,
             coverage_min: None,

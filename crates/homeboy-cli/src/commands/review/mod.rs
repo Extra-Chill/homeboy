@@ -1337,16 +1337,39 @@ pub(crate) fn detach_changed_only_summary(
                 )
             });
     }
-    println!(
-        "{}",
-        serde_json::json!({
-            "schema": "homeboy/review-local-handoff/v1",
-            "run_id": run_id,
-            "status": "running",
-            "watch_command": format!("homeboy runs watch {run_id}"),
-        })
-    );
+    let mut handoff = serde_json::json!({
+        "schema": "homeboy/review-local-handoff/v1",
+        "run_id": run_id,
+        "status": "running",
+    });
+    add_handoff_commands(&mut handoff, normalized_args, Some(&run_id));
+    println!("{handoff}");
     Ok(Some(0))
+}
+
+/// Add copyable controller-side commands to a review handoff. Watching or
+/// reading logs inspects the existing run; retrying with `--wait` starts work.
+pub(crate) fn add_handoff_commands(
+    handoff: &mut serde_json::Value,
+    argv: &[String],
+    run_id: Option<&str>,
+) {
+    let mut wait_argv = argv.to_vec();
+    let owned_len = crate::command_capability::homeboy_owned_args(argv).len();
+    if let Some(index) = wait_argv[..owned_len]
+        .iter()
+        .position(|arg| arg == "--no-wait")
+    {
+        wait_argv.remove(index);
+    }
+    wait_argv.splice(..1, ["homeboy".to_string(), "--wait".to_string()]);
+    let wait_argv = super::utils::execution_provenance::redact_execution_argv(&wait_argv);
+    handoff["wait_command"] = homeboy_engine_primitives::shell::quote_args(&wait_argv).into();
+    if let Some(run_id) = run_id {
+        let run_id = homeboy_engine_primitives::shell::shell_arg(run_id);
+        handoff["watch_command"] = format!("homeboy runs watch {run_id}").into();
+        handoff["logs_command"] = format!("homeboy runs logs {run_id}").into();
+    }
 }
 
 fn prepare_local_review_dependencies(
@@ -1897,6 +1920,7 @@ fn scope_flag_suffix(args: &ReviewArgs, include_changed_only: bool) -> String {
 
 fn build_lint_args(args: &ReviewArgs, review_context: &ReviewExecutionContext) -> lint::LintArgs {
     lint::LintArgs {
+        no_wait: false,
         comp: args.effective_component_args().clone(),
         release_readiness_source: None,
         // Capture extension chatter for markdown without dropping lint findings.
@@ -1930,6 +1954,7 @@ fn build_lint_args(args: &ReviewArgs, review_context: &ReviewExecutionContext) -
 
 fn build_test_args(args: &ReviewArgs, review_context: &ReviewExecutionContext) -> test::TestArgs {
     test::TestArgs {
+        no_wait: false,
         comp: args.effective_component_args().clone(),
         release_readiness_source: None,
         review_exact_test_ids: None,

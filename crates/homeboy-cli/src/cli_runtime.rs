@@ -1451,6 +1451,11 @@ impl CliRuntime {
         };
         let mut cli = compiled.value;
         let command_provenance = compiled.provenance;
+        // Forward the client's resolved wait policy rather than asking a
+        // non-TTY worker to infer it again.
+        if cli.resolve_wait_default(std::io::stdout().is_terminal()) {
+            normalized.insert(1, "--wait".to_string());
+        }
         if let (Commands::Runs(runs), Some(json_path)) = (&cli.command, output_file.as_deref()) {
             if runs.artifact_destination_conflicts_with(std::path::Path::new(json_path)) {
                 let error = crate::core::Error::validation_invalid_argument(

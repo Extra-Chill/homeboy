@@ -199,7 +199,7 @@ fn flag_values(args: &[String], flag: &str) -> Vec<String> {
     values
 }
 
-fn redact_execution_argv(args: &[String]) -> Vec<String> {
+pub(crate) fn redact_execution_argv(args: &[String]) -> Vec<String> {
     let policy = homeboy::core::redaction::RedactionPolicy::default();
     let args = args
         .iter()
