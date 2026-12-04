@@ -4,6 +4,7 @@
 //!
 //! Depends on homeboy-core; core does not depend on it.
 
+pub mod github_workflow;
 pub mod review;
 
 pub use review::*;

@@ -316,13 +316,7 @@ impl UnrecordedWorktree {
     /// Commits on `HEAD` that no remote-tracking ref reaches, or zero when the
     /// remote default branch already contains `HEAD`'s content.
     fn unpushed_commits(&self, deadline: Option<std::time::Instant>) -> Result<u32> {
-        let count = run_inventory_git_until(
-            &self.worktree,
-            &["rev-list", "--count", "HEAD", "--not", "--remotes"],
-            "git rev-list unpushed",
-            deadline,
-        )?;
-        let count = count.trim().parse::<u32>().unwrap_or(u32::MAX);
+        let count = commits_outside_remote_refs(&self.worktree, deadline)?;
         if count == 0 {
             return Ok(0);
         }
@@ -399,6 +393,19 @@ pub(super) fn matching_stash(
         });
         (at_head || on_branch).then(|| format!("{selector} ({subject})"))
     }))
+}
+
+pub(super) fn commits_outside_remote_refs(
+    worktree: &Path,
+    deadline: Option<std::time::Instant>,
+) -> Result<u32> {
+    let count = run_inventory_git_until(
+        worktree,
+        &["rev-list", "--count", "HEAD", "--not", "--remotes"],
+        "git rev-list unpushed",
+        deadline,
+    )?;
+    Ok(count.trim().parse::<u32>().unwrap_or(u32::MAX))
 }
 
 fn merged_pr_preserves_head(pr: &Value, head: &str) -> bool {

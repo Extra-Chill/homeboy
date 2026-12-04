@@ -1770,24 +1770,55 @@ fn terminal_cook_recovery_settles_rows_and_one_span_in_both_directions() {
 }
 
 /// #18895: the terminal Cook outcome finalizes the native destination it
-/// provisioned. A published Cook's worktree becomes a cleanup candidate; a
-/// failed Cook's worktree stays preserved.
+/// provisioned; a failed Cook's worktree stays preserved. #20074: a published
+/// Cook's clean, fully-pushed worktree is removed at finalize, so its PR
+/// branch is free to check out elsewhere.
 #[test]
 fn terminal_cook_finalizes_its_provisioned_destination_worktree() {
-    for (gate_green, disposition, reclaimable) in
-        [(true, "succeeded", true), (false, "failed", false)]
-    {
+    use homeboy_core::{test_support, worktree};
+
+    for (gate_green, local_change, disposition, removed) in [
+        (true, None, "succeeded", true),
+        (true, Some("dirty"), "succeeded", false),
+        (true, Some("unpushed"), "succeeded", false),
+        (false, None, "failed", false),
+    ] {
         homeboy_core::test_support::with_isolated_home(|home| {
             let handle = "fixture@fix-issue-15775-fixture";
             let run_id = "cook-18895-attempt-1";
             let (mut options, mut promotion) = seed_moving_base_attempt("cook-18895", run_id);
-            let (primary, target) = prior_candidate_destination(home.path(), handle, run_id);
-            homeboy_core::worktree::record_linked_active_for_test(
-                handle,
-                primary.path(),
-                &target,
-                Some(run_id),
+            let (_repo, primary) = test_support::shared_committed_git_repo_fixture("fixture");
+            let git = test_support::run_git_fixture_command;
+            let remote = home.path().join("remote.git");
+            git(&primary, &["init", "--bare", remote.to_str().unwrap()]);
+            git(
+                &primary,
+                &["remote", "add", "origin", remote.to_str().unwrap()],
             );
+            let destination = worktree::create(worktree::WorktreeCreateOptions {
+                component_id: "fixture".into(),
+                branch: "fix/issue-15775-fixture".into(),
+                from: Some("main".into()),
+                task_url: None,
+                run_id: Some(run_id.into()),
+                cleanup_policy: None,
+                require_handoff_freshness: false,
+                source_path: Some(primary.to_str().unwrap().into()),
+            })
+            .unwrap()
+            .record;
+            assert_eq!(destination.id, handle);
+            let target = std::path::Path::new(&destination.worktree_path);
+            std::fs::write(target.join("candidate.txt"), "candidate\n").unwrap();
+            git(target, &["add", "candidate.txt"]);
+            git(target, &["commit", "-m", "candidate"]);
+            git(target, &["push", "-u", "origin", &destination.branch]);
+            if let Some(change) = local_change {
+                std::fs::write(target.join("candidate.txt"), change).unwrap();
+                if change == "unpushed" {
+                    git(target, &["commit", "-am", "local work"]);
+                }
+            }
             options.workspace.to_worktree = handle.to_string();
             if !gate_green {
                 promotion.status = AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed);
@@ -1817,23 +1848,26 @@ fn terminal_cook_finalizes_its_provisioned_destination_worktree() {
                 .unwrap()
                 .expect("destination record");
             assert_eq!(record.terminal_disposition.as_deref(), Some(disposition));
-            let cleanup =
-                homeboy_core::worktree::cleanup(homeboy_core::worktree::WorktreeCleanupOptions {
-                    force: false,
-                    dry_run: true,
-                    cleanup_branches: false,
-                    allow_unmerged_branches: false,
-                    reaper: None,
-                })
-                .unwrap();
-            let candidate = cleanup.candidates.iter().any(|c| c.record.id == handle);
-            assert_eq!(candidate, reclaimable, "{:#?}", cleanup.skipped);
-            assert!(!cleanup.skipped.iter().any(|s| s.record.id == handle));
-            assert_eq!(
-                record.cleanup_policy == homeboy_core::worktree::CleanupPolicy::PreserveOnFailure,
-                !reclaimable
-            );
-            assert!(target.is_dir());
+            if removed {
+                let operator_checkout = home.path().join("operator-checkout");
+                git(
+                    &primary,
+                    &[
+                        "worktree",
+                        "add",
+                        operator_checkout.to_str().unwrap(),
+                        &record.branch,
+                    ],
+                );
+                assert_eq!(record.state, worktree::TaskWorktreeState::Removed);
+                assert!(!target.exists());
+            } else {
+                assert!(target.is_dir());
+                assert_eq!(
+                    record.cleanup_policy == worktree::CleanupPolicy::PreserveOnFailure,
+                    !gate_green
+                );
+            }
         });
     }
 }
@@ -4561,9 +4595,7 @@ fn cook_baseline_admission_reuses_completed_observation_across_cooks() {
         // Make taking an admission lock impossible. The second Cook must hit
         // the complete admission record, not just reuse individual gate results
         // after preparing a base checkout.
-        let lock_root = homeboy_core::artifacts::root()
-            .unwrap()
-            .join("cook-baseline-locks");
+        let lock_root = super::super::cook_baseline::baseline_lock_root(&store).unwrap();
         std::fs::remove_dir_all(&lock_root).unwrap();
         std::fs::write(&lock_root, []).unwrap();
         let second =
@@ -4617,17 +4649,17 @@ fn candidate_failure_resolves_from_the_admission_baseline_without_retry_or_repla
         assert_eq!(admission[0]["status"], "baseline_red");
         assert_eq!(runs(), 1);
 
-        let repro = fixture.options.gates.repro.clone();
+        let declared = fixture.options.gates.clone();
         let explains = {
             let database = store.database_path().to_path_buf();
-            let (base, repro) = (base.clone(), repro.clone());
+            let (base, declared) = (base.clone(), declared.clone());
             Box::new(move |gate: &crate::agent_task_gate::AgentTaskGateReport| {
                 let store =
                     homeboy_core::observation::store::ObservationStore::open_initialized_at(
                         &database,
                     )
                     .unwrap();
-                super::super::recorded_base_explains_failure(&store, gate, &base, &repro)
+                super::super::recorded_base_explains_failure(&store, gate, &base, &declared)
             })
         };
         let gate = crate::agent_task_gate::with_recorded_base_failure(explains, || {
@@ -4655,7 +4687,7 @@ fn candidate_failure_resolves_from_the_admission_baseline_without_retry_or_repla
             &store,
             &mut gates,
             1,
-            &repro,
+            &declared,
             &fixture.source,
             &base,
             std::time::Duration::from_secs(30),
@@ -4680,136 +4712,6 @@ fn candidate_failure_resolves_from_the_admission_baseline_without_retry_or_repla
             .as_deref()
             .unwrap()
             .contains("reused recorded baseline"));
-    });
-}
-
-/// The base gate observation runs beside the provider attempt, not before it
-/// (#19801): starting it returns while the base gate is still running, and a
-/// failed candidate gate waits for that observation and is attributed to the
-/// red base it recorded, with no second base replay.
-#[test]
-fn concurrent_base_observation_does_not_block_dispatch_and_attributes_red_base() {
-    homeboy_core::test_support::with_isolated_home(|_| {
-        let mut fixture = CandidateAdoptionFixture::new("baseline-concurrent", 1, 0, true, None);
-        let scratch = fixture.source.parent().unwrap().to_path_buf();
-        let counter = scratch.join("baseline-counter");
-        let release = scratch.join("baseline-release");
-        fixture.options.workspace.source_worktree_path = Some(fixture.source.clone());
-        fixture.options.gates.hydrate_dependencies = false;
-        fixture.options.gates.gate_environment.hydrate_dependencies = false;
-        let command = format!(
-            "echo run >> '{}'; while [ ! -f '{}' ]; do sleep 0.05; done; printf 'test A ... FAILED\\n'; exit 1",
-            counter.display(),
-            release.display()
-        );
-        fixture.options.gates.verify = vec![command.clone()];
-        let base = homeboy_test_support::git::output(&fixture.source, &["rev-parse", "HEAD"]);
-        let database = scratch.join("baseline.sqlite");
-        let store =
-            homeboy_core::observation::store::ObservationStore::open_initialized_at(&database)
-                .unwrap();
-        let runs = || {
-            std::fs::read_to_string(&counter)
-                .map(|runs| runs.lines().count())
-                .unwrap_or(0)
-        };
-
-        // The candidate's own gate run fails.
-        std::fs::write(&release, "").unwrap();
-        let gate = crate::agent_task_gate::run_gate_command_with_supervision(
-            &fixture.source,
-            1,
-            &command,
-            crate::agent_task_gate::AgentTaskGateVisibility::Visible,
-            crate::agent_task_gate::AgentTaskGateRevealPolicy::FullEvidence,
-            None,
-            None,
-            &fixture.options.gates.gate_environment,
-            &[],
-        )
-        .unwrap();
-        assert_eq!(
-            gate.status,
-            crate::agent_task_gate::AgentTaskGateStatus::Failed
-        );
-        std::fs::remove_file(&release).unwrap();
-        let candidate_runs = runs();
-
-        let (sender, admitted) = std::sync::mpsc::channel();
-        let observation = {
-            let (options, base, database) =
-                (fixture.options.clone(), base.clone(), database.clone());
-            super::super::cook_baseline::observe_base_gates_concurrently(&base.clone(), move || {
-                let store =
-                    homeboy_core::observation::store::ObservationStore::open_initialized_at(
-                        &database,
-                    )
-                    .unwrap();
-                let _ = sender.send(super::super::cook_baseline::admit_base_gates(
-                    &options, &store, &base,
-                ));
-            })
-            .unwrap()
-        };
-        // Starting the observation returned while its base gate is running,
-        // so provider dispatch is not waiting on it.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-        while runs() == candidate_runs && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        assert_eq!(runs(), candidate_runs + 1, "the base gate started");
-        assert!(
-            matches!(
-                admitted.try_recv(),
-                Err(std::sync::mpsc::TryRecvError::Empty)
-            ),
-            "the base gate has not reported a result while held"
-        );
-
-        let releaser = {
-            let release = release.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(300));
-                std::fs::write(release, "").unwrap();
-            })
-        };
-        let mut gates = vec![gate];
-        super::super::compare_gate_failures(
-            &store,
-            &mut gates,
-            1,
-            &fixture.options.gates.repro,
-            &fixture.source,
-            &base,
-            std::time::Duration::from_secs(30),
-            None,
-            |_, _| Ok(()),
-        )
-        .unwrap();
-        releaser.join().unwrap();
-        // Comparison needs the recorded facts, not the worker thread's exit.
-        drop(observation);
-        assert_eq!(
-            runs(),
-            candidate_runs + 1,
-            "the comparison waited for the concurrent base run instead of replaying it"
-        );
-        assert_eq!(
-            gates[0].status,
-            crate::agent_task_gate::AgentTaskGateStatus::AcceptedInheritedFailure,
-            "{:#?}",
-            gates[0]
-        );
-        assert!(gates[0]
-            .baseline_comparison
-            .as_ref()
-            .unwrap()
-            .diagnostic
-            .as_deref()
-            .unwrap()
-            .contains("reused recorded baseline"));
-        let admission = admitted.try_recv().unwrap().unwrap();
-        assert_eq!(admission[0]["status"], "baseline_red");
     });
 }
 
@@ -5586,14 +5488,9 @@ fn lab_preacceptance_failure_falls_back_before_ensuring_one_worktree() {
             );
             let recipe = super::super::load_recipe(cook_id).expect("durable recipe");
             assert_eq!(recipe.attempts.len(), 1, "no transport retry");
-            let worktrees = homeboy_core::worktree::list()
-                .expect("managed worktrees")
-                .worktrees;
-            assert_eq!(worktrees.len(), usize::from(falls_back));
-            if falls_back {
-                let provisioned = homeboy_core::worktree::resolve_if_present(handle)
-                    .unwrap()
-                    .unwrap();
+            let provisioned = homeboy_core::worktree::resolve_if_present(handle).unwrap();
+            assert_eq!(provisioned.is_some(), falls_back);
+            if let Some(provisioned) = provisioned {
                 let plan = agent_task_lifecycle::load_controller_plan(&run_id).unwrap();
                 assert_eq!(
                     plan.tasks[0].workspace.root.as_deref(),
@@ -11159,6 +11056,9 @@ mod self_review;
 #[path = "cook_tests/verify_ci.rs"]
 mod verify_ci;
 
+#[path = "cook_tests/lazy_baseline.rs"]
+mod lazy_baseline;
+
 /// Run operator gates on the applied candidate through the regate gate path,
 /// placed where a regate of the recorded Cook places them.
 fn regate_with_gates(
@@ -13072,8 +12972,9 @@ fn supervision_stopped_gate_is_regated_once_and_ends_as_unavailable_verification
             crate::agent_task_gate::AgentTaskGateTermination::NoProgress
         );
         // The Cook re-gates the unavailable candidate a bounded number of
-        // times, one gate run per promotion (#19693); plus the single
-        // base-checkout observation before provider dispatch (#18557).
+        // times, one gate run per promotion (#19693). Base gates run lazily
+        // (#20058): an unavailable candidate gate is not a failure to
+        // classify, so the base checkout never runs it.
         let ledger = std::fs::read_to_string(&ledger).unwrap();
         let mut runs = std::collections::BTreeMap::<&str, usize>::new();
         for dir in ledger.lines() {
@@ -13082,7 +12983,7 @@ fn supervision_stopped_gate_is_regated_once_and_ends_as_unavailable_verification
         let mut counts: Vec<_> = runs.values().copied().collect();
         counts.sort_unstable();
         let candidate_runs = 1 + super::GATE_UNAVAILABLE_REGATES as usize;
-        assert_eq!(counts, [1, candidate_runs], "{ledger}");
+        assert_eq!(counts, [candidate_runs], "{ledger}");
         let reason = result.value.stop_reason.as_deref().unwrap_or_default();
         assert!(reason.contains("gate infrastructure timeout"), "{reason}");
         assert!(reason.contains("homeboy agent-task recover"), "{reason}");
@@ -15875,6 +15776,40 @@ fn promotion_setup_retry_policy() {
     }
 }
 
+#[test]
+fn deterministic_lab_dependency_failure_does_not_regate() {
+    let context = homeboy_core::test_support::HermeticTestContext::new();
+    let store = AgentTaskLifecycleStore::new(context.path_roots());
+    let options = compile_options("deterministic-lab-setup");
+    let calls = std::cell::Cell::new(0);
+    let mut effects = CookSideEffects::for_test(
+        |_, _, run_id| {
+            calls.set(calls.get() + 1);
+            let mut report = promotion(run_id);
+            report.status = AgentTaskPromotionStatus::Gate(GateVerdict::GateEnvironmentUnavailable);
+            let gate = &mut report.deterministic_gates[0];
+            gate.status = crate::agent_task_gate::AgentTaskGateStatus::Unavailable;
+            gate.lab_receipt = Some(serde_json::json!({
+                "error_code": "dependency_step_failed",
+                "stage": "dependency_setup",
+                "retryable": false,
+            }));
+            Ok(report)
+        },
+        |_, _, _, _| Ok(Value::Null),
+    );
+    let report = super::promote_with_gate_setup_retries(
+        &mut effects,
+        &store,
+        &options,
+        "deterministic-lab-setup-run",
+        |_, _, _, _| panic!("deterministic install must not back off"),
+    )
+    .unwrap();
+    assert_eq!(calls.get(), 1);
+    assert!(report.status.gate_deferred());
+}
+
 /// A cancel that lands while a promotion's gates run ends the promotion: the
 /// gate it stopped does not re-gate the cancelled mission. A regate started on
 /// an already-cancelled mission still runs its declared re-gates.
@@ -16915,10 +16850,10 @@ fn exhausted_gate_failure_publishes_incomplete_draft_but_still_fails() {
             );
             git(path, &["commit", "--allow-empty", "-m", "base"]);
             let base_sha = git(path, &["rev-parse", "HEAD"]);
+            git(path, &["push", "origin", "HEAD:main"]);
             std::fs::write(path.join("candidate.txt"), "partial progress\n").unwrap();
             git(path, &["add", "."]);
             git(path, &["commit", "-m", "candidate"]);
-            git(path, &["push", "origin", "HEAD:main"]);
             git(
                 path,
                 &[

@@ -4,7 +4,7 @@ use super::{args::CookFeedbackArgs, CmdResult};
 mod observations;
 use clap::Args;
 use homeboy::core::{Error, Result};
-use observations::{main_check_passed, observation_failures};
+use observations::{base_check_passed, observation_failures};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -329,7 +329,7 @@ fn advance(child: &mut Child, args: &ShipArgs) -> Result<()> {
         "view",
         &child.url,
         "--json",
-        "state,isDraft,headRefName,headRefOid,baseRefOid,mergeStateStatus,statusCheckRollup",
+        "state,isDraft,headRefName,headRefOid,baseRefName,baseRefOid,mergeStateStatus,statusCheckRollup",
     ])?;
     if pr["state"] == "MERGED" {
         child.record("merged", json!({}))?;
@@ -424,10 +424,10 @@ fn advance(child: &mut Child, args: &ShipArgs) -> Result<()> {
     let changed = changed_paths.lines().collect::<BTreeSet<_>>();
     let endpoint = format!("repos/{}/commits/{sha}/check-runs?per_page=100", child.repo);
     let runs = gh_json(&["api", &endpoint])?;
-    let main = gh_json(&[
-        "api",
-        &format!("repos/{}/commits/main/check-runs?per_page=100", child.repo),
-    ])?;
+    let base_branch = pr["baseRefName"]
+        .as_str()
+        .ok_or_else(|| Error::internal_unexpected("PR has no base branch"))?;
+    let base = gh_json(&["api", &base_check_runs_endpoint(&child.repo, base_branch)])?;
     let mut failures = Vec::new();
     for check in checks.iter().filter(|c| !green(c)) {
         let run = runs["check_runs"]
@@ -446,12 +446,14 @@ fn advance(child: &mut Child, args: &ShipArgs) -> Result<()> {
                 ),
             );
         };
-        if !main_check_passed(&main, check_name(check)) {
+        if !base_check_passed(&base, check_name(check)) {
             return repair(
                 child,
                 args,
                 sha,
-                "Failed check has no successful main baseline; repair this same PR.",
+                &format!(
+                    "Failed check has no successful baseline on {base_branch}; repair this same PR."
+                ),
             );
         }
         let run_id = run["details_url"]
@@ -627,9 +629,22 @@ fn pending(c: &Value) -> bool {
         c["state"] == "PENDING" || c["state"] == "EXPECTED"
     }
 }
+/// Baseline check runs come from the PR's own base branch, never a fixed name.
+fn base_check_runs_endpoint(repo: &str, base_branch: &str) -> String {
+    format!("repos/{repo}/commits/{base_branch}/check-runs?per_page=100")
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn baseline_reads_the_pr_base_branch() {
+        for (base, expected) in [
+            ("main", "repos/o/r/commits/main/check-runs?per_page=100"),
+            ("trunk", "repos/o/r/commits/trunk/check-runs?per_page=100"),
+        ] {
+            assert_eq!(base_check_runs_endpoint("o/r", base), expected);
+        }
+    }
     #[test]
     fn input_errors_are_validation_errors() {
         for inputs in [

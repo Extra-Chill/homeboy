@@ -1970,6 +1970,7 @@ mod tests {
                     stale_daemon: None,
                     daemon_previous_version: None,
                     daemon_new_version: None,
+                    readopted_jobs: 0,
                     service_binaries: Vec::new(),
                     path_binaries: Vec::new(),
                     exit_code: 1,

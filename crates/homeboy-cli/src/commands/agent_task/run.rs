@@ -60,7 +60,7 @@ pub(super) fn apply_component_default_verify_gates(
     }
     let component_cwd = component_gate_cwd(component)?;
     for gate in component_default_gates(&component.default_verify_gates, &component_cwd) {
-        args.gates.push_controller_verify(gate);
+        args.gates.push_controller_verify(gate, "component-default");
     }
     homeboy::agents::agent_task_service::validate_reviewer_visible_gates(&args.gates.verify, None)
 }
@@ -223,7 +223,15 @@ pub(super) fn apply_component_test_gate_for_siblings(
     }
     // Promotion binds this token to the harvested candidate's recorded base SHA.
     let gate = changed_component_test_gate(&uncovered, "__HOMEBOY_COOK_BASE_SHA__")?;
-    args.gates.push_controller_verify(gate);
+    let source = if uncovered.iter().all(|component| {
+        component.default_verify_gates.is_empty()
+            && !component.has_script(homeboy_extension_contract::ExtensionCapability::Test)
+    }) {
+        "extension-inferred"
+    } else {
+        "homeboy-injected"
+    };
+    args.gates.push_controller_verify(gate, source);
     Ok(())
 }
 

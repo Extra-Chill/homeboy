@@ -358,10 +358,17 @@ impl AgentTaskPrFinalizationBackend for RealAgentTaskPrFinalizationBackend {
                 String::from_utf8_lossy(&output.stderr).trim()
             )));
         }
-        Ok(String::from_utf8_lossy(&output.stdout)
+        let sha = String::from_utf8_lossy(&output.stdout)
             .split_whitespace()
             .next()
-            .map(str::to_string))
+            .filter(|sha| is_git_object_id(sha))
+            .map(str::to_string)
+            .ok_or_else(|| {
+                Error::git_command_failed(format!(
+                    "origin has no observable target branch `{base}`"
+                ))
+            })?;
+        Ok(Some(sha))
     }
 
     fn publication_base_behind_by(
@@ -422,6 +429,24 @@ impl AgentTaskPrFinalizationBackend for RealAgentTaskPrFinalizationBackend {
         .trim()
         .parse()
         .ok()
+    }
+
+    fn reverify_on_publication_base(
+        &mut self,
+        options: &super::AgentTaskPrFinalizationOptions,
+        promotion: &crate::agent_task_promotion::AgentTaskPromotionReport,
+        live_base: &str,
+        original_commit: &str,
+        lifecycle_store: &crate::agent_task_lifecycle::AgentTaskLifecycleStore,
+    ) -> Result<super::AgentTaskReverifiedPublication> {
+        self.resolve_verified_base(&options.path, live_base)?;
+        super::reverification::reverify(
+            options,
+            promotion,
+            live_base,
+            original_commit,
+            lifecycle_store,
+        )
     }
 
     fn validate_publication_identity(
@@ -1491,6 +1516,104 @@ mod remote_base_tests {
             .execute(&["show-ref", "--verify", "refs/heads/feature"])
             .status
             .success());
+    }
+
+    #[test]
+    fn cook_reverifies_a_moved_target_before_pushing() {
+        use super::super::tests::{
+            options, successful_gate_proof, successful_lifecycle, MockBackend,
+        };
+
+        let (repo, origin) = publication_repo();
+        let root = repo.path();
+        let read = |args: &[&str]| homeboy_test_support::git::output(root, args);
+        let base = read(&["rev-parse", "HEAD^"]);
+        let candidate = crate::agent_task::AgentTaskCandidate {
+            base_sha: base.clone(),
+            candidate_sha: read(&["rev-parse", "HEAD"]),
+            tree_sha: read(&["rev-parse", "HEAD^{tree}"]),
+        };
+        let gate = "test -f old.txt && test -f feature.txt";
+        assert!(root.join("old.txt").is_file() && root.join("feature.txt").is_file());
+        git(root, &["checkout", "main"]);
+        git(root, &["rm", "old.txt"]);
+        git(
+            root,
+            &["commit", "-m", "trunk removes candidate dependency"],
+        );
+        git(root, &["push", "origin", "main"]);
+        git(root, &["checkout", "feature"]);
+
+        let mut options = options();
+        options.path = root.display().to_string();
+        options.head = Some("feature".into());
+        options.manual_finalization = false;
+        options.verified_base_sha = Some(base.clone());
+        options.candidate = Some(candidate.clone());
+        options.changed_files = vec!["feature.txt".into()];
+        let mut proof = successful_gate_proof();
+        proof.promotion.target.path = Some(options.path.clone());
+        proof.promotion.candidate = Some(candidate);
+        proof
+            .promotion
+            .changed_files
+            .clone_from(&options.changed_files);
+        proof.promotion.provenance["resume_contract"] = serde_json::json!({"gates": {
+            "verify": [gate], "hydrate_dependencies": false,
+        }});
+        let context = homeboy_core::test_support::HermeticTestContext::new();
+        let store = crate::agent_task_lifecycle::AgentTaskLifecycleStore::new(context.path_roots());
+        let mut backend = MockBackend::default();
+        backend.real_git = true;
+        backend.lifecycle = Some(successful_lifecycle("openai/gpt-5.6-terra"));
+        backend.gate_proof = Some(proof);
+
+        let error = super::super::finalize_pr_with_backend(options.clone(), &mut backend, &store)
+            .expect_err("a check that fails on the merged candidate must block publication");
+        assert!(error.message.contains("red gates"), "{error}");
+        assert!(!backend.created);
+        assert!(!homeboy_test_support::git::GitFixture::new(origin.path())
+            .execute(&["show-ref", "--verify", "refs/heads/feature"])
+            .status
+            .success());
+        assert!(
+            root.join("old.txt").exists(),
+            "verification leaves the destination alone"
+        );
+
+        git(root, &["checkout", "main"]);
+        std::fs::write(root.join("old.txt"), "trunk restored dependency").unwrap();
+        git(root, &["add", "old.txt"]);
+        git(root, &["commit", "-m", "trunk restores dependency"]);
+        git(root, &["push", "origin", "main"]);
+        git(root, &["checkout", "feature"]);
+        let tip = read(&["rev-parse", "main"]);
+        let report = super::super::finalize_pr_with_backend(options, &mut backend, &store)
+            .expect("the merged candidate passes on the new tip");
+        assert_eq!(
+            report
+                .review_dossier
+                .verified_base
+                .as_ref()
+                .unwrap()
+                .reverified,
+            Some(true)
+        );
+        let target = report.publication_intent.target;
+        assert_eq!(target.verified_base_sha.as_deref(), Some(base.as_str()));
+        assert_eq!(target.publication_base_sha.as_deref(), Some(tip.as_str()));
+        assert_eq!(target.publication_base_reverified, Some(true));
+        assert_eq!(report.changed_files, ["feature.txt"]);
+        let published = homeboy_test_support::git::output(origin.path(), &["rev-parse", "feature"]);
+        assert_eq!(
+            report.publication_proof.publication_sha.as_deref(),
+            Some(published.as_str())
+        );
+        assert_eq!(read(&["rev-parse", &format!("{published}^1")]), tip);
+        assert_eq!(
+            read(&["show", &format!("{published}:old.txt")]),
+            "trunk restored dependency"
+        );
     }
 
     #[test]

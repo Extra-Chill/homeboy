@@ -1918,12 +1918,12 @@ exit 2
 #[test]
 fn bench_gate_report_carries_compare_evidence_and_is_not_base_explainable() {
     let temp = tempfile::tempdir().expect("tempdir");
-    let evidence = homeboy_core::bench_compare::BenchCompareGateEvidence {
-        schema: homeboy_core::bench_compare::GATE_EVIDENCE_SCHEMA.to_string(),
+    let evidence = homeboy_core::extension::workload::corpus::BenchCompareGateEvidence {
+        schema: homeboy_core::extension::workload::corpus::GATE_EVIDENCE_SCHEMA.to_string(),
         compare_id: "bench-compare-1".to_string(),
         passed: false,
-        fail_on: homeboy_core::bench_compare::BenchCompareFailOn::NewBlockers,
-        summary: homeboy_core::bench_compare::BenchCompareSummary {
+        fail_on: homeboy_core::extension::workload::corpus::BenchCompareFailOn::NewBlockers,
+        summary: homeboy_core::extension::workload::corpus::BenchCompareSummary {
             routes: 1,
             regressed: 1,
             new_blockers: 1,
@@ -1937,7 +1937,7 @@ fn bench_gate_report_carries_compare_evidence_and_is_not_base_explainable() {
         format!("{}\n", evidence.marker_line()),
     )
     .expect("evidence");
-    let command = "homeboy() { cat evidence.txt >&2; return 1; }; homeboy bench compare --cook-gate --base base --head WORKTREE --path .";
+    let command = "homeboy() { cat evidence.txt >&2; return 1; }; homeboy workload compare --kind bench --cook-gate --base base --head WORKTREE --path .";
 
     let report = run_gate_command(temp.path(), 1, command).expect("gate report");
 

@@ -1,7 +1,7 @@
 //! Shared rig trace-spec data types.
 //!
-//! Pure-data trace-dependency and public-preview spec types, read by the
-//! extension trace subsystem and by homeboy-rig's spec parser.
+//! Pure-data trace-dependency and public-preview spec types, read by
+//! homeboy-rig's spec parser.
 //!
 //! These lived in a `homeboy-rig-contract` crate whose entire public surface was
 //! these five `Trace*` types — a name that described the file they are read from
@@ -9,7 +9,7 @@
 //! (`ComponentSnapshot`, `RigStateSnapshot`) lives in
 //! `homeboy-lifecycle-contract::rig_snapshot`, so the rig-contract name was
 //! doubly misleading. They now sit beside the other trace contracts
-//! (`trace_config`, `trace_parsing`, `trace_preview`, `trace_results`).
+//! (`trace_config`, `trace_parsing`).
 
 use serde::{Deserialize, Serialize};
 

@@ -355,6 +355,12 @@ fn resume_promoted_patch_internal(
         gates.status,
         options.source_run_id.as_deref(),
     );
+    let mut resume_contract = previous
+        .pointer("/provenance/resume_contract")
+        .cloned()
+        .unwrap_or_default();
+    resume_contract["gates"] = serde_json::to_value(&options.gates)
+        .map_err(|error| Error::internal_json(error.to_string(), None))?;
     let report = AgentTaskPromotionReport {
         candidate_ref: None,
         schema: AGENT_TASK_PROMOTION_REPORT_SCHEMA.to_string(),
@@ -380,7 +386,7 @@ fn resume_promoted_patch_internal(
             "candidate": candidate,
             "resumed_post_apply_promotion": true,
             "destination_head_alignment": previous.pointer("/provenance/destination_head_alignment"),
-            "resume_contract": previous.pointer("/provenance/resume_contract"),
+            "resume_contract": resume_contract,
         }),
         operator_notification,
     };
@@ -405,7 +411,7 @@ fn compare_operator_gate_failures(
     crate::agent_task_service::compare_gate_failures_to_verified_base(
         store,
         report,
-        &options.gates.repro,
+        &options.gates,
         &root,
         &base_sha,
         options.gates.gate_timeout(),
@@ -1089,6 +1095,7 @@ fn promote_candidate(
             "safety_baseline": {"head": commit.base_sha, "tree": base_tree},
             "destination_head_alignment": destination_head_alignment,
             "destination_residue": destination_residue,
+            "resume_contract": post_apply.as_ref().and_then(|report| report.provenance.get("resume_contract")),
             "worktree_path": applied_worktree_path,
             "dependencies_materialized": gates.dependencies_materialized,
             "candidate_checkout_setup": gates.candidate_setup,
@@ -1550,6 +1557,86 @@ if [ \"$1\" = ls-remote ] && [ $(wc -c < {failures} 2>/dev/null || echo 0) -lt 3
         );
     }
 
+    /// #20063: Cooks finishing together on one repository coalesce their base
+    /// fetch, and a waiter queued behind a live sibling's authority keeps a
+    /// full fetch budget instead of the remainder of a shared deadline.
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_declared_base_fetches_coalesce_behind_a_live_sibling() {
+        let (origin, repo, real_git) = origin_with_clone_and_real_git();
+        let fixture_dir = tempfile::tempdir().expect("fixture directory");
+        let fetches = fixture_dir.path().join("fetches");
+        let git_bin = write_git_fixture(
+            fixture_dir.path(),
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = fetch ]; then printf x >> {fetches}; sleep 0.2; fi\nexec {real_git} \"$@\"\n",
+                fetches = fetches.display(),
+                real_git = real_git.trim(),
+            ),
+        );
+        let git_bin = git_bin.to_str().expect("utf8 fixture path").to_string();
+        let timeout = Duration::from_secs(2);
+
+        // A live sibling holds remote-tracking authority longer than one
+        // fetch deadline, then releases it.
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let sibling_repo = repo.path().to_path_buf();
+        let sibling = std::thread::spawn(move || {
+            homeboy_core::git::with_remote_tracking_authority_until(
+                &sibling_repo,
+                "sibling Cook fetch",
+                Instant::now() + Duration::from_secs(30),
+                |_| {
+                    held_tx.send(()).expect("held");
+                    std::thread::sleep(timeout + Duration::from_millis(500));
+                    Ok(())
+                },
+            )
+        });
+        held_rx.recv().expect("sibling holds authority");
+
+        let waiters = (0..4)
+            .map(|_| {
+                let repo = repo.path().to_path_buf();
+                let git_bin = git_bin.clone();
+                std::thread::spawn(move || {
+                    capture_declared_base_with_git_and_timeout(
+                        &repo,
+                        Some("main"),
+                        &git_bin,
+                        &[],
+                        timeout,
+                    )
+                })
+            })
+            .collect::<Vec<_>>();
+        let tip = homeboy_test_support::git::output(origin.path(), &["rev-parse", "HEAD"]);
+        for waiter in waiters {
+            let base = waiter
+                .join()
+                .expect("waiter thread")
+                .expect("waiter succeeds once the live sibling releases")
+                .expect("declared base");
+            assert_eq!(base.sha, tip);
+        }
+        sibling
+            .join()
+            .expect("sibling thread")
+            .expect("sibling authority");
+        assert_eq!(
+            std::fs::read_to_string(&fetches).unwrap(),
+            "x",
+            "concurrent fetches of one verified base must coalesce into one"
+        );
+        assert_eq!(
+            homeboy_test_support::git::output(
+                repo.path(),
+                &["rev-parse", "refs/remotes/origin/main"]
+            ),
+            tip
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn declared_base_timeout_surfaces_subphase_stderr_and_budget() {
@@ -1997,6 +2084,7 @@ fn promote_committed_changes(
             "commits": committed_patch.commits,
             "historical_task_base": committed_patch.historical_task_base,
             "adoption_merge": adoption_merge,
+            "resume_contract": post_apply.as_ref().and_then(|report| report.provenance.get("resume_contract")),
             "candidate": candidate,
             "destination_baseline": candidate,
             "gate_feedback_baseline": gate_feedback_baseline,
@@ -2074,20 +2162,69 @@ pub(super) fn retain_committed_changes_artifact(
 fn recorded_base_failure(
     observation_store: &homeboy_core::observation::ObservationStore,
     base_sha: &str,
-    repro: &[String],
+    declared: &crate::agent_task_gate::VerifyGateOptions,
 ) -> crate::agent_task_gate::RecordedBaseFailure {
     let database = observation_store.database_path().to_path_buf();
     let base_sha = base_sha.to_string();
-    let repro = repro.to_vec();
+    let declared = declared.clone();
     Box::new(move |gate| {
         homeboy_core::observation::ObservationStore::open_initialized_at(&database).is_ok_and(
             |store| {
                 crate::agent_task_service::recorded_base_explains_failure(
-                    &store, gate, &base_sha, &repro,
+                    &store, gate, &base_sha, &declared,
                 )
             },
         )
     })
+}
+
+/// Run the recorded gate contract on a materialized publication commit.
+pub(crate) fn verify_publication_candidate(
+    promotion: &AgentTaskPromotionReport,
+    path: &Path,
+    candidate: &crate::agent_task::AgentTaskCandidate,
+    store: &homeboy_core::observation::ObservationStore,
+) -> Result<AgentTaskPromotionReport> {
+    let gates = promotion
+        .provenance
+        .pointer("/resume_contract/gates")
+        .cloned()
+        .ok_or_else(|| {
+            Error::invalid_argument(
+                "publication_base",
+                "promotion has no replayable gate contract",
+            )
+        })?;
+    let options = AgentTaskPromotionRequest {
+        source: String::new(),
+        source_run_id: promotion.source.run_id.clone(),
+        source_path: None,
+        source_worktree_path: None,
+        to_worktree: promotion.to_worktree.clone(),
+        base_ref: None,
+        task_base_sha: None,
+        candidate_ref: None,
+        task_id: None,
+        artifact_id: None,
+        dry_run: false,
+        gates: serde_json::from_value(gates)
+            .map_err(|error| Error::internal_json(error.to_string(), None))?,
+        provider_invocation: None,
+        repository_integrity_evidence: promotion.repository_integrity_evidence.clone(),
+    };
+    let gates = with_gate_supervision(options.gates.declared_supervision(), || {
+        crate::agent_task_gate::verdict::without_reuse(|| {
+            run_promotion_gates(&options, path, None, Some(candidate), None, store)
+        })
+    })?;
+    let mut report = promotion.clone();
+    report.candidate = Some(candidate.clone());
+    report.deterministic_gates = gates.deterministic_gates;
+    report.gate_results = gates.gate_results;
+    report.status = gates.status;
+    report.provenance["candidate_checkout"] = serde_json::to_value(gates.candidate_checkout)
+        .map_err(|error| Error::internal_json(error.to_string(), None))?;
+    Ok(report)
 }
 
 fn run_promotion_gates(
@@ -2126,7 +2263,7 @@ fn run_promotion_gates(
         };
         let result = match comparison_base_sha {
             Some(base_sha) => crate::agent_task_gate::with_recorded_base_failure(
-                recorded_base_failure(observation_store, base_sha, &options.gates.repro),
+                recorded_base_failure(observation_store, base_sha, &options.gates),
                 run_inner,
             ),
             None => run_inner(),
@@ -2607,7 +2744,7 @@ fn run_promotion_gates_inner(
             // A cancelled gate says nothing about the candidate; never replay it
             // on base, and let it block the round as before.
             if gate.termination != crate::agent_task_gate::AgentTaskGateTermination::Cancelled
-                && crate::agent_task_service::awaits_base_comparison(gate, &options.gates.repro)
+                && crate::agent_task_service::awaits_base_comparison(gate, &options.gates)
             {
                 // As with post-round replay, probe the candidate without gate-written
                 // changes. Do not carry writes from the failed gate or its probes
@@ -2625,7 +2762,7 @@ fn run_promotion_gates_inner(
                             observation_store,
                             std::slice::from_mut(gate),
                             index,
-                            &options.gates.repro,
+                            &options.gates,
                             worktree_path,
                             base_sha,
                             options.gates.gate_timeout(),
@@ -3730,6 +3867,13 @@ pub(crate) fn gate_setup_outcome_failure(
     // 'pnpm'"), which reads like a missing Homeboy component rather than a
     // missing tool or failed install (#15338). Say what actually happened.
     error.message = format!("{}: {}", error.message, gate_setup_outcome_summary(outcome));
+    if classification == "lab_gate_setup" {
+        error.retryable = Some(outcome.stopped_by_watchdog());
+        if error.retryable == Some(false) {
+            error.details["cause"]["retry_action"] =
+                serde_json::json!(GATE_SETUP_FIX_CONFIGURATION);
+        }
+    }
     error
 }
 
@@ -4494,12 +4638,22 @@ fn fetch_declared_base_sha(
     // Materializing a verified remote tip must also advance its tracking ref.
     // Otherwise a later Cook transport retry can pin an older tracking commit
     // and mistake this already-converged base for unique destination work.
-    let refspec = format!("+{sha}:refs/remotes/origin/{base_ref}");
+    //
+    // Sibling Cooks finishing together all fetch the same verified tip. The
+    // authority wait has its own budget, sized for a sibling's full fetch with
+    // its in-place retries, so queueing never shrinks this fetch's deadline.
+    // Whoever holds the authority first fetches; each waiter then finds the
+    // tracking ref already at the verified tip and reuses that result.
+    let tracking_ref = format!("refs/remotes/origin/{base_ref}");
+    let refspec = format!("+{sha}:{tracking_ref}");
     let fetch = homeboy_core::git::with_remote_tracking_authority_until(
         worktree_path,
         "fetch declared promotion base",
-        Instant::now() + timeout,
-        |remaining| {
+        Instant::now() + declared_base_authority_wait(timeout),
+        |_| {
+            if tracking_ref_at(worktree_path, git, environment, &tracking_ref, sha) {
+                return Ok(None);
+            }
             run_declared_base_git(
                 worktree_path,
                 git,
@@ -4513,10 +4667,14 @@ fn fetch_declared_base_sha(
                 environment,
                 base_ref,
                 "fetch",
-                remaining,
+                timeout,
             )
+            .map(Some)
         },
     )?;
+    let Some(fetch) = fetch else {
+        return Ok(());
+    };
     if !fetch.status.success() {
         return Err(declared_base_git_failure(
             worktree_path,
@@ -4529,6 +4687,40 @@ fn fetch_declared_base_sha(
         ));
     }
     Ok(())
+}
+
+/// How long a base fetch waits for remote-tracking authority held by a live
+/// sibling: one sibling fetch including its in-place transport retries
+/// (`run_declared_base_git` retries within three deadlines, each attempt
+/// bounded by one more).
+fn declared_base_authority_wait(timeout: Duration) -> Duration {
+    timeout * 4
+}
+
+/// Whether the remote-tracking ref already names the verified commit and that
+/// commit is present locally, so a fetch would change nothing.
+fn tracking_ref_at(
+    worktree_path: &Path,
+    git: &str,
+    environment: &[(String, String)],
+    tracking_ref: &str,
+    sha: &str,
+) -> bool {
+    Command::new(git)
+        .args([
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{tracking_ref}^{{commit}}"),
+        ])
+        .current_dir(worktree_path)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .envs(environment.iter().map(|(key, value)| (key, value)))
+        .output()
+        .is_ok_and(|output| {
+            output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == sha
+        })
 }
 
 fn transport_environment(worktree_path: &Path) -> Vec<(String, String)> {
@@ -5176,6 +5368,7 @@ mod gate_setup_message_tests {
             download_cache: Default::default(),
             download_auth: Default::default(),
             install_attempts: 1,
+            output_cache: None,
             termination,
             status: DependencyHydrationStatus::Failed,
             exit_code,

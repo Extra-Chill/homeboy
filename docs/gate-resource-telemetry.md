@@ -23,7 +23,7 @@ to contribute to `homeboy runs hotspots --kind agent-task`. Historical gates
 without CPU measurements are omitted rather than counted as zero; growth has a
 separate sample count because gates need not acquire a Cargo target.
 
-## Example and #18339 comparison
+## Example and cohort comparison
 
 Illustrative output (synthetic values, not a measured performance claim):
 

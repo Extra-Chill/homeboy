@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Rust bench runner for `homeboy bench`.
+# Rust bench runner for `homeboy workload run --kind bench`.
 #
 # Discovers bench binaries declared in the component's Cargo.toml
 # (`[[bin]]` entries with `name = "bench-*"` or `src/bin/bench-*.rs`
@@ -557,7 +557,7 @@ run_profile_scenario() {
             fi
             _backup_file="${SCENARIOS_JSON_TMPDIR}/${_scenario_id}.backup"
             cp "$_changed_abs" "$_backup_file"
-            printf '\n// homeboy bench changed-file profile touch\n' >> "$_changed_abs"
+            printf '\n// homeboy workload run --kind bench changed-file profile touch\n' >> "$_changed_abs"
             set +e
             PROJECT_PATH="$PROJECT_PATH" run_profile_command "$_scenario_id" "$_scenario_file" \
                 "{\"cache_mode\":\"warm\",\"change_mode\":\"changed_file\",\"changed_file\":\"${_changed_rel}\",\"command\":\"cargo check\"}" \

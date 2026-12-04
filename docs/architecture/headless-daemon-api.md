@@ -300,9 +300,3 @@ another.
 - Run long writes as jobs with event trails and artifacts.
 - Return enough structured data for review or undo where Homeboy has an undo
   primitive.
-
-## Related Issues
-
-- [#1759](https://github.com/Extra-Chill/homeboy/issues/1759)
-- [#1761](https://github.com/Extra-Chill/homeboy/issues/1761)
-- [#1762](https://github.com/Extra-Chill/homeboy/issues/1762)

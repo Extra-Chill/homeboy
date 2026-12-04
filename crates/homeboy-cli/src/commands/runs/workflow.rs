@@ -41,14 +41,6 @@ pub(crate) fn validate_discovery(args: &RunsListArgs) -> Result<()> {
         || args.include_mirrors
         || args.include_active_runner_jobs
         || args.limit != super::types::DEFAULT_LIMIT
-        || args.active
-        || args.repo.is_some()
-        || args.task_url.is_some()
-        || args.run_placement.is_some()
-        || args.parent_id.is_some()
-        || args.branch.is_some()
-        || args.cursor.is_some()
-        || args.full
     {
         return Err(Error::validation_invalid_argument(
             "kind",
@@ -309,8 +301,6 @@ mod tests {
             vec!["--limit", "1"],
             vec!["--runner", "lab"],
             vec!["--include-mirrors"],
-            vec!["--repo", "x"],
-            vec!["--active"],
         ] {
             let mut argv = vec!["homeboy", "runs", "list", "--kind", "workflow"];
             argv.extend(flags);

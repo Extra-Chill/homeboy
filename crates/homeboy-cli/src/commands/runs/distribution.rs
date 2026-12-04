@@ -305,7 +305,7 @@ mod tests {
                     "rig-a",
                     serde_json::json!({
                         "category": "kept",
-                        "selected_scenarios": ["build"]
+                        "case_ids": ["build"]
                     }),
                 ))
                 .expect("matching");
@@ -319,7 +319,7 @@ mod tests {
                     "rig-a",
                     serde_json::json!({
                         "category": "failed",
-                        "selected_scenarios": ["build"]
+                        "case_ids": ["build"]
                     }),
                 ))
                 .expect("wrong status");
@@ -333,7 +333,7 @@ mod tests {
                     "rig-a",
                     serde_json::json!({
                         "category": "other-scenario",
-                        "selected_scenarios": ["deploy"]
+                        "case_ids": ["deploy"]
                     }),
                 ))
                 .expect("wrong scenario");
@@ -347,7 +347,7 @@ mod tests {
                     "rig-a",
                     serde_json::json!({
                         "category": "other-component",
-                        "selected_scenarios": ["build"]
+                        "case_ids": ["build"]
                     }),
                 ))
                 .expect("wrong component");

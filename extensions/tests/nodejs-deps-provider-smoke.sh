@@ -131,6 +131,24 @@ if (!status.errors.some((error) => error.code === 'nodejs.lockfile_ambiguous')) 
 }
 NODE
 
+rm "$PROJECT_DIR/package-lock.json"
+cp "$BIN_DIR/npm" "$BIN_DIR/yarn"
+for kind in classic berry_manifest berry_config; do
+    : >"$HOMEBOY_FAKE_NPM_LOG"
+    case "$kind" in
+        classic) expected='install --frozen-lockfile' ;;
+        berry_manifest)
+            printf '%s\n' '{"packageManager":"yarn@4.0.0"}' >"$PROJECT_DIR/package.json"
+            expected='install --immutable' ;;
+        berry_config)
+            printf '{}\n' >"$PROJECT_DIR/package.json"
+            touch "$PROJECT_DIR/.yarnrc.yml"
+            expected='install --immutable' ;;
+    esac
+    "$ROOT_DIR/nodejs/scripts/deps/deps-runner.sh" install >/dev/null
+    [ "$(<"$HOMEBOY_FAKE_NPM_LOG")" = "$expected" ]
+done
+
 ROOT_DIR="$ROOT_DIR" node <<'NODE'
 const fs = require('fs');
 const manifest = JSON.parse(fs.readFileSync(`${process.env.ROOT_DIR}/nodejs/nodejs.json`, 'utf8'));

@@ -65,8 +65,11 @@ const fs = require('fs');
 const [manifestPath, runnerPath] = process.argv.slice(2);
 const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
 const runner = fs.readFileSync(runnerPath, 'utf8');
-if (manifest.trace?.extension_script !== 'scripts/trace/trace-runner.sh') {
-  throw new Error('trace runner path is not declared in nodejs.json');
+if (manifest.trace !== undefined) {
+  throw new Error('nodejs.json must declare trace only under workloads');
+}
+if (manifest.workloads?.trace?.script !== 'scripts/workload/trace-workload.sh') {
+  throw new Error('trace workload adapter is not declared in nodejs.json');
 }
 for (const token of [
   'HOMEBOY_TRACE_RESULTS_FILE',
@@ -136,6 +139,45 @@ assert_json "$TRACE_RESULTS" '
 if (data.status !== "pass") throw new Error("named traces scenario did not pass");
 if (data.summary !== "custom result") throw new Error("runner overwrote scenario result envelope");
 if (data.artifacts[0].path !== "trace.txt") throw new Error("artifact path not preserved");
+'
+
+# The workload adapter maps HOMEBOY_WORKLOAD_* onto the runner contract and
+# publishes homeboy/workload-result/v1 for both list and run modes.
+WORKLOAD_ADAPTER="${EXTENSION_DIR}/scripts/workload/trace-workload.sh"
+run_trace_workload() {
+    local project_dir="$1"
+    local workload_id="$2"
+    local list_only="$3"
+    local results_file="$4"
+    local artifact_dir="$5"
+    HOMEBOY_EXTENSION_PATH="$EXTENSION_DIR" \
+    HOMEBOY_COMPONENT_PATH="$project_dir" \
+    HOMEBOY_COMPONENT_ID="node-trace-smoke" \
+    HOMEBOY_WORKLOAD_KIND="trace" \
+    HOMEBOY_WORKLOAD_ID="$workload_id" \
+    HOMEBOY_WORKLOAD_LIST_ONLY="$list_only" \
+    HOMEBOY_WORKLOAD_RESULTS_FILE="$results_file" \
+    HOMEBOY_WORKLOAD_ARTIFACT_DIR="$artifact_dir" \
+    HOMEBOY_RUN_DIR="$(dirname "$results_file")" \
+    HOMEBOY_RUNTIME_BASH_PREFLIGHT="$BASH_PREFLIGHT_HELPER" \
+    HOMEBOY_RUNTIME_RESOLVE_CONTEXT="$RESOLVE_CONTEXT_HELPER" \
+        bash "$WORKLOAD_ADAPTER"
+}
+WORKLOAD_LIST="$TMP_DIR/workload-list.json"
+run_trace_workload "$LIST_PROJECT" "" 1 "$WORKLOAD_LIST" "$TMP_DIR/workload-list-artifacts" >/dev/null
+assert_json "$WORKLOAD_LIST" '
+const ids = data.workloads.map((workload) => workload.id).sort();
+if (ids.join(",") !== "first,second") throw new Error(`unexpected workloads: ${ids.join(",")}`);
+'
+WORKLOAD_RESULT="$TMP_DIR/workload-result.json"
+WORKLOAD_ARTIFACTS="$TMP_DIR/workload-artifacts"
+run_trace_workload "$TRACE_PROJECT" "pass" 0 "$WORKLOAD_RESULT" "$WORKLOAD_ARTIFACTS" >/dev/null
+assert_json "$WORKLOAD_RESULT" '
+if (data.schema !== "homeboy/workload-result/v1") throw new Error("adapter did not publish a workload envelope");
+if (data.kind !== "trace" || data.status !== "pass" || data.workload_id !== "pass") throw new Error(`unexpected envelope: ${JSON.stringify(data)}`);
+if (data.cases.length !== 1 || data.cases[0].case_id !== "pass") throw new Error("missing scenario case");
+if (!data.artifacts.find((artifact) => artifact.path === "trace.txt")) throw new Error("artifact not listed");
+if (data.payload.summary !== "custom result") throw new Error("trace results not carried as payload");
 '
 
 HELPER_PROJECT="$(make_project helper-scenario)"

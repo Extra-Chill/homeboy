@@ -1253,7 +1253,7 @@ mod tests {
     fn local_capability_preflight_timeout_stops_a_blocking_fake_command() {
         let fixture = tempdir().expect("fixture");
         let blocker = fixture.path().join("blocker");
-        fs::write(&blocker, "#!/bin/sh\nsleep 5\n").expect("fake blocking command");
+        fs::write(&blocker, "#!/bin/sh\nsleep 30\n").expect("fake blocking command");
         let status = std::process::Command::new("chmod")
             .args(["0755", blocker.to_str().expect("blocker path")])
             .status()
@@ -1288,7 +1288,8 @@ mod tests {
         let error = RunnerCapabilitySnapshot::from_runner_probe(&runner, &preflight)
             .expect_err("incomplete timed-out evidence must not become an empty inventory");
 
-        assert!(started.elapsed() < Duration::from_secs(1));
+        // Well under the blocker's own runtime, with headroom for a loaded host.
+        assert!(started.elapsed() < Duration::from_secs(10));
         assert!(matches!(
             error.code,
             ErrorCode::RemoteCommandTimeout | ErrorCode::RunnerLabTransportFailure

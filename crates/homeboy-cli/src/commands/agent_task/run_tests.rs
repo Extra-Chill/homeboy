@@ -377,10 +377,12 @@ fn controller_lint_gate_records_provenance_and_dedupes() {
     args.gates
         .snapshot_file_inputs()
         .expect("snapshot inline gates");
-    args.gates
-        .push_controller_verify(component_lint_gate("data-machine", ".", "main"));
-    args.gates
-        .push_controller_verify(component_lint_gate("data-machine", ".", "main"));
+    for _ in 0..2 {
+        args.gates.push_controller_verify(
+            component_lint_gate("data-machine", ".", "main"),
+            "homeboy-injected",
+        );
+    }
     assert_eq!(
         args.gates.verify,
         [
@@ -389,7 +391,7 @@ fn controller_lint_gate_records_provenance_and_dedupes() {
         ]
     );
     assert_eq!(args.gates.input_sources.len(), 2);
-    assert_eq!(args.gates.input_sources[1].source_kind, "inline");
+    assert_eq!(args.gates.input_sources[1].source_kind, "homeboy-injected");
     // A Homeboy-generated replay retains provenance and is not widened.
     assert!(args.gates.has_retained_contract());
 }
@@ -941,7 +943,12 @@ fn detached_route_less_warning_names_only_safe_resolver_diagnostics() {
     resolution.resolver_transport = Some("generic.completed".to_string());
     resolution.missing_context = vec!["CALLER_THREAD_ID".to_string()];
 
-    let warning = detached_cook_route_less_warning(&resolution).expect("warning");
+    let warning = detached_cook_route_less_warning(
+        &resolution,
+        "cook",
+        "homeboy agent-task status <cook-id>",
+    )
+    .expect("warning");
     assert!(warning.contains("generic.completed"));
     assert!(warning.contains("CALLER_THREAD_ID"));
     assert!(warning.contains("active chat thread is not inferred"));
@@ -950,12 +957,22 @@ fn detached_route_less_warning_names_only_safe_resolver_diagnostics() {
     assert!(!warning.contains("opaque-destination"));
 
     resolution.classification = "resolver".to_string();
-    assert!(detached_cook_route_less_warning(&resolution).is_none());
+    assert!(detached_cook_route_less_warning(
+        &resolution,
+        "cook",
+        "homeboy agent-task status <cook-id>"
+    )
+    .is_none());
 
     resolution.classification = "route_less".to_string();
     resolution.resolver_transport = None;
     resolution.missing_context.clear();
-    let warning = detached_cook_route_less_warning(&resolution).expect("warning");
+    let warning = detached_cook_route_less_warning(
+        &resolution,
+        "cook",
+        "homeboy agent-task status <cook-id>",
+    )
+    .expect("warning");
     assert!(warning.contains("no resolver supplied a route"));
     assert!(!warning.contains("no installed resolver transport matched"));
 }

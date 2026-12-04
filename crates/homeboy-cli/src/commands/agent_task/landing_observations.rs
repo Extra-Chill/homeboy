@@ -4,11 +4,11 @@ use homeboy::core::{Error, Result};
 use serde_json::Value;
 use std::{collections::BTreeSet, path::Path};
 
-pub(super) fn main_check_passed(main: &Value, name: &str) -> bool {
-    let runs = main["check_runs"].as_array();
+pub(super) fn base_check_passed(base: &Value, name: &str) -> bool {
+    let runs = base["check_runs"].as_array();
     // Refuse truncated or ambiguous baselines. Skipped is not a passing baseline.
     runs.is_some_and(|runs| {
-        main["total_count"].as_u64() == Some(runs.len() as u64)
+        base["total_count"].as_u64() == Some(runs.len() as u64)
             && runs.iter().filter(|r| r["name"] == name).count() == 1
             && runs
                 .iter()
@@ -239,13 +239,13 @@ mod tests {
         .is_err());
     }
     #[test]
-    fn main_requires_unambiguous_success() {
-        let mut main =
+    fn base_requires_unambiguous_success() {
+        let mut base =
             json!({"total_count":1,"check_runs":[{"name":"Test","conclusion":"success"}]});
-        assert!(main_check_passed(&main, "Test"));
-        main["check_runs"][0]["conclusion"] = json!("skipped");
-        assert!(!main_check_passed(&main, "Test"));
-        main["total_count"] = json!(101);
-        assert!(!main_check_passed(&main, "Test"));
+        assert!(base_check_passed(&base, "Test"));
+        base["check_runs"][0]["conclusion"] = json!("skipped");
+        assert!(!base_check_passed(&base, "Test"));
+        base["total_count"] = json!(101);
+        assert!(!base_check_passed(&base, "Test"));
     }
 }

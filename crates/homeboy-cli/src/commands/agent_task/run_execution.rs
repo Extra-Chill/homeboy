@@ -166,12 +166,17 @@ fn validate_cook_request(
             cook_provision_repository(args),
             args.head.as_deref(),
         ) {
+            // `--head` alone names the destination; a disagreeing explicit
+            // handle is refused here, before admission, naming the flag to
+            // drop (#20064).
             if !Path::new(handle).is_dir() {
-                homeboy::core::worktree_provider::validate_native_handle(
-                    handle,
-                    &repository,
-                    head,
-                )?;
+                homeboy::core::worktree_provider::validate_native_handle(handle, &repository, head)
+                    .map_err(|mut error| {
+                        error.message.push_str(
+                            "; drop --to-worktree and Cook derives the worktree handle from --head",
+                        );
+                        error
+                    })?;
             }
         }
     }
@@ -207,10 +212,12 @@ fn validate_cook_request(
         dispatch.prompt = Some(snapshot.content.clone());
         dispatch.prompt_is_literal = true;
     }
-    if dispatch.prompt.as_deref().is_some_and(|spec| {
-        spec.starts_with('@')
-            && homeboy::agents::agent_task_prompts::stored_prompt_ref_id(spec).is_none()
-    }) {
+    if !dispatch.prompt_is_literal
+        && dispatch.prompt.as_deref().is_some_and(|spec| {
+            spec.starts_with('@')
+                && homeboy::agents::agent_task_prompts::stored_prompt_ref_id(spec).is_none()
+        })
+    {
         resolve_dispatch_prompt(&mut dispatch)?;
     }
     validate_provider_evidence_inputs(&args.provider_evidence_inputs, dispatch.prompt.as_deref())?;
@@ -903,6 +910,7 @@ pub(super) fn resolve_dispatch_prompt(
     };
     let resolved = homeboy::agents::agent_task_prompts::read_prompt_input(spec)?;
     dispatch_args.prompt = Some(resolved);
+    dispatch_args.prompt_is_literal = true;
     Ok(())
 }
 
