@@ -1051,8 +1051,17 @@ homeboy runs watch <run-id>
 homeboy runs evidence <run-id> --full
 ```
 
-Detaching after handoff is the default. Use `--wait` to observe until terminal
-completion; the old `--detach-after-handoff` flag is no longer accepted.
+A live submission writes a compact `{"task_id":"<cook-id>"}` line to stdout
+before admission, followed by its usual handoff or terminal output. That first
+line identifies the submission, not successful admission. Use `--output` for
+just the usual result, or `--wait` to observe until terminal completion.
+
+For automation that needs only the durable ID, pass `agent-task cook --detach`.
+It writes a single `{"task_id":"<cook-id>"}` receipt to stdout (and to `--output`
+if requested) after the controller takes ownership, without waiting for
+placement, runner capacity, or an executable attempt. Inspect admission and
+execution with `homeboy agent-task status <cook-id>`. `--detach` cannot be
+combined with `--wait` or `--preview`.
 
 #### Provider activity
 

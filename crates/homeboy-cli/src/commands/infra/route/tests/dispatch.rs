@@ -3646,6 +3646,7 @@ fn rejected_admission_rebinding_writes_no_snapshot_bytes() {
         let error = agent_task_lifecycle::precheck_unmaterialized_cook_admission(
             cook_id,
             "sha256:rejected",
+            None,
         )
         .expect_err("rebound request rejected before staging");
         assert!(error.message.contains("different unmaterialized admission"));

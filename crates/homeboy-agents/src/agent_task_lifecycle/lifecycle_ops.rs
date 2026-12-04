@@ -297,27 +297,68 @@ pub fn prepare_unmaterialized_cook_admission(
     requested_state: &str,
     reason: &str,
 ) -> Result<AgentTaskRunRecord> {
+    prepare_unmaterialized_cook_admission_for_supervisor(
+        cook_id,
+        binding,
+        requested_state,
+        reason,
+        None,
+    )
+}
+
+/// A controller step can transfer its existing Cook to durable Lab admission
+/// without allocating another identity or releasing custody between writes.
+pub fn prepare_unmaterialized_cook_admission_for_supervisor(
+    cook_id: &str,
+    binding: Value,
+    requested_state: &str,
+    reason: &str,
+    supervisor_job_id: Option<&str>,
+) -> Result<AgentTaskRunRecord> {
     let requested_state = validate_unmaterialized_admission_input(&binding, requested_state)?;
     let store = AgentTaskLifecycleStore::from_environment()?;
     let cook_id = sanitize_run_id(cook_id);
     store.with_store_lock(|| {
-        if let Some(existing) = require_unmaterialized_cook_id(&store, &cook_id, |a| {
-            a.is_some_and(|a| a.binding == binding)
-        })? {
-            return Ok(existing);
+        let admission = unmaterialized_admission(
+            binding,
+            UnmaterializedAdmissionState::PreparingInputs,
+            requested_state,
+            reason,
+        );
+        if let Some(existing) =
+            require_unmaterialized_cook_id(&store, &cook_id, supervisor_job_id, |a| {
+                a.binding == admission.binding
+            })?
+        {
+            if existing.unmaterialized_admission().is_some() {
+                return Ok(existing);
+            }
+            return advance_detached_handoff_with_execution_intent(
+                &store,
+                &cook_id,
+                |record, write| {
+                    let Some(mut handoff) = record.detached_handoff().cloned() else {
+                        return Ok(false);
+                    };
+                    if record.state().is_terminal()
+                        || !owns_cook_admission(&handoff, supervisor_job_id)
+                    {
+                        return Ok(false);
+                    }
+                    if record.metadata["caller_workspace"].is_null() {
+                        record.metadata["caller_workspace"] =
+                            admission.binding["caller_workspace"].clone();
+                    }
+                    handoff.admission = DetachedAdmission::Unmaterialized;
+                    handoff.unmaterialized = Some(admission.clone());
+                    handoff.deadline = None;
+                    record.set_detached_handoff(write, Some(handoff));
+                    Ok(true)
+                },
+            )?
+            .ok_or_else(|| unmaterialized_binding_conflict(&cook_id));
         }
-        submit_unmaterialized_cook_root(
-            &store,
-            &cook_id,
-            unmaterialized_admission(
-                binding,
-                UnmaterializedAdmissionState::PreparingInputs,
-                requested_state,
-                reason,
-            ),
-            serde_json::Map::new(),
-            None,
-        )
+        submit_unmaterialized_cook_root(&store, &cook_id, admission, serde_json::Map::new(), None)
     })
 }
 
@@ -327,7 +368,8 @@ pub fn prepare_unmaterialized_cook_admission(
 fn require_unmaterialized_cook_id(
     store: &AgentTaskLifecycleStore,
     cook_id: &str,
-    admission_matches: impl Fn(Option<&UnmaterializedAdmission>) -> bool,
+    supervisor_job_id: Option<&str>,
+    admission_matches: impl Fn(&UnmaterializedAdmission) -> bool,
 ) -> Result<Option<AgentTaskRunRecord>> {
     let invalid = |problem: &str| {
         Err(Error::validation_invalid_argument(
@@ -343,13 +385,22 @@ fn require_unmaterialized_cook_id(
     let Ok(record) = store.read_record(cook_id) else {
         return Ok(None);
     };
-    if record.detached_handoff().is_none() {
+    let Some(handoff) = record.detached_handoff() else {
         return invalid("detached Cook id collides with an existing non-handoff run");
-    }
-    if !admission_matches(record.unmaterialized_admission()) {
+    };
+    if !handoff.unmaterialized.as_ref().map_or_else(
+        || !record.state().is_terminal() && owns_cook_admission(handoff, supervisor_job_id),
+        admission_matches,
+    ) {
         return Err(unmaterialized_binding_conflict(cook_id));
     }
     Ok(Some(record))
+}
+
+fn owns_cook_admission(handoff: &DetachedHandoff, supervisor_job_id: Option<&str>) -> bool {
+    supervisor_job_id.is_some()
+        && handoff.admission == DetachedAdmission::Supervising
+        && handoff.supervisor_job_id.as_deref() == supervisor_job_id
 }
 
 fn unmaterialized_binding_conflict(cook_id: &str) -> Error {
@@ -558,12 +609,13 @@ fn record_unmaterialized_cook_admission_locked(
 pub fn precheck_unmaterialized_cook_admission(
     cook_id: &str,
     request_ref: &str,
+    supervisor_job_id: Option<&str>,
 ) -> Result<Option<AgentTaskRunRecord>> {
     let store = AgentTaskLifecycleStore::from_environment()?;
     let cook_id = sanitize_run_id(cook_id);
     store.with_store_lock(|| {
-        let record = require_unmaterialized_cook_id(&store, &cook_id, |a| {
-            a.is_none_or(|a| a.binding["request_ref"].as_str() == Some(request_ref))
+        let record = require_unmaterialized_cook_id(&store, &cook_id, supervisor_job_id, |a| {
+            a.binding["request_ref"].as_str() == Some(request_ref)
         })?;
         Ok(record.filter(is_unmaterialized_cook_admission))
     })
