@@ -124,6 +124,10 @@ pub struct TestArgs {
     #[arg(long)]
     pub preflight_only: bool,
 
+    /// Show the test plan without running commands.
+    #[arg(long, conflicts_with = "preflight_only")]
+    pub preview: bool,
+
     #[arg(skip)]
     pub restore_checkout: bool,
 }
@@ -154,6 +158,7 @@ impl TestArgs {
             args: Vec::new(),
             json_summary: false,
             preflight_only: false,
+            preview: false,
             restore_checkout: false,
         }
     }

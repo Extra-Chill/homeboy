@@ -2812,6 +2812,12 @@ fn preflight_hot_command_with_input(
     if controller_owned_unmaterialized_resume(cli) {
         return None;
     }
+    let mut preflight = Some(preflight);
+    if let Some(exit_code) = run_workflow_review_test(cli, output_file, command_identity, || {
+        preflight.take().expect("single resource preflight")()
+    }) {
+        return Some(exit_code);
+    }
     if let Err(err) = preflight_review_test_capability(cli) {
         output_runtime::emit_json_result_for_identity(Err(err), output_file, 2, command_identity);
         return Some(2);
@@ -2826,7 +2832,7 @@ fn preflight_hot_command_with_input(
         return Some(0);
     }
     if let Some(hot_command) = resource_policy::hot_command_for_cli(cli) {
-        if let Ok((resources, _)) = preflight() {
+        if let Ok((resources, _)) = preflight.expect("native resource preflight")() {
             let local_execution_denial = lab_local_execution_denial(cli)
                 .filter(|_| !cli.placement.is_explicit_local_override());
             let mut lab_readiness = if hot_command.lab_offload_supported {
@@ -3548,6 +3554,69 @@ fn nonlocal_cook_requires_durable_admission(cli: &Cli) -> bool {
                 command: crate::commands::agent_task::AgentTaskCommand::Cook(_),
             })
         )
+}
+
+/// Workflow plans describe this checkout, not a portable extension invocation.
+fn run_workflow_review_test(
+    cli: &Cli,
+    output_file: Option<&str>,
+    identity: &output::CommandIdentity,
+    preflight: impl FnOnce() -> crate::commands::CmdResult<crate::commands::resources::DoctorOutput>,
+) -> Option<i32> {
+    use crate::commands::review::{workflow_test, ReviewCommand};
+    let Commands::Review(review) = &cli.command else {
+        return None;
+    };
+    let Some(ReviewCommand::Test(args)) = &review.command else {
+        return None;
+    };
+    let result = match workflow_test::resolve(args) {
+        Err(error) => Err(error),
+        Ok(Some((_, plan))) if args.preview => Ok((serde_json::json!({ "plan": plan }), 0)),
+        Ok(Some((_, plan))) if args.preflight_only => {
+            let status = if plan.commands.is_empty() { "skipped" } else { "ready" };
+            Ok((serde_json::json!({ "preflight": status, "plan": plan }), 0))
+        }
+        Ok(Some(_)) if !cli.placement.is_explicit_local_override() && lab_local_execution_denial(cli).is_some() => {
+            Err(homeboy::core::Error::validation_invalid_argument(
+                "placement", "local review test is disabled by policy; use --placement local to opt in", None, None,
+            ))
+        }
+        Ok(Some(_)) if cli.runner.is_some() || cli.placement.requests_lab() => {
+            Err(homeboy::core::Error::validation_invalid_argument(
+                "placement", "workflow-derived review test runs in the local checkout", None, None,
+            ))
+        }
+        Ok(Some((root, plan))) => {
+            let refusal = (!plan.commands.is_empty() && !cli.placement.is_explicit_local_override())
+                .then(|| {
+                    let mut command = resource_policy::hot_command_for_cli(cli)?;
+                    command.lab_offload_supported = false;
+                    command.lab_offload_unsupported_reason = Some("workflow-derived tests run in the local checkout");
+                    let (resources, _) = preflight().ok()?;
+                    let warning = resource_policy::evaluate(command, &resources)?;
+                    resource_policy::non_interactive_preflight_error(&warning, false, is_interactive_shell(), None, false)
+                })
+                .flatten();
+            match refusal {
+                Some(error) => Err(error),
+                None => workflow_test::run(&root, plan),
+            }
+        }
+        Ok(None) if args.preview => preflight_review_test_capability(cli).map(|()| {
+            (serde_json::json!({ "plan": { "kind": "component", "command": "review test", "component": args.comp.component, "path": args.comp.path } }), 0)
+        }),
+        Ok(None) => return None,
+    };
+    let (result, code) = match result {
+        Ok((value, code)) => (Ok(value), code),
+        Err(error) => (Err(error), 2),
+    };
+    let run = output_runtime::CommandRun::from_stdout_result(result, code).with_identity(identity);
+    Some(output_runtime::OutputService::new(output_file).emit_run(
+        run,
+        crate::command_contract::CommandOutputFileMode::GenericEnvelope,
+    ))
 }
 
 /// `review test --preflight-only`: stop once the capability preflight passed.

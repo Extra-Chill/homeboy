@@ -70,6 +70,8 @@ wait
             .env("GITHUB_ACTION_PATH", &action)
             .env("GITHUB_WORKSPACE", root)
             .env("GITHUB_ENV", &github_env)
+            // The Action runs on an ephemeral CI runner; host load must not refuse setup.
+            .env("GITHUB_ACTIONS", "true")
             .env("HOMEBOY_ACTION_SETUP_TIMEOUT_SECONDS", "20")
             .env_remove("HOMEBOY_CI_RESULTS_DIR")
             .env_remove("HOMEBOY_EXTENSION_SETUP_TIMEOUT_SECONDS");

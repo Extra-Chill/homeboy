@@ -190,6 +190,29 @@ the original local evidence for inspection. Without a comparable terminal
 result (for example, if the runner is unavailable or skips a test), the
 original failure remains unchanged.
 
+Use `homeboy review test <component> --preview` to inspect the test plan
+without running it. If the component has no test script or test extension,
+Homeboy derives local gates from `.github/workflows/*.yml` and `*.yaml` that
+trigger on `pull_request`. It matches `paths` and `paths-ignore` against the
+checkout's changes since `--changed-since` or the default branch. Without a
+known default branch it compares against the parent commit, if available.
+Use `--path .` for an unregistered checkout.
+
+The JSON plan shows each command's workflow, job, step, working directory,
+and any skipped items with reasons. Supported shell steps run in job order
+on the local machine, using its installed tools; this does not provision a
+GitHub runner or reproduce matrices, services, expression contexts, or
+third-party actions. A plan with no selected commands runs no tests. Only
+run workflow-derived gates from a checkout whose scripts you trust.
+
+For supported `Extra-Chill/homeboy-action` steps and its reusable `ci.yml`,
+Homeboy uses the workflow's literal test command options, shared `args`,
+component directory, and scope even if the component already has test
+configuration. This reproduces the test invocation, not CI provisioning,
+sharding, or differential orchestration. Passing explicit test-runner options
+such as `--ci-job` or trailing runner arguments keeps the native component
+invocation instead.
+
 With `--path` pointing to a package inside a repository, dependency setup
 hydrates that package rather than installing dependencies at ancestor workspace
 roots. Lab still stages the whole repository so package-relative references to
