@@ -3502,7 +3502,9 @@ impl crate::agents::agent_task_service::AgentTaskCookAttemptDispatcher
                     match agent_task_lifecycle::record_pre_execution_failure(
                         run_id,
                         &plan,
-                        "lab_handoff_preacceptance",
+                        error.details["pre_execution_phase"]
+                            .as_str()
+                            .unwrap_or("lab_handoff_preacceptance"),
                         &error,
                     ) {
                         Ok(_) => error.with_hint(recovery),
@@ -4547,6 +4549,9 @@ fn durable_lab_preacceptance_transport_error(
     selected_runner: &str,
     mut error: Error,
 ) -> Error {
+    if error.code == homeboy::core::ErrorCode::DependencyHydrationFailed {
+        return error;
+    }
     error.retryable = Some(true);
     let is_transport = matches!(
         error.code.as_str(),

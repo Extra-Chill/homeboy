@@ -875,7 +875,29 @@ fn admit_cook_spine(
                         &progress,
                     )
                 },
-            )?;
+            );
+            let admission = match admission {
+                Err(error) if error.code == homeboy_core::ErrorCode::DependencyHydrationFailed => {
+                    let run_id = &options.identity.initial_run_id;
+                    record_pre_execution_failure(
+                        lifecycle_store,
+                        &options.identity.initial_plan,
+                        run_id,
+                        &error,
+                        "dependency_hydration",
+                    )?;
+                    let record = lifecycle_store.read_record(run_id)?;
+                    return Ok(ControlFlow::Break(pre_execution_failure_report(
+                        stores,
+                        options.identity.cook_id.clone(),
+                        Vec::new(),
+                        pre_execution_failure_details(Some(&record), &error),
+                        error,
+                        Some(run_id),
+                    )));
+                }
+                result => result?,
+            };
             lifecycle_store.record_metadata_value(
                 &options.identity.initial_run_id,
                 "cook_gate_baseline",
@@ -2199,6 +2221,34 @@ fn observe_cook_attempt(
                 exit_code,
                 invocation_latest_run_id: Some(&run_id),
             }),
+        )));
+    }
+    let failure = &record.metadata["pre_execution_failure"];
+    if failure["error_code"] == homeboy_core::ErrorCode::DependencyHydrationFailed.as_str() {
+        let error = Error::new(
+            homeboy_core::ErrorCode::DependencyHydrationFailed,
+            failure["message"]
+                .as_str()
+                .unwrap_or("Lab dependency hydration failed"),
+            failure["details"].clone(),
+        )
+        .with_retryable(false);
+        attempts.push(AgentTaskCookAttemptReport {
+            attempt,
+            run_id: run_id.clone(),
+            run_state: format!("{:?}", record.state()),
+            promotion: None,
+            feedback: None,
+        });
+        return Ok(CookAttemptObservation::Settled(ControlFlow::Break(
+            pre_execution_failure_report(
+                stores,
+                cook_id,
+                attempts,
+                pre_execution_failure_details(Some(&record), &error),
+                error,
+                Some(&run_id),
+            ),
         )));
     }
     if durable_transient_pre_execution_failure(&record)

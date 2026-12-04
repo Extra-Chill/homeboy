@@ -906,6 +906,11 @@ pub(crate) fn admit_base_gates_observed(
                     })();
                     run_dir.finish(result.is_ok());
                     let gate = result?;
+                    if gates.baseline_policy == crate::agent_task_gate::BaselinePolicy::Strict {
+                        if let Some(error) = gate.lab_dependency_hydration_error() {
+                            return Err(error);
+                        }
+                    }
                     let mut facts = BaselineFacts::from_gate(&gate);
                     facts.run_id = Some(format!("baseline-{}", uuid::Uuid::new_v4()));
                     let payload = serde_json::to_value(&facts)

@@ -3730,6 +3730,13 @@ pub(crate) fn gate_setup_outcome_failure(
     // 'pnpm'"), which reads like a missing Homeboy component rather than a
     // missing tool or failed install (#15338). Say what actually happened.
     error.message = format!("{}: {}", error.message, gate_setup_outcome_summary(outcome));
+    if classification == "lab_gate_setup" {
+        error.retryable = Some(outcome.stopped_by_watchdog());
+        if error.retryable == Some(false) {
+            error.details["cause"]["retry_action"] =
+                serde_json::json!(GATE_SETUP_FIX_CONFIGURATION);
+        }
+    }
     error
 }
 

@@ -978,7 +978,10 @@ pub(crate) fn promote_or_load_attempt_in_store(
             promotion.status,
             AgentTaskPromotionStatus::VerificationPending
                 | AgentTaskPromotionStatus::Gate(GateVerdict::GateEnvironmentUnavailable)
-        ) {
+        ) || promotion
+            .finalization_blocking_gates()
+            .any(|gate| gate.non_retryable_lab_failure())
+        {
             if promotion.provenance.get("replacement_gate_proof").is_some() {
                 validate_replacement_promotion_in_store(lifecycle_store, &promotion)?;
             }

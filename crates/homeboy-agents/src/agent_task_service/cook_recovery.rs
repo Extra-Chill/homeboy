@@ -493,7 +493,7 @@ format!(
         | Some(CookStatus::Cancelled)
         | Some(CookStatus::ExecutionBudgetExhausted)
         | Some(CookStatus::RetriesExhausted)
-        | Some(CookStatus::PreExecutionFailure) => false,
+        | Some(CookStatus::PreExecutionFailure | CookStatus::DependencyHydrationFailed) => false,
         // Infrastructure deferral consumes neither a provider retry nor budget:
         // continuation re-verifies the already materialized candidate.
         Some(CookStatus::Gate(GateVerdict::GateEnvironmentUnavailable)) => true,
