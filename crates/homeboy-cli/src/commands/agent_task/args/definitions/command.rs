@@ -151,8 +151,8 @@ pub enum AgentTaskCommand {
     Cook(Box<AgentTaskCookArgs>),
     /// Save review findings and queue their continuation on an existing Cook.
     CookFeedback(CookFeedbackArgs),
-    /// Land a batch of published Cook PRs, with bounded flake retries and repair feedback.
-    BatchLand(super::super::super::landing::BatchLandArgs),
+    /// Ship one or more published Cook PRs, with bounded flake retries and repair feedback.
+    Ship(super::super::super::landing::ShipArgs),
     /// Run an `AgentTaskPlan` through the built-in Pi provider.
     RunPlan(RunPlanArgs),
     /// Execute a previously submitted durable run.

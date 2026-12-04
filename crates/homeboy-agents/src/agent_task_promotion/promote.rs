@@ -323,6 +323,7 @@ fn resume_promoted_patch_internal(
         None => capture_gate_verified_base(target_path, options.base_ref.as_deref())?,
     };
     let commit = outcome.candidate.as_ref().expect("admitted candidate");
+    prepare_resume_destination(&options, target_path, previous, &outcome, commit)?;
     let run = || {
         run_promotion_gates(
             &options,
@@ -568,19 +569,6 @@ fn resume_promoted_patch_admission(
             .with_retryable(false));
     }
     validate_candidate_commit(target_path, commit)?;
-    // The checkpoint attests that the destination holds exactly this
-    // candidate tree. A destination edited since then is a different
-    // candidate: refuse before any gate runs instead of resetting it, and
-    // name the replacement fork as the recovery (#16303).
-    let destination_tree = crate::agent_task_candidate_tree::workspace_tree(target_path)?;
-    if destination_tree != commit.tree_sha {
-        return Err(CandidateTreeMismatch {
-            candidate_sha: commit.candidate_sha.clone(),
-            candidate_tree: commit.tree_sha.clone(),
-            destination_tree,
-        }
-        .into_resume_error());
-    }
     let changed_files = run_git_trimmed(
         target_path,
         &[
@@ -598,6 +586,70 @@ fn resume_promoted_patch_admission(
         outcome,
         changed_files,
     })
+}
+
+fn prepare_resume_destination(
+    options: &AgentTaskPromotionRequest,
+    target_path: &Path,
+    previous: &Value,
+    outcome: &AgentTaskOutcome,
+    commit: &crate::agent_task::AgentTaskCandidate,
+) -> Result<()> {
+    // An applied checkpoint normally needs no materialization. A rebased
+    // PR continuation may instead find its destination back at the clean PR
+    // head it started from. Reapply only from that exact recorded base, not
+    // from a destination that contains edits or moved to another branch.
+    let mut destination_tree = crate::agent_task_candidate_tree::workspace_tree(target_path)?;
+    if destination_tree != commit.tree_sha
+        && can_reapply_rebased_pr_candidate(options, target_path, previous, outcome, commit)
+        && run_git_trimmed(target_path, &["rev-parse", "HEAD^{tree}"])? == destination_tree
+    {
+        super::destination::check_run(target_path, options.source_run_id.as_deref())?;
+        super::candidate_bundle::materialize_candidate_tree_with_feedback(
+            target_path,
+            commit,
+            None,
+        )?;
+        destination_tree = crate::agent_task_candidate_tree::workspace_tree(target_path)?;
+    }
+    if destination_tree != commit.tree_sha {
+        return Err(CandidateTreeMismatch {
+            candidate_sha: commit.candidate_sha.clone(),
+            candidate_tree: commit.tree_sha.clone(),
+            destination_tree,
+        }
+        .into_resume_error());
+    }
+    Ok(())
+}
+
+fn can_reapply_rebased_pr_candidate(
+    options: &AgentTaskPromotionRequest,
+    path: &Path,
+    previous: &Value,
+    outcome: &AgentTaskOutcome,
+    candidate: &crate::agent_task::AgentTaskCandidate,
+) -> bool {
+    let base = candidate.base_sha.as_str();
+    let pr_head = &outcome.metadata["source_provenance"]["cook_pr_head_resolution"];
+    if options.dry_run
+        || outcome.metadata["candidate_harvest_shape"] != "rebased_head_merged"
+        || pr_head["source"] != "fetched_remote_pr_head"
+        || pr_head["remote_head"].as_str() != Some(base)
+        || previous.pointer("/target/head").and_then(Value::as_str) != Some(base)
+        || previous
+            .pointer("/provenance/candidate/fingerprint/tree")
+            .and_then(Value::as_str)
+            != Some(candidate.tree_sha.as_str())
+    {
+        return false;
+    }
+    let target = AgentTaskPromotionTarget::from_worktree(options.to_worktree.clone(), Some(path));
+    target.head.as_deref() == Some(base)
+        && target.branch.as_deref() == previous.pointer("/target/branch").and_then(Value::as_str)
+        && run_git_trimmed(path, &["status", "--porcelain", "--untracked-files=all"])
+            .is_ok_and(|status| status.is_empty())
+        && homeboy_core::git::pending_merge(path).is_ok_and(|parents| parents.is_empty())
 }
 
 pub fn promotion_is_resumable(previous: &Value, rerun_completed_gates: bool) -> bool {
