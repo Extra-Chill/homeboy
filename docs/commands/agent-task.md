@@ -196,6 +196,10 @@ a route, while `route_less`, `resolver_transport`, and `missing_context` provide
 safe remediation without exposing the opaque destination. Detached route-less
 submissions emit the same diagnosis before durable handoff, and `agent-task
 status <cook-id>` preserves it with the latest notification delivery outcome.
+A failed delivery is queued and retried with exponential backoff by the
+daemon's notification outbox; `cook_summary.notification` names the failure
+(HTTP status and transport failure kind) and the attempts made against the
+retry budget, and reports `dead_lettered` once the budget is spent.
 
 ### CI-deferred verification
 
