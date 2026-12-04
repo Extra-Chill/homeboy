@@ -175,6 +175,7 @@ fn cook_batch(mut args: AgentTaskFanoutCookBatchArgs, placement: Placement) -> C
     homeboy::agents::agent_task_service::validate_reviewer_visible_gates(&repro.repro, None)?;
     let (_, component) = super::run::cook_repository_names_for_selection(&selection)?;
     args.repo = Some(component.clone());
+    let placement = child_placement(&args, placement, resolve_child_preflight)?;
     let bundle_runner = match placement {
         Placement::Lab | Placement::LabOrLocal => lab_runner()?,
         Placement::Auto | Placement::Local => None,
@@ -229,6 +230,76 @@ fn cook_batch(mut args: AgentTaskFanoutCookBatchArgs, placement: Placement) -> C
     }
     view["notification_resolution"] = json!(notification_resolution);
     Ok((view, code))
+}
+
+/// The placement every child Cook runs with. An auto batch resolves it through
+/// the same preflight a single `agent-task cook --placement auto` takes; when
+/// that selects Lab (ready, or queued for Lab admission) the children are
+/// pinned to Lab, so none of them falls back to controller execution. Only an
+/// explicit `--placement local` authorizes controller-local children (#20151).
+fn child_placement(
+    args: &AgentTaskFanoutCookBatchArgs,
+    placement: Placement,
+    resolve: impl FnOnce(
+        &crate::cli_surface::Cli,
+    ) -> Result<
+        homeboy::core::parsed_command_preflight::ParsedCommandPreflightResult,
+    >,
+) -> Result<Placement> {
+    if placement != Placement::Auto {
+        return Ok(placement);
+    }
+    let preflight = resolve(&child_cook_cli(args, placement)?)?;
+    Ok(
+        if preflight.placement.selected == homeboy_lab_contract::EffectiveExecutionPlacement::Lab {
+            Placement::Lab
+        } else {
+            placement
+        },
+    )
+}
+
+/// A child Cook as one `agent-task cook` invocation: the batch's resolved repo
+/// and the Cook options every child inherits.
+fn child_cook_cli(
+    args: &AgentTaskFanoutCookBatchArgs,
+    placement: Placement,
+) -> Result<crate::cli_surface::Cli> {
+    use clap::Parser;
+    let placement = placement_name(placement);
+    let repo = args.repo.as_deref().unwrap_or_default();
+    let argv = [
+        "homeboy",
+        "--placement",
+        placement.as_str(),
+        "agent-task",
+        "cook",
+        "--repo",
+        repo,
+        "--prompt",
+        "cook-batch child",
+    ];
+    let mut cli = crate::cli_surface::Cli::try_parse_from(argv).map_err(|error| {
+        Error::internal_unexpected(format!("cook-batch child Cook does not parse: {error}"))
+    })?;
+    let crate::cli_surface::Commands::AgentTask(super::AgentTaskArgs {
+        command: super::AgentTaskCommand::Cook(cook),
+    }) = &mut cli.command
+    else {
+        unreachable!("argv names agent-task cook");
+    };
+    cook.dispatch.cook = args.cook.clone();
+    Ok(cli)
+}
+
+/// Live placement resolution for a child Cook, the resolver a single Cook's
+/// CLI invocation captures.
+fn resolve_child_preflight(
+    cli: &crate::cli_surface::Cli,
+) -> Result<homeboy::core::parsed_command_preflight::ParsedCommandPreflightResult> {
+    let argv = vec!["homeboy".to_string()];
+    let input = crate::commands::utils::resource_policy::parsed_command_preflight_input(cli, &argv);
+    crate::cli_runtime::resolve_live_parsed_command_preflight(cli, argv, input)
 }
 
 /// The Lab runner the children are placed on, whose workspace bundle the
@@ -1509,18 +1580,113 @@ mod tests {
         }
     }
 
+    /// #20151: an auto batch resolves each child's placement through the same
+    /// preflight as a single `agent-task cook --placement auto`. A busy Lab
+    /// queues the child for Lab admission; it never runs on the controller.
     #[test]
-    fn auto_placement_leaves_children_to_cook_policy_and_join_defaults_to_all() {
+    fn auto_placement_resolves_children_like_a_single_cook_and_join_defaults_to_all() {
+        use homeboy::core::workflow::advance::{
+            advance, Command, Event, FinishedStatus, InstanceState, StepResult, SubmissionKind,
+        };
+        let busy_lab = || crate::core::parsed_command_preflight::LabReadinessSnapshot {
+            state: "capacity_blocked".to_string(),
+            selected_runner_id: None,
+            available_runner_ids: Vec::new(),
+            reasons: vec!["capacity_reached".to_string()],
+            remediation_commands: vec!["homeboy runner status".to_string()],
+            repair_admitted_runner_ids: Vec::new(),
+        };
         let mut argv = vec!["--repo", "scratch", "--verify", "true"];
         argv.extend(ISSUES);
-        let definition = compile(&parse(&argv), Placement::Auto, None).unwrap();
+        let args = parse(&argv);
+        assert_eq!(
+            child_placement(&args, Placement::Local, |_| panic!("explicit placement")).unwrap(),
+            Placement::Local
+        );
+        let placement = child_placement(&args, Placement::Auto, |cli| {
+            crate::cli_runtime::resolve_preflight_for_test(cli, Some(busy_lab()))
+        })
+        .unwrap();
+        assert_eq!(placement, Placement::Lab);
+        // Without a configured Lab a single auto Cook stays local, and so do
+        // the children: they keep auto rather than being pinned anywhere.
+        let lab_less = child_placement(&args, Placement::Auto, |cli| {
+            let mut absent = busy_lab();
+            absent.state = "absent".to_string();
+            absent.reasons.clear();
+            crate::cli_runtime::resolve_preflight_for_test(cli, Some(absent))
+        })
+        .unwrap();
+        assert_eq!(lab_less, Placement::Auto);
+
+        let definition = compile(&args, placement, None).unwrap();
         let value = serde_json::to_value(&definition).unwrap();
-        assert!(value["steps"][1]["cook"].get("placement").is_none());
+        assert_eq!(value["steps"][1]["cook"]["placement"], "lab");
         assert_eq!(value["steps"][1]["join"], "all");
         assert!(!value["steps"][0]["homeboy"]
             .as_array()
             .unwrap()
             .contains(&json!("--bundle-runner")));
+
+        // The Cook the workflow runs for a child resolves to Lab admission.
+        let state = InstanceState::new(&definition, "wf-auto-test", BTreeMap::new());
+        let (state, _) = advance(&definition, &state, &Event::Start, 1);
+        let (_, commands) = advance(
+            &definition,
+            &state,
+            &Event::StepFinished(StepResult {
+                key: state.steps["prepare"].key.clone().unwrap(),
+                status: FinishedStatus::Succeeded,
+                output: Some(json!({
+                    "base": "main",
+                    "children": [{
+                        "issue_url": ISSUES[0],
+                        "prompt": "fix it",
+                        "branch": "fix/issue-1",
+                        "worktree": "scratch@fix-issue-1",
+                    }],
+                })),
+                error: None,
+                outcome: None,
+                run_id: None,
+                usage: None,
+            }),
+            2,
+        );
+        let Some(Command::SubmitStep(step)) = commands.first() else {
+            panic!("expected a child Cook submission: {commands:?}")
+        };
+        let SubmissionKind::Cook { args, .. } = &step.kind else {
+            panic!("expected a Cook")
+        };
+        let mut child = vec!["homeboy", "--wait", "--output", "/tmp/out.json"];
+        child.extend(["agent-task", "cook"]);
+        child.extend(args.iter().map(String::as_str));
+        child.extend([
+            "--cook-id",
+            "cook-child",
+            "--workflow-instance",
+            "wf-auto-test",
+        ]);
+        let child = Cli::try_parse_from(child).expect("child Cook argv parses");
+        let preflight = crate::cli_runtime::resolve_preflight_for_test(&child, Some(busy_lab()))
+            .expect("child queues for Lab");
+        assert!(preflight.queued_for_lab_admission());
+        assert_eq!(
+            preflight.placement.selected,
+            homeboy_lab_contract::EffectiveExecutionPlacement::Lab
+        );
+        assert!(
+            crate::commands::infra::route::cook_requires_unmaterialized_admission_for_placement(
+                child.placement,
+                &preflight,
+            )
+        );
+        assert!(matches!(
+            crate::commands::infra::route::cook_admission_decision(&preflight),
+            crate::commands::infra::route::CookAdmissionDecision::Indeterminate { reason, .. }
+                if reason.starts_with("queued for Lab admission")
+        ));
     }
 
     /// #15672: a public `--verify-file` gate naming a machine-local path is

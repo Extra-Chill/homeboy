@@ -1726,39 +1726,19 @@ impl CliRuntime {
             return std::process::ExitCode::from(exit_code_to_u8(exit_code));
         }
         if crate::core::parsed_command_preflight::captured_result().is_none() {
-            let (lab_readiness, selected_runner_id) = parsed_command_runner_evidence(
+            let result = match resolve_live_parsed_command_preflight(
                 &cli,
-                &preflight_input,
-                live_lab_readiness,
-                crate::runner::lab_runner_wait_target,
-            );
-            let result = match crate::core::parsed_command_preflight::resolve_with_local_execution_policy(
                 normalized.clone(),
                 preflight_input.clone(),
-                crate::core::parsed_command_preflight::ParsedCommandPolicySnapshot {
-                    resource_admission_evidence:
-                        crate::core::parsed_command_preflight::ResourceAdmissionEvidence::Unavailable,
-                    resource_policy: None,
-                    lab_readiness: lab_readiness
-                        .as_ref()
-                        .map(|readiness| parsed_lab_readiness_snapshot(&cli, readiness)),
-                    selected_runner_id: selected_runner_id.clone(),
-                    generic_route: generic_route_policy_snapshot(&cli, selected_runner_id.clone()),
-                    deferred_pressure_refusal: false,
-                    runner_admitted: selected_runner_id.as_ref().is_some_and(|runner_id| {
-                        lab_readiness.as_ref().is_some_and(|readiness| {
-                            readiness.state
-                                == crate::runner::runners::LabRunnerReadinessState::ConnectedReady
-                                && readiness.available_runner_ids.contains(runner_id)
-                        })
-                    }),
-                    auto_local_capacity_fallback: false,
-                },
-                lab_local_execution_denial(&cli),
             ) {
                 Ok(result) => result,
                 Err(err) => {
-                    output_runtime::emit_json_result_for_identity(Err(err), output_file.as_deref(), 2, &command_identity);
+                    output_runtime::emit_json_result_for_identity(
+                        Err(err),
+                        output_file.as_deref(),
+                        2,
+                        &command_identity,
+                    );
                     return std::process::ExitCode::from(2);
                 }
             };
@@ -1948,6 +1928,46 @@ impl CliRuntime {
         self.extension_discovery
             .get_or_init(collect_extension_cli_info_metadata_only)
     }
+}
+
+/// Resolve a parsed command's placement from live Lab evidence, the decision
+/// the CLI captures when hot-command preflight did not. A cook-batch resolves
+/// its children's placement through this same resolver (#20151).
+pub(crate) fn resolve_live_parsed_command_preflight(
+    cli: &Cli,
+    normalized: Vec<String>,
+    preflight_input: crate::core::parsed_command_preflight::ParsedCommandPreflightInput,
+) -> crate::core::Result<crate::core::parsed_command_preflight::ParsedCommandPreflightResult> {
+    let (lab_readiness, selected_runner_id) = parsed_command_runner_evidence(
+        cli,
+        &preflight_input,
+        live_lab_readiness,
+        crate::runner::lab_runner_wait_target,
+    );
+    crate::core::parsed_command_preflight::resolve_with_local_execution_policy(
+        normalized,
+        preflight_input,
+        crate::core::parsed_command_preflight::ParsedCommandPolicySnapshot {
+            resource_admission_evidence:
+                crate::core::parsed_command_preflight::ResourceAdmissionEvidence::Unavailable,
+            resource_policy: None,
+            lab_readiness: lab_readiness
+                .as_ref()
+                .map(|readiness| parsed_lab_readiness_snapshot(cli, readiness)),
+            selected_runner_id: selected_runner_id.clone(),
+            generic_route: generic_route_policy_snapshot(cli, selected_runner_id.clone()),
+            deferred_pressure_refusal: false,
+            runner_admitted: selected_runner_id.as_ref().is_some_and(|runner_id| {
+                lab_readiness.as_ref().is_some_and(|readiness| {
+                    readiness.state
+                        == crate::runner::runners::LabRunnerReadinessState::ConnectedReady
+                        && readiness.available_runner_ids.contains(runner_id)
+                })
+            }),
+            auto_local_capacity_fallback: false,
+        },
+        lab_local_execution_denial(cli),
+    )
 }
 
 /// Revalidate the recorded Cook through the normal placement policy when an
