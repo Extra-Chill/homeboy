@@ -319,6 +319,8 @@ runs:
         PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
         SCOPE_INPUT: ${{ inputs.scope }}
+        COMMANDS_INPUT: ${{ inputs.commands }}
+        HOMEBOY_PREPARE_ONLY: ${{ inputs.prepare-only }}
       run: bash ${{ github.action_path }}/scripts/core/phase-progress.sh run changed_scope_resolution -- bash ${{ github.action_path }}/scripts/scope/resolve.sh
 
     - name: Resolve commands
