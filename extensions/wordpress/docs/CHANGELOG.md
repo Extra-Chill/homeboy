@@ -2,6 +2,11 @@
 
 All notable changes to the **wordpress** extension will be documented in this file.
 
+## [4.0.1] - 2026-12-04
+
+### Changed
+- serve bench controls as workload settings and drop dead HOMEBOY_BENCH_* inputs
+
 ## [4.0.0] - 2026-12-04
 
 ### Changed
