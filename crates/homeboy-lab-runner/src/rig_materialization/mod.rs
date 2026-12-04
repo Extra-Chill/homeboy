@@ -439,7 +439,8 @@ pub(super) fn sync_lab_offload_rigs(
             RunnerExecOptions::command(install_command)
                 .with_cwd(remote_cwd)
                 .with_env(rig_registry_env(registry_root))
-                .with_capability_preflight(rig_install_capability_preflight()),
+                .with_capability_preflight(rig_install_capability_preflight())
+                .for_setup_step("rig-install"),
         )?;
 
         if exit_code != 0 {
@@ -931,7 +932,8 @@ fn write_runner_json(
     let (output, exit_code) = exec(
         runner_id,
         RunnerExecOptions::command(vec!["sh".to_string(), "-c".to_string(), command])
-            .with_cwd(remote_cwd),
+            .with_cwd(remote_cwd)
+            .for_setup_step("broker-target-config"),
     )?;
     if exit_code != 0 {
         return Err(Error::validation_invalid_argument(

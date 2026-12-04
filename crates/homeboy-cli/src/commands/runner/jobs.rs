@@ -130,10 +130,11 @@ pub(super) fn job(command: RunnerJobCommand) -> CmdResult<RunnerJobCommandOutput
             poll_ms,
             cursor,
             json,
+            verbose,
             compact,
             tail_kb,
         } => map_daemon_job(job_logs(
-            &runner_id, &job_id, follow, poll_ms, cursor, json, compact, tail_kb,
+            &runner_id, &job_id, follow, poll_ms, cursor, json, verbose, compact, tail_kb,
         )),
         RunnerJobCommand::Cancel { runner_id, job_id } => {
             map_daemon_job(job_cancel(&runner_id, &job_id))
@@ -346,6 +347,10 @@ fn job_cancel(runner_id: &str, job_id: &str) -> CmdResult<RunnerJobOutput> {
     ))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Mirrors the runner job logs options."
+)]
 fn job_logs(
     runner_id: &str,
     job_id: &str,
@@ -353,6 +358,7 @@ fn job_logs(
     poll_ms: u64,
     cursor: Option<u64>,
     json: bool,
+    verbose: bool,
     compact: bool,
     tail_kb: Option<usize>,
 ) -> CmdResult<RunnerJobOutput> {
@@ -374,8 +380,27 @@ fn job_logs(
         )?,
     };
 
-    let stream_human_events = follow && !json && !compact && tail_kb.is_none();
-    emit_new_job_events(&snapshot.events, &mut emitted_sequence, stream_human_events);
+    let setup_step = (!verbose)
+        .then(|| job_setup_step(&snapshot.job))
+        .flatten()
+        .map(str::to_string);
+    let summarize_setup = setup_step.is_some();
+    let stream_human_events = follow && !json && !compact && tail_kb.is_none() && !summarize_setup;
+    if let Some(projection) = snapshot
+        .job
+        .runner_job_projection
+        .as_ref()
+        .filter(|_| verbose && !json)
+    {
+        eprintln!("Command: {}", projection.command);
+    }
+    let mut streamed = [false; 2];
+    emit_new_job_events(
+        &snapshot.events,
+        &mut emitted_sequence,
+        stream_human_events,
+        &mut streamed,
+    );
     let stop = Arc::new(AtomicBool::new(false));
     if follow {
         // The handler only requests a cooperative exit; it never cancels the
@@ -418,17 +443,17 @@ fn job_logs(
                 ));
             }
         };
-        emit_new_job_events(&snapshot.events, &mut emitted_sequence, stream_human_events);
+        emit_new_job_events(
+            &snapshot.events,
+            &mut emitted_sequence,
+            stream_human_events,
+            &mut streamed,
+        );
     }
-    let runner_job = homeboy::runner::runners::RunnerJob::from_recorded_job(
-        runner_id,
-        "runner.job.logs",
-        &snapshot.job,
-    );
-    // A running job's output reaches its events only when it finishes; until
-    // then the daemon serves the live tail. Best effort: a daemon without the
-    // route still answers with the job's events.
-    let live_output = (!runner_job_terminal(snapshot.job.status))
+
+    // Prefer the captured result at terminality. For a running job the daemon
+    // serves a live tail. Older daemons can still answer with recorded events.
+    let live_output = (!summarize_setup && !runner_job_terminal(snapshot.job.status))
         .then(|| {
             runner::runner_job_live_output(runner_id, job_id)
                 .ok()
@@ -438,33 +463,54 @@ fn job_logs(
 
     let tail_bytes = tail_kb.map(|kb| kb.saturating_mul(1024));
     let recorded_event_count = snapshot.events.len();
-    let events = job_events_after_cursor(snapshot.events, requested_cursor);
-    let human_events =
-        (!json && !stream_human_events && !compact && tail_bytes.is_none()).then(|| events.clone());
-    let projection =
-        super::log_projection::project_job_log(events, compact, tail_bytes, live_output.as_ref());
-    let events_note = job_log_events_note(
-        &snapshot.job,
-        recorded_event_count,
-        requested_cursor,
-        json,
-        projection.events.len(),
+    // A setup summary describes the job, not just the events after a cursor.
+    let events = job_events_after_cursor(
+        snapshot.events,
+        if summarize_setup { 0 } else { requested_cursor },
     );
+    let human_events =
+        (!json && !summarize_setup && !stream_human_events && !compact && tail_bytes.is_none())
+            .then(|| events.clone());
+    let mut projection =
+        super::log_projection::project_job_log(events, compact, tail_bytes, live_output.as_ref());
+    let setup_summary = setup_step
+        .as_deref()
+        .map(|step| summarize_setup_log(&mut snapshot.job, &mut projection, step));
+    let runner_job = homeboy::runner::runners::RunnerJob::from_recorded_job(
+        runner_id,
+        "runner.job.logs",
+        &snapshot.job,
+    );
+    let events_note = if summarize_setup {
+        Some("internal setup job; pass --verbose for the command and events".to_string())
+    } else {
+        job_log_events_note(
+            &snapshot.job,
+            recorded_event_count,
+            requested_cursor,
+            json,
+            projection.events.len(),
+        )
+    };
     if !json {
-        if !stream_human_events {
+        if let Some(summary) = setup_summary {
+            eprintln!("{summary}");
+        } else if !stream_human_events {
             eprint!(
                 "{}",
-                render_human_job_events(human_events.as_deref(), &projection)
+                render_human_job_events(human_events.as_deref(), &projection, verbose)
             );
         }
         let exit = projection
             .exit_code
             .map(|code| format!(" exit {code}"))
             .unwrap_or_default();
-        eprintln!(
-            "job {job_id} {}{exit} through cursor {emitted_sequence}",
-            format!("{:?}", snapshot.job.status).to_ascii_lowercase(),
-        );
+        if !summarize_setup || follow {
+            eprintln!(
+                "job {job_id} {}{exit} through cursor {emitted_sequence}",
+                snapshot.job.status.as_str()
+            );
+        }
     }
     if let Some(session) = recovery_session.take() {
         runner::close_transport(&session);
@@ -499,6 +545,34 @@ fn job_logs(
         },
         0,
     ))
+}
+
+fn job_setup_step(job: &homeboy::core::api_jobs::Job) -> Option<&str> {
+    job.runner_job_projection
+        .as_ref()?
+        .lifecycle
+        .as_ref()?
+        .setup_step
+        .as_deref()
+}
+
+fn summarize_setup_log(
+    job: &mut homeboy::core::api_jobs::Job,
+    log: &mut super::log_projection::JobLogProjection,
+    step: &str,
+) -> String {
+    if let Some(projection) = &mut job.runner_job_projection {
+        projection.command = step.to_string();
+    }
+    log.events.clear();
+    log.stdout = None;
+    log.stderr = None;
+    log.orchestration_provenance = None;
+    let exit = log
+        .exit_code
+        .map(|code| format!(" (exit {code})"))
+        .unwrap_or_default();
+    format!("Setup step {step}: {}{exit}", job.status.as_str())
 }
 
 const MAX_RECONNECTS: u8 = 3;
@@ -554,7 +628,23 @@ fn reject_unknown_daemon_owner(job_id: &str) -> homeboy::core::Result<()> {
     Ok(())
 }
 
-fn emit_new_job_events(events: &[JobEvent], emitted_sequence: &mut u64, render: bool) {
+fn command_output_chunk(event: &JobEvent) -> Option<(usize, &str)> {
+    let data = event.data.as_ref()?;
+    if event.kind != JobEventKind::Progress || data["phase"] != "command_output" {
+        return None;
+    }
+    Some((
+        usize::from(data["stderr"].as_bool().unwrap_or(false)),
+        data["text"].as_str()?,
+    ))
+}
+
+fn emit_new_job_events(
+    events: &[JobEvent],
+    emitted_sequence: &mut u64,
+    render: bool,
+    streamed: &mut [bool; 2],
+) {
     let has_stdout = events
         .iter()
         .any(|event| event.kind == JobEventKind::Stdout);
@@ -562,10 +652,22 @@ fn emit_new_job_events(events: &[JobEvent], emitted_sequence: &mut u64, render: 
         .iter()
         .any(|event| event.kind == JobEventKind::Stderr);
     for event in new_job_events(events, emitted_sequence) {
-        if render {
+        if !render {
+            continue;
+        }
+        if let Some((stream, text)) = command_output_chunk(event) {
+            eprint!("{text}");
+            streamed[stream] |= !text.is_empty();
+        } else if !(event.kind == JobEventKind::Stdout && streamed[0]
+            || event.kind == JobEventKind::Stderr && streamed[1])
+        {
             eprintln!(
                 "{}",
-                format_job_event_with_streams(event, !has_stdout, !has_stderr)
+                format_job_event_with_streams(
+                    event,
+                    !has_stdout && !streamed[0],
+                    !has_stderr && !streamed[1],
+                )
             );
         }
     }
@@ -574,6 +676,7 @@ fn emit_new_job_events(events: &[JobEvent], emitted_sequence: &mut u64, render: 
 fn render_human_job_events(
     events: Option<&[JobEvent]>,
     projection: &super::log_projection::JobLogProjection,
+    verbose: bool,
 ) -> String {
     let events = events.unwrap_or(&projection.events);
     let has_stdout = events
@@ -584,6 +687,7 @@ fn render_human_job_events(
         .any(|event| event.kind == JobEventKind::Stderr);
     let mut rendered = events
         .iter()
+        .filter(|event| verbose || command_output_chunk(event).is_none())
         .map(|event| format_job_event_with_streams(event, !has_stdout, !has_stderr))
         .collect::<Vec<_>>()
         .join("\n");
@@ -747,23 +851,40 @@ fn format_job_event_with_streams(
             let mut data = data.clone();
             if event.kind == JobEventKind::Result {
                 if let Some(data) = data.as_object_mut() {
-                    if !include_result_stdout {
-                        data.remove("stdout");
-                    }
-                    if !include_result_stderr {
-                        data.remove("stderr");
-                    }
+                    data.remove("command");
+                    data.remove("stdout");
+                    data.remove("stderr");
                 }
             }
             serde_json::to_string(&data).unwrap_or_else(|_| "null".to_string())
         })
         .unwrap_or_default();
-    match (message.is_empty(), data.is_empty()) {
+    let mut rendered = match (message.is_empty(), data.is_empty()) {
         (true, true) => format!("#{:04} {}", event.sequence, kind),
         (false, true) => format!("#{:04} {} {}", event.sequence, kind, message),
         (true, false) => format!("#{:04} {} {}", event.sequence, kind, data),
         (false, false) => format!("#{:04} {} {} {}", event.sequence, kind, message, data),
+    };
+    if event.kind == JobEventKind::Result {
+        for (label, include) in [
+            ("stdout", include_result_stdout),
+            ("stderr", include_result_stderr),
+        ] {
+            if let Some(text) = event
+                .data
+                .as_ref()
+                .and_then(|data| data[label].as_str())
+                .filter(|text| include && !text.is_empty())
+            {
+                rendered.push_str(&format!("\n[{label}]\n{text}"));
+                // Leave the final line delimiter to the caller.
+                if rendered.ends_with('\n') {
+                    rendered.pop();
+                }
+            }
+        }
     }
+    rendered
 }
 
 fn runner_job_terminal(status: JobStatus) -> bool {
@@ -1134,26 +1255,33 @@ mod tests {
         let blob = "unique-failure-output".repeat(200);
         let events = vec![
             JobEvent {
+                data: Some(
+                    serde_json::json!({"phase": "command_output", "text": "duplicate progress chunk"}),
+                ),
+                ..event(1)
+            },
+            JobEvent {
                 kind: JobEventKind::Stdout,
                 message: Some(blob.clone()),
-                ..event(1)
+                ..event(2)
             },
             JobEvent {
                 kind: JobEventKind::Result,
                 data: Some(serde_json::json!({
                     "exit_code": 1,
                     "stdout": blob,
-                    "stderr": "terminal diagnostic"
+                    "stderr": "terminal diagnostic\nsecond diagnostic\n"
                 })),
-                ..event(2)
+                ..event(3)
             },
         ];
         let projection =
             super::super::log_projection::project_job_log(events.clone(), false, None, None);
 
-        let human = render_human_job_events(Some(&events), &projection);
+        let human = render_human_job_events(Some(&events), &projection, false);
         assert_eq!(human.matches("unique-failure-output").count(), 200);
-        assert!(human.contains("terminal diagnostic"));
+        assert!(human.contains("terminal diagnostic\nsecond diagnostic\n"));
+        assert!(!human.contains("duplicate progress chunk"));
 
         let json = serde_json::to_string(&projection.events).expect("serialize JSON event page");
         assert_eq!(json.matches("unique-failure-output").count(), 200);
@@ -1162,6 +1290,42 @@ mod tests {
             job_log_payload_events(true, projection.events.clone()).len(),
             projection.events.len()
         );
+    }
+
+    #[test]
+    fn setup_log_summary_does_not_disclose_script_from_metadata_or_events() {
+        let script = "bash -lc set -eu\nln -s extension-runtime target";
+        let mut job = job(JobStatus::Succeeded, 1);
+        job.runner_job_projection = Some(
+            serde_json::from_value(serde_json::json!({
+                "runner_id": "lab", "source": "daemon", "kind": "runner.exec",
+                "command": script,
+                "lifecycle": { "setup_step": "extension-runtime-overlay" }
+            }))
+            .unwrap(),
+        );
+        let events = vec![JobEvent {
+            kind: JobEventKind::Result,
+            data: Some(
+                serde_json::json!({ "command": script, "exit_code": 0, "stdout": "setup output" }),
+            ),
+            ..event(1)
+        }];
+        let mut log = super::super::log_projection::project_job_log(events, false, None, None);
+        // The verbose path keeps the original command and event data.
+        assert!(serde_json::to_string(&job).unwrap().contains("ln -s"));
+        assert!(serde_json::to_string(&log.events)
+            .unwrap()
+            .contains("ln -s"));
+        let step = job_setup_step(&job).unwrap().to_string();
+        assert_eq!(
+            summarize_setup_log(&mut job, &mut log, &step),
+            "Setup step extension-runtime-overlay: succeeded (exit 0)"
+        );
+        assert!(!serde_json::to_string(&job).unwrap().contains("ln -s"));
+        assert!(log.events.is_empty());
+        assert!(log.stdout.is_none());
+        assert_eq!(log.exit_code, Some(0));
     }
 
     #[test]
@@ -1204,7 +1368,7 @@ mod tests {
         ];
         let projection = super::super::log_projection::project_job_log(events, true, None, None);
 
-        let human = render_human_job_events(None, &projection);
+        let human = render_human_job_events(None, &projection, false);
 
         assert!(
             human.len() < 5_000,

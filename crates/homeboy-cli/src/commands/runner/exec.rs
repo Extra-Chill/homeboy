@@ -179,6 +179,7 @@ pub(super) fn execute(input: RunnerExecInput) -> CmdResult<RunnerExecOutput> {
         allow_concurrent,
         mirror_evidence: !read_only_artifact,
         print_handoff: should_print_handoff(raw, read_only_artifact),
+        setup_step: None,
         read_only_artifact_access: read_only_artifact,
     };
     let mut request = runner::RunnerExecRequest::new(runner_id, options);

@@ -408,6 +408,7 @@ fn lab_runner_exec_options(
         allow_concurrent: false,
         mirror_evidence: context.mirror_evidence,
         print_handoff: context.print_handoff,
+        setup_step: None,
         read_only_artifact_access: false,
     }
 }

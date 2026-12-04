@@ -72,6 +72,7 @@ fn start_direct_daemon_job(
         true,
         false,
         None,
+        None,
         false,
     )
     .expect("zero-wait direct daemon handoff");
@@ -185,6 +186,7 @@ fn watch_follow_reproduces_the_daemon_event_log_and_reports_promotion_once() {
             false,
             false,
             false,
+            None,
             None,
             false,
         )
@@ -352,6 +354,7 @@ fn attached_hydration_heartbeats_past_owner_deadline_while_watch_is_stalled() {
             false,
             false,
             false,
+            None,
             None,
             false,
         );
