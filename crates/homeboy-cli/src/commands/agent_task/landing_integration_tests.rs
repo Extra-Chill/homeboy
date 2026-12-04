@@ -1,0 +1,259 @@
+use crate::cli_surface::{Cli, Commands};
+use clap::Parser;
+use homeboy::agents::{
+    agent_task::{AgentTaskCandidate, AgentTaskOutcome, AgentTaskOutcomeStatus},
+    agent_task_lifecycle as lifecycle,
+    agent_task_schedule::{
+        AgentTaskAggregate, AgentTaskAggregateTotals, AGENT_TASK_AGGREGATE_SCHEMA,
+    },
+};
+use serde_json::{json, Value};
+
+use super::super::{cook_batch, tests::support::test_plan};
+
+fn pr(number: usize) -> String {
+    format!("https://github.com/o/r/pull/{number}")
+}
+
+fn publish(cook: &str, number: usize) {
+    let plan = test_plan();
+    let store = lifecycle::AgentTaskLifecycleStore::from_environment().unwrap();
+    lifecycle::submit_plan(&plan, Some(cook)).unwrap();
+    lifecycle::record_cook_attempt_in_store(&store, cook, 1, cook).unwrap();
+    lifecycle::rewrite_record_for_test(cook, |record| {
+        record.metadata["cook_id"] = json!(cook);
+        record.metadata["cook_attempt"] = json!(1);
+        homeboy_agents::agent_task_service::set_cook_delivery_artifact_for_test(
+            &mut record.metadata,
+            "/finalization",
+            json!({"status": "draft_published", "pr_url": pr(number),
+                "publication_proof": {"publication_sha": format!("pub-{number}")}}),
+        );
+    })
+    .unwrap();
+    let aggregate = AgentTaskAggregate {
+        schema: AGENT_TASK_AGGREGATE_SCHEMA.into(),
+        plan_id: plan.plan_id.clone(),
+        totals: AgentTaskAggregateTotals {
+            queued: 1,
+            succeeded: 1,
+            ..Default::default()
+        },
+        outcomes: vec![AgentTaskOutcome {
+            task_id: "task-a".into(),
+            status: AgentTaskOutcomeStatus::Succeeded,
+            candidate: Some(AgentTaskCandidate {
+                base_sha: "base-0".into(),
+                candidate_sha: format!("pub-{number}"),
+                tree_sha: "candidate-tree".into(),
+            }),
+            ..Default::default()
+        }],
+        events: Vec::new(),
+        artifact_lineage: Vec::new(),
+        child_runs: Vec::new(),
+        artifact_bindings: Vec::new(),
+        queue: Default::default(),
+    };
+    lifecycle::record_run_aggregate_in_store(&store, cook, &plan, &aggregate).unwrap();
+}
+
+#[test]
+fn ship_batch_resolves_published_cooks_in_instance_order() {
+    crate::test_support::with_isolated_home(|_| {
+        let instance = "wf-cook-batch-ship";
+        let cooks = ["cook-z", "cook-a", "cook-m"];
+        let mut snapshot = json!({
+            "instance": instance, "workflow": "cook-batch", "status": "succeeded",
+            "steps": {"cook": {"items": cooks.iter().enumerate().map(|(index, cook)|
+                json!({"index": index, "run_id": cook, "phase": "done", "outcome": "succeeded"})
+            ).collect::<Vec<_>>()}}
+        });
+        for (cook, number) in cooks.into_iter().zip([8, 4, 6]) {
+            assert!(cook_batch::ship_children(&snapshot).is_err());
+            assert!(cook_batch::batch_status_view(&snapshot)
+                .get("ship_command")
+                .is_none());
+            publish(cook, number);
+        }
+        assert_eq!(
+            cook_batch::ship_children(&snapshot).unwrap(),
+            [
+                format!("cook-z={}", pr(8)),
+                format!("cook-a={}", pr(4)),
+                format!("cook-m={}", pr(6)),
+            ]
+        );
+        assert_eq!(
+            cook_batch::batch_status_view(&snapshot)["ship_command"],
+            format!("homeboy agent-task ship --batch {instance}")
+        );
+        assert!(
+            Cli::try_parse_from(["homeboy", "agent-task", "ship", "--batch", instance]).is_ok()
+        );
+        assert!(Cli::try_parse_from([
+            "homeboy",
+            "agent-task",
+            "ship",
+            "--batch",
+            instance,
+            "--child",
+            &pr(8)
+        ])
+        .is_err());
+        snapshot["workflow"] = json!("other");
+        assert!(cook_batch::ship_children(&snapshot).is_err());
+    });
+}
+
+#[test]
+fn fanout_help_names_ship_batch_input() {
+    let error = Cli::try_parse_from(["homeboy", "agent-task", "fanout", "--help"])
+        .err()
+        .expect("help output");
+    assert_eq!(error.kind(), clap::error::ErrorKind::DisplayHelp);
+    assert!(error
+        .to_string()
+        .contains("homeboy agent-task ship --batch <instance>"));
+}
+
+#[cfg(unix)]
+fn run_ordered_ship(closed: bool, skip_blocked: bool) -> (Value, i32, Vec<String>) {
+    use homeboy::core::test_support::EnvVarGuard;
+
+    // Model a base that changes with each merge. A branch update creates a
+    // real-looking merge lineage, so Ship must authenticate each updated head.
+    const FORGE: &str = r#"#!/bin/sh
+set -eu
+cd "${SHIP_FORGE_DIR:?}"
+base=$(wc -l < merges | tr -d ' ')
+case "$1 $2" in
+  'pr view')
+    n=${3##*/}
+    state=OPEN status=CLEAN check=SUCCESS head=pub-$n
+    if [ -f "head-$n" ]; then head=$(cat "head-$n"); fi
+    if grep -qx "$n" merges; then
+      state=MERGED
+    elif [ "$n" = 1 ] && [ -f closed ]; then
+      state=CLOSED
+    elif [ "$n" = 1 ] && [ ! -f seen-1 ]; then
+      touch seen-1
+      check=PENDING
+    fi
+    # No strict branch protection: both cached baseRefOid and CLEAN can lag.
+    printf '{"state":"%s","baseRefName":"main","baseRefOid":"base-0","headRefOid":"%s","mergeStateStatus":"%s","statusCheckRollup":[{"name":"test","state":"%s"}]}' "$state" "$head" "$status" "$check"
+    ;;
+  'pr update-branch')
+    n=${3##*/}
+    printf 'update %s base-%s\n' "$n" "$base" >> actions
+    printf 'update-%s-%s\n' "$n" "$base" > "head-$n"
+    ;;
+  'pr merge')
+    n=${3##*/}
+    printf 'merge %s\n' "$n" >> actions
+    printf '%s\n' "$n" >> merges
+    ;;
+  'api repos/o/r/'*)
+    case "$2" in
+      */commits/pub-*) printf '{"commit":{"tree":{"sha":"publication-tree"}}}' ;;
+      */commits/update-*)
+        head=${2##*/}
+        rest=${head#update-}
+        printf '{"parents":[{"sha":"pub-%s"},{"sha":"base-%s"}]}' "${rest%-*}" "${rest#*-}"
+        ;;
+      */compare/main...*)
+        head=${2#*...}
+        head=${head%%\?*}
+        case "$head" in pub-*) at=0 ;; update-*) at=${head##*-} ;; *) exit 2 ;; esac
+        printf '{"base_commit":{"sha":"base-%s"},"behind_by":%s}' "$base" "$((base - at))"
+        ;;
+      */compare/base-*) printf '{"status":"identical"}' ;;
+      *) exit 2 ;;
+    esac
+    ;;
+  *) printf 'unexpected forge command: %s\n' "$*" >&2; exit 2 ;;
+esac
+"#;
+
+    crate::test_support::with_isolated_home(|home| {
+        let root = home.path();
+        homeboy_test_support::write_executable(&root.join("gh"), FORGE, 0o755).unwrap();
+        std::fs::write(root.join("merges"), "").unwrap();
+        std::fs::write(root.join("actions"), "").unwrap();
+        if closed {
+            std::fs::write(root.join("closed"), "").unwrap();
+        }
+        let _forge = EnvVarGuard::set("SHIP_FORGE_DIR", root.display().to_string());
+        let _path = EnvVarGuard::set("PATH", format!("{}:/usr/bin:/bin", root.display()));
+        let mut argv = [
+            "homeboy",
+            "agent-task",
+            "ship",
+            "--ordered",
+            "--poll-seconds",
+            "1",
+            "--timeout-seconds",
+            "20",
+        ]
+        .map(str::to_string)
+        .to_vec();
+        if skip_blocked {
+            argv.push("--skip-blocked".into());
+        }
+        for number in 1..=3 {
+            let cook = format!("cook-{number}");
+            publish(&cook, number);
+            argv.extend(["--child".to_string(), format!("{cook}={}", pr(number))]);
+        }
+        let Commands::AgentTask(args) = Cli::try_parse_from(argv).unwrap().command else {
+            unreachable!()
+        };
+        let (result, code) = super::super::run(args).unwrap();
+        let actions = std::fs::read_to_string(root.join("actions")).unwrap();
+        (result, code, actions.lines().map(str::to_string).collect())
+    })
+}
+
+#[cfg(unix)]
+#[test]
+fn ordered_ship_refreshes_later_green_children_after_each_merge() {
+    let (result, code, actions) = run_ordered_ship(false, false);
+    assert_eq!(code, 0, "{result}");
+    assert_eq!(
+        actions,
+        [
+            "merge 1",
+            "update 2 base-1",
+            "update 3 base-1",
+            "merge 2",
+            "update 3 base-2",
+            "merge 3"
+        ]
+    );
+    let children = result["children"].as_array().unwrap();
+    assert!(children.iter().all(|child| child["state"] == "merged"));
+    assert!(children[2]["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|event| event["detail"]["reason"]
+            == "checks green; awaiting earlier children in the ordered queue"));
+}
+
+#[cfg(unix)]
+#[test]
+fn ordered_ship_stops_on_a_block_unless_skipping_is_explicit() {
+    for skip in [false, true] {
+        let (result, code, actions) = run_ordered_ship(true, skip);
+        assert_eq!(code, 1);
+        let blocked = &result["children"][0];
+        assert_eq!(blocked["state"], "blocked");
+        assert_eq!(blocked["operator_reason"], "PR is closed without merging");
+        if skip {
+            assert_eq!(actions, ["merge 2", "update 3 base-1", "merge 3"]);
+        } else {
+            assert!(actions.is_empty(), "{actions:?}");
+            assert_eq!(result["children"][1]["timed_out"], false);
+        }
+    }
+}

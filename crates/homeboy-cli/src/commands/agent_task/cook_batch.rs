@@ -229,6 +229,7 @@ fn cook_batch(mut args: AgentTaskFanoutCookBatchArgs, placement: Placement) -> C
             json!(format!("homeboy agent-task status --batch {instance}"));
     }
     view["notification_resolution"] = json!(notification_resolution);
+    view["ship_command"] = json!(ship_command(view["instance"].as_str().unwrap_or(&instance)));
     Ok((view, code))
 }
 
@@ -820,6 +821,44 @@ pub(super) fn compact_batch_status(
     ))
 }
 
+fn ship_command(instance: &str) -> String {
+    format!("homeboy agent-task ship --batch {instance}")
+}
+
+fn published_children(children: &[Value]) -> Result<Vec<String>> {
+    let invalid = |message| Error::validation_invalid_argument("--batch", message, None, None);
+    if children.is_empty() {
+        return Err(invalid(
+            "the cook-batch has not declared its children".to_string(),
+        ));
+    }
+    children.iter().map(|child| {
+        let cook = child["child_id"].as_str().unwrap_or_default();
+        match child["pr_url"].as_str().filter(|url| !url.is_empty()) {
+            Some(url) if !cook.is_empty() && child["published"] == true => Ok(format!("{cook}={url}")),
+            _ => Err(invalid(format!("Cook `{cook}` has no published PR; inspect the batch with `homeboy workflow status` or pass explicit --child inputs"))),
+        }
+    }).collect()
+}
+
+pub(super) fn ship_children(snapshot: &Value) -> Result<Vec<String>> {
+    if snapshot["workflow"] != COOK_BATCH_WORKFLOW_ID {
+        return Err(Error::validation_invalid_argument(
+            "--batch",
+            "expected a fanout cook-batch workflow instance",
+            None,
+            None,
+        ));
+    }
+    let view = batch_status_view(snapshot);
+    published_children(
+        view["children"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default(),
+    )
+}
+
 /// Enrich a controller snapshot without replacing its workflow fields.
 pub(crate) fn batch_status_view(view: &Value) -> Value {
     if view["workflow"] != COOK_BATCH_WORKFLOW_ID {
@@ -887,6 +926,9 @@ pub(crate) fn batch_status_view(view: &Value) -> Value {
         } else {
             "the batch has not declared its children yet".to_string()
         });
+    }
+    if published_children(&children).is_ok() {
+        rollup["ship_command"] = json!(ship_command(instance));
     }
     let mut enriched = view.clone();
     if let Some(object) = enriched.as_object_mut() {
@@ -1038,10 +1080,9 @@ pub(crate) fn child_run(cook_id: &str) -> Option<Vec<(&'static str, Value)>> {
     let record = child_record(&store, cook_id)?;
     let run = homeboy::agents::agent_task_service::control_plane_run(&record.run_id).ok()?;
     let verdict = crate::commands::cook_verdict::cook_verdict(&run);
-    let pr_url =
-        homeboy::agents::agent_task_service::CookDelivery::from_run_metadata(&record.metadata)
-            .as_ref()
-            .and_then(|delivery| delivery.pr_url().map(str::to_string));
+    let delivery =
+        homeboy::agents::agent_task_service::CookDelivery::from_run_metadata(&record.metadata);
+    let pr_url = delivery.as_ref().and_then(|delivery| delivery.pr_url());
     let candidate = record
         .candidate
         .as_ref()
@@ -1069,6 +1110,12 @@ pub(crate) fn child_run(cook_id: &str) -> Option<Vec<(&'static str, Value)>> {
         ("reason", json!(verdict.reason)),
         ("candidate", candidate),
         ("pr_url", json!(pr_url)),
+        (
+            "published",
+            json!(delivery
+                .as_ref()
+                .is_some_and(|delivery| delivery.published())),
+        ),
         ("publication", json!(verdict.publication)),
         (
             "merged",

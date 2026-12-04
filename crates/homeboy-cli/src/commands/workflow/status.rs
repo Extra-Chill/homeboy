@@ -42,7 +42,7 @@ pub(crate) fn status_view(view: &Value) -> Value {
             .map(|action| json!(action))
             .unwrap_or(Value::Null)
     };
-    json!({
+    let mut result = json!({
         "schema": WORKFLOW_STATUS_SCHEMA,
         "instance": instance,
         "workflow": view["workflow"],
@@ -53,7 +53,11 @@ pub(crate) fn status_view(view: &Value) -> Value {
         "next_action": next_action,
         "show_command": format!("homeboy runs show {instance}"),
         "cancel_command": format!("homeboy workflow cancel {instance}"),
-    })
+    });
+    if let Some(command) = view.get("ship_command") {
+        result["ship_command"] = command.clone();
+    }
+    result
 }
 
 fn batch_cook(child: &Value) -> Value {
@@ -280,6 +284,24 @@ mod tests {
             );
             assert_eq!(status["counts"]["succeeded"], 0);
             assert_eq!(status["counts"]["unknown"], 1);
+            assert!(status.get("ship_command").is_none());
+
+            homeboy::agents::agent_task_lifecycle::submit_plan(&plan, Some(&unreadable))
+                .expect("persist the second child's Cook run");
+            for (index, run) in [recorded, unreadable].into_iter().enumerate() {
+                homeboy::agents::agent_task_lifecycle::rewrite_record_for_test(&run, |record| {
+                    homeboy_agents::agent_task_service::set_cook_delivery_artifact_for_test(
+                        &mut record.metadata,
+                        "/finalization",
+                        json!({"status": "draft_published", "pr_url": format!("https://github.com/o/r/pull/{}", index + 1)}),
+                    );
+                }).expect("record PR publication");
+            }
+            let published = status_view(&batch_status_view(&snapshot));
+            assert_eq!(
+                published["ship_command"],
+                format!("homeboy agent-task ship --batch {instance}")
+            );
         });
     }
 
