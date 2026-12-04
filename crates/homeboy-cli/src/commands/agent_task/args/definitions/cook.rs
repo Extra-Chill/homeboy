@@ -388,7 +388,7 @@ pub struct VerifyGateArgs {
     /// controller's invocation directory.
     #[arg(long = "private-verify-file", value_name = "PATH", value_hint = clap::ValueHint::FilePath)]
     pub private_verify_file: Vec<String>,
-    /// Attach `homeboy bench compare` as a visible gate. The file is a bench
+    /// Attach `homeboy workload compare --kind bench` as a visible gate. The file is a bench
     /// compare spec (JSON: component, path, corpus, runner, fail_on,
     /// timeout_seconds). The gate compares the Cook's immutable base with the
     /// candidate checkout and passes or fails by the spec's `fail_on`
@@ -701,8 +701,8 @@ fn bench_gate_program(path: &str) -> homeboy::core::Result<String> {
             None,
         )
     })?;
-    let spec = homeboy::core::bench_compare::BenchCompareSpec::parse(&json)?;
-    homeboy::core::bench_compare::cook_gate_program(&spec)
+    let spec = homeboy::core::extension::workload::corpus::BenchCompareSpec::parse(&json)?;
+    homeboy::core::extension::workload::corpus::cook_gate_program(&spec)
 }
 
 fn inline_gate_source(
@@ -1366,7 +1366,7 @@ mod tests {
         assert!(gates.verify_bench.is_empty());
         assert_eq!(
             gates.verify,
-            vec!["homeboy bench compare --cook-gate --base __HOMEBOY_COOK_BASE_SHA__ --head WORKTREE --path . --corpus '$CAPTURE' --fail-on regressions".to_string()]
+            vec!["homeboy workload compare --kind bench --cook-gate --base __HOMEBOY_COOK_BASE_SHA__ --head WORKTREE --path . --corpus '$CAPTURE' --fail-on regressions".to_string()]
         );
         assert_eq!(gates.input_sources.len(), 1);
         assert_eq!(gates.input_sources[0].source_kind, "inline");

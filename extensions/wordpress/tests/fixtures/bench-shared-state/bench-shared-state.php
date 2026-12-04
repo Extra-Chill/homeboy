@@ -1,7 +1,7 @@
 <?php
 /**
  * Plugin Name: Bench Shared-State Fixture
- * Description: Smoke fixture for homeboy bench --shared-state and --concurrency.
+ * Description: Smoke fixture for homeboy workload run --kind bench --shared-state and --concurrency.
  *
  * Has no plugin behaviour beyond loading. The accompanying tests/bench/
  * workloads exercise the shared-state contract (HOMEBOY_BENCH_SHARED_STATE,

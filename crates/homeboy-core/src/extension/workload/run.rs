@@ -436,7 +436,8 @@ pub fn run(request: WorkloadRunRequest<'_>) -> Result<WorkloadRunOutcome> {
                 "result_error": result_error,
                 "case_totals": result.as_ref().map(WorkloadResult::case_totals),
                 "finding_count": result.as_ref().map(|result| result.findings.len()),
-                "metrics": result.as_ref().map(|result| result.metrics.clone()),
+                "metrics": result.as_ref().map(|result| &result.metrics),
+                "case_ids": result.as_ref().map(|result| result.cases.iter().map(|case| &case.case_id).collect::<Vec<_>>()),
                 "runner_exit_code": output.exit_code,
                 "runner_timed_out": output.timed_out,
                 "baseline": baseline_comparison.as_ref().map(|comparison| serde_json::json!({

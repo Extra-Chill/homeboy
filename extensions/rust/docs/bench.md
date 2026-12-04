@@ -24,7 +24,7 @@ The runner normalizes those timings into `mean_ms`, `p50_ms`, `p95_ms`,
 Criterion support is additive and opt-in:
 
 ```bash
-HOMEBOY_RUST_BENCH_CRITERION=1 homeboy bench my-rust-component
+HOMEBOY_RUST_BENCH_CRITERION=1 homeboy workload run --kind bench my-rust-component
 ```
 
 The adapter discovers Cargo bench targets, runs `cargo bench --bench <target>`,
@@ -44,7 +44,7 @@ anything about Criterion.
 Rust developer-loop profiles are also opt-in:
 
 ```bash
-HOMEBOY_RUST_BENCH_PROFILES=1 homeboy bench my-rust-component
+HOMEBOY_RUST_BENCH_PROFILES=1 homeboy workload run --kind bench my-rust-component
 ```
 
 The first slice emits these normalized scenarios:
@@ -72,9 +72,9 @@ that are sensitive to disk and dependency cache noise.
 Examples:
 
 ```bash
-HOMEBOY_RUST_BENCH_PROFILES=1 homeboy bench my-rust-component --iterations 5
-HOMEBOY_RUST_BENCH_PROFILES=1 homeboy bench my-rust-component --scenario rust-warm-build --iterations 10
-HOMEBOY_RUST_BENCH_CRITERION=1 homeboy bench my-rust-component --scenario criterion-my-bench
+HOMEBOY_BENCH_ITERATIONS=5 HOMEBOY_RUST_BENCH_PROFILES=1 homeboy workload run --kind bench my-rust-component
+HOMEBOY_BENCH_ITERATIONS=10 HOMEBOY_RUST_BENCH_PROFILES=1 homeboy workload run --kind bench my-rust-component --workload rust-warm-build
+HOMEBOY_RUST_BENCH_CRITERION=1 homeboy workload run --kind bench my-rust-component --workload criterion-my-bench
 ```
 
 For the fast local development loop and cache/linker acceleration knobs, see

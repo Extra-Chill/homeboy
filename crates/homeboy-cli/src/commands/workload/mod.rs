@@ -6,6 +6,8 @@
 //! under `workloads.<kind>`.
 
 mod args;
+mod corpus;
+mod matrix;
 mod output;
 
 #[cfg(test)]
@@ -26,8 +28,8 @@ use homeboy_engine_primitives::workload_compare::compare;
 
 pub use args::WorkloadArgs;
 pub(crate) use args::{
-    WorkloadCaseArgs, WorkloadCommand, WorkloadCompareArgs, WorkloadInspectArgs, WorkloadListArgs,
-    WorkloadRunArgs, WorkloadTargetArgs, WorkloadValidateArgs,
+    WorkloadCaseArgs, WorkloadCommand, WorkloadInspectArgs, WorkloadListArgs, WorkloadRunArgs,
+    WorkloadTargetArgs, WorkloadValidateArgs,
 };
 use output::{WorkloadCaseOutput, WorkloadInspectOutput, WorkloadListOutput, WorkloadRunOutput};
 pub use output::{WorkloadCompareOutput, WorkloadOutput};
@@ -41,10 +43,21 @@ pub fn run(args: WorkloadArgs) -> CmdResult<WorkloadOutput> {
             let (output, exit) = run_run(args)?;
             Ok((WorkloadOutput::Run(output), exit))
         }
+        WorkloadCommand::Matrix(args) => {
+            let (output, exit) = matrix::run(args)?;
+            Ok((WorkloadOutput::Matrix(output), exit))
+        }
         WorkloadCommand::Compare(args) => {
-            let output = run_compare(args)?;
-            let exit = i32::from(output.comparison.regressed());
-            Ok((WorkloadOutput::Compare(output), exit))
+            validate_kind(&args.kind)?;
+            if let (Some(from), Some(to)) = (&args.from_run, &args.to_run) {
+                let store = ObservationStore::open_initialized()?;
+                let output = compare_runs(&store, &args.kind, from, to, "workload.compare")?;
+                let exit = i32::from(output.comparison.regressed());
+                Ok((WorkloadOutput::Compare(output), exit))
+            } else {
+                let (output, exit) = corpus::run_compare(&args.kind, &args.corpus)?;
+                Ok((WorkloadOutput::CorpusCompare(Box::new(output)), exit))
+            }
         }
         WorkloadCommand::Replay(args) => {
             let output = run_case(args, CaseMode::Replay)?;
@@ -282,17 +295,6 @@ fn run_run(args: WorkloadRunArgs) -> homeboy::core::Result<(WorkloadRunOutput, i
         },
         exit,
     ))
-}
-
-fn run_compare(args: WorkloadCompareArgs) -> homeboy::core::Result<WorkloadCompareOutput> {
-    let store = ObservationStore::open_initialized()?;
-    compare_runs(
-        &store,
-        &args.kind,
-        &args.from_run,
-        &args.to_run,
-        "workload.compare",
-    )
 }
 
 pub(crate) fn compare_runs(

@@ -567,7 +567,7 @@ mod tests {
         let persisted = || {
             vec![summary(
                 "durable-run-1",
-                "homeboy bench",
+                "homeboy workload run --kind bench",
                 "2026-07-06T00:00:00Z",
             )]
         };
@@ -588,7 +588,10 @@ mod tests {
         let mut runs = persisted();
         append_missing_run_summaries(&mut runs, jobs(), 20);
         assert_eq!(runs.len(), 2);
-        assert_eq!(runs[0].command.as_deref(), Some("homeboy bench"));
+        assert_eq!(
+            runs[0].command.as_deref(),
+            Some("homeboy workload run --kind bench")
+        );
         assert_eq!(runs[1].id, "runner-job-job-2");
         assert_eq!(runs[1].cwd.as_deref(), Some("/srv/homeboy"));
 
@@ -607,7 +610,7 @@ mod tests {
             source: "runner-daemon".to_string(),
             kind: "runner.exec".to_string(),
             status: JobStatus::Running,
-            command: "homeboy bench homeboy".to_string(),
+            command: "homeboy workload run --kind bench homeboy".to_string(),
             cwd: Some("/srv/homeboy".to_string()),
             started_at_ms: 1_700_000_000_000,
             updated_at_ms: 1_700_000_001_000,
@@ -696,7 +699,11 @@ mod tests {
     #[test]
     fn remote_command_and_time_filters_apply() {
         let mut runs = vec![
-            summary("r1", "homeboy bench alpha", "2026-07-20T00:00:00Z"),
+            summary(
+                "r1",
+                "homeboy workload run --kind bench alpha",
+                "2026-07-20T00:00:00Z",
+            ),
             summary("r2", "homeboy trace beta", "2026-07-23T00:00:00Z"),
         ];
         let mut args = list_args();
@@ -706,7 +713,11 @@ mod tests {
         assert_eq!(runs[0].id, "r2");
 
         let mut runs = vec![
-            summary("r1", "homeboy bench alpha", "2026-07-20T00:00:00Z"),
+            summary(
+                "r1",
+                "homeboy workload run --kind bench alpha",
+                "2026-07-20T00:00:00Z",
+            ),
             summary("r2", "homeboy trace beta", "2026-07-23T00:00:00Z"),
         ];
         let mut args = list_args();

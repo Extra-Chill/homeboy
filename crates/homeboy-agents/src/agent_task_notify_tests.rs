@@ -1545,12 +1545,12 @@ fn terminal_notification_carries_the_cook_summary_contract() {
 /// aggregate deltas, and artifact.
 #[test]
 fn bench_compare_fact_names_verdict_policy_and_artifact() {
-    let evidence = homeboy_core::bench_compare::BenchCompareGateEvidence {
-        schema: homeboy_core::bench_compare::GATE_EVIDENCE_SCHEMA.to_string(),
+    let evidence = homeboy_core::extension::workload::corpus::BenchCompareGateEvidence {
+        schema: homeboy_core::extension::workload::corpus::GATE_EVIDENCE_SCHEMA.to_string(),
         compare_id: "bench-compare-1".to_string(),
         passed: true,
-        fail_on: homeboy_core::bench_compare::BenchCompareFailOn::Regressions,
-        summary: homeboy_core::bench_compare::BenchCompareSummary {
+        fail_on: homeboy_core::extension::workload::corpus::BenchCompareFailOn::Regressions,
+        summary: homeboy_core::extension::workload::corpus::BenchCompareSummary {
             routes: 3,
             unchanged: 3,
             ..Default::default()

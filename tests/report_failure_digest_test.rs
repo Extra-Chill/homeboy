@@ -197,97 +197,6 @@ fn trace_json_with_sample_runtime_partial_manifest() -> &'static str {
     }"#
 }
 
-fn bench_json() -> &'static str {
-    r#"{
-        "success": true,
-        "data": {
-            "passed": true,
-            "status": "passed",
-            "component": "studio",
-            "exit_code": 0,
-            "iterations": 5,
-            "budget_findings": [
-                {
-                    "tool": "budget",
-                    "rule": "rest.max_response_bytes",
-                    "category": "budget",
-                    "severity": "error",
-                    "message": "REST response exceeded 250 KB budget",
-                    "fingerprint": "rest.max_response_bytes:/wp-json/sample/v1/items?per_page=100",
-                    "source": { "kind": "budget", "label": "profile:wordpress-rest" },
-                    "metadata": {
-                        "code": "rest.max_response_bytes",
-                        "context_label": "profile:wordpress-rest",
-                        "actual": 4378195,
-                        "expected": 250000,
-                        "unit": "bytes",
-                        "subject": "/wp-json/sample/v1/items?per_page=100",
-                        "passed": false
-                    },
-                    "raw": { "category": "budget" }
-                }
-            ],
-            "artifacts": [
-                {
-                    "scenario_id": "wp-admin-load",
-                    "run_index": 0,
-                    "name": "trace",
-                    "path": "bench-artifacts/wp-admin-load/trace.zip",
-                    "kind": "playwright-trace",
-                    "label": "Playwright trace",
-                    "content": "trace bytes should never appear"
-                },
-                {
-                    "scenario_id": "wp-admin-load",
-                    "name": "screenshot",
-                    "path": "bench-artifacts/wp-admin-load/final.png",
-                    "kind": "screenshot",
-                    "label": "Final screenshot"
-                }
-            ],
-            "results": {
-                "component_id": "studio",
-                "iterations": 5,
-                "scenarios": []
-            }
-        }
-    }"#
-}
-
-fn bench_matrix_json() -> &'static str {
-    r#"{
-        "success": false,
-        "data": {
-            "command": "bench.matrix",
-            "component": "studio",
-            "summary": {
-                "passed": false,
-                "execution_state": "executed_with_findings",
-                "cells": 2,
-                "succeeded": 1,
-                "failed": 1
-            },
-            "cells": [{
-                "index": 0,
-                "settings": {"clients": "10"},
-                "passed": true,
-                "execution_state": "executed_clean",
-                "status": "pass",
-                "exit_code": 0,
-                "metrics": []
-            },{
-                "index": 1,
-                "settings": {"clients": "100"},
-                "passed": false,
-                "execution_state": "executed_with_findings",
-                "status": "fail",
-                "exit_code": 1,
-                "metrics": []
-            }]
-        }
-    }"#
-}
-
 mod digest_rendering_tests {
     use super::*;
 
@@ -484,45 +393,6 @@ mod digest_rendering_tests {
         assert!(markdown.contains("  - `lint`"));
         assert!(markdown.contains("  - `test`"));
     }
-
-    #[test]
-    fn matrix_execution_states_render_quality_findings_separately_from_execution_failure() {
-        let guard = tmp_dir("matrix-execution-state");
-        let dir = guard.path();
-        write_file(dir, "bench.json", bench_matrix_json());
-
-        let markdown = render(dir, r#"{"bench":"executed_with_findings"}"#, false, false);
-
-        assert!(markdown.contains("### Bench: studio"));
-        assert!(markdown.contains("**Execution state:** `executed_with_findings`"));
-        assert!(markdown.contains("- Human-needed failed commands:"));
-        assert!(markdown.contains("  - `bench`"));
-        assert!(!markdown.contains("Execution state:** `execution_failed`"));
-    }
-
-    #[test]
-    fn execution_failed_state_remains_human_needed_without_quality_findings() {
-        let guard = tmp_dir("matrix-execution-failed");
-        let dir = guard.path();
-        write_file(
-            dir,
-            "bench.json",
-            r#"{
-                "success": false,
-                "data": {
-                    "command": "bench.matrix",
-                    "component": "studio",
-                    "summary": {"execution_state": "execution_failed"}
-                }
-            }"#,
-        );
-
-        let markdown = render(dir, r#"{"bench":"execution_failed"}"#, false, false);
-
-        assert!(markdown.contains("**Execution state:** `execution_failed`"));
-        assert!(markdown.contains("- Human-needed failed commands:"));
-        assert!(markdown.contains("  - `bench`"));
-    }
 }
 
 mod trace_bench_digest_tests {
@@ -570,23 +440,6 @@ mod trace_bench_digest_tests {
             assert!(markdown.contains("- main log: artifacts/main.log"));
             assert!(!markdown.contains("raw log body that should never appear"));
         }
-    }
-
-    #[test]
-    fn renders_bench_status_and_artifact_paths() {
-        let guard = tmp_dir("bench-pass");
-        let dir = guard.path();
-        write_file(dir, "bench.json", bench_json());
-
-        let markdown = render(dir, r#"{"bench":"pass"}"#, false, false);
-
-        assert!(markdown.contains("### Bench: studio"));
-        assert!(markdown.contains("**Status:** PASSED"));
-        assert!(markdown.contains("**Budget findings**"));
-        assert!(markdown.contains(
-            "- scenario `wp-admin-load` / run 0 — Playwright trace (playwright-trace): bench-artifacts/wp-admin-load/trace.zip"
-        ));
-        assert!(!markdown.contains("trace bytes should never appear"));
     }
 
     #[test]

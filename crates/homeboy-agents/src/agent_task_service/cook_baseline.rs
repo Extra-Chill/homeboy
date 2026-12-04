@@ -2775,7 +2775,7 @@ mod tests {
     #[test]
     fn differential_gate_comparison_accepts_an_identical_failure_except_for_comparison_gates() {
         let ordinary = "cd packages/missing-component && cargo test";
-        let bench = "cd packages/missing-component && homeboy bench compare --cook-gate --base base --head WORKTREE";
+        let bench = "cd packages/missing-component && homeboy workload compare --kind bench --cook-gate --base base --head WORKTREE";
         for (command, repro, inherited) in [
             (ordinary, Vec::new(), true),
             (ordinary, vec![ordinary.to_string()], false),

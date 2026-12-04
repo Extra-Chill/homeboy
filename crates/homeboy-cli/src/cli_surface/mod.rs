@@ -4,9 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use crate::commands::{
-    agent_task, bench, cleanup, component, config, daemon, deploy, extension, git, harvest,
-    project, release, review, rig, runner, runs, scratch, self_cmd, server, ssh, trace, upgrade,
-    workflow, workload, worktree,
+    agent_task, cleanup, component, config, daemon, deploy, extension, git, harvest, project,
+    release, review, rig, runner, runs, scratch, self_cmd, server, ssh, trace, upgrade, workflow,
+    workload, worktree,
 };
 
 mod argument_provenance;
@@ -191,8 +191,6 @@ pub enum Commands {
     Ssh(ssh::SshArgs),
     /// Manage SSH server configurations
     Server(server::ServerArgs),
-    /// Run performance benchmarks for a component
-    Bench(bench::BenchArgs),
     /// Capture black-box behavioral traces for a component
     #[command(
         after_help = "Command-shaped trace modes:\n  homeboy trace list --profiles\n  homeboy trace <component> list\n  homeboy trace compare before.json after.json\n  homeboy trace compare <component> <scenario> --baseline-target <target> --candidate <target>\n  homeboy trace matrix <component> <scenario> --axis name=value1,value2\n  homeboy trace compare-variant --rig <rig-id> --scenario <scenario>\n  homeboy trace compare-bundle --component <component> --scenario <scenario>\n  homeboy trace overlay-locks --stale"
@@ -967,15 +965,44 @@ mod tests {
     fn registered_parse_path_accepts_placement_in_every_global_position() {
         for (args, expected) in [
             (
-                ["homeboy", "--placement=local", "bench", "example"].as_slice(),
+                [
+                    "homeboy",
+                    "--placement=local",
+                    "workload",
+                    "run",
+                    "--kind",
+                    "bench",
+                    "example",
+                ]
+                .as_slice(),
                 Placement::Local,
             ),
             (
-                ["homeboy", "bench", "--placement", "lab", "example"].as_slice(),
+                [
+                    "homeboy",
+                    "workload",
+                    "run",
+                    "--kind",
+                    "bench",
+                    "--placement",
+                    "lab",
+                    "example",
+                ]
+                .as_slice(),
                 Placement::Lab,
             ),
             (
-                ["homeboy", "bench", "--placement", "lab-or-local", "example"].as_slice(),
+                [
+                    "homeboy",
+                    "workload",
+                    "run",
+                    "--kind",
+                    "bench",
+                    "--placement",
+                    "lab-or-local",
+                    "example",
+                ]
+                .as_slice(),
                 Placement::LabOrLocal,
             ),
             (
@@ -1116,7 +1143,16 @@ mod tests {
     #[test]
     fn runner_only_preserves_auto_placement() {
         let matches = Cli::command_with_scoped_lab_args()
-            .try_get_matches_from(["homeboy", "bench", "example", "--runner", "homeboy-lab"])
+            .try_get_matches_from([
+                "homeboy",
+                "workload",
+                "run",
+                "--kind",
+                "bench",
+                "example",
+                "--runner",
+                "homeboy-lab",
+            ])
             .expect("runner-only selection should parse");
         let (cli, _) = Cli::from_registered_arg_matches(&matches)
             .expect("runner-only selection should deserialize");
@@ -1204,7 +1240,7 @@ mod tests {
 
     #[test]
     fn lab_flags_remain_visible_for_portable_command_help() {
-        let help = scoped_help(&["bench"]);
+        let help = scoped_help(&["workload", "run"]);
 
         for flag in [
             "--wait",
