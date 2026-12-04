@@ -320,16 +320,6 @@ impl PositionalComponentArgs {
     pub fn id(&self) -> Option<&str> {
         self.component.as_deref()
     }
-
-    /// Resolve the component ID, falling back to CWD auto-discovery.
-    /// Returns the effective component ID string for display/logging.
-    pub(crate) fn resolve_id(&self) -> homeboy::core::Result<String> {
-        if let Some(ref id) = self.component {
-            return Ok(id.clone());
-        }
-        let component = self.load()?;
-        Ok(component.id)
-    }
 }
 
 #[cfg(test)]
@@ -984,7 +974,7 @@ pub enum OutputFormat {
 /// How much of the result to render.
 ///
 /// The CLI currently spells this eight different ways (#11138):
-/// `--json-summary` (audit, lint, test, bench, trace), `--summary`
+/// `--json-summary` (audit, lint, test, bench), `--summary`
 /// (review — and lint declares *both*), `--full` (status, plus agent-task
 /// in six places), `--compact` (runner), `--format` (report, in six
 /// declarations across three different `value_parser` sets), the
@@ -1028,7 +1018,7 @@ pub enum DetailLevel {
 ///
 /// Still on their own vocabulary, and why:
 ///
-/// * `--json-summary` / `--summary` (`audit`, `lint`, `test`, `trace`,
+/// * `--json-summary` / `--summary` (`audit`, `lint`, `test`,
 ///   `bench`'s run group) are the *detail* axis, not the format axis.
 ///
 ///   `test` can take a `--format` flag without swallowing libtest's own

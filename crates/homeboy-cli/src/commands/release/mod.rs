@@ -2875,7 +2875,6 @@ jobs:
                 job_overrides: Default::default(),
             },
             runner,
-            Box::new(lab_routing::NoopLabDispatchObserver),
         )
         .expect("route review test");
         let lab_routing::LabRouteOutcome::Offloaded(routed) = outcome else {

@@ -80,7 +80,7 @@ Component configuration defines buildable and deployable units stored in `compon
   - Keys are extension IDs (e.g., `"wordpress"`, `"rust"`)
   - Values are flat extension setting objects; `version` is reserved for extension version constraints
 - **`scripts`** (object): Component-owned shell commands for extension-shaped capabilities
-  - Supported keys: `lint`, `test`, `build`, `bench`, `trace`
+  - Supported keys: `lint`, `test`, `build`, `bench`
   - Each value is an array of shell commands run sequentially in `local_path`
   - Resolution order is `scripts.<capability>` first, then linked extension support, then not-applicable
   - Scripts receive the same runner env paths (`HOMEBOY_COMPONENT_ID`, `HOMEBOY_COMPONENT_PATH`, `HOMEBOY_RUN_DIR` and sidecar file vars when relevant) as extension runners, with `HOMEBOY_EXTENSION_ID=component-script`
