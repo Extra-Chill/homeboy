@@ -485,6 +485,16 @@ fn gate_test_secret_env_names(
     )
 }
 
+/// CPU demand a Lab gate job declares to its runner. A readiness probe
+/// (`preflight_only`) hydrates nothing and runs no suite; it only checks
+/// toolchains, so it declares no weight and never queues behind, or holds
+/// back, gates that do run suites. Declaring the full suite weight for every
+/// probe let readiness checks fill the runner's CPU reservation, so queued
+/// Cooks sat in `admission (waiting: queued)` while step slots stayed free.
+fn declared_gate_job_cpu_weight(preflight_only: bool) -> Option<usize> {
+    (!preflight_only).then(homeboy_core::lab_capacity::declared_gate_cpu_weight)
+}
+
 fn lab_gate_exec_options(
     command: Vec<String>,
     run_id: &str,
@@ -1013,10 +1023,12 @@ fn execute_owned(
             homeboy_agents::agent_task_gate::lab_parent_job_id().as_deref(),
         ));
     // The Lab reserves this CPU demand for the gate, not one slot (#19800).
-    options.env.insert(
-        homeboy_core::lab_capacity::LAB_GATE_CPU_WEIGHT_ENV.to_string(),
-        homeboy_core::lab_capacity::declared_gate_cpu_weight().to_string(),
-    );
+    if let Some(weight) = declared_gate_job_cpu_weight(request.preflight_only) {
+        options.env.insert(
+            homeboy_core::lab_capacity::LAB_GATE_CPU_WEIGHT_ENV.to_string(),
+            weight.to_string(),
+        );
+    }
     // Materialization evidence for the receipt, known before the job exists,
     // so a later controller adopting the finished job records the same (#18727).
     let materialization = serde_json::json!({
@@ -1911,6 +1923,27 @@ mod observation_failure_tests {
                 "{name}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod gate_cpu_weight_tests {
+    use super::declared_gate_job_cpu_weight;
+
+    /// A readiness probe runs no suite, so it reserves no runner CPUs and
+    /// cannot crowd out the gates (and Cooks) that do.
+    #[test]
+    fn readiness_probe_declares_no_cpu_weight_while_suite_gates_do() {
+        assert_eq!(declared_gate_job_cpu_weight(true), None);
+        assert_eq!(
+            declared_gate_job_cpu_weight(false),
+            Some(homeboy_core::lab_capacity::declared_gate_cpu_weight())
+        );
+        assert_eq!(
+            homeboy_core::lab_capacity::gate_cpu_weight(None, 32),
+            0,
+            "an undeclared gate job reserves no CPU weight"
+        );
     }
 }
 

@@ -194,6 +194,9 @@ fn cook_phase(
 ) -> (String, Option<String>, Option<String>) {
     for record in records {
         if let Some(admission) = record.unmaterialized_admission() {
+            if let Some(wait) = claimed_admission_step(record, admission.state) {
+                return wait;
+            }
             let held = matches!(
                 admission.state,
                 UnmaterializedAdmissionState::BlockedRunnerUnavailable
@@ -232,6 +235,33 @@ fn cook_phase(
     (phase.as_str().to_string(), None, None)
 }
 
+/// A queued admission that a live execution step has already claimed is not
+/// waiting in the daemon's queue: the step is running the Cook's pre-attempt
+/// work (destination resolution, Lab placement, readiness probes, source
+/// materialization). Reporting it as `queued` made a Cook blocked on Lab gate
+/// capacity or a slow source push look like it was never admitted.
+fn claimed_admission_step(
+    record: &AgentTaskRunRecord,
+    state: UnmaterializedAdmissionState,
+) -> Option<(String, Option<String>, Option<String>)> {
+    if state != UnmaterializedAdmissionState::Queued
+        || record.state() != homeboy_lifecycle_contract::RunExecutionState::Running
+        || !record.has_live_execution_step_owner()
+    {
+        return None;
+    }
+    let detail = record
+        .current_execution_step_process()
+        .and_then(|step| step.job_id.as_deref())
+        .map(|job| format!("admission step running pre-attempt setup (step job {job})"))
+        .unwrap_or_else(|| "admission step running pre-attempt setup".to_string());
+    Some((
+        "admission".to_string(),
+        Some("admission_step".to_string()),
+        Some(detail),
+    ))
+}
+
 fn parse(at: &str) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(at)
         .ok()
@@ -240,4 +270,47 @@ fn parse(at: &str) -> Option<DateTime<Utc>> {
 
 fn seconds_since(at: &str, now: DateTime<Utc>) -> Option<u64> {
     u64::try_from(now.signed_duration_since(parse(at)?).num_seconds()).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent_task_lifecycle;
+    use homeboy_lifecycle_contract::RunExecutionState;
+
+    fn admission_root(state: RunExecutionState, step: bool) -> AgentTaskRunRecord {
+        let mut record = AgentTaskRunRecord::new_queued(
+            "claimed-admission",
+            "plan",
+            "/tmp/plan.json",
+            "2026-12-04T00:00:00Z",
+        );
+        record.set_unmaterialized_admission_for_test(
+            UnmaterializedAdmissionState::Queued,
+            "admitted to homeboy-lab; waiting for execution scheduling",
+            serde_json::json!({}),
+        );
+        if step {
+            agent_task_lifecycle::record_execution_step_fixture(&mut record, "claimed-admission");
+        }
+        record.set_state_for_test(state);
+        record
+    }
+
+    #[test]
+    fn queued_admission_claimed_by_a_live_step_is_not_reported_as_queued() {
+        let record = admission_root(RunExecutionState::Running, true);
+        let (phase, waiting_for, detail) = cook_phase(&[record], Utc::now());
+        assert_eq!(phase, "admission");
+        assert_eq!(waiting_for.as_deref(), Some("admission_step"));
+        assert!(detail.unwrap().contains("fixture-job"));
+    }
+
+    #[test]
+    fn unclaimed_queued_admission_still_reports_queued() {
+        let record = admission_root(RunExecutionState::Queued, false);
+        let (phase, waiting_for, _) = cook_phase(&[record], Utc::now());
+        assert_eq!(phase, "admission");
+        assert_eq!(waiting_for.as_deref(), Some("queued"));
+    }
 }

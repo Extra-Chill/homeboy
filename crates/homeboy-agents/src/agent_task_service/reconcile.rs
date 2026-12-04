@@ -273,21 +273,51 @@ impl ReconcileEvidence {
 /// live while that attempt holds custody, so it settles here, from its
 /// attempt's terminal state, instead of being reaped as a dead owner (#19515,
 /// #19561).
+///
+/// The handoff names only the attempt it first transferred custody to. Cook
+/// retries publish later attempts to the Cook index, and the root settles only
+/// from the index's latest attempt; settling from the handoff's first attempt
+/// after a retry was a silent no-op, so a root whose every attempt had failed
+/// stayed `materializing` forever. Settle from the latest attempt, and only
+/// once no driver is still deciding whether to retry.
 fn settle_materialized_root(store: &LifecycleStore, record: &AgentTaskRunRecord) -> Result<bool> {
-    let Some(attempt_run_id) = record
+    if record.state().is_terminal() {
+        return Ok(false);
+    }
+    let Some(handoff_attempt) = record
         .detached_handoff()
         .and_then(agent_task_lifecycle::DetachedHandoff::child_attempt_run_id)
     else {
         return Ok(false);
     };
-    let settles = !record.state().is_terminal()
-        && store
-            .read_record(attempt_run_id)
-            .is_ok_and(|attempt| attempt.state().is_terminal());
-    if settles {
-        agent_task_lifecycle::settle_cook_root_in_store(store, &record.run_id, attempt_run_id)?;
+    let attempt_run_id = materialized_root_settling_attempt(store, &record.run_id, handoff_attempt);
+    let attempt_terminal = store
+        .read_record(&attempt_run_id)
+        .is_ok_and(|attempt| attempt.state().is_terminal());
+    if !attempt_terminal
+        || super::cook_recipe::CookRecipeStore::new(store.roots().clone())
+            .cook_driver_held(&record.run_id)
+            .unwrap_or(true)
+    {
+        return Ok(false);
     }
-    Ok(settles)
+    agent_task_lifecycle::settle_cook_root_in_store(store, &record.run_id, &attempt_run_id)?;
+    Ok(store
+        .read_record(&record.run_id)
+        .is_ok_and(|root| root.state().is_terminal()))
+}
+
+/// The attempt a materialized root settles from: the Cook index's latest
+/// attempt when one is published, otherwise the attempt its handoff names.
+fn materialized_root_settling_attempt(
+    store: &LifecycleStore,
+    cook_id: &str,
+    handoff_attempt: &str,
+) -> String {
+    store
+        .read_cook_index(cook_id)
+        .map(|index| index.latest_run_id)
+        .unwrap_or_else(|_| handoff_attempt.to_string())
 }
 
 /// A queued or pre-spawn attempt has no runner pid by design. While a
@@ -1798,6 +1828,84 @@ mod tests {
 
             let root = agent_task_lifecycle::exact_record_in_store(&store, cook_id).unwrap();
             assert_eq!(root.state(), RunExecutionState::Failed);
+        });
+    }
+
+    /// A materialized root records the first attempt it handed custody to.
+    /// After Cook retries, the index's latest attempt is the one the root
+    /// settles from; settling from the handoff's first attempt silently did
+    /// nothing, stranding the root in `materializing` for days.
+    fn retried_materialized_root(cook_id: &str, latest_state: RunExecutionState) -> String {
+        let store = test_lifecycle_store();
+        let first = format!("{cook_id}-attempt-1");
+        let latest = format!("{cook_id}-attempt-2");
+        agent_task_lifecycle::record_detached_cook_handoff_parent_in_store(&store, cook_id)
+            .unwrap();
+        agent_task_lifecycle::rewrite_record_for_test(cook_id, |record| {
+            agent_task_lifecycle::set_run_state(record, RunExecutionState::Queued);
+            record.set_runner_pid_for_test(999_999u32);
+            let handoff = record.detached_handoff_for_test();
+            handoff.admission = agent_task_lifecycle::DetachedAdmission::Materialized;
+            handoff.attempt_run_id = Some(first.clone());
+        })
+        .unwrap();
+        let plan = AgentTaskPlan::new("retried-materialized-attempt", Vec::new());
+        for (attempt, run_id, state) in [
+            (1, &first, RunExecutionState::CandidateRecoverable),
+            (2, &latest, latest_state),
+        ] {
+            agent_task_lifecycle::submit_plan(&plan, Some(run_id)).unwrap();
+            if state == RunExecutionState::Running {
+                // This test process owns the live attempt.
+                agent_task_lifecycle::mark_running(run_id).unwrap();
+            } else {
+                agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
+                    agent_task_lifecycle::set_run_state(record, state);
+                })
+                .unwrap();
+            }
+            store.record_cook_attempt(cook_id, attempt, run_id).unwrap();
+        }
+        latest
+    }
+
+    #[test]
+    fn retried_materialized_root_settles_from_its_latest_attempt() {
+        with_isolated_home(|_| {
+            let store = test_lifecycle_store();
+            let cook_id = "retried-materialized-root";
+            retried_materialized_root(cook_id, RunExecutionState::Failed);
+
+            reconcile_stale_active_runs(false).unwrap();
+
+            let root = agent_task_lifecycle::exact_record_in_store(&store, cook_id).unwrap();
+            assert_eq!(root.state(), RunExecutionState::Failed);
+            assert!(
+                discover_runs_in_store(
+                    &store,
+                    AgentTaskDiscoveryFilter::Active,
+                    Default::default()
+                )
+                .unwrap()
+                .runs
+                .iter()
+                .all(|run| run.run_id != cook_id),
+                "a settled root leaves active discovery"
+            );
+        });
+    }
+
+    #[test]
+    fn retried_materialized_root_stays_live_while_its_latest_attempt_runs() {
+        with_isolated_home(|_| {
+            let store = test_lifecycle_store();
+            let cook_id = "retried-materialized-root-live";
+            retried_materialized_root(cook_id, RunExecutionState::Running);
+
+            reconcile_stale_active_runs(false).unwrap();
+
+            let root = agent_task_lifecycle::exact_record_in_store(&store, cook_id).unwrap();
+            assert!(!root.state().is_terminal(), "{:?}", root.state());
         });
     }
 
