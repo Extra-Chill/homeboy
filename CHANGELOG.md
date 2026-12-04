@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.529.5] - 2026-12-04
+
+### Changed
+- Hydrate gate dependencies from the checkout's own component; roll up environment gate failures as unavailable
+
 ## [0.529.4] - 2026-12-04
 
 ### Fixed
