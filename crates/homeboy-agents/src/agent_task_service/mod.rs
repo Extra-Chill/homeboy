@@ -31,7 +31,10 @@ pub use cook_ci::{
 pub(crate) mod cook_activity;
 mod cook_admission_key;
 mod cook_adoption;
-pub use cook_admission_key::COOK_ADMISSION_KEY_METADATA;
+pub use cook_admission_key::{
+    acquire_cook_admission_key, precheck_cook_admission_key, CookAdmissionKeyClaim,
+    COOK_ADMISSION_KEY_METADATA,
+};
 /// Per-attempt Cook timeline `agent-task status` reports (#17893).
 mod cook_attempt_timeline;
 /// Fresh provider attempts start from a clean Cook base tree; gate-guided

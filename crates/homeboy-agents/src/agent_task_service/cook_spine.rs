@@ -111,6 +111,7 @@ fn resolve_cook_admission(
                 store,
                 lifecycle_store,
                 key,
+                &options.identity.cook_id,
             )?);
         }
     }

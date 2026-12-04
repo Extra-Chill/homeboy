@@ -1012,14 +1012,11 @@ fn admit_unmaterialized_cook(
             "unmaterialized admission called for a non-Cook command",
         ));
     };
+    let mut args = *cook.clone();
+    let repository = crate::commands::agent_task::run::prepare_cook_request(&mut args, provenance)?;
     if !cook.no_progress {
         eprintln!("Cook: checking runner resource admission; waiting for eligibility");
     }
-    let mut args = *cook.clone();
-    let repository = crate::commands::agent_task::run::prepare_cook_request(&mut args, provenance)?;
-    // A sibling Cook pending admission counts as in flight here, at submit, so
-    // the replay never has to refuse this Cook later (#19799).
-    let slice_head = crate::commands::agent_task::run::admit_task_cook_slice(&mut args)?;
     let resolved =
         crate::commands::agent_task::run::resolve_cook_destination(args, repository.as_ref())?;
     // Run every check the replay worker will run, including model-override
@@ -1039,11 +1036,6 @@ fn admit_unmaterialized_cook(
         &mut replay_args,
         &resolved,
     );
-    if let Some(head) = slice_head {
-        // The replay runs on the slice head this submission was admitted for.
-        let owned = crate::command_capability::homeboy_owned_args(&replay_args).len();
-        replay_args.splice(owned..owned, ["--head".to_string(), head]);
-    }
     let cook_id = resolved
         .dispatch
         .run_id
@@ -1058,6 +1050,16 @@ fn admit_unmaterialized_cook(
         "argv": &replay_args,
         "notification": current_notification,
     }));
+    use homeboy::agents::agent_task_service::{acquire_cook_admission_key, CookAdmissionKeyClaim};
+    let key_guard = match resolved.admission_key.as_deref() {
+        Some(key) => match acquire_cook_admission_key(key, &cook_id)? {
+            CookAdmissionKeyClaim::Available(guard) => Some(guard),
+            CookAdmissionKeyClaim::InFlight(report) => {
+                return super::output_runtime::emit_existing_keyed_cook(&report, output_file);
+            }
+        },
+        None => None,
+    };
     let existing =
         agent_task_lifecycle::precheck_unmaterialized_cook_admission(&cook_id, &request_ref)?;
     let notification = current_notification.as_ref().map(|route| {
@@ -1169,6 +1171,9 @@ fn admit_unmaterialized_cook(
             &cook_id,
         )?
     };
+    if let Some(guard) = key_guard {
+        guard.claim(&record.run_id)?;
+    }
     report_unmaterialized_cook_admission(cli, &record, readiness_state, output_file)
 }
 
