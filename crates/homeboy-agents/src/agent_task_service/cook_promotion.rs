@@ -5537,7 +5537,7 @@ pub(crate) fn cook_failure_context_with_probe_policy(
                 .flatten();
             cook_recovery_actions_with_prefix(
                 status,
-                record.as_ref().map(agent_task_lifecycle::CookRunState::of),
+                record.as_ref(),
                 &chronological_latest_run_id,
                 lifecycle_store
                     .read_record(&chronological_latest_run_id)
@@ -6332,7 +6332,7 @@ fn cook_recovery_actions(
     let record = agent_task_lifecycle::exact_record(run_id).ok();
     cook_recovery_actions_with_prefix(
         status,
-        record.as_ref().map(agent_task_lifecycle::CookRunState::of),
+        record.as_ref(),
         run_id,
         record
             .as_ref()
@@ -6362,7 +6362,7 @@ fn cook_recovery_actions(
 
 fn cook_recovery_actions_with_prefix(
     status: &str,
-    run_state: Option<agent_task_lifecycle::CookRunState>,
+    record: Option<&agent_task_lifecycle::AgentTaskRunRecord>,
     run_id: &str,
     disconnected_runner: bool,
     live_driver: bool,
@@ -6391,7 +6391,8 @@ fn cook_recovery_actions_with_prefix(
     let step =
         super::cook_recovery::cook_recovery_step(&super::cook_recovery::CookRecoveryInputs {
             status,
-            run_state,
+            run_state: record.map(agent_task_lifecycle::CookRunState::of),
+            input_error: record.and_then(super::cook_input_error::recorded_cook_input_error),
             recovery_legal,
             disconnected_runner,
             live_driver,

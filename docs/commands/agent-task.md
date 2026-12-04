@@ -1497,6 +1497,12 @@ Diagnosis classifies failures from recorded evidence and never reruns gates.
 output tail even when the runner is unavailable. Replay admission has an
 independent 500 ms budget; a timeout does not suppress the rest of the diagnosis.
 
+When the recorded failure is an unresolvable base, a merged or closed pull
+request, or another Cook already owning the work, `recovery_step.kind` is
+`not_recoverable`. Its `reason` explains what blocked the Cook, and its
+`operator_step` points to correcting the base, handling the pull request, or
+following the owning Cook instead of replaying the same inputs with `recover`.
+
 After a failed Lab Cook handoff, `recovery_placement` shows the recorded
 placement decision and runner, plus bounded observations of runner readiness
 and controller load. Runner readiness and controller load are probed only for
