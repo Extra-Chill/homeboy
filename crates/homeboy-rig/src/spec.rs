@@ -627,12 +627,6 @@ pub struct BenchSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_baseline_rig: Option<String>,
 
-    /// Warmup iterations to forward to bench runners for this rig. CLI
-    /// `homeboy workload run --kind bench --warmup <N>` overrides this value; omitted keeps
-    /// the runner's own default.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub warmup_iterations: Option<u64>,
-
     /// Setting keys accepted by rig-owned bench orchestration, such as
     /// `bench_prepare` pipelines or out-of-tree workloads. These keys are
     /// validated alongside extension manifest settings so rig inputs do not

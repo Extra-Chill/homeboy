@@ -12,6 +12,23 @@ export HOMEBOY_BENCH_SCENARIOS="${HOMEBOY_WORKLOAD_ID:-}"
 export HOMEBOY_BENCH_EXTRA_WORKLOADS="${HOMEBOY_WORKLOAD_EXTRA_PATHS:-}"
 export HOMEBOY_BENCH_RESULTS_ARTIFACT_DIR="${HOMEBOY_WORKLOAD_ARTIFACT_DIR:-$scratch}"
 export HOMEBOY_BENCH_ARTIFACTS_DIR="$HOMEBOY_BENCH_RESULTS_ARTIFACT_DIR"
+# Bench controls are workload settings (`--setting iterations=N`). This adapter
+# is the only place they become producer env; an unset setting leaves the
+# producer's own default in force.
+# shellcheck source=/dev/null
+source "${HOMEBOY_RUNTIME_SETTINGS_HELPER:?bench workloads declare the runtime-settings helper}"
+bench_setting_env() {
+    local value
+    value="$(homeboy_setting "$1")"
+    if [ -n "$value" ]; then export "$2=$value"; else unset "$2"; fi
+}
+bench_setting_env iterations HOMEBOY_BENCH_ITERATIONS
+bench_setting_env warmup HOMEBOY_BENCH_WARMUP_ITERATIONS
+bench_setting_env shared_state HOMEBOY_BENCH_SHARED_STATE
+HOMEBOY_BENCH_PROGRESS="$(homeboy_setting_bool progress false)"
+export HOMEBOY_BENCH_PROGRESS
+HOMEBOY_BENCH_ARGS_JSON="$(jq -cn '$ARGS.positional' --args -- "$@")"
+export HOMEBOY_BENCH_ARGS_JSON
 status=0
 bash "$runner" "$@" || status=$?
 if [ ! -s "$HOMEBOY_BENCH_RESULTS_FILE" ]; then

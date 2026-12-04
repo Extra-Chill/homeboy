@@ -514,7 +514,6 @@ homeboyBenchProgress({ scenario: 'studio-agent-site-build', run: 'bfb', elapsed_
             let output = std::process::Command::new("node")
                 .arg(&runner_path)
                 .env("HOMEBOY_BENCH_PROGRESS", enabled)
-                .env("HOMEBOY_BENCH_PROGRESS_STREAM", "stderr")
                 .output()
                 .expect("run node");
 

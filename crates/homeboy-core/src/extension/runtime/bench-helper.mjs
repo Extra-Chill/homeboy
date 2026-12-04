@@ -131,12 +131,7 @@ export function homeboyBenchProgress(event = {}) {
     if (event.last) parts.push(`last=${homeboyBenchProgressText(event.last)}`);
     if (event.message) parts.push(homeboyBenchProgressText(event.message));
 
-    const line = `${parts.join(' ')}\n`;
-    if ((process.env.HOMEBOY_BENCH_PROGRESS_STREAM || 'stderr') === 'stdout') {
-        process.stdout.write(line);
-    } else {
-        process.stderr.write(line);
-    }
+    process.stderr.write(`${parts.join(' ')}\n`);
 }
 
 export async function homeboyBenchResponsivenessPing(event = {}) {
