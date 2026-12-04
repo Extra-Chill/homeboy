@@ -339,7 +339,7 @@ events and reports wall time (`wall_ms`), union-covered time (`covered_ms`),
 following span ids. Intervals are clipped to the run window and overlaps count
 only once. For active runs the window ends now; completed runs use `finished_at`.
 Spans carry absolute RFC 3339 millisecond `started_at` timestamps, including
-across processes; timer-relative offsets are no longer supported. Coverage
+across processes. Coverage
 requires newly recorded spans, not event creation times. Cook traces distinguish
 `controller.queue.wait` from `admit.runner.wait` and `admit.runtime.wait`.
 Wait spans can carry a `blocking_reason` such as `capacity`, `pressure:io`,

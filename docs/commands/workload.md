@@ -1,6 +1,8 @@
 # `homeboy workload`
 
-Run, compare, replay and inspect **extension-declared workload kinds** (#15840).
+Run, compare, replay and inspect **extension-declared workload kinds**. The
+design discussion is open in
+[#15840](https://github.com/Extra-Chill/homeboy/issues/15840).
 
 A workload kind (`fuzz`, `bench`, `db-perf`, ...) is not built into Homeboy. An
 extension declares it under `workloads.<kind>` in its manifest, and

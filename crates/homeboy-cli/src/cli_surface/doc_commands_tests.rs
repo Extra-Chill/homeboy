@@ -85,8 +85,7 @@ fn documented_commands_exist_in_live_cli() {
     paths.extend(
         glob::glob(root.join("docs/**/*.md").to_str().unwrap())
             .unwrap()
-            .map(|path| path.expect("failed to walk docs"))
-            .filter(|path| path != &root.join("docs/changelog.md")),
+            .map(|path| path.expect("failed to walk docs")),
     );
     paths.sort();
 

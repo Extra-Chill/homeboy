@@ -182,7 +182,7 @@ Fields (all arrays/counts skip serialization when empty/zero):
   and no commits since the last version tag. **Git/workspace state only**: it
   means "has a release tag that *could* be deployed", NOT "the deploy target is
   behind the latest release". For a target-accurate diff, run
-  `homeboy project status <project>` and inspect the `outdated` components. See #4588.
+  `homeboy project status <project>` and inspect the `outdated` components.
 - `ready_to_deploy_note`: Present only when `ready_to_deploy` is non-empty.
   A clarifying string warning that the list is git-state-only and pointing at
   `homeboy project status <project>` for the target-accurate deploy diff.

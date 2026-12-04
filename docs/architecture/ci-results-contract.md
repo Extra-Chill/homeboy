@@ -297,5 +297,3 @@ PR review agents should:
 - [review](../commands/review.md)
 - [lint](../commands/lint.md)
 - [test](../commands/test.md)
-- Issue [#1825](https://github.com/Extra-Chill/homeboy/issues/1825)
-- Issue [#2022](https://github.com/Extra-Chill/homeboy/issues/2022)
