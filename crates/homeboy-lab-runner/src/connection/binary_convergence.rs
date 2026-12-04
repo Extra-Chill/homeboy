@@ -56,6 +56,7 @@ pub(crate) fn converge_runner_binary_with(
         to: to.clone(),
         detail,
         path_binaries: Vec::new(),
+        readopted_jobs: 0,
     };
     // A dev or source build has no published release to install; the runner
     // binary is left alone and not even probed.
@@ -111,12 +112,14 @@ pub(crate) fn converge_runner_binary_with(
         ControllerReleaseInstall::Installed {
             identity,
             path_binaries,
+            readopted_jobs,
         } => RunnerBinaryConvergence {
             status: RunnerBinaryConvergenceStatus::Converged,
             from,
             to: identity.or(to),
             detail: None,
             path_binaries,
+            readopted_jobs,
         },
         ControllerReleaseInstall::Failed(detail) => {
             report(RunnerBinaryConvergenceStatus::Failed, from, Some(detail))
@@ -185,6 +188,7 @@ mod tests {
             || ControllerReleaseInstall::Installed {
                 identity: Some("homeboy 0.439.0+abc1234".to_string()),
                 path_binaries: Vec::new(),
+                readopted_jobs: 0,
             },
         );
         assert_eq!(report.status, RunnerBinaryConvergenceStatus::Converged);

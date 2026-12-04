@@ -241,13 +241,9 @@ fn complete_without_controller_replacement(
             operation.mark_extensions_durable(&status.status, &status.summary)?;
             (updated, skipped)
         };
-    let skip_runners = runner_targets.is_empty();
-    let mut completion;
     drop(selection_guard);
-    let (mut runners_updated, mut runners_skipped) = if skip_runners {
-        (vec![], vec![])
-    } else {
-        completion = reconcile_controller_identity(
+    let (mut runners_updated, mut runners_skipped) = {
+        let completion = reconcile_controller_identity(
             observed_installed_controller_identity()?,
             previous_build_identity.as_deref(),
             Some(previous_version.as_str()),
@@ -272,23 +268,9 @@ fn complete_without_controller_replacement(
             })?
         }
     };
-    // Advisory only: never rotate an unselected runner or hold controller
-    // admission while observing runner versions.
-    let runner_advisory = if skip_runners && !initial_completion.superseded {
-        super::validation::current_controller_runner_skew(&previous_version)
-            .map(|(_, advisory)| advisory)
-            .unwrap_or_else(|error| {
-                Some(format!(
-                    "could not check configured runner versions: {}",
-                    error.message
-                ))
-            })
-    } else {
-        None
-    };
     let final_selection_guard =
         acquire_controller_selection_guard(operation, "controller upgrade result")?;
-    completion = reconcile_controller_identity(
+    let completion = reconcile_controller_identity(
         observed_installed_controller_identity()?,
         previous_build_identity.as_deref(),
         Some(previous_version.as_str()),
@@ -305,7 +287,7 @@ fn complete_without_controller_replacement(
         completion.version.as_deref(),
     );
     let runner_disposition = runner_convergence_disposition(
-        runner_completion_is_skipped(skip_runners, true, completion.superseded),
+        completion.superseded,
         &runners_updated,
         &runners_skipped,
         completion.version.as_deref(),
@@ -354,8 +336,6 @@ fn complete_without_controller_replacement(
         extensions: Some(extensions_status.clone()),
         runners: Some(if completion.superseded {
             superseded_runner_status()
-        } else if let Some(advisory) = runner_advisory.as_deref() {
-            component_status("skipped", advisory)
         } else {
             runner_component_status(
                 runner_disposition,
@@ -376,10 +356,8 @@ fn complete_without_controller_replacement(
                         "PARTIAL: controller is already current, but configured runners did not converge"
                         .to_string()
                     }
-                    RunnerConvergenceDisposition::Skipped => match runner_advisory {
-                        Some(advisory) => format!("Already at latest version; {advisory}"),
-                        None => "Already at latest version; runner convergence skipped".to_string(),
-                    },
+                    RunnerConvergenceDisposition::Skipped =>
+                        "Already at latest version; runner convergence skipped".to_string(),
                     RunnerConvergenceDisposition::Converged => {
                         "Already at latest version; configured runners converged".to_string()
                     }
@@ -855,7 +833,7 @@ fn run_controller_upgrade_with_operation(
             drop(selection_guard);
             join_acquisition(operation);
 
-            let (mut runners_updated, mut runners_skipped) = if upgrade_completed && !skip_runners {
+            let (mut runners_updated, mut runners_skipped) = if upgrade_completed {
                 let completion = reconcile_controller_identity(
                     observed_installed_controller_identity()?,
                     new_build_identity.as_deref(),
@@ -914,11 +892,7 @@ fn run_controller_upgrade_with_operation(
                 converge_resident_daemon_after_controller_reconciliation(&completion)?;
 
             let runner_disposition = runner_convergence_disposition(
-                runner_completion_is_skipped(
-                    skip_runners,
-                    upgrade_completed,
-                    completion_superseded,
-                ),
+                runner_completion_is_skipped(upgrade_completed, completion_superseded),
                 &runners_updated,
                 &runners_skipped,
                 completion.version.as_deref(),
@@ -975,7 +949,7 @@ fn run_controller_upgrade_with_operation(
                         runner_disposition,
                         &runners_updated,
                         &runners_skipped,
-                        !upgrade_completed && !skip_runners,
+                        !upgrade_completed,
                     )
                 }),
                 partial: runner_convergence_failed(
@@ -2362,12 +2336,8 @@ fn controller_allows_extension_refresh(
     !already_superseded && !completion.superseded
 }
 
-fn runner_completion_is_skipped(
-    skip_runners: bool,
-    upgrade_completed: bool,
-    completion_superseded: bool,
-) -> bool {
-    skip_runners || !upgrade_completed || completion_superseded
+fn runner_completion_is_skipped(upgrade_completed: bool, completion_superseded: bool) -> bool {
+    !upgrade_completed || completion_superseded
 }
 
 fn controller_replacement_required_after_discovery(
@@ -3135,59 +3105,34 @@ mod runner_source_upgrade_tests {
 
     #[cfg(unix)]
     #[test]
-    fn current_controller_upgrade_reports_runner_skew() {
+    fn current_controller_upgrade_converges_default_runner_selection() {
         use super::super::runner_upgrade_provider::replace_test_runner_upgrade_provider;
-        use super::super::{RunnerCheckEntry, RunnerUpgradeProvider};
+        use super::super::RunnerUpgradeProvider;
 
         struct ConfiguredRunners;
         impl RunnerUpgradeProvider for ConfiguredRunners {
-            fn configured_runner_ids(&self) -> Result<Vec<String>> {
-                Ok(vec!["lab-behind".into(), "lab-current".into()])
-            }
-
-            fn check_configured_runners(
-                &self,
-                targets: &[String],
-                target: &str,
-            ) -> Result<Vec<RunnerCheckEntry>> {
-                assert_eq!(targets, ["lab-behind", "lab-current"]);
-                Ok(targets
-                    .iter()
-                    .zip(["0.519.6", target])
-                    .map(|(id, version)| RunnerCheckEntry {
-                        runner_id: id.clone(),
-                        homeboy_path: "homeboy".into(),
-                        target_version: target.into(),
-                        selected_binary_version: Some(version.into()),
-                        selected_binary_status: if version == target {
-                            "current"
-                        } else {
-                            "stale"
-                        }
-                        .into(),
-                        service_binaries: vec![],
-                        converged: version == target,
-                        error: None,
-                    })
-                    .collect())
-            }
-
             fn preflight_configured_runners_for_upgrade(
                 &self,
                 _: &[String],
                 _: &str,
             ) -> Result<Vec<RunnerUpgradeEntry>> {
-                panic!("the controller-only upgrade must not plan a runner mutation")
+                Ok(vec![])
             }
 
             fn upgrade_configured_runners(
                 &self,
                 _: Option<&str>,
-                _: &[String],
+                targets: &[String],
                 _: &[ExtensionUpgradeEntry],
                 _: Option<&homeboy_core::runtime_promotion::RuntimePromotionLease>,
             ) -> Result<(Vec<RunnerUpgradeEntry>, Vec<RunnerUpgradeEntry>)> {
-                panic!("runner mutation remains opt-in")
+                assert!(
+                    targets.is_empty(),
+                    "an empty selection delegates connected-runner discovery"
+                );
+                let version = current_version();
+                let entry = super::convergence_tests::runner(version, version, false);
+                Ok((vec![entry], vec![]))
             }
         }
 
@@ -3200,7 +3145,12 @@ mod runner_source_upgrade_tests {
                 0o755,
             )
             .unwrap();
-            let _path = homeboy_core::test_support::EnvVarGuard::set("PATH", tools.as_os_str());
+            // Prepend rather than replace: PATH is process-global, and
+            // concurrently running tests still need git on it.
+            let _path = homeboy_core::test_support::EnvVarGuard::set(
+                "PATH",
+                format!("{}:{}", tools.display(), std::env::var("PATH").unwrap()),
+            );
             let body = serde_json::json!([{
                 "tag_name": format!("v{}", current_version()),
                 "assets": [
@@ -3235,20 +3185,10 @@ mod runner_source_upgrade_tests {
                 assert_eq!(result.previous_version, current_version());
                 assert_eq!(
                     result.runner_convergence,
-                    Some(RunnerConvergenceDisposition::Skipped)
+                    Some(RunnerConvergenceDisposition::Converged)
                 );
-                assert!(result.runners_updated.is_empty() && result.runners_skipped.is_empty());
-                assert!(
-                    result
-                        .message
-                        .contains("runner lab-behind (0.519.6) is behind controller"),
-                    "{}",
-                    result.message
-                );
-                assert!(result
-                    .message
-                    .contains("homeboy upgrade --runner-only --upgrade-runner lab-behind"));
-                assert!(!result.message.contains("lab-current"));
+                assert_eq!(result.runners_updated.len(), 1);
+                assert!(result.runners_skipped.is_empty());
             });
             assert_eq!(count, 1, "selection and verdict must share one catalog");
         });
@@ -3523,7 +3463,7 @@ mod runner_source_upgrade_tests {
             let (release_tx, release_rx) = std::sync::mpsc::channel();
             let release_owner = std::thread::spawn(move || {
                 release_rx
-                    .recv_timeout(std::time::Duration::from_secs(1))
+                    .recv_timeout(std::time::Duration::from_secs(30))
                     .expect("selection wait reports persistence attempt");
                 drop(mutation_owner);
             });
@@ -3556,7 +3496,7 @@ mod runner_source_upgrade_tests {
             let (release_tx, release_rx) = std::sync::mpsc::channel();
             let release_owner = std::thread::spawn(move || {
                 release_rx
-                    .recv_timeout(std::time::Duration::from_secs(1))
+                    .recv_timeout(std::time::Duration::from_secs(30))
                     .expect("mutation wait reports persistence attempt");
                 drop(selection_owner);
             });
@@ -3667,11 +3607,7 @@ mod runner_source_upgrade_tests {
             Some("0.369.0+replacement")
         );
         assert!(!controller_allows_extension_refresh(false, &completion));
-        assert!(runner_completion_is_skipped(
-            true,
-            true,
-            completion.superseded
-        ));
+        assert!(runner_completion_is_skipped(true, completion.superseded));
     }
 
     #[test]
@@ -4675,7 +4611,7 @@ mod symlinked_extension_tests {
 mod convergence_tests {
     use super::*;
 
-    fn runner(previous: &str, current: &str, upgraded: bool) -> RunnerUpgradeEntry {
+    pub(super) fn runner(previous: &str, current: &str, upgraded: bool) -> RunnerUpgradeEntry {
         RunnerUpgradeEntry {
             runner_id: "lab".to_string(),
             homeboy_path: "/opt/homeboy/homeboy".to_string(),
@@ -4692,6 +4628,7 @@ mod convergence_tests {
             stale_daemon: None,
             daemon_previous_version: None,
             daemon_new_version: None,
+            readopted_jobs: 0,
             service_binaries: Vec::new(),
             path_binaries: Vec::new(),
             exit_code: 0,

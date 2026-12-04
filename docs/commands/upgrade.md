@@ -12,7 +12,7 @@ Upgrades Homeboy to the latest version. The command auto-detects the installatio
 
 When a controller upgrade finds multiple distinct executable `homeboy` binaries on `PATH`, it warns on stderr and names the first match and the paths it shadows. The warning does not change which controller is selected for upgrade or the exit status. Use the intended binary's full path or adjust `PATH` order.
 
-By default, `homeboy upgrade` upgrades the controller and refreshes its extensions without changing configured runners. If the controller is already current, Homeboy checks configured runner versions and reports any observed older runner with its `homeboy upgrade --runner-only --upgrade-runner <runner-id>` command. Use `--upgrade-runner <runner-id>` to opt in to convergence. A service-managed runner can share its daemon with other controllers; an explicitly targeted upgrade can restart that shared service.
+By default, `homeboy upgrade` upgrades the controller and converges all configured, connected runners, even if the controller is already current. Repeat `--upgrade-runner <runner-id>` to limit convergence to a subset. Convergence can restart a service-managed runner's shared daemon while its jobs are running.
 
 ### GitHub authentication
 
@@ -30,7 +30,7 @@ with the install script. This historical escape hatch does not disable the
 
 ### Runner convergence
 
-Each selected SSH runner goes through the same runner-binary convergence as `homeboy runner connect` (see [runner connection](../architecture/runner-connection.md#binary-convergence)). The target is the controller identity the upgrade just installed, not the build of the process running the upgrade. Convergence compares the runner's configured `homeboy_path` (its `self identity`) with that target and installs the target's exact release tag through `refresh-homeboy`'s verified release path only when the runner is older. It never downgrades. Busy and idle runners use the same in-place refresh; the restarted daemon re-adopts active jobs.
+Each selected SSH runner goes through the same runner-binary convergence as `homeboy runner connect` (see [runner connection](../architecture/runner-connection.md#binary-convergence)). The target is the controller identity the upgrade just installed, not the build of the process running the upgrade. Convergence compares the runner's configured `homeboy_path` (its `self identity`) with that target and installs the target's exact release tag through `refresh-homeboy`'s verified release path only when the runner is older. It never downgrades. SSH maintenance runs outside the workload queue, so workload admission, reservations, and pressure holds do not block it. Busy and idle runners use the same in-place refresh; the restarted daemon re-adopts active jobs. The upgrade reports the version transition and the number of jobs observed across the handoff.
 
 Outside an upgrade, `homeboy runner connect <runner>` runs this same convergence against the current controller, so it is the normal way to bring a single runner up to date. `homeboy runner refresh-homeboy` is for explicit refs (`--ref`), selecting an existing binary (`--select`), downgrades (`--allow-downgrade`), dev builds (`runner dev-sync`), and the manual fallback below when convergence failed.
 
