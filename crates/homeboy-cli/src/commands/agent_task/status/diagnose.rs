@@ -760,7 +760,7 @@ pub(super) fn attach_gate_failure(value: &mut Value, record: &AgentTaskRunRecord
 /// What the run recorded about its red gates and its dependency installs
 /// (#19838): each failed or inherited-failure gate's exit code, bounded output
 /// tail and artifact handle, and the Lab dependency hydration steps from the
-/// run's hydration stage receipt.
+/// run's hydration stage receipt and visible Lab gate setup evidence.
 pub(super) fn attach_recorded_gate_and_hydration_evidence(
     value: &mut Value,
     record: &AgentTaskRunRecord,
@@ -773,13 +773,16 @@ pub(super) fn attach_recorded_gate_and_hydration_evidence(
         .unwrap_or_default()
         .into_iter()
         .map(|step| {
-            json!({
+            let mut value = json!({
                 "provider": step.provider_id,
                 "command": step.command.join(" "),
                 "package_root": step.package_root,
                 "exit_code": step.exit_code,
-                "cache": step.cache,
-            })
+            });
+            if let Some(cache) = step.cache {
+                value["cache"] = json!(cache);
+            }
+            value
         })
         .collect::<Vec<_>>();
     if let Ok(Some(report)) = agent_task_service::recorded_promotion_report_typed(&record.metadata)
@@ -792,14 +795,17 @@ pub(super) fn attach_recorded_gate_and_hydration_evidence(
                 continue;
             }
             steps.extend(gate.setup.into_iter().map(|step| {
-                json!({
+                let mut value = json!({
                     "gate": gate.id,
                     "provider": step.provider_id,
                     "command": step.command.join(" "),
                     "package_root": step.package_root,
                     "exit_code": step.exit_code,
-                    "cache": step.output_cache,
-                })
+                });
+                if let Some(cache) = step.output_cache {
+                    value["cache"] = json!(cache);
+                }
+                value
             }));
         }
     }

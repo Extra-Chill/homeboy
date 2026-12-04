@@ -8271,7 +8271,7 @@ fn real_failed_gate_is_visible_in_diagnose_and_failure_only_evidence() {
 /// A run whose gate failed on the baseline and the candidate alike, recorded
 /// with the real output of the failing command, and the Lab dependency install
 /// its hydration stage receipt recorded (#19838).
-fn record_inherited_gate_failure_and_hydration(run_id: &str) {
+fn record_inherited_gate_failure_and_hydration(run_id: &str, cache_hit: bool) {
     agent_task_lifecycle::submit_plan(&test_plan(), Some(run_id)).unwrap();
     let output = std::process::Command::new("sh")
         .args([
@@ -8296,16 +8296,18 @@ fn record_inherited_gate_failure_and_hydration(run_id: &str) {
         }),
     )
     .unwrap();
-    let applied = json!({
+    let mut applied = json!({
         "schema": "homeboy/lab-workspace-dependency-hydration/v1",
         "status": "hydrated", "workspace": "/runner/ws", "duration_ms": 9,
         "steps": [{
-            "cache": "hit",
             "provider_id": "pnpm", "command": ["pnpm", "install", "--frozen-lockfile"],
             "package_root": "/runner/ws", "exit_code": 0,
             "stdout": "", "stderr": "", "event_count": 0
         }]
     });
+    if cache_hit {
+        applied["steps"][0]["cache"] = json!("hit");
+    }
     agent_task_lifecycle::persist_private_run_attachment(
         run_id,
         "durable-lab-hydration-stage",
@@ -8325,7 +8327,7 @@ fn record_inherited_gate_failure_and_hydration(run_id: &str) {
 fn diagnose_names_an_accepted_inherited_gate_failure_and_its_output() {
     with_temp_home(|| {
         let run_id = "run-inherited-gate-diagnose";
-        record_inherited_gate_failure_and_hydration(run_id);
+        record_inherited_gate_failure_and_hydration(run_id, false);
         let (diagnosis, _) = diagnose(DiagnoseArgs {
             run_id: run_id.into(),
             full: false,
@@ -8455,7 +8457,7 @@ fn assert_dependency_setup_artifact(
 fn status_full_projects_gate_failure_output_and_hydration_steps() {
     with_temp_home(|| {
         let run_id = "run-inherited-gate-status-full";
-        record_inherited_gate_failure_and_hydration(run_id);
+        record_inherited_gate_failure_and_hydration(run_id, true);
         let (value, _) = status(StatusArgs {
             run_id: run_id.into(),
             full: true,
@@ -8479,6 +8481,13 @@ fn status_full_projects_gate_failure_output_and_hydration_steps() {
                 "package_root": "/runner/ws", "exit_code": 0, "cache": "hit"
             }])
         );
+        let human = crate::commands::agent_task_summary::render_agent_task_summary(
+            crate::commands::agent_task_summary::AgentTaskSummaryKind::Status,
+            &value,
+        )
+        .unwrap();
+        let expected = "Dependency hydration: pnpm `pnpm install --frozen-lockfile` in /runner/ws (exit 0, cache hit)";
+        assert!(human.lines().any(|line| line.trim() == expected), "{human}");
     });
 }
 
@@ -8486,7 +8495,7 @@ fn status_full_projects_gate_failure_output_and_hydration_steps() {
 fn status_human_renders_gate_failure_output_and_hydration_steps() {
     with_temp_home(|| {
         let run_id = "run-inherited-gate-status-human";
-        record_inherited_gate_failure_and_hydration(run_id);
+        record_inherited_gate_failure_and_hydration(run_id, false);
         let (value, _) = status(StatusArgs {
             run_id: run_id.into(),
             interval: "5s".into(),
@@ -8503,10 +8512,15 @@ fn status_human_renders_gate_failure_output_and_hydration_steps() {
             "Gate gate-1#1: accepted_inherited_failure (exit 1): the baseline failed the same way",
             "  Could not find /tmp/wordpress-tests-lib/includes/functions.php",
             "  Full output: homeboy://run/lab-gate/artifact/output",
-            "Dependency hydration: pnpm `pnpm install --frozen-lockfile` in /runner/ws (exit 0)",
         ] {
             assert!(human.contains(line), "{human}");
         }
+        let expected =
+            "Dependency hydration: pnpm `pnpm install --frozen-lockfile` in /runner/ws (exit 0)";
+        assert!(human.lines().any(|line| line.trim() == expected), "{human}");
+        assert!(value["dependency_hydration_steps"][0]
+            .get("cache")
+            .is_none());
     });
 }
 
