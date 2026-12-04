@@ -94,6 +94,29 @@ fn silent_live_owner_past_the_no_progress_window_is_a_stall_recover_takes_over()
     );
 }
 
+/// #20091: a gate whose owner died with the host never reached a verdict. Its
+/// owner, recorded under an earlier boot, is dead whatever process now holds
+/// its PID, so the silent gate is an interrupted, regatable candidate rather
+/// than a no-progress stall charged to the gate.
+#[test]
+fn gate_whose_owner_died_with_the_host_is_interrupted_not_stalled() {
+    if homeboy_core::process::boot_id().is_none() {
+        return; // No boot evidence on this platform.
+    }
+    let context = homeboy_core::test_support::HermeticTestContext::new();
+    let store = AgentTaskLifecycleStore::new(context.path_roots());
+    let mut record = gating_record(&store, "cook-rebooted-gate");
+    record.set_run_owner_for_test(StoredRunOwner::current_process_on_previous_boot_for_test(
+        RunOwnerRole::Promotion,
+    ));
+    let now = progress_at(&record)
+        + chrono::Duration::seconds(COOK_CONTINUATION_STALL_SECONDS as i64 + 60);
+
+    let live = cook_live_phase_at(&record, now).expect("live phase");
+    assert!(!live.owner_live, "{live:?}");
+    assert!(cook_continuation_stall_at(&record, now).is_none());
+}
+
 #[test]
 fn terminal_continuation_distinguishes_pending_progress_and_stall() {
     let context = homeboy_core::test_support::HermeticTestContext::new();

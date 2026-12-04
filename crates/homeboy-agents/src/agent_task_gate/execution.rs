@@ -718,7 +718,6 @@ pub(super) fn run_gate_argv_local(
     execution_start::check_fresh_dispatch()?;
     execution_start::before_command_start()?;
     let resources_before = telemetry::children();
-    let stop_signals_at_spawn = homeboy_core::foreground_wait::termination_signal_count();
     let child = process.spawn().map_err(|error| {
         Error::internal_io(
             error.to_string(),
@@ -1013,58 +1012,17 @@ pub(super) fn run_gate_argv_local(
                 AgentTaskGateTermination::TimedOut | AgentTaskGateTermination::NoProgress => {
                     TestExecutionOutcome::TimedOut
                 }
-                AgentTaskGateTermination::Cancelled | AgentTaskGateTermination::Interrupted => {
-                    TestExecutionOutcome::Cancelled
-                }
+                AgentTaskGateTermination::Cancelled => TestExecutionOutcome::Cancelled,
             })
         };
     report.capture = AgentTaskGateCapture {
         stdout: output.capture.stdout,
         stderr: output.capture.stderr,
     };
-    if report.status == AgentTaskGateStatus::Failed
-        && died_with_host(
-            termination,
-            report.signal,
-            homeboy_core::foreground_wait::termination_signal_count() > stop_signals_at_spawn,
-        )
-    {
-        report.mark_interrupted();
-    }
     if let Some(verdict) = verdict {
         verdict.record(cwd, &mut report, verdict_started.elapsed());
     }
     Ok(report)
-}
-
-/// Whether a gate process died with its host or worker rather than reaching
-/// its own verdict (#20091): this process was told to stop while the gate ran
-/// (a host shutdown signals the worker, which stops its gate), or the gate
-/// itself was stopped by a signal no gate budget sent. A budget stop
-/// (`TimedOut`, `NoProgress`) stays the gate's own outcome.
-fn died_with_host(
-    termination: AgentTaskGateTermination,
-    signal: Option<i32>,
-    process_told_to_stop: bool,
-) -> bool {
-    match termination {
-        AgentTaskGateTermination::Cancelled => process_told_to_stop,
-        AgentTaskGateTermination::Completed => {
-            process_told_to_stop
-                || signal.is_some_and(|signal| {
-                    #[cfg(unix)]
-                    {
-                        matches!(signal, libc::SIGTERM | libc::SIGHUP | libc::SIGINT)
-                    }
-                    #[cfg(not(unix))]
-                    {
-                        let _ = signal;
-                        false
-                    }
-                })
-        }
-        _ => false,
-    }
 }
 
 /// Run a comparison gate with a hard wall-clock limit. The bounded path keeps

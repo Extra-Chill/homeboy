@@ -181,6 +181,19 @@ impl StoredRunOwner {
         }
     }
 
+    /// This process in `role`, as if recorded under an earlier host boot: its
+    /// PID and start identity match a live process, its boot does not.
+    #[cfg(test)]
+    pub(crate) fn current_process_on_previous_boot_for_test(role: RunOwnerRole) -> Self {
+        Self {
+            role,
+            identity: StoredOwnerIdentity::Process(ProcessOwner {
+                boot_id: Some("previous-boot".to_string()),
+                ..ProcessOwner::current()
+            }),
+        }
+    }
+
     pub(crate) fn liveness(&self) -> OwnerLiveness {
         self.process_owner()
             .map_or(OwnerLiveness::Unverifiable, ProcessOwner::liveness)

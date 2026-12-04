@@ -1375,9 +1375,6 @@ pub enum AgentTaskGateTermination {
     Cancelled,
     TimedOut,
     NoProgress,
-    /// The gate process died with its host or worker: a stop signal arrived
-    /// that no gate budget sent. Retryable; never candidate blame (#20091).
-    Interrupted,
 }
 
 /// One replayable deterministic-gate invocation. Shell source remains the
@@ -2030,17 +2027,6 @@ impl AgentTaskGateReport {
                 && (text.contains("stopped making progress") || text.contains("timed out"))
         });
         stalled_outcome || stalled_text
-    }
-
-    /// Record a gate whose process died with its host or worker as
-    /// `interrupted`: `Unavailable` (Cook status `gate_environment_unavailable`),
-    /// so recovery re-runs it instead of spending the gate failure budget on a
-    /// verdict the command never reached (#20091).
-    pub(crate) fn mark_interrupted(&mut self) {
-        self.status = AgentTaskGateStatus::Unavailable;
-        self.termination = AgentTaskGateTermination::Interrupted;
-        self.failure_evidence = None;
-        placement::rebuild_terminal_step(self);
     }
 
     /// Reclassify a stalled gate setup as the infrastructure fault it is: the
