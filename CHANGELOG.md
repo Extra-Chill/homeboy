@@ -4,6 +4,17 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.529.4] - 2026-12-04
+
+### Fixed
+- pin an explicit --cwd Cook base to the worktree HEAD
+- gate ordered PR batches and verify drop recommendations
+- reject duplicate submissions before runner admission
+- show the published commit and verified target
+- add fast Cook summaries and find finished Cooks
+- stop before dispatch when the task PR is merged or closed
+- serialize shared asset installs across parallel update units
+
 ## [0.529.3] - 2026-12-04
 
 ### Fixed
