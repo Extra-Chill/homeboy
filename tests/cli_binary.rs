@@ -60,5 +60,7 @@ mod runner_refresh_progress;
 mod runner_set;
 #[path = "cli_binary/runs_hotspots.rs"]
 mod runs_hotspots;
+#[path = "cli_binary/runs_list_cook.rs"]
+mod runs_list_cook;
 #[path = "cli_binary/unknown_command.rs"]
 mod unknown_command;
