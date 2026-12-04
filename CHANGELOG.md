@@ -4,6 +4,21 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.528.1] - 2026-12-04
+
+### Fixed
+- free the PR branch by removing clean worktrees on finalize
+- count only running daemon jobs as held capacity slots
+
+## [0.528.0] - 2026-12-04
+
+### Changed
+- trace runs only as a workload kind
+
+### Fixed
+- show why a Cook notification failed and how its retries are going in Cook status
+- resolve --runner to in-place execution inside runner-hosted gates
+
 ## [0.527.0] - 2026-12-04
 
 ### Added
