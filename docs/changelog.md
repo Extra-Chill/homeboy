@@ -4,6 +4,12 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.524.2] - 2026-12-04
+
+### Fixed
+- name the holder of every timed-out bounded lock
+- expose stalled Cook continuations and skip already-published candidates
+
 ## [0.524.1] - 2026-12-04
 
 ### Fixed
