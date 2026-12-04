@@ -1838,6 +1838,36 @@ fn load_recipe_at(path: PathBuf, cook_id: &str) -> Result<AgentTaskCookRecipe> {
     Ok(recipe)
 }
 
+/// How many deterministic gates a gate contract (the recipe's `gate_policy`,
+/// or the contract a promotion report recorded) declares: its visible and
+/// private verify commands and its typed test plan.
+pub(crate) fn declared_gate_count(gates: &Value) -> usize {
+    let commands = |key: &str| gates.get(key).and_then(Value::as_array).map_or(0, Vec::len);
+    commands("verify")
+        + commands("private_verify")
+        + usize::from(
+            gates
+                .get("test_execution_plan")
+                .is_some_and(|plan| !plan.is_null()),
+        )
+}
+
+/// What `cook_id` declared, read from its durable recipe in the recipe store
+/// bound to `lifecycle_store` (#20062). `None` when that store holds no
+/// readable recipe for the Cook.
+pub(crate) fn cook_declaration_in_store(
+    lifecycle_store: &agent_task_lifecycle::AgentTaskLifecycleStore,
+    cook_id: &str,
+) -> Option<agent_task_lifecycle::CookDeclaration> {
+    let recipe = CookRecipeStore::for_lifecycle_store(lifecycle_store)
+        .load_recipe(cook_id)
+        .ok()?;
+    Some(agent_task_lifecycle::CookDeclaration {
+        gates: declared_gate_count(&recipe.gate_policy),
+        publication_requested: recipe.finalization["no_finalize"] != true,
+    })
+}
+
 /// Check whether the requested identity has a durable scheduler recipe.
 pub fn recipe_exists(cook_id: &str) -> Result<bool> {
     Ok(CookRecipeStore::from_current_data_root()?.recipe_exists(cook_id))
