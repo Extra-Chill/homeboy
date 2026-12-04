@@ -57,9 +57,14 @@ fn only_durable_agent_task_handoffs_target_a_lifecycle_record() {
 fn detached_planless_handoff_persists_explicit_bench_label_idempotently() {
     let label = "ssi-fixture-37-20260727-runtime-fixed";
     for args in [
-        vec!["homeboy", "bench", "--run-id", label],
+        vec![
+            "homeboy", "workload", "run", "--kind", "bench", "--run-id", label,
+        ],
         vec![
             "homeboy",
+            "workload",
+            "run",
+            "--kind",
             "bench",
             "--run-id=ssi-fixture-37-20260727-runtime-fixed",
         ],
@@ -74,9 +79,11 @@ fn detached_planless_handoff_persists_explicit_bench_label_idempotently() {
                 Some(source.path()),
             )
             .expect("placement decision");
-            let command = lab_offload_command(&Cli::parse_from(["homeboy", "bench"]).command)
-                .expect("bench contract")
-                .expect("portable bench");
+            let command = lab_offload_command(
+                &Cli::parse_from(["homeboy", "workload", "run", "--kind", "bench"]).command,
+            )
+            .expect("bench contract")
+            .expect("portable bench");
             let handoff = materialize_generic_detached_lab_handoff(
                 &args,
                 source.path(),
@@ -113,6 +120,9 @@ fn failed_detached_bench_retry_replays_the_persisted_workspace_and_inputs() {
             "homeboy",
             "--placement",
             "lab",
+            "workload",
+            "run",
+            "--kind",
             "bench",
             "blocks-engine",
             "--run-id",
@@ -220,6 +230,9 @@ fn generic_lab_replay_retry_defers_workspace_identity_to_runner_staging() {
                 "homeboy".to_string(),
                 "--placement".to_string(),
                 "lab".to_string(),
+                "workload".to_string(),
+                "run".to_string(),
+                "--kind".to_string(),
                 "bench".to_string(),
                 "blocks-engine".to_string(),
                 "--run-id".to_string(),
@@ -276,7 +289,14 @@ fn generic_lab_replay_legacy_identity_fails_closed_before_execution() {
     crate::test_support::with_isolated_home(|_| {
         let source = tempfile::tempdir().expect("source workspace");
         git_init(source.path());
-        let cli = Cli::parse_from(["homeboy", "bench", "blocks-engine"]);
+        let cli = Cli::parse_from([
+            "homeboy",
+            "workload",
+            "run",
+            "--kind",
+            "bench",
+            "blocks-engine",
+        ]);
         let command = lab_offload_command(&cli.command)
             .expect("bench contract")
             .expect("portable bench");
@@ -285,6 +305,9 @@ fn generic_lab_replay_legacy_identity_fails_closed_before_execution() {
         let handoff = materialize_generic_detached_lab_handoff(
             &[
                 "homeboy".to_string(),
+                "workload".to_string(),
+                "run".to_string(),
+                "--kind".to_string(),
                 "bench".to_string(),
                 "blocks-engine".to_string(),
             ],
@@ -1245,6 +1268,9 @@ fn runner_hosted_execution_skips_recursive_lab_routing() {
             "homeboy",
             "--placement",
             "local",
+            "workload",
+            "run",
+            "--kind",
             "bench",
             "--extension",
             "wordpress",

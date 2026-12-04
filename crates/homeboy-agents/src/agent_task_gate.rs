@@ -556,7 +556,7 @@ fn default_gate_no_progress_timeout_seconds() -> u64 {
 /// #18869).
 pub fn base_explainable(command: &str, repro: &[String]) -> bool {
     !repro.iter().any(|declared| declared == command)
-        && !homeboy_core::bench_compare::is_cook_gate_command(command)
+        && !homeboy_core::extension::workload::corpus::is_cook_gate_command(command)
 }
 
 /// Warning for a Cook that declares no repro gate: nothing shows its gates
@@ -998,10 +998,10 @@ pub struct AgentTaskGateReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supervision_regate: Option<AgentTaskGateFailureEvidence>,
     /// Verdict, aggregate summary, and artifact path of a `--verify-bench`
-    /// gate, read from the evidence line `homeboy bench compare --cook-gate`
+    /// gate, read from the evidence line `homeboy workload compare --kind bench --cook-gate`
     /// emits (#18869).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bench_compare: Option<homeboy_core::bench_compare::BenchCompareGateEvidence>,
+    pub bench_compare: Option<homeboy_core::extension::workload::corpus::BenchCompareGateEvidence>,
 }
 
 /// Difference between the admitted candidate tree and the gate workspace

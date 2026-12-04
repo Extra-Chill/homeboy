@@ -10,7 +10,7 @@ use homeboy::core::Error;
 
 use crate::commands::{escape_markdown_table_cell, CmdResult};
 
-use super::{bench_numeric_metrics, run_contains_scenario, run_summary, RunSummary, RunsOutput};
+use super::{run_contains_scenario, run_summary, RunSummary, RunsOutput};
 
 /// History compare: selected metrics across the newest runs of a kind.
 /// Run-to-run compare (`--from-run` + `--to-run`): one kind's adapter on the
@@ -172,20 +172,15 @@ fn compare_two_runs(
     from_run: &str,
     to_run: &str,
 ) -> CmdResult<RunsOutput> {
-    match args.kind.as_str() {
-        "bench" => super::bench::bench_compare(store, from_run, to_run, &args.metrics),
-        _ => {
-            let output = crate::commands::workload::compare_runs(
-                store,
-                &args.kind,
-                from_run,
-                to_run,
-                "runs.compare",
-            )?;
-            let exit = i32::from(output.comparison.regressed());
-            Ok((RunsOutput::WorkloadCompare(output), exit))
-        }
-    }
+    let output = crate::commands::workload::compare_runs(
+        store,
+        &args.kind,
+        from_run,
+        to_run,
+        "runs.compare",
+    )?;
+    let exit = i32::from(output.comparison.regressed());
+    Ok((RunsOutput::WorkloadCompare(output), exit))
 }
 
 fn compare_scenarios_for_run(
@@ -197,11 +192,13 @@ fn compare_scenarios_for_run(
         return vec![Some(scenario_id.to_string())];
     }
 
-    let bench_metrics = bench_numeric_metrics(metadata);
-    let mut scenario_ids = bench_metrics
-        .keys()
+    let mut scenario_ids = metadata["metrics"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(key, _)| key.rsplit_once('/'))
         .filter(|(_, metric)| metrics.iter().any(|requested| requested == metric))
-        .map(|(scenario, _)| scenario.clone())
+        .map(|(scenario, _)| scenario.to_string())
         .collect::<BTreeSet<_>>()
         .into_iter()
         .map(Some)
@@ -223,9 +220,8 @@ fn compare_scenarios_for_run(
 
 fn run_metric_value(metadata: &Value, scenario_id: Option<&str>, metric: &str) -> Option<f64> {
     if let Some(scenario_id) = scenario_id {
-        let key = (scenario_id.to_string(), metric.to_string());
-        if let Some(value) = bench_numeric_metrics(metadata).get(&key) {
-            return Some(*value);
+        if let Some(value) = metadata["metrics"][format!("{scenario_id}/{metric}")].as_f64() {
+            return Some(value);
         }
     }
 
@@ -233,8 +229,9 @@ fn run_metric_value(metadata: &Value, scenario_id: Option<&str>, metric: &str) -
 }
 
 fn top_level_metric_value(metadata: &Value, metric: &str) -> Option<f64> {
-    dotted_value(metadata, metric)
-        .and_then(Value::as_f64)
+    metadata["metrics"][metric]
+        .as_f64()
+        .or_else(|| dotted_value(metadata, metric).and_then(Value::as_f64))
         .or_else(|| dotted_value(&metadata["results"], metric).and_then(Value::as_f64))
 }
 
@@ -381,10 +378,7 @@ mod tests {
                     "studio-bfb",
                     serde_json::json!({
                         "results": { "total_elapsed_ms": 177754.0 },
-                        "scenario_metrics": [{
-                            "scenario_id": "site-build",
-                            "metrics": { "p95_ms": 90.0 }
-                        }]
+                        "case_ids": ["site-build"], "metrics": { "site-build/p95_ms": 90.0 }
                     }),
                 ))
                 .expect("old");
@@ -398,10 +392,7 @@ mod tests {
                     "studio-bfb",
                     serde_json::json!({
                         "results": { "total_elapsed_ms": 213151.0 },
-                        "scenario_metrics": [{
-                            "scenario_id": "site-build",
-                            "metrics": { "p95_ms": 120.0 }
-                        }]
+                        "case_ids": ["site-build"], "metrics": { "site-build/p95_ms": 120.0 }
                     }),
                 ))
                 .expect("new");

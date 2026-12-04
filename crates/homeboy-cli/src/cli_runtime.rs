@@ -1027,10 +1027,6 @@ fn register_startup_providers_after_reconcile(
     // Register the orchestration service behind daemon HTTP control-plane
     // routes without making core depend on the agent-task subsystem.
     crate::agents::orchestration::register();
-    // Register the bench agent-task matrix provider so core's cross-rig
-    // bench comparison can project rig entries into an agent-task matrix
-    // without depending on the agent-task subsystem.
-    crate::agents::agent_task::bench_matrix_provider::register();
     // Register the agent-task terminal-recovery provider so core's job store
     // can recover terminal jobs from durable agent-task runs.
     crate::agents::api_jobs_terminal_recovery::register();
@@ -4057,7 +4053,15 @@ mod tests {
             ResourceAdmissionEvidence,
         };
         for args in [
-            vec!["homeboy", "--placement", "local", "bench"],
+            vec![
+                "homeboy",
+                "--placement",
+                "local",
+                "workload",
+                "run",
+                "--kind",
+                "bench",
+            ],
             vec!["homeboy", "agent-task", "status", "run-123"],
             vec!["homeboy", "runs", "list", "--kind", "agent-task"],
             vec!["homeboy", "runs", "logs", "run-123"],
@@ -4346,7 +4350,7 @@ mod tests {
     fn placing_commands_keep_live_runner_admission() {
         let _lock = env_lock().lock().unwrap_or_else(|err| err.into_inner());
         for args in [
-            vec!["homeboy", "bench"],
+            vec!["homeboy", "workload", "run", "--kind", "bench"],
             vec![
                 "homeboy",
                 "agent-task",

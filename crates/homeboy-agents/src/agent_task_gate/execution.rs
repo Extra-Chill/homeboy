@@ -924,10 +924,10 @@ pub(super) fn run_gate_argv_local(
         telemetry::delta(resources_before, telemetry::children());
     selected_environment.report.host_pressure_end = Some(host_pressure_end);
     selected_environment.finish_cargo_target(exit_code == 0)?;
-    let bench_compare = homeboy_core::bench_compare::is_cook_gate_command(command)
+    let bench_compare = homeboy_core::extension::workload::corpus::is_cook_gate_command(command)
         .then(|| {
-            homeboy_core::bench_compare::parse_gate_evidence(&stderr)
-                .or_else(|| homeboy_core::bench_compare::parse_gate_evidence(&stdout))
+            homeboy_core::extension::workload::corpus::parse_gate_evidence(&stderr)
+                .or_else(|| homeboy_core::extension::workload::corpus::parse_gate_evidence(&stdout))
         })
         .flatten();
     let mut report = AgentTaskGateReport::new(

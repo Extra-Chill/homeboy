@@ -2595,7 +2595,7 @@ mod tests {
     #[test]
     fn differential_gate_comparison_accepts_an_identical_failure_except_for_comparison_gates() {
         let ordinary = "cd packages/missing-component && cargo test";
-        let bench = "cd packages/missing-component && homeboy bench compare --cook-gate --base base --head WORKTREE";
+        let bench = "cd packages/missing-component && homeboy workload compare --kind bench --cook-gate --base base --head WORKTREE";
         let (excuse, require_pass) = (BaselinePolicy::NewFailuresOnly, BaselinePolicy::RequirePass);
         // (command, repro, policy, compared, inherited)
         for (command, repro, policy, compared, inherited) in [
