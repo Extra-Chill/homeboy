@@ -255,6 +255,24 @@ fn safe_transport_result(result: Option<&Value>) -> Option<Value> {
             .collect();
         safe.insert("receipt".to_string(), Value::Object(receipt));
     }
+    // A failed attempt's classification and HTTP status say why it failed;
+    // the transport's free-text message stays out.
+    if let Some(error) = object.get("error").and_then(Value::as_object) {
+        let mut failure = Map::new();
+        if let Some(kind) = error
+            .get("kind")
+            .and_then(Value::as_str)
+            .filter(|kind| kind.len() <= 64)
+        {
+            failure.insert("kind".to_string(), json!(kind));
+        }
+        if let Some(status) = error.get("http_status").filter(|value| value.is_u64()) {
+            failure.insert("http_status".to_string(), status.clone());
+        }
+        if !failure.is_empty() {
+            safe.insert("error".to_string(), Value::Object(failure));
+        }
+    }
     (!safe.is_empty()).then_some(Value::Object(safe))
 }
 

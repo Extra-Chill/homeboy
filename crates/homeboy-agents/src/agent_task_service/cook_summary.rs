@@ -241,10 +241,15 @@ fn project_summary(record: &AgentTaskRunRecord) -> CookSummary {
     }
 }
 
-/// `<status>` or `<status>: <reason>` from the Cook's persisted notification
-/// outcome (its start until a terminal outcome replaces it), so a rejected or
-/// unconfigured notification is visible
-/// on every Cook read instead of only in the transport's dead letters.
+/// `<status>`, `<status>: <reason>` or `<status>: <reason> (<details>)` from
+/// the Cook's persisted notification outcome (its start until a terminal
+/// outcome replaces it), so a rejected, unconfigured or failing notification is
+/// visible on every Cook read instead of only in the transport's dead letters.
+///
+/// A failed delivery names the transport's HTTP status and failure kind. A
+/// queued one reads its retry progress from the outbox, which owns redelivery:
+/// attempts made against the budget while it retries, and `dead_lettered` once
+/// the drain gave up.
 fn notification_line(
     store: &AgentTaskLifecycleStore,
     record: &AgentTaskRunRecord,
@@ -254,15 +259,45 @@ fn notification_line(
         .read_cook_notification_outcome(cook_id)
         .ok()
         .flatten()?;
-    let status = outcome.get("status").and_then(Value::as_str)?;
+    let mut status = outcome.get("status").and_then(Value::as_str)?;
+    if status == "delivered" {
+        return Some(status.to_string());
+    }
     let reason = ["rejection_reason", "error_class", "suppression_reason"]
         .iter()
-        .find_map(|key| outcome.get(*key).and_then(Value::as_str))
-        .filter(|_| status != "delivered");
-    Some(match reason {
+        .find_map(|key| outcome.get(*key).and_then(Value::as_str));
+    let failure = &outcome["transport_result"]["error"];
+    let mut details: Vec<String> = [
+        failure["http_status"]
+            .as_u64()
+            .map(|code| format!("HTTP {code}")),
+        failure["kind"].as_str().map(str::to_string),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let queued = outcome["outbox_entry_id"]
+        .as_str()
+        .filter(|_| status == "queued")
+        .and_then(homeboy_core::notify_outbox::entry_state);
+    if let Some((state, entry)) = queued {
+        if state == homeboy_core::notify_outbox::NotifyOutboxEntryState::DeadLettered {
+            status = "dead_lettered";
+        }
+        details.push(format!(
+            "{}/{} attempts",
+            entry.attempts,
+            homeboy_core::notify_outbox::MAX_ATTEMPTS
+        ));
+    }
+    let mut line = match reason {
         Some(reason) if reason != status => format!("{status}: {reason}"),
         _ => status.to_string(),
-    })
+    };
+    if !details.is_empty() {
+        line.push_str(&format!(" ({})", details.join(", ")));
+    }
+    Some(line)
 }
 
 /// The summary of the run `run_id` names, read without initializing or
