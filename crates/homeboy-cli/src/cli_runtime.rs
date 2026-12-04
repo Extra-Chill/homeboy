@@ -581,7 +581,7 @@ mod release_deadline_tests {
 }
 
 /// Only portable workload contracts are covered, not read-only subcommands
-/// (bench history, fuzz doctor) or runner-side invocations of those workloads.
+/// (bench history) or runner-side invocations of those workloads.
 fn lab_local_execution_denial(cli: &Cli) -> Option<&'static str> {
     use crate::core::resource_policy_context as context;
     if crate::core::lab_routing::is_lab_offload_subprocess()
@@ -1561,20 +1561,6 @@ impl CliRuntime {
         if let Commands::Workflow(args) = &mut cli.command {
             args.absorb_wait(wait);
             args.absorb_placement(cli.placement);
-        }
-        if let Commands::Fuzz(args) = &mut cli.command {
-            match args.absorb_planning_runner(cli.runner.take()) {
-                Ok(runner) => cli.runner = runner,
-                Err(err) => {
-                    output_runtime::emit_json_result_for_identity(
-                        Err(err),
-                        output_file.as_deref(),
-                        2,
-                        &command_identity,
-                    );
-                    return std::process::ExitCode::from(2);
-                }
-            }
         }
 
         if matches!(&cli.command, Commands::Runs(args) if args.is_bundle_export()) {
@@ -2854,6 +2840,38 @@ fn preflight_hot_command_with_input(
             } else {
                 None
             };
+            // A pin chooses the runner, not whether it has room right now.
+            // Wait before making the immutable placement decision; never mark
+            // busy readiness as admitted or fall back to controller execution.
+            if let (Some(runner), Some(readiness)) = (cli.runner.as_deref(), lab_readiness.as_ref())
+            {
+                if matches!(&cli.command, Commands::Review(review)
+                    if matches!(&review.command, Some(crate::commands::review::ReviewCommand::Test(_))))
+                    && crate::core::parsed_command_preflight::runner_capacity_error(
+                        &resource_policy::lab_readiness_snapshot(readiness),
+                    )
+                    .is_some()
+                {
+                    match wait_for_review_runner_capacity(
+                        runner,
+                        readiness.clone(),
+                        live_lab_readiness,
+                    ) {
+                        Ok(ready) => lab_readiness = Some(ready),
+                        Err(error) => {
+                            let code =
+                                crate::commands::utils::response::exit_code_for_error(error.code);
+                            output_runtime::emit_json_result_for_identity(
+                                Err(error),
+                                output_file,
+                                code,
+                                command_identity,
+                            );
+                            return Some(code);
+                        }
+                    }
+                }
+            }
             // For `--placement auto` specifically, a disconnected runner gets
             // one bounded reconnect attempt before this command commits to
             // local execution. Explicit `--runner`/`--placement lab` pin their
@@ -3130,6 +3148,32 @@ fn should_refresh_terminal_lab_inventory(
         })
         && resource_policy::evaluate_with_runner_hint(hot_command, resources, lab_readiness)
             .is_some()
+}
+
+fn wait_for_review_runner_capacity(
+    runner: &str,
+    initial: crate::runner::runners::LabRunnerReadiness,
+    refresh: impl Fn(Option<&str>) -> crate::core::Result<crate::runner::runners::LabRunnerReadiness>,
+) -> crate::core::Result<crate::runner::runners::LabRunnerReadiness> {
+    use crate::core::{foreground_wait, parsed_command_preflight, substrate_wait};
+    let mut initial = Some(initial);
+    foreground_wait::with_foreground_wait(Default::default(), || {
+        substrate_wait::wait_through(
+            "Review test Lab admission",
+            substrate_wait::SUBSTRATE_WAIT_DEADLINE,
+            || false,
+            |_, _| {},
+            || {
+                let readiness = initial.take().map_or_else(|| refresh(Some(runner)), Ok)?;
+                match parsed_command_preflight::runner_capacity_error(
+                    &resource_policy::lab_readiness_snapshot(&readiness),
+                ) {
+                    Some(error) => Err(error),
+                    None => Ok(readiness),
+                }
+            },
+        )
+    })
 }
 
 fn live_lab_readiness(
@@ -3747,7 +3791,7 @@ fn is_interactive_shell() -> bool {
 }
 
 fn normalize_runs_runner_options(cli: &mut Cli, normalized_args: &[String]) {
-    if is_runs_list_runner_option(normalized_args)
+    if crate::commands::route::is_runs_list_runner_option(normalized_args)
         || matches!(&cli.command, Commands::Runs(args) if args.is_artifacts())
         || is_runs_artifact_get_runner_option(normalized_args)
         || matches!(&cli.command, Commands::Runs(args) if args.is_artifact_get())
@@ -3790,20 +3834,6 @@ fn explicit_runner_from_args(args: &[String]) -> Option<String> {
         }
     }
     None
-}
-
-fn is_runs_list_runner_option(args: &[String]) -> bool {
-    let Some(runs_index) = args.iter().position(|arg| arg == "runs") else {
-        return false;
-    };
-    let Some(list_index) = args.iter().position(|arg| arg == "list") else {
-        return false;
-    };
-
-    list_index > runs_index
-        && args.iter().enumerate().any(|(index, arg)| {
-            index > list_index && (arg == "--runner" || arg.starts_with("--runner="))
-        })
 }
 
 fn is_runs_artifact_get_runner_option(args: &[String]) -> bool {
@@ -4724,8 +4754,11 @@ mod tests {
             let (output, exit_code) = crate::commands::extension::run(extension)
                 .expect("local extension refresh completes after admission");
             assert_eq!(exit_code, 0);
+            let crate::commands::extension::Output::Extension(output) = output else {
+                panic!("expected extension output");
+            };
             assert!(matches!(
-                output,
+                *output,
                 crate::commands::extension::ExtensionOutput::Refresh {
                     extension_id,
                     ..
@@ -5733,7 +5766,7 @@ mod tests {
             let sentinel = home.path().join("resolver-invoked");
             write_notification_resolver(home.path(), &sentinel);
 
-            let status = CliRuntime::new().run_from_args(argv(&["homeboy", "status"]));
+            let status = CliRuntime::new().run_from_args(argv(&["homeboy", "project", "status"]));
             assert_eq!(status, std::process::ExitCode::SUCCESS);
             assert!(
                 !sentinel.exists(),
@@ -5768,6 +5801,7 @@ mod tests {
                     transport,
                     "--notification-route",
                     "opaque",
+                    "project",
                     "status",
                 ]));
                 assert_eq!(
@@ -5860,8 +5894,8 @@ mod tests {
     #[test]
     fn explicit_subcommand_help_uses_the_startup_fast_path() {
         for values in [
-            &["homeboy", "status", "--help"][..],
-            &["homeboy", "status", "-h"][..],
+            &["homeboy", "project", "status", "--help"][..],
+            &["homeboy", "project", "status", "-h"][..],
             &["homeboy", "extension", "list", "--help"][..],
             &["homeboy", "agent-task", "cook", "--help"][..],
         ] {
@@ -5876,7 +5910,7 @@ mod tests {
 
         assert!(startup_fast_path_output(
             &CliRuntime::new(),
-            &argv(&["homeboy", "help", "status"])
+            &argv(&["homeboy", "help", "project", "status"])
         )
         .is_none());
     }
@@ -5948,7 +5982,7 @@ mod tests {
                 "root help omitted extension command: {help}"
             );
             for (command, registry) in [
-                ("status", CommandSurfaceRegistry::Core),
+                ("project", CommandSurfaceRegistry::Core),
                 ("sample-cli", CommandSurfaceRegistry::Extension),
             ] {
                 assert!(
@@ -6604,7 +6638,7 @@ mod tests {
             .lock()
             .expect("marker test state") = None;
         let runtime = CliRuntime::new();
-        let exit = runtime.run_from_args(vec!["homeboy".to_string(), "status".to_string()]);
+        let exit = runtime.run_from_args(argv(&["homeboy", "project", "status"]));
 
         assert_eq!(exit, std::process::ExitCode::SUCCESS);
         assert_eq!(

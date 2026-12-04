@@ -8,13 +8,13 @@ use homeboy_core::paths;
 use homeboy_engine_primitives::shell::shell_arg;
 
 use super::install_sources::{
-    install_from_path, local_extension_id, local_source_directory, resolve_local_extension,
-    resolved_local_source_revision, shared_assets_for_root, ROOT_MANIFEST,
+    install_from_path, install_from_url, local_extension_id, local_source_directory,
+    resolve_local_extension, resolved_local_source_revision, shared_assets_for_root, ROOT_MANIFEST,
 };
-use super::repair::replace_from_path;
+use super::repair::{replace_from_path, replace_with_setup};
 use super::{
-    derive_id_from_url, install_with_revision, is_git_url, is_local_source, read_source_url,
-    replace_with_revision, slugify_id, write_source_metadata, InstallResult,
+    derive_id_from_url, is_git_url, is_local_source, read_source_url, slugify_id,
+    write_source_metadata, InstallResult,
 };
 
 #[derive(Debug, Clone)]
@@ -33,6 +33,16 @@ pub fn refresh(
     source: &str,
     id_override: Option<&str>,
     revision: Option<&str>,
+) -> Result<RefreshResult> {
+    refresh_with_setup(source, id_override, revision, true)
+}
+
+/// Refresh the tree, optionally leaving runtime setup to the caller.
+pub fn refresh_with_setup(
+    source: &str,
+    id_override: Option<&str>,
+    revision: Option<&str>,
+    run_setup: bool,
 ) -> Result<RefreshResult> {
     let id = match id_override {
         Some(id) => slugify_id(id)?,
@@ -55,8 +65,10 @@ pub fn refresh(
     let install = |source: &str, rev: Option<&str>, setup_replay: Option<&[String]>| {
         if installed {
             let replaced = match setup_replay {
-                Some(_) => replace_from_path(source, Some(&id), false, rev, setup_replay),
-                None => replace_with_revision(source, Some(&id), rev),
+                Some(_) => {
+                    replace_from_path(source, Some(&id), false, rev, setup_replay, run_setup)
+                }
+                None => replace_with_setup(source, Some(&id), rev, run_setup),
             }?;
             Ok(InstallResult {
                 extension_id: replaced.extension_id,
@@ -65,10 +77,10 @@ pub fn refresh(
                 manifest_path: replaced.manifest_path,
                 source_revision: replaced.source_revision,
             })
-        } else if setup_replay.is_some() {
-            install_from_path(source, Some(&id), rev, setup_replay)
+        } else if is_git_url(source) {
+            install_from_url(source, Some(&id), rev, run_setup)
         } else {
-            install_with_revision(source, Some(&id), rev)
+            install_from_path(source, Some(&id), rev, setup_replay, run_setup)
         }
     };
     let result = if is_git_url(&source)

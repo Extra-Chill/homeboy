@@ -1608,7 +1608,7 @@ mod tests {
 
             assert_eq!(records[0].cleanup_reaped, Some(true), "{:?}", records[0]);
             assert!(
-                !homeboy_core::process::pid_is_running(pid),
+                !homeboy_engine_primitives::command::process_is_running(pid),
                 "service {pid} still running after forced cleanup: {:?}",
                 records[0]
             );

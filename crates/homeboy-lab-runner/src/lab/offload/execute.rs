@@ -57,7 +57,7 @@ pub fn execute_lab_offload(request: LabOffloadRequest<'_>) -> Result<LabOffloadO
         record_local_outcome(&request)?;
         let plan = with_step(
             base_lab_plan(request.command.as_ref()),
-            PlanStep::builder(
+            homeboy_core::plan::PlanStepBuilder::new(
                 "lab.select_runner",
                 "lab.select_runner",
                 PlanStepStatus::Skipped,
@@ -228,7 +228,7 @@ pub fn execute_lab_offload(request: LabOffloadRequest<'_>) -> Result<LabOffloadO
         let reason = fallback_reason.diagnostic();
         plan = with_step(
             plan,
-            PlanStep::builder(
+            homeboy_core::plan::PlanStepBuilder::new(
                 "lab.select_runner",
                 "lab.select_runner",
                 PlanStepStatus::Skipped,
@@ -363,7 +363,7 @@ pub fn execute_lab_offload(request: LabOffloadRequest<'_>) -> Result<LabOffloadO
         LabRunnerPreparation::FallBackLocal { reason } => {
             plan = with_step(
                 plan,
-                PlanStep::builder(
+                homeboy_core::plan::PlanStepBuilder::new(
                     "lab.connect_runner",
                     "lab.connect_runner",
                     PlanStepStatus::Failed,

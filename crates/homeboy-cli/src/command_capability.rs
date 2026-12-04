@@ -24,12 +24,12 @@
 //!   children (before a mutating command can evict their source evidence).
 //!
 //! A per-path lookup cannot express the argument-conditional rows here at all:
-//! `status` is read-only until `--refresh`, and `project`/`rig`/`server` are
+//! `project status` is read-only until `--refresh`, and `project`/`rig`/`server` are
 //! read-only only when bare or `list`. Worse, the registry's silence is not
 //! evidence of read-only-ness. Every one of these resolves `mutates: false`
 //! today while this classifier correctly answers `Mutation`:
 //!
-//! - `status --refresh` — its descriptor is a bare `command_spec`,
+//! - `project status --refresh` — its descriptor is a bare `command_spec`,
 //!   so the manifest has no `--refresh` distinction and no subcommand table
 //! - `daemon ensure-running` — its descriptor likewise declares nothing
 //! - `runtime promotion-takeover` — `RUNTIME_SUBCOMMAND_SAFETY` declares only
@@ -103,8 +103,10 @@ pub fn classify(args: &[String]) -> CommandCapability {
         {
             CommandCapability::ReadOnly
         }
-        [command, rest @ ..]
-            if command == "status" && !rest.iter().any(|arg| arg == "--refresh") =>
+        [command, subcommand, rest @ ..]
+            if command == "project"
+                && subcommand == "status"
+                && !rest.iter().any(|arg| arg == "--refresh") =>
         {
             CommandCapability::ReadOnly
         }
@@ -165,7 +167,7 @@ mod tests {
             args(&["homeboy", "--version"]),
             args(&["homeboy", "self", "identity"]),
             args(&["homeboy", "self", "status"]),
-            args(&["homeboy", "status"]),
+            args(&["homeboy", "project", "status"]),
             args(&[
                 "homeboy",
                 "runner",
@@ -187,7 +189,7 @@ mod tests {
             args(&["homeboy", "runner", "status", "--full"]),
             args(&["homeboy", "runs", "list", "--limit", "10"]),
             args(&["homeboy", "daemon", "status"]),
-            args(&["homeboy", "status", "--all"]),
+            args(&["homeboy", "project", "status", "--all"]),
             args(&["homeboy", "agent-task", "status", "run-1", "--full"]),
             args(&["homeboy", "runs", "evidence", "run-1"]),
             args(&[
@@ -214,7 +216,7 @@ mod tests {
             args(&["homeboy", "upgrade"]),
             args(&["homeboy", "agent-task", "retry", "run-1", "--run"]),
             args(&["homeboy", "runtime", "promotion-takeover"]),
-            args(&["homeboy", "status", "--refresh"]),
+            args(&["homeboy", "project", "status", "--refresh"]),
             args(&["homeboy", "runs", "reconcile"]),
             args(&["homeboy", "daemon", "ensure-running"]),
         ] {

@@ -368,7 +368,7 @@ pub(crate) fn dispatch_cook_follow_up(
     let unrotated_follow_up_request = follow_up_request.clone();
     let no_change_rotation = (!known_same_executor
         && no_change_remediation(promotion, aggregate)
-        && request_requires_substantive_candidate(&follow_up_request))
+        && crate::agent_task_cook_loop::request_requires_substantive_candidate(&follow_up_request))
     .then(|| {
         let durable_provider_executions = lifecycle_store
             .read_record(source_run_id)

@@ -60,12 +60,16 @@ wait
             .env("HOMEBOY_DIFFERENTIAL_GATING", "false")
             .env("HOMEBOY_RUN_CANCELLED", "false")
             .env("HOMEBOY_OBSERVATION_WINDOW", "24h")
+            .env("EXTENSION_INPUT", "fixture-extension")
             .env("EXTENSION_REF", "")
             .env("COMPONENT_DIR", root)
             .env("RUNNER_TEMP", root)
             .env("GITHUB_ACTION_PATH", &action)
             .env("GITHUB_WORKSPACE", root)
             .env("GITHUB_ENV", &github_env)
+            // The Action always runs under GitHub Actions; without this a warm
+            // test host makes resource admission refuse the extension setup.
+            .env("GITHUB_ACTIONS", "true")
             .env("HOMEBOY_ACTION_SETUP_TIMEOUT_SECONDS", "20")
             .env_remove("HOMEBOY_CI_RESULTS_DIR")
             .env_remove("HOMEBOY_EXTENSION_SETUP_TIMEOUT_SECONDS");
@@ -74,12 +78,25 @@ wait
     let install = action_shell("core/run-setup-with-timeout.sh")
         .args(["install Homeboy extension", "--", "bash"])
         .arg(action.join("scripts/setup/install-extension.sh"))
-        .env("EXTENSION_INPUT", "fixture-extension")
         .env("EXTENSION_SOURCE", &extension)
+        .output()
+        .unwrap();
+    assert!(
+        install.status.success(),
+        "{}",
+        String::from_utf8_lossy(&install.stdout)
+    );
+    let installed = root.join("config/extensions/fixture-extension");
+    assert!(installed.join("fixture-extension.json").is_file());
+    assert!(!root.join("child.pid").exists(), "installation ran setup");
+
+    let setup = action_shell("core/run-setup-with-timeout.sh")
+        .args(["set up Homeboy extension", "--", "bash"])
+        .arg(action.join("scripts/setup/setup-extension.sh"))
         .env("FIXTURE_API_TOKEN", "fixture-output-credential")
         .output()
         .unwrap();
-    assert!(!install.status.success());
+    assert!(!setup.status.success());
     let read_json =
         |path: &Path| serde_json::from_slice::<Value>(&fs::read(path).unwrap()).unwrap();
     let sidecar = read_json(&root.join("homeboy-ci-results/setup.json"));
@@ -102,7 +119,7 @@ wait
     assert_eq!(setup["termination"]["signals"]["term_delivered"], true);
     assert_eq!(setup["termination"]["signals"]["kill_delivered"], true);
     assert_eq!(setup["termination"]["no_child_left_running"], true);
-    assert!(!root.join("config/extensions/fixture-extension").exists());
+    assert!(installed.join("fixture-extension.json").is_file());
     let child = fs::read_to_string(root.join("child.pid"))
         .unwrap()
         .trim()
@@ -112,13 +129,7 @@ wait
         child
     ));
     let replay = sidecar["replay_command"].as_str().unwrap();
-    assert_eq!(
-        replay,
-        format!(
-            "homeboy extension refresh {} --id fixture-extension",
-            extension.canonicalize().unwrap().display()
-        )
-    );
+    assert_eq!(replay, "homeboy extension setup fixture-extension");
     for stream in ["stdout", "stderr"] {
         let tail = setup[format!("{stream}_tail")].as_str().unwrap();
         assert!(tail.contains(&format!("{stream} tail")));

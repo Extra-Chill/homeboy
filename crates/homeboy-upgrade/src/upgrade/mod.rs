@@ -25,8 +25,8 @@ pub use helpers::{
     run_upgrade_with_operation, start_installed_daemon,
 };
 pub use operation::{
-    load_upgrade_operation_status, UpgradeOperationFailure, UpgradeOperationStatus,
-    UpgradePromotionWaitStatus,
+    latest_upgrade_operation_status, load_upgrade_operation_status, UpgradeOperationFailure,
+    UpgradeOperationStatus, UpgradePromotionWaitStatus,
 };
 pub use planning::resolve_binary_on_path;
 pub use release_catalog::{

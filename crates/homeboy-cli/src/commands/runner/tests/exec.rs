@@ -3,12 +3,12 @@ use super::super::dispatch::{
 };
 use super::super::exec::{
     exec_workspace_context, execute, prepare_runner_exec_command, prepare_runner_exec_env,
-    prepare_runner_exec_secret_env_plan, read_bounded, read_runner_exec_script,
+    prepare_runner_exec_secret_env_plan, read_runner_exec_script,
     read_runner_exec_script_from_reader, validate_runner_exec_invocation_shape,
     validate_runner_exec_public_env, RunnerExecInput, RUNNER_EXEC_SCRIPT_LIMIT_BYTES,
 };
 
-use homeboy::core::observation::{NewRunRecord, ObservationStore};
+use homeboy::core::observation::ObservationStore;
 use homeboy::core::server;
 
 /// The tests below drive the store-rooted entry points. Resolving the store
@@ -620,19 +620,6 @@ fn hydration_prerequisite_failure_terminalizes_the_durable_run() {
 }
 
 #[test]
-fn read_bounded_retains_up_to_the_limit_and_marks_truncation() {
-    let (bytes, capture) = read_bounded(&b"echo hi"[..], 1024).expect("read bounded");
-    assert_eq!(bytes, b"echo hi");
-    assert_eq!(capture.seen_bytes, 7);
-    assert!(!capture.truncated);
-
-    let (bytes, capture) = read_bounded(&[b'x'; 16][..], 4).expect("read bounded");
-    assert_eq!(bytes.len(), 4);
-    assert_eq!(capture.retained_bytes, 4);
-    assert!(capture.seen_bytes > capture.retained_bytes);
-    assert!(capture.truncated);
-}
-#[test]
 fn read_runner_exec_script_rejects_oversized_script() {
     use std::io::Write;
 
@@ -814,7 +801,7 @@ fn runner_exec_promotes_declared_artifacts_to_run_store() {
         let store = ObservationStore::open_initialized().expect("store");
         let run = store
             .start_run(
-                NewRunRecord::builder("runner-exec")
+                homeboy::core::observation::NewRunRecordBuilder::new("runner-exec")
                     .command("homeboy runner exec lab-local".to_string())
                     .cwd_path(workspace.path())
                     .metadata(serde_json::json!({}))
@@ -878,7 +865,7 @@ fn runner_exec_promotes_declared_summaries_as_typed_evidence_despite_large_stdou
         let store = ObservationStore::open_initialized().expect("store");
         let run = store
             .start_run(
-                NewRunRecord::builder("runner-exec")
+                homeboy::core::observation::NewRunRecordBuilder::new("runner-exec")
                     .command("homeboy runner exec lab-local".to_string())
                     .cwd_path(workspace.path())
                     .metadata(serde_json::json!({}))
@@ -961,7 +948,7 @@ fn runner_exec_promotes_offloaded_file_and_directory_artifacts_from_runner_path(
         let store = ObservationStore::open_initialized().expect("store");
         let run = store
             .start_run(
-                NewRunRecord::builder("runner-exec")
+                homeboy::core::observation::NewRunRecordBuilder::new("runner-exec")
                     .command("homeboy runner exec lab-ssh".to_string())
                     .cwd_path(workspace.path())
                     .metadata(serde_json::json!({}))
@@ -1034,7 +1021,7 @@ fn runner_exec_promotes_artifact_dir_children_to_run_store() {
         let store = ObservationStore::open_initialized().expect("store");
         let run = store
             .start_run(
-                NewRunRecord::builder("runner-exec")
+                homeboy::core::observation::NewRunRecordBuilder::new("runner-exec")
                     .command("homeboy runner exec lab-local".to_string())
                     .cwd_path(workspace.path())
                     .metadata(serde_json::json!({}))
@@ -1096,96 +1083,6 @@ fn runner_exec_promotes_artifact_dir_children_to_run_store() {
 }
 
 #[test]
-fn runner_exec_promotes_fuzz_envelope_observations_and_hotspots_as_typed_artifacts() {
-    homeboy::test_support::with_isolated_home(|home| {
-        let artifact_root = home.path().join("artifacts");
-        homeboy::core::set_artifact_root_override(Some(artifact_root));
-        let workspace = tempfile::tempdir().expect("workspace");
-        let envelope_path = workspace.path().join("fuzz-result-envelope.json");
-        std::fs::write(
-            &envelope_path,
-            r#"{
-                "schema": "homeboy/fuzz-result-envelope/v1",
-                "observation_set": {
-                    "schema": "homeboy/fuzz-observation-set/v1",
-                    "version": 1,
-                    "id": "observations-1",
-                    "observations": [
-                        {
-                            "id": "obs-1",
-                            "family": "timing",
-                            "subject": "search route",
-                            "metric": "duration",
-                            "value": 120.0,
-                            "unit": "ms",
-                            "fingerprint": "route:search",
-                            "sample_count": 3
-                        }
-                    ]
-                }
-            }"#,
-        )
-        .expect("write fuzz envelope");
-        let store = ObservationStore::open_initialized().expect("store");
-        let run = store
-            .start_run(
-                NewRunRecord::builder("runner-exec")
-                    .command("homeboy runner exec lab-local".to_string())
-                    .cwd_path(workspace.path())
-                    .metadata(serde_json::json!({}))
-                    .build(),
-            )
-            .expect("run");
-        let output = runner_exec_output(
-            "lab-local",
-            RunnerTransport::Local,
-            &workspace.path().display().to_string(),
-        );
-
-        let promoted = promote_runner_exec_artifacts_in_store(
-            &test_lifecycle_store(),
-            &run.id,
-            &output,
-            &["fuzz-result-envelope.json".to_string()],
-        )
-        .expect("promote fuzz envelope");
-
-        assert_eq!(promoted.len(), 3);
-        let artifacts = store.list_artifacts(&run.id).expect("artifacts");
-        let kinds = artifacts
-            .iter()
-            .map(|artifact| artifact.kind.as_str())
-            .collect::<Vec<_>>();
-        assert_eq!(
-            kinds,
-            vec![
-                "fuzz_result_envelope",
-                "fuzz_observation_set",
-                "fuzz_hotspot_set"
-            ]
-        );
-        assert_eq!(
-            artifacts[0].metadata_json["schema"],
-            "homeboy/fuzz-result-envelope/v1"
-        );
-        assert_eq!(
-            artifacts[1].metadata_json["derived_from_artifact_id"],
-            artifacts[0].id
-        );
-        assert_eq!(
-            artifacts[2].metadata_json["derived_from_observation_set_id"],
-            "observations-1"
-        );
-        let hotspot_json: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(&artifacts[2].path).expect("read hotspot artifact"),
-        )
-        .expect("parse hotspot artifact");
-        assert_eq!(hotspot_json["schema"], "homeboy/fuzz-hotspot-set/v1");
-        assert_eq!(hotspot_json["items"][0]["id"], "route:search");
-    });
-}
-
-#[test]
 fn runner_exec_promotes_artifact_dir_typed_schema_children() {
     homeboy::test_support::with_isolated_home(|home| {
         let artifact_root = home.path().join("artifacts");
@@ -1194,24 +1091,10 @@ fn runner_exec_promotes_artifact_dir_typed_schema_children() {
         let outputs = workspace.path().join("outputs");
         std::fs::create_dir_all(&outputs).expect("create outputs");
         std::fs::write(
-            outputs.join("fuzz-observations.json"),
-            r#"{
-                "schema": "homeboy/fuzz-observation-set/v1",
-                "version": 1,
-                "id": "observations-1",
-                "observations": [
-                    {
-                        "id": "obs-1",
-                        "family": "timing",
-                        "subject": "route-a",
-                        "metric": "duration",
-                        "value": 40.0,
-                        "unit": "ms"
-                    }
-                ]
-            }"#,
+            outputs.join("example-result.json"),
+            r#"{"schema":"homeboy/workload-result/v1","kind":"example","status":"pass"}"#,
         )
-        .expect("write observations");
+        .expect("write workload result");
         std::fs::write(
             outputs.join("performance-hotspots.json"),
             r#"{
@@ -1241,7 +1124,7 @@ fn runner_exec_promotes_artifact_dir_typed_schema_children() {
         let store = ObservationStore::open_initialized().expect("store");
         let run = store
             .start_run(
-                NewRunRecord::builder("runner-exec")
+                homeboy::core::observation::NewRunRecordBuilder::new("runner-exec")
                     .command("homeboy runner exec lab-local".to_string())
                     .cwd_path(workspace.path())
                     .metadata(serde_json::json!({}))
@@ -1273,15 +1156,15 @@ fn runner_exec_promotes_artifact_dir_typed_schema_children() {
         assert_eq!(promoted.len(), 3);
         let artifacts = store.list_artifacts(&run.id).expect("artifacts");
         assert_eq!(artifacts.len(), 3);
-        assert_eq!(artifacts[0].kind, "fuzz_observation_set");
+        assert_eq!(artifacts[0].kind, "workload_result");
         assert_eq!(
             artifacts[0].metadata_json["schema"],
-            "homeboy/fuzz-observation-set/v1"
+            "homeboy/workload-result/v1"
         );
         assert_eq!(artifacts[0].metadata_json["artifact_dir"], "outputs");
         assert_eq!(
             artifacts[0].metadata_json["promoted_kind"],
-            "fuzz-observations_json"
+            "example-result_json"
         );
         assert_eq!(artifacts[1].kind, "performance_hotspots_summary");
         assert_eq!(

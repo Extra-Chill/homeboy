@@ -54,6 +54,8 @@ pub(crate) enum WorkloadCommand {
     Minimize(WorkloadCaseArgs),
     /// Show a persisted workload run: status, cases, metrics, findings and artifacts
     Inspect(WorkloadInspectArgs),
+    /// Validate a result envelope without executing a workload or writing a run
+    Validate(WorkloadValidateArgs),
 }
 
 /// Where a kind runs: a component (positional or CWD) or a rig component.
@@ -181,6 +183,21 @@ pub(crate) struct WorkloadCaseArgs {
     /// Extra arguments appended to the declared command.
     #[arg(last = true)]
     pub(crate) args: Vec<String>,
+}
+
+#[derive(Args, Clone)]
+pub(crate) struct WorkloadValidateArgs {
+    /// Expected kind in the envelope.
+    #[arg(long, value_name = "KIND")]
+    pub(crate) kind: String,
+
+    /// Expected schema of the extension-owned payload, if declared.
+    #[arg(long, value_name = "SCHEMA")]
+    pub(crate) result_schema: Option<String>,
+
+    /// Result envelope to validate.
+    #[arg(value_name = "RESULT_FILE")]
+    pub(crate) result_file: PathBuf,
 }
 
 #[derive(Args, Clone)]

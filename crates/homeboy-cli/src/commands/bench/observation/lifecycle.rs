@@ -2,7 +2,7 @@ use std::path::Path;
 
 use homeboy::core::engine::run_dir::{self, RunDir};
 use homeboy::core::git::short_head_revision_at;
-use homeboy::core::observation::{merge_metadata, ActiveObservation, NewRunRecord, RunStatus};
+use homeboy::core::observation::{merge_metadata, ActiveObservation, RunStatus};
 use homeboy::rig::RigStateSnapshot;
 use homeboy_core::extension::bench::run::BenchRunFailure;
 use homeboy_core::extension::bench::BenchRunWorkflowResult;
@@ -51,7 +51,7 @@ pub(in crate::commands::bench) fn start(
         start.run_dir,
     );
     let observation = ActiveObservation::start_best_effort(
-        NewRunRecord::builder("bench")
+        homeboy::core::observation::NewRunRecordBuilder::new("bench")
             .component_id(start.component_id)
             .command(bench_observation_command(
                 start.component_id,

@@ -1,6 +1,7 @@
 use super::acceptance_verifier::{
     validate_acceptance_requirement, validate_attestation, with_acceptance_verifier,
 };
+use super::run_owner::OwnerLiveness;
 use super::*;
 use homeboy_core::cook_status::{CookStatus, GateVerdict};
 use homeboy_core::process::ProcessStartIdentity;
@@ -266,8 +267,16 @@ fn detached_process_is_live(
     handoff: &DetachedHandoff,
     now: chrono::DateTime<chrono::Utc>,
 ) -> bool {
-    super::run_owner::detached_process_liveness(owner.map(ProcessOwner::observed_owner))
-        .unwrap_or_else(|| handoff.deadline.is_some_and(|deadline| deadline > now))
+    match owner
+        .filter(|owner| owner.start_identity.is_some())
+        .map(ProcessOwner::liveness)
+    {
+        Some(OwnerLiveness::Live) => true,
+        Some(OwnerLiveness::Dead) => false,
+        Some(OwnerLiveness::Unverifiable) | None => {
+            handoff.deadline.is_some_and(|deadline| deadline > now)
+        }
+    }
 }
 
 fn detached_cook_launcher_is_live(
@@ -661,27 +670,23 @@ pub fn recover_unmaterialized_cook_input_publication_in_store(
                 Error::internal_io(error.to_string(), Some(staging.display().to_string()))
             })?;
         }
-        let updated = store.transition_when_locked_without_terminal_projection(
-            &cook_id,
-            |stored, write| {
-                let mut prepared = stored.clone();
-                let admission =
-                    prepared
-                        .unmaterialized_admission_mut(write)
-                        .filter(|admission| {
-                            admission.state == UnmaterializedAdmissionState::PreparingInputs
-                        })?;
-                admission.state = admission.requested_state;
-                admission.binding["input_publication"]["state"] = json!("published");
-                admission.binding["input_publication"]["published_at"] =
-                    json!(chrono::Utc::now().to_rfc3339());
-                prepared.updated_at = Some(now_timestamp());
-                Some(AgentTaskTransition::Advance {
-                    kind: AgentTaskAdvance::DetachedHandoff,
-                    prepared: Box::new(prepared),
-                })
-            },
-        )?;
+        let updated = store.transition_when(&cook_id, |stored, write| {
+            let mut prepared = stored.clone();
+            let admission = prepared
+                .unmaterialized_admission_mut(write)
+                .filter(|admission| {
+                    admission.state == UnmaterializedAdmissionState::PreparingInputs
+                })?;
+            admission.state = admission.requested_state;
+            admission.binding["input_publication"]["state"] = json!("published");
+            admission.binding["input_publication"]["published_at"] =
+                json!(chrono::Utc::now().to_rfc3339());
+            prepared.updated_at = Some(now_timestamp());
+            Some(AgentTaskTransition::Advance {
+                kind: AgentTaskAdvance::DetachedHandoff,
+                prepared: Box::new(prepared),
+            })
+        })?;
         Ok(updated.unwrap_or(current))
     })
 }
@@ -846,7 +851,7 @@ pub fn update_unmaterialized_cook_placement_in_store(
             record.updated_at = Some(now_timestamp());
             true
         };
-        let updated = store.transition_when_locked_without_terminal_projection(&cook_id, |stored, write| {
+        let updated = store.transition_when(&cook_id, |stored, write| {
             let mut prepared = stored.clone();
             authorize_local(&mut prepared, write).then(|| AgentTaskTransition::Advance {
                 kind: AgentTaskAdvance::DetachedHandoff,
@@ -1232,13 +1237,7 @@ pub(crate) fn apply_cook_handoff_event(
             metadata: Default::default(),
         })
     };
-    let record = match event {
-        // `record_cook_attempt_in_store` already holds the store lock.
-        Complete(_) => {
-            lifecycle_store.transition_when_locked_without_terminal_projection(cook_id, decide)?
-        }
-        _ => lifecycle_store.transition_when(cook_id, decide)?,
-    };
+    let record = lifecycle_store.transition_when(cook_id, decide)?;
     let (message, existing) = match (record, event) {
         (Some(record), _) => {
             // Explicit handoff failures own the terminal announcement. Lease expiry
@@ -1322,23 +1321,20 @@ pub fn reopen_cancelled_detached_cook_handoff_for_candidate_in_store(
         else {
             return Ok(false);
         };
-        let reopened = lifecycle_store.transition_when_locked_without_terminal_projection(
-            &cook_id,
-            |stored, write| {
-                let mut handoff = stored.detached_handoff()?.clone();
-                handoff.admission = DetachedAdmission::Materialized;
-                handoff.attempt_run_id = Some(child_run_id.clone());
-                handoff.materializing_attempt_run_id = None;
-                let mut parent = stored.clone();
-                parent.set_detached_handoff(write, Some(handoff));
-                release_launcher_ownership(&mut parent, write);
-                parent.updated_at = Some(now_timestamp());
-                Some(AgentTaskTransition::Advance {
-                    kind: AgentTaskAdvance::DetachedHandoff,
-                    prepared: Box::new(parent),
-                })
-            },
-        )?;
+        let reopened = lifecycle_store.transition_when(&cook_id, |stored, write| {
+            let mut handoff = stored.detached_handoff()?.clone();
+            handoff.admission = DetachedAdmission::Materialized;
+            handoff.attempt_run_id = Some(child_run_id.clone());
+            handoff.materializing_attempt_run_id = None;
+            let mut parent = stored.clone();
+            parent.set_detached_handoff(write, Some(handoff));
+            release_launcher_ownership(&mut parent, write);
+            parent.updated_at = Some(now_timestamp());
+            Some(AgentTaskTransition::Advance {
+                kind: AgentTaskAdvance::DetachedHandoff,
+                prepared: Box::new(parent),
+            })
+        })?;
         Ok(reopened.is_some())
     })
 }
@@ -2672,11 +2668,12 @@ pub fn persist_notification_route(
     run_id: &str,
     route: &homeboy_core::notification_route::NotificationRoute,
 ) -> Result<()> {
-    store::mutate_record(run_id, |record| {
-        route.insert_into_metadata(&mut record.metadata);
-        true
-    })
-    .map(|_| ())
+    AgentTaskLifecycleStore::from_environment()?
+        .mutate_record(run_id, |record| {
+            route.insert_into_metadata(&mut record.metadata);
+            true
+        })
+        .map(|_| ())
 }
 
 /// Read back the route a run was launched with.
@@ -2800,9 +2797,7 @@ pub fn record_cook_terminal_notification_outcome_in_store(
 }
 
 /// Read the latest terminal notification outcome without loading Cook attempts.
-pub fn cook_terminal_notification_outcome(cook_id: &str) -> Result<Option<Value>> {
-    store::read_cook_notification_outcome(cook_id)
-}
+pub use store::read_cook_notification_outcome as cook_terminal_notification_outcome;
 
 pub fn record_completed_run(
     plan: &AgentTaskPlan,
@@ -2958,86 +2953,63 @@ fn advance_detached_handoff_with_execution_intent(
     failure.map_or(Ok(record), Err)
 }
 
-/// Return a materialized Cook attempt to the durable queue when runtime
-/// promotion admission is unavailable before provider work begins. This keeps
-/// the attempt identity and provider budget intact; queued execution claims it
-/// through the normal fenced lifecycle transition on a later daemon tick.
-pub fn defer_cook_runtime_admission_in_store(
+/// Requeue the same zero-provider attempt after admission stalls or its step
+/// is interrupted. Interrupted steps share the attempt's recovery budget.
+pub(crate) fn defer_cook_runtime_admission_in_store(
     lifecycle_store: &AgentTaskLifecycleStore,
     run_id: &str,
-    owner: Value,
-) -> Result<bool> {
-    defer_cook_admission_in_store(lifecycle_store, run_id, owner, None)
-}
-
-/// Recover a lost execution child only while its zero-provider attempt still
-/// lacks a successor owner. The failure count travels with the attempt, not
-/// the handoff parent, so subsequent queued executions share the same budget.
-pub(crate) fn defer_interrupted_cook_execution_in_store(
-    lifecycle_store: &AgentTaskLifecycleStore,
-    run_id: &str,
-    owner: Value,
-    recovery_limit: u64,
-) -> Result<bool> {
-    defer_cook_admission_in_store(lifecycle_store, run_id, owner, Some(recovery_limit))
-}
-
-fn defer_cook_admission_in_store(
-    lifecycle_store: &AgentTaskLifecycleStore,
-    run_id: &str,
-    owner: Value,
-    recovery_limit: Option<u64>,
+    interruption: Option<(
+        &homeboy_core::daemon::step_job::StepTerminalDelivery,
+        u64,
+        u64,
+    )>,
 ) -> Result<bool> {
     let run_id = sanitize_run_id(run_id);
     let now = now_timestamp();
     let mut intent_error = None;
-    let deferred = lifecycle_store.transition_when(&run_id, |stored, write| {
-        let mut prepared = stored.clone();
-        let record = &mut prepared;
-        if !matches!(
-            record.state(),
-            RunExecutionState::Queued | RunExecutionState::Running
-        ) || !crate::agent_task_service::has_unambiguous_zero_execution(record)
-        {
-            return None;
-        }
-        if let Some(limit) = recovery_limit {
-            let key = record.metadata["execution_scheduling"]["current_intent_id"].as_str();
-            let failures = record.metadata["execution_scheduling"]["recovery_failures"]
-                .as_u64()
-                .unwrap_or(0)
-                .max(owner["recovery_failures"].as_u64().unwrap_or(0));
-            if key.is_some_and(|key| Some(key) != owner["step_key"].as_str())
-                || failures + 1 >= limit
+    let deferred =
+        lifecycle_store.advance_when(&run_id, AgentTaskAdvance::Requeue, |record, write| {
+            if !matches!(
+                record.state(),
+                RunExecutionState::Queued | RunExecutionState::Running
+            ) || !crate::agent_task_service::has_unambiguous_zero_execution(record)
             {
-                return None;
+                return false;
             }
-            record.metadata["execution_scheduling"]["recovery_failures"] = json!(failures + 1);
-        }
-        record.metadata["cook_runtime_admission"] = json!({
-            "schema": "homeboy/cook-runtime-admission/v1",
-            "state": "queued",
-            "owner": owner,
-        });
-        if recovery_limit.is_some() {
-            record.metadata["cook_runtime_admission"]["reason"] =
-                json!("execution_step_interrupted");
-            record.metadata["cook_runtime_admission"]["job_id"] = owner["job_id"].clone();
-        }
-        record.updated_at = Some(now.clone());
-        reset_for_requeue(record, write);
-        let not_before = Some((chrono::Utc::now() + chrono::Duration::seconds(2)).to_rfc3339());
-        if let Err(error) =
-            crate::agent_task_service::prepare_execution_intent(lifecycle_store, record, not_before)
-        {
-            intent_error = Some(error);
-            return None;
-        }
-        Some(AgentTaskTransition::Advance {
-            kind: AgentTaskAdvance::Requeue,
-            prepared: Box::new(prepared),
-        })
-    })?;
+            if let Some((delivery, recovery_failures, limit)) = interruption {
+                let key = record.metadata["execution_scheduling"]["current_intent_id"].as_str();
+                let failures = record.metadata["execution_scheduling"]["recovery_failures"]
+                    .as_u64()
+                    .unwrap_or(0)
+                    .max(recovery_failures);
+                if key.is_some_and(|key| key != delivery.key) || failures + 1 >= limit {
+                    return false;
+                }
+                record.metadata["execution_scheduling"]["recovery_failures"] = json!(failures + 1);
+                record.hand_run_owner(
+                    write,
+                    super::StoredRunOwner::job(
+                        super::RunOwnerRole::RuntimeAdmission,
+                        super::DaemonJobOwner::new(delivery.job_id.clone()),
+                    ),
+                );
+            } else {
+                record.release_run_owner(write, super::RunOwnerRole::RuntimeAdmission);
+            }
+            record.updated_at = Some(now.clone());
+            reset_for_requeue(record, write);
+            let not_before = Some((chrono::Utc::now() + chrono::Duration::seconds(2)).to_rfc3339());
+            if let Err(error) = crate::agent_task_service::prepare_execution_intent(
+                lifecycle_store,
+                record,
+                not_before,
+            ) {
+                intent_error = Some(error);
+                return false;
+            }
+            record.metadata["execution_scheduling"]["runtime_deferred"] = json!(true);
+            true
+        })?;
     if let Some(error) = intent_error {
         return Err(error);
     }
@@ -3554,40 +3526,37 @@ pub fn record_cook_terminal_result_in_store(
     let record = lifecycle_store.with_store_lock(|| {
         let mut outcome = RunExecutionState::Unknown;
         let mut cook_id = run_id.clone();
-        let committed = lifecycle_store.mutate_record_locked_without_terminal_projection(
-            &run_id,
-            |record| {
-                cook_id = record.metadata["cook_id"]
-                    .as_str()
-                    .unwrap_or(&run_id)
-                    .to_owned();
-                outcome = super::cook_run_state::admitted_state(
-                    record,
-                    cook_terminal_state(record, status, exit_code),
-                );
-                let changed = crate::agent_task_service::CookOutcome::write(
-                    &mut record.metadata,
-                    Some(crate::agent_task_service::CookOutcome {
-                        status: Some(status),
-                        exit_code: Some(exit_code),
-                    }),
-                );
-                // A controller error after a completed provider is a Cook failure,
-                // not a failed provider execution. Preserve the separate attempt so
-                // an exact retry can return the completed successor without replay.
-                let completed_provider = status == CookStatus::DurableFailure
-                    && record.state() == RunExecutionState::Succeeded
-                    && outcome == RunExecutionState::Failed
-                    && cook_id != run_id;
-                if outcome != record.state() && !completed_provider {
-                    record.updated_at = Some(now_timestamp());
-                    set_run_state(record, outcome);
-                    true
-                } else {
-                    changed
-                }
-            },
-        )?;
+        let committed = lifecycle_store.mutate_record(&run_id, |record| {
+            cook_id = record.metadata["cook_id"]
+                .as_str()
+                .unwrap_or(&run_id)
+                .to_owned();
+            outcome = super::cook_run_state::admitted_state(
+                record,
+                cook_terminal_state(record, status, exit_code),
+            );
+            let changed = crate::agent_task_service::CookOutcome::write(
+                &mut record.metadata,
+                Some(crate::agent_task_service::CookOutcome {
+                    status: Some(status),
+                    exit_code: Some(exit_code),
+                }),
+            );
+            // A controller error after a completed provider is a Cook failure,
+            // not a failed provider execution. Preserve the separate attempt so
+            // an exact retry can return the completed successor without replay.
+            let completed_provider = status == CookStatus::DurableFailure
+                && record.state() == RunExecutionState::Succeeded
+                && outcome == RunExecutionState::Failed
+                && cook_id != run_id;
+            if outcome != record.state() && !completed_provider {
+                record.updated_at = Some(now_timestamp());
+                set_run_state(record, outcome);
+                true
+            } else {
+                changed
+            }
+        })?;
         let record = match committed {
             Some(record) => record,
             None => lifecycle_store.read_record(&run_id)?,
@@ -3675,7 +3644,7 @@ fn settle_cook_root_locked(
         && cook_id != attempt.run_id
         && lifecycle_store.record_exists(cook_id)?
     {
-        lifecycle_store.mutate_record_locked_without_terminal_projection(cook_id, |root| {
+        lifecycle_store.mutate_record(cook_id, |root| {
             if !root.state().can_transition_to(outcome) {
                 outcome = root.state();
             }
@@ -4047,8 +4016,9 @@ pub(crate) fn annotate_local_provider_ownership(
     }
     let identity_state = record
         .run_owner(super::RunOwnerRole::Provider)
-        .map(|owner| super::run_owner::process_observation(&owner.process.observed_owner()));
-    let runner_live = record.local_owner_liveness() == LocalOwnerLiveness::Live;
+        .and_then(super::StoredRunOwner::process_owner)
+        .map(ProcessOwner::observation);
+    let runner_live = record.owner_process_is_running();
     let Some(executions) = record
         .metadata
         .get_mut("provider_executions")
@@ -4110,23 +4080,6 @@ pub(crate) fn annotate_local_provider_ownership(
         has_failed,
         has_cancelled,
         recovery_identity,
-    }
-}
-
-/// Reconcile the ownership captured at the local provider boundary. A local
-/// provider has no opaque remote handle, so its reserving process is the only
-/// durable authority that can prove the reservation is still executing.
-fn reconcile_local_provider_ownership(
-    lifecycle_store: &AgentTaskLifecycleStore,
-    record: &mut AgentTaskRunRecord,
-) -> Result<bool> {
-    match annotate_local_provider_ownership(record) {
-        LocalProviderOwnerDecision::StayRunning => Ok(true),
-        LocalProviderOwnerDecision::NotApplicable => Ok(false),
-        LocalProviderOwnerDecision::Interrupted { .. } => {
-            *record = record_interrupted_local_owner_in_store(lifecycle_store, &record.run_id)?;
-            Ok(false)
-        }
     }
 }
 
@@ -4842,12 +4795,27 @@ pub(crate) fn reconcile_terminal_cook_provider_result_in_store(
         let receipt = schedule(&request)?;
         if receipt["scheduled"] == true {
             if let Some(job_id) = receipt["job_id"].as_str() {
-                record_continuation_scheduler(
-                    lifecycle_store,
+                lifecycle_store.advance_cook_continuation(
                     run_id,
-                    Some(super::CookContinuationScheduler::Scheduled {
-                        job_id: job_id.to_string(),
-                    }),
+                    |record, continuation, write| {
+                        if !continuation.work.as_ref().is_some_and(|work| {
+                            work.generation == *generation
+                                && matches!(
+                                    work.stage,
+                                    super::CookContinuationStage::Pending { .. }
+                                )
+                        }) {
+                            return false;
+                        }
+                        record.hand_run_owner(
+                            write,
+                            super::StoredRunOwner::job(
+                                super::RunOwnerRole::ContinuationScheduler,
+                                super::DaemonJobOwner::new(job_id),
+                            ),
+                        );
+                        true
+                    },
                 )?;
             }
         }
@@ -5001,7 +4969,29 @@ fn reconcile_resolved_run_state_in_store(
                 }
             };
         } else {
-            lifecycle_store.commit_record(&mut record)?;
+            record = match lifecycle_store.mutate_record(resolved_run_id, |stored| {
+                if stored.revision != record.revision {
+                    return RecordMutation::Skip;
+                }
+                let metadata = stored.ensure_metadata_object();
+                for key in [
+                    "controller_job_cancellation",
+                    "controller_job_cancellation_status_error",
+                ] {
+                    match record.metadata.get(key) {
+                        Some(value) => {
+                            metadata.insert(key.into(), value.clone());
+                        }
+                        None => {
+                            metadata.remove(key);
+                        }
+                    }
+                }
+                RecordMutation::RenewWorkspace
+            })? {
+                Some(committed) => committed,
+                None => lifecycle_store.read_record(resolved_run_id)?,
+            };
         }
     }
     if !record.state().is_terminal() {
@@ -5023,7 +5013,21 @@ fn reconcile_resolved_run_state_in_store(
                         |_, _| Ok(()),
                     )
                 } else {
-                    lifecycle_store.commit_record(&mut reconciled)
+                    lifecycle_store
+                        .mutate_record(resolved_run_id, |stored| {
+                            if stored.state() != record.state()
+                                || stored.lab_handoff() != record.lab_handoff()
+                            {
+                                return RecordMutation::Skip;
+                            }
+                            apply_aggregate_to_record(stored, &projection_plan, &aggregate);
+                            if stored.state() == record.state() {
+                                RecordMutation::RenewWorkspace
+                            } else {
+                                RecordMutation::Skip
+                            }
+                        })
+                        .map(|committed| reconciled = committed.unwrap_or(record.clone()))
                 };
                 if let Err(error) = committed {
                     reconciled
@@ -5035,18 +5039,27 @@ fn reconcile_resolved_run_state_in_store(
             }
         }
     }
-    if reconcile_local_provider_ownership(lifecycle_store, &mut record)? {
-        lifecycle_store.commit_record(&mut record)?;
+    if record.state() == RunExecutionState::Running && !record.is_runner_backed() {
+        let mut interrupted = false;
+        if let Some(committed) = lifecycle_store.mutate_record(resolved_run_id, |stored| {
+            let decision = annotate_local_provider_ownership(stored);
+            interrupted = matches!(decision, LocalProviderOwnerDecision::Interrupted { .. });
+            if matches!(decision, LocalProviderOwnerDecision::StayRunning) {
+                RecordMutation::RenewWorkspace
+            } else {
+                RecordMutation::Skip
+            }
+        })? {
+            record = committed;
+        } else if interrupted {
+            record = record_interrupted_local_owner_in_store(lifecycle_store, resolved_run_id)?;
+        }
     }
     // The only genuinely-remote step. Skipping it for a controller-local
     // record is what keeps this answerable while the Lab is wedged (#10418).
     let runner_probe = runner_probe_plan(&record, options);
-    let before_liveness_reconciliation = record.clone();
     if runner_probe.performed {
-        reconcile_runner_job_state_in_store(lifecycle_store, &mut record)?;
-    }
-    if record != before_liveness_reconciliation {
-        lifecycle_store.commit_record(&mut record)?;
+        reconcile_runner_job_state_in_store(lifecycle_store, &mut record, true)?;
     }
     // A `CandidateRecoverable` latch whose adoption (and any dispatched
     // remediation) concluded resolves to the record's true terminal fact,
@@ -5182,11 +5195,13 @@ fn record_continuation_scheduler(
     run_id: &str,
     scheduler: Option<super::CookContinuationScheduler>,
 ) -> Result<AgentTaskRunRecord> {
-    lifecycle_store.advance_cook_continuation(run_id, |_, continuation| {
-        if continuation.scheduler == scheduler {
+    let role = super::RunOwnerRole::ContinuationScheduler;
+    lifecycle_store.advance_cook_continuation(run_id, |record, continuation, write| {
+        if continuation.scheduler == scheduler && record.run_owner(role).is_none() {
             return false;
         }
-        continuation.scheduler = scheduler;
+        record.release_run_owner(write, role);
+        continuation.scheduler.clone_from(&scheduler);
         true
     })?;
     lifecycle_store.read_record(run_id)
@@ -5300,45 +5315,40 @@ pub fn run_record_exists_resolved_in_store(
 /// Stamp the resume request and re-enter Running inside an explicitly rooted
 /// store.
 ///
-/// Every part of this follows the injected root, and each for its own reason.
-/// The terminal guard is decided from this store's own record: read ambiently,
-/// another home's copy of the same identity could refuse a resumable run, or
-/// admit a resume into a lifecycle that already finished here. The resume stamp
-/// then has to land on the same record the guard just read, or the evidence that
-/// a resume was requested ends up in a home that never resumed anything.
-///
-/// The transition itself goes through `mark_running_in_store` rather than the
-/// ambient `mark_running`, and that is the half that matters most: `mark_running`
-/// carries the live-owner and terminal guards. Evaluated ambiently, those
-/// guards would read another home's record while the state it wrote landed
-/// somewhere the resuming controller never reads.
+/// The resume stamp and guarded state transition use the same store.
 pub(crate) fn mark_resuming_in_store(
     lifecycle_store: &AgentTaskLifecycleStore,
     run_id: &str,
 ) -> Result<AgentTaskRunRecord> {
-    let mut record = lifecycle_store.read_record(&sanitize_run_id(run_id))?;
-    if matches!(
-        record.state(),
-        RunExecutionState::Succeeded
-            | RunExecutionState::PartialFailure
-            | RunExecutionState::Failed
-            | RunExecutionState::Cancelled
-    ) {
-        return Err(Error::validation_invalid_argument(
-            "run_id",
-            format!(
-                "agent-task run '{}' is already terminal with state {:?}",
-                record.run_id,
-                record.state()
-            ),
-            Some(record.run_id),
-            None,
-        ));
+    let mut refused = None;
+    lifecycle_store.mutate_record(&sanitize_run_id(run_id), |record| {
+        if matches!(
+            record.state(),
+            RunExecutionState::Succeeded
+                | RunExecutionState::PartialFailure
+                | RunExecutionState::Failed
+                | RunExecutionState::Cancelled
+        ) {
+            refused = Some(Error::validation_invalid_argument(
+                "run_id",
+                format!(
+                    "agent-task run '{}' is already terminal with state {:?}",
+                    record.run_id,
+                    record.state()
+                ),
+                Some(record.run_id.clone()),
+                None,
+            ));
+            return RecordMutation::Skip;
+        }
+        record
+            .ensure_metadata_object()
+            .insert("resume_requested_at".to_string(), json!(now_timestamp()));
+        RecordMutation::RenewWorkspace
+    })?;
+    if let Some(error) = refused {
+        return Err(error);
     }
-
-    let metadata = record.ensure_metadata_object();
-    metadata.insert("resume_requested_at".to_string(), json!(now_timestamp()));
-    lifecycle_store.commit_record(&mut record)?;
     mark_running_in_store(lifecycle_store, run_id)
 }
 
@@ -5475,7 +5485,7 @@ pub fn relaunch_unmaterialized_cook_in_store(
             &format!("relaunched from Cook {}", source.run_id),
             metadata,
         )?;
-        store.mutate_record_locked_without_terminal_projection(&source.run_id, |record| {
+        store.mutate_record(&source.run_id, |record| {
             record.metadata["recovered_by"] =
                 json!({ "run_id": relaunch.run_id, "recovered_at": recovered_at });
             true
@@ -6386,7 +6396,7 @@ pub fn record_cook_attempt_in_store(
             && previous_latest.as_ref() != Some(latest)
             && lifecycle_store.record_exists(&cook_id)?
         {
-            lifecycle_store.mutate_record_locked_without_terminal_projection(&cook_id, |root| {
+            lifecycle_store.mutate_record(&cook_id, |root| {
                 if !root.state().is_terminal() || root.state() == RunExecutionState::Cancelled {
                     return false;
                 }
@@ -6433,7 +6443,7 @@ fn inherit_cook_notification_route_locked_in_store(
         .metadata
         .get(NOTIFICATION_RESOLUTION_METADATA_KEY)
         .cloned();
-    lifecycle_store.mutate_record_locked_without_terminal_projection(&run_id, |attempt| {
+    lifecycle_store.mutate_record(&run_id, |attempt| {
         if NotificationRoute::from_metadata(&attempt.metadata).is_some() {
             return false;
         }
@@ -6506,9 +6516,12 @@ pub(crate) fn record_cook_attempt_locked_in_store(
             None,
         ));
     }
-    let metadata = record.ensure_metadata_object();
-    metadata.insert("cook_id".to_string(), json!(&cook_id));
-    metadata.insert("cook_attempt".to_string(), json!(attempt));
+    let annotate = |record: &mut AgentTaskRunRecord| {
+        let metadata = record.ensure_metadata_object();
+        metadata.insert("cook_id".to_string(), json!(&cook_id));
+        metadata.insert("cook_attempt".to_string(), json!(attempt));
+        true
+    };
     let inherited_job = if record.execution_supervisor().is_none() {
         lifecycle_store
             .read_record(&cook_id)
@@ -6517,39 +6530,37 @@ pub(crate) fn record_cook_attempt_locked_in_store(
     } else {
         None
     };
-    let committed = if let Some(job_id) = inherited_job {
-        lifecycle_store.advance_record_locked_without_terminal_projection(
-            record.clone(),
+    if let Some(job_id) = inherited_job {
+        annotate(&mut record);
+        lifecycle_store.advance_record(
+            &mut record,
             AgentTaskAdvance::InheritExecutionSupervisor,
             |record, write| {
                 record.execution_custody_mut(write).supervisor =
                     Some(ExecutionSupervisor::Inherited { job_id });
                 Ok(())
             },
-        )?
+        )?;
     } else {
-        lifecycle_store.commit_record_locked_without_terminal_projection(&record)?
-    };
+        lifecycle_store.mutate_record(&run_id, annotate)?;
+    }
     // Completion can precede Cook registration during handoff recovery. Re-read
     // its persisted aggregate after the Cook identity is durable, then commit the
     // attempt and substantive pointer in the same index write.
     let candidate = lifecycle_store
-        .read_aggregate(&committed.run_id)
+        .read_aggregate(&run_id)
         .ok()
         .and_then(|aggregate| {
-            substantive_candidate_from_aggregate(&committed.run_id, attempt, &aggregate, None)
+            substantive_candidate_from_aggregate(&run_id, attempt, &aggregate, None)
         });
     let index = lifecycle_store.write_cook_index_attempt_locked(
         &cook_id,
         attempt,
-        &committed.run_id,
+        &run_id,
         recorded_at,
         candidate,
     )?;
-    Ok(CookAttemptRegistration {
-        index,
-        run_id: committed.run_id,
-    })
+    Ok(CookAttemptRegistration { index, run_id })
 }
 
 pub(crate) struct CookAttemptRegistration {
@@ -6660,7 +6671,7 @@ pub struct AgentTaskCookCandidateSkippedAttempt {
 }
 
 /// Select the durable candidate, or the latest attempt when none is recorded.
-pub(crate) fn select_cook_candidate(cook_id: &str) -> Result<AgentTaskCookCandidateSelection> {
+pub fn select_cook_candidate(cook_id: &str) -> Result<AgentTaskCookCandidateSelection> {
     let index = cook_index(cook_id)?;
     select_cook_candidate_from_index(cook_id, index, None)
 }
@@ -7044,12 +7055,12 @@ pub fn resolve_run_id_prefix_in_store(
     }
 }
 
-/// Resolve a Cook ID to the attempt that owns the replayable candidate.
+/// Resolve a Cook ID to its latest owned attempt, or its replayable candidate
+/// when no live work takes precedence.
 ///
-/// Aggregate-backed selection stays authoritative. When a run has no
-/// aggregate, the indexed substantive attempt is kept if its record still has
-/// the exact candidate or gate evidence, so a newer submit-only attempt cannot
-/// hide it.
+/// For a settled Cook, an indexed substantive attempt can still supply exact
+/// candidate or gate evidence when no aggregate exists. An unowned submit-only
+/// attempt must not hide that candidate.
 pub fn resolve_cook_reader_run_id_in_store(
     lifecycle_store: &AgentTaskLifecycleStore,
     run_id: &str,
@@ -7082,6 +7093,17 @@ pub fn resolve_cook_reader_target_in_store(
         });
     }
     let index = lifecycle_store.read_cook_index(&requested)?;
+    // Candidate arbitration is a settled read, not a live-work selector.
+    // An owned retry may not have an aggregate yet.
+    if lifecycle_store
+        .read_record_bounded(&index.latest_run_id)
+        .is_ok_and(|record| CookRunState::is_live_attempt_in_store(lifecycle_store, &record))
+    {
+        return Ok(AgentTaskCookReaderTarget {
+            run_id: index.latest_run_id,
+            selection: None,
+        });
+    }
     let mut selection =
         select_cook_candidate_from_index(&requested, index.clone(), Some(lifecycle_store))?;
     if selection.incomplete || selection.run_id.is_empty() {

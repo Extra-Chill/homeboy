@@ -1265,7 +1265,7 @@ fn ordered_gate_failure_skips_downstream_command_with_durable_blocker_evidence()
     )
     .unwrap();
     let run = store
-        .start_run(homeboy_core::observation::NewRunRecord::builder("agent-task").build())
+        .start_run(homeboy_core::observation::NewRunRecordBuilder::new("agent-task").build())
         .unwrap();
     let report = promote_with_provider_in_observation_store(
         AgentTaskPromotionRequest {

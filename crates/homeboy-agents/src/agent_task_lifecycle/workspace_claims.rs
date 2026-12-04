@@ -521,13 +521,14 @@ pub fn acquire_composite_workspace_claim_until(
         requested_ttl_ms: LOCAL_WORKSPACE_CLAIM_TTL_MS,
         state: INTENT_STATE_ACQUIRING.into(),
     };
-    let intent_revision = match open_composite_store().and_then(|store| {
-        write_composite_acquisition_intent(&store, &intent, ExpectedRevision::Absent)
-            .map(|revision| (store, revision))
-    }) {
-        Ok(written) => written,
-        Err(error) => return Err(CompositeWorkspaceClaimAcquisitionFailure::from(error)),
-    };
+    let intent_revision =
+        match ObservationStore::open_initialized_for_lifecycle().and_then(|store| {
+            write_composite_acquisition_intent(&store, &intent, ExpectedRevision::Absent)
+                .map(|revision| (store, revision))
+        }) {
+            Ok(written) => written,
+            Err(error) => return Err(CompositeWorkspaceClaimAcquisitionFailure::from(error)),
+        };
     let (store, intent_revision) = intent_revision;
     match acquire_composite_workspace_claim_unrecovered(
         workspace,
@@ -750,7 +751,11 @@ pub fn release_composite_workspace_claim_until(
         }
     }
     if failures.is_empty() {
-        remove_composite_acquisition_intent(&open_composite_store()?, &claim.workspace, None)?;
+        remove_composite_acquisition_intent(
+            &ObservationStore::open_initialized_for_lifecycle()?,
+            &claim.workspace,
+            None,
+        )?;
         Ok(CompositeWorkspaceClaimRelease::Released)
     } else {
         Ok(CompositeWorkspaceClaimRelease::Partial { failures })
@@ -789,7 +794,7 @@ pub fn persist_and_retry_composite_workspace_cleanup_until(
         },
     };
     let recovery_id = pending.recovery_id.clone();
-    match open_composite_store().and_then(|store| {
+    match ObservationStore::open_initialized_for_lifecycle().and_then(|store| {
         write_pending_composite_cleanup(&store, &pending, ExpectedRevision::Absent)
     }) {
         Ok(_) => CompositeWorkspaceCleanupStatus::Pending {
@@ -813,7 +818,7 @@ fn pending_composite_cleanup_for_workspace(
             reason: error.message,
         })
     };
-    let store = match open_composite_store() {
+    let store = match ObservationStore::open_initialized_for_lifecycle() {
         Ok(store) => store,
         Err(error) => return unavailable(error),
     };
@@ -832,12 +837,6 @@ fn pending_composite_cleanup_for_workspace(
             .or_else(|| quarantined_composite_cleanup_for_workspace(&store, workspace)),
         Err(error) => unavailable(error),
     }
-}
-
-/// Composite intents and cleanup receipts live in the ambient installation's
-/// observation store, as coordination records (#15947).
-fn open_composite_store() -> Result<ObservationStore> {
-    ObservationStore::open_initialized_for_lifecycle()
 }
 
 /// The workspace digest keying its composite acquisition intent record.
@@ -919,7 +918,7 @@ fn remove_composite_acquisition_intent(
 /// Read-only: whether any composite claim intent or cleanup receipt may still
 /// cover `workspace`. An unreadable receipt cannot prove absence.
 fn composite_claim_receipt_outstanding(workspace: &WorkspaceIdentity) -> bool {
-    let Ok(store) = open_composite_store() else {
+    let Ok(store) = ObservationStore::open_initialized_for_lifecycle() else {
         return true;
     };
     // An intent past the maximum claim lifetime no longer proves a live claim;
@@ -968,7 +967,7 @@ fn composite_acquisition_intent_for_workspace(
             reason,
         })
     };
-    let store = match open_composite_store() {
+    let store = match ObservationStore::open_initialized_for_lifecycle() {
         Ok(store) => store,
         Err(error) => {
             return quarantined(
@@ -1237,13 +1236,7 @@ fn composite_error(message: &str, failures: Vec<String>) -> Error {
 }
 
 fn claim_store() -> Result<WorkspaceClaimStore> {
-    Ok(workspace_claim_store_at(paths::homeboy_data()?))
-}
-
-/// Construct the controller-local claim authority below an explicit lifecycle
-/// data root. Lifecycle commits use this rather than resolving ambient paths.
-pub(crate) fn workspace_claim_store_at(data_root: std::path::PathBuf) -> WorkspaceClaimStore {
-    WorkspaceClaimStore::in_data_root(&data_root)
+    Ok(WorkspaceClaimStore::in_data_root(&paths::homeboy_data()?))
 }
 
 /// Return the durable controller binding for a workspace-owning run. Callers
@@ -1410,7 +1403,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     fn composite_store() -> ObservationStore {
-        open_composite_store().expect("observation store")
+        ObservationStore::open_initialized_for_lifecycle().expect("observation store")
     }
 
     fn intent_record(workspace: &WorkspaceIdentity) -> Option<CoordinationRecord> {

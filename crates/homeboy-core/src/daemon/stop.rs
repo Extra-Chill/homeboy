@@ -38,7 +38,7 @@ pub fn stop_for_lease(expected_lease_id: &str) -> Result<DaemonStopResult> {
 /// The persisted lease, when it is `expected_lease_id`, belongs to a running
 /// and reachable daemon, and has no startup token.
 fn tokenless_live_lease(expected_lease_id: &str) -> Result<Option<DaemonState>> {
-    let path = state_path()?;
+    let path = crate::paths::daemon_state_file()?;
     let validation = validate_lease_file(&path)?;
     Ok(validation.state.filter(|state| {
         validation.running
@@ -78,10 +78,10 @@ fn request_foreground_lifecycle_stop(state: &DaemonState) -> Result<DaemonStopRe
         ));
     }
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    while pid_is_running(state.pid) && std::time::Instant::now() < deadline {
+    while process_is_running(state.pid) && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    if pid_is_running(state.pid) {
+    if process_is_running(state.pid) {
         return Err(Error::internal_unexpected(format!(
             "foreground daemon pid {} accepted lifecycle stop but did not exit within 30s",
             state.pid
@@ -105,7 +105,7 @@ pub fn force_stop_for_lease(expected_lease_id: &str) -> Result<DaemonStopResult>
 }
 
 fn force_stop_for_lease_unlocked(expected_lease_id: &str) -> Result<DaemonStopResult> {
-    let path = state_path()?;
+    let path = crate::paths::daemon_state_file()?;
     let state_path_display = path.display().to_string();
     let validation = validate_lease_file(&path)?;
     if validation.invalid_pid.is_some()
@@ -153,7 +153,7 @@ fn force_stop_for_lease_unlocked(expected_lease_id: &str) -> Result<DaemonStopRe
     // With work in flight the dead lease stays: the next start's dead-lease
     // recovery resumes that work (#15936).
     let in_flight = !active_daemon_job_ids()?.is_empty();
-    if !pid_is_running(state.pid) {
+    if !process_is_running(state.pid) {
         if !in_flight {
             remove_lease_if_identity_matches(&path, &identity)?;
         }
@@ -426,7 +426,7 @@ pub(super) fn revalidate_exact_termination_target(
             None,
         ));
     }
-    if !pid_is_running(state.pid)
+    if !process_is_running(state.pid)
         || !pid_has_ownership_token(state.pid, DAEMON_STARTUP_TOKEN_ENV, &state.startup_token)?
     {
         return Ok(ExactTerminationTarget::Absent);
@@ -440,7 +440,7 @@ pub(super) fn stop_with_force_for_lease(
 ) -> Result<DaemonStopResult> {
     let _lock = acquire_daemon_operation_lock()?;
     let _admission_fence = acquire_daemon_job_admission_fence()?;
-    let path = state_path()?;
+    let path = crate::paths::daemon_state_file()?;
     let validation = validate_lease_file(&path)?;
     if validation.invalid_pid.is_some()
         || (validation.state.is_none() && validation.stale_reason.is_some() && path.exists())
@@ -506,7 +506,7 @@ pub(crate) fn stop_unlocked() -> Result<DaemonStopResult> {
 }
 
 pub(super) fn stop_unlocked_with_force(force: bool) -> Result<DaemonStopResult> {
-    let path = state_path()?;
+    let path = crate::paths::daemon_state_file()?;
     let state_path_display = path.display().to_string();
     let validation = validate_lease_file(&path)?;
     if validation.invalid_pid.is_some()
@@ -577,14 +577,14 @@ pub(super) fn stop_unlocked_with_force(force: bool) -> Result<DaemonStopResult> 
         )));
     }
 
-    if pid_is_running(pid) && !force {
+    if process_is_running(pid) && !force {
         return stop_token_owned_daemon(&path, &identity, state, state_path_display);
     }
     let active_jobs = JobStore::active_count_at_path(
         paths::observation_db()?,
         Some(&daemon_scope_for_state_path(&path)),
     )?;
-    if pid_is_running(pid) {
+    if process_is_running(pid) {
         write_termination_evidence(&DaemonTerminationEvidence {
             classification: DaemonTerminationClassification::CleanStop,
             observed_at: chrono::Utc::now().to_rfc3339(),
@@ -600,7 +600,7 @@ pub(super) fn stop_unlocked_with_force(force: bool) -> Result<DaemonStopResult> 
             stop_requested: true,
         })?;
     }
-    let stopped = if pid_is_running(pid) {
+    let stopped = if process_is_running(pid) {
         terminate_pid(pid)?;
         true
     } else {
@@ -636,8 +636,7 @@ pub(super) fn active_daemon_job_ids() -> Result<Vec<Uuid>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        state_path, stop_for_lease, write_lease, DaemonRuntimeSnapshot, DaemonState,
-        DAEMON_LEASE_SCHEMA,
+        stop_for_lease, write_lease, DaemonRuntimeSnapshot, DaemonState, DAEMON_LEASE_SCHEMA,
     };
     use crate::build_identity;
     use crate::test_support::with_isolated_home;
@@ -682,7 +681,7 @@ mod tests {
     #[test]
     fn a_plan_lease_converges_when_the_stored_lease_is_dead() {
         with_isolated_home(|_| {
-            let path = state_path().expect("state path");
+            let path = crate::paths::daemon_state_file().expect("state path");
             write_lease(&path, &dead_state("gone-live-lease", &path)).expect("write dead lease");
 
             let result = stop_for_lease("plan-lease")
@@ -697,7 +696,7 @@ mod tests {
     #[test]
     fn a_plan_lease_refuses_replacement_when_the_stored_lease_is_live() {
         with_isolated_home(|_| {
-            let path = state_path().expect("state path");
+            let path = crate::paths::daemon_state_file().expect("state path");
             let mut live = dead_state("other-live", &path);
             live.pid = std::process::id();
             write_lease(&path, &live).expect("write live lease");
@@ -724,7 +723,7 @@ mod tests {
     #[test]
     fn a_tokenless_service_managed_daemon_is_stopped_not_refused() {
         with_isolated_home(|_| {
-            let path = state_path().expect("state path");
+            let path = crate::paths::daemon_state_file().expect("state path");
             let state = managed_state(&path);
             let mut signaled = Vec::new();
             let result = super::stop_service_managed_daemon_with(
@@ -752,7 +751,7 @@ mod tests {
     #[test]
     fn a_service_managed_daemon_that_survives_sigterm_names_the_manager_command() {
         with_isolated_home(|_| {
-            let path = state_path().expect("state path");
+            let path = crate::paths::daemon_state_file().expect("state path");
             let state = managed_state(&path);
             let error = super::stop_service_managed_daemon_with(
                 &state,

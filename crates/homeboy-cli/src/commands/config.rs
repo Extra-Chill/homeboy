@@ -89,7 +89,7 @@ fn show(builtin: bool, pointer: Option<&str>) -> CmdResult<ConfigOutput> {
     }
 
     if builtin {
-        let mut defaults = defaults_value(&defaults::builtin_defaults())?;
+        let mut defaults = defaults_value(&defaults::Defaults::default())?;
         elide_large_install_scripts(&mut defaults, "/install_methods", " --builtin");
         Ok((
             ConfigOutput {
@@ -431,7 +431,7 @@ fn reset() -> CmdResult<ConfigOutput> {
         ConfigOutput {
             command: "config.reset".to_string(),
             config: None,
-            defaults: Some(defaults_value(&defaults::builtin_defaults())?),
+            defaults: Some(defaults_value(&defaults::Defaults::default())?),
             path: Some(defaults::config_path()?),
             exists: None,
             pointer: None,

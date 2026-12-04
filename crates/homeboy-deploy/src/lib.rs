@@ -43,7 +43,7 @@ pub use types::{
     MultiDeployResult, MultiDeploySummary, PreparedDeployArtifact, PreparedDeployProjection,
     ProjectDeployResult, ReleaseState, ReleaseStateStatus,
 };
-// `homeboy status` classifies a component's release state from cached git data.
+// `homeboy project status` classifies a component's release state from cached git data.
 pub use planning::calculate_release_state;
 pub use version_overrides::RemoteVersionProbeResult;
 
@@ -1202,7 +1202,7 @@ mod tests {
             let base_path = home.path().join("runtime");
             std::fs::create_dir_all(&base_path).expect("runtime root");
             let managed_root = base_path.join("wp-content");
-            homeboy_core::extension::catalog::save_manifest(&ExtensionManifest {
+            homeboy_core::config::save(&ExtensionManifest {
                 id: "managed-paths".to_string(),
                 name: "Managed Paths".to_string(),
                 version: "1.0.0".to_string(),

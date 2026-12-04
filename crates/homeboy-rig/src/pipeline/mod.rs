@@ -166,11 +166,9 @@ fn is_prepare_requirement_step(step: &PipelineStep, phase: &str) -> bool {
     )
 }
 
-pub(crate) fn cleanup_shared_paths(state_store: &RigStateStore, rig: &RigSpec) -> Result<()> {
-    fs_step::cleanup_shared_paths(state_store, rig)
-}
-
-pub(super) use fs_step::{repair_shared_paths, SharedPathRepair, SharedPathRepairStatus};
+pub(super) use fs_step::{
+    cleanup_shared_paths, repair_shared_paths, SharedPathRepair, SharedPathRepairStatus,
+};
 
 fn run_ordered_steps(
     state_store: &RigStateStore,

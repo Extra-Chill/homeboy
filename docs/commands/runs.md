@@ -46,7 +46,7 @@ homeboy runs distribution --field <metadata.path> [--kind bench] [--component <i
 homeboy runs latest-run [--kind bench|rig|trace|agent-task] [--component <id>] [--rig <id>] [--status <status>]
 homeboy runs compare [--kind bench] [--component <id>] [--rig <id>] [--scenario <id>] [--metric <name>] [--limit 20] [--format table|json]
 homeboy runs compare --kind bench --from-run <run-id> --to-run <run-id> [--metric <name>]
-homeboy runs compare --kind fuzz --from-run <run-id> --to-run <run-id> [--hotspot-policy <advisory|blocking|off>]
+homeboy runs compare --kind fuzz --from-run <run-id> --to-run <run-id>
 homeboy runs friction [--last <duration|N>] [--component <id>]
 homeboy runs hotspots <run-id>... [--limit <count>]
 homeboy runs hotspots --coverage <run-id>... [--limit <count>]
@@ -58,6 +58,7 @@ homeboy runs artifacts <run-id> [--runner <runner-id>] [--pull] [--pull-dir <dir
 homeboy runs refs [--kind bench] [--component <id>] [--rig <id>] [--status <status>] [--since 24h] [--artifact-kind <kind>] [--aggregate-artifact-kind <kind>]
 homeboy runs artifact attach <run-id> --runner <runner-id> --path <runner-path> --name <artifact-name>
 homeboy runs artifact get <run-id> <artifact-id-or-name> [--runner <runner-id>] [--to <path>]
+homeboy runs artifact show <run-id> <artifact-id-or-name> [--tail N | --grep PATTERN]
 homeboy runs artifact get-handle <opaque-handle> [--to <path>]
 homeboy runs artifact preview-handle <opaque-handle> [--port <port>]
 homeboy runs artifact postprocess [OPTIONS] <PLAN>
@@ -173,8 +174,8 @@ reviewer-visible evidence link exists.
 Producers can validate a candidate manifest before attaching it:
 
 ```bash
-homeboy contract show evidence-manifest
-homeboy contract validate homeboy/evidence-manifest/v1 --file manifest.json
+homeboy extension contract show evidence-manifest
+homeboy extension contract validate homeboy/evidence-manifest/v1 --file manifest.json
 ```
 
 When a run passed but `runs evidence` has zero artifacts, the command completed
@@ -188,14 +189,22 @@ for generic runner, static HTML, and matrix examples.
 
 `homeboy runs artifact get` accepts storage IDs, producer artifact IDs, and unique
 artifact names through the same resolver. `--to <path>` (also `-o`)
-selects the destination file. Without it the file is named after the artifact in
-the current directory, never after a temporary source filename. JSON always
-reports an absolute `output_path`. The same destination flags apply to `get-handle`.
+selects the destination file. Without it, the file goes under Homeboy's download
+cache (`<artifact-root>/runner/<runner-id>/<run-id>`, with `controller` for local
+and public artifacts), not in the current directory. These operator pulls are
+retained by `cleanup-downloads`. JSON reports the absolute `output_path`.
+The same destination flags apply to `get-handle`.
 `--output <file>` is reserved for the global structured JSON result, not artifact
 bytes; replace the former artifact `--output` spelling with `--to` or `-o`.
 Both files can be requested together, but an explicit artifact destination must
 be different from the JSON output path. For example:
 `homeboy runs artifact get-handle <handle> -o ./artifact.txt --output ./result.json`.
+
+`homeboy runs artifact show <run-id> <artifact-id-or-name>` prints a UTF-8 text
+excerpt directly to stdout without saving a download. It prints the last 40
+lines by default. Use `--tail N` for up to 200 lines, or `--grep PATTERN` for
+up to 200 case-sensitive literal matches, in source order. It rejects inputs
+over 1 MiB and shortens output lines to 300 characters.
 
 `homeboy runs artifacts <run-id> --runner <runner-id>` queries a connected runner daemon for the run's artifact records from the controller machine. `homeboy runs artifact get <run-id> <artifact-id> --runner <runner-id>` pulls selected runner-side artifact bytes through that connection into a named local file, or into `--to` when provided, and reports the runner id plus source content path in JSON output. The Lab-oriented wrapper form `homeboy --runner <runner-id> runs artifact get <run-id> <artifact-id>` is accepted for the same fetch path. Use these commands when a controller-side agent has a run id and artifact id but should not SSH into the runner or know runner filesystem paths.
 
@@ -207,7 +216,7 @@ be different from the JSON output path. For example:
 
 `homeboy runs artifact cleanup-persisted` plans cleanup for persisted local run artifacts and their database records. By default it is a dry run; pass `--apply` to delete planned artifact files/directories and remove their database rows. `--older-than-days` and `--limit` default to the configured `retention.terminal_run_days` and `retention.limit` rather than to command-local literals, so this specialist and `homeboy cleanup --include persisted-run-artifacts` always apply the same window; the resolved policy is echoed as `retention` in the JSON output. Artifacts owned by a run that is still active or whose lifecycle state cannot be read are never released, and no flag widens that.
 
-`homeboy runs retention` was removed. It carried no argument the aggregate could not express, so `homeboy cleanup --include terminal-runs [--older-than-days <days>] [--limit <n>] [--apply]` is now the only surface for terminal observation-record retention. See [Cleanup Retention Scope](../cleanup-retention.md).
+Use `homeboy cleanup --include terminal-runs [--older-than-days <days>] [--limit <n>] [--apply]` for terminal observation-record retention. See [Cleanup Retention Scope](../cleanup-retention.md).
 
 `homeboy runs artifact postprocess <PLAN>` runs a generic artifact postprocess plan over declared persisted artifact roots and emits the artifact-postprocess result contract. The plan can be a JSON file, `@file` spec, or `-` for stdin. Use `--artifact-root-id` and `--input-root-id` to select named roots from the plan, `--result <path>` to write the bare result contract, and `--run-id <id>` when a Lab invocation must persist produced artifacts as resolvable run evidence.
 
@@ -237,10 +246,10 @@ homeboy runs compare --kind bench --component studio --metric total_elapsed_ms -
 
 Metric lookup supports top-level run metadata such as `results.total_elapsed_ms`, direct dotted paths, and benchmark scenario metrics recorded under `scenario_metrics[].metrics` or `metric_groups`.
 
-With `--from-run <baseline-run-id> --to-run <candidate-run-id>`, `runs compare` compares two exact runs through the kind's adapter on the shared compare engine (the same engine behind `--baseline`/`--ratchet` and `homeboy fuzz compare`). Run-to-run output is always JSON.
+With `--from-run <baseline-run-id> --to-run <candidate-run-id>`, `runs compare` compares two exact runs through the kind's adapter on the shared compare engine (the same engine behind `--baseline`/`--ratchet` and `homeboy workload compare --kind fuzz`). Run-to-run output is always JSON.
 
 - `--kind bench` compares the numeric metrics recorded in two benchmark runs. It refuses runs with a different shared benchmark context (settings, scenarios, workloads, iterations, runs, concurrency) and reports both run IDs, component state, the shared context, metric deltas (every metric either run recorded, or those selected with `--metric`), missing metrics, and a Markdown table under `reports.markdown`.
-- `--kind fuzz` compares the persisted fuzz result envelope artifacts of two runs. It resolves `fuzz_result_envelope` artifacts from the observation store, folds in related persisted fuzz hotspot/observation artifacts for hotspot analysis, and returns the same `homeboy/fuzz-compare/v1` payload as `homeboy fuzz compare` without requiring local file paths. `--hotspot-policy` sets whether hotspot regressions block.
+- Extension-declared kinds compare persisted workload results with the candidate run’s declared metrics and findings policy. See [workload compare](workload.md).
 
 ### Version regression checks
 
@@ -336,22 +345,6 @@ requires newly recorded spans, not event creation times. Cook traces distinguish
 Wait spans can carry a `blocking_reason` such as `capacity`, `pressure:io`,
 or `lease`. `promote.wait` is the delay before candidate pickup, not the
 acquisition work measured by `promote.acquire`.
-
-`homeboy runs hotspots <run-id>...` ranks generic fuzz hotspots from persisted fuzz artifacts. It reads typed `homeboy/fuzz-hotspot-set/v1` artifacts directly, ranks typed `homeboy/fuzz-observation-set/v1` artifacts into hotspot points, and falls back to generic finding or coverage-gap signals only when typed hotspot data is absent:
-
-```bash
-homeboy runs hotspots fuzz-run-1 fuzz-run-2 --limit 10
-```
-
-For threshold-free cohort comparison, pass one or more baseline and candidate runs. The comparison reports new, resolved, increased, decreased, and unchanged hotspot movement without adding gate, pass/fail, or product-specific threshold semantics:
-
-```bash
-homeboy runs hotspots \
-  --baseline-run fuzz-baseline-1 \
-  --baseline-run fuzz-baseline-2 \
-  --candidate-run fuzz-candidate-1 \
-  --limit 20
-```
 
 ## Related Readers
 

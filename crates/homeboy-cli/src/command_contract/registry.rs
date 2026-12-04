@@ -12,22 +12,7 @@ pub struct ContractRegistryEntry {
     pub rust_type: &'static str,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub struct ContractRegistrySummary {
-    pub schema_id: &'static str,
-    pub name: &'static str,
-    pub title: &'static str,
-}
-
 impl ContractRegistryEntry {
-    pub const fn summary(&self) -> ContractRegistrySummary {
-        ContractRegistrySummary {
-            schema_id: self.schema_id,
-            name: self.name,
-            title: self.title,
-        }
-    }
-
     pub fn matches(&self, value: &str) -> bool {
         self.schema_id == value || self.name == value
     }
@@ -121,30 +106,6 @@ pub const CONTRACT_REGISTRY: &[ContractRegistryEntry] = &[
         owner: "homeboy-core",
         summary: "Projects materialized secret environment keys, source labels, missing names, and diagnostics without secret values.",
         rust_type: "homeboy::core::secret_env_plan::SecretEnvMaterializedHandoff",
-    },
-    ContractRegistryEntry {
-        schema_id: crate::fuzz::FUZZ_WORKLOAD_SCHEMA,
-        name: "fuzz-workload",
-        title: "Fuzz workload",
-        owner: "homeboy-core",
-        summary: "Generic fuzz workload declaration consumed by Homeboy fuzz orchestration.",
-        rust_type: "homeboy::fuzz::FuzzWorkload",
-    },
-    ContractRegistryEntry {
-        schema_id: crate::fuzz::FUZZ_EVIDENCE_CONTRACT_SCHEMA,
-        name: "fuzz-evidence-contract",
-        title: "Fuzz evidence contract",
-        owner: "homeboy-fuzz",
-        summary: "Campaign-level evidence completeness and the classified violations that broke it, kept separate from any verdict about the workload under test.",
-        rust_type: "homeboy::fuzz::FuzzEvidenceContract",
-    },
-    ContractRegistryEntry {
-        schema_id: crate::fuzz::FUZZ_PROOF_SCHEMA,
-        name: "fuzz-proof",
-        title: "Fuzz reviewer proof",
-        owner: "homeboy-fuzz",
-        summary: "Bounded reviewer projection of a fuzz run: exact component and rig identity, case and finding totals, gate outcomes, coverage, execution inputs, and evidence verdict.",
-        rust_type: "homeboy::fuzz::FuzzProof",
     },
     ContractRegistryEntry {
         schema_id: crate::core::resource_cleanup_intent::RESOURCE_CLEANUP_INTENT_SCHEMA,

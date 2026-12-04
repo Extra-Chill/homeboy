@@ -323,6 +323,8 @@ pub(super) fn compact_control_plane_status(value: Value) -> Value {
         },
         "presentation": "compact",
         "terminal_outcome": bounded_control_plane_value(value.get("terminal_outcome").unwrap_or(&Value::Null)),
+        "provisional": value.get("provisional"),
+        "live_phase": bounded_control_plane_value(&value["live_phase"]),
         "recoverable": value.get("recoverable"),
     });
     let telemetry_key = homeboy_lab_contract::LAB_HOST_TELEMETRY_KEY;
@@ -963,7 +965,7 @@ pub(super) fn compact_section_count(value: &Value) -> usize {
 pub(crate) fn compact_cook_report(value: Value, full: bool) -> Value {
     let summary = cook_report_run_id(&value)
         .as_deref()
-        .and_then(crate::commands::agent_task::cook_summary::of_run);
+        .and_then(homeboy::agents::agent_task_service::cook_summary_for_run);
     compact_cook_report_with_summary(value, full, summary)
 }
 

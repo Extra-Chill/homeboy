@@ -27,8 +27,9 @@ fn read_only_cli_commands_complete_while_runtime_promotion_is_held() {
             vec!["agent-task", "cook", "--help"],
             vec!["self", "identity"],
             vec!["self", "status"],
-            vec!["status"],
+            vec!["project", "status"],
             vec![
+                "project",
                 "status",
                 "--path",
                 repository.to_str().expect("repository path"),
@@ -66,6 +67,7 @@ fn read_only_cli_commands_complete_while_runtime_promotion_is_held() {
 
         let output = run_with_timeout(
             &[
+                "project",
                 "status",
                 "--path",
                 repository.to_str().expect("repository path"),

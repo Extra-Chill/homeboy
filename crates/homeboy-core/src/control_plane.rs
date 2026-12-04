@@ -987,7 +987,7 @@ mod tests {
         .unwrap();
         store
             .start_run_with_id(
-                crate::observation::NewRunRecord::builder("test").build(),
+                crate::observation::NewRunRecordBuilder::new("test").build(),
                 "run-1".to_string(),
             )
             .unwrap();
@@ -1037,7 +1037,9 @@ mod tests {
         )
         .unwrap();
         let run = store
-            .start_run(crate::observation::NewRunRecord::builder("projection-failure-test").build())
+            .start_run(
+                crate::observation::NewRunRecordBuilder::new("projection-failure-test").build(),
+            )
             .unwrap();
         let request = ControlPlaneActionRequest {
             schema: CONTROL_PLANE_ACTION_REQUEST_SCHEMA.to_string(),

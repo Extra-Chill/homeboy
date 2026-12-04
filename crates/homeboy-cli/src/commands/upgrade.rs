@@ -1,4 +1,4 @@
-use clap::{Args, Subcommand};
+use clap::Args;
 use homeboy_upgrade::upgrade;
 use serde_json::Value;
 use std::path::PathBuf;
@@ -43,28 +43,9 @@ pub struct UpgradeArgs {
     /// Pin a published release tag; infers --method binary when omitted
     #[arg(long = "version", value_name = "TAG", conflicts_with = "check")]
     pub pin_version: Option<String>,
-
-    #[command(subcommand)]
-    pub command: Option<UpgradeCommand>,
-}
-
-#[derive(Subcommand)]
-pub enum UpgradeCommand {
-    /// Inspect a persisted upgrade operation
-    Status {
-        /// Operation id from a previous `homeboy upgrade`. Defaults to the latest upgrade run.
-        id: Option<String>,
-    },
 }
 
 pub fn run(args: UpgradeArgs) -> CmdResult<Value> {
-    if let Some(UpgradeCommand::Status { id }) = args.command.as_ref() {
-        let result = upgrade::load_upgrade_operation_status(id.as_deref())?;
-        let json = serde_json::to_value(result)
-            .map_err(|e| homeboy::core::Error::internal_json(e.to_string(), None))?;
-        return Ok((json, 0));
-    }
-
     if args.check {
         // With runner selection the check also reports each selected runner's
         // selected binary and runner-service binaries, read-only (#15733).
@@ -242,14 +223,14 @@ mod tests {
     use super::*;
 
     fn externally_finished_upgrade(status: homeboy::core::observation::RunStatus) -> (Value, i32) {
-        use homeboy::core::observation::{NewRunRecord, ObservationStore};
+        use homeboy::core::observation::ObservationStore;
         use serde_json::json;
 
         homeboy::core::test_support::with_isolated_home(|_| {
             let store = ObservationStore::open_initialized().unwrap();
             let run = store
                 .start_run(
-                    NewRunRecord::builder("upgrade")
+                    homeboy::core::observation::NewRunRecordBuilder::new("upgrade")
                         .command("homeboy upgrade")
                         .metadata(json!({
                             "schema": "homeboy/upgrade-operation/v1",

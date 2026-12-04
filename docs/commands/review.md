@@ -129,14 +129,8 @@ opt-in self-review before publication (`agent-task cook --self-review`), running
 fills the rubric's `task`. `--preflight-only` resolves the reviewer without a
 candidate and exits non-zero when none can run on this host.
 
-The standalone quality commands now live under `review`:
-
-| Old command | New command |
-|---|---|
-| `homeboy lint` | `homeboy review lint` |
-| `homeboy test` | `homeboy review test` |
-| `homeboy build` | `homeboy review build` |
-| `homeboy ci ...` | `homeboy review ci ...` |
+Use `homeboy review lint`, `homeboy review test`, `homeboy review build`, and
+`homeboy review ci` for standalone quality checks.
 
 ### Placement of `review lint` and `review test`
 
@@ -182,6 +176,12 @@ and ratcheting; `--baseline` explicitly records the current run instead.
 Runs the test workflow. Common flags: `--skip-lint`, `--coverage`,
 `--coverage-min`, `--analyze`, `--changed-since`, `--ci-job`, `--differential`, `--json-summary`, and trailing
 test-runner args after `--`.
+
+With `--path` pointing to a package inside a repository, dependency setup
+hydrates that package rather than installing dependencies at ancestor workspace
+roots. Lab still stages the whole repository so package-relative references to
+sibling directories work. Use `--skip-deps-hydration` to skip dependency setup
+locally and on Lab; it does not disable the test runner's own runtime setup.
 
 `--differential` classifies a failed candidate against a SHA-keyed local
 measurement of `--differential-base` (default `origin/main`). A cache miss is a

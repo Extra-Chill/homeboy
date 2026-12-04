@@ -196,17 +196,13 @@ fn observe_pid(raw_pid: &str) -> (String, BTreeMap<String, serde_json::Value>) {
     let Ok(pid) = raw_pid.parse::<u32>() else {
         return ("error".to_string(), data);
     };
-    let running = process_exists(pid);
+    let running = homeboy_engine_primitives::command::process_is_running(pid);
     data.insert("running".to_string(), serde_json::json!(running));
     if running {
         ("running".to_string(), data)
     } else {
         ("missing".to_string(), data)
     }
-}
-
-fn process_exists(pid: u32) -> bool {
-    homeboy_core::process::pid_is_running(pid)
 }
 
 fn observe_port(raw_port: &str) -> (String, BTreeMap<String, serde_json::Value>) {
@@ -292,7 +288,9 @@ fn observe_systemd(unit: &str) -> (String, BTreeMap<String, serde_json::Value>) 
     if main_pid > 0 {
         data.insert(
             "main_pid_running".to_string(),
-            serde_json::json!(process_exists(main_pid)),
+            serde_json::json!(homeboy_engine_primitives::command::process_is_running(
+                main_pid
+            )),
         );
     }
 

@@ -996,7 +996,7 @@ fn provider_request_digest(
 #[cfg(not(test))]
 const PROVIDER_LEASE_SECONDS: i64 = 30;
 #[cfg(test)]
-const PROVIDER_LEASE_SECONDS: i64 = 1;
+const PROVIDER_LEASE_SECONDS: i64 = 3;
 
 fn provider_lease_duration() -> chrono::Duration {
     chrono::Duration::seconds(PROVIDER_LEASE_SECONDS)
@@ -1554,7 +1554,7 @@ mod tests {
             // stale leases, as a concurrent `homeboy deploy` status read does.
             write_extension(
                 "slow-provider",
-                serde_json::json!([{"id":"fixture.deploy","command":"sleep 3"}]),
+                serde_json::json!([{"id":"fixture.deploy","command":"sleep 7"}]),
                 "",
             );
             let api = discover();

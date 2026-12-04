@@ -16,7 +16,8 @@ pub use tokens::{
 };
 
 pub use download::{
-    download_remote_artifact, download_remote_artifact_with_intent, RemoteArtifactDownload,
+    download_remote_artifact, download_remote_artifact_with_intent, read_remote_artifact,
+    RemoteArtifactDownload,
 };
 
 pub use homeboy_core::api_jobs::RunnerJobLogSnapshot;

@@ -472,6 +472,17 @@ pub struct AgentTaskGateExtensionInput {
     /// a prior candidate gate. Baselines must not compare different inputs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<String>,
+    /// Package-relative inventory supplied by the controller for sealed Lab inputs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed_manifest: Option<BTreeMap<PathBuf, GateExtensionPackageEntry>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GateExtensionPackageEntry {
+    Directory,
+    File(String),
+    Symlink(String),
 }
 
 /// An explicit environment mapping for a package resource. `source` reads a
@@ -583,6 +594,54 @@ impl VerifyGateOptions {
         }
     }
 
+    /// Resolve explicit Homeboy command overrides before persisting a new gate policy.
+    pub fn select_extension_inputs(&mut self) -> Result<()> {
+        select_command_extension_inputs(self)
+    }
+
+    /// Check the same source closure the gate would materialize, without copying it.
+    pub fn validate_extension_inputs(&self) -> Result<()> {
+        let policy = &self.gate_environment;
+        if policy.extension_inputs.is_empty() {
+            return Ok(());
+        }
+        if !policy.isolate_home {
+            return Err(extension_inputs_require_isolated_home());
+        }
+        inspect_extension_inputs(Path::new("gate-home"), &policy.extension_inputs)?;
+        Ok(())
+    }
+
+    /// Check Lab isolation for placement-following gates and explicit Lab gates.
+    pub fn validate_gate_environment_placement(&self, cook_uses_lab: bool) -> Result<()> {
+        let validation = placement::validate_lab_gate_environment(&self.gate_environment);
+        if validation.is_err()
+            && (cook_uses_lab
+                || preflight::gate_preflight_placements(self)?
+                    .iter()
+                    .any(Option::is_some))
+        {
+            return validation;
+        }
+        Ok(())
+    }
+
+    /// Read-only compatibility admission shared by Cook preview and execution.
+    /// This does not stage resources or run a readiness job.
+    pub fn preflight_gate_environment_features(&self) -> Result<()> {
+        let features = placement::required_environment_features(&self.gate_environment)?;
+        if features.is_empty() {
+            return Ok(());
+        }
+        for runner in preflight::gate_preflight_placements(self)?
+            .into_iter()
+            .flatten()
+        {
+            placement::preflight_environment_features(&runner, &features)?;
+        }
+        Ok(())
+    }
+
     /// The repository directories these gates operate in, for scoping a
     /// materialized workspace's dependency installs to what the gates need.
     /// `None` (keep every install) without declared command gates, with a
@@ -618,7 +677,7 @@ impl VerifyGateOptions {
 
     /// Check that the declared self-review reviewer runs at the gates'
     /// placement (#19613). Part of [`Self::preflight`]; Cook preview runs it
-    /// alone because it defers the rest of gate preflight to submission.
+    /// separately from its read-only gate environment compatibility check.
     pub fn preflight_self_review(&self, workspace: &Path) -> Result<()> {
         let Some(policy) = &self.self_review else {
             return Ok(());
@@ -1279,6 +1338,7 @@ impl AgentTaskGateEnvironment {
                     id: input.id.clone(),
                     source: input.source.clone(),
                     identity: Some(input.identity.clone()),
+                    sealed_manifest: None,
                 })
                 .collect(),
             extension_sources: Vec::new(),
@@ -1414,6 +1474,8 @@ pub struct AgentTaskGateLiveStatus {
     pub visibility: AgentTaskGateVisibility,
     pub reveal_policy: AgentTaskGateRevealPolicy,
     pub elapsed_ms: u128,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner_job_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_progress_ms_ago: Option<u128>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1664,7 +1726,7 @@ impl AgentTaskGateReport {
         .visibility(visibility)
         .reveal_policy(reveal_policy)
         .retryable(status == AgentTaskGateStatus::Failed);
-        let step = PlanStep::builder(
+        let step = homeboy_core::plan::PlanStepBuilder::new(
             id.clone(),
             "agent_task.gate",
             match status {
@@ -1747,11 +1809,15 @@ impl AgentTaskGateReport {
         .visibility(visibility)
         .reveal_policy(reveal_policy)
         .retryable(false);
-        let step = PlanStep::builder(id.clone(), "agent_task.gate", PlanStepStatus::Skipped)
-            .inputs(PlanValues::new().json("command", &command))
-            .output_value("skip_reason", serde_json::json!(&skip_reason))
-            .gate_result(gate_result)
-            .build();
+        let step = homeboy_core::plan::PlanStepBuilder::new(
+            id.clone(),
+            "agent_task.gate",
+            PlanStepStatus::Skipped,
+        )
+        .inputs(PlanValues::new().json("command", &command))
+        .output_value("skip_reason", serde_json::json!(&skip_reason))
+        .gate_result(gate_result)
+        .build();
         Self {
             schema: AGENT_TASK_GATE_REPORT_SCHEMA.to_string(),
             step,
@@ -1922,7 +1988,8 @@ fn gate_report_schema() -> String {
 }
 
 fn default_gate_step() -> PlanStep {
-    PlanStep::builder("gate", "agent_task.gate", PlanStepStatus::Skipped).build()
+    homeboy_core::plan::PlanStepBuilder::new("gate", "agent_task.gate", PlanStepStatus::Skipped)
+        .build()
 }
 
 /// The captured output of a failed `homeboy review test` over a large suite

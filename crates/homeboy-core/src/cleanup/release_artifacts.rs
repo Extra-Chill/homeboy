@@ -105,12 +105,6 @@ pub const RELEASE_ARTIFACT_STORE: &str = "release";
 /// older version's directory.
 pub const RELEASE_ARTIFACT_MIN_AGE_HOURS: u64 = 1;
 
-/// Versions described individually in one report.
-///
-/// Counts and byte totals always cover every inspected version; only the
-/// per-version detail list is bounded.
-const MAX_REPORTED_VERSIONS: usize = 50;
-
 const REASON_LATEST: &str = "newest published release for this repository is never pruned";
 const REASON_TOO_YOUNG: &str = "younger than the in-flight release age floor";
 
@@ -208,8 +202,6 @@ pub struct ReleaseArtifactCleanupOutput {
     /// True when the inspection limit stopped the scan early, so the totals are
     /// a floor rather than the whole store.
     pub truncated: bool,
-    /// True when per-version detail was capped. Counts and totals are unaffected.
-    pub entries_truncated: bool,
     pub versions: Vec<ReleaseArtifactVersion>,
 }
 
@@ -344,9 +336,6 @@ pub fn cleanup_release_artifacts(
             .cmp(&left.size_bytes)
             .then_with(|| left.path.cmp(&right.path))
     });
-    let entries_truncated = versions.len() > MAX_REPORTED_VERSIONS;
-    versions.truncate(MAX_REPORTED_VERSIONS);
-
     Ok(ReleaseArtifactCleanupOutput {
         command: "cleanup.release_artifacts",
         dry_run: !options.apply,
@@ -366,7 +355,6 @@ pub fn cleanup_release_artifacts(
         retained_size_bytes,
         total_size_bytes,
         truncated,
-        entries_truncated,
         versions,
     })
 }

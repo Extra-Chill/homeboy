@@ -1,3 +1,4 @@
+use homeboy_engine_primitives::text::{short_sha, truncate_chars};
 use std::collections::{BTreeMap, BTreeSet};
 
 use clap::{Args, ValueEnum};
@@ -7,7 +8,6 @@ use serde_json::Value;
 use homeboy::core::observation::{ObservationStore, RunListFilter};
 use homeboy::core::Error;
 
-use crate::commands::fuzz::{compare_fuzz_runs, FuzzCompareHotspotPolicy};
 use crate::commands::{escape_markdown_table_cell, CmdResult};
 
 use super::{bench_numeric_metrics, run_contains_scenario, run_summary, RunSummary, RunsOutput};
@@ -17,7 +17,7 @@ use super::{bench_numeric_metrics, run_contains_scenario, run_summary, RunSummar
 /// shared compare engine diffs two exact runs.
 #[derive(Args, Clone)]
 pub struct RunsCompareArgs {
-    /// Run kind: bench, rig, trace, etc. Run-to-run compare supports bench and fuzz.
+    /// Run kind: bench, rig, trace, etc. Run-to-run compare supports bench and extension workloads.
     #[arg(long, default_value = "bench")]
     pub kind: String,
     /// Baseline run id. Compares exactly two runs; requires `--to-run`.
@@ -26,10 +26,6 @@ pub struct RunsCompareArgs {
     /// Candidate run id. Compares exactly two runs; requires `--from-run`.
     #[arg(long = "to-run", value_name = "RUN_ID", requires = "from_run")]
     pub to_run: Option<String>,
-    /// Fuzz run-to-run compare: how relative hotspot regressions affect the
-    /// blocking compare status.
-    #[arg(long = "hotspot-policy", value_enum, default_value_t = FuzzCompareHotspotPolicy::Advisory)]
-    pub hotspot_policy: FuzzCompareHotspotPolicy,
     /// Component ID
     #[arg(long = "component")]
     pub component_id: Option<String>,
@@ -178,17 +174,17 @@ fn compare_two_runs(
 ) -> CmdResult<RunsOutput> {
     match args.kind.as_str() {
         "bench" => super::bench::bench_compare(store, from_run, to_run, &args.metrics),
-        "fuzz" => compare_fuzz_runs(store, from_run, to_run, args.hotspot_policy, "runs.compare")
-            .map(|output| (RunsOutput::FuzzCompare(output), 0)),
-        kind => Err(Error::validation_invalid_argument(
-            "kind",
-            format!("run-to-run compare is not available for kind '{kind}'"),
-            Some(kind.to_string()),
-            Some(vec![
-                "Run-to-run compare supports `--kind bench` and `--kind fuzz`.".to_string(),
-                "Drop --from-run/--to-run to compare metrics across the run history.".to_string(),
-            ]),
-        )),
+        _ => {
+            let output = crate::commands::workload::compare_runs(
+                store,
+                &args.kind,
+                from_run,
+                to_run,
+                "runs.compare",
+            )?;
+            let exit = i32::from(output.comparison.regressed());
+            Ok((RunsOutput::WorkloadCompare(output), exit))
+        }
     }
 }
 
@@ -279,7 +275,7 @@ fn render_compare_table(output: &RunsCompareOutput) -> String {
         let git_sha = row.run.git_sha.as_deref().map(short_sha).unwrap_or("-");
         out.push_str(&format!(
             "| `{}` | `{}` | {} | `{}` | `{}` | {} | `{}` |",
-            short_sha(&row.run.id),
+            truncate_chars(&row.run.id, 8, ""),
             row.run.status,
             row.run.started_at,
             git_sha,
@@ -297,10 +293,6 @@ fn render_compare_table(output: &RunsCompareOutput) -> String {
     }
 
     out
-}
-
-fn short_sha(value: &str) -> &str {
-    value.get(..8).unwrap_or(value)
 }
 
 fn fmt_metric(value: Option<f64>) -> String {
@@ -336,7 +328,6 @@ mod tests {
             kind: kind.to_string(),
             from_run: None,
             to_run: None,
-            hotspot_policy: FuzzCompareHotspotPolicy::Advisory,
             component_id: Some("studio".to_string()),
             rig: Some("studio-bfb".to_string()),
             scenario_id: Some("site-build".to_string()),
@@ -344,17 +335,6 @@ mod tests {
             metrics: Vec::new(),
             limit: 20,
             format: RunsCompareFormat::Json,
-        }
-    }
-
-    fn two_runs(kind: &str, from_run: &str, to_run: &str) -> RunsCompareArgs {
-        RunsCompareArgs {
-            from_run: Some(from_run.to_string()),
-            to_run: Some(to_run.to_string()),
-            component_id: None,
-            rig: None,
-            scenario_id: None,
-            ..history_args(kind)
         }
     }
 
@@ -375,14 +355,11 @@ mod tests {
             "a",
             "--to-run",
             "b",
-            "--hotspot-policy",
-            "blocking",
         ])
         .expect("run-to-run args parse")
         .compare;
         assert_eq!(parsed.from_run.as_deref(), Some("a"));
         assert_eq!(parsed.to_run.as_deref(), Some("b"));
-        assert_eq!(parsed.hotspot_policy, FuzzCompareHotspotPolicy::Blocking);
         assert!(!is_table_mode(&parsed));
 
         assert!(Cli::try_parse_from(["compare", "--from-run", "a"]).is_err());
@@ -390,84 +367,6 @@ mod tests {
         assert!(is_table_mode(
             &Cli::try_parse_from(["compare"]).unwrap().compare
         ));
-    }
-
-    #[test]
-    fn run_to_run_compare_rejects_kinds_without_an_adapter() {
-        with_isolated_home(|_home| {
-            let _xdg = homeboy_core::test_support::EnvVarGuard::unset("XDG_DATA_HOME");
-            let err = compare_runs(&test_store(), two_runs("trace", "a", "b"))
-                .err()
-                .expect("trace has no run-to-run adapter");
-            assert_eq!(err.code.as_str(), "validation.invalid_argument");
-            assert!(err.message.contains("kind 'trace'"));
-        });
-    }
-
-    fn fuzz_run() -> homeboy::core::observation::NewRunRecord {
-        homeboy::core::observation::NewRunRecord::builder("fuzz")
-            .component_id("homeboy")
-            .command("homeboy fuzz run homeboy")
-            .cwd_path(std::path::Path::new("/tmp/homeboy-fixture"))
-            .homeboy_version("test-version")
-            .metadata(serde_json::json!({}))
-            .build()
-    }
-
-    fn fuzz_envelope(id: &str) -> serde_json::Value {
-        serde_json::json!({
-            "schema": "homeboy/fuzz-result-envelope/v1",
-            "version": 1,
-            "id": id,
-            "status": "passed",
-            "request": {
-                "schema": "homeboy/fuzz-execution-request/v1",
-                "version": 1,
-                "id": format!("{id}-request"),
-                "component": "homeboy"
-            }
-        })
-    }
-
-    #[test]
-    fn fuzz_compare_resolves_envelopes_from_run_artifacts() {
-        with_isolated_home(|home| {
-            homeboy::core::set_artifact_root_override(Some(home.path().join("artifacts")));
-            let store = ObservationStore::open_initialized().expect("store");
-            let baseline = store.start_run(fuzz_run()).expect("baseline run");
-            store
-                .finish_run(&baseline.id, RunStatus::Pass, None)
-                .expect("finish baseline");
-            let candidate = store.start_run(fuzz_run()).expect("candidate run");
-            store
-                .finish_run(&candidate.id, RunStatus::Pass, None)
-                .expect("finish candidate");
-
-            for (run, id) in [(&baseline, "baseline"), (&candidate, "candidate")] {
-                let path = home.path().join(format!("{id}-envelope.json"));
-                std::fs::write(&path, fuzz_envelope(id).to_string()).expect("envelope");
-                store
-                    .record_artifact(&run.id, "fuzz_result_envelope", &path)
-                    .expect("envelope artifact");
-            }
-
-            let (output, exit_code) =
-                compare_runs(&test_store(), two_runs("fuzz", &baseline.id, &candidate.id))
-                    .expect("fuzz compare");
-
-            assert_eq!(exit_code, 0);
-            let RunsOutput::FuzzCompare(output) = output else {
-                panic!("expected fuzz compare output");
-            };
-            assert_eq!(output.schema, "homeboy/fuzz-compare/v1");
-            assert_eq!(output.command, "runs.compare");
-            assert_eq!(output.baseline.envelope_id, "baseline");
-            assert_eq!(output.candidate.envelope_id, "candidate");
-            assert!(output
-                .baseline_file
-                .starts_with(&format!("homeboy://run/{}/artifact/", baseline.id)));
-            homeboy::core::set_artifact_root_override(None);
-        });
     }
 
     #[test]

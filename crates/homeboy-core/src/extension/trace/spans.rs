@@ -1,23 +1,12 @@
 //! Trace span post-processing over shared observation timeline primitives.
 
-use super::parsing::{TraceEvent, TraceResults, TraceSpanDefinition, TraceSpanResult};
+use super::parsing::{TraceResults, TraceSpanDefinition};
 use homeboy_core::observation::timeline;
 
 pub type TracePhaseMilestone = timeline::ObservationPhaseMilestone;
-
-pub fn parse_span_definition(raw: &str) -> Result<TraceSpanDefinition, String> {
-    timeline::parse_span_definition(raw)
-}
-
-pub fn parse_phase_milestone(raw: &str) -> Result<TracePhaseMilestone, String> {
-    timeline::parse_phase_milestone(raw)
-}
-
-pub fn phase_span_definitions(
-    phases: &[TracePhaseMilestone],
-) -> Result<Vec<TraceSpanDefinition>, String> {
-    timeline::phase_span_definitions(phases)
-}
+pub use timeline::parse_phase_milestone;
+pub use timeline::parse_span_definition;
+pub use timeline::phase_span_definitions;
 
 pub(crate) fn apply_span_definitions(
     results: &mut TraceResults,
@@ -28,29 +17,14 @@ pub(crate) fn apply_span_definitions(
         return;
     }
     results.span_definitions = definitions.clone();
-    let reporting_timeline = reporting_timeline(&results.timeline);
-    results.span_results = summarize_spans(&reporting_timeline, &definitions);
-}
-
-pub(crate) fn reporting_timeline(timeline: &[TraceEvent]) -> Vec<TraceEvent> {
-    timeline::reporting_timeline(timeline)
-}
-
-pub(crate) fn summarize_spans(
-    timeline: &[TraceEvent],
-    definitions: &[TraceSpanDefinition],
-) -> Vec<TraceSpanResult> {
-    timeline::summarize_spans(timeline, definitions)
-}
-
-pub(crate) fn event_matches_key(event: &TraceEvent, key: &str) -> bool {
-    timeline::event_matches_key(event, key)
+    let reporting_timeline = timeline::reporting_timeline(&results.timeline);
+    results.span_results = timeline::summarize_spans(&reporting_timeline, &definitions);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::extension::trace::parsing::{TraceAssertion, TraceStatus};
+    use crate::extension::trace::parsing::{TraceAssertion, TraceEvent, TraceStatus};
 
     fn event(t_ms: u64, source: &str, event: &str) -> TraceEvent {
         TraceEvent {

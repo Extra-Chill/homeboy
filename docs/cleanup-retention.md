@@ -1,9 +1,7 @@
 # Cleanup Retention Scope
 
 `homeboy cleanup --include terminal-runs` is the lifecycle owner for terminal
-observation records, and since #10316 it is the only surface for them: the
-`homeboy runs retention` specialist carried no argument the aggregate could not
-express and was deleted. Its dry-run output lists candidate runs and reports one
+observation records. Its dry-run output lists candidate runs and reports one
 aggregate artifact plan with counts, estimated bytes, and a bounded sample of
 unsafe paths. Apply revalidates local paths, removes eligible artifact bytes
 and lifecycle directories, then deletes the terminal database records. Unsafe

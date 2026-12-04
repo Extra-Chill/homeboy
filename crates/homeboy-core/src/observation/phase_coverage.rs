@@ -130,7 +130,7 @@ impl ObservationStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::observation::NewRunRecord;
+
     #[test]
     fn observation_coverage_clips_unions_and_names_largest_gaps() {
         use homeboy_engine_primitives::phase_timing::PhaseTimer;
@@ -138,7 +138,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = ObservationStore::open_initialized_at(dir.path().join("store.sqlite")).unwrap();
         let run = store
-            .start_run(NewRunRecord::builder("agent-task").build())
+            .start_run(crate::observation::NewRunRecordBuilder::new("agent-task").build())
             .unwrap();
         let origin = chrono::DateTime::parse_from_rfc3339(&run.started_at).unwrap();
         let mut timer = PhaseTimer::new();
@@ -179,7 +179,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = ObservationStore::open_initialized_at(dir.path().join("store.sqlite")).unwrap();
         let mut mission = store
-            .start_run(NewRunRecord::builder("agent-task").build())
+            .start_run(crate::observation::NewRunRecordBuilder::new("agent-task").build())
             .unwrap();
         let origin = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z").unwrap();
         let at = |ms| {
@@ -193,7 +193,10 @@ mod tests {
         let mut attempts = Vec::new();
         for (start, end, name) in [(10, 40, "attempt.one"), (60, 100, "attempt.two")] {
             let mut attempt = store
-                .start_run_in_mission(NewRunRecord::builder("agent-task").build(), &mission.id)
+                .start_run_in_mission(
+                    crate::observation::NewRunRecordBuilder::new("agent-task").build(),
+                    &mission.id,
+                )
                 .unwrap();
             attempt.started_at = at(start);
             attempt.finished_at = Some(at(end));
@@ -217,7 +220,7 @@ mod tests {
             .unwrap();
         // Unrelated runs must not fill the idle gap.
         let unrelated = store
-            .start_run(NewRunRecord::builder("agent-task").build())
+            .start_run(crate::observation::NewRunRecordBuilder::new("agent-task").build())
             .unwrap();
         report.spans[0].started_at = at(40);
         store
@@ -272,7 +275,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = ObservationStore::open_initialized_at(dir.path().join("store.sqlite")).unwrap();
         let run = store
-            .start_run(NewRunRecord::builder("agent-task").build())
+            .start_run(crate::observation::NewRunRecordBuilder::new("agent-task").build())
             .unwrap();
         let result: Result<()> =
             store

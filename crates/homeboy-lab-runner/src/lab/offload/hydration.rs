@@ -8,7 +8,7 @@
 //! (#7366).
 //!
 //! Hydration closes that gap by reusing the existing dependency-provider
-//! detection in `core::deps` (the machinery behind `homeboy deps install`) to
+//! detection in `core::deps` (the machinery behind `homeboy component deps install`) to
 //! detect the provider on the controller-side source path — whose
 //! manifest/lockfile files travel in the snapshot — and running that provider's
 //! install command in the materialized
@@ -1492,7 +1492,7 @@ mod tests {
         )
         .unwrap();
         let timing_run = timing_store
-            .start_run(homeboy_core::observation::NewRunRecord::builder("test").build())
+            .start_run(homeboy_core::observation::NewRunRecordBuilder::new("test").build())
             .unwrap();
         let _timing =
             homeboy_core::observation::phase_context::for_run(&timing_store, &timing_run.id);
@@ -1763,6 +1763,23 @@ mod tests {
             .expect("stage review workspace");
             assert_eq!(Path::new(&stage.synced.local_path), root);
             let scoped_path = stage.review_subdirectory.as_deref();
+            let skipped = hydrate_for_lab_workspace_exec_internal(
+                true,
+                runner_id,
+                &stage.synced.local_path,
+                &stage.remote_cwd,
+                stage.plan.clone(),
+                None,
+                None,
+                scoped_path,
+            )
+            .expect("skip review dependency hydration");
+            assert!(matches!(
+                skipped.record,
+                LabWorkspaceHydrationRecord::NotApplied { reason: "opt_out" }
+            ));
+            let cwd = workspace_command_cwd(&stage.remote_cwd, scoped_path);
+            assert!(!Path::new(&cwd).join("vendor").exists());
             let hydration = hydrate_for_lab_workspace_exec_internal(
                 false,
                 runner_id,
@@ -1778,7 +1795,6 @@ mod tests {
                 panic!("expected hydration");
             };
             assert_eq!(output.steps.len(), 1);
-            let cwd = workspace_command_cwd(&stage.remote_cwd, scoped_path);
             assert_eq!(output.steps[0].package_root.as_deref(), Some(cwd.as_str()));
             let (output, code) = crate::exec(
                 runner_id,

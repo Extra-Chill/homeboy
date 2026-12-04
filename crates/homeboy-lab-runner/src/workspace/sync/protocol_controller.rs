@@ -80,7 +80,18 @@ fn sync_workspace_batch_once(
     let original_count = requests.len();
     let mut dependencies = Vec::new();
     for parent in 0..original_count {
-        let local = canonical_workspace_path(&requests[parent].0.path)?;
+        let options = &requests[parent].0;
+        if options.exact_snapshot {
+            if options.mode != RunnerWorkspaceSyncMode::Snapshot {
+                return Err(Error::invalid_argument(
+                    "exact_snapshot",
+                    "requires snapshot mode",
+                ));
+            }
+            // Sealed roots contain the complete declared closure already.
+            continue;
+        }
+        let local = canonical_workspace_path(&options.path)?;
         let mut inherited = super::super::types::default_excludes_for(&local);
         inherited.extend(runner.policy.snapshot_excludes.clone());
         inherited.extend(requests[parent].1.clone());
@@ -98,6 +109,7 @@ fn sync_workspace_batch_once(
                     changed_since_base: None,
                     git_fetch_refs: Vec::new(),
                     snapshot_includes: Vec::new(),
+                    exact_snapshot: false,
                     allow_dirty_lab_workspace: false,
                     validation_dependency_ids: Some(Vec::new()),
                     run_isolation_token: None,
@@ -115,31 +127,39 @@ fn sync_workspace_batch_once(
     let mut sources = std::collections::BTreeMap::new();
     for (index, (options, extra_excludes)) in requests.iter().enumerate() {
         let local_path = canonical_workspace_path(&options.path)?;
-        let mut excludes = super::super::types::default_excludes_for(&local_path);
-        for pattern in runner
-            .policy
-            .snapshot_excludes
-            .iter()
-            .chain(
-                homeboy_core::source_snapshot::policy_for_path(&local_path)
-                    .sync_excludes
-                    .iter(),
-            )
-            .chain(extra_excludes)
-        {
-            if !excludes.contains(pattern) {
-                excludes.push(pattern.clone());
+        let (mut excludes, mut includes) = (Vec::new(), Vec::new());
+        if !options.exact_snapshot {
+            excludes = super::super::types::default_excludes_for(&local_path);
+            for pattern in runner
+                .policy
+                .snapshot_excludes
+                .iter()
+                .chain(
+                    homeboy_core::source_snapshot::policy_for_path(&local_path)
+                        .sync_excludes
+                        .iter(),
+                )
+                .chain(extra_excludes)
+            {
+                if !excludes.contains(pattern) {
+                    excludes.push(pattern.clone());
+                }
             }
-        }
-        let mut includes = runner.policy.snapshot_includes.clone();
-        for pattern in &options.snapshot_includes {
-            if !includes.contains(pattern) {
-                includes.push(pattern.clone());
+            includes = runner.policy.snapshot_includes.clone();
+            for pattern in &options.snapshot_includes {
+                if !includes.contains(pattern) {
+                    includes.push(pattern.clone());
+                }
             }
+            excludes = effective_snapshot_excludes(excludes, &includes);
         }
-        let excludes = effective_snapshot_excludes(excludes, &includes);
-        let (snapshot, stats, manifest, digest) =
-            snapshot_content_controlled(&local_path, &excludes, &includes, control)?;
+        let (snapshot, stats, manifest, digest) = if options.exact_snapshot {
+            let (stats, manifest, digest) =
+                super::super::snapshot::exact_snapshot_content(&local_path, control)?;
+            (digest.clone(), stats, manifest, digest)
+        } else {
+            snapshot_content_controlled(&local_path, &excludes, &includes, control)?
+        };
         let remote_path = temp::unique_name(
             &deterministic_remote_path(
                 workspace_root,
@@ -181,13 +201,9 @@ fn sync_workspace_batch_once(
             object_cache: cache,
             manifest: manifest.clone(),
             content_hash: digest.clone(),
+            exact_snapshot: options.exact_snapshot,
         };
-        summaries.push(RootSummary {
-            remote_path: remote_path.clone(),
-            object_cache: summary.object_cache.clone(),
-            manifest: manifest.clone(),
-            content_hash: digest.clone(),
-        });
+        summaries.push(summary.clone());
         let cleanliness = if head.is_some() {
             "snapshot_synthetic_git_unique_workspace"
         } else {

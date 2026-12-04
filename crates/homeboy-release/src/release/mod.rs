@@ -106,7 +106,7 @@ pub(crate) use planner::plan;
 // The component tag-naming contract moved to `homeboy-version` alongside
 // `scope`. Deploy resolves release tags too (tag-gap detection, ref checkout),
 // so the contract has to sit below both subsystems rather than inside release.
-// `homeboy status` derives its tag prefix through this re-export.
+// `homeboy project status` derives its tag prefix through this re-export.
 pub use homeboy_version::component_tag_prefix;
 
 /// Whether this component would normally get a reviewer-facing GitHub Release
@@ -115,6 +115,4 @@ pub use homeboy_version::component_tag_prefix;
 /// Used by the CLI to decide whether `--no-github-release` is a sharp,
 /// confirmation-gated override on a manual/local release: suppressing the
 /// GitHub Release only matters when one would otherwise be created.
-pub fn github_release_expected(component: &homeboy_core::component::Component) -> bool {
-    plan_steps::github_release_applies(component)
-}
+pub use plan_steps::github_release_applies as github_release_expected;

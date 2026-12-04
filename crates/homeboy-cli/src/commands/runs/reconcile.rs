@@ -11,7 +11,7 @@ use homeboy::core::observation::runs_service::{
     reconcile_orphaned_running_runs, running_runs, ReconciledRunSummary,
 };
 use homeboy::core::observation::ObservationStore;
-use homeboy::core::process::pid_is_running;
+use homeboy_engine_primitives::command::process_is_running;
 
 use crate::commands::runs::RunsOutput;
 use crate::commands::CmdResult;
@@ -51,7 +51,7 @@ pub(crate) fn reconcile_runs(
     let running = running_runs(&store, args.limit)?;
     let inspected = running.len();
     let reconciled =
-        reconcile_orphaned_running_runs(&store, running, args.dry_run, pid_is_running)?;
+        reconcile_orphaned_running_runs(&store, running, args.dry_run, process_is_running)?;
 
     if !args.dry_run {
         for run in &reconciled {

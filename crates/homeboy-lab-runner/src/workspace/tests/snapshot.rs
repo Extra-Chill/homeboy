@@ -118,6 +118,7 @@ fn snapshot_git_readback_failure_rolls_back_remote_workspace_and_registration() 
                 changed_since_base: None,
                 git_fetch_refs: Vec::new(),
                 snapshot_includes: Vec::new(),
+                exact_snapshot: false,
                 allow_dirty_lab_workspace: false,
                 validation_dependency_ids: None,
                 run_isolation_token: None,
@@ -147,9 +148,7 @@ fn snapshot_git_readback_failure_rolls_back_remote_workspace_and_registration() 
     });
 }
 use crate::workspace::sync::{list_workspaces, sync_workspace};
-use crate::workspace::types::{
-    RunnerWorkspaceOutputPaths, RunnerWorkspaceSyncMode, RunnerWorkspaceSyncOptions,
-};
+use crate::workspace::types::{RunnerWorkspaceSyncMode, RunnerWorkspaceSyncOptions};
 
 static PATH_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static SOURCE_SYNC_EXCLUDES_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -218,6 +217,7 @@ fn snapshot_git_reports_checkout_provenance_for_committed_harvest() {
                 changed_since_base: None,
                 git_fetch_refs: Vec::new(),
                 snapshot_includes: Vec::new(),
+                exact_snapshot: false,
                 allow_dirty_lab_workspace: false,
                 validation_dependency_ids: None,
                 run_isolation_token: None,
@@ -350,6 +350,7 @@ fn snapshot_git_carries_a_pinned_base_absent_from_destination_history() {
                 changed_since_base: None,
                 git_fetch_refs: vec![pinned_base.clone()],
                 snapshot_includes: Vec::new(),
+                exact_snapshot: false,
                 allow_dirty_lab_workspace: false,
                 validation_dependency_ids: None,
                 run_isolation_token: None,
@@ -426,6 +427,7 @@ fn snapshot_git_materializes_linked_worktree_with_valid_git_before_handoff() {
                 changed_since_base: None,
                 git_fetch_refs: Vec::new(),
                 snapshot_includes: Vec::new(),
+                exact_snapshot: false,
                 allow_dirty_lab_workspace: false,
                 validation_dependency_ids: None,
                 run_isolation_token: None,
@@ -675,6 +677,7 @@ fn runner_snapshot_includes_override_generated_output_excludes() {
                 changed_since_base: None,
                 git_fetch_refs: Vec::new(),
                 snapshot_includes: Vec::new(),
+                exact_snapshot: false,
                 allow_dirty_lab_workspace: false,
                 validation_dependency_ids: None,
                 run_isolation_token: None,
@@ -723,6 +726,7 @@ fn runner_snapshot_excludes_extend_default_snapshot_policy() {
                 changed_since_base: None,
                 git_fetch_refs: Vec::new(),
                 snapshot_includes: Vec::new(),
+                exact_snapshot: false,
                 allow_dirty_lab_workspace: false,
                 validation_dependency_ids: None,
                 run_isolation_token: None,
@@ -770,6 +774,7 @@ fn runner_snapshot_transports_source_owned_homeboy_paths_as_ordinary_content() {
                     changed_since_base: None,
                     git_fetch_refs: Vec::new(),
                     snapshot_includes: Vec::new(),
+                    exact_snapshot: false,
                     allow_dirty_lab_workspace: false,
                     validation_dependency_ids: None,
                     run_isolation_token: None,
@@ -937,6 +942,7 @@ fn snapshot_sync_applies_default_excludes_and_keeps_build_outputs() {
                 changed_since_base: None,
                 git_fetch_refs: Vec::new(),
                 snapshot_includes: Vec::new(),
+                exact_snapshot: false,
                 allow_dirty_lab_workspace: false,
                 validation_dependency_ids: None,
                 run_isolation_token: None,
@@ -1013,6 +1019,7 @@ fn snapshot_sync_uses_source_gitignore_discovered_excludes_as_fallback() {
                 changed_since_base: None,
                 git_fetch_refs: Vec::new(),
                 snapshot_includes: Vec::new(),
+                exact_snapshot: false,
                 allow_dirty_lab_workspace: false,
                 validation_dependency_ids: None,
                 run_isolation_token: None,
@@ -1140,6 +1147,7 @@ fn snapshot_sync_uses_unique_clean_workspace_for_same_snapshot() {
             changed_since_base: None,
             git_fetch_refs: Vec::new(),
             snapshot_includes: Vec::new(),
+            exact_snapshot: false,
             allow_dirty_lab_workspace: false,
             validation_dependency_ids: None,
             run_isolation_token: None,
@@ -1190,6 +1198,7 @@ fn workspace_sync_materialization_contract_records_inputs_provenance_policy_and_
                 changed_since_base: Some("origin/trunk".to_string()),
                 git_fetch_refs: vec!["refs/heads/trunk".to_string()],
                 snapshot_includes: vec!["src/**".to_string()],
+                exact_snapshot: false,
                 allow_dirty_lab_workspace: true,
                 validation_dependency_ids: None,
                 run_isolation_token: Some("run-123".to_string()),
@@ -1242,7 +1251,7 @@ fn workspace_sync_materialization_contract_records_inputs_provenance_policy_and_
         );
         assert_eq!(
             contract.output_paths.artifact_dir,
-            RunnerWorkspaceOutputPaths::artifact_dir_for_workspace(&output.remote_path)
+            homeboy_lab_contract::lab_workspace_artifact_dir(&output.remote_path)
         );
     });
 }
@@ -1272,6 +1281,7 @@ fn workspace_list_reports_recent_lab_workspaces_with_exec_commands() {
                 changed_since_base: None,
                 git_fetch_refs: Vec::new(),
                 snapshot_includes: Vec::new(),
+                exact_snapshot: false,
                 allow_dirty_lab_workspace: false,
                 validation_dependency_ids: None,
                 run_isolation_token: None,
@@ -1405,6 +1415,7 @@ fn snapshot_git_sync_falls_back_for_unpublished_commit_and_preserves_dirty_overl
                     changed_since_base: None,
                     git_fetch_refs: Vec::new(),
                     snapshot_includes: Vec::new(),
+                    exact_snapshot: false,
                     allow_dirty_lab_workspace: false,
                     validation_dependency_ids: None,
                     run_isolation_token: None,
@@ -1849,6 +1860,7 @@ fn snapshot_staging_is_stable_with_sibling_worktrees_and_ignored_outputs() {
             changed_since_base: None,
             git_fetch_refs: Vec::new(),
             snapshot_includes: Vec::new(),
+            exact_snapshot: false,
             allow_dirty_lab_workspace: false,
             validation_dependency_ids: None,
             run_isolation_token: None,
@@ -2522,6 +2534,7 @@ fn snapshot_git_subdirectory_gate_candidate_verifies_at_repository_root() {
                     changed_since_base: None,
                     git_fetch_refs: Vec::new(),
                     snapshot_includes: Vec::new(),
+                    exact_snapshot: false,
                     allow_dirty_lab_workspace: false,
                     validation_dependency_ids: None,
                     run_isolation_token: None,

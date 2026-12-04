@@ -392,7 +392,7 @@ pub(crate) fn resolve_dependency_providers_optional_with_control(
 /// A directory no provider matches reports no roots. When `allow_default` is
 /// false, installed adapters must match their declared selection files; a
 /// default fallback alone does not declare a descendant dependency root.
-pub(crate) fn dependency_selection_roots(path: &Path, allow_default: bool) -> Result<Vec<PathBuf>> {
+pub fn dependency_selection_roots(path: &Path, allow_default: bool) -> Result<Vec<PathBuf>> {
     let local_adapter_providers = AdapterDependencyProvider::load_local(path)?;
     if !local_adapter_providers.is_empty() {
         return Ok(local_adapter_providers
@@ -620,6 +620,15 @@ impl AdapterDependencyProvider {
     fn install_command(&self, command: &AdapterCommand) -> DependencyProviderCommand {
         let mut resolved = self.command(command);
         resolved.cwd = self.adapter.install_path.clone();
+        if self.adapter.package_manager().id == "pnpm"
+            && crate::deps::tool_preflight::pnpm_uses_package_manager_range(&resolved.cwd)
+            && crate::deps::tool_preflight::required_program(&resolved.program, &resolved.args)
+                .as_deref()
+                == Some("pnpm")
+        {
+            resolved.args[1]
+                .insert_str(0, crate::deps::tool_preflight::PNPM_RANGE_COREPACK_OVERRIDE);
+        }
         resolved
     }
 

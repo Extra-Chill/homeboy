@@ -311,6 +311,7 @@ fn prepare_lab_offload_workspace_stage_inner(
         changed_since_base: changed_since_preflight.resolved_base.clone(),
         git_fetch_refs: git_fetch_refs.clone(),
         snapshot_includes: Vec::new(),
+        exact_snapshot: false,
         allow_dirty_lab_workspace: request.allow_dirty_lab_workspace,
         validation_dependency_ids,
         run_isolation_token: run_isolation_token.clone(),
@@ -969,7 +970,7 @@ fn runner_provider_evidence_path(
     // the agent receives this absolute path through the workspace mapping.
     let root = format!(
         "{}/provider-evidence",
-        super::inner::remote_lab_artifact_dir(remote_cwd)
+        homeboy_lab_contract::lab_workspace_artifact_dir(remote_cwd)
     );
     if transport == homeboy_engine_primitives::content_hash::PROVIDER_EVIDENCE_DIRECTORY_TRANSPORT {
         Ok(format!("{root}/trees/{digest}"))
@@ -2214,12 +2215,12 @@ mod tests {
     #[test]
     fn lab_materialization_hashes_primary_and_extra_once_and_reuses_metadata() {
         crate::test_support::with_isolated_home(|_| {
-            use homeboy_core::observation::{phase_context, NewRunRecord, ObservationStore};
+            use homeboy_core::observation::{phase_context, ObservationStore};
             let timing_root = tempfile::tempdir().unwrap();
             let store = ObservationStore::open_initialized_at(timing_root.path().join("timing.db"))
                 .unwrap();
             let run = store
-                .start_run(NewRunRecord::builder("test").build())
+                .start_run(homeboy_core::observation::NewRunRecordBuilder::new("test").build())
                 .unwrap();
             let source = tempfile::tempdir().unwrap();
             let extra = tempfile::tempdir().unwrap();

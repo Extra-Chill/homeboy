@@ -517,8 +517,7 @@ mod tests {
                 "registry",
                 "printf '{\"component_id\":\"%s\",\"component_path\":\"%s\",\"settings\":%s}' \"$HOMEBOY_COMPONENT_ID\" \"$HOMEBOY_COMPONENT_PATH\" \"$HOMEBOY_SETTINGS_JSON\"",
             );
-            homeboy_core::extension::catalog::save_manifest(&publish)
-                .expect("save publish extension");
+            homeboy_core::config::save(&publish).expect("save publish extension");
             let github = GithubConfig {
                 release_latest: None,
                 hosts: HashMap::from([(

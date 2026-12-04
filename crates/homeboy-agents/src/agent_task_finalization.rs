@@ -385,7 +385,7 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
     options
         .review_dossier
         .validate_for_publication(&options.review_profile, options.draft_pr)?;
-    let proof = build_finalization_proof(&options, options.normalized_gate_results.clone());
+    let proof = proof::build_finalization_proof(&options, options.normalized_gate_results.clone());
     let mut intent =
         build_pr_publication_intent(&options, &head, &changed_files, proof.clone(), &base);
     intent.target.publication_route = backend.publication_route(&options.path)?;
@@ -1326,8 +1326,9 @@ fn report(
     acceptance: Option<crate::agent_task_lifecycle::AgentTaskAcceptanceRecord>,
 ) -> AgentTaskPrFinalizationReport {
     let normalized_gate_results = options.normalized_gate_results.clone();
-    let proof =
-        proof.unwrap_or_else(|| build_finalization_proof(options, normalized_gate_results.clone()));
+    let proof = proof.unwrap_or_else(|| {
+        proof::build_finalization_proof(options, normalized_gate_results.clone())
+    });
     publication_intent.proof = proof.clone();
     let publication_proof = publication_proof(
         &publication_intent,
@@ -1408,8 +1409,6 @@ fn validate_durable_publication_eligibility(
         ),
         Ok(crate::agent_task_promotion::AgentTaskPromotionCandidate::Git { .. })
     );
-    // The same passing verdict recovery step selection uses: a proven
-    // inherited failure passes and stays recorded as evidence (#17508).
     let failed_draft = gate_failed_draft
         && promotion.status
             == crate::agent_task_promotion::AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed);
@@ -1507,7 +1506,7 @@ fn validate_durable_publication_eligibility(
     }
 
     let reason = if !green_gates {
-        "publication refused: gates are not green; at least one gate is required and inherited failures must have baseline proof"
+        "publication refused: gates are not green; at least one passing gate is required"
     } else if !fingerprinted_candidate {
         "publication refused: candidate is not fingerprinted"
     } else if promotion.status != crate::agent_task_promotion::AgentTaskPromotionStatus::Applied {
@@ -1573,13 +1572,6 @@ fn finalization_outcome(
         pushed,
         published,
     }
-}
-
-fn build_finalization_proof(
-    options: &AgentTaskPrFinalizationOptions,
-    gates: Vec<HomeboyGateResult>,
-) -> HomeboyProof {
-    proof::build_finalization_proof(options, gates)
 }
 
 #[cfg(test)]

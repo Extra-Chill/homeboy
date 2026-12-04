@@ -529,9 +529,12 @@ pub(super) fn can_replace_pre_execution_attempt(
 }
 
 pub fn retryable_pre_execution_failure(record: &agent_task_lifecycle::AgentTaskRunRecord) -> bool {
+    let failure = &record.metadata["pre_execution_failure"];
     !record.has_cook_agent_progress()
-        && (record.metadata["pre_execution_failure"]["retryable"] == Value::Bool(true)
-            || record.metadata["pre_execution_failure"]["phase"] == "local_retry_supervisor")
+        && (failure["retryable"] == Value::Bool(true)
+            || failure["phase"] == "local_retry_supervisor"
+            || (can_replace_pre_execution_attempt(record)
+                && homeboy_core::substrate_wait::capacity_refusal(&failure["details"])))
 }
 
 #[derive(Debug)]

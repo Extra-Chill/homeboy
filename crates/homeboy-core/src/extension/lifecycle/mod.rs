@@ -48,7 +48,7 @@ mod sparse_clone;
 mod sparse_clone_tests;
 
 pub use maintenance::update_all;
-pub use refresh::{refresh, RefreshResult};
+pub use refresh::{refresh, refresh_with_setup, RefreshResult};
 pub use repair::{
     install_many_with_revision, relink, replace, replace_with_revision, BatchInstallEntry,
     ReplaceResult,
@@ -96,9 +96,9 @@ pub fn install_with_revision(
     revision: Option<&str>,
 ) -> Result<InstallResult> {
     if is_git_url(source) {
-        install_from_url(source, id_override, revision)
+        install_from_url(source, id_override, revision, true)
     } else {
-        install_from_path(source, id_override, revision, None)
+        install_from_path(source, id_override, revision, None, true)
     }
 }
 
@@ -157,11 +157,13 @@ pub fn install_for_component(
 }
 
 /// Converge declared extensions to the requested product release before a build.
-/// Unlike ordinary bootstrap installation, an older installed pin is refreshed.
+/// An extension already provisioned by the caller at its explicit pin is
+/// kept. Missing extensions and other installed pins converge to the release.
 pub fn install_for_component_release(
     component: &homeboy_core::component::Component,
     source: &str,
     revision: &str,
+    provisioned_ref: Option<&str>,
 ) -> Result<()> {
     let Some(extensions) = component.extensions.as_ref() else {
         return Ok(());
@@ -173,7 +175,9 @@ pub fn install_for_component_release(
             Ok(_)
                 if update::read_source_requested_ref(&homeboy_core::paths::extension(id)?)
                     .as_deref()
-                    == Some(revision) => {}
+                    .is_some_and(|installed| {
+                        installed == revision || Some(installed) == provisioned_ref
+                    }) => {}
             Ok(_) => {
                 refresh(source, Some(id), Some(revision))?;
             }
@@ -186,19 +190,13 @@ pub fn install_for_component_release(
 }
 
 mod install_sources;
-use install_sources::{install_from_path, install_from_url};
-/// Returns the non-empty shared asset paths declared by an extension source root.
-pub fn shared_assets_for_root(source_root: &Path) -> Vec<String> {
-    install_sources::shared_assets_for_root(source_root)
-}
-/// Resolves declared shared assets to their current controller-side sources.
-pub fn shared_assets_for_extension_source(source: &Path) -> Vec<(String, PathBuf)> {
-    install_sources::shared_assets_for_extension_source(source)
-}
 /// Resolves a declared shared asset beneath an explicit isolated Homeboy config root.
-pub fn isolated_shared_asset_target(config_root: &Path, asset_path: &str) -> Result<PathBuf> {
-    install_sources::isolated_shared_asset_target(config_root, asset_path)
-}
+pub use install_sources::isolated_shared_asset_target;
+/// Resolves declared shared assets to their current controller-side sources.
+pub use install_sources::shared_assets_for_extension_source;
+/// Returns the non-empty shared asset paths declared by an extension source root.
+pub use install_sources::shared_assets_for_root;
+use install_sources::{install_from_path, install_from_url};
 pub(crate) use install_sources::{
     install_linked_shared_assets, rename_dir, resolve_cloned_extension,
 };
@@ -251,6 +249,7 @@ mod tests {
         refresh, register_component_install_runner, shared_assets_for_extension_source,
         source_metadata, uninstall, update,
     };
+    use crate::test_support::write_shared_asset_manifest;
 
     use homeboy_core::component;
     use homeboy_core::test_support::{
@@ -321,26 +320,6 @@ mod tests {
             ),
         )
         .expect("component config");
-    }
-
-    fn write_shared_asset_manifest(root: &Path, paths: &[&str]) {
-        let shared_assets = paths
-            .iter()
-            .map(|path| format!(r#"    {{ "path": "{}" }}"#, path))
-            .collect::<Vec<_>>()
-            .join(",\n");
-        fs::write(
-            root.join("homeboy-extension-root.json"),
-            format!(
-                r#"{{
-  "shared_assets": [
-{}
-  ]
-}}"#,
-                shared_assets
-            ),
-        )
-        .expect("extension root manifest");
     }
 
     fn write_declared_runtime_shared_assets(root: &Path) {
@@ -567,14 +546,15 @@ exec '{}' "$@"
             fs::create_dir_all(&dir).unwrap();
             write_component_fixture(&dir, &["alpha"]);
             let component = component::discover_from_portable(&dir).unwrap();
-            install_for_component_release(&component, &source.to_string_lossy(), "v1").unwrap();
-            install_for_component_release(&component, &source.to_string_lossy(), "v1").unwrap();
+            let source = source.to_string_lossy();
+            install_for_component_release(&component, &source, "v1", None).unwrap();
+            install_for_component_release(&component, &source, "v2", Some("v1")).unwrap();
             let installed = home.join(".config/homeboy/extensions/alpha");
             assert_eq!(
                 super::update::read_source_requested_ref(&installed).as_deref(),
                 Some("v1")
             );
-            install_for_component_release(&component, &source.to_string_lossy(), "v2").unwrap();
+            install_for_component_release(&component, &source, "v2", None).unwrap();
             assert_eq!(
                 super::update::read_source_requested_ref(&installed).as_deref(),
                 Some("v2")

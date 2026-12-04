@@ -8,7 +8,7 @@ use homeboy_core::control_plane::{
     register_control_plane_action_delegate, ControlPlaneActionDelegate,
     ControlPlaneActionDelegateResult,
 };
-use homeboy_core::observation::{NewRunRecord, ObservationStore, RunStatus};
+use homeboy_core::observation::{ObservationStore, RunStatus};
 use homeboy_core::{Error, Result};
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -185,7 +185,7 @@ impl ReleaseControlPlaneObservation {
         });
         let store = ObservationStore::open_initialized_in_roots(roots)?;
         store.start_run_with_id_in_mission(
-            NewRunRecord::builder("release")
+            homeboy_core::observation::NewRunRecordBuilder::new("release")
                 .component_id(component_id)
                 .command(format!("homeboy release {component_id}"))
                 .current_homeboy_version()

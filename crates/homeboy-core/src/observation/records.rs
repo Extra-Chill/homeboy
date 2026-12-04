@@ -55,10 +55,6 @@ pub struct NewRunRecord {
 }
 
 impl NewRunRecord {
-    pub fn builder(kind: impl Into<String>) -> NewRunRecordBuilder {
-        NewRunRecordBuilder::new(kind)
-    }
-
     pub fn with_run_context(mut self, run_context: RunContext) -> Self {
         self.run_context = run_context;
         self
@@ -210,19 +206,8 @@ pub struct TraceRunRecord {
 }
 
 /// The insert-side name for [`TraceRunRecord`], kept so `record_trace_run` and
-/// `NewTraceRunRecord::builder()` still read as the insert path.
+/// `crate::observation::NewTraceRunRecordBuilder::new()` still read as the insert path.
 pub type NewTraceRunRecord = TraceRunRecord;
-
-impl TraceRunRecord {
-    pub fn builder(
-        run_id: impl Into<String>,
-        component_id: impl Into<String>,
-        scenario_id: impl Into<String>,
-        status: impl Into<String>,
-    ) -> NewTraceRunRecordBuilder {
-        NewTraceRunRecordBuilder::new(run_id, component_id, scenario_id, status)
-    }
-}
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct NewTraceSpanRecord {
@@ -295,7 +280,7 @@ mod tests {
             .metadata("source_sidecar", "lint-findings")
             .build();
 
-        let record = finding_record_from_lint("run-1", finding);
+        let record = NewFindingRecord::from_homeboy_finding("run-1", finding);
 
         assert_eq!(record.run_id, "run-1");
         assert_eq!(record.tool, "phpcs");

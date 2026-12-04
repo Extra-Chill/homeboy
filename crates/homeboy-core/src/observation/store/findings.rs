@@ -263,7 +263,7 @@ mod tests {
     use crate::test_support::with_isolated_home;
 
     fn new_run() -> NewRunRecord {
-        NewRunRecord::builder("lint")
+        crate::observation::NewRunRecordBuilder::new("lint")
             .component_id("homeboy")
             .command("homeboy review lint")
             .cwd_path(std::path::Path::new("/tmp/homeboy"))

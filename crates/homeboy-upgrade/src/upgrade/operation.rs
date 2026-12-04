@@ -14,8 +14,8 @@ use serde_json::{json, Value};
 
 use homeboy_core::error::{Error, Result};
 use homeboy_core::observation::{
-    run_owner_pid, running_status_note, ActiveObservation, NewRunRecord, ObservationStore,
-    RunListFilter, RunRecord, RunStatus,
+    run_owner_pid, running_status_note, ActiveObservation, ObservationStore, RunListFilter,
+    RunRecord, RunStatus,
 };
 
 use super::runner_upgrade_provider::RunnerConvergenceProgress;
@@ -129,7 +129,7 @@ impl UpgradeOperation {
     pub fn start(command: impl Into<String>) -> Self {
         let metadata = initial_metadata();
         let observation = ActiveObservation::start_best_effort(
-            NewRunRecord::builder(UPGRADE_OPERATION_KIND)
+            homeboy_core::observation::NewRunRecordBuilder::new(UPGRADE_OPERATION_KIND)
                 .component_id("homeboy")
                 .command(command.into())
                 .current_homeboy_version()
@@ -160,7 +160,7 @@ impl UpgradeOperation {
     pub fn start_durable(command: impl Into<String>) -> Result<Self> {
         let metadata = initial_metadata();
         let observation = ActiveObservation::start(
-            NewRunRecord::builder(UPGRADE_OPERATION_KIND)
+            homeboy_core::observation::NewRunRecordBuilder::new(UPGRADE_OPERATION_KIND)
                 .component_id("homeboy")
                 .command(command.into())
                 .current_homeboy_version()
@@ -624,33 +624,48 @@ fn terminal_conflict_error(run_id: &str) -> Error {
 }
 
 pub fn load_upgrade_operation_status(id: Option<&str>) -> Result<UpgradeOperationStatus> {
+    read_upgrade_operation_status(id)?.ok_or_else(|| {
+        Error::validation_invalid_argument(
+            "id",
+            "no upgrade operation has been recorded",
+            None,
+            None,
+        )
+    })
+}
+
+pub fn latest_upgrade_operation_status() -> Result<Option<UpgradeOperationStatus>> {
+    ObservationStore::open_readonly()?
+        .latest_run(RunListFilter {
+            kind: Some(UPGRADE_OPERATION_KIND.to_string()),
+            ..RunListFilter::default()
+        })?
+        .map(|run| status_from_run(&project_stale_upgrade(run)))
+        .transpose()
+}
+
+fn read_upgrade_operation_status(id: Option<&str>) -> Result<Option<UpgradeOperationStatus>> {
     let store = ObservationStore::open_initialized()?;
     let run = match id {
-        Some(id) => store.get_run(id)?.ok_or_else(|| {
+        Some(id) => Some(store.get_run(id)?.ok_or_else(|| {
             Error::validation_invalid_argument(
                 "id",
                 format!("upgrade operation not found: {id}"),
                 Some(id.to_string()),
                 None,
             )
+        })?),
+        None => store.latest_run(RunListFilter {
+            kind: Some(UPGRADE_OPERATION_KIND.to_string()),
+            limit: Some(1),
+            ..RunListFilter::default()
         })?,
-        None => store
-            .latest_run(RunListFilter {
-                kind: Some(UPGRADE_OPERATION_KIND.to_string()),
-                limit: Some(1),
-                ..RunListFilter::default()
-            })?
-            .ok_or_else(|| {
-                Error::validation_invalid_argument(
-                    "id",
-                    "no upgrade operation has been recorded",
-                    None,
-                    None,
-                )
-            })?,
     };
-    let run = reconcile_dead_upgrade_owner(&store, run)?;
-    status_from_run(&project_stale_upgrade(run))
+    run.map(|run| {
+        let run = reconcile_dead_upgrade_owner(&store, run)?;
+        status_from_run(&project_stale_upgrade(run))
+    })
+    .transpose()
 }
 
 /// A foreground upgrade has no detached worker: if its recorded owner has
@@ -1011,7 +1026,7 @@ fn status_from_run(run: &RunRecord) -> Result<UpgradeOperationStatus> {
     }
     let metadata = run.metadata_json.clone();
     Ok(UpgradeOperationStatus {
-        command: "upgrade.status".to_string(),
+        command: "self.status".to_string(),
         operation_id: run.id.clone(),
         status: run.status.clone(),
         phase: metadata
@@ -1030,7 +1045,7 @@ fn status_from_run(run: &RunRecord) -> Result<UpgradeOperationStatus> {
         runners: component_from_metadata(&metadata, "runners"),
         owner_pid: run_owner_pid(run),
         note: running_status_note(run),
-        inspect_command: Some(format!("homeboy upgrade status {}", run.id)),
+        inspect_command: Some(format!("homeboy self status {}", run.id)),
         promotion_wait: run
             .metadata_json
             .get("promotion_wait")
@@ -1279,7 +1294,8 @@ pub(crate) fn freeze_prior_replacements(current_operation_id: &str) -> Result<()
         // and records its own terminal state.
         if run.id == current_operation_id
             || run.metadata_json.get("replacement").is_none()
-            || run_owner_pid(&run).is_some_and(homeboy_core::process::pid_is_running)
+            || run_owner_pid(&run)
+                .is_some_and(homeboy_engine_primitives::command::process_is_running)
         {
             continue;
         }
@@ -1676,7 +1692,7 @@ mod tests {
                     "active controller",
                     homeboy_core::runtime_promotion::RuntimePromotionOwnerStatus {
                         operation_id: owner_id.clone(),
-                        status_command: format!("homeboy upgrade status {owner_id}"),
+                        status_command: format!("homeboy self status {owner_id}"),
                     },
                     Duration::from_secs(1),
                     |_| unreachable!("uncontended owner does not wait"),
@@ -1692,7 +1708,7 @@ mod tests {
                         "active controller",
                         homeboy_core::runtime_promotion::RuntimePromotionOwnerStatus {
                             operation_id: id.clone(),
-                            status_command: format!("homeboy upgrade status {id}"),
+                            status_command: format!("homeboy self status {id}"),
                         },
                         Duration::from_secs(1),
                         |event| {
@@ -1717,7 +1733,7 @@ mod tests {
             assert_eq!(wait.owner_operation_id.as_deref(), Some(owner_id.as_str()));
             assert_eq!(
                 wait.owner_status_command.as_deref(),
-                Some(format!("homeboy upgrade status {owner_id}").as_str())
+                Some(format!("homeboy self status {owner_id}").as_str())
             );
             assert_ne!(id, owner_id);
 

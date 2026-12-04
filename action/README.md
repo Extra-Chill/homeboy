@@ -603,7 +603,7 @@ Use these outputs to gate downstream jobs:
 | `source` | No | | Path to build homeboy from source (e.g. `.`). Falls back to release binary. |
 | `extension` | No | | Extension ID (e.g. `wordpress`, `rust`, `node`) |
 | `extension-source` | No | `Extra-Chill/homeboy` | Git URL to install the extension from. Extensions live in `extensions/` of the Homeboy repository. If an install from the default fails (an `extension-ref` naming a commit from the frozen `Extra-Chill/homeboy-extensions`, or a Homeboy release without nested extension roots), it is retried from `Extra-Chill/homeboy-extensions` with a warning. |
-| `extension-ref` | No | | Git revision to install the extension at. When it is immutable (a commit SHA, or a tag that `git ls-remote` still resolves to the installed commit) and the restored `Cache Homeboy` tree was installed from the same source at the same ref, the cached install is reused instead of reinstalled. Branches and an empty ref always refresh through `homeboy extension refresh`. |
+| `extension-ref` | No | | Git revision to install the extension at. When it is immutable (a commit SHA, or a tag that `git ls-remote` still resolves to the installed commit) and the restored Homeboy cache tree was installed from the same source at the same ref, the cached install is reused instead of reinstalled. Branches and an empty ref always refresh through `homeboy extension refresh`. On supported CLIs, exact-ref deploys keep already installed extensions with that pin rather than replacing them with the CLI release's versions. |
 | `commands` | No | `review lint,review test` | Comma-separated commands to run |
 | `component` | No | *(repo name)* | Component name (auto-detected from repo) |
 | `args` | No | | Extra arguments passed to each command |
@@ -633,7 +633,7 @@ Test reconciliation consumes Homeboy's `homeboy/test-outcomes/v1` and `homeboy/t
 | `import-observations` | No | `false` | Download and best-effort import earlier `homeboy-observations-*` artifacts from the same workflow run before command execution. |
 | `php-version` | No | | PHP version (sets up via `shivammathur/setup-php`) |
 | `node-version` | No | | Node.js version (sets up via `actions/setup-node`) |
-| `auto-setup` | No | `true` | After PHP/Node setup, re-run extension setup and install component dependencies with `homeboy component setup`. The package manager comes from the component and its extensions, not the action. |
+| `auto-setup` | No | `true` | Install component dependencies with `homeboy component setup`. The package manager comes from the component and its extensions, not the action. Turning this off does not skip extension setup. |
 | `scope` | No | `auto` | Execution scope: `auto` uses changed scope on PRs and full scope elsewhere; `changed` forces `--changed-since` when a base SHA is available; `full` scans the full workspace. |
 | `comment-key` | No | *(auto)* | Shared PR comment key so multiple jobs aggregate into one sticky comment |
 | `comment-section-key` | No | *(auto)* | Section key within the shared PR comment |
@@ -1138,7 +1138,7 @@ When multiple jobs invoke Homeboy Action on the same PR, they **merge into one s
 ## How It Works
 
 1. **Installs Homeboy** — Downloads the correct binary for your runner from GitHub Releases (or builds from source with `source: '.'`)
-2. **Installs Extension** — Clones and sets up the specified extension
+2. **Installs and sets up extensions** — Materializes the extension trees for runtime detection, then runs extension setup after PHP, Node.js, and the declared package manager are available.
 3. **Validates Portable Config** — Requires `homeboy.json` at repo root
 4. **Runs Commands** — Executes each command with `--path` pointing at your workspace
 5. **Release** — If `commands` includes `release`, checks for releasable commits, bumps version, generates changelog, tags, pushes, and creates a GitHub Release
@@ -1152,6 +1152,10 @@ setup and dependency setup. A marker under `RUNNER_TEMP` records the first
 invocation's provisioning and is checked against the installed binary and
 extension before reuse; any changed input or replaced install provisions
 again.
+
+The release-binary cache is saved after provisioning and before commands can
+change the extension tree. Older CLI pins without `extension refresh --skip-setup`
+still run setup during a fresh install as well as after runtime provisioning.
 
 ### Extension CI caches
 

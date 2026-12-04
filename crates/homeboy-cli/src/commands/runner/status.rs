@@ -1004,7 +1004,7 @@ fn lab_command_availability_checks(homeboy_path: &str) -> Vec<String> {
         format!("{binary} --version"),
         format!("{binary} runner exec --help"),
         format!("{binary} runs artifact --help"),
-        format!("{binary} fuzz --help"),
+        format!("{binary} workload --help"),
         format!("{binary} runs evidence --help"),
         format!("{binary} extension list"),
     ]

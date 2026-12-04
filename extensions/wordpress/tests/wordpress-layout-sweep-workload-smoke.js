@@ -298,7 +298,7 @@ assert.throws(() => mapLayoutSweepSummaryToFuzzFindings({ schema: 'wp-codebox/ot
 
 // ---------------------------------------------------------------------------
 // 4. Identity fingerprints stay stable across two runs. Regression compare
-// (new/resolved/unchanged) is `homeboy fuzz compare`'s job, not this
+// (new/resolved/unchanged) is `homeboy workload compare --kind fuzz`'s job, not this
 // module's; this only proves the identity handed to it is stable — the same
 // identity produces the same fingerprint even when the evidence around it
 // (widthRange, worstMagnitude, count) differs between runs.
@@ -322,7 +322,7 @@ assert.equal(baselineCampaign.findings.length, 4);
 assert.equal(candidateCampaign.findings.length, 4);
 
 // Each mapped finding carries its stable identity in the field Homeboy fuzz
-// findings use for identity — `fingerprint` — so `homeboy fuzz compare` can
+// findings use for identity — `fingerprint` — so `homeboy workload compare --kind fuzz` can
 // match findings across runs by fingerprint alone.
 for (const finding of [...baselineCampaign.findings, ...candidateCampaign.findings]) {
 	assert.equal(typeof finding.fingerprint, 'string');

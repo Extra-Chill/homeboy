@@ -33,7 +33,7 @@ inputs:
     required: false
     default: 'release'
   setup-timeout-seconds:
-    description: 'Maximum wall-clock time for an action setup subprocess, including binary download, source build, and extension installation. Retains command output and exits with timeout evidence.'
+    description: 'Maximum wall-clock time for an action setup subprocess, including binary download, source build, extension installation, and extension setup. Retains command output and exits with timeout evidence.'
     required: false
     default: '900'
 
@@ -127,7 +127,7 @@ inputs:
 
   # ── Environment setup ──
   auto-setup:
-    description: 'Re-run extension setup and install component dependencies through `homeboy component setup` once PHP/Node are on PATH. Set false to handle setup yourself.'
+    description: 'Run `homeboy component setup` to install component dependencies after runtime provisioning. Set false to manage component dependencies yourself; extension setup still runs.'
     required: false
     default: 'true'
   php-version:
@@ -372,6 +372,7 @@ runs:
           extension-source=${{ inputs.extension-source }}
           extension-ref=${{ inputs.extension-ref }}
           component-dir=${{ steps.read-config.outputs.component-dir }}
+          config-dir=${{ inputs.config-dir }}
           php-version=${{ inputs.php-version }}
           node-version=${{ inputs.node-version }}
           auto-setup=${{ inputs.auto-setup }}
@@ -443,10 +444,10 @@ runs:
         HOMEBOY_VERSION: ${{ inputs.version }}
       run: HOMEBOY_ACTION_SETUP_TIMEOUT_SECONDS="${{ inputs.setup-timeout-seconds }}" bash ${{ github.action_path }}/scripts/core/run-setup-with-timeout.sh 'resolve Homeboy release version' -- bash ${{ github.action_path }}/scripts/setup/resolve-homeboy-version.sh
 
-    - name: Cache Homeboy
+    - name: Restore Homeboy cache
       id: cache-homeboy
       if: steps.provisioning.outputs.reuse != 'true' && inputs.binary-path == '' && (inputs.source == '' || steps.source-build.outputs.built != 'true')
-      uses: actions/cache@v5
+      uses: actions/cache/restore@v5
       with:
         # With config-dir, HOMEBOY_CONFIG_ROOT moves the extension store to
         # <config-root>/extensions, so cache that too (homeboy#18462). The key
@@ -455,7 +456,7 @@ runs:
           /usr/local/bin/homeboy
           ~/.config/homeboy/extensions/
           ${{ steps.read-config.outputs.homeboy-config-root != '' && format('{0}/extensions/', steps.read-config.outputs.homeboy-config-root) || '' }}
-        key: homeboy-${{ steps.resolve-version.outputs.resolved-version }}-${{ steps.read-config.outputs.portable-extension }}-${{ runner.os }}-${{ runner.arch }}${{ steps.read-config.outputs.homeboy-config-root != '' && '-config-root' || '' }}
+        key: homeboy-provisioned-v2-${{ steps.resolve-version.outputs.resolved-version }}-${{ steps.read-config.outputs.portable-extension }}-${{ runner.os }}-${{ runner.arch }}${{ steps.read-config.outputs.homeboy-config-root != '' && '-config-root' || '' }}-${{ steps.provisioning.outputs.key }}
 
     - name: Install Homeboy
       if: steps.provisioning.outputs.reuse != 'true' && inputs.binary-path == '' && (inputs.source == '' || steps.source-build.outputs.built != 'true') && steps.cache-homeboy.outputs.cache-hit != 'true'
@@ -584,6 +585,16 @@ runs:
         COMPONENT_DIR: ${{ steps.read-config.outputs.component-dir }}
       run: HOMEBOY_ACTION_SETUP_TIMEOUT_SECONDS="${{ inputs.setup-timeout-seconds }}" bash ${{ github.action_path }}/scripts/core/run-setup-with-timeout.sh 'enable declared package manager' -- bash ${{ github.action_path }}/scripts/setup/enable-package-manager.sh
 
+    - name: Set up extension
+      if: steps.provisioning.outputs.reuse != 'true' && inputs.prepare-only != 'true' && steps.read-config.outputs.portable-extension != ''
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        EXTENSION_ID: ${{ steps.read-config.outputs.portable-extension }}
+        EXTENSION_INPUT: ${{ inputs.extension }}
+        COMPONENT_DIR: ${{ steps.read-config.outputs.component-dir }}
+      run: HOMEBOY_ACTION_SETUP_TIMEOUT_SECONDS="${{ inputs.setup-timeout-seconds }}" bash ${{ github.action_path }}/scripts/core/run-setup-with-timeout.sh 'set up Homeboy extension' -- bash ${{ github.action_path }}/scripts/setup/setup-extension.sh
+
     # The Rust extension can select `cargo nextest` as its test runner
     # (`rust_test_runner`), which gives process-per-test isolation instead of
     # Cargo's shared-process threading. When nextest is absent the extension
@@ -619,6 +630,18 @@ runs:
         PORTABLE_NODE_OUTPUT: ${{ steps.detect-env.outputs.portable-node }}
         INSTALLED_EXTENSION: ${{ inputs.prepare-only != 'true' && steps.read-config.outputs.portable-extension || '' }}
       run: bash ${{ github.action_path }}/scripts/setup/provisioning-reuse.sh record
+
+    # Save the provisioned tree before commands can replace it (for example,
+    # an exact-ref deploy converges extensions to the running CLI release).
+    - name: Save Homeboy cache
+      if: steps.cache-homeboy.outcome == 'success' && steps.cache-homeboy.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v5
+      with:
+        path: |
+          /usr/local/bin/homeboy
+          ~/.config/homeboy/extensions/
+          ${{ steps.read-config.outputs.homeboy-config-root != '' && format('{0}/extensions/', steps.read-config.outputs.homeboy-config-root) || '' }}
+        key: ${{ steps.cache-homeboy.outputs.cache-primary-key }}
 
     - name: Finish dependency/build setup timing
       if: always()
@@ -915,6 +938,7 @@ runs:
       shell: bash
       env:
         OPERATIONS_COMMANDS: ${{ steps.resolve-commands.outputs.operations-commands }}
+        HOMEBOY_DEPLOY_PROVISIONED_EXTENSION_REF: ${{ inputs.prepare-only != 'true' && steps.read-config.outputs.portable-extension != '' && inputs.extension-ref || '' }}
         EXTRA_ARGS: ${{ inputs.args }}
         RUN_GROUP_PREFIX: homeboy
         OPERATIONS_OUTPUT_STEM: ${{ steps.artifact-names.outputs.operations-stem }}

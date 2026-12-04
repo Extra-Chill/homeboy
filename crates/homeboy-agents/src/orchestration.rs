@@ -2008,6 +2008,7 @@ impl OrchestrationService<LifecycleStoreLookup> {
                 &self.lookup.store,
                 requested_id.as_str(),
                 &record,
+                &request.actor,
                 request
                     .parameters
                     .data
@@ -2086,6 +2087,41 @@ impl OrchestrationService<LifecycleStoreLookup> {
                         Ok((report, code)) => (if code == 0 { ControlPlaneActionOutcome::Succeeded } else { ControlPlaneActionOutcome::Failed }, project_in_store(&self.lookup.store, &current)?, ControlPlaneActionPayload { schema: homeboy_control_plane_contract::CONTROL_PLANE_RECOVER_RESULT_SCHEMA.into(), data: serde_json::json!({"report": report, "exit_code": code}) }, None),
                         Err(error) => (ControlPlaneActionOutcome::Failed, project_in_store(&self.lookup.store, &current)?, ControlPlaneActionPayload::empty(), Some(error.attributed_message())),
                     }
+                }
+                ControlPlaneAction::Cancel
+                    if record
+                        .cook_continuation_work()
+                        .is_some_and(|work| work.live_claim()) =>
+                {
+                    crate::agent_task_lifecycle::request_cook_continuation_cancel(
+                        &self.lookup.store,
+                        &resolved,
+                    )
+                    .map_err(map_lifecycle_error)?;
+                    let current = self
+                        .lookup
+                        .store
+                        .read_record(&resolved)
+                        .map_err(map_lifecycle_error)?;
+                    let mut result = cancel_result_for_record(&current, Duration::ZERO, 0, None);
+                    result.terminal = !current
+                        .cook_continuation_work()
+                        .is_some_and(|work| work.live_claim());
+                    result.disposition = if result.terminal {
+                        ControlPlaneCancelDisposition::Cancelled
+                    } else {
+                        ControlPlaneCancelDisposition::Requested
+                    };
+                    (
+                        ControlPlaneActionOutcome::Succeeded,
+                        project_in_store(&self.lookup.store, &current)?,
+                        mission_cancel_result_payload(
+                            &self.lookup.store,
+                            requested_id.as_str(),
+                            result,
+                        ),
+                        Some("Cook continuation cancellation requested".into()),
+                    )
                 }
                 ControlPlaneAction::Cancel if record.state().is_terminal() => {
                     let retired = record.state() == RunExecutionState::CandidateRecoverable;
@@ -2668,10 +2704,17 @@ fn prepare_targeted_cancellation(
     store: &crate::agent_task_lifecycle::AgentTaskLifecycleStore,
     requested_id: &str,
     record: &AgentTaskRunRecord,
+    actor: &str,
     reason: Option<&str>,
 ) -> homeboy_core::error::Result<()> {
-    crate::agent_task_lifecycle::fence_cook_mission_in_store(store, requested_id, reason)?;
+    crate::agent_task_lifecycle::fence_cook_mission_as_in_store(
+        store,
+        requested_id,
+        actor,
+        reason,
+    )?;
     if requested_id == record.run_id
+        && !crate::agent_task_lifecycle::request_cook_continuation_cancel(store, &record.run_id)?
         && store.read_record(&record.run_id)?.state()
             == homeboy_lifecycle_contract::RunExecutionState::CandidateRecoverable
     {
@@ -4236,7 +4279,7 @@ fn project_summary_fields(
         let owner_pid = crate::agent_task_service::live_cook_continuation(record)
             .and_then(crate::agent_task_lifecycle::CookContinuationWork::owner_pid);
         resource.state = ControlPlaneState::Running;
-        resource.phase = Some("publishing".to_string());
+        resource.phase = Some("continuing".to_string());
         // The continuation's own recorded phase, e.g. `gating: gate 2/3
         // npm test, base replay (4.2m)`, instead of a bare `publishing`
         // (#19676).
@@ -4265,7 +4308,9 @@ fn project_summary_fields(
         && crate::agent_task_lifecycle::CookRunState::of(record)
             .with_cook_index_fence(true)
             .allows(ControlPlaneAction::Recover);
-    if let Some(fence) = fence.filter(|_| !preserved_candidate) {
+    if let Some(fence) = fence.filter(|_| {
+        !preserved_candidate && crate::agent_task_service::live_cook_continuation(record).is_none()
+    }) {
         // The classifier's `fenced` fact; the public projection keeps its
         // historical `cancelled` label for a fenced mission.
         resource.state = ControlPlaneState::Cancelled;
@@ -9059,10 +9104,12 @@ mod tests {
     /// Cancelling the Cook itself must close the mission (#15695).
     #[test]
     fn cancel_scope_distinguishes_cook_from_candidate_attempt() {
-        for (case, target_attempt, verifying) in [
-            ("alias", false, false),
-            ("attempt", true, false),
-            ("live-verification", false, true),
+        for (case, target_attempt, verifying, continuing) in [
+            ("alias", false, false, false),
+            ("attempt", true, false, false),
+            ("live-verification", false, true, false),
+            ("live-continuation-alias", false, false, true),
+            ("live-continuation-attempt", true, false, true),
         ] {
             with_isolated_home(|_| {
                 let store = AgentTaskLifecycleStore::from_environment().expect("store");
@@ -9078,6 +9125,11 @@ mod tests {
                     .mutate_record(&attempt_id, |record| {
                         record.set_state_for_test(RunExecutionState::CandidateRecoverable);
                         record.metadata["cook_id"] = json!(cook_id);
+                        if continuing {
+                            record.set_cook_continuation_for_test(Some(
+                                crate::agent_task_lifecycle::CookContinuation::claimed_by_this_process_for_test(&cook_id),
+                            ));
+                        }
                         if verifying {
                             crate::agent_task_service::set_cook_delivery_artifact_for_test(
                                 &mut record.metadata,
@@ -9135,6 +9187,14 @@ mod tests {
                 // Cancellation now closes the candidate rather than merely
                 // acknowledging its old terminal latch, even with a live driver.
                 assert_eq!(cancelled.outcome, ControlPlaneActionOutcome::Succeeded);
+                if continuing {
+                    assert_eq!(cancelled.result.data["disposition"], "requested");
+                    assert_eq!(cancelled.result.data["terminal"], false);
+                    let record = store.read_record(&attempt_id).unwrap();
+                    assert!(record.cook_continuation_work().unwrap().cancel_requested());
+                    assert_eq!(record.state(), RunExecutionState::CandidateRecoverable);
+                    return;
+                }
                 assert_eq!(cancelled.result.data["disposition"], "cancelled");
                 assert_eq!(cancelled.result.data["terminal"], true);
                 if target_attempt {
@@ -10689,7 +10749,7 @@ mod tests {
                 });
                 store
                     .start_run_with_id_in_mission(
-                        homeboy_core::observation::NewRunRecord::builder(kind)
+                        homeboy_core::observation::NewRunRecordBuilder::new(kind)
                             .metadata(metadata.clone())
                             .build(),
                         run_id.to_string(),

@@ -23,7 +23,7 @@ Options:
   - Determined from the first version target for each component.
 - `--behind-upstream`: deploy only components whose local checkout is behind upstream. Conflicts with `--outdated`.
 - `--check`: check component status without building or deploying. A valid deploy receipt matching the installed remote version is checked first, without downloading a release asset; otherwise the release-asset comparison remains the fallback.
-- Exact-ref deploys install each component's declared extensions at the running Homeboy release before dependency hydration/build, refreshing older installed release pins. Components and project attachments remain the source of monorepo layout knowledge.
+- Exact-ref deploys converge each component's declared extensions to the running Homeboy release before dependency hydration and build. When the Homeboy Action supplies `HOMEBOY_DEPLOY_PROVISIONED_EXTENSION_REF`, already installed extensions with that recorded pin are kept. Missing extensions still come from the running Homeboy release.
 - `--verify`: after deployment, receipt-check exactly the components successfully deployed by this invocation. It does not audit unchanged components. Use `--check` separately for a full project audit.
   - Shows all components for the project with version comparison status.
   - Combines with `--outdated` or component IDs to filter results.
@@ -485,3 +485,37 @@ This runs once, after the last component in the deploy, only when at least one c
 ## Release Sets
 
 `homeboy deploy --project <project> --release-set <path> --dry-run` validates a caller-supplied `homeboy/release-set/v1` manifest before deployment planning. The proof checks registered component membership, clean Git sources, and the same exact-ref resolver used by deploy. Red preflight performs no release or deploy action. See `docs/reference/release-set-manifest.md` for the generic contract and sample.
+
+## Recover ambiguous provider effects
+
+Terminalize one ambiguous effect without invoking its provider again.
+
+A provider effect becomes ambiguous when Homeboy cannot tell whether the
+provider applied it — for example, when the process that requested it stopped
+before recording the outcome. Retrying the provider could apply the effect a
+second time. `reconcile` resolves the ambiguity from evidence instead: given
+authoritative proof of what the provider actually did, it records that result
+as the effect's terminal state, and never calls the provider again.
+
+```sh
+homeboy deploy recover-effects \
+  --effect-id <EFFECT_ID> \
+  --request-digest <REQUEST_DIGEST> \
+  --recovery-fence <RECOVERY_FENCE> \
+  --terminal-result '{"exit_code":0,"evidence":{}}' \
+  --authoritative-evidence '<JSON>' \
+  --apply
+```
+
+Arguments:
+
+- `--effect-id` — canonical control-plane effect ID
+- `--request-digest` — immutable digest from the original provider-effect
+  request; binds the reconciliation to the exact request that became ambiguous
+- `--recovery-fence` — recovery lease fence observed with the ambiguous
+  effect; a reconciliation under a stale fence is rejected
+- `--terminal-result` — terminal provider result JSON
+- `--authoritative-evidence` — provider evidence JSON proving that result
+
+Without `--apply` the command reports the plan only and never mutates;
+`--dry-run` requests that default explicitly.

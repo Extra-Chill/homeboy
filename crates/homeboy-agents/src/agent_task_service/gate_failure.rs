@@ -9,8 +9,20 @@ use serde_json::{json, Value};
 /// stopped without a verdict under that fence was cancelled, not starved of
 /// its environment.
 pub fn gate_failure_projection(promotion: &Value, cancellation: Option<&Value>) -> Option<Value> {
+    let (index, gate) = first_rejecting_gate(promotion)?;
+    Some(project_gate(
+        promotion,
+        index,
+        gate,
+        cancellation,
+        GATE_FAILURE_OUTPUT_TAIL_LINES,
+    ))
+}
+
+/// The retained gate selected by the failure projection.
+pub fn first_rejecting_gate(promotion: &Value) -> Option<(usize, &Value)> {
     let gates = promotion.get("deterministic_gates")?.as_array()?;
-    let (index, gate) = gates
+    gates
         .iter()
         .enumerate()
         .find(|(_, gate)| is_baseline_red(gate))
@@ -21,14 +33,7 @@ pub fn gate_failure_projection(promotion: &Value, cancellation: Option<&Value>) 
                     Some("failed" | "failure" | "unavailable" | "deferred")
                 )
             })
-        })?;
-    Some(project_gate(
-        promotion,
-        index,
-        gate,
-        cancellation,
-        GATE_FAILURE_OUTPUT_TAIL_LINES,
-    ))
+        })
 }
 
 /// Output lines the rejecting gate's projection retains.
@@ -72,15 +77,18 @@ pub fn gate_failure_summaries(promotion: &Value) -> Vec<Value> {
                     .saturating_sub(GATE_FAILURE_SUMMARY_TAIL_CHARS);
                 tail.chars().skip(skip).collect::<String>()
             });
-            json!({
+            let mut output = json!({
                 "gate": failure["gate"],
                 "reason": failure["reason"],
                 "command": failure["command"],
-                "exit_code": failure["exit_code"],
                 "message": failure["message"],
                 "output_tail": tail,
                 "artifact": failure["artifact"],
-            })
+            });
+            if let Some(code) = failure.get("exit_code") {
+                output["exit_code"] = code.clone();
+            }
+            output
         })
         .collect()
 }
@@ -246,12 +254,11 @@ fn project_gate(
     let test_counts = revealed
         .then(|| nested.as_ref().and_then(|nested| nested.counts.clone()))
         .flatten();
-    json!({
+    let mut failure = json!({
         "gate": gate_name,
         "command": command,
         "failed_tests": failed_tests,
         "test_counts": test_counts,
-        "exit_code": if baseline_red { gate.pointer("/baseline_comparison/exit_code") } else { gate.get("exit_code").or_else(|| gate.pointer("/lab_receipt/exit_code")).or_else(|| gate.pointer("/failure_evidence/exit_code")) },
         "error_code": transport.and_then(|cause| cause["code"].as_str()),
         "message": message,
         "cancellation": cancelled,
@@ -264,7 +271,25 @@ fn project_gate(
         } else {
             gate.pointer("/lab_receipt/artifact_ref").or_else(|| gate.get("artifact_ref"))
         },
-    })
+    });
+    let exit_code = if baseline_red {
+        gate.pointer("/baseline_comparison/exit_code")
+            .and_then(Value::as_i64)
+    } else if !unavailable && gate.pointer("/lab_receipt/executed") != Some(&Value::Bool(false)) {
+        [
+            "/exit_code",
+            "/lab_receipt/exit_code",
+            "/failure_evidence/exit_code",
+        ]
+        .iter()
+        .find_map(|path| gate.pointer(path).and_then(Value::as_i64))
+    } else {
+        None
+    };
+    if let Some(code) = exit_code {
+        failure["exit_code"] = json!(code);
+    }
+    failure
 }
 
 /// Maximum failing test ids surfaced on the failure projection.
@@ -456,6 +481,7 @@ mod tests {
             .unwrap()
             .contains("not_connected"));
         assert_eq!(failure["reason"], "gate_environment_unavailable");
+        assert!(failure.get("exit_code").is_none());
     }
 
     /// Raw output that is not a parseable envelope still loses escaped and

@@ -8,7 +8,7 @@ use homeboy::core::engine::baseline::BaselineFlags;
 use homeboy::core::engine::execution_context::{self, ResolveOptions};
 use homeboy::core::engine::invocation::InvocationRequirements;
 use homeboy::core::engine::run_dir::RunDir;
-use homeboy::core::observation::{ActiveObservation, NewRunRecord};
+use homeboy::core::observation::ActiveObservation;
 use homeboy::rig::{self, RigSpec};
 use homeboy_core::extension::trace as extension_trace;
 use homeboy_core::extension::trace::{
@@ -683,7 +683,7 @@ fn execute_trace_run_impl(args: TraceArgs) -> homeboy::core::Result<TraceRunExec
         .clone()
         .unwrap_or_else(|| ctx.component.local_path.clone());
     let observation = ActiveObservation::start_best_effort({
-        let mut builder = NewRunRecord::builder("trace")
+        let mut builder = homeboy::core::observation::NewRunRecordBuilder::new("trace")
             .component_id(ctx.component_id.clone())
             .command(std::env::args().collect::<Vec<_>>().join(" "))
             .current_homeboy_version()
@@ -1047,7 +1047,7 @@ fn resolve_trace_profile_args(args: &mut TraceArgs) -> homeboy::core::Result<()>
     }
     if args.comp.component.is_none() {
         if let Some(rig_id) = args.rig.as_deref() {
-            let rig_spec = rig::load(&trace_config_root()?, rig_id)?;
+            let rig_spec = rig::load(&homeboy::core::paths::homeboy()?, rig_id)?;
             if let Some(component) = rig_spec.trace.default_component.as_deref() {
                 if !rig_spec.components.contains_key(component) {
                     return Err(homeboy::core::Error::validation_invalid_argument(
@@ -1160,7 +1160,7 @@ fn resolve_trace_profile(
     rig_id: Option<&str>,
 ) -> homeboy::core::Result<ResolvedTraceProfile> {
     if let Some(rig_id) = rig_id {
-        let rig_spec = rig::load(&trace_config_root()?, rig_id)?;
+        let rig_spec = rig::load(&homeboy::core::paths::homeboy()?, rig_id)?;
         let profile = rig_spec.trace_profiles.get(profile_id).ok_or_else(|| {
             let available = rig_spec.trace_profiles.keys().cloned().collect::<Vec<_>>();
             homeboy::core::Error::validation_invalid_argument(
@@ -1178,7 +1178,7 @@ fn resolve_trace_profile(
         });
     }
 
-    let matches = rig::list(&trace_config_root()?)?
+    let matches = rig::list(&homeboy::core::paths::homeboy()?)?
         .into_iter()
         .filter_map(|rig_spec| {
             rig_spec
@@ -1251,8 +1251,8 @@ fn attach_profile_output(
 
 fn run_list_profiles(rig_id: Option<&str>) -> homeboy::core::Result<TraceCommandOutput> {
     let rigs = match rig_id {
-        Some(rig_id) => vec![rig::load(&trace_config_root()?, rig_id)?],
-        None => rig::list(&trace_config_root()?)?,
+        Some(rig_id) => vec![rig::load(&homeboy::core::paths::homeboy()?, rig_id)?],
+        None => rig::list(&homeboy::core::paths::homeboy()?)?,
     };
     let mut profiles = Vec::new();
     for rig_spec in rigs {
@@ -1276,22 +1276,11 @@ fn run_list_profiles(rig_id: Option<&str>) -> homeboy::core::Result<TraceCommand
     }))
 }
 
-/// Config root for rig-registry reads on the trace command surface.
-///
-/// Same situation as `bench_config_root`: the trace surface threads `TraceArgs`
-/// through profile resolution and rig-context loading, and none of those
-/// helpers has another reason to hold a path. Named here so the resolution is
-/// greppable rather than hidden inside `rig::load`. Delete when the trace
-/// surface gains a carrier (#7505).
-fn trace_config_root() -> homeboy::core::Result<PathBuf> {
-    homeboy::core::paths::homeboy()
-}
-
 fn load_rig_context(rig_id: Option<&str>) -> homeboy::core::Result<Option<TraceRigContext>> {
     let Some(rig_id) = rig_id else {
         return Ok(None);
     };
-    let registry_root = trace_config_root()?;
+    let registry_root = homeboy::core::paths::homeboy()?;
     let spec = rig::load(&registry_root, rig_id)?;
     let package_root = rig::read_source_metadata_in_root(&registry_root, &spec.id)
         .map(|metadata| PathBuf::from(metadata.package_path));

@@ -49,7 +49,7 @@ fn workflow_job_stall_watchdog_reports_and_only_settles_proven_runs() {
                 }]
             })).unwrap();
             manifest.id = "offline-test".into();
-            crate::extension::catalog::save_manifest(&manifest).unwrap();
+            crate::config::save(&manifest).unwrap();
             let store = JobStore::open_without_reconciliation(
                 &home.path().join(crate::paths::OBSERVATION_DB_FILENAME),
             )
@@ -694,7 +694,9 @@ fn stale_daemon_hands_a_running_workflow_step_to_its_replacement() {
         };
         let store = JobStore::open_without_reconciliation(paths::observation_db().unwrap())
             .unwrap()
-            .with_daemon_scope(daemon_scope_for_state_path(&state_path().unwrap()));
+            .with_daemon_scope(daemon_scope_for_state_path(
+                &crate::paths::daemon_state_file().unwrap(),
+            ));
         let started = home.path().join("started");
         let release = home.path().join("release");
         let next = home.path().join("next");
@@ -726,12 +728,16 @@ fn stale_daemon_hands_a_running_workflow_step_to_its_replacement() {
             )
         });
         wait(&|| started.exists());
-        let lease: DaemonState =
-            serde_json::from_slice(&std::fs::read(state_path().unwrap()).unwrap()).unwrap();
+        let lease: DaemonState = serde_json::from_slice(
+            &std::fs::read(crate::paths::daemon_state_file().unwrap()).unwrap(),
+        )
+        .unwrap();
         let snapshot = || {
             JobStore::open_without_reconciliation(paths::observation_db().unwrap())
                 .unwrap()
-                .with_daemon_scope(daemon_scope_for_state_path(&state_path().unwrap()))
+                .with_daemon_scope(daemon_scope_for_state_path(
+                    &crate::paths::daemon_state_file().unwrap(),
+                ))
                 .with_daemon_lease(lease.lease_id.clone())
         };
         let store = snapshot();
@@ -741,7 +747,11 @@ fn stale_daemon_hands_a_running_workflow_step_to_its_replacement() {
         // (#17870), and nothing waits for it before new work is admitted.
         let mut stale = lease.clone();
         stale.build_identity.version = "0.0.0".to_string();
-        std::fs::write(state_path().unwrap(), serde_json::to_vec(&stale).unwrap()).unwrap();
+        std::fs::write(
+            crate::paths::daemon_state_file().unwrap(),
+            serde_json::to_vec(&stale).unwrap(),
+        )
+        .unwrap();
         let child = store
             .controller_job_for_key(&format!("{}/a/1/1", request.instance))
             .unwrap();
@@ -889,7 +899,7 @@ fn a_workflow_row_outlives_its_creating_daemon_while_its_job_is_active() {
         let observations = crate::observation::ObservationStore::open_initialized().unwrap();
         observations
             .start_run_with_id(
-                crate::observation::NewRunRecord::builder("workflow").build(),
+                crate::observation::NewRunRecordBuilder::new("workflow").build(),
                 request.instance.clone(),
             )
             .unwrap();

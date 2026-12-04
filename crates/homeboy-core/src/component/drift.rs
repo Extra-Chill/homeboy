@@ -33,8 +33,8 @@
 //! [Extra-Chill/homeboy-action]: https://github.com/Extra-Chill/homeboy-action
 
 use crate::component::Component;
+use crate::paths::{normalize_repo_path, RepoPathPolicy};
 use std::collections::BTreeSet;
-use std::path::Path;
 
 /// Resolve the merge-aftermath drift file list for a component.
 ///
@@ -51,7 +51,7 @@ pub fn drift_file_paths(component: &Component) -> Vec<String> {
     extras.extend(extension_declared_lockfile_paths(component));
 
     for path in &component.extra_drift_files {
-        if let Some(normalized) = normalize_relative_drift_path(path) {
+        if let Some(normalized) = normalize_repo_path(path, RepoPathPolicy::Strict) {
             extras.insert(normalized);
         }
     }
@@ -84,30 +84,8 @@ pub fn extension_declared_lockfile_paths(component: &Component) -> Vec<String> {
 fn normalize_extension_lockfile_paths(paths: &[String]) -> BTreeSet<String> {
     paths
         .iter()
-        .filter_map(|path| normalize_relative_drift_path(path))
+        .filter_map(|path| normalize_repo_path(path, RepoPathPolicy::Strict))
         .collect()
-}
-
-/// Normalize a drift path into a repo-root-relative POSIX-style string.
-///
-/// Returns `None` for absolute paths or paths containing `..`/prefix
-/// components. Empty paths are also rejected.
-fn normalize_relative_drift_path(path: &str) -> Option<String> {
-    let path = Path::new(path);
-    if path.is_absolute() {
-        return None;
-    }
-
-    let mut parts = Vec::new();
-    for component in path.components() {
-        match component {
-            std::path::Component::Normal(part) => parts.push(part.to_string_lossy().to_string()),
-            std::path::Component::CurDir => {}
-            _ => return None,
-        }
-    }
-
-    (!parts.is_empty()).then(|| parts.join("/"))
 }
 
 #[cfg(test)]

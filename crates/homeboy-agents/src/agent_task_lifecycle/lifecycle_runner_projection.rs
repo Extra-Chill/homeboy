@@ -211,27 +211,6 @@ pub fn relay_runner_progress(
     reconcile_runner_job_snapshot_in_store(&store, &mut record, snapshot)
 }
 
-pub(crate) fn reconcile_runner_job_snapshot(
-    record: &mut AgentTaskRunRecord,
-    snapshot: &homeboy_core::api_jobs::RunnerJobLogSnapshot,
-) -> Result<()> {
-    reconcile_runner_job_snapshot_in_store(
-        &AgentTaskLifecycleStore::from_environment()?,
-        record,
-        snapshot,
-    )
-}
-
-/// The store-rooted counterpart of [`reconcile_runner_job_snapshot`].
-///
-/// This is the read-back half of the Lab handoff and it writes: the binding,
-/// the live-progress record, the aggregate idempotence read, the terminal
-/// aggregate-and-record commit, and the artifact projection underneath it. The
-/// idempotence read is the reason none of it may be left ambient — it decides
-/// whether an authoritative terminal result is projected at all. Comparing
-/// against another home's aggregate would either re-project a result that is
-/// already durable here or, worse, skip projecting one because a *different*
-/// installation happened to hold a matching aggregate (#7505).
 /// Runner timing is evidence about the job; a store or decode failure is logged
 /// and never blocks lifecycle reconciliation. Replays are idempotent by event.
 fn import_runner_phase_spans(
@@ -302,8 +281,12 @@ pub(crate) fn reconcile_runner_job_snapshot_in_store(
     if record.state().is_terminal() {
         validate_runner_job_snapshot(record, snapshot)?;
         import_runner_phase_spans(lifecycle_store, record, snapshot);
-        if project_lab_host_telemetry(record, snapshot) {
-            lifecycle_store.commit_record(record)?;
+        if let Some(committed) = lifecycle_store.mutate_record(&record.run_id, |stored| {
+            stored.state().is_terminal()
+                && stored.lab_handoff() == record.lab_handoff()
+                && project_lab_host_telemetry(stored, snapshot)
+        })? {
+            *record = committed;
         }
         // A transport-only terminal result can arrive before the daemon has
         // published the inner agent-task aggregate. Adopt that later evidence
@@ -380,87 +363,87 @@ pub(crate) fn reconcile_runner_job_snapshot_in_store(
         };
         return Ok(());
     }
-    match snapshot.job.status {
-        homeboy_core::api_jobs::JobStatus::Queued | homeboy_core::api_jobs::JobStatus::Running => {
-            reconciled.updated_at = Some(now_timestamp());
-            let last_seen_at = reconciled.updated_at.clone();
-            let metadata = reconciled.ensure_metadata_object();
-            metadata.insert("runner_job_status".to_string(), json!(snapshot.job.status));
-            metadata.insert("runner_job_last_seen_at".to_string(), json!(last_seen_at));
-            metadata.insert("runner_job_events".to_string(), json!(snapshot.events));
-            let queued = snapshot.job.status == homeboy_core::api_jobs::JobStatus::Queued;
-            metadata.insert(
-                "phase".to_string(),
-                json!(if queued {
-                    "waiting_for_capacity"
-                } else {
-                    "executing"
-                }),
-            );
-            metadata.insert(
-                "phase_activity".to_string(),
-                json!(if queued {
-                    "runner owns this FIFO queue entry; awaiting a capacity lease"
-                } else {
-                    "provider/executor process is active"
-                }),
-            );
-            if let Some(phase) = snapshot.events.iter().rev().find_map(|event| {
-                (event.kind == homeboy_core::api_jobs::JobEventKind::Progress)
-                    .then(|| event.data.as_ref()?.get("phase")?.as_str())
-                    .flatten()
-            }) {
-                metadata.insert("phase".to_string(), json!(phase));
-                metadata.insert("phase_activity".to_string(), json!(phase));
+    let annotate = |reconciled: &mut AgentTaskRunRecord| {
+        project_lab_host_telemetry(reconciled, snapshot);
+        reconciled.record_runner_reachable();
+        match snapshot.job.status {
+            homeboy_core::api_jobs::JobStatus::Queued
+            | homeboy_core::api_jobs::JobStatus::Running => {
+                reconciled.updated_at = Some(now_timestamp());
+                let last_seen_at = reconciled.updated_at.clone();
+                let metadata = reconciled.ensure_metadata_object();
+                metadata.insert("runner_job_status".to_string(), json!(snapshot.job.status));
+                metadata.insert("runner_job_last_seen_at".to_string(), json!(last_seen_at));
+                metadata.insert("runner_job_events".to_string(), json!(snapshot.events));
+                let queued = snapshot.job.status == homeboy_core::api_jobs::JobStatus::Queued;
+                metadata.insert(
+                    "phase".to_string(),
+                    json!(if queued {
+                        "waiting_for_capacity"
+                    } else {
+                        "executing"
+                    }),
+                );
+                metadata.insert(
+                    "phase_activity".to_string(),
+                    json!(if queued {
+                        "runner owns this FIFO queue entry; awaiting a capacity lease"
+                    } else {
+                        "provider/executor process is active"
+                    }),
+                );
+                if let Some(phase) = snapshot.events.iter().rev().find_map(|event| {
+                    (event.kind == homeboy_core::api_jobs::JobEventKind::Progress)
+                        .then(|| event.data.as_ref()?.get("phase")?.as_str())
+                        .flatten()
+                }) {
+                    metadata.insert("phase".to_string(), json!(phase));
+                    metadata.insert("phase_activity".to_string(), json!(phase));
+                }
+                metadata.insert(
+                    "provider_state".to_string(),
+                    json!(if queued { "queued" } else { "active" }),
+                );
+                metadata.insert(
+                    "runner_queue".to_string(),
+                    json!({
+                        "owner_runner_id": snapshot.job.target_runner_id,
+                        "ordering": "fifo",
+                        "dispatch_eligibility": "runner_capacity_lease",
+                        "state": if queued { "waiting_for_capacity" } else { "claimed" },
+                    }),
+                );
+                if let Some(provider) = metadata
+                    .get("provider_rotation")
+                    .and_then(|rotation| rotation.get("entries"))
+                    .and_then(Value::as_array)
+                    .and_then(|entries| entries.first())
+                {
+                    metadata.insert("active_provider".to_string(), provider.clone());
+                }
+                merge_live_provider_handles(reconciled, &snapshot.events);
             }
-            metadata.insert(
-                "provider_state".to_string(),
-                json!(if queued { "queued" } else { "active" }),
-            );
-            metadata.insert(
-                "runner_queue".to_string(),
-                json!({
-                    "owner_runner_id": snapshot.job.target_runner_id,
-                    "ordering": "fifo",
-                    "dispatch_eligibility": "runner_capacity_lease",
-                    "state": if queued { "waiting_for_capacity" } else { "claimed" },
-                }),
-            );
-            if let Some(provider) = metadata
-                .get("provider_rotation")
-                .and_then(|rotation| rotation.get("entries"))
-                .and_then(Value::as_array)
-                .and_then(|entries| entries.first())
-            {
-                metadata.insert("active_provider".to_string(), provider.clone());
+            homeboy_core::api_jobs::JobStatus::Succeeded
+            | homeboy_core::api_jobs::JobStatus::Failed
+            | homeboy_core::api_jobs::JobStatus::Cancelled => {
+                record_pending_runner_synchronization(reconciled, snapshot);
             }
-            merge_live_provider_handles(&mut reconciled, &snapshot.events);
-            commit_projected_runner_snapshot(lifecycle_store, &mut reconciled, started)?;
         }
-        homeboy_core::api_jobs::JobStatus::Succeeded
-        | homeboy_core::api_jobs::JobStatus::Failed
-        | homeboy_core::api_jobs::JobStatus::Cancelled => {
-            record_pending_runner_synchronization(&mut reconciled, snapshot);
-            commit_projected_runner_snapshot(lifecycle_store, &mut reconciled, started)?;
-        }
-    }
-    *record = reconciled;
-    Ok(())
-}
-
-/// Commit a live runner snapshot projected onto the caller's record, at the
-/// revision that record was read at (#15718). A run still queued in the store
-/// is started by the projection, which is a typed transition.
-fn commit_projected_runner_snapshot(
-    lifecycle_store: &AgentTaskLifecycleStore,
-    reconciled: &mut AgentTaskRunRecord,
-    started: bool,
-) -> Result<()> {
+    };
     if started {
-        lifecycle_store.advance_record(reconciled, AgentTaskAdvance::Start, |_, _| Ok(()))
-    } else {
-        lifecycle_store.commit_record(reconciled)
+        annotate(&mut reconciled);
+        lifecycle_store.advance_record(&mut reconciled, AgentTaskAdvance::Start, |_, _| Ok(()))?;
+        *record = reconciled;
+    } else if let Some(committed) = lifecycle_store.mutate_record(&record.run_id, |stored| {
+        if stored.state() != record.state() || stored.lab_handoff() != record.lab_handoff() {
+            return RecordMutation::Skip;
+        }
+        annotate(stored);
+        RecordMutation::RenewWorkspace
+    })? {
+        *record = committed;
     }
+    Ok(())
 }
 
 /// Project an authoritative terminal daemon snapshot into its persisted run.
@@ -538,8 +521,16 @@ pub fn project_terminal_runner_result_in_store(
     // the run is already bound.
     bind_pending_lab_handoff_snapshot_in_store(lifecycle_store, &mut record, snapshot)?;
     validate_runner_job_snapshot(&record, snapshot)?;
-    if project_lab_host_telemetry(&mut record, snapshot) && record.state().is_terminal() {
-        lifecycle_store.commit_record(&mut record)?;
+    if record.state().is_terminal() {
+        if let Some(committed) = lifecycle_store.mutate_record(&record.run_id, |stored| {
+            stored.state().is_terminal()
+                && stored.lab_handoff() == record.lab_handoff()
+                && project_lab_host_telemetry(stored, snapshot)
+        })? {
+            record = committed;
+        }
+    } else {
+        project_lab_host_telemetry(&mut record, snapshot);
     }
     if let Some(event) = terminal_runner_lifecycle_event(&record, snapshot)? {
         let aggregate = projected_runner_aggregate(&record, &event.aggregate);
@@ -771,22 +762,7 @@ fn project_terminal_runner_lifecycle_event_in_store(
     Ok(())
 }
 
-pub(crate) fn project_persisted_terminal_runner_events(
-    record: &mut AgentTaskRunRecord,
-) -> Result<bool> {
-    let lifecycle_store = AgentTaskLifecycleStore::from_environment()?;
-    project_persisted_terminal_runner_events_in_store(&lifecycle_store, record)
-}
-
-/// The store-rooted counterpart of [`project_persisted_terminal_runner_events`].
-///
-/// Every durable touch below follows the injected store: the aggregate
-/// idempotence read, the aggregate path stamped onto the record, the combined
-/// aggregate-and-record commit, and the terminal artifact projection. The last
-/// is why this cannot be left half-rooted — the projection registers
-/// controller-owned bytes under an artifact root that `PathRoots` carries
-/// separately from `data`, which is exactly the cross-home artifact write
-/// #12618 found (#7505).
+/// Replay terminal runner events in the same store as their aggregate and artifacts.
 pub(crate) fn project_persisted_terminal_runner_events_in_store(
     lifecycle_store: &AgentTaskLifecycleStore,
     record: &mut AgentTaskRunRecord,
@@ -925,7 +901,7 @@ fn project_terminal_runner_pre_provider_failure_in_store(
     error.details["pre_execution_phase"] = json!(RUNNER_PRE_PROVIDER_FAILURE_PHASE);
 
     let plan = lifecycle_store.read_controller_plan(&record.run_id)?;
-    let mut failed = crate::agent_task_lifecycle::record_pre_execution_failure_in_store(
+    let failed = crate::agent_task_lifecycle::record_pre_execution_failure_in_store(
         lifecycle_store,
         &record.run_id,
         &plan,
@@ -934,9 +910,15 @@ fn project_terminal_runner_pre_provider_failure_in_store(
     )?;
     let sequence = event.sequence;
     if !failed.state().is_terminal() {
-        annotate_runner_pre_provider_failure(&mut failed, events, sequence);
-        lifecycle_store.commit_record(&mut failed)?;
-        *record = failed;
+        if let Some(committed) = lifecycle_store.mutate_record(&failed.run_id, |stored| {
+            if stored.state().is_terminal() || stored.lab_handoff() != failed.lab_handoff() {
+                return RecordMutation::Skip;
+            }
+            annotate_runner_pre_provider_failure(stored, events, sequence);
+            RecordMutation::RenewWorkspace
+        })? {
+            *record = committed;
+        }
         return Ok(true);
     }
     // The failure itself is already committed. Re-project the runner evidence

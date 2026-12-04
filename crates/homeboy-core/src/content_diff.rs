@@ -249,7 +249,7 @@ fn scan_directory(
                 TreeEntry {
                     kind: TreeEntryKind::File,
                     mode: entry_mode(&metadata, options),
-                    value: digest(&path)?,
+                    value: content_hash::sha256_file(&path)?,
                     bytes: metadata.len(),
                 },
             );
@@ -296,10 +296,6 @@ pub fn excluded(path: &str, excludes: &[String]) -> bool {
 
 fn contained(root: &Path, relative: &str) -> crate::Result<PathBuf> {
     crate::resolve_contained_local_path(root, relative, "path")
-}
-
-fn digest(path: &Path) -> crate::Result<String> {
-    content_hash::sha256_file(path)
 }
 
 fn io_error(error: impl std::fmt::Display) -> crate::Error {

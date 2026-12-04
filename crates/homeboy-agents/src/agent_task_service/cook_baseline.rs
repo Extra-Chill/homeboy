@@ -774,26 +774,41 @@ impl Drop for InFlightBaseObservationDone {
 }
 
 /// A base gate observation running concurrently with the provider attempt
-/// (#19801). Dropping it waits for the observation to finish, so its result is
-/// recorded before the Cook that started it returns.
+/// (#19801). Dropping it hands the worker to
+/// [`join_deferred_base_observations`], so the Cook that started it can
+/// release its driver lease and hand the candidate to its gates first, while
+/// the process still records the base result before it exits.
 pub(crate) struct ConcurrentBaseObservation {
     handle: Option<std::thread::JoinHandle<()>>,
-}
-
-impl ConcurrentBaseObservation {
-    #[cfg(test)]
-    pub(crate) fn is_finished(&self) -> bool {
-        self.handle
-            .as_ref()
-            .is_none_or(std::thread::JoinHandle::is_finished)
-    }
 }
 
 impl Drop for ConcurrentBaseObservation {
     fn drop(&mut self) {
         if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
+            deferred_base_observations()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(handle);
         }
+    }
+}
+
+fn deferred_base_observations() -> &'static std::sync::Mutex<Vec<std::thread::JoinHandle<()>>> {
+    static DEFERRED: std::sync::OnceLock<std::sync::Mutex<Vec<std::thread::JoinHandle<()>>>> =
+        std::sync::OnceLock::new();
+    DEFERRED.get_or_init(Default::default)
+}
+
+/// Wait for every base observation a finished Cook left running in this
+/// process. Called once the Cook driver no longer holds the Cook.
+pub(crate) fn join_deferred_base_observations() {
+    let handles = std::mem::take(
+        &mut *deferred_base_observations()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+    );
+    for handle in handles {
+        let _ = handle.join();
     }
 }
 
@@ -1913,6 +1928,26 @@ fn parent_snapshot_from_transport(raw: &str) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
+    /// A finished Cook drops its base observation without waiting, so its
+    /// driver lease is free while a loaded runner is still gating the base;
+    /// the process joins the observation afterwards (#20030).
+    #[test]
+    fn dropping_a_base_observation_defers_its_join() {
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observed = finished.clone();
+        let observation = super::observe_base_gates_concurrently("deferred-join-sha", move || {
+            released.recv().ok();
+            observed.store(true, std::sync::atomic::Ordering::SeqCst);
+        })
+        .expect("spawn base observation");
+        drop(observation);
+        assert!(!finished.load(std::sync::atomic::Ordering::SeqCst));
+        release.send(()).unwrap();
+        super::join_deferred_base_observations();
+        assert!(finished.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
     #[test]
     fn base_admission_key_ignores_per_cook_input_paths_but_not_content() {
         use crate::agent_task_gate::{

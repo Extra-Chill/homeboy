@@ -72,9 +72,24 @@ assume the host path exists in its workspace. Only explicitly declared files are
 forwarded. The matching workflow `cook` key is `"gate-file"` (an array of JSON
 strings for repeated inputs), derived from the live command tree.
 
-`--gate-extension-input` only copies extension directories into isolated HOME;
+An isolated Cook gate that directly invokes `homeboy` with `--extension ID`
+(or `--extension=ID`) receives that controller-installed extension and its
+manifest-declared shared assets. Preview lists the selected inputs, and recovery
+uses the sources recorded in the Cook recipe. If the extension is not installed
+on the controller, install it or supply an explicit `--gate-extension-input`;
+an explicit input for the same ID takes precedence. Extension inputs preserve
+relative symlinks that resolve within their input tree. Preview and execution
+both reject absolute, unresolved, and escaping links. For Lab gates, Cook and
+`cook --preview` also require the selected runner to advertise
+`extension_inputs.relative_symlinks` before provider work. If it does not, the
+error names the runner and the runner-only upgrade command.
+
 `--gate-input-source` records provenance for already-snapshotted verification
-programs. Neither supplies a shared gate/provider file.
+programs. Neither flag supplies a shared gate/provider file.
+
+Lab gates always use private HOME and XDG directories. Preview and admission
+reject `--isolate-gate-home false` or `--isolate-gate-xdg false` for Lab gates
+before starting a provider attempt.
 
 With `--isolate-gate-home` or `--isolate-gate-xdg`, Homeboy puts the isolated
 roots under the gate's temporary directory and sets `TMPDIR`, `TMP`, and `TEMP`
@@ -135,6 +150,11 @@ Choosing between the commands that act on an existing run:
 - `recover` acts: it performs the one next recovery step a stopped Cook's state names.
 - `cancel` is a terminal stop: a queued or stale-running run is marked cancelled and nothing resumes it.
 
+The first lifecycle open after an upgrade may repair legacy Cook scheduler
+records in the existing v32 store. This does not resume the Cook or change
+its candidate. Upgrade any older controller or daemon that writes to the same
+store so it cannot write the retired scheduler format again.
+
 | Subcommand | Purpose |
 |---|---|
 | `run-plan` | Run an `AgentTaskPlan` through the built-in Pi executor. |
@@ -170,6 +190,8 @@ Both `agent-task status <run> --json` and `agent-task diagnose <run> --json` inc
 
 `gate` identifies the label and one-based gate index. `termination` is `completed`, `timed_out`, `no_progress`, `cancelled`, or `unavailable`; `reason` is the failure classification. `artifact` is the retained output reference, or `null` if none was recorded. `exit_code` is `null` when unavailable. Command and output are secret-redacted, and both are `null` for private gates whose reveal policy withholds full evidence. Compact status preserves the same failure schema and 40-line tail. Diagnose's summary names the gate, termination, exit code, and artifact.
 
+For a `dependency_step_failed` gate, status and diagnose read the retained setup diagnostic without saving a download. When recorded and visible, `failure.dependency_setup` identifies the adapter, command, install exit code, primary failing `package`, known failing `packages`, a recognizable error line, and a short `stderr_tail`. When Yarn reports a package build failure on stdout and stderr has no error, the tail shows that package's build output instead. This is the dependency command's exit code, not a verdict from the gate, which never ran.
+
 Gate-feedback retries can reuse the recorded candidate and its original base when the source checkout has advanced. This does not relax promotion's destination checks. If retry setup refuses before producing a new candidate, recover the Cook rather than the failed attempt to reach the retained candidate. When the only blocking failures are tests identified as flaky by gate comparison, `recover` selects `regate` without starting a provider attempt.
 
 `status` and `diagnose` use the Cook recovery plan for their next action. For a retained candidate-code verdict, `homeboy agent-task recover <run>` submits the failure as candidate-bound Cook feedback to start a provider repair. Environment failures and unavailable verdicts can re-run gates without a provider attempt. Use `--regate` to re-verify with corrected gate commands or budgets; `--gate-no-progress-timeout-seconds 0` disables the no-progress limit. A Lab gate job cancelled on the runner never judged the candidate: it leaves the Cook `candidate_recoverable` with that gate unavailable (`runner.job_cancelled`), not blocked on Lab transport. Other supervision stops (`no_progress`) and `baseline_red` also suggest `homeboy agent-task recover <run> --regate`.
@@ -177,6 +199,8 @@ Gate-feedback retries can reuse the recorded candidate and its original base whe
 A wall-clock timeout names the effective limit and its source and suggests a higher `--gate-timeout-seconds` value. To re-run the timed-out gate on the preserved candidate, pass that higher limit to `homeboy agent-task recover <run> --regate`; replaying the same or a lower limit is refused. For future Cooks, set `agent_task.gate_timeout_seconds` in the component config.
 
 An admitted recovery (including `--regate`) names its controller daemon step job, not an undecided placement. `status` includes `recovery_step` with the intent, job, step, state and exit code; a failure before any new gates start is shown as the current blocker instead of being hidden behind the candidate's original gates. `diagnose` includes the same execution as `recovery_attempt` and prioritizes its recorded failure. While a step is in flight, `recovery_step.progress` carries the latest lines of the step job's own log (`latest`, `recent_lines`, `log_path`), such as the gate run in flight and the verdicts of finished runs, and `diagnose` summarizes the step with its latest line, so a long regate does not look hung. In-flight steps direct the operator to status/watch; admission is not proof that the gates passed.
+
+While a Cook attempt is still live, `status` and `diagnose` label the observation provisional and point to that attempt’s candidate, if one exists. A terminal provider execution can still have a live Cook continuation; status names the worker, continuation retry count, and active Lab gate job when available. `cancel <cook-or-attempt>` requests that worker to stop. `recover <id> --cancel-step` can stop the continuation without fencing the Cook or discarding its candidate.
 
 Terminal non-success status uses the current delivery/controller blocker, or, when none exists, the first non-success aggregate outcome's recorded `failure_classification` and first diagnostic. The existing `blocker.message` carries that cause and `blocker.reason` carries its matching next action (timeout/route retry, credential repair, or candidate recovery); no parallel reason record is written. Missing diagnostics are reported explicitly rather than presented as a failure cause. Status reads the record and its aggregate from the run's single SQLite row; there is no separate run-directory aggregate file.
 
@@ -1367,8 +1391,8 @@ homeboy agent-task review "$run_id" \
 - `logs`: scheduler events from queued or completed lifecycle state.
 - `artifacts`: artifacts and evidence refs from the completed aggregate.
 - `aggregate_review`: apply/retry/issue-report/review candidate reconciliation.
-- `promotion_candidates`: generated `homeboy agent-task promote <run-id>` command
-  arrays for apply candidates, completed with `--to-worktree` when supplied.
+- `promotion_candidates`: candidate metadata for applying verified output to a
+  destination worktree.
 - `transport.chat_state_required: false`, making Homeboy the source of truth.
 
 This is the terminal/daemon-owned review surface for fleet cooking. A chat UI
@@ -1608,20 +1632,24 @@ policies are `summary-only` (default), `redacted`, `no-detail`, and
 `full-evidence`. Visible gate failures continue to provide full deterministic
 evidence to the agent.
 
-`homeboy agent-task cook-feedback <cook> --file feedback.md` records operator
-findings and invokes recovery when a revision is admissible. For a terminal,
-published Cook with an open PR, this reserves another attempt in the same Cook
-and returns the recovery receipt. The successor uses the Cook's latest
-publication receipt to rework the existing PR head, not the original issue's
-workspace route. It keeps the issue context, destination and publication recipe.
-If a feedback attempt fails before any provider execution, new feedback can
-replace that attempt in the same budget slot and still target the published PR.
-The provider receives pending feedback at dispatch; normal gates and publication
-still apply. If feedback is already pending, `homeboy agent-task recover <cook>`
-returns the queued successor's run ID, or a refusal if it cannot reserve one.
-Exhausted budgets, closed or merged PRs, receipts without a GitHub PR URL,
-and GitHub state checks that fail or time out refuse feedback rather than
-silently storing unactionable work.
+`homeboy agent-task cook-feedback <cook> --file feedback.md` saves the finding
+and queues its continuation without waiting for Lab or recovery. The receipt
+includes the feedback ID, its idempotency key, the state, and a `status --watch`
+command. Re-submit the same text with the same author, source and candidate
+selection to get the existing record (`created: false`). Use
+`cook-feedback <cook> --status` to see which attempt consumed it.
+
+An in-flight attempt can pick up the finding at dispatch. Otherwise the queued
+continuation waits for the live owner to finish before planning recovery. For
+published work, recovery checks that the PR is still open and reworks its
+existing branch, preserving the issue context, destination and publication
+recipe. Submitted CI and review findings start an operator-feedback rework,
+not a replay of the previous attempt's gate-repair baseline. A feedback attempt
+that fails before provider execution can still be replaced in the same budget
+slot. Normal gates and publication apply. A queued
+receipt confirms storage, not that GitHub accepted the rework or that another
+attempt has started. If recovery cannot proceed, the finding remains in the
+ledger for inspection.
 
 To verify this flow live, use a published Cook whose PR the operator has
 approved for the test. It must be open and the Cook must have attempt budget
@@ -1637,10 +1665,10 @@ homeboy agent-task cook-feedback "$cook_id" --candidate "$reviewed_head" \
   --file feedback.md --output ./feedback-receipt.json
 ```
 
-A recovery receipt may acknowledge admission before it identifies the next
-attempt. Use `homeboy agent-task status "$cook_id" --full` to resolve the new
-attempt, then watch that attempt by ID rather than watching the already terminal
-source attempt. After it publishes, check the ledger and the PR again:
+The receipt can report `queued` before there is a successor run ID. Watch the
+Cook while its current attempt is in flight, then use
+`homeboy agent-task status "$cook_id" --full` to resolve any new attempt. After
+publication, check the ledger and the PR again:
 
 ```bash
 homeboy agent-task status "$attempt_id" --exact --watch

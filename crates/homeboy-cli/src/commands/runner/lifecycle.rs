@@ -5,8 +5,8 @@ use serde_json::json;
 
 use homeboy::core::resource_cleanup_intent::ResourceCleanupIntent;
 use homeboy::core::resource_lifecycle_index::{
-    ResourceCleanupPolicy, ResourceEvidenceRetention, ResourceLifecycle,
-    ResourceLifecycleInspection, ResourceLifecycleRecord, ResourceLifecycleResourceStatus,
+    ResourceCleanupPolicy, ResourceEvidenceRetention, ResourceLifecycleInspection,
+    ResourceLifecycleRecord, ResourceLifecycleResourceStatus,
 };
 use homeboy::core::run_lifecycle_status::RUN_LIFECYCLE_STATUS_SCHEMA;
 use homeboy::core::run_outcome_envelope::RunOutcomeEnvelope;
@@ -117,7 +117,10 @@ pub(super) fn lifecycle(
         )),
         status: resource_status_for_status(status),
     };
-    let resource_lifecycle = ResourceLifecycle::inspect(&resource_record);
+    let resource_lifecycle =
+        homeboy::core::resource_lifecycle_index::ResourceLifecycleInspection::from_record(
+            &resource_record,
+        );
     let finalization =
         finalization_for_status(&runner_id, job_id.as_deref(), run_id.as_deref(), status);
     let mut outcome = RunOutcomeEnvelope::new(status_label(status))

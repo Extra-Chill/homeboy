@@ -20,7 +20,7 @@ pub const TASK_WORKTREE_REAPING_AUDIT_NAMESPACE: &str = "task-worktree-reaping";
 
 const EVENT_REMOVED: &str = "removed";
 
-pub(super) fn append_reaping_audit_in_root(
+pub fn append_reaping_audit_in_root(
     data_root: &Path,
     record: &TaskWorktreeRecord,
     at_ms: u64,

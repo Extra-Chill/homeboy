@@ -16,7 +16,7 @@ mod stack_source;
 #[cfg(test)]
 mod stack_source_tests;
 mod submodules;
-mod tool_preflight;
+pub(crate) mod tool_preflight;
 pub use submodules::{
     hydrate_git_submodules, SUBMODULE_HYDRATION_PROVIDER_ID, SUBMODULE_HYDRATION_TIMEOUT,
 };
@@ -197,6 +197,8 @@ pub struct DependencyHydrationPolicy {
     pub is_cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
     pub on_progress: Arc<dyn Fn(&DependencyHydrationProgress) + Send + Sync>,
     pub environment: DependencyHydrationEnvironment,
+    /// Do not hydrate providers whose install directory is outside the target.
+    pub restrict_to_target: bool,
 }
 
 impl Default for DependencyHydrationPolicy {
@@ -208,6 +210,7 @@ impl Default for DependencyHydrationPolicy {
             is_cancelled: Arc::new(|| false),
             on_progress: Arc::new(|_| {}),
             environment: DependencyHydrationEnvironment::default(),
+            restrict_to_target: false,
         }
     }
 }
@@ -218,6 +221,12 @@ const DEPENDENCY_HYDRATION_OUTPUT_LIMIT_BYTES: usize = 64 * 1024;
 // Give a freshly spawned command a scheduler-safe startup window before the
 // structured-progress watchdog can classify it as stalled.
 const DEPENDENCY_HYDRATION_MIN_NO_PROGRESS_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Time a hydration spent waiting on another workspace's install of the same
+/// lockfile outputs.
+pub const HYDRATION_CACHE_WAIT_PHASE: &str = "stage.dependency_hydration.cache_wait";
+/// Time a hydration spent running the provider's install command.
+pub const HYDRATION_INSTALL_PHASE: &str = "stage.dependency_hydration.install";
 
 /// Hydrate dependencies through provider-declared reusable-state, install, and
 /// output contracts. Package manifests, command argv, and freshness semantics
@@ -290,9 +299,7 @@ pub fn hydrate_declared_dependencies_for_component(
 /// `allow_default` only for the walk's own root: installed adapters selected
 /// solely by default do not declare descendant roots. Local provider
 /// declarations remain explicit roots regardless of this flag.
-pub fn dependency_selection_roots(path: &Path, allow_default: bool) -> Result<Vec<PathBuf>> {
-    provider::dependency_selection_roots(path, allow_default)
-}
+pub use provider::dependency_selection_roots;
 
 /// Component resolution preserves the hydration deadline and unavailable-component
 /// behavior without requiring callers to repeat resolution for each package root.
@@ -472,6 +479,9 @@ fn hydrate_declared_dependencies_unlocked(
             outcomes.push(deadline_hydration_outcome(policy, workspace, package_root));
             break;
         }
+        if policy.restrict_to_target && !plan.install.cwd.starts_with(path) {
+            continue;
+        }
         if let Some(candidate) =
             reuse_from.filter(|candidate| !plan.cache_key_files.is_empty() && candidate.is_dir())
         {
@@ -578,9 +588,15 @@ fn hydrate_declared_dependencies_unlocked(
             .chain(environment.iter().cloned())
             .collect::<Vec<_>>();
         let output_cache = output_cache::OutputCache::for_plan(&plan, &probe_environment);
-        let cache_lease = output_cache
-            .as_ref()
-            .and_then(|cache| cache.lock(|| hydration_deadline_expired(policy, deadline)));
+        // Workspaces sharing a lockfile wait here while one installs, then
+        // restore its outputs; time spent waiting is attributed separately
+        // from installing (#20028).
+        let cache_lease = output_cache.as_ref().and_then(|cache| {
+            let _wait = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+                .into_guard(HYDRATION_CACHE_WAIT_PHASE)
+                .with_blocking_reason("dependency_output_cache");
+            cache.lock(|| hydration_deadline_expired(policy, deadline))
+        });
         if hydration_deadline_expired(policy, deadline) {
             outcomes.push(deadline_hydration_outcome(policy, workspace, package_root));
             break;
@@ -616,6 +632,8 @@ fn hydrate_declared_dependencies_unlocked(
             last_progress_ms_ago: None,
         });
         let mut install_attempts = 0;
+        let mut install_phase = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+            .into_guard(HYDRATION_INSTALL_PHASE);
         let execution = loop {
             install_attempts += 1;
             let execution = run_hydration_command(
@@ -640,6 +658,7 @@ fn hydrate_declared_dependencies_unlocked(
                 break execution;
             }
         };
+        install_phase.complete(execution.exit_code != Some(0));
         if execution.termination != DependencyHydrationTermination::Completed {
             outcomes.push(hydration_outcome(
                 workspace,
@@ -1393,7 +1412,7 @@ pub fn update_value(
 /// [`provider::resolve_dependency_providers`] based on the manifest and lock
 /// files present in the workspace and the component/extension manifest — not
 /// by shell literals in the calling environment. CI (or any caller) runs
-/// `homeboy component setup` or `homeboy deps install` and lets core own the
+/// `homeboy component setup` or `homeboy component deps install` and lets core own the
 /// policy.
 pub fn install(
     component_id: Option<&str>,
@@ -1568,7 +1587,7 @@ pub enum DependencyInstallInvocation {
 /// each would run, without executing any of them.
 ///
 /// Reuses [`provider::resolve_dependency_providers_optional_with_control`] (the detection
-/// behind `homeboy deps install`) so a manifest detected by an existing provider
+/// behind `homeboy component deps install`) so a manifest detected by an existing provider
 /// surfaces its install command here. A linked extension set that does not
 /// provide dependency support is equivalent to no provider for this optional
 /// planning surface; invalid explicit capability ownership still fails.
@@ -2425,10 +2444,67 @@ esac
         });
     }
 
+    #[test]
+    fn pnpm_install_tolerates_package_manager_ranges_without_ignoring_exact_pins() {
+        crate::test_support::with_isolated_home(|home| {
+            write_builtin_dependency_adapters(home.path());
+            for (version, is_range) in [("^12.22.0", true), ("12.22.0+sha512.abc", false)] {
+                let package = tempfile::tempdir().unwrap();
+                let root = package.path();
+                std::fs::write(
+                    root.join("package.json"),
+                    format!(
+                        r#"{{"name":"fixture","packageManager":"pnpm@{version}","dependencies":{{"dep":"1.0.0"}}}}"#
+                    ),
+                )
+                .unwrap();
+                std::fs::write(root.join("pnpm-lock.yaml"), "").unwrap();
+                let plan = dependency_install_plan(root).unwrap();
+                let [step] = plan.as_slice() else {
+                    panic!("expected one pnpm step: {plan:?}");
+                };
+                let DependencyInstallInvocation::Argv { argv } = &step.invocation else {
+                    panic!("expected portable argv");
+                };
+                let (program, args) = argv.split_first().unwrap();
+                assert_eq!(
+                    tool_preflight::required_program(program, args).as_deref(),
+                    Some("pnpm")
+                );
+                let prefix = if is_range {
+                    tool_preflight::PNPM_RANGE_COREPACK_OVERRIDE
+                } else {
+                    ""
+                };
+                assert_eq!(argv[2], format!("{prefix}pnpm install --frozen-lockfile"));
+            }
+        });
+    }
+
     /// A fresh workspace with an already-installed lockfile restores the saved
     /// outputs instead of reinstalling; a different lockfile installs again.
     #[test]
     fn fresh_workspace_with_installed_lockfile_restores_outputs_without_reinstalling() {
+        let timing_dir = tempfile::tempdir().unwrap();
+        let timing_store = crate::observation::ObservationStore::open_initialized_at(
+            timing_dir.path().join("timing.db"),
+        )
+        .unwrap();
+        let timing_run = timing_store
+            .start_run(crate::observation::NewRunRecordBuilder::new("test").build())
+            .unwrap();
+        let _timing = crate::observation::phase_context::for_run(&timing_store, &timing_run.id);
+        // Waiting on the shared lockfile cache and installing are separate
+        // phases, so a slow hydration names which one it spent its time in.
+        let phase_count = |id: &str| {
+            timing_store
+                .phase_spans(&timing_run.id)
+                .unwrap()
+                .spans
+                .iter()
+                .filter(|span| span.id == id)
+                .count()
+        };
         crate::test_support::with_isolated_home(|home| {
             write_builtin_dependency_adapters(home.path());
             let bin = tempfile::tempdir().expect("bin dir");
@@ -2478,6 +2554,14 @@ esac
             let (status, reason, link, _workspace) = hydrate("lock-v1");
             assert_eq!(status, DependencyHydrationStatus::Reused);
             assert_eq!(reason, "lockfile_output_cache_hit");
+            assert_eq!(
+                (
+                    phase_count(HYDRATION_CACHE_WAIT_PHASE),
+                    phase_count(HYDRATION_INSTALL_PHASE)
+                ),
+                (2, 1),
+                "both hydrations waited on the cache; only the first installed"
+            );
             assert_eq!(
                 link,
                 Some(PathBuf::from("../dep")),
@@ -2874,7 +2958,7 @@ esac
             on_progress: Arc::new(move |event| {
                 progress.lock().unwrap().push(event.phase.clone());
             }),
-            environment: DependencyHydrationEnvironment::default(),
+            ..Default::default()
         }
     }
 
@@ -2989,7 +3073,7 @@ esac
         )
         .unwrap();
         let timing_run = timing_store
-            .start_run(crate::observation::NewRunRecord::builder("test").build())
+            .start_run(crate::observation::NewRunRecordBuilder::new("test").build())
             .unwrap();
         let _timing = crate::observation::phase_context::for_run(&timing_store, &timing_run.id);
 
@@ -3464,7 +3548,7 @@ esac
                     heartbeat_interval: Duration::from_millis(10),
                     is_cancelled: Arc::new(|| false),
                     on_progress: Arc::new(|_| {}),
-                    environment: DependencyHydrationEnvironment::default(),
+                    ..Default::default()
                 },
             )
             .expect("bounded hydration outcome");

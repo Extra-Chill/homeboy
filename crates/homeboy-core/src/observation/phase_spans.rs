@@ -348,7 +348,7 @@ mod tests {
         use homeboy_engine_primitives::phase_timing::PhaseTimer;
         let dir = tempfile::tempdir().unwrap();
         let store = ObservationStore::open_initialized_at(dir.path().join("classes.db")).unwrap();
-        let run = store.start_run(super::super::NewRunRecord::builder("agent-task")
+        let run = store.start_run(super::super::NewRunRecordBuilder::new("agent-task")
             .metadata(serde_json::json!({"agent_task_aggregate":{"outcomes":[{"metadata":{
                 "tool_ms_by_name":{"bash":60},
                 "bash_ms_by_command_class":{"declared_gate":30,"build_test":20,"other":10}
@@ -391,7 +391,7 @@ mod tests {
         let store = ObservationStore::open_initialized_at(dir.path().join("timing.db")).unwrap();
         let run = store
             .start_run(
-                super::super::NewRunRecord::builder("agent-task")
+                super::super::NewRunRecordBuilder::new("agent-task")
                     .metadata(serde_json::json!({"agent_task_aggregate":aggregate}))
                     .build(),
             )
@@ -429,7 +429,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = ObservationStore::open_initialized_at(dir.path().join("timing.db")).unwrap();
         let run = store
-            .start_run(super::super::NewRunRecord::builder("test").build())
+            .start_run(super::super::NewRunRecordBuilder::new("test").build())
             .unwrap();
         for failed in [true, false, true] {
             store.record_run_phase(&run.id, "cook", failed).unwrap();

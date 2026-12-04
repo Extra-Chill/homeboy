@@ -1174,9 +1174,18 @@ pub(super) fn lab_runner_availability_error(
     // instead of `invalid_input` (#19733).
     let transient =
         homeboy_core::substrate_wait::reasons_are_transient(reasons.iter().map(String::as_str));
+    let capacity = transient && reasons.iter().any(|reason| reason == "capacity_reached");
+    let (code, headline) = if capacity {
+        (ErrorCode::RunnerCapacityBusy, message.clone())
+    } else {
+        (
+            ErrorCode::ValidationInvalidArgument,
+            format!("Invalid argument 'runner': {message}"),
+        )
+    };
     let mut error = Error::new(
-        ErrorCode::ValidationInvalidArgument,
-        format!("Invalid argument 'runner': {message}"),
+        code,
+        headline,
         serde_json::json!({
             "field": "runner",
             "problem": message,
@@ -1577,12 +1586,17 @@ fn daemon_repair_steps(runner_id: &str, status: &RunnerStatusReport) -> Vec<Daem
         let steps: Vec<_> = warning
             .safe_recovery_actions()
             .into_iter()
-            .map(|action| daemon_repair::action_step(daemon_repair::STALE_DAEMON_RECOVERY, action))
+            .map(|action| {
+                homeboy_core::daemon::DaemonRepairStep::executable(
+                    daemon_repair::STALE_DAEMON_RECOVERY,
+                    action,
+                )
+            })
             .collect();
         if !steps.is_empty() {
             return steps;
         }
-        return vec![daemon_repair::action_step(
+        return vec![homeboy_core::daemon::DaemonRepairStep::executable(
             daemon_repair::RUNNER_DIAGNOSE,
             daemon_repair::diagnose_action(runner_id),
         )];
@@ -1779,6 +1793,7 @@ mod daemon_repair_step_tests {
             capacity.details["runner_availability"]["reasons"],
             serde_json::json!(["capacity_reached"])
         );
+        assert_eq!(capacity.code, ErrorCode::RunnerCapacityBusy);
         assert_eq!(capacity.retryable, Some(true));
         assert!(homeboy_core::substrate_wait::is_transient_error(&capacity));
 
@@ -1798,10 +1813,12 @@ mod daemon_repair_step_tests {
         // values to it instead of re-parsing `&&`-joined shell text.
         let report = status_report(
             "homeboy-lab",
-            Some(freshness_with_plan(vec![daemon_repair::action_step(
-                daemon_repair::RUNNER_CONNECT,
-                daemon_repair::connect_action("homeboy-lab"),
-            )])),
+            Some(freshness_with_plan(vec![
+                homeboy_core::daemon::DaemonRepairStep::executable(
+                    daemon_repair::RUNNER_CONNECT,
+                    daemon_repair::connect_action("homeboy-lab"),
+                ),
+            ])),
             None,
         );
 
@@ -1878,10 +1895,11 @@ mod daemon_repair_step_tests {
 
     #[test]
     fn unavailable_ownership_plan_offers_a_non_circular_terminal_diagnostic() {
-        let mut freshness = freshness_with_plan(vec![daemon_repair::action_step(
-            daemon_repair::RUNNER_CONNECT,
-            daemon_repair::connect_action("homeboy-lab"),
-        )]);
+        let mut freshness =
+            freshness_with_plan(vec![homeboy_core::daemon::DaemonRepairStep::executable(
+                daemon_repair::RUNNER_CONNECT,
+                daemon_repair::connect_action("homeboy-lab"),
+            )]);
         freshness.stale_reason_code =
             Some(homeboy_core::daemon::DaemonStaleReasonCode::LeaseMissing);
         freshness.recovery_evidence =

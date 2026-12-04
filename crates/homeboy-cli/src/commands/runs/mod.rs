@@ -53,8 +53,10 @@ mod watch;
 use super::CmdResult;
 
 // Public command-layer API consumed by routing, raw/json output, rig, and bench.
+pub(crate) mod artifact_show;
 pub(crate) use dispatch::{global_runner_error, run, run_markdown, RunsMarkdown};
 pub use handlers::list_runs;
+pub(crate) use types::RunsArtifactShowArgs;
 pub use types::{RunsArgs, RunsOutput, HOSTED_BLUEPRINT_VIEWER};
 #[cfg(test)]
 pub(crate) use watch::poll_once_for_test;
@@ -90,11 +92,10 @@ pub(crate) fn attach_runner_artifact(
 pub(crate) use common::RunSummary;
 #[cfg(test)]
 pub(crate) use dossier::runs_dossier_in_store;
-use handlers::require_run;
 pub(crate) use handlers::run_summary;
 #[cfg(test)]
 pub(crate) use handlers::show_run_in_store;
-pub(crate) use hotspots::fuzz_hotspot_lines;
+use homeboy::core::observation::runs_service::require_run;
 #[cfg(test)]
 pub(crate) use types::RunsArtifactGetArgs;
 use types::DEFAULT_LIMIT;

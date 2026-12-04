@@ -14,8 +14,6 @@ Supported keys:
 - `test.coverage` — writes normalized coverage data to `HOMEBOY_COVERAGE_FILE`.
 - `bench.results` — writes benchmark result envelopes to `HOMEBOY_BENCH_RESULTS_FILE`.
 - `bench.responsiveness` — appends one JSON object per line (JSONL) to `HOMEBOY_BENCH_RESPONSIVENESS_FILE`.
-- `fuzz.results` — writes the fuzz campaign result object to `HOMEBOY_FUZZ_RESULTS_FILE`.
-- `fuzz.artifacts` — writes fuzz artifacts into the `HOMEBOY_FUZZ_ARTIFACTS_DIR` directory.
 - `trace.results` — writes trace result envelopes to `HOMEBOY_TRACE_RESULTS_FILE`.
 - `trace.artifacts` — writes trace artifacts to `HOMEBOY_TRACE_ARTIFACT_DIR`.
 - `annotations` — writes inline-review annotation JSON files to `HOMEBOY_ANNOTATIONS_DIR`.
