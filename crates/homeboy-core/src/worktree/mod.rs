@@ -930,6 +930,12 @@ pub fn remove(options: WorktreeRemoveOptions) -> Result<WorktreeRemoveOutput> {
     remove_with_store(options, &metadata_dir()?)
 }
 
+/// Release a successfully finalized checkout without deleting its branch.
+/// The exact finalized record must still be current when removal takes the lock.
+pub fn remove_finalized(finalized: &TaskWorktreeRecord, reason: &str, reaper: &str) -> Result<()> {
+    store_ops::remove_finalized(finalized, reason, reaper, &metadata_dir()?)
+}
+
 pub fn cleanup(options: WorktreeCleanupOptions) -> Result<WorktreeCleanupOutput> {
     cleanup_page(WorktreeCleanupPageOptions {
         cleanup: options,
