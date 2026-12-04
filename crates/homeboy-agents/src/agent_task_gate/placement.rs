@@ -1661,8 +1661,13 @@ fn execute_with_context_and_resources(
         ));
     }
     // `cwd` is the materialized repository root: the candidate is verified
-    // there, and the gate runs from the candidate's subpath inside it.
-    request.verify_materialized_candidate(cwd)?;
+    // there, and the gate runs from the candidate's subpath inside it. A
+    // workspace that is not the candidate never runs the gate, but answers
+    // with a receipt naming both identities so the controller re-syncs
+    // (#20093).
+    if let Some(mismatch) = request.materialized_candidate_mismatch(cwd)? {
+        return candidate_mismatch_receipt(&request, context, mismatch.error);
+    }
     let root = cwd;
     let cwd = request.gate_cwd(root)?;
     let cwd = cwd.as_path();
@@ -2077,7 +2082,39 @@ fn failed_lab_gate_setup_receipt(
     {
         setup_error.retryable = Some(failed.stopped_by_watchdog());
     }
-    let mut report = non_execution_report(request, &setup_error);
+    non_execution_receipt(request, context, &setup_error, setup)
+}
+
+/// Terminal receipt for a gate whose materialized workspace is not the
+/// admitted candidate. The gate never ran, so this is a retryable
+/// non-execution: the controller's bounded re-dispatch syncs the candidate
+/// again, and if it still differs the receipt keeps the controller candidate
+/// and the Lab workspace identities side by side for diagnosis (#20093).
+fn candidate_mismatch_receipt(
+    request: &LabGateRequest,
+    context: &homeboy_core::runner_job_execution_context::RunnerJobExecutionContext,
+    mismatch: Error,
+) -> Result<LabGateReceipt> {
+    let mut error = Error::new(
+        homeboy_core::ErrorCode::RunnerLabTransportFailure,
+        mismatch.message,
+        mismatch.details,
+    )
+    .with_retryable(true);
+    error.details["gate_disposition"] = serde_json::json!("unavailable");
+    error.details["stage"] = serde_json::json!("candidate_verification");
+    non_execution_receipt(request, context, &error, Vec::new())
+}
+
+/// A bound receipt for a gate the runner did not execute, carrying its typed
+/// cause as the redacted diagnostic.
+fn non_execution_receipt(
+    request: &LabGateRequest,
+    context: &homeboy_core::runner_job_execution_context::RunnerJobExecutionContext,
+    setup_error: &Error,
+    setup: Vec<AgentTaskGateSetupEvidence>,
+) -> Result<LabGateReceipt> {
+    let mut report = non_execution_report(request, setup_error);
     report.environment.lab_runner = Some(request.runner_id.clone());
     report.lab_receipt.as_mut().expect("non-execution receipt")["diagnostic"] =
         homeboy_core::redaction::redact_json(&serde_json::json!({
@@ -3002,9 +3039,10 @@ mod tests {
             request.verify_receipt(&receipt).unwrap();
 
             fs::write(gate_cwd.join("comp.php"), "<?php // altered\n").unwrap();
-            let error = execute_with_context(request, &workspace, &lab_context()).unwrap_err();
+            let receipt = execute_with_context(request, &workspace, &lab_context()).unwrap();
+            assert_eq!(receipt.report.status, AgentTaskGateStatus::Unavailable);
             assert_eq!(
-                error.details["differing_paths"],
+                receipt.report.lab_receipt.unwrap()["diagnostic"]["details"]["differing_paths"],
                 serde_json::json!(["plugins/comp/comp.php"])
             );
         });
@@ -3764,33 +3802,114 @@ mod tests {
         });
     }
 
+    /// A runner whose first `drifted` materializations of the candidate are
+    /// not the candidate: a tracked file is gone and an untracked one appears.
+    struct DriftingWorkspaceTransport {
+        previous: Arc<dyn LabGateTransport>,
+        drifted: usize,
+        executions: std::sync::atomic::AtomicUsize,
+    }
+    impl LabGateTransport for DriftingWorkspaceTransport {
+        fn declared_runner(&self, command: &str) -> Result<Option<String>> {
+            self.previous.declared_runner(command)
+        }
+        fn execute(
+            &self,
+            cwd: &Path,
+            request: &LabGateRequest,
+            supervision: Option<&GateSupervision>,
+        ) -> Result<LabGateReceipt> {
+            if request.runner_id != "drift-runner" {
+                return self.previous.execute(cwd, request, supervision);
+            }
+            let execution = self
+                .executions
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let runner = tempfile::tempdir().unwrap();
+            homeboy_test_support::git::run(
+                &std::env::current_dir().unwrap(),
+                &[
+                    "clone",
+                    "-q",
+                    &cwd.to_string_lossy(),
+                    &runner.path().to_string_lossy(),
+                ],
+            );
+            if execution < self.drifted {
+                fs::remove_file(runner.path().join("candidate.txt")).unwrap();
+                fs::create_dir_all(runner.path().join("plugins/example/tests")).unwrap();
+                fs::write(runner.path().join("plugins/example/tests/new.txt"), "new").unwrap();
+            }
+            execute_with_context(
+                request.clone(),
+                runner.path(),
+                &runner_context(&request.runner_id),
+            )
+        }
+    }
+
+    /// #20093: a Lab workspace that differs from the controller candidate
+    /// never runs the gate. The runner answers with a bound receipt, the
+    /// controller re-syncs once, and only a workspace that still differs
+    /// leaves the gate unavailable with both candidate identities recorded.
     #[test]
-    fn pre_run_candidate_mismatch_refuses_execution_and_names_changed_paths() {
+    fn drifted_lab_workspace_is_resynced_and_reports_both_identities() {
         homeboy_core::test_support::with_isolated_home(|_| {
-            let temp = tempfile::tempdir().unwrap();
-            repository(temp.path());
             let marker_dir = tempfile::tempdir().unwrap();
-            let marker = marker_dir.path().join("gate-ran");
-            let request =
-                mutating_gate(temp.path(), "lab", &format!("touch '{}'", marker.display()));
-            fs::remove_file(temp.path().join("candidate.txt")).unwrap();
-            fs::create_dir_all(temp.path().join("plugins/example/tests")).unwrap();
-            fs::write(temp.path().join("plugins/example/tests/new.txt"), "new").unwrap();
+            for (drifted, executes) in [(1, true), (99, false)] {
+                let marker = marker_dir.path().join(format!("gate-ran-{drifted}"));
+                let transport = Arc::new(DriftingWorkspaceTransport {
+                    previous: active_transport(),
+                    drifted,
+                    executions: std::sync::atomic::AtomicUsize::new(0),
+                });
+                register_lab_gate_transport(transport.clone());
+                let temp = tempfile::tempdir().unwrap();
+                repository(temp.path());
+                let request = mutating_gate(
+                    temp.path(),
+                    "drift-runner",
+                    &format!("touch '{}'; printf executed", marker.display()),
+                );
 
-            let error = execute_with_context(request, temp.path(), &lab_context()).unwrap_err();
+                let report = dispatch(temp.path(), &request, None).unwrap();
 
-            assert_eq!(
-                error.details["differing_paths"],
-                serde_json::json!(["candidate.txt", "plugins/example/tests/new.txt"])
-            );
-            assert_ne!(error.details["expected_tree"], error.details["actual_tree"]);
-            assert!(error
-                .message
-                .contains("differs from the controller candidate"));
-            assert!(
-                !marker.exists(),
-                "a mismatched workspace never runs the gate"
-            );
+                assert_eq!(
+                    transport
+                        .executions
+                        .load(std::sync::atomic::Ordering::SeqCst),
+                    2,
+                    "the candidate is synced again exactly once"
+                );
+                if executes {
+                    assert_eq!(report.status, AgentTaskGateStatus::Succeeded, "{report:?}");
+                    assert_eq!(report.stdout, "executed");
+                    assert!(marker.exists());
+                    continue;
+                }
+                assert_eq!(report.status, AgentTaskGateStatus::Unavailable);
+                assert!(!marker.exists(), "a drifted workspace never runs the gate");
+                let receipt = report.lab_receipt.as_ref().unwrap();
+                assert_eq!(receipt["executed"], false);
+                assert_eq!(receipt["retryable"], true);
+                assert_eq!(receipt["stage"], "candidate_verification");
+                assert_eq!(receipt["error_code"], "runner.lab_transport_failure");
+                let details = &receipt["diagnostic"]["details"];
+                let AgentTaskPromotionCandidate::Git { fingerprint } = &request.candidate else {
+                    panic!("git candidate");
+                };
+                assert_eq!(details["expected_head"], fingerprint.head.as_str());
+                assert_eq!(details["actual_head"], fingerprint.head.as_str());
+                assert_eq!(details["expected_tree"], fingerprint.tree.as_str());
+                assert_ne!(details["actual_tree"], details["expected_tree"]);
+                assert_eq!(
+                    details["differing_paths"],
+                    serde_json::json!(["candidate.txt", "plugins/example/tests/new.txt"])
+                );
+                assert!(report
+                    .stderr
+                    .contains("differs from the controller candidate"));
+            }
         });
     }
 
