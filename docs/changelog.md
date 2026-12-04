@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.523.0] - 2026-12-04
+
+### Changed
+- rename batch-land to ship
+
 ## [0.522.0] - 2026-12-03
 
 ### Changed
