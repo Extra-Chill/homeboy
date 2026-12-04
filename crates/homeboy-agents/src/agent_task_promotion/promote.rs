@@ -355,6 +355,12 @@ fn resume_promoted_patch_internal(
         gates.status,
         options.source_run_id.as_deref(),
     );
+    let mut resume_contract = previous
+        .pointer("/provenance/resume_contract")
+        .cloned()
+        .unwrap_or_default();
+    resume_contract["gates"] = serde_json::to_value(&options.gates)
+        .map_err(|error| Error::internal_json(error.to_string(), None))?;
     let report = AgentTaskPromotionReport {
         candidate_ref: None,
         schema: AGENT_TASK_PROMOTION_REPORT_SCHEMA.to_string(),
@@ -380,7 +386,7 @@ fn resume_promoted_patch_internal(
             "candidate": candidate,
             "resumed_post_apply_promotion": true,
             "destination_head_alignment": previous.pointer("/provenance/destination_head_alignment"),
-            "resume_contract": previous.pointer("/provenance/resume_contract"),
+            "resume_contract": resume_contract,
         }),
         operator_notification,
     };
@@ -1089,6 +1095,7 @@ fn promote_candidate(
             "safety_baseline": {"head": commit.base_sha, "tree": base_tree},
             "destination_head_alignment": destination_head_alignment,
             "destination_residue": destination_residue,
+            "resume_contract": post_apply.as_ref().and_then(|report| report.provenance.get("resume_contract")),
             "worktree_path": applied_worktree_path,
             "dependencies_materialized": gates.dependencies_materialized,
             "candidate_checkout_setup": gates.candidate_setup,
@@ -2077,6 +2084,7 @@ fn promote_committed_changes(
             "commits": committed_patch.commits,
             "historical_task_base": committed_patch.historical_task_base,
             "adoption_merge": adoption_merge,
+            "resume_contract": post_apply.as_ref().and_then(|report| report.provenance.get("resume_contract")),
             "candidate": candidate,
             "destination_baseline": candidate,
             "gate_feedback_baseline": gate_feedback_baseline,
@@ -2168,6 +2176,55 @@ fn recorded_base_failure(
             },
         )
     })
+}
+
+/// Run the recorded gate contract on a materialized publication commit.
+pub(crate) fn verify_publication_candidate(
+    promotion: &AgentTaskPromotionReport,
+    path: &Path,
+    candidate: &crate::agent_task::AgentTaskCandidate,
+    store: &homeboy_core::observation::ObservationStore,
+) -> Result<AgentTaskPromotionReport> {
+    let gates = promotion
+        .provenance
+        .pointer("/resume_contract/gates")
+        .cloned()
+        .ok_or_else(|| {
+            Error::invalid_argument(
+                "publication_base",
+                "promotion has no replayable gate contract",
+            )
+        })?;
+    let options = AgentTaskPromotionRequest {
+        source: String::new(),
+        source_run_id: promotion.source.run_id.clone(),
+        source_path: None,
+        source_worktree_path: None,
+        to_worktree: promotion.to_worktree.clone(),
+        base_ref: None,
+        task_base_sha: None,
+        candidate_ref: None,
+        task_id: None,
+        artifact_id: None,
+        dry_run: false,
+        gates: serde_json::from_value(gates)
+            .map_err(|error| Error::internal_json(error.to_string(), None))?,
+        provider_invocation: None,
+        repository_integrity_evidence: promotion.repository_integrity_evidence.clone(),
+    };
+    let gates = with_gate_supervision(options.gates.declared_supervision(), || {
+        crate::agent_task_gate::verdict::without_reuse(|| {
+            run_promotion_gates(&options, path, None, Some(candidate), None, store)
+        })
+    })?;
+    let mut report = promotion.clone();
+    report.candidate = Some(candidate.clone());
+    report.deterministic_gates = gates.deterministic_gates;
+    report.gate_results = gates.gate_results;
+    report.status = gates.status;
+    report.provenance["candidate_checkout"] = serde_json::to_value(gates.candidate_checkout)
+        .map_err(|error| Error::internal_json(error.to_string(), None))?;
+    Ok(report)
 }
 
 fn run_promotion_gates(

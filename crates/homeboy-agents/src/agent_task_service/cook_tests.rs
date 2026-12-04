@@ -16850,10 +16850,10 @@ fn exhausted_gate_failure_publishes_incomplete_draft_but_still_fails() {
             );
             git(path, &["commit", "--allow-empty", "-m", "base"]);
             let base_sha = git(path, &["rev-parse", "HEAD"]);
+            git(path, &["push", "origin", "HEAD:main"]);
             std::fs::write(path.join("candidate.txt"), "partial progress\n").unwrap();
             git(path, &["add", "."]);
             git(path, &["commit", "-m", "candidate"]);
-            git(path, &["push", "origin", "HEAD:main"]);
             git(
                 path,
                 &[
