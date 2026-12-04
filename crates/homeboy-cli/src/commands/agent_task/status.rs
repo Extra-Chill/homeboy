@@ -125,6 +125,20 @@ pub(super) fn resolve_cook_reader_target(
 }
 
 pub(super) fn status(mut args: StatusArgs) -> CmdResult<Value> {
+    if args.summary {
+        let report = agent_task_service::cook_status_summary(&args.run_id)?;
+        let line = format!(
+            "state={} phase={} stop_reason={} pr_url={} published_sha={}",
+            report.state,
+            report.phase,
+            report.stop_reason.as_deref().unwrap_or("-"),
+            report.pr_url.as_deref().unwrap_or("-"),
+            report.published_sha.as_deref().unwrap_or("-"),
+        );
+        let mut value = json!(report);
+        value["summary"] = json!(line);
+        return Ok((value, 0));
+    }
     if args.all || !args.more_run_ids.is_empty() {
         return batch_status(&args);
     }

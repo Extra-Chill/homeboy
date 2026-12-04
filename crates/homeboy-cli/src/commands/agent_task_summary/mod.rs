@@ -19,7 +19,7 @@ pub(crate) fn agent_task_summary_kind(args: &AgentTaskArgs) -> Option<AgentTaskS
     match &args.command {
         AgentTaskCommand::Cook(_) => Some(AgentTaskSummaryKind::Cook),
         AgentTaskCommand::Recover(_) => Some(AgentTaskSummaryKind::Recover),
-        AgentTaskCommand::Status(_) => Some(AgentTaskSummaryKind::Status),
+        AgentTaskCommand::Status(args) if !args.summary => Some(AgentTaskSummaryKind::Status),
         AgentTaskCommand::Review(_) => Some(AgentTaskSummaryKind::Review),
         AgentTaskCommand::Providers(_) => Some(AgentTaskSummaryKind::Providers),
         AgentTaskCommand::Capacity(_) => Some(AgentTaskSummaryKind::Capacity),

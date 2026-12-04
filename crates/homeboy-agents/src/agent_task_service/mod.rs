@@ -59,7 +59,9 @@ mod cook_delivery;
 mod cook_delivery_artifacts;
 mod cook_summary;
 pub(crate) use cook_summary::cook_summary_in_store;
-pub use cook_summary::{cook_summary, cook_summary_for_run};
+pub use cook_summary::{
+    cook_status_summary, cook_summary, cook_summary_for_run, CookStatusSummary,
+};
 mod cook_status_batch;
 pub use cook_status_batch::{
     cook_status_batch, cook_status_batch_in_store, CookStatusBatch, CookStatusBatchSelection,
@@ -82,7 +84,7 @@ mod cook_recipe;
 mod cook_repro;
 mod cook_self_review;
 pub use cook_repro::{CookReproBaseEvidence, CookReproBaseResult};
-/// One row per in-flight Cook for `agent-task list --active`.
+/// One row per Cook for `agent-task list`.
 mod cook_list;
 /// The one Cook recovery decision and its `agent-task recover` executor.
 mod cook_recovery;
@@ -90,10 +92,7 @@ mod cook_recovery;
 mod cook_step;
 /// Resource supervision of a running Cook against its declared budgets.
 mod cook_supervision;
-pub use cook_list::{
-    list_in_flight_cooks, InFlightCook, InFlightCookList, InFlightCookListOptions,
-    IN_FLIGHT_COOK_LIST_SCHEMA,
-};
+pub use cook_list::{list_cooks, CookList, CookListOptions, CookListRow, COOK_LIST_SCHEMA};
 mod discovery;
 mod lab_admission;
 pub use lab_admission::{

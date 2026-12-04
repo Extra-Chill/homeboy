@@ -1455,6 +1455,28 @@ impl CliRuntime {
         };
         let mut cli = compiled.value;
         let command_provenance = compiled.provenance;
+        // A durable snapshot has no placement or runner to resolve. Dispatch
+        // before prefix resolution and preflight can perform additional reads.
+        if matches!(&cli.command, Commands::AgentTask(args)
+            if matches!(&args.command, crate::commands::agent_task::AgentTaskCommand::Status(status) if status.summary))
+        {
+            if let Some(path) = output_file.as_deref() {
+                if let Some(exit) = output_file_path_exit_code(path, &command_identity) {
+                    return exit;
+                }
+            }
+            crate::invocation::skip_persistence();
+            crate::commands::utils::response::set_human_output(true);
+            let code = commands::output_runtime::run_command(
+                cli.command,
+                command_spec,
+                output_file.as_deref(),
+                &command_identity,
+                command_provenance,
+                cli.placement,
+            );
+            return std::process::ExitCode::from(exit_code_to_u8(code));
+        }
         if let (Commands::Runs(runs), Some(json_path)) = (&cli.command, output_file.as_deref()) {
             if runs.artifact_destination_conflicts_with(std::path::Path::new(json_path)) {
                 let error = crate::core::Error::validation_invalid_argument(

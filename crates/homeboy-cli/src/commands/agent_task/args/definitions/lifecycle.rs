@@ -63,6 +63,9 @@ pub struct StatusArgs {
         conflicts_with_all = ["run_id", "full", "exact", "watch", "strict_subject_exit"]
     )]
     pub all: bool,
+    /// Print one line from the durable lifecycle record. Use a full Cook or run ID.
+    #[arg(long, conflicts_with_all = ["all", "more_run_ids", "full", "exact", "watch", "strict_subject_exit"])]
+    pub summary: bool,
     /// Include the complete lifecycle and eligibility report.
     #[arg(long)]
     pub full: bool,

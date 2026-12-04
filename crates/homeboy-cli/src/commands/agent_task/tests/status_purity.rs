@@ -17,6 +17,7 @@ fn status_args(run_id: &str, full: bool, exact: bool, strict_subject_exit: bool)
         run_id: run_id.to_string(),
         more_run_ids: Vec::new(),
         all: false,
+        summary: false,
         full,
         exact,
         strict_subject_exit,
