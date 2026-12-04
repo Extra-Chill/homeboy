@@ -613,7 +613,16 @@ fn cook_gate_supervision(
         on_heartbeat: Arc::new({
             let run_id = run_id.clone();
             let gate_store = gate_store.clone();
+            let throttle =
+                std::sync::Mutex::new(agent_task_lifecycle::PromotionHeartbeatThrottle::default());
             move |status| {
+                let due = throttle
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .due(status.runner_job_id.as_deref(), std::time::Instant::now());
+                if !due {
+                    return Ok(());
+                }
                 agent_task_lifecycle::record_promotion_gate_heartbeat_in_store(
                     &gate_store,
                     &run_id,
