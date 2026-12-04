@@ -1876,9 +1876,8 @@ pub struct AgentTaskCookArgs {
     /// `repo@fix-1234-x`. Existing destinations are reused. A missing destination
     /// is created after durable Cook admission through Homeboy's native
     /// worktree lifecycle. When omitted, an explicit
-    /// --cwd is the canonical destination. Otherwise, --repo plus --task-url
-    /// derives an issue-owned destination through Homeboy's native worktree
-    /// lifecycle.
+    /// --cwd is the canonical destination. Otherwise, --repo plus --head (or
+    /// --task-url) derives it; a handle disagreeing with --head is refused.
     /// An explicit --workspace or --cwd Git checkout
     /// can infer --repo when its remote maps to exactly one
     /// configured component; an explicit --repo must match that checkout. When

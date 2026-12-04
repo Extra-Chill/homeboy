@@ -296,8 +296,9 @@ pub(super) fn compile(
         ("repo".into(), json!(args.repo)),
         ("task-url".into(), json!(task_url)),
         ("prompt".into(), json!("{{item.prompt}}")),
+        // Each child derives its worktree handle from `--head`, so no batch
+        // input can disagree with it (#20064).
         ("head".into(), json!("{{item.branch}}")),
-        ("to-worktree".into(), json!("{{item.worktree}}")),
         ("base".into(), json!("{{steps.prepare.output/base}}")),
     ]);
     if placement != Placement::Auto {
@@ -1372,6 +1373,8 @@ mod tests {
         assert_eq!(cook["max_parallel"], 2);
         assert_eq!(cook["join"], json!({"min_succeeded": 2}));
         assert_eq!(cook["cook"]["task-url"], "{{item.issue_url}}");
+        assert_eq!(cook["cook"]["head"], "{{item.branch}}");
+        assert!(cook["cook"].get("to-worktree").is_none());
         // #16061: children take title and commit subject from the agent form.
         assert!(cook["cook"].get("title").is_none());
         assert!(cook["cook"].get("commit-message").is_none());
