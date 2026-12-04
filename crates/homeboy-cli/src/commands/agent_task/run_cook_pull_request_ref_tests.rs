@@ -49,7 +49,8 @@ fn cook_pr_refs_resolve_for_linked_worktree_and_repo_preview_with_fake_gh() {
     let bin = tempfile::tempdir().expect("fake gh bin");
     let gh = bin.path().join("gh");
     let pr = r#"{"base":{"ref":"release","repo":{"default_branch":"release"}},"head":{"ref":"feature"}}"#;
-    let pr_view = r#"{"number":1895,"state":"OPEN","baseRefName":"release","headRefName":"feature"}"#;
+    let pr_view =
+        r#"{"number":1895,"state":"OPEN","baseRefName":"release","headRefName":"feature"}"#;
     let pr_script = format!(
         "#!/bin/sh\ncase \"$1 $2\" in 'pr view') printf '%s' '{pr_view}';; *) printf '%s' '{pr}';; esac\n"
     );
