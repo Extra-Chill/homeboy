@@ -32,6 +32,26 @@ use super::super::{Runner, RunnerCapabilityPreflight, RunnerJob, RunnerKind};
 use super::*;
 
 #[allow(clippy::too_many_arguments)]
+static CLIENT_INTERRUPT: std::sync::OnceLock<Arc<std::sync::atomic::AtomicBool>> =
+    std::sync::OnceLock::new();
+
+/// Make SIGINT/SIGTERM to this process cancel the attached runner jobs it is
+/// waiting on. Signal handling is process-wide and latches, so only a process
+/// whose entry point *is* an attached `runner exec` may opt in. Execs nested in
+/// a daemon-owned step, such as Cook's Lab dependency hydration, never do: their
+/// owner is the step, and the job's attached lease already cancels it if that
+/// process dies.
+pub fn cancel_attached_execs_on_interrupt() -> Result<()> {
+    if CLIENT_INTERRUPT.get().is_some() {
+        return Ok(());
+    }
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    homeboy_core::process::install_shutdown_handler(stop.clone(), "runner exec")?;
+    homeboy_core::process::install_terminate_handler(stop.clone())?;
+    let _ = CLIENT_INTERRUPT.set(stop);
+    Ok(())
+}
+
 pub(super) fn exec_via_daemon(
     runner: &Runner,
     local_url: &str,
@@ -55,18 +75,9 @@ pub(super) fn exec_via_daemon(
     accepted_daemon_identity: Option<String>,
     allow_concurrent: bool,
 ) -> Result<(RunnerExecOutput, i32)> {
-    static EXEC_STOP: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>> = Mutex::new(None);
-    let stop = if run_id_owns_generic_exec && !detach_after_handoff {
-        let mut installed = EXEC_STOP.lock().unwrap();
-        if installed.is_none() {
-            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            homeboy_core::process::install_shutdown_handler(stop.clone(), "runner exec")?;
-            homeboy_core::process::install_terminate_handler(stop.clone())?;
-            *installed = Some(stop);
-        }
-        installed.as_ref().unwrap().clone()
-    } else {
-        Arc::new(std::sync::atomic::AtomicBool::new(false))
+    let stop = match CLIENT_INTERRUPT.get() {
+        Some(stop) if !detach_after_handoff => stop.clone(),
+        _ => Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
     let run_id_owns_generic_exec = run_id_owns_generic_exec || run_id.is_none();
     let run_id = Some(run_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()));
