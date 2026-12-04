@@ -60,13 +60,18 @@ wait
             .env("HOMEBOY_DIFFERENTIAL_GATING", "false")
             .env("HOMEBOY_RUN_CANCELLED", "false")
             .env("HOMEBOY_OBSERVATION_WINDOW", "24h")
+            .env("GITHUB_ACTIONS", "true")
             .env("EXTENSION_INPUT", "fixture-extension")
             .env("EXTENSION_REF", "")
             .env("COMPONENT_DIR", root)
             .env("RUNNER_TEMP", root)
+            // Use Action admission semantics regardless of load on the test host.
+            .env("GITHUB_ACTIONS", "true")
             .env("GITHUB_ACTION_PATH", &action)
             .env("GITHUB_WORKSPACE", root)
             .env("GITHUB_ENV", &github_env)
+            // The Action runs on an ephemeral CI runner; host load must not refuse setup.
+            .env("GITHUB_ACTIONS", "true")
             .env("HOMEBOY_ACTION_SETUP_TIMEOUT_SECONDS", "20")
             .env_remove("HOMEBOY_CI_RESULTS_DIR")
             .env_remove("HOMEBOY_EXTENSION_SETUP_TIMEOUT_SECONDS");

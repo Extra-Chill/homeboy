@@ -279,16 +279,13 @@ assert_equals \
   "bare lint command keeps output path before extra args"
 
 unset EXTRA_ARGS
-BENCH_RIG="main,pr"
+BENCH_RIG="pr"
 BENCH_SCENARIO="pipeline-scale"
-BENCH_RUNS="3"
-BENCH_ITERATIONS="10"
-BENCH_REGRESSION_THRESHOLD="5"
 assert_equals \
-  "homeboy --output /tmp/workspace/out.json bench data-machine --path /tmp/workspace --rig main,pr --scenario pipeline-scale --runs 3 --iterations 10 --regression-threshold 5" \
+  "homeboy --output /tmp/workspace/out.json workload run --kind bench data-machine --path /tmp/workspace --rig pr --workload pipeline-scale" \
   "$(build_run_command "bench" "${COMPONENT}" "${WORKSPACE}" "${OUTPUT_JSON}")" \
   "bench includes first-class benchmark flags"
-unset BENCH_RIG BENCH_SCENARIO BENCH_RUNS BENCH_ITERATIONS BENCH_REGRESSION_THRESHOLD
+unset BENCH_RIG BENCH_SCENARIO
 
 HOMEBOY_SETTINGS_JSON='{"wp_codebox_workloads":[{"id":"ssi-import","run":[{"type":"wp-cli","command":"wp static-site-importer import-theme static-sites/demo/index.html --format=json","parse":"json"}]}],"wp_codebox_blueprint":{"preferredVersions":{"php":"8.3","wp":"latest"}}}'
 bench_settings_cmd="$(build_run_command "bench" "${COMPONENT}" "${WORKSPACE}" "${OUTPUT_JSON}")"

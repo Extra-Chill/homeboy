@@ -85,3 +85,5 @@ pub fn absolute_workload_path(path: &Path) -> PathBuf {
 pub fn baseline_key(kind: &str) -> String {
     format!("workload.{kind}")
 }
+
+pub mod corpus;

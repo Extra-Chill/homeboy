@@ -389,7 +389,7 @@ fn summary_gates(
 /// A bench gate's verdict and artifact, from the evidence its gate report
 /// carries (#18869).
 fn bench_compare(gate: &Value) -> Option<CookSummaryBenchCompare> {
-    let evidence: homeboy_core::bench_compare::BenchCompareGateEvidence =
+    let evidence: homeboy_core::extension::workload::corpus::BenchCompareGateEvidence =
         serde_json::from_value(gate.get("bench_compare")?.clone()).ok()?;
     Some(CookSummaryBenchCompare {
         passed: evidence.passed,

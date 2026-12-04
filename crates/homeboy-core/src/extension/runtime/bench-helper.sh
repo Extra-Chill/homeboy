@@ -29,7 +29,7 @@ homeboy_bench_scenario_selected() {
 # exported to runners as HOMEBOY_RUNTIME_EXECUTABLE.
 homeboy_bench_runtime_json() {
     if [ -z "${HOMEBOY_RUNTIME_EXECUTABLE:-}" ]; then
-        echo "homeboy bench helper: HOMEBOY_RUNTIME_EXECUTABLE is required" >&2
+        echo "homeboy workload run --kind bench helper: HOMEBOY_RUNTIME_EXECUTABLE is required" >&2
         return 2
     fi
     "$HOMEBOY_RUNTIME_EXECUTABLE" __homeboy_runtime_json "$@"

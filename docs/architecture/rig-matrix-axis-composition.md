@@ -44,7 +44,7 @@ The existing rig and bench primitives already provide useful constraints:
   records source metadata with `package_path`, `rig_path`, and `discovery_path`.
 - Package-relative paths already work through `${package.root}` for rig-owned
   bench workloads.
-- `homeboy bench --rig a,b` is cross-rig comparison, not axis expansion.
+- `homeboy workload run --kind bench --rig a,b` is cross-rig comparison, not axis expansion.
 - `bench.components` is component fan-out inside one rig, not environment
   variant fan-out.
 - `RigStateSnapshot` records `rig_id`, `captured_at`, and component git state in
@@ -149,7 +149,7 @@ homeboy rig up studio-agent --variant agent_runtime=pi --variant conversion=bfb
 homeboy rig status studio-agent --variant agent_runtime=pi --variant conversion=bfb
 
 # Bench comparison across an axis product.
-homeboy bench studio --rig studio-agent \
+homeboy workload run --kind bench studio --rig studio-agent \
   --matrix agent_runtime=sdk,pi \
   --matrix conversion=none,bfb
 ```
@@ -164,9 +164,9 @@ Rules:
 - `rig up`, `rig check`, `rig down`, and `rig status` accept only
   `--variant`, not multi-value `--matrix`, because they operate on one
   environment at a time.
-- `homeboy bench --rig <id> --matrix ...` expands derived rig entries and feeds
+- `homeboy workload run --kind bench --rig <id> --matrix ...` expands derived rig entries and feeds
   them through the existing cross-rig comparison envelope.
-- `homeboy bench --rig a,b --matrix ...` is rejected in v1. The matrix belongs
+- `homeboy workload run --kind bench --rig a,b --matrix ...` is rejected in v1. The matrix belongs
   to one base rig at a time; mixing explicit cross-rig lists with cartesian
   expansion is a later design if a real use case appears.
 
@@ -483,12 +483,12 @@ Then the common bench calls become:
 
 ```bash
 # SDK vs PI, without BFB.
-homeboy bench studio --rig studio-agent \
+homeboy workload run --kind bench studio --rig studio-agent \
   --matrix agent_runtime=sdk,pi \
   --variant conversion=none
 
 # All SDK/PI x none/BFB combinations.
-homeboy bench studio --rig studio-agent \
+homeboy workload run --kind bench studio --rig studio-agent \
   --matrix agent_runtime=sdk,pi \
   --matrix conversion=none,bfb
 
@@ -527,7 +527,7 @@ against real Studio package specs before runtime commands depend on it.
 
 ### Phase 3: Bench Matrix Expansion
 
-- Add `--variant` and `--matrix` to `homeboy bench`.
+- Add `--variant` and `--matrix` to `homeboy workload run --kind bench`.
 - Expand one base rig into N derived `RigBenchEntry` values.
 - Preserve the current cross-rig output envelope.
 - Reject `--baseline` and `--ratchet` for multi-derived comparisons just like
@@ -555,7 +555,7 @@ Migration should be additive and reversible.
 6. Delete hand-authored variants only after the matrix rig has covered the same
    benchmark use cases for at least one release cycle.
 
-No existing rig id changes are required. Existing `homeboy bench --rig
+No existing rig id changes are required. Existing `homeboy workload run --kind bench --rig
 studio-agent-sdk,studio-agent-pi` commands keep working throughout the migration.
 
 ## Out Of Scope

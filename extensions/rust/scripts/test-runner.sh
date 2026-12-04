@@ -11,7 +11,16 @@ set -euo pipefail
 #   HOMEBOY_SKIP            — comma-separated steps to skip
 #   HOMEBOY_DEBUG           — if "1", show debug output
 #
-# Passthrough args after -- are forwarded to cargo test.
+# Passthrough args after -- are forwarded to cargo test. The exact replay
+# sentinel is intentionally rejected by older adapters rather than letting
+# them ignore the selection environment and run the whole suite.
+if [ "${1:-}" = "--homeboy-review-exact-replay" ]; then
+    if [ -z "${HOMEBOY_REVIEW_EXACT_TEST_IDS:-}" ]; then
+        echo "Missing exact review test selection." >&2
+        exit 2
+    fi
+    shift
+fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SHARED_LIB_DIR="${HOMEBOY_SHARED_LIB_DIR:-}"
@@ -1045,7 +1054,7 @@ rust_nextest_run_source_args() {
 
 # resolve against the current inventory, then reuse the exact replay and
 # ARG_MAX-safe batching path below.
-if [ -n "${HOMEBOY_TEST_SHARD_MANIFEST:-}${HOMEBOY_RUST_CHANGED_TEST_SELECTION_FILE:-}${HOMEBOY_TEST_INVENTORY_FILE:-}${HOMEBOY_TEST_INVENTORY_ONLY:-}" ]; then
+if [ -n "${HOMEBOY_TEST_SHARD_MANIFEST:-}${HOMEBOY_RUST_CHANGED_TEST_SELECTION_FILE:-}${HOMEBOY_TEST_INVENTORY_FILE:-}${HOMEBOY_TEST_INVENTORY_ONLY:-}${HOMEBOY_REVIEW_EXACT_TEST_IDS:-}" ]; then
     if [ "$#" -gt 0 ]; then
         echo "Error: test shard inventory and replay do not support passthrough arguments." >&2
         echo "Remove arguments after -- and encode selection in HOMEBOY_TEST_SHARD_MANIFEST." >&2
@@ -1073,6 +1082,9 @@ if [ -n "${HOMEBOY_TEST_SHARD_MANIFEST:-}${HOMEBOY_RUST_CHANGED_TEST_SELECTION_F
     SHARD_ARGS=(--project "$PROJECT_PATH" --runner "$SELECTED_RUNNER" --output "$SHARD_DATA")
     if [ -n "${HOMEBOY_TEST_SHARD_MANIFEST:-}" ]; then
         SHARD_ARGS+=(--manifest "$HOMEBOY_TEST_SHARD_MANIFEST")
+    fi
+    if [ -n "${HOMEBOY_REVIEW_EXACT_TEST_IDS:-}" ]; then
+        SHARD_ARGS+=(--exact-ids-json "$HOMEBOY_REVIEW_EXACT_TEST_IDS")
     fi
     if [ -n "${HOMEBOY_RUST_CHANGED_TEST_SELECTION_FILE:-}" ]; then
         if [ ! -f "$HOMEBOY_RUST_CHANGED_TEST_SELECTION_FILE" ] || [ "$(wc -c < "$HOMEBOY_RUST_CHANGED_TEST_SELECTION_FILE")" -gt 1048576 ]; then
@@ -1113,7 +1125,7 @@ if [ -n "${HOMEBOY_TEST_SHARD_MANIFEST:-}${HOMEBOY_RUST_CHANGED_TEST_SELECTION_F
         unset HOMEBOY_RUST_CHANGED_TEST_SELECTION_FILE
         exec bash "$0" "$@"
     fi
-    if [ -z "${HOMEBOY_TEST_SHARD_MANIFEST:-}" ] && [ -z "${HOMEBOY_RUST_CHANGED_TEST_SELECTION_FILE:-}" ]; then
+    if [ -z "${HOMEBOY_TEST_SHARD_MANIFEST:-}${HOMEBOY_RUST_CHANGED_TEST_SELECTION_FILE:-}${HOMEBOY_REVIEW_EXACT_TEST_IDS:-}" ]; then
         rm -f "$SHARD_DATA"
         exit 0
     fi

@@ -84,6 +84,8 @@ mod cook_recipe;
 mod cook_repro;
 mod cook_self_review;
 pub use cook_repro::{CookReproBaseEvidence, CookReproBaseResult};
+mod cook_input_error;
+pub use cook_input_error::closed_cook_pull_request;
 /// One row per Cook for `agent-task list`.
 mod cook_list;
 /// The one Cook recovery decision and its `agent-task recover` executor.

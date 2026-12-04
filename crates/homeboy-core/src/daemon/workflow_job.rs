@@ -1282,7 +1282,11 @@ pub fn step_request(
                 homeboy_env(),
             )
         }
-        SubmissionKind::Cook { args, cook_id } => {
+        SubmissionKind::Cook {
+            args,
+            cook_id,
+            prompt_content,
+        } => {
             let mut argv = vec![
                 "--wait".to_string(),
                 "--output".to_string(),
@@ -1291,6 +1295,22 @@ pub fn step_request(
                 "cook".to_string(),
             ];
             argv.extend(args.iter().cloned());
+            if let Some(content) = prompt_content {
+                let path = Path::new(&output).with_file_name("cook-prompt.txt");
+                let write = || -> std::io::Result<()> {
+                    use std::io::Write;
+                    let mut file = tempfile::NamedTempFile::new_in(
+                        path.parent().expect("step output directory"),
+                    )?;
+                    file.write_all(content.as_bytes())?;
+                    file.persist(&path)?;
+                    Ok(())
+                };
+                write().map_err(|error| {
+                    Error::internal_io(error.to_string(), Some(path.display().to_string()))
+                })?;
+                argv.push(format!("--prompt=@{}", path.display()));
+            }
             argv.push("--cook-id".to_string());
             argv.push(cook_id.clone());
             argv.push("--workflow-instance".to_string());

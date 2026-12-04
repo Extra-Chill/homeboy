@@ -2120,6 +2120,16 @@ fn supervise_terminal_cook_worker(
             Some(&worker.start_identity),
         ) {
             ProcessIdentityState::Live | ProcessIdentityState::Unverifiable => {
+                let mut progress = progress;
+                if let Ok(record) = agent_task_lifecycle::exact_record(&request.run_id) {
+                    if let Some(live) = agent_task_lifecycle::cook_live_phase(&record) {
+                        progress["live_phase"] = serde_json::json!(live);
+                        if let Some(wait) = live.admission_wait {
+                            progress["waiting_for"] = serde_json::json!(wait.waiting_for);
+                            progress["next_check_at"] = serde_json::json!(wait.next_check_at);
+                        }
+                    }
+                }
                 return Ok(WorkJobStep::Continue {
                     checkpoint: to_checkpoint(&request)?,
                     progress,
@@ -2174,21 +2184,20 @@ fn supervise_terminal_cook_worker(
     }
 
     let store = crate::agents::agent_task_service::CookRecipeStore::from_current_data_root()?;
-    let wait = match crate::agents::agent_task_service::terminal_cook_supervision_step(
+    match crate::agents::agent_task_service::terminal_cook_supervision_step(
         &store,
         &request.cook_id,
         &request.run_id,
     )? {
         Some(WorkJobStep::Complete(result)) => return Ok(WorkJobStep::Complete(result)),
-        Some(WorkJobStep::Continue { wait, .. }) => Some(wait),
-        None => None,
-    };
-    if let Some(wait) = wait {
-        return Ok(WorkJobStep::Continue {
-            checkpoint: to_checkpoint(&request)?,
-            progress,
-            wait,
-        });
+        Some(WorkJobStep::Continue { wait, progress, .. }) => {
+            return Ok(WorkJobStep::Continue {
+                checkpoint: to_checkpoint(&request)?,
+                progress,
+                wait,
+            })
+        }
+        None => {}
     }
     request.worker = Some(spawn_terminal_cook_worker(&request)?);
     Ok(WorkJobStep::Continue {
@@ -3493,7 +3502,9 @@ impl crate::agents::agent_task_service::AgentTaskCookAttemptDispatcher
                     match agent_task_lifecycle::record_pre_execution_failure(
                         run_id,
                         &plan,
-                        "lab_handoff_preacceptance",
+                        error.details["pre_execution_phase"]
+                            .as_str()
+                            .unwrap_or("lab_handoff_preacceptance"),
                         &error,
                     ) {
                         Ok(_) => error.with_hint(recovery),
@@ -3750,10 +3761,6 @@ fn inline_portable_settings_profiles(
                 (&test.setting_args, "test")
             }
             _ => return Ok(args.to_vec()),
-        },
-        Commands::Bench(bench) => match bench.portable_settings() {
-            Some(settings) => (settings, "bench"),
-            None => return Ok(args.to_vec()),
         },
         _ => return Ok(args.to_vec()),
     };
@@ -4538,6 +4545,9 @@ fn durable_lab_preacceptance_transport_error(
     selected_runner: &str,
     mut error: Error,
 ) -> Error {
+    if error.code == homeboy::core::ErrorCode::DependencyHydrationFailed {
+        return error;
+    }
     error.retryable = Some(true);
     let is_transport = matches!(
         error.code.as_str(),
@@ -4931,6 +4941,7 @@ fn controller_owns_agent_task_lifecycle_command(cli: &Cli) -> homeboy::core::Res
             Some(&args.run_id)
         }
         AgentTaskCommand::Recover(args) => Some(&args.id),
+        AgentTaskCommand::Status(args) if args.batch.is_some() => return Ok(true),
         AgentTaskCommand::Status(args)
             if !args.exact
                 && crate::agents::agent_task_service::is_github_pull_request_url(&args.run_id) =>

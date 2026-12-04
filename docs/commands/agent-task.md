@@ -58,7 +58,7 @@ so concurrent submitters admit exactly one Cook.
 `cook --task-url <url>` refuses to admit a second Cook while another Cook for
 the same task URL is in flight. The validation error's
 `details.concurrent_task_cook` names that Cook's `cook_id`, `run_id`, `status`,
-`phase`, `status_command` and `cancel_command`. Task URLs match ignoring query,
+`phase`, `status_command`, and `cancel_command`. Task URLs match ignoring query,
 fragment, trailing slash and case. Terminal Cooks (succeeded, failed, cancelled,
 or `candidate_recoverable` with no live owner) do not block a fresh Cook. Cooks
 that both name an explicit `--head` and push different heads are separate slices
@@ -221,6 +221,7 @@ Choosing between the commands that act on an existing run:
 | `run-plan` | Run an `AgentTaskPlan` through the built-in Pi executor. |
 | `run <run-id>` | Execute one exact durable run id, bypassing older queued work. |
 | `status <run-id\|cook-id\|pr-url> [--exact] [--watch]` | Read durable run status. A GitHub PR URL resolves to its recorded publishing Cook; `--exact` requires a concrete run ID and bypasses alias resolution. `--watch` emits changed snapshots and exits when terminal or timed out. |
+| `status --batch <workflow-instance>` | Read one compact row per declared child of a cook-batch instance. `status <id> <id> ...` and `status --all` use the same columns. |
 | `status <cook-id\|run-id> --summary` | Print one line from the local durable store, without runner probes. Use a full ID; Cook IDs follow the latest recorded attempt. |
 | `reconcile <run-id>\|--all [--dry-run\|--apply]` | Preview one durable run/group or the active fleet; mutate only with `--apply`. |
 | `artifacts <run-id>` | List artifacts and evidence refs recorded for a completed run. |
@@ -294,7 +295,7 @@ Machine-readable `cook`, `recover`, `recover --candidate-ref`, and `status` resp
 | Subcommand | Purpose |
 |---|---|
 | `cook` | Run one workspace task through the patch-artifact handoff workflow. |
-| `fanout cook-batch <issue-url>... --repo <repo>` | Cook independent issues as one workflow instance: one child Cook per issue, a bounded wave, and a join gate. |
+| `fanout cook-batch <issue-url>... \| --manifest <file> --repo <repo>` | Cook independent tasks as one workflow instance: one child Cook per issue, a bounded wave, and a join gate. |
 | `batch-prepare <issue-url>... --repo <repo>` | The `prepare` step of a cook-batch: resolve the base once, name each child, and prepare the shared Lab workspace bundle. |
 | `recover <id>` | Plan or admit the next action. See [Recovery](#recovery). |
 | `review <run-id>` | Build a durable aggregate review envelope from run state, logs, artifacts, and promotion hints. |
@@ -332,6 +333,25 @@ Every child needs a deterministic gate from `--verify`, `--verify-file`,
 `--private-verify`, `--private-verify-file`, `--verify-bench`, `--repro`, or
 `--repro-file`.
 
+For work outside GitHub, pass `--manifest tasks.json --repo homeboy` instead
+of positional issue URLs. A manifest is a non-empty JSON array, for example:
+
+```json
+[
+  {"prompt_file":"prompts/github.md", "task_url":"https://github.com/Extra-Chill/homeboy/issues/6453"},
+  {"prompt_file":"prompts/linear.md", "task_url":"https://linear.app/example/issue/ENG-12", "slug":"eng-12"},
+  {"prompt_file":"prompts/internal.md", "branch":"fix/internal-task"}
+]
+```
+
+Prompt files are read relative to the manifest and snapshotted in the compiled
+workflow. Each child needs a unique destination: `branch` is used verbatim,
+`slug` becomes `<prefix>/<slug>`, and a URL alone gets a stable URL-derived
+branch. With no `task_url`, supply `branch` or `slug`; the child runs as a plain
+prompt Cook. Manifest prompts can appear in preview output and workflow records;
+keep credentials out of them. The `prepare` step still resolves and shares the
+base, while the manifest supplies the fan-out items directly.
+
 Cook and cook-batch share the same provider, model, evidence, attempt and gate
 options. Batch forwards explicitly supplied options unchanged to each child;
 relative verification-file paths are anchored at the operator's working directory.
@@ -343,6 +363,11 @@ The instance id is derived from the compiled definition, so re-running the same 
 succeeded instance, and retries a failed or cancelled one as a fresh instance
 resumed from it; `--fanout-id NAME` runs the same batch as a separate instance.
 
+- `homeboy agent-task status --batch <instance>` shows one row per declared
+  child, including children not yet admitted: Cook ID, state, PR URL,
+  passed/failed/pending candidate gate counts, and elapsed time. JSON uses
+  `elapsed_ms` for duration and null for unavailable values (shown as `-` in
+  the terminal view). `--run-plan` returns it as `batch_status_command`.
 - `homeboy workflow cancel <instance>` cancels the instance and every child step
   it is running; no further child starts.
 
@@ -600,14 +625,14 @@ admitted workflow; the same `--private-gate-reveal` policy applies to each child
 
 ### Bench compare gates
 
-`--verify-bench <spec.json>` (repeatable) attaches `homeboy bench compare` as a
+`--verify-bench <spec.json>` (repeatable) attaches `homeboy workload compare --kind bench` as a
 visible gate that compares the Cook's immutable base with the candidate on a
 corpus. The spec's `fail_on` (`new-blockers`, `regressions` or `never`) decides
 pass or fail. The compare runs both sides itself, so a red bench gate is never
 replayed on the base or accepted as an inherited failure. The compare artifact
 and its aggregate summary appear in the gate result, in
 `cook_summary.gates[].bench_compare`, and in the notification. See
-[`bench compare`](bench.md#as-a-cook-gate) for the spec fields.
+[`bench compare`](workload.md#as-a-cook-gate) for the spec fields.
 
 ### Repro gates
 
@@ -1358,6 +1383,8 @@ is recorded in `replacement_gate_job_adoptions`.
 
 If the recorded destination for a rebased PR continuation is back at the exact, clean PR head it started from, recovery reapplies the attempt's harvested candidate before running gates. It does not reset a dirty destination or a destination that moved to another branch or commit.
 
+Lab Cook hydrates the workspace base on its placement runner before starting the provider. A deterministic install failure stops the Cook as `dependency_hydration_failed`; `diagnose` includes the package manager's error output. When dependency inputs and the runner toolchain match, the provider workspace and gates can reuse the installed outputs. If dependency setup fails deterministically during a gate, Cook stops automatic re-gating without judging the candidate. To verify the preserved candidate on a different environment, run `homeboy agent-task recover <run> --regate --placement local`.
+
 A wall-clock timeout names the effective limit and its source and suggests a higher `--gate-timeout-seconds` value. To re-run the timed-out gate on the preserved candidate, pass that higher limit to `homeboy agent-task recover <run> --regate`; replaying the same or a lower limit is refused. For future Cooks, set `agent_task.gate_timeout_seconds` in the component config.
 
 An admitted recovery (including `--regate`) names its controller daemon step job, not an undecided placement. `status` includes `recovery_step` with the intent, job, step, state and exit code; a failure before any new gates start is shown as the current blocker instead of being hidden behind the candidate's original gates. `diagnose` includes the same execution as `recovery_attempt` and prioritizes its recorded failure. While a step is in flight, `recovery_step.progress` carries the latest lines of the step job's own log (`latest`, `recent_lines`, `log_path`), such as the gate run in flight and the verdicts of finished runs, and `diagnose` summarizes the step with its latest line, so a long regate does not look hung. In-flight steps direct the operator to status/watch; admission is not proof that the gates passed.
@@ -1472,6 +1499,12 @@ Diagnosis classifies failures from recorded evidence and never reruns gates.
 `gate_failure_outputs` retains the failed command, exit code, and bounded
 output tail even when the runner is unavailable. Replay admission has an
 independent 500 ms budget; a timeout does not suppress the rest of the diagnosis.
+
+When the recorded failure is an unresolvable base, a merged or closed pull
+request, or another Cook already owning the work, `recovery_step.kind` is
+`not_recoverable`. Its `reason` explains what blocked the Cook, and its
+`operator_step` points to correcting the base, handling the pull request, or
+following the owning Cook instead of replaying the same inputs with `recover`.
 
 After a failed Lab Cook handoff, `recovery_placement` shows the recorded
 placement decision and runner, plus bounded observations of runner readiness

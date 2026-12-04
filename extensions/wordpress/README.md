@@ -43,7 +43,7 @@ homeboy review lint <component-id> --fix
 homeboy review build <component-id>
 
 # Benchmark configured workloads
-homeboy bench <component-id>
+homeboy workload run --kind bench <component-id>
 
 # Run a scenario trace
 homeboy trace <component-id> --scenario <name>

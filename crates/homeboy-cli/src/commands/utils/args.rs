@@ -23,14 +23,12 @@ struct CliFlagSpec {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PassthroughCommand {
-    Bench,
     Test,
 }
 
 impl PassthroughCommand {
     fn path(self) -> &'static [&'static str] {
         match self {
-            PassthroughCommand::Bench => &["bench"],
             PassthroughCommand::Test => &["review", "test"],
         }
     }
@@ -100,7 +98,7 @@ pub(crate) fn filter_passthrough_args(command: PassthroughCommand, args: &[Strin
 /// each (#11755).
 ///
 /// Only the FIRST separator is marked. A later one is the runner's own
-/// argument — `homeboy bench comp -- sh -c -- inner` — and marking it injected
+/// argument — `homeboy workload run --kind bench comp -- sh -c -- inner` — and marking it injected
 /// the sentinel into the argv Homeboy forwards verbatim.
 pub(crate) fn mark_explicit_passthrough(args: Vec<String>) -> Vec<String> {
     let Some(separator) = argv_separator_index(&args) else {
@@ -111,11 +109,10 @@ pub(crate) fn mark_explicit_passthrough(args: Vec<String>) -> Vec<String> {
     let supports_passthrough = Cli::try_parse_from(&args).is_ok_and(|cli| {
         matches!(
             cli.command,
-            Commands::Bench(_)
-                | Commands::Review(crate::commands::review::ReviewArgs {
-                    command: Some(crate::commands::review::ReviewCommand::Test(_)),
-                    ..
-                })
+            Commands::Review(crate::commands::review::ReviewArgs {
+                command: Some(crate::commands::review::ReviewCommand::Test(_)),
+                ..
+            })
         )
     });
     if !supports_passthrough {
@@ -456,18 +453,11 @@ mod normalize_tests {
 
     #[test]
     fn owned_flag_before_separator_and_explicit_passthrough_stay_distinct() {
-        for (command, owned, passthrough) in [
-            (
-                &["review", "test"][..],
-                &["--changed-since", "origin/main"][..],
-                "--filter=SmokeTest",
-            ),
-            (
-                &["bench"][..],
-                &["--iterations", "1"][..],
-                "--filter=Scenario",
-            ),
-        ] {
+        for (command, owned, passthrough) in [(
+            &["review", "test"][..],
+            &["--changed-since", "origin/main"][..],
+            "--filter=SmokeTest",
+        )] {
             let mut input = argv(&["homeboy"]);
             input.extend(argv(command));
             input.push("my-comp".to_string());
@@ -481,46 +471,6 @@ mod normalize_tests {
 
             assert_eq!(normalize(input), expected, "{command:?}");
         }
-    }
-
-    #[test]
-    fn only_the_first_separator_is_marked_so_a_nested_one_reaches_the_runner() {
-        // A second separator is the runner's own argument. Marking every one
-        // of them injected the sentinel into the argv Homeboy forwards
-        // verbatim, so `sh -c -- inner` reached the runner with a homeboy
-        // token wedged into it.
-        let input = argv(&[
-            "homeboy", "bench", "my-comp", "--", "sh", "-c", "--", "inner",
-        ]);
-        let normalized = normalize(input);
-
-        assert_eq!(
-            normalized,
-            argv(&[
-                "homeboy",
-                "bench",
-                "my-comp",
-                "--",
-                EXPLICIT_PASSTHROUGH_SENTINEL,
-                "sh",
-                "-c",
-                "--",
-                "inner",
-            ])
-        );
-
-        // What clap hands the `last = true` field, filtered: the runner's
-        // command, nested separator intact and sentinel-free.
-        let passthrough: Vec<String> = normalized
-            .iter()
-            .skip_while(|arg| arg.as_str() != "--")
-            .skip(1)
-            .cloned()
-            .collect();
-        assert_eq!(
-            super::filter_passthrough_args(super::PassthroughCommand::Bench, &passthrough),
-            argv(&["sh", "-c", "--", "inner"])
-        );
     }
 
     #[test]
@@ -552,25 +502,6 @@ mod normalize_tests {
         assert_eq!(
             super::filter_passthrough_args(super::PassthroughCommand::Test, &passthrough),
             argv(&["--format", "json", "--test-threads", "1"])
-        );
-    }
-
-    #[test]
-    fn without_the_separator_the_filter_still_strips_a_command_owned_flag() {
-        // The other side of the same contract, on a flag the command really
-        // does own today: `bench` declares `--format` via `PresentationArgs`.
-        // Unmarked, the filter removes it and the value it consumes — which is
-        // exactly why the separator has to be marked, and exactly what would
-        // have happened to libtest's `--format` without it.
-        let unmarked = argv(&["--format", "json"]);
-        assert!(
-            super::filter_passthrough_args(super::PassthroughCommand::Bench, &unmarked).is_empty()
-        );
-
-        let marked = argv(&[EXPLICIT_PASSTHROUGH_SENTINEL, "--format", "json"]);
-        assert_eq!(
-            super::filter_passthrough_args(super::PassthroughCommand::Bench, &marked),
-            argv(&["--format", "json"])
         );
     }
 }
@@ -1134,9 +1065,6 @@ impl PresentationArgs {
     }
 
     /// True when the caller asked for the compact summary.
-    pub(crate) fn is_summary(&self) -> bool {
-        matches!(self.detail, DetailLevel::Summary)
-    }
 
     /// Fold a command's boolean `--json` flag into this group.
     ///

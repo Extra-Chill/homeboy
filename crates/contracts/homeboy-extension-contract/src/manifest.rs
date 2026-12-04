@@ -148,8 +148,6 @@ pub struct ExtensionManifest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub test: Option<TestConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub bench: Option<BenchConfig>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub trace: Option<TraceConfig>,
     /// Extension-declared workload kinds, keyed by kind (#15840). Core runs
     /// whatever is declared here through `homeboy workload --kind <kind>`
@@ -334,13 +332,6 @@ impl ExtensionManifest {
             .is_some()
     }
 
-    pub fn has_bench(&self) -> bool {
-        self.bench
-            .as_ref()
-            .and_then(|c| c.extension_script.as_ref())
-            .is_some()
-    }
-
     /// Whether this extension declares any workload kind.
     pub fn has_workloads(&self) -> bool {
         !self.workloads.is_empty()
@@ -378,12 +369,6 @@ impl ExtensionManifest {
 
     pub fn test_script(&self) -> Option<&str> {
         self.test
-            .as_ref()
-            .and_then(|c| c.extension_script.as_deref())
-    }
-
-    pub fn bench_script(&self) -> Option<&str> {
-        self.bench
             .as_ref()
             .and_then(|c| c.extension_script.as_deref())
     }

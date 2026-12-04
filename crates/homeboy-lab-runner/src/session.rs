@@ -510,6 +510,8 @@ pub struct RunnerBinaryConvergence {
     /// The runner host's `PATH` binaries the install's refresh converged.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub path_binaries: Vec<crate::HomeboyPathBinarySync>,
+    #[serde(default)]
+    pub readopted_jobs: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]

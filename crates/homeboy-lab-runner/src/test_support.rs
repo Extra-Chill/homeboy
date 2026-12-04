@@ -16,7 +16,12 @@ pub(crate) fn isolated_process() -> bool {
         .name()
         .expect("named libtest thread")
         .to_owned();
-    if std::env::var(CHILD).as_deref() == Ok(name.as_str()) {
+    // Nextest already runs each named test in its own process. Avoid a
+    // redundant re-exec there and let nextest capture the test's own failure.
+    let nextest_isolated = std::env::var("NEXTEST_EXECUTION_MODE").as_deref()
+        == Ok("process-per-test")
+        && std::env::var("NEXTEST_TEST_NAME").as_deref() == Ok(name.as_str());
+    if nextest_isolated || std::env::var(CHILD).as_deref() == Ok(name.as_str()) {
         return false;
     }
     let mut command = std::process::Command::new(std::env::current_exe().expect("test executable"));
@@ -26,7 +31,8 @@ pub(crate) fn isolated_process() -> bool {
     let output = homeboy_core::test_support::bounded_output(command);
     assert!(
         output.status.success(),
-        "isolated test {name} failed:\n{}\n{}",
+        "isolated test {name} failed ({}):\n{}\n{}",
+        output.status,
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );

@@ -31,15 +31,14 @@ fn write_bench_extension(home: &Path) {
         r#"{
             "name": "Fixture Bench",
             "version": "0.0.0",
-            "structured_sidecars": { "bench.results": true },
-            "bench": { "extension_script": "bench-runner.sh" }
+            "workloads": { "bench": { "script": "bench-runner.sh" } }
         }"#,
     )
     .expect("write extension manifest");
     let script = extension_dir.join("bench-runner.sh");
     homeboy_test_support::write_executable(&script, r#"#!/bin/sh
-cat > "$HOMEBOY_BENCH_RESULTS_FILE" <<JSON
-{"component_id":"$HOMEBOY_COMPONENT_ID","iterations":${HOMEBOY_BENCH_ITERATIONS:-0},"scenarios":[{"id":"recovery","iterations":${HOMEBOY_BENCH_ITERATIONS:-0},"metrics":{"p95_ms":1.0}}],"metric_policies":{"p95_ms":{"direction":"lower_is_better"}}}
+cat > "$HOMEBOY_WORKLOAD_RESULTS_FILE" <<JSON
+{"schema":"homeboy/workload-result/v1","kind":"$HOMEBOY_WORKLOAD_KIND","status":"pass","cases":[{"case_id":"recovery","status":"pass"}],"metrics":{"recovery/p95_ms":1.0}}
 JSON
 "#, 0o755)
     .expect("write bench runner");
@@ -201,13 +200,14 @@ fn bench_repairs_missing_linked_rig_source_from_path_override() {
 
     let checkout_b_text = checkout_b.path().to_str().expect("checkout B path");
     let args = [
+        "workload",
+        "run",
+        "--kind",
         "bench",
         "--rig",
         "stale-rig",
         "--path",
         checkout_b_text,
-        "--iterations",
-        "1",
     ];
     assert_success(run_homeboy(&context, &args), &args);
 
@@ -240,13 +240,14 @@ fn bench_recovery_preserves_conflicting_user_owned_rig() {
     let output = run_homeboy(
         &context,
         &[
+            "workload",
+            "run",
+            "--kind",
             "bench",
             "--rig",
             "stale-rig",
             "--path",
             checkout_b_text,
-            "--iterations",
-            "1",
         ],
     );
 

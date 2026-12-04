@@ -51,7 +51,7 @@ fn runner_manifest_preflight(
         runner,
         homeboy_path,
         candidate_version,
-        &mut runner::exec,
+        &mut exec_upgrade_command,
     )
 }
 
@@ -61,12 +61,8 @@ fn runner_manifest_preflight_with_executor(
     candidate_version: &str,
     exec: &mut impl FnMut(&str, RunnerExecOptions) -> Result<(runner::RunnerExecOutput, i32)>,
 ) -> Option<String> {
-    // Resolved once: every query in this preflight is read-only and must use
-    // the same transport the runner currently admits.
-    let allow_diagnostic_ssh = diagnostic_ssh_is_permitted(&runner.id);
     let inventory_command = crate::execution::runner_extension_inventory_command(homeboy_path);
-    let inventory_options =
-        runner_manifest_query_options(runner, inventory_command, allow_diagnostic_ssh);
+    let inventory_options = RunnerExecOptions::raw_command(inventory_command);
     let (inventory_output, inventory_exit_code) = match exec(&runner.id, inventory_options) {
         Ok(result) => result,
         Err(error) => {
@@ -111,56 +107,19 @@ fn runner_manifest_preflight_with_executor(
     None
 }
 
-fn runner_manifest_query_options(
-    runner: &Runner,
-    command: Vec<String>,
-    allow_diagnostic_ssh: bool,
-) -> RunnerExecOptions {
-    let mut options = runner_exec_options(runner, command);
-    options.print_handoff = false;
-    options.mirror_evidence = false;
-    options.allow_diagnostic_ssh = allow_diagnostic_ssh;
-    // This preflight only reads the runner's extension inventory; it has no
-    // need for SSH specifically. `allow_diagnostic_ssh` is a *force*, not a
-    // permit, so leaving it set made the query demand the one transport a
-    // runner with a fresh connected daemon is documented to refuse — failing
-    // the preflight and aborting the whole controller upgrade (#13686).
-    //
-    // The flag cannot simply be cleared: a disconnected SSH runner has no
-    // daemon session, so transport selection would fall through to
-    // `Unavailable` and lose the path it relies on today. Mirror the runner's
-    // own admission rule instead.
-    //
-    // The query gates the runner refresh that clears build skew, so it is
-    // admitted as convergence like that refresh: a loaded Lab otherwise
-    // queues this read-only inventory behind bulk workload and stalls the
-    // whole upgrade in preflight for as long as the pressure lasts.
-    options.env.insert(
-        homeboy_core::runner_pressure::ADMISSION_CLASS_ENV.to_string(),
-        homeboy_core::runner_pressure::CONVERGENCE_ADMISSION_CLASS.to_string(),
-    );
-    options
-}
-
-/// Whether diagnostic SSH is currently the runner's admissible transport.
-///
-/// Mirrors the execution layer's own rule: SSH is for a disconnected or
-/// non-fresh daemon, and a fresh connected daemon must be reached through
-/// normal exec so admission stays attributed to it.
-///
-/// An unreadable status preserves the historical behaviour rather than
-/// inventing a refusal: preflight then fails on the exec itself, with the
-/// transport error the operator can act on.
-fn diagnostic_ssh_is_permitted(runner_id: &str) -> bool {
-    match crate::connection::status(runner_id) {
-        Ok(status) => diagnostic_ssh_is_permitted_for(&status),
-        Err(_) => true,
+fn exec_upgrade_command(
+    runner_id: &str,
+    options: RunnerExecOptions,
+) -> Result<(runner::RunnerExecOutput, i32)> {
+    let runner = runner::load(runner_id)?;
+    if runner.kind == RunnerKind::Ssh {
+        let timeout = options
+            .diagnostic_ssh_timeout
+            .unwrap_or(crate::homeboy_refresh::SSH_REFRESH_TIMEOUT);
+        crate::execution::exec_runner_maintenance(&runner, options, timeout)
+    } else {
+        runner::exec(runner_id, options)
     }
-}
-
-/// The transport decision itself, over an already-resolved status.
-fn diagnostic_ssh_is_permitted_for(status: &RunnerStatusReport) -> bool {
-    !status.connected || !status.daemon_fresh_for_admission()
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -306,95 +265,6 @@ mod manifest_preflight_tests {
             .contains("omitted core_compatibility"));
     }
 
-    fn status_report(connected: bool) -> RunnerStatusReport {
-        RunnerStatusReport {
-            runner_id: "lab-a".to_string(),
-            connected,
-            state: if connected {
-                crate::session::RunnerSessionState::Connected
-            } else {
-                crate::session::RunnerSessionState::Disconnected
-            },
-            session: None,
-            stale_daemon: None,
-            configured_job_binary_build_identity: None,
-            daemon_freshness: connected.then_some(homeboy_core::daemon::DaemonFreshnessReport {
-                fresh: true,
-                stale_reason_code: None,
-                restartable: false,
-                lease_id: Some("lease-test".to_string()),
-                pid: Some(42),
-                recovery_evidence: Some(homeboy_core::daemon::DaemonRecoveryEvidence::Recoverable),
-                ownership_evidence: None,
-                daemon_version: None,
-                daemon_build_identity: None,
-                runtime_paths: None,
-                active_jobs: 0,
-                termination_evidence: None,
-                repair_plan: Vec::new(),
-            }),
-            active_jobs: Vec::new(),
-            active_runner_jobs: Vec::new(),
-            stale_runner_jobs: Vec::new(),
-            active_job_count: 0,
-            stale_runner_job_count: 0,
-            active_job_state: crate::session::RunnerActiveJobState::NotQueried,
-            active_job_source: None,
-            active_job_error: None,
-            active_job_recovery_evidence: None,
-            recent_observation_failure: None,
-            session_path: "test".to_string(),
-        }
-    }
-
-    /// The manifest preflight must follow the runner's own admission rule.
-    ///
-    /// Forcing diagnostic SSH made this read-only query demand the one
-    /// transport a runner with a fresh connected daemon refuses, which failed
-    /// the preflight and aborted the entire controller upgrade (#13686).
-    /// Clearing the flag unconditionally is equally wrong: a disconnected SSH
-    /// runner has no daemon session, so transport selection would fall through
-    /// to `Unavailable`.
-    #[test]
-    fn manifest_preflight_prefers_the_daemon_and_keeps_ssh_when_disconnected() {
-        let connected_fresh = status_report(true);
-        assert!(
-            connected_fresh.daemon_fresh_for_admission(),
-            "fixture must model a fresh daemon"
-        );
-        assert!(
-            !diagnostic_ssh_is_permitted_for(&connected_fresh),
-            "a fresh connected daemon must be reached through normal exec"
-        );
-
-        assert!(
-            diagnostic_ssh_is_permitted_for(&status_report(false)),
-            "a disconnected runner must keep diagnostic SSH"
-        );
-
-        // The decision must actually reach the exec options. Asserting only the
-        // predicate would pass even if the result were never wired in.
-        let runner = ssh_runner();
-        let command = vec!["homeboy".to_string(), "extension".to_string()];
-        assert!(
-            !runner_manifest_query_options(&runner, command.clone(), false).allow_diagnostic_ssh,
-            "a refused diagnostic SSH decision must clear the exec flag"
-        );
-        let options = runner_manifest_query_options(&runner, command, true);
-        assert!(
-            options.allow_diagnostic_ssh,
-            "a permitted diagnostic SSH decision must keep the exec flag"
-        );
-        assert_eq!(
-            options
-                .env
-                .get(homeboy_core::runner_pressure::ADMISSION_CLASS_ENV)
-                .map(String::as_str),
-            Some(homeboy_core::runner_pressure::CONVERGENCE_ADMISSION_CLASS),
-            "the preflight inventory is admitted as convergence, not queued behind bulk pressure"
-        );
-    }
-
     #[test]
     fn controller_only_extension_absent_from_runner_inventory_is_not_queried() {
         let runner = ssh_runner();
@@ -497,7 +367,16 @@ pub fn upgrade_configured_runners(
     extension_updates: &[ExtensionUpgradeEntry],
     promotion_lease: Option<&homeboy_core::runtime_promotion::RuntimePromotionLease>,
 ) -> Result<(Vec<RunnerUpgradeEntry>, Vec<RunnerUpgradeEntry>)> {
-    let runners = runner_upgrade_targets(runner_targets)?;
+    let runners = if runner_targets.is_empty() {
+        runner::list()?
+            .into_iter()
+            .filter(|runner| {
+                crate::connection::status(&runner.id).is_ok_and(|status| status.is_connected())
+            })
+            .collect()
+    } else {
+        runner_upgrade_targets(runner_targets)?
+    };
     if runners.is_empty() {
         return Ok((vec![], vec![]));
     }
@@ -516,7 +395,7 @@ pub fn upgrade_configured_runners(
             let (updated, skipped) = upgrade_runners(
                 &runners,
                 extension_updates,
-                runner::exec,
+                exec_upgrade_command,
                 runner::status,
                 expected_controller_identity,
             );
@@ -560,6 +439,8 @@ pub(crate) fn upgrade_runners(
     let target = runner_upgrade_target(expected_controller_identity);
     let mut updated = Vec::new();
     let mut skipped = Vec::new();
+    let deadline = std::time::Instant::now() + RUNNER_EXTENSION_SYNC_BUDGET;
+    let mut exec = within_deadline(deadline, &mut exec);
 
     for runner in runners {
         let entry = upgrade_runner_with_executor(
@@ -571,15 +452,8 @@ pub(crate) fn upgrade_runners(
             &mut converge_configured_runner_binary,
         );
         if entry.success {
-            homeboy_core::log_status!(
-                "upgrade",
-                "  {} {}",
-                entry.runner_id,
-                runner_upgrade_summary(&entry)
-            );
             updated.push(entry);
         } else {
-            homeboy_core::log_status!("upgrade", "  {} skipped: {}", entry.runner_id, entry.detail);
             skipped.push(entry);
         }
     }
@@ -727,12 +601,7 @@ pub fn upgrade_runner_with_executor(
             .is_some()
             .then(|| "runner daemon still runs another homeboy build".to_string()),
         recovery_commands: (!success)
-            .then(|| {
-                vec![format!(
-                    "homeboy upgrade --upgrade-runner {}",
-                    shell_arg(&runner.id)
-                )]
-            })
+            .then(|| vec![runner_upgrade_recovery_command(&runner.id)])
             .unwrap_or_default(),
         extensions_synced,
         extensions_skipped,
@@ -740,6 +609,7 @@ pub fn upgrade_runner_with_executor(
         stale_daemon,
         daemon_previous_version: None,
         daemon_new_version: None,
+        readopted_jobs: convergence.readopted_jobs,
         service_binaries: Vec::new(),
         path_binaries,
         exit_code: i32::from(!success),
@@ -855,6 +725,7 @@ mod upgrade_runner_tests {
                 target,
                 || remote("0.400.0"),
                 || ControllerReleaseInstall::Installed {
+                    readopted_jobs: 0,
                     identity: Some(INSTALLED.to_string()),
                     path_binaries: vec![crate::HomeboyPathBinarySync {
                         path: "/home/lab/.local/bin/homeboy".to_string(),

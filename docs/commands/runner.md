@@ -122,7 +122,7 @@ Commands that are both resource-policy hot and portable for Lab offload (full `l
 - `--placement local` keeps a portable hot command local even when a default Lab runner is available. It explicitly overrides `/lab/local_execution` and is recorded as `placement_local_override` on observed runs.
 - `lab.preferred_runner` is used when it names an SSH runner, even if that runner is not connected yet.
 - Without `lab.preferred_runner`, Homeboy auto-selects only when exactly one SSH runner is configured or exactly one SSH runner is already connected.
-- With a preferred or uniquely configured Lab runner, `homeboy bench <component>` routes to Lab directly; `--runner <id>` is only needed to override an ambiguous or non-default runner selection.
+- With a preferred or uniquely configured Lab runner, `homeboy workload run --kind bench <component>` routes to Lab directly; `--runner <id>` is only needed to override an ambiguous or non-default runner selection.
 - Local runners are never auto-selected.
 - If the auto-selected runner is disconnected, Homeboy attempts a short bounded `runner connect` before execution. If the attempt fails, local fallback is permitted only if the placement and local execution policies allow it.
 - Explicit `--runner <id>` also attempts to connect a disconnected runner, but connection failure remains a command error instead of falling back silently.

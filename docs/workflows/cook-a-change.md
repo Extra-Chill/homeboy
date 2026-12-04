@@ -141,11 +141,12 @@ homeboy agent-task fanout cook-batch --repo homeboy \
   --verify 'cargo fmt --all -- --check' --max-concurrency 2 --join all --run-plan \
   https://github.com/Extra-Chill/homeboy/issues/123 \
   https://github.com/Extra-Chill/homeboy/issues/124
-homeboy runs show "$instance" --format json
+homeboy agent-task status --batch "$instance"
 ```
 
-Save `instance` and `status_command` from admission. In `runs show`, read
-`payload.children[]` for each Cook's `state` and `pr_url` when published.
+Save `instance` and `batch_status_command` from admission. `status --batch`
+prints one row per child: Cook ID, state, PR URL, gate counts, and elapsed time.
+`runs show "$instance"` keeps the full per-child record.
 Follow a stopped child by its `child_id` using the same diagnose/recover loop.
 A successful batch join is not proof the pull requests have merged.
 
