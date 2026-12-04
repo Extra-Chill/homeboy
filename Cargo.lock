@@ -1092,10 +1092,12 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "homeboy-core",
+ "homeboy-engine-primitives",
  "homeboy-extension-contract",
  "homeboy-finding",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

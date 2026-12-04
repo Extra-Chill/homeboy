@@ -47,6 +47,7 @@ use crate::core::io::output_file::{write_output_file_atomically, OutputWriteOpti
 
 #[cfg(all(test, unix))]
 mod ai_tests;
+mod batch;
 mod observation;
 pub(super) mod raw_output;
 
@@ -154,6 +155,8 @@ pub struct ReviewArgs {
 
 #[derive(Subcommand)]
 pub enum ReviewCommand {
+    /// Gate an ordered batch of pull requests together, without publishing
+    Batch(batch::BatchArgs),
     /// Review a committed candidate with an operator-installed AI reviewer
     Ai(ReviewAiArgs),
     /// Lint a component
@@ -181,6 +184,7 @@ impl ReviewCommand {
     fn lab_label(&self) -> &'static str {
         match self {
             Self::Ai(_) => "review ai",
+            Self::Batch(_) => "review batch",
             Self::Lint(_) => "review lint",
             Self::Test(_) => "review test",
             Self::Build(_) => "review build",
@@ -234,6 +238,20 @@ impl ReviewArgs {
         }
 
         self.command = Some(match command {
+            ReviewCommand::Batch(mut child) => {
+                if self.changed.is_scoped()
+                    || self.ai
+                    || self.baseline_args.baseline
+                    || self.baseline_args.ratchet
+                {
+                    return Err(unsupported_nested_option(
+                        "batch uses its own target and does not support AI, markdown, or baseline writes",
+                    ));
+                }
+                merge_component_args(&mut self.comp, &mut child.comp)?;
+                merge_extension_ids(&mut self.extension_override, &mut child.extension_override);
+                ReviewCommand::Batch(child)
+            }
             ReviewCommand::Ai(mut child) => {
                 merge_component_args(&mut self.comp, &mut child.comp)?;
                 merge_changed_scope(&mut self.changed, &mut child.changed)?;
@@ -315,6 +333,7 @@ impl ReviewArgs {
     pub(crate) fn nested_component_args(&self) -> Option<&PositionalComponentArgs> {
         match self.command.as_ref()? {
             ReviewCommand::Ai(args) => Some(&args.comp),
+            ReviewCommand::Batch(args) => Some(&args.comp),
             ReviewCommand::Lint(args) => Some(&args.comp),
             ReviewCommand::Test(args) => Some(&args.comp),
             ReviewCommand::Build(_) | ReviewCommand::Ci(_) => None,
@@ -324,6 +343,7 @@ impl ReviewArgs {
     pub(crate) fn effective_extension_override_ids(&self) -> &[String] {
         match self.command.as_ref() {
             Some(ReviewCommand::Ai(args)) => &args.extension_override.extensions,
+            Some(ReviewCommand::Batch(args)) => &args.extension_override.extensions,
             Some(ReviewCommand::Lint(args)) => &args.extension_override.extensions,
             Some(ReviewCommand::Test(args)) => &args.extension_override.extensions,
             Some(ReviewCommand::Build(args)) => &args.extension_override.extensions,
@@ -376,7 +396,7 @@ impl ReviewArgs {
                     &args.comp,
                     &args.changed.since,
                 )),
-                ReviewCommand::Build(_) | ReviewCommand::Ci(_) => Some(LabCommandContract::local_only(
+                ReviewCommand::Batch(_) | ReviewCommand::Build(_) | ReviewCommand::Ci(_) => Some(LabCommandContract::local_only(
                     command.lab_label(),
                     "this nested review subcommand has no portable Lab contract",
                 )),
@@ -702,6 +722,7 @@ pub fn run(mut args: ReviewArgs) -> CmdResult<Value> {
                 "test",
             )
         }
+        Some(ReviewCommand::Batch(child)) => to_value(batch::run(child, args)),
         Some(ReviewCommand::Build(build_args)) => to_value(build::run(build_args)),
         Some(ReviewCommand::Ci(args)) => to_value(ci::run(args)),
         None => to_value(run_umbrella(args)),
