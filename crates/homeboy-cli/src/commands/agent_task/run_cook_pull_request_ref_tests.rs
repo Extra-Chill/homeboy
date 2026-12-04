@@ -48,12 +48,9 @@ fn cook_pr_refs_resolve_for_linked_worktree_and_repo_preview_with_fake_gh() {
     let pr_head = homeboy::core::git::run_git(&linked, &["rev-parse", "HEAD"], "PR head").unwrap();
     let bin = tempfile::tempdir().expect("fake gh bin");
     let gh = bin.path().join("gh");
-    homeboy_test_support::write_executable(
-        &gh,
-        "#!/bin/sh\nprintf '{\"baseRefName\":\"release\",\"headRefName\":\"feature\"}'\n",
-        0o755,
-    )
-    .expect("fake gh");
+    let pr = r#"{"base":{"ref":"release","repo":{"default_branch":"release"}},"head":{"ref":"feature"}}"#;
+    let pr_script = format!("#!/bin/sh\nprintf '%s' '{pr}'\n");
+    homeboy_test_support::write_executable(&gh, &pr_script, 0o755).expect("fake gh");
 
     crate::test_support::with_isolated_home(|_| {
         // PATH is process-global: stage the fake `gh` only while the
@@ -68,7 +65,7 @@ fn cook_pr_refs_resolve_for_linked_worktree_and_repo_preview_with_fake_gh() {
             ),
         );
         assert_eq!(
-            cook_pull_request_refs(Some(&linked), "https://github.com/example/repo/pull/1895")
+            cook_pull_request_refs("https://github.com/example/repo/pull/1895")
                 .expect("canonical PR refs"),
             ("release".to_string(), "feature".to_string())
         );
@@ -110,11 +107,8 @@ fn cook_pr_refs_resolve_for_linked_worktree_and_repo_preview_with_fake_gh() {
         pending.dispatch.repo = Some("unresolved-repository".into());
         assert_eq!(super::cook_pull_request_checkout(&pending).unwrap(), None);
         super::resolve_cook_pull_request(&mut pending).expect("PR refs without a checkout");
-        assert_eq!(
-            cook_pull_request_refs(Some(&root.path().join("missing")), "1895")
-                .expect("invalid cwd is never passed to spawn"),
-            ("release".into(), "feature".into())
-        );
+        assert_eq!(pending.base.as_deref(), Some("release"));
+        assert_eq!(pending.head.as_deref(), Some("feature"));
 
         homeboy::core::worktree::record_active_for_test("repository@existing", &linked);
         pending.dispatch.workspace = Some("repository@existing".into());
@@ -168,7 +162,7 @@ fn cook_pr_refs_resolve_for_linked_worktree_and_repo_preview_with_fake_gh() {
             "origin",
             "https://github.com/example/repo.git",
         ]);
-        std::fs::write(&gh, "#!/bin/sh\ncase \"$*\" in api*) printf '[{\"state\":\"OPEN\",\"url\":\"https://github.com/example/repo/pull/1895\"}]';; *list*) printf '[{\"state\":\"OPEN\",\"url\":\"https://github.com/example/repo/pull/1895\"}]';; *) printf '{\"baseRefName\":\"release\",\"headRefName\":\"feature\"}';; esac\n").unwrap();
+        std::fs::write(&gh, format!("#!/bin/sh\ncase \"$1 $2\" in 'api graphql') printf '[{{\"state\":\"OPEN\",\"url\":\"https://github.com/example/repo/pull/1895\"}}]';; 'api repos/example/repo/pulls/1895') printf '%s' '{pr}';; *) exit 99;; esac\n")).unwrap();
         let mut issue = parse(&["--workspace", "repository@not-created"]);
         issue.dispatch.task_url = Some("https://github.com/example/repo/issues/7".into());
         let resolved = {
@@ -217,7 +211,7 @@ fn cook_pr_refs_resolve_for_linked_worktree_and_repo_preview_with_fake_gh() {
             "#!/bin/sh\necho 'Post \"https://api.github.com/graphql\": net/http: TLS handshake timeout' >&2\nexit 1\n",
         )
         .unwrap();
-        let error = cook_pull_request_refs(None, "https://github.com/example/repo/pull/1895")
+        let error = cook_pull_request_refs("https://github.com/example/repo/pull/1895")
             .expect_err("unreachable GitHub fails the lookup");
         assert_ne!(
             error.code.as_str(),
@@ -244,11 +238,7 @@ fn cook_pr_refs_resolve_for_linked_worktree_and_repo_preview_with_fake_gh() {
         assert!(error
             .message
             .contains("could not resolve issue's linked PRs"));
-        std::fs::write(
-            &gh,
-            "#!/bin/sh\nprintf '{\"baseRefName\":\"release\",\"headRefName\":\"feature\"}'\n",
-        )
-        .unwrap();
+        std::fs::write(&gh, &pr_script).unwrap();
         // Issue #19791: a PR-URL Cook given a --to-worktree that does not
         // name the PR head uses the PR head instead of failing, and adopts a
         // supplied existing checkout of the PR head branch at another path.

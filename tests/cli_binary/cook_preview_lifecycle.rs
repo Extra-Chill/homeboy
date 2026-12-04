@@ -87,6 +87,71 @@ fn cook_submissions_refuse_gates_that_fail_preflight() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn cook_refuses_stacked_pr_at_preflight() {
+    let home = tempfile::tempdir().expect("home");
+    let repository = tempfile::tempdir().expect("repository");
+    let repo = repository.path().join("fixture");
+    initialize_git_repository(&repo);
+    let path = super::fake_pi::install(home.path(), "test model");
+    homeboy_test_support::write_executable(
+        &home.path().join("bin/gh"),
+        r#"#!/bin/sh
+case "$1 $2" in
+  'pr view') printf '%s' '{"baseRefName":"feature/parent","headRefName":"feature/child"}' ;;
+  'api repos/example/fixture/pulls/42') printf '%s' '{"base":{"ref":"feature/parent","repo":{"default_branch":"main"}},"head":{"ref":"feature/child"}}' ;;
+  *) exit 99 ;;
+esac
+"#,
+        0o755,
+    )
+    .expect("fake GitHub CLI");
+
+    for preview in [true, false] {
+        let mut command = Command::new(homeboy_bin());
+        command
+            .current_dir(&repo)
+            .env("PATH", &path)
+            .env("HOME", home.path())
+            .env("XDG_CONFIG_HOME", home.path().join(".config"))
+            .env("XDG_DATA_HOME", home.path().join(".local/share"))
+            .env("HOMEBOY_NO_UPDATE_CHECK", "1")
+            .args([
+                "--placement",
+                "local",
+                "agent-task",
+                "cook",
+                "--repo",
+                repo.to_str().unwrap(),
+                "--task-url",
+                "https://github.com/example/fixture/pull/42",
+                "--prompt",
+                "Update the child PR",
+                "--no-finalize",
+            ]);
+        if preview {
+            command.arg("--preview");
+        }
+        let output = command.output().expect("run Cook");
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!output.status.success(), "preview={preview}: {text}");
+        assert!(
+            text.contains("PR targets branch feature/parent, not the default branch"),
+            "preview={preview}: {text}"
+        );
+        assert!(
+            text.contains("retarget the PR to main"),
+            "preview={preview}: {text}"
+        );
+        assert!(!text.contains("rev-parse"), "preview={preview}: {text}");
+    }
+}
+
 #[test]
 fn unresolved_backend_preview_binds_stable_replay_lifecycle_without_mutation() {
     let home = tempfile::tempdir().expect("home");
