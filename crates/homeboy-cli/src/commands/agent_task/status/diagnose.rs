@@ -166,6 +166,21 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
             .unwrap_or(ranked_reasons.len());
         ranked_reasons.insert(index, inherited);
     }
+    // A `succeeded` execution whose declared gates never ran (or whose
+    // requested publication never happened) is not a Cook success; that gap
+    // is the root cause (#20062).
+    if let Some(unsettled) = cook_state.unsettled_success {
+        ranked_reasons.insert(
+            0,
+            CollectedDiagnostic {
+                task_id: record.run_id.clone(),
+                class: unsettled.class().into(),
+                message: unsettled.describe(),
+                source: "cook_run_state".into(),
+                data: serde_json::to_value(unsettled).unwrap_or(Value::Null),
+            },
+        );
+    }
     let recovery_attempt = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()
         .ok()
         .and_then(|store| agent_task_service::recovery_step_projection(&store, &record));

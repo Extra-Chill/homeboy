@@ -4729,17 +4729,21 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn owned_no_progress_counts_process_tree_activity_as_liveness() {
+        // On a loaded runner, allow time to sample the same busy process
+        // twice and observe its counters advance. Both workloads still run
+        // longer than the window, so disabling activity sampling fails them.
+        let busy_window = Duration::from_secs(2);
         let cases: [(&str, &str, Duration, SupervisedCommandTermination); 4] = [
             (
                 "silent but busy descendant",
-                "while :; do :; done & busy=$!; sleep 1.5; kill $busy",
-                Duration::from_millis(400),
+                "while :; do :; done & busy=$!; sleep 4; kill $busy",
+                busy_window,
                 SupervisedCommandTermination::Completed,
             ),
             (
                 "silent but busy root",
-                "end=$(( $(date +%s) + 2 )); i=0; while [ $i -ge 0 ]; do i=$((i+1)); if [ $((i % 2000)) -eq 0 ] && [ $(date +%s) -ge $end ]; then exit 0; fi; done",
-                Duration::from_millis(400),
+                "end=$(( $(date +%s) + 4 )); i=0; while [ $i -ge 0 ]; do i=$((i+1)); if [ $((i % 2000)) -eq 0 ] && [ $(date +%s) -ge $end ]; then exit 0; fi; done",
+                busy_window,
                 SupervisedCommandTermination::Completed,
             ),
             (

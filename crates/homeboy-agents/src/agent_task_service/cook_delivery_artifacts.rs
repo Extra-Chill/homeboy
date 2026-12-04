@@ -45,6 +45,17 @@ pub fn recorded_promotion_report(metadata: &Value) -> Result<Option<Value>> {
         .transpose()
 }
 
+/// The recorded promotion ran under a gate contract that declared no gate
+/// (#20062): the executing side received an empty gate set. `false` when no
+/// promotion, or no contract, was recorded.
+pub(crate) fn recorded_gate_contract_is_empty(metadata: &Value) -> bool {
+    recorded_promotion_report(metadata)
+        .ok()
+        .flatten()
+        .and_then(|report| report.pointer("/provenance/resume_contract/gates").cloned())
+        .is_some_and(|gates| super::declared_gate_count(&gates) == 0)
+}
+
 /// [`recorded_promotion_report`] parsed as the exact report a replay
 /// executes. `None` when absent; an error names why it cannot be read.
 pub fn recorded_promotion_report_typed(

@@ -57,6 +57,8 @@ wait
             .env("HOME", root)
             .env("HOMEBOY_CONFIG_ROOT", root.join("config"))
             .env("HOMEBOY_DATA_DIR", root.join("data"))
+            // Exercise the Action's CI path regardless of the test host's load.
+            .env("GITHUB_ACTIONS", "true")
             .env("HOMEBOY_DIFFERENTIAL_GATING", "false")
             .env("HOMEBOY_RUN_CANCELLED", "false")
             .env("HOMEBOY_OBSERVATION_WINDOW", "24h")

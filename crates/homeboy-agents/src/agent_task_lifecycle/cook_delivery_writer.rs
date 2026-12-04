@@ -104,10 +104,13 @@ fn delivery_run_state(
         return None;
     }
     let state = next.lifecycle().run_state?;
+    // Only a durable latch can be lifted here, not a read-time classification
+    // that may consult the Cook recipe outside this lifecycle store.
     (state != RunExecutionState::Succeeded
         || next.published()
-        || (CookRunState::of(run).recoverable
+        || (run.state() == RunExecutionState::CandidateRecoverable
             && previous.is_some_and(CookDelivery::is_unverified)
-            && run.candidate_adoption.is_none()))
+            && run.candidate_adoption.is_none()
+            && crate::agent_task_service::live_cook_continuation(run).is_none()))
     .then_some(state)
 }
