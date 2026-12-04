@@ -4,6 +4,21 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.526.0] - 2026-12-04
+
+### Added
+- status --batch shows one compact row per cook-batch child
+- prefer Lab for full-suite review runs and classify host-only test failures
+
+### Changed
+- move benchmarks onto the generic workload engine
+
+### Fixed
+- settle gates against the sealed extension provenance, not the live install
+- run the runner phase with the newly installed controller
+- bound runner extension sync by one phase deadline
+- stop deterministic Lab dependency failures before provider dispatch
+
 ## [0.525.1] - 2026-12-04
 
 ### Fixed
