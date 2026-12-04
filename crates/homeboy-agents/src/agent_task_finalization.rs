@@ -1050,7 +1050,7 @@ fn inherit_promotion_gates(
     Ok(())
 }
 
-fn validate_finalization_gates(gates: &[HomeboyGateResult]) -> Result<()> {
+pub(crate) fn validate_finalization_gates(gates: &[HomeboyGateResult]) -> Result<()> {
     if gates.is_empty() {
         return Err(Error::validation_invalid_argument(
             "gate_results",

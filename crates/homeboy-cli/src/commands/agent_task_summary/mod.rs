@@ -41,6 +41,21 @@ pub(crate) fn render_agent_task_summary(
         AgentTaskSummaryKind::Capacity => render_capacity_summary(payload),
     };
     summary.map(|mut summary| {
+        let revision = match kind {
+            AgentTaskSummaryKind::Cook => payload.pointer("/completion/published_revision"),
+            AgentTaskSummaryKind::Status => payload.get("published_revision"),
+            _ => None,
+        };
+        if let Some(revision) = revision.and_then(|value| {
+            serde_json::from_value::<homeboy::agents::agent_task_service::CookPublishedRevision>(
+                value.clone(),
+            )
+            .ok()
+        }) {
+            summary.truncate(summary.trim_end().len());
+            summary.push('\n');
+            summary.push_str(&revision.headline());
+        }
         if matches!(
             kind,
             AgentTaskSummaryKind::Cook
@@ -1310,13 +1325,13 @@ fn render_status_summary(payload: &Value) -> Option<String> {
     if let Some(reference) = string_value(payload, &["candidate_ref"]) {
         lines.push(format!("Candidate ref: {reference}"));
     }
-    for key in ["gated_sha", "publication_sha", "tree"] {
-        if let Some(value) = string_value(payload, &[key]) {
-            lines.push(format!("{key}: {value}"));
+    if payload.get("published_revision").is_none() {
+        if let Some(sha) = string_value(payload, &["gated_sha"]) {
+            lines.push(format!("gated_sha: {sha}"));
         }
     }
-    if let Some(note) = string_value(payload, &["identity_note"]) {
-        lines.push(note.to_string());
+    if let Some(tree) = string_value(payload, &["tree"]) {
+        lines.push(format!("tree: {tree}"));
     }
     if let Some(path) = string_value(payload, &["candidate_repo_path"]) {
         lines.push(format!("Candidate repo: {path}"));

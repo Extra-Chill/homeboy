@@ -116,7 +116,9 @@ For a green candidate whose agent explicitly declares `completion: incomplete`, 
 routes record their receipts only after the candidate and PR dossier pass
 validation and the body has rendered.
 
-Once deterministic gates pass, a missing or failed review form never blocks publication: Cook publishes the gated candidate SHA as a draft, with deterministic task, diff-stat and gate evidence plus the review failure reason. `--publish-incomplete-draft` remains opt-in preservation for candidates that failed their gates.
+Once deterministic gates pass, a missing or failed review form never blocks publication: Cook opens a draft PR with deterministic task, diff-stat and gate evidence plus the review failure reason. `--publish-incomplete-draft` remains opt-in preservation for candidates that failed their gates.
+
+Cook completion, status and terminal notifications identify the commit observed on the remote after push and the pinned target used for verification: `published <sha> · verified against <branch>@<sha>`. If the target moved before publication, the line also reports the recorded base drift. The `published_revision` JSON object retains the full SHAs; a candidate ref alone is not evidence of publication.
 
 `agent-task cook --publish-incomplete-draft` opts into preserving a non-empty
 candidate when the attempt budget is exhausted. Cook selects the most recent

@@ -359,29 +359,6 @@ fn duplicate_artifacts_uri(index: usize) -> String {
     format!("homeboy://{}-{index}", "u".repeat(8 * 1024))
 }
 
-/// #17610: base drift recorded at publication reaches the status summary.
-#[test]
-fn base_drift_projection_reports_a_stale_gated_base() {
-    let finalization = |behind_by: serde_json::Value| {
-        json!({"publication_intent": {"target": {
-            "base": "main",
-            "verified_base_sha": "c8517ce14",
-            "publication_base_sha": "1616ef534",
-            "publication_base_behind_by": behind_by,
-        }}})
-    };
-    assert_eq!(
-        super::base_drift_projection(&finalization(json!(19))),
-        Some(json!({
-            "base_behind_by": 19,
-            "base": "main",
-            "verified_base_sha": "c8517ce14",
-            "base_tip_sha": "1616ef534",
-        }))
-    );
-    assert_eq!(super::base_drift_projection(&finalization(json!(0))), None);
-}
-
 /// #19554: a non-terminal Cook blocked in baseline gate admission reports a
 /// real wait reason (not "queued" with `waiting_for: null`) in the JSON and
 /// a `waiting:` line in the human summary.

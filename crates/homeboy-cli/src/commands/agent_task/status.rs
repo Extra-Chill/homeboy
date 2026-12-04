@@ -296,6 +296,12 @@ fn status_without_ci(args: StatusArgs) -> CmdResult<Value> {
             attach_live_cook_observation(&mut value, &record);
         } else {
             value["terminal_outcome"] = json!(outcome.terminal_outcome());
+            if let Some(revision) =
+                agent_task_service::recorded_finalization_receipt(&outcome.metadata)
+                    .and_then(|receipt| agent_task_service::publication_receipt(receipt).revision)
+            {
+                value["published_revision"] = json!(revision);
+            }
         }
         value["recoverable"] = json!(recoverable);
         if agent_task_lifecycle::is_unmaterialized_cook_admission(&record)
@@ -331,27 +337,10 @@ fn status_without_ci(args: StatusArgs) -> CmdResult<Value> {
                 .pointer("/candidate/candidate_sha")
                 .cloned()
                 .unwrap_or(Value::Null);
-            value["publication_sha"] = promotion
-                .get("publication_sha")
-                .cloned()
-                .unwrap_or(Value::Null);
             value["tree"] = promotion
                 .pointer("/candidate/tree_sha")
                 .cloned()
                 .unwrap_or(Value::Null);
-            if value["publication_sha"].is_null() {
-                if let (Some(path), Some(reference)) = (
-                    promotion.pointer("/target/path").and_then(Value::as_str),
-                    promotion.get("candidate_ref").and_then(Value::as_str),
-                ) {
-                    value["publication_sha"] = json!(homeboy::core::git::rev_parse(
-                        std::path::Path::new(path),
-                        reference
-                    ));
-                }
-            }
-            value["identity_note"] =
-                json!("The publication commit carries the gated tree unchanged.");
             value["candidate_sha"] = promotion
                 .pointer("/candidate/candidate_sha")
                 .cloned()
