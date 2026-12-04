@@ -118,7 +118,7 @@ pub struct RigSpec {
     /// Out-of-tree bench workloads keyed by extension id.
     ///
     /// These are private, rig-owned workloads that should run alongside the
-    /// component's in-tree bench discovery when `homeboy bench --rig <id>` is
+    /// component's in-tree bench discovery when `homeboy workload run --kind bench --rig <id>` is
     /// invoked. Values support the same `~`, `${env.NAME}`, and
     /// `${components.<id>.path}` expansion as other rig path fields, plus
     /// `${package.root}` for rigs installed from a package source.
@@ -182,12 +182,12 @@ pub struct RigSpec {
 
     /// Named bench scenario suites keyed by profile name.
     ///
-    /// `homeboy bench --rig <id> --profile <name>` resolves the profile to
+    /// `homeboy workload run --kind bench --rig <id> --profile <name>` resolves the profile to
     /// these scenario ids, then uses the normal scenario filtering path.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub bench_profiles: HashMap<String, Vec<String>>,
 
-    /// Named bundles of string settings selected by `homeboy bench --preset`.
+    /// Named bundles of string settings selected by `homeboy workload run --kind bench --preset`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub bench_setting_presets: BTreeMap<String, BTreeMap<String, String>>,
 
@@ -592,7 +592,7 @@ fn default_app_preflight() -> Vec<AppLauncherPreflight> {
     vec![AppLauncherPreflight::RigCheck]
 }
 
-/// Bench composition for a rig. Pins which component(s) `homeboy bench
+/// Bench composition for a rig. Pins which component(s) `homeboy workload run --kind bench
 /// --rig <id>` benchmarks when no explicit component is passed.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BenchSpec {
@@ -603,13 +603,13 @@ pub struct BenchSpec {
     pub default_component: Option<String>,
 
     /// Component IDs to benchmark as one rig-pinned matrix when
-    /// `homeboy bench --rig <id>` is invoked without a positional
+    /// `homeboy workload run --kind bench --rig <id>` is invoked without a positional
     /// component. Each component runs independently; the command-level
     /// output merges scenarios with a `:c<component>` suffix.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub components: Vec<String>,
 
-    /// When set, `homeboy bench --rig <this-rig>` is automatically
+    /// When set, `homeboy workload run --kind bench --rig <this-rig>` is automatically
     /// upgraded into a two-rig comparison `--rig <baseline>,<this-rig>`,
     /// with `<baseline>` resolved from this field. Closes the most
     /// common bench shape — main vs branch — into a single-flag
@@ -628,7 +628,7 @@ pub struct BenchSpec {
     pub default_baseline_rig: Option<String>,
 
     /// Warmup iterations to forward to bench runners for this rig. CLI
-    /// `homeboy bench --warmup <N>` overrides this value; omitted keeps
+    /// `homeboy workload run --kind bench --warmup <N>` overrides this value; omitted keeps
     /// the runner's own default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warmup_iterations: Option<u64>,
@@ -658,7 +658,7 @@ pub struct BenchSpec {
     /// Optional matrix axes for cross-rig bench comparison reporting.
     ///
     /// Example: `{ "runtime": "sdk", "substrate": "bfb" }`. When
-    /// multiple rigs declare compatible axes, `homeboy bench --rig a,b,c,d`
+    /// multiple rigs declare compatible axes, `homeboy workload run --kind bench --rig a,b,c,d`
     /// can emit supplemental pairwise diffs grouped by the non-varying axes.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub axes: BTreeMap<String, String>,
@@ -1121,7 +1121,7 @@ pub struct ComponentSpec {
     /// Optional extension config for rig-owned bench dispatch.
     ///
     /// This is intentionally narrower than the global component registry: rigs
-    /// may provide the extension settings needed by `homeboy bench --rig`, but
+    /// may provide the extension settings needed by `homeboy workload run --kind bench --rig`, but
     /// release/deploy/component-management semantics still belong to registered
     /// components or repo-owned `homeboy.json` files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1369,7 +1369,3 @@ mod spec_test;
 #[cfg(test)]
 #[path = "../../../tests/core/rig/public_preview_spec_test.rs"]
 mod public_preview_spec_test;
-
-#[cfg(test)]
-#[path = "../../../tests/core/rig/bench_default_baseline_spec_test.rs"]
-mod bench_default_baseline_spec_test;

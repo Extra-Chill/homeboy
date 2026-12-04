@@ -901,21 +901,23 @@ pub(crate) fn ensure_cook_attempt_admitted(
     lifecycle_store: &agent_task_lifecycle::AgentTaskLifecycleStore,
     cook_id: &str,
 ) -> Result<()> {
-    lifecycle_store.with_store_lock(|| {
-        if lifecycle_store
-            .read_cook_index(cook_id)
-            .ok()
-            .is_some_and(|index| index.cancellation_fence.is_some())
-        {
-            return Err(Error::validation_invalid_argument(
-                "cook_id",
-                "Cook mission was cancelled; retries and follow-ups are not admitted",
-                Some(cook_id.to_string()),
-                None,
-            ));
-        }
-        Ok(())
-    })
+    // One read of the durable Cook index. Admission paths that act on the
+    // answer already hold the store lock; taking it here as well made every
+    // read-only caller, `agent-task status` included, queue behind all
+    // lifecycle writers to read one field.
+    if lifecycle_store
+        .read_cook_index(cook_id)
+        .ok()
+        .is_some_and(|index| index.cancellation_fence.is_some())
+    {
+        return Err(Error::validation_invalid_argument(
+            "cook_id",
+            "Cook mission was cancelled; retries and follow-ups are not admitted",
+            Some(cook_id.to_string()),
+            None,
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn adopted_attempt_is_ready_for_cook_continuation(

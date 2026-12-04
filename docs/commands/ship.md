@@ -44,12 +44,24 @@ configured lifetime budgets retained in the original child Cook's
 Conflicts and non-flaky failures submit idempotent candidate feedback and admit
 `agent-task recover` on the same Cook. No independent replacement Cook is created.
 The command observes the PR while recovery runs. Unsupported repair admission,
-remote command failures, exhausted budgets and observation deadlines produce an
-explicit per-child `operator_reason` and a nonzero exit.
+remote command failures and exhausted budgets block the child with an explicit
+`operator_reason`. Any unmerged child, including one still waiting at the
+deadline, makes the exit nonzero.
 
 `complete` and `all_merged` are true only when every child merged. Each child
-reports `state` (`merged` or `blocked`), an `operator_reason` when blocked, and
-its durable events so reruns and merges can be quoted. Invalid child arguments
+reports `state` and an `operator_reason` naming why it is not merged:
+
+| `state` | Meaning |
+|---|---|
+| `merged` | The PR merged. |
+| `waiting` | Waiting on GitHub: pending or missing checks, a rerun, a base update or a merge. |
+| `repair_requested` | Repair feedback is queued on the child's Cook. |
+| `blocked` | A real block: exhausted budget, head mismatch, missing Cook publication, closed PR or a failed remote command. |
+
+When the observation deadline expires, unfinished children keep their last
+observed `waiting` or `repair_requested` state and report `timed_out: true`;
+the deadline never turns a child `blocked`. Each child also carries its durable
+events so reruns and merges can be quoted. Invalid child arguments
 and non-unique Cook candidates return `validation_invalid_argument`.
 
 The JSON result includes every child outcome and a cross-PR `flake_ledger` with

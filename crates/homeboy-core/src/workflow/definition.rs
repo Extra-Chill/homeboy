@@ -247,6 +247,9 @@ pub struct StepDefinition {
     pub capacity: StepCapacity,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cook: Option<Map<String, Value>>,
+    /// Treat a rendered Cook prompt as content, not a file or stdin reference.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub literal_prompt: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub homeboy: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -667,6 +670,18 @@ impl WorkflowDefinition {
                 if let Some(backoff) = &retry.backoff {
                     crate::duration::parse_duration(&format!("{field}.retry.backoff"), backoff)?;
                 }
+            }
+            if step.literal_prompt
+                && !step
+                    .cook
+                    .as_ref()
+                    .and_then(|cook| cook.get("prompt"))
+                    .is_some_and(Value::is_string)
+            {
+                return Err(invalid(
+                    &field,
+                    "`literal_prompt` requires a string `cook.prompt`",
+                ));
             }
             match step.kind() {
                 StepKind::Homeboy([]) => {

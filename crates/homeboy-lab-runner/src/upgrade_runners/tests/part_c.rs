@@ -141,3 +141,51 @@ fn failed_runner_inventory_fails_every_sync_target_without_installing() {
         .is_some_and(|detail| detail.contains("runner extension inventory failed (3)"))
         && entry.recovery_commands.len() == 1));
 }
+
+/// One slow extension setup must not hold `homeboy upgrade` open (#20126):
+/// every runner job is capped at the phase's time left, and once the budget is
+/// spent the remaining extensions are reported failed with recovery commands
+/// instead of being started.
+#[test]
+fn runner_extension_sync_is_bounded_by_the_upgrade_phase_deadline() {
+    let runner = ssh_runner("lab", Some("homeboy"));
+    let updates = vec![
+        extension_update("rust", "1111111"),
+        extension_update("wordpress", "2222222"),
+    ];
+    let now = std::time::Instant::now();
+    for (deadline, expect_jobs) in [(now, false), (now + RUNNER_EXTENSION_SYNC_BUDGET, true)] {
+        let mut timeouts = Vec::new();
+        let mut exec = |runner_id: &str, options: crate::RunnerExecOptions| {
+            timeouts.push(options.diagnostic_ssh_timeout);
+            let stdout = if timeouts.len() == 1 {
+                r#"{"success":true,"data":{"entities":[]}}"#
+            } else {
+                ""
+            };
+            Ok((exec_output(runner_id, options.command, stdout, "", 0), 0))
+        };
+        let (synced, _, failed) = sync_runner_extensions(
+            &runner,
+            "homeboy",
+            &updates,
+            &mut within_deadline(deadline, &mut exec),
+        );
+        if expect_jobs {
+            assert_eq!((synced.len(), failed.len()), (2, 0));
+            assert!(!timeouts.is_empty());
+            assert!(timeouts
+                .iter()
+                .all(|timeout| timeout.is_some_and(|t| t <= RUNNER_EXTENSION_SYNC_BUDGET)));
+        } else {
+            assert!(timeouts.is_empty(), "a spent budget starts no runner job");
+            assert!(synced.is_empty());
+            assert_eq!(failed.len(), 2);
+            assert!(failed.iter().all(|entry| entry
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("sync budget is spent"))
+                && !entry.recovery_commands.is_empty()));
+        }
+    }
+}

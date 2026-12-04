@@ -390,7 +390,7 @@ V1 supports these assertion kinds:
 - `max-concurrent`: track a start/end event pair and fail when live concurrency exceeds `max`.
 - `no-overlap`: fail when two matching events with different `by` data values occur within `window_ms`.
 - `ordering`: for each `before` event, require a later `after` event, optionally `within_ms` and with the same `by` data value.
-- `latency-bound`: pair each `from` event with the first later `to` event and enforce optional `p50_ms`, `p95_ms`, and `p99_ms` bounds using the same R-7 percentile calculation as `homeboy bench`.
+- `latency-bound`: pair each `from` event with the first later `to` event and enforce optional `p50_ms`, `p95_ms`, and `p99_ms` bounds using the same R-7 percentile calculation as `homeboy workload run --kind bench`.
 - `required-sequence`: require the listed `source.event` keys to occur as an ordered subsequence in the timeline.
 
 Timeline keys use the same `source.event` format as spans. Failed assertions include a structured `details` object with the observed counts and matching events.

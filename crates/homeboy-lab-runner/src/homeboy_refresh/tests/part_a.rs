@@ -2,19 +2,9 @@
 
 use super::*;
 use crate::{
-    RunnerActiveJobState, RunnerAdmissionSnapshot, RunnerSessionState, RunnerStaleDaemonWarning,
-    RunnerStatusReport,
+    RunnerActiveJobState, RunnerSessionState, RunnerStaleDaemonWarning, RunnerStatusReport,
 };
 use crate::{RunnerSession, RunnerSessionRole, RunnerTunnelMode};
-use homeboy_core::daemon::{DaemonFreshnessReport, DaemonStaleReasonCode};
-use std::cell::RefCell;
-
-// The restart-in-place harness drives Linux process supervision.
-#[cfg(target_os = "linux")]
-#[test]
-fn refresh_with_active_jobs_restarts_in_place_and_preserves_job_ids() {
-    crate::execution::tests::restart_in_place::refresh_with_active_jobs_keeps_successor_ownership();
-}
 
 fn controller_session(role: RunnerSessionRole, mode: RunnerTunnelMode) -> RunnerSession {
     RunnerSession {
@@ -64,29 +54,6 @@ fn refresh_preserves_only_its_direct_controller_lease_for_orphan_recovery() {
     }
 }
 
-#[test]
-fn refresh_rotates_only_a_connected_daemon_before_connecting_the_promoted_binary() {
-    disconnect_before_reconnect(None, |_| {
-        panic!("a disconnected runner has no daemon to rotate")
-    })
-    .expect("disconnected refresh does not attempt daemon rotation");
-
-    let session = controller_session(RunnerSessionRole::Controller, RunnerTunnelMode::DirectSsh);
-    let rotated = RefCell::new(Vec::new());
-    disconnect_before_reconnect(Some(&session), |session| {
-        rotated
-            .borrow_mut()
-            .push(session.remote_daemon_lease_id.clone());
-        Ok(())
-    })
-    .expect("connected refresh rotates the existing daemon");
-    assert_eq!(rotated.into_inner(), [Some("lease-refresh".to_string())]);
-}
-
-/// #12418: materialization begins from a disconnected observation, but another
-/// controller can connect the old daemon before this refresh obtains promotion
-/// ownership. The post-lease session must drive retirement; a retained stale
-/// record for a disconnected runner must not block connecting the promotion.
 #[test]
 fn materialization_race_restarts_the_newly_connected_daemon_and_preserves_active_work() {
     let mut materialization_snapshot = refreshed_daemon_status(false, None);
@@ -217,43 +184,6 @@ fn refreshed_daemon_verification_rejects_mismatched_identities() {
     }
 }
 
-fn disconnect_report(disconnected: bool, partial: bool) -> crate::RunnerDisconnectReport {
-    crate::RunnerDisconnectReport {
-        runner_id: "lab".to_string(),
-        disconnected,
-        partial,
-        remote_error: partial.then(|| "remote daemon stop was not proven".to_string()),
-        local_recovery_command: partial
-            .then(|| "homeboy runner disconnect lab --local-recovery".to_string()),
-        session: None,
-        session_path: String::new(),
-    }
-}
-
-/// A partial disconnect retains the session and the old daemon. It must fail
-/// the `disconnect` phase instead of letting refresh reconnect onto that daemon.
-#[test]
-fn partial_disconnect_fails_the_disconnect_phase_with_the_remote_error() {
-    let session = refreshed_daemon_status(true, Some("homeboy 0.417.15+oldcommit"))
-        .session
-        .expect("connected status carries a session");
-
-    let error = disconnect_before_reconnect(Some(&session), |_| {
-        require_completed_disconnect("lab", &disconnect_report(false, true))
-    })
-    .expect_err("a partial disconnect did not retire the old daemon");
-
-    assert!(error.message.contains("did not retire the previous daemon"));
-    assert!(error.message.contains("remote daemon stop was not proven"));
-
-    disconnect_before_reconnect(Some(&session), |_| {
-        require_completed_disconnect("lab", &disconnect_report(true, false))
-    })
-    .expect("a completed disconnect lets the refresh proceed to reconnect");
-}
-
-/// Reattaching the pre-refresh lease must not certify the daemon refresh, even
-/// when the session reports the refreshed build identity.
 #[test]
 fn refreshed_daemon_verification_rejects_reattaching_the_pre_refresh_lease() {
     let mut reattached = refreshed_daemon_status(true, Some("homeboy 0.417.15+19a41cd5102d"));
@@ -455,175 +385,6 @@ fn parse_identity_reads_final_pretty_json_after_command_output() {
     .expect("identity parses");
 
     assert_eq!(identity["data"]["version"], "0.263.0");
-}
-
-#[test]
-fn refresh_execution_options_bound_disconnected_ssh_and_keep_daemon_admission_when_connected() {
-    let disconnected = refresh_execution_options(
-        "managed clone fetch build select",
-        vec!["bash".to_string(), "git".to_string(), "cargo".to_string()],
-        true,
-    );
-    assert!(disconnected.allow_diagnostic_ssh);
-    assert_eq!(
-        disconnected.diagnostic_ssh_timeout,
-        Some(DISCONNECTED_SSH_REFRESH_TIMEOUT)
-    );
-    assert_eq!(
-        disconnected.command,
-        vec!["bash", "-lc", "managed clone fetch build select"]
-    );
-    assert!(disconnected
-        .capability_preflight
-        .expect("bootstrap preflight")
-        .required_commands
-        .is_empty());
-
-    let connected = refresh_execution_options("probe", vec!["bash".to_string()], false);
-    assert!(!connected.allow_diagnostic_ssh);
-    assert_eq!(connected.diagnostic_ssh_timeout, None);
-    assert!(connected.mirror_evidence);
-    assert!(connected.print_handoff);
-    // #18376: the daemon admits the refresh outside bulk pressure admission.
-    assert_eq!(
-        connected
-            .env
-            .get(homeboy_core::runner_pressure::ADMISSION_CLASS_ENV)
-            .map(String::as_str),
-        Some(homeboy_core::runner_pressure::CONVERGENCE_ADMISSION_CLASS)
-    );
-}
-
-fn ssh_runner() -> crate::Runner {
-    crate::Runner {
-        id: "lab".to_string(),
-        kind: RunnerKind::Ssh,
-        server_id: None,
-        workspace_root: None,
-        settings: Default::default(),
-        env: Default::default(),
-        secret_env: Default::default(),
-        resources: Default::default(),
-        policy: Default::default(),
-    }
-}
-
-fn stale_daemon_admission_snapshot(
-    active_job_count: usize,
-    lease_id: Option<&str>,
-    pid: Option<u32>,
-) -> RunnerAdmissionSnapshot {
-    let mut status = refreshed_daemon_status(true, Some("homeboy 0.1.0+stale"));
-    status.stale_daemon = Some(
-        RunnerStaleDaemonWarning::new(
-            "lab",
-            "old".to_string(),
-            "current".to_string(),
-            None,
-            Some("current".to_string()),
-        )
-        .with_runtime_paths(
-            "lab",
-            Vec::new(),
-            vec![crate::RunnerChangedRuntimePath {
-                env: "HOMEBOY_PLUGIN_PATH".to_string(),
-                loaded_path: Some("/old".to_string()),
-                configured_path: Some("/new".to_string()),
-            }],
-        ),
-    );
-    status.daemon_freshness = Some(DaemonFreshnessReport {
-        fresh: false,
-        stale_reason_code: Some(DaemonStaleReasonCode::LabContractVersionMismatch),
-        restartable: true,
-        lease_id: lease_id.map(str::to_string),
-        pid,
-        recovery_evidence: None,
-        ownership_evidence: None,
-        daemon_version: None,
-        daemon_build_identity: None,
-        runtime_paths: None,
-        active_jobs: active_job_count,
-        termination_evidence: None,
-        repair_plan: Vec::new(),
-    });
-    status.active_job_count = active_job_count;
-    status.active_job_state = RunnerActiveJobState::Available;
-    crate::runner_admission_snapshot_for_status(
-        status,
-        crate::RunnerAdmissionReadiness::Observation,
-    )
-}
-
-#[test]
-fn refresh_routing_preserves_disconnected_ssh_execution_and_fences_unsafe_stale_daemons() {
-    let runner = ssh_runner();
-    let disconnected = crate::runner_admission_snapshot_for_status(
-        refreshed_daemon_status(false, None),
-        crate::RunnerAdmissionReadiness::Observation,
-    );
-
-    let route = refresh_execution_route(&runner, &disconnected)
-        .expect("disconnected SSH refresh retains diagnostic execution");
-    assert!(route.uses_diagnostic_ssh());
-
-    let unsafe_stale = stale_daemon_admission_snapshot(1, Some("lease-current"), Some(1));
-    let error = refresh_execution_route(&runner, &unsafe_stale)
-        .expect_err("connected stale daemon with active work remains fenced");
-    assert_eq!(error.code.as_str(), "validation.invalid_argument");
-    assert!(error.message.contains("permits daemon rotation"));
-    // #15995: the fence names the jobs, and its hint leads somewhere other than
-    // the refresh it just refused.
-    assert!(
-        error.message.contains("1 live job(s)")
-            && error.message.contains("homeboy runner job cancel lab"),
-        "{}",
-        error.message
-    );
-    assert!(!error
-        .hints
-        .iter()
-        .any(|hint| hint.message.contains("refresh-homeboy")));
-
-    let ambiguous_stale = stale_daemon_admission_snapshot(0, None, None);
-    assert!(refresh_execution_route(&runner, &ambiguous_stale).is_err());
-}
-
-#[test]
-fn reconcile_then_refresh_routes_on_the_reconciled_postcondition() {
-    for (active_jobs, safe_to_rotate) in [(0, true), (1, false)] {
-        let reconciled =
-            stale_daemon_admission_snapshot(active_jobs, Some("lease-current"), Some(1)).status;
-        let operations = RefCell::new(Vec::new());
-
-        let admission = reconciled_refresh_admission_with(
-            "lab",
-            |_| {
-                operations.borrow_mut().push("reconcile");
-                Ok(reconciled)
-            },
-            |status| {
-                operations.borrow_mut().push("project");
-                crate::runner_admission_snapshot_for_status(
-                    status,
-                    crate::RunnerAdmissionReadiness::Observation,
-                )
-            },
-        )
-        .expect("reconciled refresh admission");
-
-        assert_eq!(operations.into_inner(), ["reconcile", "project"]);
-        assert_eq!(admission.summary.safe_to_rotate, safe_to_rotate);
-        let route = refresh_execution_route(&ssh_runner(), &admission);
-        if safe_to_rotate {
-            assert_eq!(
-                route.expect("idle stale daemon routes over SSH"),
-                RefreshExecutionRoute::DiagnosticSsh
-            );
-        } else {
-            assert!(route.is_err(), "a live job fails closed");
-        }
-    }
 }
 
 #[test]

@@ -83,7 +83,9 @@ mod tests {
             .start_run(
                 homeboy::core::observation::NewRunRecordBuilder::new("bench")
                     .component_id("homeboy")
-                    .command(format!("homeboy bench homeboy --run-id {label}"))
+                    .command(format!(
+                        "homeboy workload run --kind bench homeboy --run-id {label}"
+                    ))
                     .cwd_path(std::path::Path::new("/tmp/homeboy-fixture"))
                     .homeboy_version("test-version")
                     .rig_id("studio")

@@ -428,7 +428,10 @@ async function main() {
         .split(delimiter)
         .filter(Boolean)
         .map((file) => ({ file: resolve(PROJECT_PATH, file), source: 'rig' }));
-    const files = [...inTreeFiles, ...extraFiles].sort((a, b) => a.file.localeCompare(b.file));
+    const selected = new Set((process.env.HOMEBOY_BENCH_SCENARIOS ?? '').split(',').filter(Boolean));
+    const files = [...inTreeFiles, ...extraFiles]
+        .filter(({ file }) => !selected.size || selected.has(homeboyBenchScenarioId(file, /\.bench\.(ts|mjs|cjs|js)$/)))
+        .sort((a, b) => a.file.localeCompare(b.file));
 
     if (DEBUG) console.error(`DEBUG: discovered ${files.length} workloads under ${benchDir}`);
 

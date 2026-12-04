@@ -1736,6 +1736,15 @@ pub(super) fn gate_environment_unavailable_stop_reason(
     } else {
         causes.join("; ")
     };
+    if promotion
+        .finalization_blocking_gates()
+        .any(|gate| gate.lab_dependency_hydration_error().is_some())
+    {
+        return format!(
+            "{causes}. The candidate patch is preserved and unverified. To verify on a different environment, run `homeboy agent-task recover {} --regate --placement local`.",
+            homeboy_core::error::posix_quote_arg(cook_id),
+        );
+    }
     format!(
         "{causes}. The candidate patch is promoted and unverified, not rejected. Next: re-run once \
          the required environment (e.g. a ready Lab runner) is available, or re-verify with \

@@ -160,8 +160,6 @@ const REPRESENTATIVE_INVOCATIONS: &[&[&str]] = &[
         "https://example.test/issues/1",
     ],
     &["agent-task", "auth", "status"],
-    &["bench"],
-    &["bench", "matrix"],
     // Listing is local metadata discovery until a runner is queried.
     &["review"],
     &["review", "lint"],
@@ -169,7 +167,6 @@ const REPRESENTATIVE_INVOCATIONS: &[&[&str]] = &[
     &["trace"],
     &["workload", "run", "--kind", "example"],
     &["rig", "check", "target"],
-    &["rig", "run", "--profile", "profile", "rig-1"],
     &["worktree", "cleanup"],
     &["extension", "update"],
     &["extension", "refresh", "source"],

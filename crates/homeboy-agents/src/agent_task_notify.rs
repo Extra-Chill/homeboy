@@ -677,7 +677,9 @@ pub(crate) fn base_drift_fact(finalization: &Value) -> Option<String> {
 }
 
 /// One bounded line per bench gate: verdict, policy, deltas, artifact (#18869).
-fn bench_compare_fact(evidence: &homeboy_core::bench_compare::BenchCompareGateEvidence) -> String {
+fn bench_compare_fact(
+    evidence: &homeboy_core::extension::workload::corpus::BenchCompareGateEvidence,
+) -> String {
     format!(
         "{}; artifact {}",
         evidence.headline(),

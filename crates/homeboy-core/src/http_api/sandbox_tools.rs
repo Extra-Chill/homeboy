@@ -55,7 +55,7 @@ const SANDBOX_TOOLS: &[SandboxToolDescriptor] = &[
     },
     SandboxToolDescriptor {
         id: "homeboy.bench",
-        command: "homeboy bench",
+        command: "homeboy workload run --kind bench",
         required_capability: "run:bench",
         risk: "bounded_local_run",
         runs_as_job: true,

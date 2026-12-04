@@ -13,17 +13,16 @@ use homeboy::runner::runners;
 
 use self::output::{
     RigAppOutput, RigArtifactRegisterOutput, RigCheckOutput, RigDownOutput, RigInstallOutput,
-    RigInstalledSummary, RigListOutput, RigReleaseLockOutput, RigRepairOutput, RigRunOutput,
-    RigShowOutput, RigSourceSummary, RigStatusOutput, RigSummary, RigUpOutput, RigUpPlanOutput,
-    RigUpPlanStep, RigUpdateOutput,
+    RigInstalledSummary, RigListOutput, RigReleaseLockOutput, RigRepairOutput, RigShowOutput,
+    RigSourceSummary, RigStatusOutput, RigSummary, RigUpOutput, RigUpPlanOutput, RigUpPlanStep,
+    RigUpdateOutput,
 };
-use super::bench::RigRunBenchOptions;
 use super::utils::args::SettingArgs;
 use super::{CmdResult, CommandReport};
 use crate::command_contract::{
     CommandPortabilityContract, LabCommandContract, LAB_NO_EXTRA_CAPABILITIES, RIG_CHECK_LAB_LABEL,
-    RIG_RUN_LAB_LABEL, RIG_SOURCE_MANAGEMENT_LAB_LABEL,
-    RIG_SOURCE_MANAGEMENT_LAB_UNSUPPORTED_REASON, RIG_UP_LAB_UNSUPPORTED_REASON,
+    RIG_SOURCE_MANAGEMENT_LAB_LABEL, RIG_SOURCE_MANAGEMENT_LAB_UNSUPPORTED_REASON,
+    RIG_UP_LAB_UNSUPPORTED_REASON,
 };
 use std::path::Path;
 
@@ -131,14 +130,6 @@ impl RigArgs {
                 LabCommandContract::portable_workload(label, None, false, LAB_NO_EXTRA_CAPABILITIES)
             };
             return CommandPortabilityContract::lab(contract);
-        }
-        if matches!(self.command, RigCommand::Run(_)) {
-            return CommandPortabilityContract::lab(LabCommandContract::portable(
-                RIG_RUN_LAB_LABEL,
-                None,
-                true,
-                LAB_NO_EXTRA_CAPABILITIES,
-            ));
         }
         if self.is_hot_resource_command() {
             return CommandPortabilityContract::lab(LabCommandContract::local_only(
@@ -250,8 +241,6 @@ enum RigCommand {
         /// Rig ID
         rig_id: String,
     },
-    /// Refresh, check, and benchmark a rig profile end-to-end
-    Run(RigRunArgs),
     /// Show current state of a rig: running services, last up/check
     Status {
         /// Rig ID
@@ -370,59 +359,6 @@ enum RigPackageCommand {
     },
 }
 
-#[derive(Args)]
-struct RigRunArgs {
-    /// Rig ID
-    rig_id: String,
-
-    /// Rig-defined bench profile to run
-    #[arg(long, value_name = "PROFILE")]
-    profile: String,
-
-    /// Optional component ID override for rigs with multiple bench components
-    #[arg(long, value_name = "COMPONENT")]
-    component: Option<String>,
-
-    /// Override the component checkout path for this invocation
-    #[arg(long)]
-    path: Option<String>,
-
-    /// Iterations per scenario. Forwarded to the bench runner.
-    #[arg(long, default_value_t = 10)]
-    iterations: u64,
-
-    /// Warmup iterations to run before measured iterations.
-    #[arg(long, value_name = "N", allow_hyphen_values = true)]
-    warmup: Option<u64>,
-
-    /// Number of repetitions (independent substrate spawns).
-    #[arg(long, default_value_t = 1, value_name = "COUNT", value_parser = crate::commands::parse_runs_count)]
-    runs: u64,
-
-    /// Caller-supplied stable proof label for this run.
-    #[arg(long = "run-id", value_name = "ID")]
-    run_id: Option<String>,
-
-    /// Directory shared across bench runner instances.
-    #[arg(long, value_name = "DIR")]
-    shared_state: Option<std::path::PathBuf>,
-
-    /// Number of concurrent bench runner instances.
-    #[arg(long, default_value_t = 1)]
-    concurrency: u32,
-
-    #[command(flatten)]
-    setting_args: SettingArgs,
-
-    /// Print compact machine-readable bench summary.
-    #[arg(long)]
-    json_summary: bool,
-
-    /// Additional arguments to pass to the bench runner (must follow --)
-    #[arg(last = true)]
-    args: Vec<String>,
-}
-
 pub(crate) fn source_list_command_run(args: RigArgs) -> super::output_runtime::CommandRun {
     use super::output_runtime::CommandRun;
     use super::utils::response::map_cmd_result_to_json;
@@ -486,7 +422,6 @@ pub fn run(args: RigArgs) -> CmdResult<RigCommandOutput> {
             setting_args,
         } => down(config_root, &rig_id, &setting_args),
         RigCommand::Repair { rig_id } => repair(config_root, &rig_id),
-        RigCommand::Run(args) => run_profile(config_root, args),
         RigCommand::Status { rig_id } => status(config_root, &rig_id),
         RigCommand::ReleaseLock { rig_id, force } => release_lock(&rig_id, force),
         RigCommand::Install {
@@ -1048,7 +983,6 @@ fn apply_check_path_override(rig: &mut rig::RigSpec, path: &str) -> homeboy::cor
             Some(path.to_string()),
             Some(vec![
                 "Add bench.default_component to the rig spec".to_string(),
-                "Run homeboy bench --rig <rig> --path <checkout> for bench workflows".to_string(),
             ]),
         ));
     };
@@ -1117,60 +1051,6 @@ fn repair(config_root: &Path, rig_id: &str) -> CmdResult<RigCommandOutput> {
         }),
         exit_code,
     ))
-}
-
-fn run_profile(config_root: &Path, args: RigRunArgs) -> CmdResult<RigCommandOutput> {
-    // Boundary: one rig run is one unit of work (#7505).
-    let roots = homeboy::core::paths::PathRoots::from_environment()?;
-    let source_update = refresh_rig_source_if_materialized(roots.config(), &args.rig_id)?;
-    let rig = rig::load(config_root, &args.rig_id)?;
-    let bench_options = rig_run_bench_options(args);
-    let profile = bench_options.profile.clone();
-    let bench_invocation = bench_options.bench_plan();
-
-    let (bench, bench_exit_code) = super::bench::run_rig_profile(bench_options)?;
-    Ok((
-        RigCommandOutput::Run(Box::new(RigRunOutput {
-            command: "rig.run",
-            rig_id: rig.id,
-            profile,
-            source_update,
-            bench_invocation,
-            bench: Some(bench),
-        })),
-        bench_exit_code,
-    ))
-}
-
-fn refresh_rig_source_if_materialized(
-    config_root: &Path,
-    rig_id: &str,
-) -> homeboy::core::Result<Option<rig::RigSourceUpdateResult>> {
-    let Some(metadata) = rig::read_source_metadata(rig_id) else {
-        return Ok(None);
-    };
-    if metadata.linked {
-        return Ok(None);
-    }
-    Ok(Some(rig::update_source_for_rig(config_root, rig_id)?))
-}
-
-fn rig_run_bench_options(args: RigRunArgs) -> RigRunBenchOptions {
-    RigRunBenchOptions {
-        rig_id: args.rig_id,
-        profile: args.profile,
-        component: args.component,
-        path: args.path,
-        iterations: args.iterations,
-        warmup: args.warmup,
-        runs: args.runs,
-        run_id: args.run_id,
-        shared_state: args.shared_state,
-        concurrency: args.concurrency,
-        settings: args.setting_args,
-        json_summary: args.json_summary,
-        passthrough_args: args.args,
-    }
 }
 
 fn status(config_root: &Path, rig_id: &str) -> CmdResult<RigCommandOutput> {
@@ -1334,70 +1214,6 @@ mod tests {
                 "{error:?}"
             );
         });
-    }
-
-    #[test]
-    fn rig_run_builds_canonical_bench_invocation() {
-        let args = RigRunArgs {
-            rig_id: "static-site-importer-fixture-matrix".to_string(),
-            profile: "fixture-matrix".to_string(),
-            component: None,
-            path: Some("/tmp/static-site-importer".to_string()),
-            iterations: 3,
-            warmup: Some(1),
-            runs: 2,
-            run_id: Some("proof-7118".to_string()),
-            shared_state: Some(std::path::PathBuf::from("/tmp/homeboy-shared")),
-            concurrency: 4,
-            setting_args: SettingArgs {
-                settings_json_file: vec![],
-                setting: vec![("bench_env.CORPUS_SIZE".to_string(), "44".to_string())],
-                setting_json: vec![(
-                    "artifact_env".to_string(),
-                    serde_json::json!({ "KEEP": "1" }),
-                )],
-            },
-            json_summary: true,
-            args: vec!["--full".to_string()],
-        };
-
-        let plan = rig_run_bench_options(args).bench_plan();
-
-        assert_eq!(
-            plan.command,
-            vec![
-                "homeboy",
-                "bench",
-                "--rig",
-                "static-site-importer-fixture-matrix",
-                "--profile",
-                "fixture-matrix",
-                "--iterations",
-                "3",
-                "--path",
-                "/tmp/static-site-importer",
-                "--warmup",
-                "1",
-                "--runs",
-                "2",
-                "--run-id",
-                "proof-7118",
-                "--shared-state",
-                "/tmp/homeboy-shared",
-                "--concurrency",
-                "4",
-                "--setting",
-                "bench_env.CORPUS_SIZE=44",
-                "--setting-json",
-                "artifact_env={\"KEEP\":\"1\"}",
-                "--json-summary",
-                "--",
-                "--full",
-            ]
-            .into_iter()
-            .map(str::to_string)
-            .collect::<Vec<_>>()
-        );
     }
 
     #[test]

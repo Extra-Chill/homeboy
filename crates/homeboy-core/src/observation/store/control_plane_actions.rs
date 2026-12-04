@@ -585,17 +585,14 @@ impl ObservationStore {
         lease_fence: u64,
         terminal: &ControlPlaneEffectTerminal,
     ) -> Result<ControlPlaneEffectStatus> {
+        let (_payload_guard, encoded) = self.encode_effect_terminal(terminal)?;
         self.connection
             .execute_batch("BEGIN IMMEDIATE")
             .map_err(sqlite_error("begin control-plane effect terminalization"))?;
         let result = (|| {
-            let encoded = serde_json::to_string(terminal)
-                .map_err(|e| Error::internal_json(e.to_string(), None))?;
-            let audit = serde_json::to_string(&terminal.audit)
-                .map_err(|e| Error::internal_json(e.to_string(), None))?;
             let changed = self.connection.execute(
-                "UPDATE control_plane_action_claims SET state = 'completed', outbox_state = 'terminal', terminal_json = ?3, audit_json = ?4, acknowledgement_json = ?5, completed_at = ?6 WHERE effect_id = ?1 AND outbox_state = 'leased' AND lease_fence = ?2",
-                params![effect_id.0, lease_fence, encoded, audit, serde_json::to_string(&terminal.acknowledgement).map_err(|e| Error::internal_json(e.to_string(), None))?, terminal.completed_at],
+                "UPDATE control_plane_action_claims SET state = 'completed', outbox_state = 'terminal', terminal_json = ?3, completed_at = ?4 WHERE effect_id = ?1 AND outbox_state = 'leased' AND lease_fence = ?2",
+                params![effect_id.0, lease_fence, encoded, terminal.completed_at],
             ).map_err(sqlite_error("terminalize control-plane effect"))?;
             if changed != 1 {
                 return Err(stale_lease_error(effect_id));
@@ -632,21 +629,16 @@ impl ObservationStore {
         lease_fence: u64,
         terminal: &ControlPlaneEffectTerminal,
     ) -> Result<ControlPlaneEffectStatus> {
+        let (_payload_guard, encoded) = self.encode_effect_terminal(terminal)?;
         self.connection
             .execute_batch("BEGIN IMMEDIATE")
             .map_err(sqlite_error(
                 "begin finished control-plane effect terminalization",
             ))?;
         let result = (|| {
-            let encoded = serde_json::to_string(terminal)
-                .map_err(|e| Error::internal_json(e.to_string(), None))?;
-            let audit = serde_json::to_string(&terminal.audit)
-                .map_err(|e| Error::internal_json(e.to_string(), None))?;
-            let acknowledgement = serde_json::to_string(&terminal.acknowledgement)
-                .map_err(|e| Error::internal_json(e.to_string(), None))?;
             let changed = self.connection.execute(
-                "UPDATE control_plane_action_claims SET state = 'completed', outbox_state = 'terminal', terminal_json = ?3, audit_json = ?4, acknowledgement_json = ?5, completed_at = ?6 WHERE effect_id = ?1 AND lease_fence = ?2 AND outbox_state IN ('leased', 'recovery_required')",
-                params![effect_id.0, lease_fence, encoded, audit, acknowledgement, terminal.completed_at],
+                "UPDATE control_plane_action_claims SET state = 'completed', outbox_state = 'terminal', terminal_json = ?3, completed_at = ?4 WHERE effect_id = ?1 AND lease_fence = ?2 AND outbox_state IN ('leased', 'recovery_required')",
+                params![effect_id.0, lease_fence, encoded, terminal.completed_at],
             ).map_err(sqlite_error("terminalize finished control-plane effect"))?;
             let status = self.effect_status(effect_id)?.ok_or_else(|| {
                 Error::internal_unexpected("terminal control-plane effect was not readable")
@@ -684,6 +676,7 @@ impl ObservationStore {
         recovery_fence: u64,
         terminal: &ControlPlaneEffectTerminal,
     ) -> Result<ControlPlaneEffectStatus> {
+        let (_payload_guard, encoded) = self.encode_effect_terminal(terminal)?;
         self.connection
             .execute_batch("BEGIN IMMEDIATE")
             .map_err(sqlite_error("begin control-plane effect reconciliation"))?;
@@ -723,13 +716,9 @@ impl ObservationStore {
                     None,
                 ));
             }
-            let encoded = serde_json::to_string(terminal)
-                .map_err(|e| Error::internal_json(e.to_string(), None))?;
-            let audit = serde_json::to_string(&terminal.audit)
-                .map_err(|e| Error::internal_json(e.to_string(), None))?;
             let changed = self.connection.execute(
-                "UPDATE control_plane_action_claims SET state = 'completed', outbox_state = 'terminal', terminal_json = ?4, audit_json = ?5, acknowledgement_json = ?6, completed_at = ?7 WHERE effect_id = ?1 AND outbox_state = 'recovery_required' AND lease_fence = ?2 AND request_digest = ?3",
-                params![effect_id.0, recovery_fence, request_digest, encoded, audit, serde_json::to_string(&terminal.acknowledgement).map_err(|e| Error::internal_json(e.to_string(), None))?, terminal.completed_at],
+                "UPDATE control_plane_action_claims SET state = 'completed', outbox_state = 'terminal', terminal_json = ?4, completed_at = ?5 WHERE effect_id = ?1 AND outbox_state = 'recovery_required' AND lease_fence = ?2 AND request_digest = ?3",
+                params![effect_id.0, recovery_fence, request_digest, encoded, terminal.completed_at],
             ).map_err(sqlite_error("reconcile control-plane effect terminalization"))?;
             if changed != 1 {
                 return Err(Error::validation_invalid_argument(
@@ -802,6 +791,32 @@ impl ObservationStore {
             .map_or(Ok(None), |id| self.effect_status(&id))
     }
 
+    /// The terminal fact is the only stored copy of an effect's
+    /// acknowledgement and audit. Its operation result can carry a whole
+    /// promotion report, gate output and candidate diff included, so large
+    /// values leave the row as content-addressed payloads, exactly like run
+    /// metadata. The returned guard keeps the payload sweep from collecting
+    /// them before the row that references them commits.
+    fn encode_effect_terminal(
+        &self,
+        terminal: &ControlPlaneEffectTerminal,
+    ) -> Result<(std::fs::File, String)> {
+        let guard = self.metadata_payload_lock(false)?;
+        let value = serde_json::to_value(terminal)
+            .map_err(|e| Error::internal_json(e.to_string(), None))?;
+        Ok((guard, self.serialize_with_payloads(&value)?))
+    }
+
+    fn decode_effect_terminal(&self, raw: &str) -> Result<ControlPlaneEffectTerminal> {
+        let mut value: serde_json::Value =
+            serde_json::from_str(raw).map_err(|e| Error::internal_json(e.to_string(), None))?;
+        if raw.contains(super::metadata_payloads::REFERENCE) {
+            value =
+                super::metadata_payloads::resolve_metadata_payload(&value, &self.artifact_root()?)?;
+        }
+        serde_json::from_value(value).map_err(|e| Error::internal_json(e.to_string(), None))
+    }
+
     fn effect_status(&self, effect_id: &EffectId) -> Result<Option<ControlPlaneEffectStatus>> {
         let row: Option<(String, String, String, u64, Option<String>, Option<String>, Option<String>)> = self.connection.query_row(
             "SELECT intent_json, fence_json, outbox_state, lease_fence, lease_owner, lease_expires_at, terminal_json FROM control_plane_action_claims WHERE effect_id = ?1", [&effect_id.0],
@@ -832,10 +847,7 @@ impl ObservationStore {
             lease_owner,
             lease_expires_at,
             terminal: terminal
-                .map(|value| {
-                    serde_json::from_str(&value)
-                        .map_err(|e| Error::internal_json(e.to_string(), None))
-                })
+                .map(|value| self.decode_effect_terminal(&value))
                 .transpose()?,
             recovery_required: state == "recovery_required",
         }))
@@ -1090,6 +1102,12 @@ mod tests {
     /// an already-terminal effect keeps its first fact.
     #[test]
     fn finished_owner_records_its_result_across_an_expired_lease() {
+        crate::test_support::with_isolated_home(|_| {
+            finished_owner_records_its_result_across_an_expired_lease_in_home()
+        });
+    }
+
+    fn finished_owner_records_its_result_across_an_expired_lease_in_home() {
         let directory = tempfile::tempdir().unwrap();
         let store =
             ObservationStore::open_initialized_at(directory.path().join("store.sqlite")).unwrap();
@@ -1108,7 +1126,14 @@ mod tests {
                 completed_at: "2026-01-01T00:01:00Z".to_string(),
                 outcome: ControlPlaneActionOutcome::Succeeded,
                 resource: ControlPlaneRun::new(run),
-                result: ControlPlaneActionPayload::empty(),
+                // A Cook operation result can carry a whole promotion
+                // report, candidate diff included.
+                result: ControlPlaneActionPayload {
+                    schema: "test/result".to_string(),
+                    data: serde_json::json!({"provenance": {"gate_feedback_baseline": {
+                        "current_diff": format!("{marker}{}", "d".repeat(2 * 1024 * 1024)),
+                    }}}),
+                },
                 message: None,
             };
             ControlPlaneEffectTerminal {
@@ -1176,6 +1201,26 @@ mod tests {
             let recorded = recorded.unwrap();
             assert_eq!(recorded.state, ControlPlaneEffectState::Terminal);
             assert_eq!(recorded.terminal, Some(terminal("owner")));
+            // The row stays bounded: the result leaves it as a payload that
+            // reads back whole and survives the payload sweep.
+            let row_bytes: i64 = store
+                .connection
+                .query_row(
+                    "SELECT length(terminal_json) + coalesce(length(acknowledgement_json), 0) + coalesce(length(audit_json), 0) FROM control_plane_action_claims WHERE effect_id = ?1",
+                    [&intent.effect_id.0],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(row_bytes < 64 * 1024, "terminal row is {row_bytes} bytes");
+            assert_eq!(store.sweep_metadata_payloads(true).unwrap().0, 0);
+            assert_eq!(
+                store
+                    .control_plane_effect_status(&intent.effect_id)
+                    .unwrap()
+                    .unwrap()
+                    .terminal,
+                Some(terminal("owner"))
+            );
             let replayed = store
                 .terminalize_finished_control_plane_effect(
                     &intent.effect_id,

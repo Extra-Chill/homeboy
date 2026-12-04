@@ -1,6 +1,6 @@
 //! Temporal trace assertion evaluation over timeline events.
 
-use crate::extension::bench::distribution::percentile;
+use homeboy_extension_contract::bench_distribution::percentile;
 use serde_json::json;
 
 use super::parsing::{
