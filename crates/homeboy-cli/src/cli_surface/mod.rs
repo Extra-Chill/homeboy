@@ -1122,6 +1122,9 @@ mod tests {
         for placement in ["lab", "local"] {
             let result = Cli::command_with_scoped_lab_args().try_get_matches_from([
                 "homeboy",
+                "workload",
+                "run",
+                "--kind",
                 "bench",
                 "example",
                 "--runner",

@@ -14,7 +14,6 @@ annotation agent_task_aggregate
 annotation agent_task_run
 annotation artifact_provenance
 annotation bash_ms_by_command_class
-annotation bench_settings
 annotation branch
 annotation cancel_note
 annotation cancellation_actor
@@ -28,7 +27,6 @@ annotation changed_since
 annotation checkpoint_write_failed
 annotation child_run_id
 annotation client_context
-annotation component_path
 annotation control_plane_failure
 annotation control_plane_references
 annotation controller_artifact_materialization
@@ -59,7 +57,6 @@ annotation descendant_run_evidence
 annotation env_resolution
 annotation environment_setup_failure
 annotation evidence_source
-annotation execution_provenance
 annotation execution_step_failure
 annotation execution_step_resume_probe
 annotation failure_origin
@@ -86,7 +83,6 @@ annotation payload_schema
 annotation phase_activity
 annotation plan_sha256
 annotation prompt_source
-annotation provenance
 annotation provider_error
 annotation provider_executions
 annotation provider_model
@@ -105,13 +101,11 @@ annotation runner_evidence_projection
 annotation runner_exec_artifact_refs
 annotation runner_failure_diagnostics
 annotation runner_job_events
-annotation scenario_metrics
 annotation schema
 annotation scope
 annotation semanticKey
 annotation semantic_key
 annotation served_models
-annotation settings
 annotation stderr
 annotation stdout
 annotation stream_uri
@@ -206,7 +200,6 @@ decisional idempotency_key
 decisional intentional_no_change
 decisional intentional_no_change_verified
 decisional interrupted_owner
-decisional iterations
 decisional job_id
 decisional kind
 decisional lab
@@ -226,14 +219,12 @@ decisional managed_services
 decisional materialization_execution_ids
 decisional materialization_owner
 decisional materialization_resume
-decisional matrix
 decisional matrix_axes
 decisional model
 decisional next_action
 decisional no_change_relative_to_candidate
 decisional operator_acceptance
 decisional optional_failure
-decisional outputs
 decisional parent_run_id
 decisional partial_delivery
 decisional pending_execution_intent
@@ -282,7 +273,6 @@ decisional retry_root
 decisional retryable
 decisional route
 decisional run_id
-decisional run_metadata
 decisional runner_availability
 decisional runner_cancellation_pending
 decisional runner_exec_artifact_declarations
@@ -303,7 +293,6 @@ decisional runner_started_at
 decisional runner_submission_cancellation
 decisional runner_submission_intent
 decisional runner_terminal_projection
-decisional selected_scenarios
 decisional source_checkout
 decisional source_provenance
 decisional source_snapshot

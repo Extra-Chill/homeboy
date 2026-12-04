@@ -17,6 +17,8 @@ use serde_json::{json, Value};
 
 use super::summary_json::{string_value, value_at};
 
+mod coverage;
+
 const PRIMARY_ARTIFACT_LIMIT: usize = 8;
 const RECOVERY_COMMAND_LIMIT: usize = 4;
 const RUN_SHOW_OUTPUT_BYTES: usize = 16 * 1024;
@@ -543,6 +545,7 @@ fn render_run_detail(run: &Value) -> String {
     }
     lines.extend(execution_provenance_lines(run));
     lines.extend(resource_lines(run));
+    lines.extend(coverage::coverage_lines(run));
 
     lines.extend(key_artifact_lines(run, run_id));
     lines.extend(artifact_lines(run, run_id));

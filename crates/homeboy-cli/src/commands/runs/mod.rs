@@ -53,10 +53,7 @@ pub(super) fn run_contains_scenario(
     run: &homeboy_core::observation::RunRecord,
     scenario_id: &str,
 ) -> bool {
-    run.metadata_json["workload_id"].as_str() == Some(scenario_id)
-        || run.metadata_json["case_ids"]
-            .as_array()
-            .is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(scenario_id)))
+    homeboy_core::extension::workload::stored::WorkloadRunCases::of_run(run).contains(scenario_id)
 }
 
 use super::CmdResult;

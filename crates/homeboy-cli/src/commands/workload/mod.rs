@@ -97,8 +97,13 @@ fn resolve_target(
     };
     let mut rig = None;
     if let Some(rig_id) = target.rig.as_deref() {
-        let context =
-            homeboy::rig::RigSourceContext::load(&homeboy::core::paths::homeboy()?, rig_id)?;
+        // A linked rig whose source checkout disappeared is repaired from
+        // `--path` when that checkout declares the same rig.
+        let context = homeboy::rig::RigSourceContext::load_for_invocation_at(
+            &homeboy::core::paths::homeboy()?,
+            rig_id,
+            target.comp.path.as_deref(),
+        )?;
         let component_id = match target.comp.component.clone() {
             Some(id) => id,
             None => {
