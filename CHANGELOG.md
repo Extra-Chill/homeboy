@@ -4,6 +4,12 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.529.1] - 2026-12-04
+
+### Fixed
+- coalesce concurrent declared-base fetches and give lock waiters a real fetch budget
+- refuse stacked PRs before worktree provisioning
+
 ## [0.529.0] - 2026-12-04
 
 ### Added
