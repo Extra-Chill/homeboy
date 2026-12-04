@@ -9217,6 +9217,11 @@ mod tests {
                     cancelled.result.data["preserved_candidates"][0]["recover_command"],
                     format!("homeboy agent-task recover {attempt_id} --regate")
                 );
+                // Retiring the preserved candidate is one exact cancel away.
+                assert_eq!(
+                    cancelled.result.data["preserved_candidates"][0]["retire_command"],
+                    format!("homeboy agent-task cancel {attempt_id}")
+                );
                 assert_eq!(
                     store.read_record(&attempt_id).unwrap().state(),
                     RunExecutionState::CandidateRecoverable
@@ -9231,6 +9236,28 @@ mod tests {
                     crate::agent_task_service::ensure_cook_attempt_admitted(&store, &cook_id)
                         .is_err(),
                     "{case}: a fenced mission must refuse the next attempt"
+                );
+                if verifying {
+                    return;
+                }
+                // The named retire command marks the preserved candidate
+                // cancelled even after the mission fence (#20209).
+                let retire = ControlPlaneActionRequest {
+                    effect_id: EffectId(format!("test:retire-{case}")),
+                    idempotency_key: format!("retire-{case}"),
+                    ..request.clone()
+                };
+                let retired = service
+                    .execute_action(&RunId::new(&attempt_id).expect("attempt"), &retire)
+                    .expect("retire");
+                assert_eq!(
+                    retired.outcome,
+                    ControlPlaneActionOutcome::Succeeded,
+                    "{case}"
+                );
+                assert_eq!(
+                    store.read_record(&attempt_id).unwrap().state(),
+                    RunExecutionState::Cancelled
                 );
             });
         }

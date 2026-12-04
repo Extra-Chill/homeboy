@@ -937,7 +937,8 @@ impl From<&homeboy_lifecycle_contract::CookStatus> for ControlPlaneState {
             | SucceededPartial
             | GreenNoFinalize
             | IntentionalNoChange
-            | SupersededByActiveCook => Self::Succeeded,
+            | SupersededByActiveCook
+            | Superseded => Self::Succeeded,
             CandidateRecoverable | Gate(GateVerdict::GateEnvironmentUnavailable) => {
                 Self::CandidateRecoverable
             }
