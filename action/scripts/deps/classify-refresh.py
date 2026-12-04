@@ -14,6 +14,12 @@ def payload(report):
 
 
 def classify(report, config):
+    """Route each updated edge independently.
+
+    Returns the set of routes the refresh needs: ``release`` when non-breaking
+    edges can ship directly, ``pr`` when edges need review. A breaking edge
+    only holds itself back.
+    """
     report = payload(report)
     edges = report["edges"]
     if not isinstance(edges, list):
@@ -25,10 +31,17 @@ def classify(report, config):
             raise ValueError("missing/invalid breaking verdict")
     behind = [e for e in edges if e["state"] == "updated"]
     if not behind:
-        return "none"
-    if report.get("breaking") is not False or any(e["breaking"] is not False for e in behind):
-        return "pr"
-    return "release" if config.get("release", {}).get("refresh_dependencies") is True else "pr"
+        return set()
+    if config.get("release", {}).get("refresh_dependencies") is not True:
+        return {"pr"}
+    breaking = [e for e in behind if e["breaking"] is not False]
+    if not breaking and report.get("breaking") is not False:
+        # The report-level verdict disagrees with every edge: release nothing.
+        return {"pr"}
+    routes = {"pr"} if breaking else set()
+    if len(breaking) < len(behind):
+        routes.add("release")
+    return routes
 
 
 def body(report):
@@ -44,6 +57,7 @@ def body(report):
 if __name__ == "__main__":
     report = json.loads(Path(sys.argv[1]).read_text())
     config = json.loads(Path(sys.argv[2]).read_text())
-    route = classify(report, config)
+    routes = classify(report, config)
     Path(sys.argv[3]).write_text(body(report))
-    print(f"route={route}")
+    for route in ("release", "pr"):
+        print(f"{route}={str(route in routes).lower()}")
