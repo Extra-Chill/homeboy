@@ -10,12 +10,12 @@ pub struct AgentTaskFanoutArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum AgentTaskFanoutCommand {
-    /// Cook a wave of independent issues, one child Cook per issue.
+    /// Cook a wave of independent tasks, one child Cook per task.
     ///
     /// Shorthand for a `homeboy/workflow/v1` instance: a `prepare` step
     /// (`agent-task batch-prepare`) resolves the base once, names each child's
     /// branch, and seeds the Lab runner with the shared base workspace bundle;
-    /// a `cook` fan-out step then runs one `agent-task cook` per issue, at most
+    /// a `cook` fan-out step then runs one `agent-task cook` per task, at most
     /// `--max-concurrency` at a time, and its `--join` decides whether the batch
     /// succeeded. Without `--run-plan` the command prints the compiled workflow
     /// and admits nothing. Observe the instance and its child Cook ids with
@@ -27,7 +27,7 @@ pub enum AgentTaskFanoutCommand {
     /// --private-verify inputs. A child that cannot verify its work cannot
     /// promote it (#9838).
     #[command(
-        after_help = "Quick start:\n  homeboy agent-task fanout cook-batch --repo REPO --verify 'homeboy review test REPO' ISSUE_URL...\n\nOmit --repo to infer a registered component from issue URLs in one GitHub repository. Pass --repo explicitly to select a component.\n\nTwo phases: without --run-plan, cook-batch validates the batch and prints the compiled workflow. Add --run-plan to admit it; then list its child Cook ids, states, candidates, and next actions with `homeboy workflow status <instance>`, follow it with `homeboy runs watch <instance>`, and stop it with `homeboy workflow cancel <instance>`.\n\nVerification is required: every child needs a shared --verify/--private-verify gate.\n\nPrompts: each child's prompt is its issue URL, or --prompt-template. Template variables use single braces: {issue_url}, {issue_ref}, {repo}, {branch}, {worktree}; other {name} text stays as written, and a {{...}} reference is rejected before submission. Give one child its own prompt with --issue-prompt-file ISSUE_URL=PATH (repeatable).\n\nPlacement: run every child on Lab with:\n  homeboy agent-task fanout cook-batch --placement lab --repo REPO --verify 'homeboy review test REPO' ISSUE_URL... --run-plan\n--placement places each child Cook; the batch itself always runs on this controller.\n\nJoin: `--join all` (default) needs every child to succeed; `--join any` one; `--join N` at least N.\n\nUse --help-full for provider, gate, and environment controls."
+        after_help = "Quick start:\n  homeboy agent-task fanout cook-batch --repo REPO --verify 'homeboy review test REPO' ISSUE_URL...\n  homeboy agent-task fanout cook-batch --repo REPO --verify 'homeboy review test REPO' --manifest tasks.json\n  tasks.json: [{\"prompt_file\":\"task.md\",\"slug\":\"private-task\"}]\n\nOmit --repo to infer a registered component from issue URLs in one GitHub repository. Pass --repo explicitly to select a component.\n\nTwo phases: without --run-plan, cook-batch validates the batch and prints the compiled workflow. Add --run-plan to admit it; then list its child Cook ids, states, candidates, and next actions with `homeboy workflow status <instance>`, follow it with `homeboy runs watch <instance>`, and stop it with `homeboy workflow cancel <instance>`.\n\nVerification is required: every child needs a shared --verify/--private-verify gate.\n\nPrompts: each child's prompt is its issue URL, or --prompt-template. Template variables use single braces: {issue_url}, {issue_ref}, {repo}, {branch}, {worktree}; other {name} text stays as written, and a {{...}} reference is rejected before submission. Give one child its own prompt with --issue-prompt-file ISSUE_URL=PATH (repeatable).\n\nPlacement: run every child on Lab with:\n  homeboy agent-task fanout cook-batch --placement lab --repo REPO --verify 'homeboy review test REPO' ISSUE_URL... --run-plan\n--placement places each child Cook; the batch itself always runs on this controller.\n\nJoin: `--join all` (default) needs every child to succeed; `--join any` one; `--join N` at least N.\n\nUse --help-full for provider, gate, and environment controls."
     )]
     CookBatch(Box<AgentTaskFanoutCookBatchArgs>),
 }
@@ -45,8 +45,11 @@ pub struct AgentTaskFanoutCookBatchArgs {
     /// GitHub issue URL cooked by one child of the wave. Repeat for multiple
     /// issues; every URL must be unique. Without --repo, all URLs must belong
     /// to one GitHub repository mapping to exactly one registered component.
-    #[arg(value_name = "ISSUE_URL", required = true)]
+    #[arg(value_name = "ISSUE_URL", required_unless_present = "manifest")]
     pub issues: Vec<String>,
+    /// JSON task array. Prompt paths are relative to the manifest.
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["issues", "prompt_template", "issue_prompt_files"])]
+    pub manifest: Option<std::path::PathBuf>,
     /// Registered repository/component slug, `owner/repo`, or exact registered
     /// primary checkout path, resolved as `agent-task cook --repo` resolves it.
     #[arg(long = "repo", value_name = "REPO_SLUG_OR_PRIMARY_PATH")]
@@ -138,8 +141,11 @@ fn parse_join(value: &str) -> Result<CookBatchJoin, String> {
 #[derive(Args, Debug, Clone)]
 pub struct AgentTaskBatchPrepareArgs {
     /// GitHub issue URL of one child. Repeat for every child of the batch.
-    #[arg(value_name = "ISSUE_URL", required = true)]
+    #[arg(value_name = "ISSUE_URL", required_unless_present = "base_only")]
     pub issues: Vec<String>,
+    /// Only prepare the shared base; child inputs are in the workflow.
+    #[arg(long, conflicts_with = "issues", hide = true)]
+    pub base_only: bool,
     /// Registered repository/component slug, `owner/repo`, or exact registered
     /// primary checkout path, resolved as `agent-task cook --repo` resolves it.
     #[arg(long = "repo", value_name = "REPO_SLUG_OR_PRIMARY_PATH")]

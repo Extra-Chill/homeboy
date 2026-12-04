@@ -17,6 +17,7 @@ pub(crate) mod candidate_location;
 pub mod capacity;
 pub mod contract;
 pub mod cook_batch;
+mod cook_batch_manifest;
 pub(crate) mod cook_summary;
 pub(crate) mod default_branch;
 pub mod doctor;
