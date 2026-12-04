@@ -4617,17 +4617,17 @@ fn candidate_failure_resolves_from_the_admission_baseline_without_retry_or_repla
         assert_eq!(admission[0]["status"], "baseline_red");
         assert_eq!(runs(), 1);
 
-        let repro = fixture.options.gates.repro.clone();
+        let declared = fixture.options.gates.clone();
         let explains = {
             let database = store.database_path().to_path_buf();
-            let (base, repro) = (base.clone(), repro.clone());
+            let (base, declared) = (base.clone(), declared.clone());
             Box::new(move |gate: &crate::agent_task_gate::AgentTaskGateReport| {
                 let store =
                     homeboy_core::observation::store::ObservationStore::open_initialized_at(
                         &database,
                     )
                     .unwrap();
-                super::super::recorded_base_explains_failure(&store, gate, &base, &repro)
+                super::super::recorded_base_explains_failure(&store, gate, &base, &declared)
             })
         };
         let gate = crate::agent_task_gate::with_recorded_base_failure(explains, || {
@@ -4655,7 +4655,7 @@ fn candidate_failure_resolves_from_the_admission_baseline_without_retry_or_repla
             &store,
             &mut gates,
             1,
-            &repro,
+            &declared,
             &fixture.source,
             &base,
             std::time::Duration::from_secs(30),
@@ -4778,7 +4778,7 @@ fn concurrent_base_observation_does_not_block_dispatch_and_attributes_red_base()
             &store,
             &mut gates,
             1,
-            &fixture.options.gates.repro,
+            &fixture.options.gates,
             &fixture.source,
             &base,
             std::time::Duration::from_secs(30),

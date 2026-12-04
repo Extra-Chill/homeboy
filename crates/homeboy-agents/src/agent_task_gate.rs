@@ -190,6 +190,9 @@ pub enum BaselinePolicy {
     Strict,
     #[default]
     NewFailuresOnly,
+    /// Observe and compare the base, but never accept a candidate failure as
+    /// inherited: every gate must pass on the candidate.
+    RequirePass,
 }
 
 /// Controller-captured provenance for an inline or file-backed gate program.

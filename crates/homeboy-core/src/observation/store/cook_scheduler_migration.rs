@@ -57,7 +57,7 @@ impl ObservationStore {
                 let mut metadata = serde_json::from_str(&raw)
                     .map_err(|error| Error::internal_json(error.to_string(), Some(id.clone())))?;
                 if repair_scheduler(self, &tx, &mut metadata)? {
-                    replacements.push((id, self.serialize_run_metadata(&metadata)?));
+                    replacements.push((id, self.serialize_with_payloads(&metadata)?));
                 }
             }
             for (id, metadata) in replacements {
