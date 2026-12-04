@@ -95,6 +95,43 @@ fn silent_live_owner_past_the_no_progress_window_is_a_stall_recover_takes_over()
 }
 
 #[test]
+fn terminal_continuation_distinguishes_pending_progress_and_stall() {
+    let context = homeboy_core::test_support::HermeticTestContext::new();
+    let store = AgentTaskLifecycleStore::new(context.path_roots());
+    let mut record = gating_record(&store, "continuation-phase");
+    let start = progress_at(&record);
+    record
+        .metadata
+        .as_object_mut()
+        .unwrap()
+        .remove("promotion_progress");
+    record.updated_at = Some(start.to_rfc3339());
+    record.set_state_for_test(homeboy_lifecycle_contract::RunExecutionState::Succeeded);
+    for (claimed, seconds, phase, stalled) in [
+        (false, 0, CookRunPhase::CandidateRecoverable, false),
+        (true, 0, CookRunPhase::Continuing, false),
+        (
+            true,
+            COOK_CONTINUATION_STALL_SECONDS + 1,
+            CookRunPhase::Continuing,
+            true,
+        ),
+    ] {
+        let mut continuation = CookContinuation::claimed_by_this_process_for_test("cook");
+        if !claimed {
+            continuation.work.as_mut().unwrap().stage = CookContinuationStage::Pending {
+                next_attempt_at: None,
+                diagnostic: None,
+            };
+        }
+        record.set_cook_continuation_for_test(Some(continuation));
+        let now = start + chrono::Duration::seconds(seconds as i64);
+        assert_eq!(CookRunState::of(&record).phase, phase);
+        assert_eq!(cook_continuation_stall_at(&record, now).is_some(), stalled);
+    }
+}
+
+#[test]
 fn finished_promotion_has_no_live_gate_and_no_stall() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
     let store = AgentTaskLifecycleStore::new(context.path_roots());

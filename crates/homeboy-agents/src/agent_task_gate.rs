@@ -1467,8 +1467,16 @@ pub struct AgentTaskGateCapture {
     pub stderr: homeboy_engine_primitives::command::CaptureMetadata,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GateAdmissionWait {
+    pub waiting_for: String,
+    pub next_check_at: chrono::DateTime<chrono::Utc>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentTaskGateLiveStatus {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission_wait: Option<GateAdmissionWait>,
     pub visibility: AgentTaskGateVisibility,
     pub reveal_policy: AgentTaskGateRevealPolicy,
     pub elapsed_ms: u128,

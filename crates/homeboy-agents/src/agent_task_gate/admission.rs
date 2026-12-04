@@ -56,6 +56,7 @@ pub(super) fn acquire(
     cwd: &std::path::Path,
     index: usize,
     cancelled: impl Fn() -> bool,
+    on_wait: impl FnMut(&str, Duration) -> Result<()>,
 ) -> Result<Admission> {
     // Unit tests run gates in parallel processes; a host-wide queue would
     // couple them. The registry itself is covered by its own tests.
@@ -83,7 +84,7 @@ pub(super) fn acquire(
         daemon_job: lab_parent_job_id(),
     };
     let permit = registry.enqueue(claim)?;
-    Ok(match permit.wait(cancelled)? {
+    Ok(match permit.wait(cancelled, on_wait)? {
         Some(wait) => Admission::Admitted(Some(permit), wait),
         None => Admission::Cancelled,
     })

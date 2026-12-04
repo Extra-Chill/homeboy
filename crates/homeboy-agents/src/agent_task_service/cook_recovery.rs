@@ -1561,6 +1561,8 @@ fn plan_cook_recovery_for_cook(id: &str, live_probes: bool) -> Result<CookRecove
             Err(error) if live_probes => return Err(error),
             Err(error) => CookRecoveryStep::none(error.message),
         }
+    } else if agent_task_lifecycle::cook_continuation_stall(&record).is_some() {
+        CookRecoveryStep::Continue { rearm: false }
     } else if super::live_cook_continuation(&record).is_some() {
         let id = homeboy_core::error::posix_quote_arg(&run_id);
         CookRecoveryStep::none(format!(
@@ -2476,16 +2478,13 @@ fn plan_recovery_step(
         plan.step = CookRecoveryStep::Regate;
     }
     // A live owner that stopped making progress, or outlived the
-    // continuation deadline, no longer owns the Cook: fence it and resume
-    // from the gated candidate through the abandoned-claim recovery (#19676).
+    // continuation deadline, no longer owns the Cook: fence it before
+    // re-planning so recovery can never race its gates.
     if !preflight
+        && plan.step == (CookRecoveryStep::Continue { rearm: false })
         && agent_task_lifecycle::exact_record(&plan.run_id)
             .ok()
-            .is_some_and(|record| {
-                agent_task_lifecycle::CookRunState::of(&record).phase
-                    == agent_task_lifecycle::CookRunPhase::Continuing
-                    && agent_task_lifecycle::cook_continuation_stall(&record).is_some()
-            })
+            .is_some_and(|record| agent_task_lifecycle::cook_continuation_stall(&record).is_some())
         && agent_task_lifecycle::fence_stalled_cook_continuation_in_store(
             &agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?,
             &plan.run_id,
@@ -2496,41 +2495,50 @@ fn plan_recovery_step(
     }
     // Ownership wins over every operator override.
     // Report the durable claim and progress without touching admission or gates.
-    let live_record = agent_task_lifecycle::exact_record(&plan.run_id)
-        .ok()
-        .filter(|record| {
-            agent_task_lifecycle::CookRunState::of(record).phase
-                == agent_task_lifecycle::CookRunPhase::Continuing
-        });
-    if let Some((record, owner)) = live_record
-        .as_ref()
-        .and_then(|record| super::live_cook_continuation(record).map(|owner| (record, owner)))
-    {
-        return Ok(ControlFlow::Break((
-            CookRecoveryReport {
-                schema: COOK_RECOVERY_SCHEMA,
-                cook_id: plan.cook_id.clone(),
-                run_id: plan.run_id,
-                status: "in_flight".into(),
-                step: CookRecoveryStep::none(format!(
-                    "Continuation owner pid {} is in flight; homeboy agent-task status {} --watch",
-                    owner.owner_pid().unwrap_or_default(),
-                    plan.cook_id
-                )),
-                preflight,
-                overrides: None,
-                regate: None,
-                gate_placement: None,
-                admission: None,
-                result: Some(serde_json::json!({
-                    "continuation": owner,
-                    "progress": record.metadata.get("cook_progress"),
-                    "next_action": format!("homeboy agent-task status {} --watch", plan.cook_id),
-                })),
-                failure: None,
-            },
-            0,
-        )));
+    let live_record = agent_task_lifecycle::exact_record(&plan.run_id).ok();
+    if let Some(record) = live_record.as_ref() {
+        let stall = agent_task_lifecycle::cook_continuation_stall(record).filter(|_| preflight);
+        let owner = super::live_cook_continuation(record);
+        if stall.is_some() || owner.is_some() {
+            let status = if stall.is_some() {
+                "stalled"
+            } else {
+                "in_flight"
+            };
+            let next_action = format!("homeboy agent-task status {} --watch", plan.cook_id);
+            let step = if stall.is_some() {
+                plan.step
+            } else {
+                let pid = owner
+                    .and_then(|owner| owner.owner_pid())
+                    .unwrap_or_default();
+                CookRecoveryStep::none(format!(
+                    "Continuation owner pid {pid} is in flight; {next_action}"
+                ))
+            };
+            return Ok(ControlFlow::Break((
+                CookRecoveryReport {
+                    schema: COOK_RECOVERY_SCHEMA,
+                    cook_id: plan.cook_id.clone(),
+                    run_id: plan.run_id,
+                    status: status.into(),
+                    step,
+                    preflight,
+                    overrides: None,
+                    regate: None,
+                    gate_placement: None,
+                    admission: None,
+                    result: Some(serde_json::json!({
+                        "continuation": owner,
+                        "progress": agent_task_lifecycle::cook_live_phase(record),
+                        "next_action": stall.as_ref().map_or(next_action.as_str(), |stall| stall.next_action.as_str()),
+                        "stall": stall,
+                    })),
+                    failure: None,
+                },
+                0,
+            )));
+        }
     }
     let continuation_title = validate_step_inputs(&mut plan, &overrides, &publish)?;
     if !overrides.is_empty() {

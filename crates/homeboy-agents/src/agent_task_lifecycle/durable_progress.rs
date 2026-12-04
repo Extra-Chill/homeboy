@@ -247,6 +247,7 @@ pub fn record_promotion_progress_in_store(
         output_tail,
         None,
         None,
+        None,
     )
 }
 
@@ -304,6 +305,7 @@ pub(crate) fn record_promotion_gate_heartbeat_in_store(
         Some(&status.output_tail),
         None,
         status.runner_job_id.as_deref(),
+        status.admission_wait.as_ref(),
     )
 }
 
@@ -324,6 +326,7 @@ pub fn record_promotion_gate_start_in_store(
         None,
         Some(position),
         None,
+        None,
     )
 }
 
@@ -337,6 +340,7 @@ fn write_promotion_progress_in_store(
     output_tail: Option<&str>,
     position: Option<PromotionGatePosition>,
     runner_job_id: Option<&str>,
+    admission_wait: Option<&crate::agent_task_gate::GateAdmissionWait>,
 ) -> Result<()> {
     let output_tail = output_tail.map(bound_promotion_progress_output);
     let record = lifecycle_store
@@ -404,6 +408,7 @@ fn write_promotion_progress_in_store(
                     "gate": gate,
                     "gate_position": position,
                     "runner_job_id": runner_job_id,
+                    "admission_wait": admission_wait,
                     "last_progress": detail,
                     "detail": detail,
                     "output_tail": output_tail,

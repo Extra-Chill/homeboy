@@ -1092,12 +1092,16 @@ fn execute_owned(
     let last_heartbeat = std::cell::Cell::new(None::<std::time::Instant>);
     let heartbeat_error = std::cell::RefCell::new(None);
     let stop_requested = std::cell::Cell::new(false);
-    let cancelled = || {
+    let job_start = GateJobStart::new(&request.runner_id, job_id);
+    let previous_wait = std::cell::RefCell::new(None::<String>);
+    let on_status = |job: &homeboy_core::api_jobs::Job, waiting_for: Option<&str>| -> Result<()> {
         if let Some(policy) = supervision {
-            if last_heartbeat
-                .get()
-                .is_none_or(|last| last.elapsed() >= policy.heartbeat_interval)
+            if previous_wait.borrow().as_deref() != waiting_for
+                || last_heartbeat
+                    .get()
+                    .is_none_or(|last| last.elapsed() >= policy.heartbeat_interval)
             {
+                previous_wait.replace(waiting_for.map(str::to_owned));
                 last_heartbeat.set(Some(std::time::Instant::now()));
                 let status = homeboy_agents::agent_task_gate::AgentTaskGateLiveStatus {
                     visibility: request.visibility,
@@ -1106,26 +1110,22 @@ fn execute_owned(
                     runner_job_id: Some(job_id.to_string()),
                     last_progress_ms_ago: None,
                     progress: None,
-                    output_tail: format!(
-                        "waiting for admitted runner gate on {} (job {job_id})",
-                        request.runner_id
-                    ),
+                    admission_wait: waiting_for.map(|reason| {
+                        homeboy_agents::agent_task_gate::GateAdmissionWait {
+                            waiting_for: reason.to_owned(),
+                            next_check_at: chrono::Utc::now()
+                                + crate::execution::DAEMON_TERMINAL_WAIT_MAX_BACKOFF,
+                        }
+                    }),
+                    output_tail: String::new(),
                 };
                 if let Err(error) = (policy.on_heartbeat)(&status) {
-                    *heartbeat_error.borrow_mut() = Some(error);
+                    *heartbeat_error.borrow_mut() = Some(error.clone());
                     stop_requested.set(true);
-                    return true;
+                    return Err(error);
                 }
             }
         }
-        let cancelled = gate_stop_requested(supervision);
-        if cancelled {
-            stop_requested.set(true);
-        }
-        cancelled
-    };
-    let job_start = GateJobStart::new(&request.runner_id, job_id);
-    let on_status = |job: &homeboy_core::api_jobs::Job| -> Result<()> {
         job_start.observe(job.status, || {
             if request.preflight_only {
                 return Ok(());
@@ -1135,6 +1135,13 @@ fn execute_owned(
             homeboy_agents::agent_task_gate::execution_start::before_command_start()
                 .inspect_err(|_| stop_requested.set(true))
         })
+    };
+    let cancelled = || {
+        let cancelled = gate_stop_requested(supervision);
+        if cancelled {
+            stop_requested.set(true);
+        }
+        cancelled
     };
     let terminal = crate::execution::observe_daemon_job_until_terminal_with(
         &request.runner_id,
