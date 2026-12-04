@@ -4273,29 +4273,22 @@ fn project_summary_fields(
         }
     }
     project_live_gate_verification(&mut resource, record);
-    if crate::agent_task_lifecycle::CookRunState::of(record).phase
-        == crate::agent_task_lifecycle::CookRunPhase::Continuing
-    {
-        let owner_pid = crate::agent_task_service::live_cook_continuation(record)
-            .and_then(crate::agent_task_lifecycle::CookContinuationWork::owner_pid);
+    if let Some(live) = crate::agent_task_lifecycle::cook_live_phase(record).filter(|live| {
+        live.phase == "waiting_for_cook_driver"
+            || crate::agent_task_lifecycle::CookRunState::of(record).phase
+                == crate::agent_task_lifecycle::CookRunPhase::Continuing
+    }) {
+        let owner_pid = live.owner_pid;
         resource.state = ControlPlaneState::Running;
-        resource.phase = Some("continuing".to_string());
-        // The continuation's own recorded phase, e.g. `gating: gate 2/3
-        // npm test, base replay (4.2m)`, instead of a bare `publishing`
-        // (#19676).
-        if let Some(live) = crate::agent_task_lifecycle::cook_live_phase(record)
-            .filter(|live| live.continuation_started_at.is_some())
-        {
-            let mut line = live.summary.clone();
-            if let Some(last) = &live.last_progress {
-                line.push_str(&format!("; last progress: {last}"));
-            }
-            if let Some(stall) = crate::agent_task_lifecycle::cook_continuation_stall(record) {
-                line = stall.message;
-            }
-            resource.phase = Some(live.phase);
-            resource.progress = Some(redacted_bounded(&line, MESSAGE_BOUND));
+        let mut line = live.summary;
+        if let Some(last) = live.last_progress {
+            line.push_str(&format!("; last progress: {last}"));
         }
+        if let Some(stall) = crate::agent_task_lifecycle::cook_continuation_stall(record) {
+            line = stall.message;
+        }
+        resource.phase = Some(live.phase);
+        resource.progress = Some(redacted_bounded(&line, MESSAGE_BOUND));
         resource.owner = Some(ControlPlaneOwner {
             kind: "cook_continuation".to_string(),
             id: owner_pid.map_or_else(|| "null".to_string(), |pid| pid.to_string()),

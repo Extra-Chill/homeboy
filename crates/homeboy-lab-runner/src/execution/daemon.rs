@@ -1912,6 +1912,14 @@ fn effective_capability_preflight_env(
 }
 
 pub(super) fn fetch_daemon_job(client: &Client, local_url: &str, job_id: &str) -> Result<Job> {
+    read_daemon_job_with_admission(client, local_url, job_id).map(|(job, _)| job)
+}
+
+fn read_daemon_job_with_admission(
+    client: &Client,
+    local_url: &str,
+    job_id: &str,
+) -> Result<(Job, Value)> {
     let data = daemon_get(client, local_url, &format!("/jobs/{job_id}"))?;
     let body = canonical_daemon_body(&data, "daemon job response")?;
     let job: Job = serde_json::from_value(body["job"].clone()).map_err(|err| {
@@ -1919,7 +1927,7 @@ pub(super) fn fetch_daemon_job(client: &Client, local_url: &str, job_id: &str) -
     })?;
     validate_daemon_job_identity(job_id, &job)?;
     observe_exec_admission(client, local_url, &body, &job)?;
-    Ok(job)
+    Ok((job, body["admission"].clone()))
 }
 
 fn observe_exec_admission(client: &Client, endpoint: &str, body: &Value, job: &Job) -> Result<()> {
@@ -2103,7 +2111,7 @@ const DAEMON_POLL_MAX_RETRY_BACKOFF: Duration = Duration::from_secs(5);
 const DAEMON_TERMINAL_WAIT_INITIAL_BACKOFF: Duration = Duration::from_millis(200);
 /// Ceiling for terminal-wait backoff, so a long-running job is polled at a
 /// steady low rate instead of 5 times a second for its whole duration.
-const DAEMON_TERMINAL_WAIT_MAX_BACKOFF: Duration = Duration::from_secs(5);
+pub(crate) const DAEMON_TERMINAL_WAIT_MAX_BACKOFF: Duration = Duration::from_secs(5);
 
 /// Renew well within both the attached-exec deadline and the longer
 /// queued-only owner deadline (#18601).
@@ -2264,7 +2272,9 @@ pub(crate) fn observe_daemon_job_until_terminal(
     budget: Duration,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<DaemonTerminalObservation> {
-    observe_daemon_job_until_terminal_with(runner_id, runner_job_id, budget, cancelled, &|_| Ok(()))
+    observe_daemon_job_until_terminal_with(runner_id, runner_job_id, budget, cancelled, &|_, _| {
+        Ok(())
+    })
 }
 
 /// Read one daemon job, once, through the runner's current transport. The
@@ -2295,7 +2305,7 @@ pub(crate) fn observe_daemon_job_until_terminal_with(
     runner_job_id: &str,
     budget: Duration,
     cancelled: &dyn Fn() -> bool,
-    on_status: &dyn Fn(&Job) -> Result<()>,
+    on_status: &dyn Fn(&Job, Option<&str>) -> Result<()>,
 ) -> Result<DaemonTerminalObservation> {
     let client = Client::builder()
         .no_proxy()
@@ -2324,11 +2334,19 @@ pub(crate) fn observe_daemon_job_until_terminal_with(
         budget,
         cancelled,
         |endpoint| {
-            let job = fetch_daemon_job(&client, endpoint, runner_job_id)?;
-            if job.status == JobStatus::Queued {
+            let (job, admission) =
+                read_daemon_job_with_admission(&client, endpoint, runner_job_id)?;
+            let waiting_for = if job.status == JobStatus::Queued {
                 queued_owner_heartbeat.beat(&client, endpoint, runner_job_id);
-            }
-            on_status(&job)?;
+                Some(
+                    admission["pending_admission_reason"]
+                        .as_str()
+                        .unwrap_or("runner_capacity"),
+                )
+            } else {
+                None
+            };
+            on_status(&job, waiting_for)?;
             if !job.status.is_terminal() {
                 if let Some(run_id) = job
                     .runner_job_projection

@@ -2120,6 +2120,16 @@ fn supervise_terminal_cook_worker(
             Some(&worker.start_identity),
         ) {
             ProcessIdentityState::Live | ProcessIdentityState::Unverifiable => {
+                let mut progress = progress;
+                if let Ok(record) = agent_task_lifecycle::exact_record(&request.run_id) {
+                    if let Some(live) = agent_task_lifecycle::cook_live_phase(&record) {
+                        progress["live_phase"] = serde_json::json!(live);
+                        if let Some(wait) = live.admission_wait {
+                            progress["waiting_for"] = serde_json::json!(wait.waiting_for);
+                            progress["next_check_at"] = serde_json::json!(wait.next_check_at);
+                        }
+                    }
+                }
                 return Ok(WorkJobStep::Continue {
                     checkpoint: to_checkpoint(&request)?,
                     progress,
@@ -2174,21 +2184,20 @@ fn supervise_terminal_cook_worker(
     }
 
     let store = crate::agents::agent_task_service::CookRecipeStore::from_current_data_root()?;
-    let wait = match crate::agents::agent_task_service::terminal_cook_supervision_step(
+    match crate::agents::agent_task_service::terminal_cook_supervision_step(
         &store,
         &request.cook_id,
         &request.run_id,
     )? {
         Some(WorkJobStep::Complete(result)) => return Ok(WorkJobStep::Complete(result)),
-        Some(WorkJobStep::Continue { wait, .. }) => Some(wait),
-        None => None,
-    };
-    if let Some(wait) = wait {
-        return Ok(WorkJobStep::Continue {
-            checkpoint: to_checkpoint(&request)?,
-            progress,
-            wait,
-        });
+        Some(WorkJobStep::Continue { wait, progress, .. }) => {
+            return Ok(WorkJobStep::Continue {
+                checkpoint: to_checkpoint(&request)?,
+                progress,
+                wait,
+            })
+        }
+        None => {}
     }
     request.worker = Some(spawn_terminal_cook_worker(&request)?);
     Ok(WorkJobStep::Continue {
