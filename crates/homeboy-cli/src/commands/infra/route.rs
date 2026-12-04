@@ -3460,10 +3460,9 @@ impl crate::agents::agent_task_service::AgentTaskCookAttemptDispatcher
                     true
                 },
             )?;
-            let outcome = homeboy::core::substrate_wait::wait_through(
+            let outcome = homeboy::core::substrate_wait::wait_for_queued_admission(
                 "Lab handoff",
-                homeboy::core::substrate_wait::SUBSTRATE_WAIT_DEADLINE,
-                || false,
+                || !agent_task_lifecycle::preacceptance_retry_safe(run_id).unwrap_or(false),
                 |error, _| {
                     if let Ok(store) =
                         agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()
