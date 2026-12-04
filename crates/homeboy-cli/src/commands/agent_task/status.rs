@@ -124,7 +124,19 @@ pub(super) fn resolve_cook_reader_target(
     resolve_cook_reader_target_in_store(&lifecycle_store, run_or_cook_id)
 }
 
-pub(super) fn status(mut args: StatusArgs) -> CmdResult<Value> {
+pub(super) fn status(args: StatusArgs) -> CmdResult<Value> {
+    status_with_workflow_reader(args, |instance| {
+        homeboy::core::daemon::LocalControllerJobClient::connect()?.workflow(instance)
+    })
+}
+
+pub(super) fn status_with_workflow_reader(
+    mut args: StatusArgs,
+    read_workflow: impl FnOnce(&str) -> homeboy::core::Result<Value>,
+) -> CmdResult<Value> {
+    if let Some(instance) = &args.batch {
+        return super::cook_batch::compact_batch_status(instance, read_workflow);
+    }
     if args.all || !args.more_run_ids.is_empty() {
         return batch_status(&args);
     }
@@ -333,10 +345,19 @@ fn status_without_ci(args: StatusArgs) -> CmdResult<Value> {
                 .get("candidate_ref")
                 .cloned()
                 .unwrap_or(Value::Null);
-            value["gated_sha"] = promotion
-                .pointer("/candidate/candidate_sha")
-                .cloned()
-                .unwrap_or(Value::Null);
+            if agent_task_service::CookDelivery::from_run_metadata(&record.metadata).is_some_and(
+                |delivery| {
+                    delivery.gates.iter().any(|gate| {
+                        gate.state
+                            == homeboy::agents::agent_task_gate::AgentTaskGateStatus::Succeeded
+                    })
+                },
+            ) {
+                value["gated_sha"] = promotion
+                    .pointer("/candidate/candidate_sha")
+                    .cloned()
+                    .unwrap_or(Value::Null);
+            }
             value["tree"] = promotion
                 .pointer("/candidate/tree_sha")
                 .cloned()
@@ -349,7 +370,7 @@ fn status_without_ci(args: StatusArgs) -> CmdResult<Value> {
         // The typed immutable candidate commit harvest recorded (#16303).
         if let Some(candidate) = &record.candidate {
             value["candidate_commit"] = json!(candidate);
-            value["gated_sha"] = json!(candidate.candidate_sha);
+            value["candidate_sha"] = json!(candidate.candidate_sha);
             value["tree"] = json!(candidate.tree_sha);
         }
         // Which repository holds the candidate, proven from any cwd (#18856).

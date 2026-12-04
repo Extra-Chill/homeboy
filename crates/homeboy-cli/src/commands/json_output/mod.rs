@@ -257,17 +257,6 @@ pub(crate) fn run_command_output(
         Commands::Rig(args) if args.source_list_json() == Some(false) => {
             super::rig::source_list_command_run(args)
         }
-        Commands::Bench(args) => {
-            let summarize = args.is_run_invocation() && !args.wants_full_json();
-            command_run_with_summary(
-                dispatch(Commands::Bench(args), spec, placement),
-                |payload, _| {
-                    summarize
-                        .then(|| super::bench_summary::render_bench_summary(payload))
-                        .flatten()
-                },
-            )
-        }
         Commands::Cleanup(args) => {
             let summarize = matches!(
                 args.command,

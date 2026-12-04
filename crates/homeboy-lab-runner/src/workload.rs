@@ -496,7 +496,7 @@ fn validate_lab_runner_workload_command_fallback(
         dispatched_command_label(command_args, &workload.kind.command_label)
     {
         // A differing surface label is only drift when the commands are not the
-        // same workload family. Same-family labels (e.g. `test` and `trace`,
+        // same workload family. Same-family labels (e.g. `test` and `workload`,
         // both Quality) canonicalize to one lab-runner-workload identity, so a
         // labelled dispatch that resolves to the workload's family is a match
         // even when the surface label differs (#7972). When the dispatched
@@ -727,7 +727,6 @@ fn required_capabilities(command: &LabOffloadCommand) -> Vec<LabRunnerWorkloadCa
 fn required_secret_categories(hot_label: &str) -> Vec<String> {
     match hot_label {
         label if label.starts_with("agent-task") => vec!["agent_task".to_string()],
-        "trace" => vec!["trace".to_string()],
         label if label.starts_with("tunnel") => vec!["tunnel".to_string()],
         _ => Vec::new(),
     }
@@ -798,7 +797,12 @@ mod tests {
             }],
             workload: None,
             ..homeboy_core::lab_routing::lab_offload_command_from_contract(
-                homeboy_core::lab_contract::LabCommandContract::portable("trace", None, true, &[]),
+                homeboy_core::lab_contract::LabCommandContract::portable(
+                    "workload",
+                    None,
+                    true,
+                    &[],
+                ),
                 Vec::new(),
             )
         }
@@ -896,7 +900,7 @@ mod tests {
         for case in cases {
             let plan = plan();
             let mut command = command();
-            command.hot_label = "trace".to_string();
+            command.hot_label = "workload".to_string();
             let dispatched_command = case
                 .argv
                 .iter()
@@ -985,7 +989,7 @@ mod tests {
     fn runner_core_builds_workload_contract_from_the_offloaded_command() {
         let workload = workload();
 
-        assert_eq!(workload.kind.command_label, "trace");
+        assert_eq!(workload.kind.command_label, "workload");
         assert_eq!(
             workload.kind.command_family,
             LabRunnerWorkloadCommandFamily::Quality
@@ -998,7 +1002,7 @@ mod tests {
             .map(|capability| capability.name.as_str())
             .collect::<Vec<_>>();
         assert_eq!(capabilities, ["extension_parity", "playwright"]);
-        assert_eq!(workload.required_secrets.categories, vec!["trace"]);
+        assert!(workload.required_secrets.categories.is_empty());
         assert_eq!(workload.result_refs.plan_id, "lab_offload.test");
     }
 
@@ -1013,7 +1017,7 @@ mod tests {
         let preflight = merge_lab_runner_workload_capability_preflight(None, Some(&workload))
             .expect("workload capabilities create a preflight");
 
-        assert_eq!(preflight.command, "trace");
+        assert_eq!(preflight.command, "workload");
         assert!(preflight
             .required_tools
             .contains(&RunnerRequiredTool::new("playwright")));
@@ -1075,21 +1079,21 @@ mod tests {
         let mut mapping_drift = workload_with(None, Some("path_materialization_plan"));
         mapping_drift.result_refs.workspace_mapping_ref = Some("workspace_mapping".to_string());
         // A dispatch whose label belongs to no known workload family (here
-        // `status`) cannot be canonicalized to this `trace` (Quality) workload,
+        // `status`) cannot be canonicalized to this `workload` (Quality) workload,
         // so the strict label check still rejects genuine command drift.
         for (workload, runner_id, remote_workspace, dispatched, field) in [
             (
                 workload(),
                 "other-runner",
                 "/srv/homeboy/work",
-                argv(&["homeboy", "trace"]),
+                argv(&["homeboy", "workload"]),
                 "runner_workload.assignment.runner_id",
             ),
             (
                 workload(),
                 "lab-a",
                 "/srv/homeboy/other-workspace",
-                argv(&["homeboy", "trace"]),
+                argv(&["homeboy", "workload"]),
                 "runner_workload.state.remote_workspace",
             ),
             (
@@ -1103,7 +1107,7 @@ mod tests {
                 mapping_drift,
                 "lab-a",
                 "/srv/homeboy/work",
-                argv(&["homeboy", "trace"]),
+                argv(&["homeboy", "workload"]),
                 "runner_workload.result_refs.workspace_mapping_ref",
             ),
         ] {
@@ -1144,7 +1148,7 @@ mod tests {
                 Some(&workload),
                 "lab-a",
                 Some("/srv/homeboy/work"),
-                &["homeboy".to_string(), "trace".to_string()],
+                &["homeboy".to_string(), "workload".to_string()],
                 &secret_plan(&["HOMEBODY_TRACE_SECRET"]),
                 true,
             )
@@ -1205,12 +1209,12 @@ mod tests {
             Some(&workload),
             "lab-a",
             Some("/srv/homeboy/work"),
-            &["homeboy".to_string(), "trace".to_string()],
+            &["homeboy".to_string(), "workload".to_string()],
             &SecretEnvPlan::default(),
             true,
         )
         .expect_err("a genuinely different dispatched command must fail");
-        // `runtime refresh` (Workspace family) and `trace` (Quality family) are
+        // `runtime refresh` (Workspace family) and `workload` (Quality family) are
         // different workload families, so the mismatch surfaces as a command
         // family drift rather than a label drift (#7972 canonicalizes same-family
         // labels but still enforces the family).
@@ -1224,9 +1228,9 @@ mod tests {
         let workload = workload();
         // Full, short, configured-executable and same-family alias (`test`) argv.
         for dispatched in [
-            argv(&["homeboy", "trace"]),
-            argv(&["trace"]),
-            argv(&["/srv/homeboy/bin/homeboy", "trace"]),
+            argv(&["homeboy", "workload"]),
+            argv(&["workload"]),
+            argv(&["/srv/homeboy/bin/homeboy", "workload"]),
             argv(&["homeboy", "test"]),
         ] {
             validate_lab_runner_workload_dispatch(
@@ -1328,13 +1332,13 @@ mod tests {
             (
                 None,
                 "HOMEBODY_TRACE_SECRET",
-                argv(&["homeboy", "trace", "--secret-env=HOMEBODY_TRACE_SECRET"]),
+                argv(&["homeboy", "workload", "--secret-env=HOMEBODY_TRACE_SECRET"]),
                 SecretEnvPlan::default(),
             ),
             (
                 None,
                 "HOMEBODY_TRACE_SECRET",
-                argv(&["homeboy", "trace", "--secret-env=HOMEBODY_TRACE_SECRET"]),
+                argv(&["homeboy", "workload", "--secret-env=HOMEBODY_TRACE_SECRET"]),
                 secret_plan(&["WRONG_SECRET"]),
             ),
             (
@@ -1391,7 +1395,7 @@ mod tests {
             Some(&trace),
             "lab-a",
             Some("/srv/homeboy/work"),
-            &argv(&["homeboy", "trace"]),
+            &argv(&["homeboy", "workload"]),
             &secret_plan(&["HOMEBODY_TRACE_SECRET"]),
             true,
         )

@@ -173,6 +173,20 @@ pub fn is_runner_hosted_exec() -> bool {
         .is_some_and(|value| value == "1")
 }
 
+/// The runner hosting this process in place, when it runs as a runner-hosted
+/// exec. The identity is the `runner_id` the runner projected into the Lab
+/// offload subprocess metadata it authenticated before launch.
+pub fn runner_hosted_runner_id() -> Option<String> {
+    if !is_runner_hosted_exec() {
+        return None;
+    }
+    crate::observation::env_json(crate::observation::LAB_OFFLOAD_METADATA_ENV)?
+        .get("runner_id")?
+        .as_str()
+        .filter(|runner_id| !runner_id.trim().is_empty())
+        .map(str::to_string)
+}
+
 /// True when this process is already executing on a Lab runner. This is
 /// lifecycle provenance, not controller transport selection.
 pub fn has_lab_execution_provenance() -> bool {

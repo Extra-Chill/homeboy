@@ -567,6 +567,13 @@ impl CookRunState {
         let live_continuation = crate::agent_task_service::live_cook_continuation(record).is_some();
         let phase = if terminal && live_continuation {
             CookRunPhase::Continuing
+        } else if execution_phase == CookRunPhase::Succeeded
+            && record.cook_continuation_work().is_some_and(|work| {
+                matches!(work.stage, super::CookContinuationStage::Pending { .. })
+                    || work.claim_abandoned()
+            })
+        {
+            CookRunPhase::CandidateRecoverable
         } else {
             execution_phase
         };
@@ -681,7 +688,7 @@ impl CookRunState {
                 "mission cancelled; candidate preserved, publication not attempted"
             }
             CookRunPhase::CandidateRecoverable => "publication not attempted",
-            CookRunPhase::Succeeded => "candidate verified; publication not requested",
+            CookRunPhase::Succeeded => "execution succeeded; no publication recorded",
             CookRunPhase::PartialFailure | CookRunPhase::Failed => {
                 "run ended before a candidate was published"
             }
@@ -970,20 +977,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    /// A provider-succeeded attempt whose controller is still alive has not
-    /// been gated, so it must not read as verified (#20030).
-    #[test]
-    fn succeeded_attempt_reads_verified_only_after_its_controller_exits() {
-        assert_eq!(
-            state(P::Succeeded, false, true).no_pull_request_reason(),
-            None
-        );
-        assert_eq!(
-            state(P::Succeeded, false, false).no_pull_request_reason(),
-            Some("candidate verified; publication not requested")
-        );
     }
 
     /// The exhaustive transition table. Every (phase, event) pair is listed,

@@ -11,7 +11,6 @@ pub(crate) mod test_support;
 
 #[cfg(test)]
 mod artifact_index_tests;
-mod bench;
 mod bundle;
 #[cfg(test)]
 mod bundle_import_tests;
@@ -49,6 +48,13 @@ mod resources;
 mod tests;
 mod types;
 mod watch;
+
+pub(super) fn run_contains_scenario(
+    run: &homeboy_core::observation::RunRecord,
+    scenario_id: &str,
+) -> bool {
+    homeboy_core::extension::workload::stored::WorkloadRunCases::of_run(run).contains(scenario_id)
+}
 
 use super::CmdResult;
 
@@ -101,7 +107,6 @@ pub(crate) use types::RunsArtifactGetArgs;
 use types::DEFAULT_LIMIT;
 pub(crate) use types::{RunsListArgs, RunsListOutput};
 
-pub(super) use bench::{bench_numeric_metrics, run_contains_scenario};
 pub(crate) use resources::{cleanup_executor_evidence, ExecutorEvidenceCleanup};
 
 // Test-only helpers consumed by sibling test modules via `super::runs::*` / `super::*`.

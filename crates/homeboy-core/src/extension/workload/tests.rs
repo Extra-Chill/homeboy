@@ -125,6 +125,42 @@ fn declared_metrics_gate_by_direction_and_threshold() {
 }
 
 #[test]
+fn per_case_metric_policy_gates_each_case_independently() {
+    let policy = config(json!({ "metrics": [{
+        "name": "p95_ms", "direction": "lower_is_better",
+        "regression_threshold": 5.0, "per_case": true
+    }] }));
+    let cases = json!([
+        {"case_id": "cold", "status": "pass"},
+        {"case_id": "warm", "status": "pass"}
+    ]);
+    let base = envelope(
+        "pass",
+        json!({"cold/p95_ms": 100, "warm/p95_ms": 100}),
+        &[],
+        cases.clone(),
+    );
+    for (metrics, expected) in [
+        (
+            json!({"cold/p95_ms": 104, "warm/p95_ms": 100, "noise/p95_ms": 200}),
+            vec![],
+        ),
+        (
+            json!({"cold/p95_ms": 106, "warm/p95_ms": 80}),
+            vec!["metric `cold/p95_ms` regressed"],
+        ),
+        (
+            json!({"warm/p95_ms": 100}),
+            vec!["metric `cold/p95_ms` is no longer reported"],
+        ),
+    ] {
+        let candidate = envelope("pass", metrics, &[], cases.clone());
+        let compared = compare::<WorkloadAdapter>(&base, &candidate, &policy).unwrap();
+        assert_eq!(compared.verdict.regressions, expected);
+    }
+}
+
+#[test]
 fn findings_compare_by_fingerprint_and_status_and_cases_are_judged() {
     let base = envelope(
         "pass",

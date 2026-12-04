@@ -1454,7 +1454,6 @@ mod tests {
         for args in [
             ["homeboy", "rig", "up", "demo-rig"].as_slice(),
             ["homeboy", "rig", "check", "demo-rig"].as_slice(),
-            ["homeboy", "rig", "run", "demo-rig", "--profile", "smoke"].as_slice(),
         ] {
             let cli = Cli::parse_from(args);
 

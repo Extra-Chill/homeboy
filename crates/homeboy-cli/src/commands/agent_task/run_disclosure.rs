@@ -353,6 +353,8 @@ pub(super) fn cook_provider_readiness_disclosure(
 /// Warn before a detached Cook becomes observable only through durable status.
 pub(crate) fn detached_cook_route_less_warning(
     resolution: &homeboy::core::notification_route::NotificationRouteResolution,
+    command: &str,
+    status_command: &str,
 ) -> Option<String> {
     if resolution.classification != "route_less" {
         return None;
@@ -371,7 +373,7 @@ pub(crate) fn detached_cook_route_less_warning(
         })
         .unwrap_or_default();
     Some(format!(
-        "cook: detached notification route is route-less;{resolver}{missing}. The Homeboy process can resolve only caller context available to its installed resolver; an active chat thread is not inferred from extension readiness. To return terminal updates, invoke Cook with `--notification-transport <transport> --notification-route <route>` (or set `HOMEBOY_NOTIFICATION_TRANSPORT` and `HOMEBOY_NOTIFICATION_ROUTE` in the Homeboy process environment); inspect this Cook with `homeboy agent-task status <cook-id>`",
+        "{command}: detached notification route is route-less;{resolver}{missing}. The Homeboy process can resolve only caller context available to its installed resolver; an active chat thread is not inferred from extension readiness. To return terminal updates, pass `--notification-transport <transport> --notification-route <route>` (or set `HOMEBOY_NOTIFICATION_TRANSPORT` and `HOMEBOY_NOTIFICATION_ROUTE` in the Homeboy process environment); inspect the run with `{status_command}`",
     ))
 }
 

@@ -392,19 +392,33 @@ def main():
     parser.add_argument("--project", required=True)
     parser.add_argument("--runner", choices=("cargo", "nextest"), required=True)
     parser.add_argument("--output", required=True)
-    parser.add_argument("--manifest")
-    parser.add_argument("--changed-selection-file")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--manifest")
+    selection.add_argument("--exact-ids-json")
+    selection.add_argument("--changed-selection-file")
     parser.add_argument("--inventory-only", action="store_true")
     parser.add_argument("--failure-map-output")
     args = parser.parse_args()
-    if args.manifest and args.changed_selection_file:
-        fail("shard manifest and changed test selection are mutually exclusive")
     if args.inventory_only and args.manifest:
         fail("inventory-only mode does not accept a shard manifest")
     current = inventory(args.project, args.runner, args.failure_map_output)
     output = current
     if args.manifest:
         output = {"inventory": current, "selected": validate(args.manifest, current)}
+    if args.exact_ids_json:
+        try:
+            ids = json.loads(args.exact_ids_json)
+        except ValueError:
+            fail("invalid exact test selection JSON")
+        if not isinstance(ids, list) or not ids or not all(isinstance(i, str) and i for i in ids):
+            fail("exact test selection must be a nonempty array of IDs")
+        known = {test["id"]: test for test in current["tests"]}
+        if len(set(ids)) != len(ids) or any(i not in known for i in ids):
+            fail("exact test selection contains duplicate or unresolved IDs")
+        selected = [known[i] for i in ids]
+        output = project_inventory(current, selected) if args.inventory_only else {
+            "inventory": current, "selected": selected,
+        }
     if args.changed_selection_file:
         resolved = resolve_changed_selection(args.changed_selection_file, current, args.project)
         if args.inventory_only:

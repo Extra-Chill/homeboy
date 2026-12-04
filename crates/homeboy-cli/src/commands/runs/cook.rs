@@ -16,9 +16,30 @@ pub(crate) struct EvidenceArgs {
     pub full: bool,
 }
 
+impl super::RunsListArgs {
+    fn has_cook_discovery_flags(&self) -> bool {
+        // `--active` alone does not select Cook discovery.
+        self.repo.is_some()
+            || self.task_url.is_some()
+            || self.run_placement.is_some()
+            || self.parent_id.is_some()
+            || self.branch.is_some()
+            || self.cursor.is_some()
+            || self.full
+    }
+
+    fn selects_cook_discovery(&self) -> bool {
+        match self.kind.as_deref() {
+            Some("agent-task" | "cook") => true,
+            None => self.has_cook_discovery_flags(),
+            Some(_) => false,
+        }
+    }
+}
+
 impl super::RunsArgs {
     pub(crate) fn cook_discovery(&self) -> bool {
-        matches!(&self.command, super::types::RunsCommand::List(args) if args.kind.as_deref() == Some("agent-task"))
+        matches!(&self.command, super::types::RunsCommand::List(args) if args.selects_cook_discovery())
     }
 
     /// Read-only Cook surfaces retain the former lifecycle-reader routing policy.
@@ -41,25 +62,7 @@ pub(crate) fn owns(id: &str) -> homeboy::core::Result<bool> {
 /// Validate kind-specific flags even when another kind was explicitly supplied.
 pub(crate) fn validate_discovery(args: &super::RunsListArgs) -> homeboy::core::Result<()> {
     use homeboy::core::Error;
-    let cook = args.kind.as_deref() == Some("agent-task");
-    if !cook
-        && (args.active
-            || args.repo.is_some()
-            || args.task_url.is_some()
-            || args.run_placement.is_some()
-            || args.parent_id.is_some()
-            || args.branch.is_some()
-            || args.cursor.is_some()
-            || args.full)
-    {
-        return Err(Error::validation_invalid_argument(
-            "kind",
-            "Cook discovery flags require --kind agent-task",
-            args.kind.clone(),
-            None,
-        ));
-    }
-    if cook {
+    if args.selects_cook_discovery() {
         if args.runner.is_some()
             || args.component_id.is_some()
             || args.rig.is_some()
@@ -93,6 +96,13 @@ pub(crate) fn validate_discovery(args: &super::RunsListArgs) -> homeboy::core::R
                 ));
             }
         }
+    } else if args.has_cook_discovery_flags() || args.active {
+        return Err(Error::validation_invalid_argument(
+            "kind",
+            "Cook discovery flags require --kind agent-task (or --kind cook)",
+            args.kind.clone(),
+            None,
+        ));
     }
     Ok(())
 }
@@ -147,26 +157,31 @@ mod tests {
             "--branch",
             "--cursor",
             "--full",
-            "--active",
         ] {
             let mut argv = vec!["homeboy", "runs", "list", flag];
-            if !["--full", "--active"].contains(&flag) {
+            if flag != "--full" {
                 argv.push(if flag == "--run-placement" {
                     "local"
                 } else {
                     "value"
                 });
             }
-            assert!(Cli::try_parse_from(&argv).is_err(), "{flag}");
-            argv.extend(["--kind", "bench"]);
-            let Commands::Runs(args) = Cli::try_parse_from(argv).unwrap().command else {
+            let Commands::Runs(args) = Cli::try_parse_from(&argv).unwrap().command else {
                 unreachable!()
             };
-            let super::super::types::RunsCommand::List(list) = args.command else {
-                unreachable!()
-            };
-            assert!(super::validate_discovery(&list).is_err());
+            assert!(args.cook_discovery(), "{flag} must select Cook discovery");
         }
+        let Commands::Runs(args) = Cli::try_parse_from(["homeboy", "runs", "list", "--active"])
+            .unwrap()
+            .command
+        else {
+            unreachable!()
+        };
+        assert!(!args.cook_discovery());
+        let super::super::types::RunsCommand::List(list) = args.command else {
+            unreachable!()
+        };
+        assert!(super::validate_discovery(&list).is_err());
         for flag in [
             "--repo",
             "--task-url",

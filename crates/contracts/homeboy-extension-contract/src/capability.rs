@@ -11,8 +11,6 @@ pub enum ExtensionCapability {
     Lint,
     Test,
     Build,
-    Bench,
-    Trace,
     Deps,
     /// An extension-declared workload kind (`workloads.<kind>`). The kind is
     /// data, not a variant: resolution goes through the `workload.<kind>`
@@ -49,16 +47,6 @@ impl ExtensionCapability {
                 label: "build",
                 has_manifest_support: ExtensionManifest::has_build,
                 script_path: ExtensionManifest::build_script,
-            },
-            ExtensionCapability::Bench => ExtensionCapabilityDescriptor {
-                label: "bench",
-                has_manifest_support: ExtensionManifest::has_bench,
-                script_path: ExtensionManifest::bench_script,
-            },
-            ExtensionCapability::Trace => ExtensionCapabilityDescriptor {
-                label: "trace",
-                has_manifest_support: ExtensionManifest::has_trace,
-                script_path: ExtensionManifest::trace_script,
             },
             ExtensionCapability::Deps => ExtensionCapabilityDescriptor {
                 label: "deps",

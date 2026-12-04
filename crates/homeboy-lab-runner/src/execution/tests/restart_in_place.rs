@@ -30,8 +30,8 @@ const OLD_LEASE: &str = "lease-old";
 const NEW_LEASE: &str = "lease-new";
 const NEW_PID: u32 = 42;
 const OLD_IDENTITY: &str = "homeboy 0.283.0+old";
-const NEW_VERSION: &str = "0.284.0";
-const NEW_IDENTITY: &str = "homeboy 0.284.0+test";
+const NEW_VERSION: &str = "99.284.0";
+const NEW_IDENTITY: &str = "homeboy 99.284.0+test";
 
 /// The restarted daemon's loopback endpoint. It serves `/health` and
 /// `/version` for the restarted lease, and `/jobs/<id>` for the re-adopted
@@ -40,12 +40,13 @@ const NEW_IDENTITY: &str = "homeboy 0.284.0+test";
 struct RestartedDaemon {
     address: String,
     terminal_responses: Arc<AtomicUsize>,
+    cancellation_requests: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
     server: Option<std::thread::JoinHandle<()>>,
 }
 
 impl RestartedDaemon {
-    fn serve(job: Job, lease_file: PathBuf) -> Self {
+    fn serve(job: Job, lease_file: PathBuf, gate_holds_reservation: bool) -> Self {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("restarted daemon");
         listener
             .set_nonblocking(true)
@@ -54,9 +55,12 @@ impl RestartedDaemon {
         let terminal_responses = Arc::new(AtomicUsize::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let served_terminal = Arc::clone(&terminal_responses);
+        let cancellation_requests = Arc::new(AtomicUsize::new(0));
+        let cancellations = Arc::clone(&cancellation_requests);
         let stopping = Arc::clone(&stop);
         let server = std::thread::spawn(move || {
             let job_path = format!("/jobs/{}", job.id);
+            let cancel_path = format!("{job_path}/cancel");
             let mut job_polls = 0usize;
             while !stopping.load(Ordering::SeqCst) {
                 let mut stream = match listener.accept() {
@@ -72,7 +76,10 @@ impl RestartedDaemon {
                     .set_read_timeout(Some(Duration::from_secs(2)))
                     .expect("read timeout");
                 let path = request_path(&mut stream);
-                let active = serde_json::json!({"runner_id": RUNNER, "job_id": job.id, "operation": "runner.exec", "source": "runner-daemon", "kind": "runner.exec", "status": "running", "command": "work", "started_at_ms": 1, "updated_at_ms": 1, "elapsed_ms": 0, "heartbeat_age_ms": 0, "re_adoptable": true});
+                if path == cancel_path {
+                    cancellations.fetch_add(1, Ordering::SeqCst);
+                }
+                let active = serde_json::json!({"runner_id": RUNNER, "job_id": job.id, "operation": "runner.exec", "source": "runner-daemon", "kind": "gate", "status": "running", "command": "gate", "started_at_ms": 1, "updated_at_ms": 1, "elapsed_ms": 0, "heartbeat_age_ms": 0, "re_adoptable": true});
                 let restarted =
                     std::fs::read_to_string(&lease_file).unwrap_or_default() == NEW_LEASE;
                 let (status, body) = match path.as_str() {
@@ -102,9 +109,9 @@ impl RestartedDaemon {
                         serde_json::json!({"success": true, "data": {"body": {
                             "schema": "homeboy/runner-service-observation/v1",
                             "lease_id": if restarted { NEW_LEASE } else { OLD_LEASE },
-                            "freshness": {"fresh": restarted, "stale_reason_code": if restarted { serde_json::Value::Null } else { serde_json::json!("lab_contract_version_mismatch") }, "restartable": false, "lease_id": if restarted { NEW_LEASE } else { OLD_LEASE }, "pid": if restarted { NEW_PID } else { 41 }, "active_jobs": if restarted { 1 } else { 0 }},
-                            "active_runner_job_count": if restarted { 1 } else { 0 },
-                            "active_runner_jobs": if restarted { vec![active] } else { vec![] },
+                            "freshness": {"fresh": restarted, "stale_reason_code": if restarted { serde_json::Value::Null } else { serde_json::json!("lab_contract_version_mismatch") }, "restartable": false, "lease_id": if restarted { NEW_LEASE } else { OLD_LEASE }, "pid": if restarted { NEW_PID } else { 41 }, "active_jobs": 1},
+                            "active_runner_job_count": 1,
+                            "active_runner_jobs": [active],
                             "stale_runner_jobs": []
                         }}}),
                     ),
@@ -115,6 +122,13 @@ impl RestartedDaemon {
                     "/jobs" | "/jobs?jobs=omit" => (
                         "200 OK",
                         serde_json::json!({"success": true, "data": {"body": {"active_runner_jobs": [{"job_id": job.id, "re_adoptable": true}], "stale_runner_jobs": []}}}),
+                    ),
+                    "/admissions" if gate_holds_reservation && restarted => (
+                        "409 Conflict",
+                        serde_json::json!({"success": false, "error": {
+                            "code": "runner.capacity_busy", "message": "admission held by the running gate",
+                            "details": {"reservation_id": "gate-reservation", "execution_step_disposition": "runner_ineligible"}
+                        }}),
                     ),
                     "/admissions" => (
                         "200 OK",
@@ -163,6 +177,7 @@ impl RestartedDaemon {
         Self {
             address,
             terminal_responses,
+            cancellation_requests,
             stop,
             server: Some(server),
         }
@@ -211,6 +226,7 @@ if [ -n "${HOMEBOY_DAEMON_STATE_DIR:-}" ]; then
 fi
 lease=$(cat '__LEASE__')
 case "$1 $2" in
+  "--version ") printf 'homeboy %s\n' '__VERSION__';;
   "self identity")
     printf '%s\n' '{"success":true,"data":{"version":"__VERSION__","display":"__IDENTITY__","git_commit":"test","git_dirty":false}}'
     ;;
@@ -331,6 +347,7 @@ fn connected_runner_with_re_adoptable_job(
             runner_job_projection: None,
         },
         home.path().join("remote-daemon-lease"),
+        !service_managed,
     );
 
     let homeboy = home.path().join("remote-homeboy");
@@ -539,6 +556,10 @@ fn assert_observer_follows_job_to_terminal(fixture: &RestartFixture) {
         assert!(observed.len() < 8, "job never settled: {observed:?}");
     }
     assert_eq!(observed, vec![JobStatus::Running, JobStatus::Succeeded]);
+    assert_eq!(
+        fixture.daemon.cancellation_requests.load(Ordering::SeqCst),
+        0
+    );
     assert_eq!(endpoint, fixture.daemon.url());
     assert_eq!(
         fixture.daemon.terminal_responses.load(Ordering::SeqCst),
@@ -547,7 +568,8 @@ fn assert_observer_follows_job_to_terminal(fixture: &RestartFixture) {
     );
 }
 
-pub(crate) fn refresh_with_active_jobs_keeps_successor_ownership() {
+#[test]
+fn upgrade_under_gate_load_converges_without_cancelling_the_gate() {
     crate::test_support::with_isolated_home(|home| {
         let fixture = connected_runner_with_re_adoptable_job(home, false);
 
@@ -571,32 +593,31 @@ pub(crate) fn refresh_with_active_jobs_keeps_successor_ownership() {
             &crate::connection::controller_id(),
         );
         std::fs::write(path, serde_json::to_vec(&live).unwrap()).unwrap();
-        let promoted = home.path().join("promoted-homeboy");
         let promoted_log = home.path().join("promoted-homeboy.log");
         let script = std::fs::read_to_string(&fixture.homeboy).unwrap().replace(
             fixture.homeboy_log.to_str().unwrap(),
             promoted_log.to_str().unwrap(),
         );
+        let old = std::fs::read_to_string(&fixture.homeboy)
+            .unwrap()
+            .replace(NEW_VERSION, "0.283.0")
+            .replace(NEW_IDENTITY, OLD_IDENTITY);
+        homeboy_test_support::write_executable(&fixture.homeboy, old, 0o755).unwrap();
+        // Seed a verified immutable slot: convergence still runs the production
+        // materializer, without downloading a release from the network.
+        let sha = homeboy_engine_primitives::content_hash::sha256_hex(script.as_bytes());
+        let slots = home.path().join("_homeboy_binaries");
+        let promoted = slots.join(format!("homeboy-{sha}/homeboy"));
+        std::fs::create_dir_all(promoted.parent().unwrap()).unwrap();
         homeboy_test_support::write_executable(&promoted, script, 0o755).unwrap();
-        let (output, exit_code) =
-            crate::refresh_homeboy_binary(crate::HomeboyBinaryRefreshOptions {
-                runner_id: RUNNER.to_string(),
-                mode: crate::HomeboyBinaryRefreshMode::Select {
-                    binary_path: promoted.display().to_string(),
-                },
-                git_ref: None,
-                allow_downgrade: true,
-                dry_run: false,
-            })
-            .expect("refresh entry point");
-        assert_eq!(exit_code, 0, "{output:?}");
-        assert!(output.daemon_refreshed);
-        assert!(!output.reconnect_required);
-        assert_eq!(output.selected_binary_path, promoted.display().to_string());
-        assert!(output
-            .phase_summary
-            .iter()
-            .any(|phase| phase.name == "restart_in_place" && phase.exit_code == 0));
+        std::fs::write(slots.join(format!(".release-v{NEW_VERSION}.sha256")), sha).unwrap();
+        let (updated, skipped) =
+            crate::upgrade_runners::upgrade_configured_runners(Some(NEW_IDENTITY), &[], &[], None)
+                .expect("default runner convergence");
+        assert!(skipped.is_empty(), "{skipped:?}");
+        assert_eq!(updated.len(), 1);
+        assert_eq!(updated[0].new_version.as_deref(), Some(NEW_VERSION));
+        assert_eq!(updated[0].readopted_jobs, 1);
         assert_eq!(
             crate::load(RUNNER)
                 .unwrap()

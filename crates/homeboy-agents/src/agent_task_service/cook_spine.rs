@@ -13,9 +13,6 @@ struct CookSpineAdmission {
     admission_identities: Option<Box<dyn std::any::Any>>,
     _materialization_capacity: Option<homeboy_core::capacity::CapacityReservation>,
     _runtime_generation: homeboy_core::runtime_promotion::RuntimeGenerationPinGuard,
-    /// The base gate observation running beside the provider attempt; the
-    /// Cook waits for it to be recorded before returning.
-    _base_observation: Option<super::cook_baseline::ConcurrentBaseObservation>,
 }
 
 /// The request and recipe a Cook admission resolved and materialized as its
@@ -833,10 +830,9 @@ fn admit_cook_spine(
             )));
         }
     }
-    // A base observed concurrently starts only once admission has passed
-    // every pre-provider check, so a Cook stopped here never waits for it.
-    let mut concurrent_base = None;
-    if !verification_pending_continuation
+    // Only strict policy needs a baseline verdict before provider dispatch.
+    if options.gates.baseline_policy == crate::agent_task_gate::BaselinePolicy::Strict
+        && !verification_pending_continuation
         && (options
             .gates
             .verify
@@ -850,52 +846,68 @@ fn admit_cook_spine(
                 .as_str()
                 .map(str::to_string)
         }) {
-            if options.gates.baseline_policy != crate::agent_task_gate::BaselinePolicy::Strict {
-                // Off the provider's critical path (#19801): the observation
-                // runs beside the attempt, and a failed candidate gate waits
-                // for it before attributing the failure to the base.
-                concurrent_base = Some(base);
-            } else {
-                let admission = run_cook_startup_phase(
-                    lifecycle_store,
-                    durable_observer,
-                    &options.identity.cook_id,
-                    &options.identity.initial_run_id,
-                    "baseline_gate_admission",
-                    || {
-                        // Which gate runs where, or whose base-gate lock this
-                        // Cook waits on, for `agent-task status` (#19554).
-                        let progress = |evidence: serde_json::Value| {
-                            let detail = baseline_gate_admission_detail(&evidence);
-                            let _ = report_cook_progress_with_evidence(
-                                lifecycle_store,
-                                None,
-                                &options.identity.cook_id,
-                                &options.identity.initial_run_id,
-                                "baseline_gate_admission",
-                                1,
-                                Some(&detail),
-                                serde_json::json!({ "baseline_gate_admission": evidence }),
-                            );
-                        };
-                        super::cook_baseline::admit_base_gates_observed(
-                            &options,
-                            &lifecycle_store.open_observation_initialized()?,
-                            &base,
-                            &progress,
-                        )
-                    },
-                )?;
-                lifecycle_store.record_metadata_value(
-                    &options.identity.initial_run_id,
-                    "cook_gate_baseline",
-                    admission.clone(),
-                )?;
-                if admission
-                    .as_array()
-                    .is_some_and(|gates| gates.iter().any(|gate| gate["status"] == "baseline_red"))
-                {
-                    return Ok(ControlFlow::Break(
+            let admission = run_cook_startup_phase(
+                lifecycle_store,
+                durable_observer,
+                &options.identity.cook_id,
+                &options.identity.initial_run_id,
+                "baseline_gate_admission",
+                || {
+                    // Which gate runs where, or whose base-gate lock this
+                    // Cook waits on, for `agent-task status` (#19554).
+                    let progress = |evidence: serde_json::Value| {
+                        let detail = baseline_gate_admission_detail(&evidence);
+                        let _ = report_cook_progress_with_evidence(
+                            lifecycle_store,
+                            None,
+                            &options.identity.cook_id,
+                            &options.identity.initial_run_id,
+                            "baseline_gate_admission",
+                            1,
+                            Some(&detail),
+                            serde_json::json!({ "baseline_gate_admission": evidence }),
+                        );
+                    };
+                    super::cook_baseline::admit_base_gates_observed(
+                        &options,
+                        &lifecycle_store.open_observation_initialized()?,
+                        &base,
+                        &progress,
+                    )
+                },
+            );
+            let admission = match admission {
+                Err(error) if error.code == homeboy_core::ErrorCode::DependencyHydrationFailed => {
+                    let run_id = &options.identity.initial_run_id;
+                    record_pre_execution_failure(
+                        lifecycle_store,
+                        &options.identity.initial_plan,
+                        run_id,
+                        &error,
+                        "dependency_hydration",
+                    )?;
+                    let record = lifecycle_store.read_record(run_id)?;
+                    return Ok(ControlFlow::Break(pre_execution_failure_report(
+                        stores,
+                        options.identity.cook_id.clone(),
+                        Vec::new(),
+                        pre_execution_failure_details(Some(&record), &error),
+                        error,
+                        Some(run_id),
+                    )));
+                }
+                result => result?,
+            };
+            lifecycle_store.record_metadata_value(
+                &options.identity.initial_run_id,
+                "cook_gate_baseline",
+                admission.clone(),
+            )?;
+            if admission
+                .as_array()
+                .is_some_and(|gates| gates.iter().any(|gate| gate["status"] == "baseline_red"))
+            {
+                return Ok(ControlFlow::Break(
                     stores.report(CookReportInput {
                         cook_id: options.identity.cook_id.clone(),
                         status: CookStatus::Failed,
@@ -910,7 +922,6 @@ fn admit_cook_spine(
                         invocation_latest_run_id: Some(&options.identity.initial_run_id),
                     }),
                 ));
-                }
             }
         }
     }
@@ -1078,9 +1089,6 @@ fn admit_cook_spine(
         1,
         None,
     )?;
-    let _base_observation = concurrent_base
-        .map(|base| observe_base_concurrently(&options, lifecycle_store, &base))
-        .transpose()?;
     Ok(ControlFlow::Continue(CookSpineAdmission {
         options,
         recipe,
@@ -1089,7 +1097,6 @@ fn admit_cook_spine(
         admission_identities,
         _materialization_capacity,
         _runtime_generation,
-        _base_observation,
     }))
 }
 
@@ -1117,7 +1124,6 @@ pub(super) fn run_cook_spine(
         mut admission_identities,
         _materialization_capacity,
         _runtime_generation,
-        _base_observation,
     } = match admit_cook_spine(
         store,
         lifecycle_store,
@@ -2215,6 +2221,34 @@ fn observe_cook_attempt(
                 exit_code,
                 invocation_latest_run_id: Some(&run_id),
             }),
+        )));
+    }
+    let failure = &record.metadata["pre_execution_failure"];
+    if failure["error_code"] == homeboy_core::ErrorCode::DependencyHydrationFailed.as_str() {
+        let error = Error::new(
+            homeboy_core::ErrorCode::DependencyHydrationFailed,
+            failure["message"]
+                .as_str()
+                .unwrap_or("Lab dependency hydration failed"),
+            failure["details"].clone(),
+        )
+        .with_retryable(false);
+        attempts.push(AgentTaskCookAttemptReport {
+            attempt,
+            run_id: run_id.clone(),
+            run_state: format!("{:?}", record.state()),
+            promotion: None,
+            feedback: None,
+        });
+        return Ok(CookAttemptObservation::Settled(ControlFlow::Break(
+            pre_execution_failure_report(
+                stores,
+                cook_id,
+                attempts,
+                pre_execution_failure_details(Some(&record), &error),
+                error,
+                Some(&run_id),
+            ),
         )));
     }
     if durable_transient_pre_execution_failure(&record)
@@ -3472,47 +3506,6 @@ mod provider_lookup_wait_tests {
         assert_eq!(attempts.get(), 1);
         assert_eq!(error.details["substrate_wait"], "runner_connect");
     }
-}
-
-/// Start the Cook's base gate observation beside the provider attempt. Its
-/// verdict lands in `cook_gate_baseline` for inherited-failure attribution and
-/// status; a failed observation records an inconclusive entry, since lazy
-/// candidate comparison can still replay the base.
-fn observe_base_concurrently(
-    options: &CookRequest,
-    lifecycle_store: &AgentTaskLifecycleStore,
-    base: &str,
-) -> Result<super::cook_baseline::ConcurrentBaseObservation> {
-    let (options, lifecycle_store, base_sha) =
-        (options.clone(), lifecycle_store.clone(), base.to_string());
-    super::cook_baseline::observe_base_gates_concurrently(base, move || {
-        let run_id = &options.identity.initial_run_id;
-        let started_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        let admission = lifecycle_store
-            .open_observation_initialized()
-            .and_then(|store| {
-                super::cook_baseline::admit_base_gates_observed(
-                    &options,
-                    &store,
-                    &base_sha,
-                    &|_| {},
-                )
-            });
-        let failed = admission.is_err();
-        let admission = admission.unwrap_or_else(|error| {
-            homeboy_core::log_status!("cook", "base gate observation failed: {}", error);
-            serde_json::json!([{ "status": "inconclusive", "error": error.to_string() }])
-        });
-        let _ = lifecycle_store.record_metadata_value(run_id, "cook_gate_baseline", admission);
-        if let Ok(store) = lifecycle_store.open_observation_initialized() {
-            let _ = store.finish_run_phase(
-                run_id,
-                "concurrent.baseline_gate_observation",
-                &started_at,
-                failed,
-            );
-        }
-    })
 }
 
 /// One-line progress detail for a baseline gate admission observation.

@@ -22,9 +22,7 @@ use homeboy_core::api_jobs::{
 use homeboy_core::error::{Error, ErrorCode};
 use homeboy_core::observation::{runs_service, ArtifactRecord, ObservationStore, RunRecord};
 
-use super::detail::{
-    explicit_observation_run_ids, remote_detail_artifacts, remote_detail_to_run_record,
-};
+use super::detail::explicit_observation_run_ids;
 use super::download::{
     artifact_body_read_error, content_disposition_filename, download_remote_artifact,
     fetch_daemon_artifact, resolve_placement, verify_artifact_body,

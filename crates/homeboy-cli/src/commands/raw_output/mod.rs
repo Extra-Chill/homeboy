@@ -10,7 +10,7 @@ use crate::command_contract::{CommandJsonFamily, CommandRawOutputMode};
 
 use super::output_runtime::{CommandPresentation, CommandRun};
 use super::utils::{response as output, tty};
-use super::{component, docs, release, review, runner, runs, ssh, trace};
+use super::{component, docs, release, review, runner, runs, ssh};
 
 /// A command bound to the raw-output handler the routing decision selected.
 pub(crate) enum RawHandler {
@@ -20,7 +20,6 @@ pub(crate) enum RawHandler {
     SelfDocs(docs::DocsArgs),
     ReleaseChangelog(release::changelog::ChangelogArgs),
     Review(review::ReviewArgs),
-    Trace(trace::TraceArgs),
     Runs(runs::RunsMarkdown),
     RunsArtifactShow(runs::RunsArtifactShowArgs),
     ComponentChanged(component::ComponentChanged),
@@ -32,11 +31,9 @@ impl RawHandler {
     pub(crate) fn mode(&self) -> CommandRawOutputMode {
         match self {
             Self::SshInteractive(_) => CommandRawOutputMode::InteractivePassthrough,
-            Self::SelfDocs(_)
-            | Self::ReleaseChangelog(_)
-            | Self::Review(_)
-            | Self::Trace(_)
-            | Self::Runs(_) => CommandRawOutputMode::Markdown,
+            Self::SelfDocs(_) | Self::ReleaseChangelog(_) | Self::Review(_) | Self::Runs(_) => {
+                CommandRawOutputMode::Markdown
+            }
             Self::RunsArtifactShow(_)
             | Self::ComponentChanged(_)
             | Self::Runner(_)
@@ -50,7 +47,7 @@ impl RawHandler {
             | Self::ReleaseChangelog(_)
             | Self::Runs(_)
             | Self::RunsArtifactShow(_) => CommandJsonFamily::Workspace,
-            Self::Review(_) | Self::Trace(_) => CommandJsonFamily::Quality,
+            Self::Review(_) => CommandJsonFamily::Quality,
             Self::SshInteractive(_)
             | Self::ComponentChanged(_)
             | Self::Runner(_)
@@ -76,7 +73,6 @@ pub(crate) fn run(handler: RawHandler, retain_raw_evidence: bool) -> RawOutcome 
             raw_stdout_only(release::changelog::run_markdown(args))
         }
         RawHandler::Review(args) => review::raw_output::run_markdown_with_json(args),
-        RawHandler::Trace(args) => trace::run_markdown_with_json_artifact(args),
         RawHandler::Runs(markdown) => raw_stdout_only(runs::run_markdown(markdown)),
         RawHandler::RunsArtifactShow(args) => raw_stdout_only(runs::artifact_show::run(args)),
         RawHandler::ComponentChanged(changed) => raw_stdout_only(component::run_changed(changed)),

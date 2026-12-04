@@ -15,7 +15,9 @@ use homeboy_extension_contract::{WorkloadCompareConfig, WorkloadKindConfig, Work
 pub enum WorkloadOutput {
     List(WorkloadListOutput),
     Run(WorkloadRunOutput),
+    Matrix(super::matrix::WorkloadMatrixOutput),
     Compare(WorkloadCompareOutput),
+    CorpusCompare(Box<homeboy_core::extension::workload::corpus::BenchCompareOutput>),
     Replay(WorkloadCaseOutput),
     Minimize(WorkloadCaseOutput),
     Inspect(WorkloadInspectOutput),

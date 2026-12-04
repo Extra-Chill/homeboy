@@ -247,7 +247,43 @@ pub fn record_promotion_progress_in_store(
         output_tail,
         None,
         None,
+        None,
     )
+}
+
+/// How often a running gate's heartbeat reaches the lifecycle store. A
+/// durable heartbeat is liveness evidence read against
+/// [`super::cook_liveness::COOK_CONTINUATION_STALL_SECONDS`]; the gate
+/// supervisor ticks every few seconds to watch its own deadlines. Persisting
+/// every tick rewrote the whole run record under the store lock and appended
+/// an event, so a few dozen concurrent Cooks serialized every lifecycle
+/// writer, `status` included, behind their heartbeats.
+pub(crate) const PROMOTION_HEARTBEAT_PERSIST_INTERVAL: std::time::Duration =
+    std::time::Duration::from_secs(60);
+const _: () = assert!(
+    PROMOTION_HEARTBEAT_PERSIST_INTERVAL.as_secs() * 2
+        < super::cook_liveness::COOK_CONTINUATION_STALL_SECONDS
+);
+
+/// Decides which supervisor heartbeats of one promotion persist: the first,
+/// one per [`PROMOTION_HEARTBEAT_PERSIST_INTERVAL`], and any that names a
+/// newly accepted runner job, so status still shows the job at once.
+#[derive(Debug, Default)]
+pub(crate) struct PromotionHeartbeatThrottle {
+    last: Option<(std::time::Instant, Option<String>)>,
+}
+
+impl PromotionHeartbeatThrottle {
+    pub(crate) fn due(&mut self, runner_job_id: Option<&str>, now: std::time::Instant) -> bool {
+        let due = self.last.as_ref().is_none_or(|(at, job)| {
+            job.as_deref() != runner_job_id
+                || now.saturating_duration_since(*at) >= PROMOTION_HEARTBEAT_PERSIST_INTERVAL
+        });
+        if due {
+            self.last = Some((now, runner_job_id.map(str::to_string)));
+        }
+        due
+    }
 }
 
 /// Record a gate heartbeat with its accepted Lab job, if any.
@@ -269,6 +305,7 @@ pub(crate) fn record_promotion_gate_heartbeat_in_store(
         Some(&status.output_tail),
         None,
         status.runner_job_id.as_deref(),
+        status.admission_wait.as_ref(),
     )
 }
 
@@ -289,6 +326,7 @@ pub fn record_promotion_gate_start_in_store(
         None,
         Some(position),
         None,
+        None,
     )
 }
 
@@ -302,6 +340,7 @@ fn write_promotion_progress_in_store(
     output_tail: Option<&str>,
     position: Option<PromotionGatePosition>,
     runner_job_id: Option<&str>,
+    admission_wait: Option<&crate::agent_task_gate::GateAdmissionWait>,
 ) -> Result<()> {
     let output_tail = output_tail.map(bound_promotion_progress_output);
     let record = lifecycle_store
@@ -369,6 +408,7 @@ fn write_promotion_progress_in_store(
                     "gate": gate,
                     "gate_position": position,
                     "runner_job_id": runner_job_id,
+                    "admission_wait": admission_wait,
                     "last_progress": detail,
                     "detail": detail,
                     "output_tail": output_tail,
@@ -1002,6 +1042,30 @@ fn map_append_error(error: ControlPlaneError) -> Error {
             Error::validation_invalid_argument("control_plane_event", error.message, None, None)
         }
         _ => Error::internal_unexpected(error.message),
+    }
+}
+
+#[cfg(test)]
+mod promotion_heartbeat_throttle_tests {
+    use super::{PromotionHeartbeatThrottle, PROMOTION_HEARTBEAT_PERSIST_INTERVAL};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn heartbeats_persist_once_per_interval_or_when_a_runner_job_is_accepted() {
+        let start = Instant::now();
+        let mut throttle = PromotionHeartbeatThrottle::default();
+        let tick = |seconds: u64| start + Duration::from_secs(seconds);
+        let interval = PROMOTION_HEARTBEAT_PERSIST_INTERVAL.as_secs();
+        for (at, job, due) in [
+            (0, None, true),
+            (5, None, false),
+            (10, Some("job-1"), true),
+            (15, Some("job-1"), false),
+            (10 + interval - 1, Some("job-1"), false),
+            (10 + interval, Some("job-1"), true),
+        ] {
+            assert_eq!(throttle.due(job, tick(at)), due, "at {at}s job {job:?}");
+        }
     }
 }
 

@@ -94,6 +94,63 @@ pub fn run_terminal_cook_continuation(
     })
 }
 
+/// Ask the publication repository about the exact harvested commit, not the
+/// destination path or branch tip (both can change after operator delivery).
+/// Unavailable evidence leaves the normal continuation and its fences intact.
+pub(super) fn external_candidate_publication(
+    recipe: &super::AgentTaskCookRecipe,
+    attempt: &super::AgentTaskCookRecipeAttempt,
+    record: &crate::agent_task_lifecycle::AgentTaskRunRecord,
+) -> Option<serde_json::Value> {
+    use homeboy_core::git;
+
+    let candidate = record.candidate.as_ref()?;
+    if recipe.finalization["no_finalize"] != false
+        || super::CookDelivery::from_run_metadata(&record.metadata)
+            .is_some_and(|delivery| delivery.published())
+    {
+        return None;
+    }
+    // The admitted remote survives removal of the task checkout.
+    let remote = attempt
+        .plan
+        .metadata
+        .pointer("/cook_repository_identity/remote_identity")?
+        .as_str()?
+        .strip_prefix("git://")?;
+    let repo = git::release_download::parse_github_url(&format!("https://{remote}"))?;
+    let sha = &candidate.candidate_sha;
+    if !matches!(sha.len(), 40 | 64) || !sha.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let endpoint = format!("repos/{}/{}/commits/{sha}/pulls", repo.owner, repo.repo);
+    let pulls = git::GhClient::for_repo(&repo)
+        .api_json_until::<Vec<serde_json::Value>>(
+            &endpoint,
+            std::time::Instant::now() + Duration::from_secs(15),
+        )
+        .ok()?;
+    pulls.iter().find_map(|pr| {
+        let merged = pr["merged_at"].is_string();
+        if pr["base"]["ref"] != recipe.finalization["base"] || (!merged && pr["state"] != "open") {
+            return None;
+        }
+        let draft = !merged && pr["draft"] == true;
+        let status = if draft {
+            super::CookStatus::DraftPublished
+        } else {
+            super::CookStatus::ReviewReady
+        };
+        Some(serde_json::json!({
+            "status": status,
+            "pr_number": pr["number"].as_u64()?,
+            "pr_url": pr["html_url"].as_str()?,
+            "pr_draft": draft,
+            "publication_proof": { "binding": { "candidate_sha": sha } },
+        }))
+    })
+}
+
 /// The failure of a Cook pass that exited nonzero, naming the cause its report
 /// declared. Without one the message still carries the exit status.
 fn terminal_continuation_exit_error(exit_code: i32, failure: Option<serde_json::Value>) -> Error {
@@ -181,11 +238,19 @@ pub fn terminal_cook_supervision_step(
     run_id: &str,
 ) -> Result<Option<super::WorkJobStep>> {
     use super::{CookContinuationState, ScheduledContinuationGate, WorkJobStep};
-    let wait = match store.scheduled_continuation_gate(cook_id, run_id) {
-        ScheduledContinuationGate::RetryAfter(wait) => Some(wait.min(TERMINAL_COOK_RETRY_POLL_MAX)),
+    let (reason, wait, next_check) = match store.scheduled_continuation_gate(cook_id, run_id) {
+        ScheduledContinuationGate::RetryAfter(wait) => (
+            "retry_backoff",
+            wait.min(TERMINAL_COOK_RETRY_POLL_MAX),
+            wait,
+        ),
         // A worker spawned before its checkpoint was persisted (or another
         // consumer) owns the claim. Observe; never start a second consumer.
-        ScheduledContinuationGate::HeldByLiveOwner => Some(Duration::from_secs(1)),
+        ScheduledContinuationGate::HeldByLiveOwner => (
+            "cook_driver_or_claim",
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        ),
         ScheduledContinuationGate::Settled(CookContinuationState::Completed) => {
             return Ok(Some(WorkJobStep::Complete(
                 serde_json::json!({ "claimed": false, "completed": true }),
@@ -197,11 +262,15 @@ pub fn terminal_cook_supervision_step(
                 "terminal Cook continuation is {state:?} without a claim"
             )));
         }
-        ScheduledContinuationGate::Ready => None,
+        ScheduledContinuationGate::Ready => return Ok(None),
     };
-    Ok(wait.map(|wait| WorkJobStep::Continue {
+    let next_check_at = chrono::Utc::now() + next_check;
+    Ok(Some(WorkJobStep::Continue {
         checkpoint: serde_json::Value::Null,
-        progress: serde_json::Value::Null,
+        progress: serde_json::json!({
+            "phase": "terminal_continuation", "cook_id": cook_id, "run_id": run_id,
+            "waiting_for": reason, "next_check_at": next_check_at,
+        }),
         wait,
     }))
 }

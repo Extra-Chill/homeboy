@@ -24,7 +24,7 @@ homeboy cleanup artifacts --min-age-days 7
 homeboy cleanup artifacts --apply
 ```
 
-Use `--sort size` to rank the inspected artifacts by size and `--merged-only` to preserve artifacts from worktrees whose branch is not merged into its upstream. With `--all-worktrees`, `--limit N` bounds declaration inspections for either sort order and returns a filter-bound cursor when more inventory remains; resume it with `--cursor` and the same eligibility filters. A deadline interrupted while measuring one large directory records an opaque, checksummed reference to its repository-bound durable frontier, so the next pass continues measuring the declaration without putting every pending path in the command line. A continuation pass whose budget is already spent still advances that frontier by at least one entry before yielding, and applies a candidate as soon as its measurement completes, so repeatedly following the cursor converges even when no single pass can measure the whole subtree (#16293). Size order is therefore largest-first within that bounded page, not a claim about uninspected worktrees. A dry-run continuation remains a dry run; add `--apply` explicitly when ready to remove candidates.
+Use `--sort size` to rank the inspected artifacts by size and `--merged-only` to preserve artifacts from worktrees whose branch is not merged into its upstream. With `--all-worktrees`, `--limit N` bounds declaration inspections for either sort order and returns a filter-bound cursor when more inventory remains; resume it with `--cursor` and the same eligibility filters. A deadline interrupted while measuring one large directory records an opaque, checksummed reference to its repository-bound durable frontier, so the next pass continues measuring the declaration without putting every pending path in the command line. A continuation pass whose budget is already spent still advances that frontier by at least one entry before yielding, and applies a candidate as soon as its measurement completes, so repeatedly following the cursor converges even when no single pass can measure the whole subtree. Size order is therefore largest-first within that bounded page, not a claim about uninspected worktrees. A dry-run continuation remains a dry run; add `--apply` explicitly when ready to remove candidates.
 
 The JSON output includes worktree identity, candidate paths, estimated bytes, skipped reasons, applied rows, a per-worktree `worktrees` roll-up, and a `summary` object. By default, `--limit N` caps each JSON detail array at `N` rows within the shared output budget. Separately, for an exact checkout, it caps the number of candidates reported or removed after sorting. Use `--verbose --output ./cleanup.json` to save all detail rows from the resulting page. `--verbose` also expands stdout, but does not change the candidate or declaration-inspection limit. `summary.invocation_reclaimed_bytes` reports bytes reclaimed by the current command, `summary.remaining_candidate_bytes` reports cleanup candidates still present after the command, and `summary.cumulative_session_reclaimed_bytes` carries the local cumulative total for repeated `--apply` runs against the same repository. Cleanup refuses unsafe path declarations and skips artifact paths that contain tracked or staged source changes, files Git tracks at all (a repository that commits its generated output keeps it), or untracked work that Git does not ignore.
 
@@ -41,11 +41,11 @@ Installed extensions declare the reconstructable install/build trees they own th
 - A task worktree stops being active once its lifecycle owner records a `terminal_disposition` and no live run lease or reconciliation claim owns it. The record moves to `state: terminal` when the owner finalizes it, and applied `repo-artifacts` and `task-worktrees` cleanup settle records finished earlier the same way. Its build output is then reclaimable, and `task-worktrees` removes the checkout itself when its `cleanup_policy` is `remove_when_safe` and safety is clean. A later run that takes a lease on a terminal checkout protects it again.
 - `--min-age-days N` requires an artifact to be untouched for N days. A declaration can set its own floor; the stricter of the two applies.
 
-Aggregate cleanup gives every selected category its own isolated process group and bounded turn: `retention.cleanup_category_max_seconds` (default 30 seconds) in a multi-category sweep, and the larger of that and `retention.cleanup_aggregate_max_seconds` (default 120 seconds) for a single `--include` category. The sweep has no shared deadline, so a category that spends its whole turn never shortens or defers the categories after it: every included category runs on every pass (#19831). A category that reaches its deadline is terminated with its descendants, keeps the progress it made, and returns a typed `cleanup.category_timeout` row containing `timeout_ms`, `last_progress`, `inventory_completeness: "partial"`, and an exact `continuation_command`; the sweep then moves on to the next category. Excluded categories are not spawned, so excluding `task-worktrees` bypasses its registry discovery, locks, and safety probes rather than merely hiding its output. Durable aggregate apply records the active category in `cleanup status`, retains complete partial evidence in `cleanup status <job-id> --full`, and finishes the durable job as failed rather than reporting a category failure as job success.
+Aggregate cleanup gives every selected category its own isolated process group and bounded turn: `retention.cleanup_category_max_seconds` (default 30 seconds) in a multi-category sweep, and the larger of that and `retention.cleanup_aggregate_max_seconds` (default 120 seconds) for a single `--include` category. The sweep has no shared deadline, so a category that spends its whole turn never shortens or defers the categories after it: every included category runs on every pass. A category that reaches its deadline is terminated with its descendants, keeps the progress it made, and returns a typed `cleanup.category_timeout` row containing `timeout_ms`, `last_progress`, `inventory_completeness: "partial"`, and an exact `continuation_command`; the sweep then moves on to the next category. Excluded categories are not spawned, so excluding `task-worktrees` bypasses its registry discovery, locks, and safety probes rather than merely hiding its output. Durable aggregate apply records the active category in `cleanup status`, retains complete partial evidence in `cleanup status <job-id> --full`, and finishes the durable job as failed rather than reporting a category failure as job success.
 
 A category reports `outcome: "no_effect"` when an `--apply` identified candidates and reclaimed none of them. That is a reporting distinction rather than a fault: it carries no `failure`, does not change the exit code, and never counts toward the scheduler's failure total. A dry run applies nothing by definition, so it always reports `completed`. Candidate counts and `estimated_bytes` describe reclaim an apply can actually achieve — a resource the configured retention window, an active reference, or this pass's removal limit still protects is excluded from both, so advertised reclaim never exceeds achievable reclaim.
 
-A synchronous invocation (no daemon-owned job or `homeboy.retention` cadence behind it) that times out with `continuation_required: true` still reports success when every affected category found zero candidates, left zero reconciliation blockers, and none of them failed — there was no retention work pending for it to fail at. The aggregate's `status: "partial"`, `continuation_required: true`, and each category's own `outcome`/`inventory_completeness` stay in the output as truthful evidence of the incomplete coverage; only a pass that leaves reclaimable candidates or reconciliation blockers un-inventoried, or that records an actual category failure, exits non-zero as `partial_failure`. A repeating workflow step that wraps a synchronous `--placement local --apply` command therefore does not fail on an idle, timed-out sweep (#14956). A sweep that includes a cursor-paginated category such as `repo-artifacts` and leaves candidates un-inventoried still exits `partial_failure` on every pass, because a one-shot command never follows its continuation cursor; use `cleanup automatic-retention`, which persists its cursors across passes, for repeating retention.
+A synchronous invocation (no daemon-owned job or `homeboy.retention` cadence behind it) that times out with `continuation_required: true` still reports success when every affected category found zero candidates, left zero reconciliation blockers, and none of them failed — there was no retention work pending for it to fail at. The aggregate's `status: "partial"`, `continuation_required: true`, and each category's own `outcome`/`inventory_completeness` stay in the output as truthful evidence of the incomplete coverage; only a pass that leaves reclaimable candidates or reconciliation blockers un-inventoried, or that records an actual category failure, exits non-zero as `partial_failure`. A repeating workflow step that wraps a synchronous `--placement local --apply` command therefore does not fail on an idle, timed-out sweep. A sweep that includes a cursor-paginated category such as `repo-artifacts` and leaves candidates un-inventoried still exits `partial_failure` on every pass, because a one-shot command never follows its continuation cursor; use `cleanup automatic-retention`, which persists its cursors across passes, for repeating retention.
 
 `homeboy cleanup retained-storage` uses the same 30-second process-group boundary around its read-only source inventories and filesystem reconciliation. Its progress identifies the active source; a deadline returns typed partial evidence and `homeboy cleanup retained-storage --limit <N>` as the safe continuation instead of blocking on a recursive walk.
 
@@ -203,11 +203,7 @@ directory accumulating hundreds of megabytes per kill at an unbounded rate.
 
 `homeboy release` copies every published asset into
 `<artifact-root>/release/<repo>/<version>/` so a retry, a repair command, or a
-deploy reaches the exact published bytes without a rebuild. Nothing removed
-those copies until #14223: the store had no count, byte, or age bound of any
-kind, and on one host reached **6.1 GB** — 6.0 GB of it a single repository
-holding fourteen ~435 MB builds published inside a nine-day window, while
-upstream had already moved several minor versions past every one of them.
+deploy reaches the exact published bytes without a rebuild.
 
 ```bash
 homeboy cleanup --include release-artifacts
@@ -394,12 +390,10 @@ runs artifacts <run-id> --pull`, `lab apply`, evidence mirroring, and the HTTP
 artifact endpoint. `runs artifact get` then hands that exact path back as the
 location of the operator's file.
 
-Before #10564 this category was an unconditional `rm -rf` of the whole root with
-no age floor, no liveness check, and no ownership proof of the contents, so a
-bare sweep deleted artifacts an operator had pulled seconds earlier. The
-predicate above fixes the acute data-loss case.
+The predicate above keeps a bare sweep from deleting artifacts an operator
+pulled seconds earlier.
 
-The writer now also records *why* each cache directory exists (#10585). It
+The writer also records *why* each cache directory exists. It
 writes a `.homeboy-download.json` sidecar inside the cache directory holding the
 strongest claim made on it, and cleanup reads it:
 
@@ -412,8 +406,8 @@ strongest claim made on it, and cleanup reads it:
 
 Only an explicit `internal_fetch` relaxes anything, and operator ownership is
 sticky: a cache directory that has served one operator pull never downgrades. In
-practice this means **every cache directory written before this change is
-retained**, because none of them carries a marker. That is deliberate — the
+practice this means **every untagged cache directory is retained**, because
+none of them carries a marker. That is deliberate — the
 alternative is inferring intent from bytes that never recorded it — and it means
 `--include runner-downloads` reclaims nothing until internal fetches have been
 re-run against the tagging writer. The bytes stay visible in
@@ -422,8 +416,8 @@ re-run against the tagging writer. The bytes stay visible in
 ### Draining the untagged backlog: `--include-untagged`
 
 Retaining untagged bytes forever is the right default and the wrong terminal
-state — the pre-tagging backlog only grows, and nothing else will ever reach it
-(#11128). `--include-untagged` is the explicit operator opt-in that makes the
+state — the untagged backlog only grows, and nothing else will ever reach it.
+`--include-untagged` is the explicit operator opt-in that makes the
 `absent` row above eligible:
 
 ```sh

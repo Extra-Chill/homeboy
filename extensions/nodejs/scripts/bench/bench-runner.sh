@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Node.js bench runner for `homeboy bench`.
+# Node.js bench runner for `homeboy workload run --kind bench`.
 #
 # Discovers `bench/**/*.bench.{ts,mjs,js}` workloads under the component
 # root, runs each via the bench-runner.mjs harness, and writes the

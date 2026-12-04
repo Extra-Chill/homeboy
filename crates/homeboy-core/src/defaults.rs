@@ -428,8 +428,8 @@ fn default_cleanup_aggregate_max_seconds() -> u64 {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct NotificationConfig {
-    /// Installed extension transport ID used only when a completed operation has
-    /// no route bound to its persisted run record.
+    /// Installed extension transport for delivery without a persisted route and
+    /// for Cook route resolution without explicit or propagated context.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_transport: Option<String>,
     /// Non-secret environment every notification transport on this host runs

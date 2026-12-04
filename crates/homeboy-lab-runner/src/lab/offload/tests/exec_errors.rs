@@ -432,7 +432,6 @@ fn timed_fallback_preserves_agent_task_target_for_the_verified_local_outcome() {
                 job_overrides: homeboy_core::lab_offload::LabJobOverrides::default(),
             },
             None,
-            Box::new(homeboy_core::lab_routing::NoopLabDispatchObserver),
         )
         .expect("timed local outcome");
 

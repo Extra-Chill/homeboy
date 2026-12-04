@@ -266,7 +266,7 @@ mod tests {
             started_at: "2026-05-01T00:00:00Z".to_string(),
             finished_at: None,
             status: "running".to_string(),
-            command: Some("homeboy bench".to_string()),
+            command: Some("homeboy workload run --kind bench".to_string()),
             cwd: Some("/tmp".to_string()),
             homeboy_version: Some("test".to_string()),
             git_sha: Some("abc123".to_string()),
