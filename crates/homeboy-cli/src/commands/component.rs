@@ -269,7 +269,6 @@ pub struct ComponentChanged {
 /// subcommand (JSON envelope).
 pub fn into_changed(args: ComponentArgs) -> Result<ComponentChanged, ComponentArgs> {
     match args.command {
-        ComponentCommand::Deps(_) => unreachable!("handled by run"),
         ComponentCommand::Changed {
             base,
             head,
@@ -1270,6 +1269,18 @@ mod tests {
             assert_eq!(code, 0);
             assert_eq!(text, expected);
         }
+    }
+
+    #[test]
+    fn component_deps_routes_to_the_json_envelope() {
+        let cli = TestCli::try_parse_from(["component", "deps", "stack", "refresh", "--dry-run"])
+            .unwrap();
+        assert!(matches!(
+            into_changed(cli.component),
+            Err(ComponentArgs {
+                command: ComponentCommand::Deps(_)
+            })
+        ));
     }
 
     #[test]
