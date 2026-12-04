@@ -4,6 +4,13 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.524.1] - 2026-12-04
+
+### Fixed
+- read the Cook cancellation fence without the store lock
+- keep control-plane effect terminal rows bounded
+- persist gate heartbeats once a minute instead of every tick
+
 ## [0.524.0] - 2026-12-04
 
 ### Added
