@@ -1224,6 +1224,7 @@ mod tests {
             ("verify-bench", "/bench-spec.json"),
             ("repro", "test -f FIXED"), ("repro-file", "/repro.sh"),
             ("gate-input-source", r#"{"visibility":"visible","source_kind":"inline","sha256":"sha256:abc","size_bytes":1,"redaction_policy":"full_evidence"}"#),
+            ("verify-weight", "2=printf '%s' \"$VALUE\""),
             ("private-gate-reveal", "full-evidence"),
             ("gate-execution-policy", "continue-all"), ("baseline-policy", "strict"),
             ("gate-timeout-seconds", "42"),
