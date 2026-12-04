@@ -502,6 +502,13 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
             ));
             value["blocker"] = step["failure"].clone();
             value["failure"] = step["failure"].clone();
+        } else if let Some(message) = step["blocker"]["message"].as_str() {
+            // Queued in daemon admission: the step has not started (#20178).
+            value["summary"] = json!(format!(
+                "Recovery step {} {message}",
+                step["step"].as_str().unwrap_or("recovery"),
+            ));
+            value["blocker"] = step["blocker"].clone();
         } else if step["state"] == "in_flight" {
             // The live step is newer than the source attempt's verdict.
             value["summary"] = json!(format!(

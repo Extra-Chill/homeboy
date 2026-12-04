@@ -140,6 +140,23 @@ reservation transaction, so admitted weight never exceeds the CPU count. The
 daemon `/capacity` response reports `gate_reserve.cpu_weight` with `cpus`,
 `load_average_1m`, and the `reserved` weight.
 
+## Readiness lane
+
+Preflight-only gate jobs (Cook toolchain and gate-environment readiness probes)
+never run the gate command. The controller submits them with
+`HOMEBOY_RUNNER_ADMISSION_CLASS=readiness` and no CPU weight. The daemon admits
+them outside full gate admission: they ignore gate slots, the runner
+concurrency limit, gate CPU weight, and bulk CPU/IO pressure, and they do not
+count against any of these. They keep the memory pressure check. At most two
+readiness jobs hold a child at once; others wait with
+`pending_admission_reason: readiness_slot`.
+
+Within one Cook, a passing Lab preflight for the same runner, toolchain
+requirements, package artifacts, and gate environment (including the
+environment features it requires) is reused for 30 minutes across admission
+retries and attempts. No new Lab job is submitted. Each reuse is recorded on
+the Cook's run as an `agent_task_gate_preflight_reuse` artifact (Refs #20123).
+
 ## Reserved gate lane
 
 Set `HOMEBOY_LAB_GATE_RESERVE=<n>` in the executing daemon environment to reserve
@@ -161,6 +178,23 @@ reports `pending_resource_admission` with `pending_admission_reason: gate_slot`.
 The daemon `/capacity` response includes `gate_reserve.reserved_cpus`,
 `slots`, `active` (entries with `slot`, `cpus`, and `job_id`), and `queued_slots`
 (accepted gates not yet holding a child reservation).
+
+## Controller execution steps
+
+A Cook's execution step (`agent-task execution-step`) is admitted by the
+controller daemon against its own host's pressure, not a Lab runner's. Its
+`pending_resource_admission` event names that host: `host: controller`,
+`host_role: controller`, `observed_load_per_cpu`, `load_per_cpu_threshold`, and
+a message such as `waiting on controller host capacity: load 1.1944/CPU >
+1.00/CPU`. Direct runner jobs name their runner (`host_role: runner`) and keep
+the message `waiting on Lab capacity`. `agent-task status`, `diagnose` and
+`recover` report a queued step's wait as the Cook's current blocker.
+
+A recovery step for a Lab-placed Cook is orchestration: its heavy work runs on
+the runner. Up to two such steps run at once while the controller is over its
+load budget; only the memory guard still applies. Further orchestration steps,
+and recovery steps whose gates run on the controller, keep ordinary pressure
+admission.
 
 A client that waits on a queued job heartbeats it with `POST /jobs/:id/observe`
 about once a minute, or opts in at submission with the envelope metadata flag

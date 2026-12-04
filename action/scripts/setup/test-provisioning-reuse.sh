@@ -48,7 +48,7 @@ inputs() {
 check() {
   local out="${TMP_DIR}/check-output"
   : > "${out}"
-  PROVISIONING_INPUTS="$(inputs "$1" "$2")" GITHUB_OUTPUT="${out}" bash "${SCRIPT}" check >/dev/null
+  PROVISIONING_INPUTS="$(inputs "$1" "$2")" GITHUB_OUTPUT="${out}" EXTENSION_SETUP="${CHECK_EXTENSION_SETUP:-true}" bash "${SCRIPT}" check >/dev/null
   cat "${out}"
 }
 
@@ -66,6 +66,7 @@ record() {
     PORTABLE_PHP_OUTPUT='' \
     PORTABLE_NODE_OUTPUT='' \
     INSTALLED_EXTENSION=wordpress \
+    EXTENSION_SETUP="${RECORD_EXTENSION_SETUP:-true}" \
     bash "${SCRIPT}" record >/dev/null
 }
 
@@ -113,6 +114,15 @@ printf 'homeboy 2.0.0\n' > "${HOMEBOY_STUB_VERSION_FILE}"
 [ "$(output_value reuse "$(check latest "${source_a}")")" = false ] || fail 'replaced homeboy binary invalidates reuse'
 printf 'homeboy 1.2.3\n' > "${HOMEBOY_STUB_VERSION_FILE}"
 echo 'PASS: replaced homeboy binary invalidates reuse'
+
+# An operations-only invocation skipped extension runtime setup: a later
+# operations-only invocation reuses it, one that needs setup provisions again.
+RECORD_EXTENSION_SETUP=false record "${key}"
+[ "$(output_value reuse "$(CHECK_EXTENSION_SETUP=false check latest "${source_a}")")" = true ] || fail 'operations-only invocation reuses setup-skipped provisioning'
+[ "$(output_value reuse "$(check latest "${source_a}")")" = false ] || fail 'setup-needing invocation re-provisions after setup was skipped'
+record "${key}"
+[ "$(output_value reuse "$(CHECK_EXTENSION_SETUP=false check latest "${source_a}")")" = true ] || fail 'operations-only invocation reuses set-up provisioning'
+echo 'PASS: skipped extension setup invalidates reuse only for invocations that need it'
 
 record "${key}"
 rm -rf "${EXTENSION_DIR}"

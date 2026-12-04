@@ -5,15 +5,16 @@ use serde_json::{json, Value};
 
 /// Single live-step reader for status, diagnosis, Cook blockers and resume.
 pub fn execution_step_wait(record: &agent_task_lifecycle::AgentTaskRunRecord) -> Option<Value> {
+    let key = record.metadata["execution_scheduling"]["current_intent_id"].as_str()?;
+    let store = daemon_job_store()?;
+    // A step queued in daemon admission is the current blocker, including a
+    // recovery step whose source attempt is terminal (#20178).
+    if let Some(wait) = store.step_admission_wait(key).ok().flatten() {
+        return Some(wait);
+    }
     if record.state().is_terminal() {
         return None;
     }
-    let key = record.metadata["execution_scheduling"]["current_intent_id"].as_str()?;
-    let path = homeboy_core::paths::observation_db().ok()?;
-    if !homeboy_core::api_jobs::JobStore::exists_at_path(&path) {
-        return None;
-    }
-    let store = homeboy_core::api_jobs::JobStore::open_without_reconciliation(path).ok()?;
     let mut wait = store.step_runner_wait(key).ok()??;
     let runner = wait["runner_eligible"].as_str()?.to_string();
     let reason = wait["reason"].as_str()?.to_string();
@@ -47,6 +48,20 @@ pub fn execution_step_wait(record: &agent_task_lifecycle::AgentTaskRunRecord) ->
     wait["next_action"] = json!(action);
     wait["message"] = json!(message);
     Some(wait)
+}
+
+fn daemon_job_store() -> Option<homeboy_core::api_jobs::JobStore> {
+    let path = homeboy_core::paths::observation_db().ok()?;
+    if !homeboy_core::api_jobs::JobStore::exists_at_path(&path) {
+        return None;
+    }
+    homeboy_core::api_jobs::JobStore::open_without_reconciliation(path).ok()
+}
+
+/// The daemon admission wait holding the step job for `key`: reason, the host
+/// whose pressure applies, and its observed load against the threshold.
+pub fn step_admission_wait(key: &str) -> Option<Value> {
+    daemon_job_store()?.step_admission_wait(key).ok().flatten()
 }
 
 fn runner_wait_headline(runner: &str, reason: &str, context: &Value, since: &Value) -> String {
