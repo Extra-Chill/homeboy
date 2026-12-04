@@ -2482,6 +2482,9 @@ fn plan_recovery_step(
     // re-planning so recovery can never race its gates.
     if !preflight
         && plan.step == (CookRecoveryStep::Continue { rearm: false })
+        && agent_task_lifecycle::exact_record(&plan.run_id)
+            .ok()
+            .is_some_and(|record| agent_task_lifecycle::cook_continuation_stall(&record).is_some())
         && agent_task_lifecycle::fence_stalled_cook_continuation_in_store(
             &agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?,
             &plan.run_id,

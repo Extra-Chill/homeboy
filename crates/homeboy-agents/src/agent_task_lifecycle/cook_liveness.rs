@@ -134,7 +134,6 @@ pub fn cook_live_phase_at(
     let raw_phase = text(source, "phase").unwrap_or_else(|| "continuing".into());
     let phase = match (promotion.is_some(), raw_phase.as_str()) {
         (false, _) if driver.is_some() => "waiting_for_cook_driver".to_string(),
-        (false, _) if claim_owner.is_some() => "preparing_continuation".to_string(),
         (true, "gate") => "gating".to_string(),
         (true, "hydration" | "gate_materialization") => "preparing_gates".to_string(),
         (true, "apply") => "applying".to_string(),
