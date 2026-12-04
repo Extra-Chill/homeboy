@@ -105,6 +105,8 @@ pub enum ErrorCode {
     ValidationInvalidArgument,
     ValidationInvalidJson,
     ValidationMultipleErrors,
+    PrAlreadyMerged,
+    PrClosed,
 
     /// The invoked command path was removed from the CLI on purpose.
     CommandRemoved,
@@ -213,6 +215,8 @@ impl ErrorCode {
             ErrorCode::ValidationInvalidArgument => "validation.invalid_argument",
             ErrorCode::ValidationInvalidJson => "validation.invalid_json",
             ErrorCode::ValidationMultipleErrors => "validation.multiple_errors",
+            ErrorCode::PrAlreadyMerged => "pr_already_merged",
+            ErrorCode::PrClosed => "pr_closed",
             ErrorCode::CommandRemoved => "command.removed",
 
             ErrorCode::ProjectNotFound => "project.not_found",
@@ -292,6 +296,8 @@ impl ErrorCode {
             "validation.invalid_argument" => Self::ValidationInvalidArgument,
             "validation.invalid_json" => Self::ValidationInvalidJson,
             "validation.multiple_errors" => Self::ValidationMultipleErrors,
+            "pr_already_merged" => Self::PrAlreadyMerged,
+            "pr_closed" => Self::PrClosed,
             "command.removed" => Self::CommandRemoved,
             "project.not_found" => Self::ProjectNotFound,
             "project.no_active" => Self::ProjectNoActive,

@@ -50,7 +50,7 @@ fn cook_pr_refs_resolve_for_linked_worktree_and_repo_preview_with_fake_gh() {
     let gh = bin.path().join("gh");
     homeboy_test_support::write_executable(
         &gh,
-        "#!/bin/sh\nprintf '{\"baseRefName\":\"release\",\"headRefName\":\"feature\"}'\n",
+        "#!/bin/sh\nprintf '{\"number\":1895,\"state\":\"OPEN\",\"baseRefName\":\"release\",\"headRefName\":\"feature\"}'\n",
         0o755,
     )
     .expect("fake gh");
@@ -168,7 +168,7 @@ fn cook_pr_refs_resolve_for_linked_worktree_and_repo_preview_with_fake_gh() {
             "origin",
             "https://github.com/example/repo.git",
         ]);
-        std::fs::write(&gh, "#!/bin/sh\ncase \"$*\" in api*) printf '[{\"state\":\"OPEN\",\"url\":\"https://github.com/example/repo/pull/1895\"}]';; *list*) printf '[{\"state\":\"OPEN\",\"url\":\"https://github.com/example/repo/pull/1895\"}]';; *) printf '{\"baseRefName\":\"release\",\"headRefName\":\"feature\"}';; esac\n").unwrap();
+        std::fs::write(&gh, "#!/bin/sh\ncase \"$*\" in api*) printf '[{\"state\":\"OPEN\",\"url\":\"https://github.com/example/repo/pull/1895\"}]';; *list*) printf '[{\"state\":\"OPEN\",\"url\":\"https://github.com/example/repo/pull/1895\"}]';; *) printf '{\"number\":1895,\"state\":\"OPEN\",\"baseRefName\":\"release\",\"headRefName\":\"feature\"}';; esac\n").unwrap();
         let mut issue = parse(&["--workspace", "repository@not-created"]);
         issue.dispatch.task_url = Some("https://github.com/example/repo/issues/7".into());
         let resolved = {
@@ -246,7 +246,7 @@ fn cook_pr_refs_resolve_for_linked_worktree_and_repo_preview_with_fake_gh() {
             .contains("could not resolve issue's linked PRs"));
         std::fs::write(
             &gh,
-            "#!/bin/sh\nprintf '{\"baseRefName\":\"release\",\"headRefName\":\"feature\"}'\n",
+            "#!/bin/sh\nprintf '{\"number\":1895,\"state\":\"OPEN\",\"baseRefName\":\"release\",\"headRefName\":\"feature\"}'\n",
         )
         .unwrap();
         // Issue #19791: a PR-URL Cook given a --to-worktree that does not

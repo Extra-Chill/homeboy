@@ -681,6 +681,7 @@ pub(super) fn resolve_cook_pull_request(args: &mut AgentTaskCookArgs) -> homeboy
         return Ok(());
     };
     let path = cook_pull_request_checkout(args)?;
+    let (base, head) = cook_pull_request_refs(path.as_deref(), url)?;
     // A pull request in another repository is context for the task, not the
     // pull request this Cook updates, so its base and head do not apply.
     // Compare repository names so a fork-first checkout still matches.
@@ -709,7 +710,6 @@ pub(super) fn resolve_cook_pull_request(args: &mut AgentTaskCookArgs) -> homeboy
             return Ok(());
         }
     }
-    let (base, head) = cook_pull_request_refs(path.as_deref(), url)?;
     for (flag, explicit, canonical) in [("base", &args.base, &base), ("head", &args.head, &head)] {
         if explicit.as_deref().is_some_and(|value| value != canonical) {
             return Err(homeboy::core::Error::validation_invalid_argument(
@@ -770,40 +770,29 @@ pub(super) fn cook_pull_request_refs(
     let client = cwd
         .map(homeboy_core::git::GhClient::for_checkout)
         .unwrap_or_else(|| homeboy_core::git::GhClient::for_host("github.com"));
+    use homeboy::agents::agent_task_service::{closed_cook_pull_request, COOK_TASK_PR_FIELDS};
+    let fields = ["pr", "view", url, "--json", COOK_TASK_PR_FIELDS];
     let output = task_url_github_lookup(
         match cwd {
-            Some(cwd) => client.output_in_checkout(
-                &["pr", "view", url, "--json", "baseRefName,headRefName,state"],
-                cwd,
-            ),
-            None => client.output(&["pr", "view", url, "--json", "baseRefName,headRefName,state"]),
+            Some(cwd) => client.output_in_checkout(&fields, cwd),
+            None => client.output(&fields),
         },
         "canonical pull request refs",
         url,
     )?;
-    let refs: Value = serde_json::from_slice(&output.stdout)
-        .map_err(|error| homeboy::core::Error::internal_json(error.to_string(), None))?;
-    if let Some(error) = homeboy::agents::agent_task_service::closed_cook_pull_request(
-        url,
-        refs["state"].as_str().unwrap_or_default(),
-    ) {
+    let pr = homeboy::core::git::parse_pr_view(&String::from_utf8_lossy(&output.stdout))?;
+    if let Some(error) = closed_cook_pull_request(url, &pr.state, pr.merged_at.as_deref()) {
         return Err(error);
     }
-    let base = refs["baseRefName"]
-        .as_str()
-        .filter(|value| !value.trim().is_empty());
-    let head = refs["headRefName"]
-        .as_str()
-        .filter(|value| !value.trim().is_empty());
-    match (base, head) {
-        (Some(base), Some(head)) => Ok((base.to_string(), head.to_string())),
-        _ => Err(homeboy::core::Error::validation_invalid_argument(
+    if pr.base_ref_name.trim().is_empty() || pr.head_ref_name.trim().is_empty() {
+        return Err(homeboy::core::Error::validation_invalid_argument(
             "task_url",
             "pull request lookup returned no canonical base/head refs",
             Some(url.to_string()),
             None,
-        )),
+        ));
     }
+    Ok((pr.base_ref_name, pr.head_ref_name))
 }
 
 pub(super) fn validate_cook_base_before_provisioning(

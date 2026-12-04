@@ -242,7 +242,7 @@ fn existing_pr_cook_resolution_uses_canonical_refs_for_preview_and_update() {
         let gh = bin.join("gh");
         homeboy_test_support::write_executable(
             &gh,
-            "#!/bin/sh\nprintf '{\"baseRefName\":\"release\",\"headRefName\":\"feature\"}'\n",
+            "#!/bin/sh\nprintf '{\"number\":1895,\"state\":\"OPEN\",\"baseRefName\":\"release\",\"headRefName\":\"feature\"}'\n",
             0o755,
         )
         .expect("fake gh");
@@ -3118,7 +3118,7 @@ fn issue_resolution_routes() {
                 })
                 .collect();
             homeboy_test_support::write_executable(&bin.join("gh"), &format!(
-                "#!/bin/sh\ncase \"$*\" in api*) printf '%s' '{}' ;; 'pr view'*) printf '%s' '{{\"baseRefName\":\"main\",\"headRefName\":\"custom/pr-head\"}}' ;; *) printf '[]' ;; esac\n",
+                "#!/bin/sh\ncase \"$*\" in api*) printf '%s' '{}' ;; 'pr view'*) printf '%s' '{{\"number\":2,\"state\":\"OPEN\",\"baseRefName\":\"main\",\"headRefName\":\"custom/pr-head\"}}' ;; *) printf '[]' ;; esac\n",
                 json!(events)
             ), 0o755).unwrap();
             let mut input = cook_args_from_cli(
