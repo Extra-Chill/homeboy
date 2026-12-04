@@ -2486,11 +2486,15 @@ fn completion_notifications(
         }
         // A workflow instance announces only a stopped chain (#18540): its
         // steps' Cooks already announce their own outcomes, and a looping
-        // workflow would otherwise notify on every successful pass.
+        // workflow would otherwise notify on every successful pass. Cleanup
+        // is routine maintenance that runs on a schedule and inside gates,
+        // so it too announces only when it did not pass.
         if run.as_ref().is_some_and(|run| {
-            run.kind == "workflow"
-                && crate::observation::RunStatus::from_label(&run.status)
-                    == Some(crate::observation::RunStatus::Pass)
+            matches!(
+                run.kind.as_str(),
+                "workflow" | "cleanup" | "cleanup.artifacts"
+            ) && crate::observation::RunStatus::from_label(&run.status)
+                == Some(crate::observation::RunStatus::Pass)
         }) {
             continue;
         }

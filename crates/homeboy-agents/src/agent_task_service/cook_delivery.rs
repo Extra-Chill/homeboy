@@ -1303,7 +1303,7 @@ fn compare_failed_gates_to_verified_base(
             compare_gate_failures_to_verified_base(
                 &lifecycle_store.open_observation_initialized()?,
                 promotion,
-                &options.gates.repro,
+                &options.gates,
                 std::path::Path::new(&repository_root),
                 &base_sha,
                 options.gates.gate_timeout(),

@@ -71,8 +71,12 @@ struct Child {
     repo: String,
     run: String,
     events: Vec<Value>,
+    /// Set only for real blocks; a blocked child is never observed again.
     reason: Option<String>,
     merged: bool,
+    /// The last observed unfinished state and its reason.
+    observed: (&'static str, String),
+    timed_out: bool,
 }
 impl Child {
     fn count(&self, action: &str) -> usize {
@@ -87,8 +91,45 @@ impl Child {
             &self.run,
             event.clone(),
         )?;
+        self.observed = observed_state(&event);
         self.events.push(event);
         Ok(())
+    }
+    fn state(&self) -> (&str, Option<&str>) {
+        if self.merged {
+            ("merged", None)
+        } else if let Some(reason) = &self.reason {
+            ("blocked", Some(reason))
+        } else {
+            (self.observed.0, Some(&self.observed.1))
+        }
+    }
+}
+
+/// The unfinished state an action leaves a child in: a requested repair is
+/// `repair_requested` until its Cook updates the PR; anything else waits on
+/// GitHub (checks, a rerun, a base update or a merge).
+fn observed_state(event: &Value) -> (&'static str, String) {
+    let detail = &event["detail"];
+    let action = event["action"].as_str().unwrap_or_default();
+    match action {
+        "repair" => (
+            "repair_requested",
+            detail["feedback"]
+                .as_str()
+                .unwrap_or("Cook repair requested")
+                .into(),
+        ),
+        _ if detail["reason"] == "Cook repair already queued" => {
+            ("repair_requested", "Cook repair already queued".into())
+        }
+        _ => (
+            "waiting",
+            detail["reason"]
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("awaiting the result of `{action}`")),
+        ),
     }
 }
 
@@ -109,14 +150,20 @@ pub(crate) fn land(args: ShipArgs) -> CmdResult<Value> {
             return Err(invalid_child("child has no unique Cook candidate"));
         }
         let record = homeboy::agents::agent_task_lifecycle::exact_record(&selection.run_id)?;
-        let events = record
+        let events: Vec<Value> = record
             .landing_events
             .iter()
             .map(|e| &e.event)
             .filter(|e| e["pr"] == url)
             .cloned()
             .collect();
+        let observed = events
+            .last()
+            .map(observed_state)
+            .unwrap_or_else(|| ("waiting", "not observed before the deadline".to_string()));
         children.push(Child {
+            observed,
+            timed_out: false,
             cook,
             url: url.into(),
             repo,
@@ -144,15 +191,12 @@ pub(crate) fn land(args: ShipArgs) -> CmdResult<Value> {
             break;
         }
         if Instant::now() >= deadline {
+            // A deadline is not a block: each child keeps its observed state.
             for child in children
                 .iter_mut()
                 .filter(|c| !c.merged && c.reason.is_none())
             {
-                child.record(
-                    "blocked",
-                    json!({"reason": "landing observation deadline exceeded"}),
-                )?;
-                child.reason = Some("landing observation deadline exceeded".into());
+                child.timed_out = true;
             }
             break;
         }
@@ -224,14 +268,19 @@ fn batch_result(children: &[Child], flakes: Vec<Value>) -> Value {
         let blocked = children
             .iter()
             .filter(|c| !c.merged)
-            .map(|c| format!("{}: {}", c.url, c.reason.as_deref().unwrap_or("not merged")))
+            .map(|c| {
+                let (state, reason) = c.state();
+                format!("{}: {state}: {}", c.url, reason.unwrap_or_default())
+            })
             .collect::<Vec<_>>();
         json!({"summary": format!("{} of {} children not merged; {}", blocked.len(), children.len(), blocked.join("; "))})
     });
     json!({"schema": "homeboy/ship/v1", "complete": merged, "all_merged": merged,
-        "children": children.iter().map(|c| json!({"cook_id": c.cook, "pr": c.url,
-            "merged": c.merged, "state": if c.merged { "merged" } else { "blocked" },
-            "operator_reason": c.reason, "events": c.events})).collect::<Vec<_>>(),
+        "children": children.iter().map(|c| {
+            let (state, reason) = c.state();
+            json!({"cook_id": c.cook, "pr": c.url, "merged": c.merged, "state": state,
+                "operator_reason": reason, "timed_out": c.timed_out, "events": c.events})
+        }).collect::<Vec<_>>(),
         "flake_ledger": flakes, "failure": failure})
 }
 
@@ -611,32 +660,72 @@ mod tests {
         );
     }
     #[test]
-    fn batch_reports_blocked_and_deadline_reasons() {
-        let mut child = Child {
+    fn deadline_keeps_each_child_in_its_observed_state() {
+        let child = |events: Vec<Value>, reason: Option<&str>| Child {
             cook: "cook".into(),
             url: "pr".into(),
             repo: "repo".into(),
             run: "run".into(),
-            events: vec![],
-            reason: Some("landing observation deadline exceeded".into()),
+            observed: events
+                .last()
+                .map(observed_state)
+                .unwrap_or(("waiting", "not observed before the deadline".into())),
+            events,
+            reason: reason.map(str::to_string),
             merged: false,
+            timed_out: reason.is_none(),
         };
-        let result = batch_result(std::slice::from_ref(&child), vec![]);
-        assert_eq!(result["complete"], false);
-        assert_eq!(result["all_merged"], false);
-        assert_eq!(result["children"][0]["state"], "blocked");
-        assert_eq!(
-            result["children"][0]["operator_reason"],
-            "landing observation deadline exceeded"
-        );
-        child.reason = Some("Cook repair budget exhausted".into());
-        assert_eq!(
-            batch_result(std::slice::from_ref(&child), vec![])["children"][0]["operator_reason"],
-            "Cook repair budget exhausted"
-        );
-        child.merged = true;
-        child.reason = None;
-        assert_eq!(batch_result(&[child], vec![])["complete"], true);
+        let event = |action: &str, detail: Value| json!({"action": action, "detail": detail});
+        for (events, reason, state, expected) in [
+            (
+                vec![event("waiting", json!({"reason": "checks pending"}))],
+                None,
+                "waiting",
+                "checks pending",
+            ),
+            (
+                vec![event("repair", json!({"feedback": "fix it"}))],
+                None,
+                "repair_requested",
+                "fix it",
+            ),
+            (
+                vec![event(
+                    "waiting",
+                    json!({"reason": "Cook repair already queued"}),
+                )],
+                None,
+                "repair_requested",
+                "Cook repair already queued",
+            ),
+            (
+                vec![event("rerun", json!({}))],
+                None,
+                "waiting",
+                "awaiting the result of `rerun`",
+            ),
+            (vec![], None, "waiting", "not observed before the deadline"),
+            (
+                vec![event("waiting", json!({"reason": "checks pending"}))],
+                Some("Cook repair budget exhausted"),
+                "blocked",
+                "Cook repair budget exhausted",
+            ),
+        ] {
+            let timed_out = reason.is_none();
+            let result = batch_result(&[child(events, reason)], vec![]);
+            assert_eq!(result["complete"], false);
+            let reported = &result["children"][0];
+            assert_eq!(reported["state"], state);
+            assert_eq!(reported["operator_reason"], expected);
+            assert_eq!(reported["timed_out"], timed_out);
+        }
+        let mut merged = child(vec![], None);
+        merged.merged = true;
+        merged.timed_out = false;
+        let result = batch_result(&[merged], vec![]);
+        assert_eq!(result["complete"], true);
+        assert_eq!(result["children"][0]["state"], "merged");
     }
     fn commit(tree: &str, ps: &[&str]) -> Value {
         json!({"commit": {"tree": {"sha": tree}}, "parents": ps.iter().map(|sha| json!({"sha": sha})).collect::<Vec<_>>()})

@@ -3155,9 +3155,11 @@ mod tests {
     fn not_before_holds_the_spawn() {
         with_isolated_home(|home| {
             let marker = home.path().join("started");
-            let at = chrono::Utc::now() + chrono::Duration::milliseconds(800);
+            // Use a whole-second deadline to match the portable `date +%s`.
+            let deadline = chrono::Utc::now().timestamp() + 2;
+            let at = chrono::DateTime::from_timestamp(deadline, 0).unwrap();
             let request = request(
-                &format!("touch {}", marker.display()),
+                &format!("date +%s > {}", marker.display()),
                 EnvMaterializationPlan::default(),
             )
             .with_wait(StepWait {
@@ -3166,10 +3168,10 @@ mod tests {
             });
             let harness = step_harness(&request, home.path());
             harness.start_via_controller_boundary().unwrap();
-            std::thread::sleep(Duration::from_millis(300));
-            assert!(!marker.exists(), "child started before not_before");
             harness.wait_until_terminal().unwrap();
-            assert!(marker.exists());
+            let started = std::fs::read_to_string(marker).unwrap();
+            let started: i64 = started.trim().parse().unwrap();
+            assert!(started >= deadline, "child started before not_before");
         });
     }
 

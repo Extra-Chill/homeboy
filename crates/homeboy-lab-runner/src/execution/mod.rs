@@ -141,6 +141,7 @@ mod queue_wait;
 mod request;
 #[cfg(test)]
 mod workspace_progress_tests;
+pub use daemon::cancel_attached_execs_on_interrupt;
 pub use request::{exec_request, RunnerExecRequest};
 
 // Public surface re-exported by the parent `runner` module. These mirror the
