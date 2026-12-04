@@ -93,7 +93,7 @@ fn classify(
         store,
         &mut gates,
         1,
-        &[],
+        &crate::agent_task_gate::VerifyGateOptions::default(),
         workspace,
         base,
         std::time::Duration::from_secs(30),
@@ -140,7 +140,7 @@ fn lazy_baseline_passing_candidate_gate_dispatches_no_base_run() {
         crate::agent_task_service::compare_gate_failures_to_verified_base(
             &store,
             &mut promotion,
-            &[],
+            &crate::agent_task_gate::VerifyGateOptions::default(),
             &source,
             &base,
             std::time::Duration::from_secs(30),
