@@ -1752,7 +1752,28 @@ mod tests {
             assert!(!CookRunState::of(&failed)
                 .with_cook_index_fence(true)
                 .allows(homeboy_control_plane_contract::ControlPlaneAction::Recover));
+            // The fence read answers while a lifecycle writer holds the
+            // store lock: read-only callers such as `status` never queue
+            // behind writers for it.
+            let (held, release) = (std::sync::mpsc::channel(), std::sync::mpsc::channel::<()>());
+            let writer = {
+                let store = store.clone();
+                std::thread::spawn(move || {
+                    store
+                        .with_store_lock(|| {
+                            held.0.send(()).unwrap();
+                            let _ = release.1.recv_timeout(std::time::Duration::from_secs(5));
+                            Ok(())
+                        })
+                        .unwrap();
+                })
+            };
+            held.1.recv().unwrap();
+            let started = std::time::Instant::now();
             assert!(crate::agent_task_service::ensure_cook_attempt_admitted(&store, cook).is_err());
+            assert!(started.elapsed() < std::time::Duration::from_secs(2));
+            release.0.send(()).unwrap();
+            writer.join().unwrap();
             assert!(!claim_cook_terminal_notification_in_store(&store, cook, "test").unwrap());
         });
     }
