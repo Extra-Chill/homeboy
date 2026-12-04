@@ -2652,6 +2652,11 @@ fn claim_lifecycle_record(
             work.stage = CookContinuationStage::Claimed {
                 claim_identity: claim_identity.clone(),
                 owner_pid: std::process::id(),
+                owner_start_identity: homeboy_core::process::process_start_identity(
+                    std::process::id(),
+                )
+                .ok()
+                .flatten(),
                 cancel_requested: false,
             };
             claimed = true;
@@ -2915,6 +2920,11 @@ pub fn claim_continuation_for_recovery_and_clear_failure_in_store(
             work.stage = CookContinuationStage::Claimed {
                 claim_identity: claim_identity.clone(),
                 owner_pid: std::process::id(),
+                owner_start_identity: homeboy_core::process::process_start_identity(
+                    std::process::id(),
+                )
+                .ok()
+                .flatten(),
                 cancel_requested: false,
             };
             work.retries = 0;
@@ -4080,6 +4090,7 @@ mod tests {
                                     stage: CookContinuationStage::Claimed {
                                         claim_identity: "dead".into(),
                                         owner_pid: u32::MAX,
+                                        owner_start_identity: None,
                                         cancel_requested: false,
                                     },
                                     retries: 0,
@@ -5572,6 +5583,7 @@ mod tests {
             CookContinuationStage::Claimed {
                 claim_identity: "dead".into(),
                 owner_pid: u32::MAX,
+                owner_start_identity: None,
                 cancel_requested: false,
             },
         ] {
@@ -6221,6 +6233,7 @@ mod tests {
                     c.work.as_mut().expect("continuation").stage = CookContinuationStage::Claimed {
                         claim_identity: "dead".into(),
                         owner_pid: u32::MAX,
+                        owner_start_identity: None,
                         cancel_requested: false,
                     };
                 });

@@ -72,12 +72,19 @@ fn read_owner(repo: &Path) -> Result<Option<Owner>> {
 }
 
 /// Admission uses the marker, never the run that provisioned the worktree.
-pub(crate) fn live_owner(repo: &Path, cook: &str) -> Result<Option<String>> {
+/// The marked Cook owns the destination only while it still owns live work
+/// ([`crate::agent_task_service::cook_live_run_in_store`]): a cancelled or
+/// settled owner never supersedes a new Cook (#19810).
+pub(crate) fn live_owner(
+    store: &crate::agent_task_lifecycle::AgentTaskLifecycleStore,
+    repo: &Path,
+    cook: &str,
+) -> Result<Option<String>> {
     let Some(owner) = read_owner(repo)? else {
         return Ok(None);
     };
     Ok((!acts_for(&owner.cook, cook)
-        && crate::agent_task_service::cook_driver_is_live(&owner.cook)?)
+        && crate::agent_task_service::cook_live_run_in_store(store, &owner.cook).is_some())
     .then_some(owner.cook))
 }
 
