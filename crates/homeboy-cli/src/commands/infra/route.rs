@@ -555,23 +555,53 @@ fn dispatch_materialized_lab_command(
             }
             Ok(None)
         }
-        LabRouteOutcome::InFlight(output) | LabRouteOutcome::Offloaded(output) => {
-            if !output.stderr.is_empty() {
-                eprint!("{}", output.stderr);
+        LabRouteOutcome::InFlight(mut output) => {
+            if cli.review_no_wait().is_some() {
+                add_review_lab_handoff_commands(
+                    &mut output,
+                    &preflight.normalized_args,
+                    durable_run_id,
+                );
             }
-            if let Some(path) = output_file {
-                write_offloaded_stdout(
-                    path,
-                    output
-                        .output_file_content
-                        .as_deref()
-                        .unwrap_or(&output.stdout),
-                )?;
-            }
-            print!("{}", output.stdout);
-            Ok(Some(output.exit_code))
+            emit_lab_route_output(output, output_file)
+        }
+        LabRouteOutcome::Offloaded(output) => emit_lab_route_output(output, output_file),
+    }
+}
+
+fn add_review_lab_handoff_commands(
+    output: &mut homeboy::core::lab_routing::LabRouteOutput,
+    argv: &[String],
+    durable_run_id: Option<&str>,
+) {
+    for content in std::iter::once(&mut output.stdout).chain(output.output_file_content.iter_mut())
+    {
+        if let Ok(serde_json::Value::Object(object)) = serde_json::from_str(content) {
+            let mut handoff = serde_json::Value::Object(object);
+            crate::commands::review::add_handoff_commands(&mut handoff, argv, durable_run_id);
+            *content = format!("{handoff:#}\n");
         }
     }
+}
+
+fn emit_lab_route_output(
+    output: homeboy::core::lab_routing::LabRouteOutput,
+    output_file: Option<&str>,
+) -> homeboy::core::Result<Option<i32>> {
+    if !output.stderr.is_empty() {
+        eprint!("{}", output.stderr);
+    }
+    if let Some(path) = output_file {
+        write_offloaded_stdout(
+            path,
+            output
+                .output_file_content
+                .as_deref()
+                .unwrap_or(&output.stdout),
+        )?;
+    }
+    print!("{}", output.stdout);
+    Ok(Some(output.exit_code))
 }
 
 pub(crate) fn run_runner_provider_query(
@@ -2819,7 +2849,7 @@ fn reject_deferred_terminal_wait(
         .flat_map(|readiness| readiness.remediation_commands.iter().cloned())
         .collect::<Vec<_>>();
     hints.push("Run the same --wait command with an eligible ready runner or in CI, or retry when controller resource admission permits execution.".to_string());
-    hints.push("Omit --wait only to request durable asynchronous deferral; that acknowledgment is not terminal test verification.".to_string());
+    hints.push("Use --no-wait instead of --wait to request durable asynchronous deferral; that acknowledgment is not terminal test verification.".to_string());
     let mut error = Error::validation_invalid_argument(
         "wait",
         format!("review test --wait cannot obtain terminal execution evidence: controller resource admission refused execution and no eligible ready runner was admitted (readiness: {state}); no tests executed and nothing was queued"),
@@ -2897,7 +2927,7 @@ fn defer_until_runner_eligible(
         homeboy::core::daemon::LocalControllerJobClient::connect_current_build_recovering_idle()?;
     let job_id = local_detach::submit_step(&client, &request)?;
     let job = client.status(&job_id)?;
-    Ok(serde_json::json!({
+    let mut handoff = serde_json::json!({
         "schema": RUNNER_WAIT_STEP_SCHEMA,
         "status": "deferred",
         "command": "review test",
@@ -2910,7 +2940,11 @@ fn defer_until_runner_eligible(
             "watch_command": format!("homeboy daemon jobs watch {job_id}"),
             "ci_alternative": "Run the same command in CI or configure a ready Homeboy runner.",
         },
-    }))
+    });
+    // A deferred step has a daemon job ID, not a run ID. Its existing daemon
+    // watch command remains the way to observe that job without resubmitting.
+    crate::commands::review::add_handoff_commands(&mut handoff, &preflight.normalized_args, None);
+    Ok(handoff)
 }
 
 /// The step argv (after the program): the portable command pinned to the
@@ -2935,7 +2969,16 @@ fn runner_wait_step_args(
     for name in &overrides.secret_env_names {
         args.extend(["--runner-secret-env".to_string(), name.clone()]);
     }
-    args.extend(portable_args.iter().skip(1).cloned());
+    let (owned, passthrough) =
+        portable_args.split_at(crate::command_capability::homeboy_owned_args(portable_args).len());
+    args.extend(
+        owned
+            .iter()
+            .skip(1)
+            .filter(|arg| *arg != "--no-wait")
+            .cloned(),
+    );
+    args.extend_from_slice(passthrough);
     args
 }
 
