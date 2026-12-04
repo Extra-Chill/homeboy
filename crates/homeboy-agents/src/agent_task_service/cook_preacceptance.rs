@@ -140,9 +140,8 @@ pub(super) fn prepare_through_admission(
 ) -> Result<()> {
     let started_at = chrono::Utc::now().to_rfc3339();
     let mut waited = false;
-    let result = homeboy_core::substrate_wait::wait_through(
+    let result = homeboy_core::substrate_wait::wait_for_queued_admission(
         "Cook Lab admission",
-        homeboy_core::substrate_wait::SUBSTRATE_WAIT_DEADLINE,
         || super::cook_spine::provider_lookup_cancelled(lifecycle, cook_id, run_id),
         |error, _| {
             waited = true;
