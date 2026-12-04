@@ -33,7 +33,9 @@ Several open linked PRs are refused with their URLs; select one with
 `--task-url <PR URL>`. If the PR already has a publishing Cook in this
 installation, `cook` refuses before admission and prints the command to submit
 feedback to that Cook. Use that command instead of creating a second Cook on
-the same branch.
+the same branch. Cook refuses stacked PRs (PRs targeting a non-default
+branch) during destination preflight. After the parent branch is merged,
+retarget the PR to the repository's default branch on GitHub and rerun Cook.
 
 `--repo` accepts a registered component slug (`blocks-engine`), a local
 checkout path (`~/Developer/blocks-engine`, or any clone whose remote matches a
