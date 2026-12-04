@@ -260,34 +260,6 @@ pub fn project_pressure_holders(holders: &Value, is_local_run: impl Fn(&str) -> 
     )
 }
 
-/// Serialize a Cook output object with the Cook's own identity first (#19371).
-///
-/// Clients that take the first `agent-task-<uuid>` in Cook output must get the
-/// Cook's id, never a pressure holder's. `cook_id` and `run_id` lead; every
-/// other field follows in its usual order.
-pub fn cook_identity_first_json(output: &Value) -> serde_json::Result<String> {
-    #[derive(serde::Serialize)]
-    struct IdentityFirst<'a> {
-        #[serde(skip_serializing_if = "Option::is_none")]
-        cook_id: Option<&'a Value>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        run_id: Option<&'a Value>,
-        #[serde(flatten)]
-        rest: serde_json::Map<String, Value>,
-    }
-    let Some(object) = output.as_object() else {
-        return serde_json::to_string_pretty(output);
-    };
-    let mut rest = object.clone();
-    rest.remove("cook_id");
-    rest.remove("run_id");
-    serde_json::to_string_pretty(&IdentityFirst {
-        cook_id: object.get("cook_id"),
-        run_id: object.get("run_id"),
-        rest,
-    })
-}
-
 #[derive(Debug, Clone)]
 pub struct QueuedAdmission {
     pub live_driver: bool,
@@ -358,10 +330,9 @@ pub(crate) fn queued_admission_in_store(
 
 #[cfg(test)]
 mod tests {
-    use super::{cook_identity_first_json, project_pressure_holders, runner_wait_queue_summary};
+    use super::{project_pressure_holders, runner_wait_queue_summary};
     use serde_json::json;
 
-    const OWN: &str = "agent-task-a3778a24-f442-4e4a-8fa2-e6d71b21e821";
     const FOREIGN: &str = "agent-task-cc895181-5b96-4384-852f-44e385788f3f-attempt-1-f06a1e78";
     const LOCAL: &str = "agent-task-e5cb3b4b-9087-4b02-9ec9-fce6733506e0-attempt-1-12868462";
 
@@ -384,17 +355,6 @@ mod tests {
         ])
     }
 
-    fn first_agent_task_id(text: &str) -> Option<&str> {
-        let start = text.find("agent-task-")?;
-        let rest = &text[start..];
-        let len = "agent-task-".len() + 36;
-        rest.get(..len).filter(|id| {
-            id["agent-task-".len()..]
-                .chars()
-                .all(|c| c.is_ascii_hexdigit() || c == '-')
-        })
-    }
-
     #[test]
     fn pressure_holders_drop_foreign_identity_and_label_local_runs() {
         let projected = project_pressure_holders(&raw_holders(), |id| id == LOCAL);
@@ -408,35 +368,6 @@ mod tests {
         );
         assert_eq!(project_pressure_holders(&projected, |_| false), projected);
         assert!(project_pressure_holders(&json!(null), |_| true).is_null());
-    }
-
-    #[test]
-    fn queued_cook_output_leads_with_own_id_and_hides_foreign_holders() {
-        let output = json!({
-            "schema": "homeboy/unmaterialized-cook-admission-result/v1",
-            "admission_state": "queued",
-            "admission_wait": {
-                "pressure_holders": project_pressure_holders(&raw_holders(), |id| id == LOCAL),
-            },
-            "commands": {"status": format!("homeboy agent-task status {OWN}")},
-            "cook_id": OWN,
-            "run_id": OWN,
-        });
-        let stdout = cook_identity_first_json(&output).unwrap();
-        assert_eq!(first_agent_task_id(&stdout), Some(OWN), "{stdout}");
-        for leaked in [
-            FOREIGN,
-            "/home/other",
-            "_lab_workspaces",
-            "reverse-runner-private",
-            "run-plan",
-            "\"cwd\"",
-            "\"command\"",
-        ] {
-            assert!(!stdout.contains(leaked), "{leaked} leaked: {stdout}");
-        }
-        let reparsed: serde_json::Value = serde_json::from_str(&stdout).unwrap();
-        assert_eq!(reparsed, output);
     }
 
     #[test]
