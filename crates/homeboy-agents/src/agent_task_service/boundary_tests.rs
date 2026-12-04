@@ -95,6 +95,7 @@ fn agent_task_execution_wait_blockers_and_budget() {
 #[test]
 fn controller_pressure_deferred_step_is_the_cook_blocker_naming_the_controller() {
     use homeboy_core::test_support::EnvVarGuard;
+    register_execution_step_hooks();
     with_isolated_home(|home| {
         let _sample = EnvVarGuard::set(
             homeboy_core::runner_pressure::SAMPLE_ENV,
