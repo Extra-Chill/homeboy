@@ -1550,6 +1550,86 @@ if [ \"$1\" = ls-remote ] && [ $(wc -c < {failures} 2>/dev/null || echo 0) -lt 3
         );
     }
 
+    /// #20063: Cooks finishing together on one repository coalesce their base
+    /// fetch, and a waiter queued behind a live sibling's authority keeps a
+    /// full fetch budget instead of the remainder of a shared deadline.
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_declared_base_fetches_coalesce_behind_a_live_sibling() {
+        let (origin, repo, real_git) = origin_with_clone_and_real_git();
+        let fixture_dir = tempfile::tempdir().expect("fixture directory");
+        let fetches = fixture_dir.path().join("fetches");
+        let git_bin = write_git_fixture(
+            fixture_dir.path(),
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = fetch ]; then printf x >> {fetches}; sleep 0.2; fi\nexec {real_git} \"$@\"\n",
+                fetches = fetches.display(),
+                real_git = real_git.trim(),
+            ),
+        );
+        let git_bin = git_bin.to_str().expect("utf8 fixture path").to_string();
+        let timeout = Duration::from_secs(2);
+
+        // A live sibling holds remote-tracking authority longer than one
+        // fetch deadline, then releases it.
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let sibling_repo = repo.path().to_path_buf();
+        let sibling = std::thread::spawn(move || {
+            homeboy_core::git::with_remote_tracking_authority_until(
+                &sibling_repo,
+                "sibling Cook fetch",
+                Instant::now() + Duration::from_secs(30),
+                |_| {
+                    held_tx.send(()).expect("held");
+                    std::thread::sleep(timeout + Duration::from_millis(500));
+                    Ok(())
+                },
+            )
+        });
+        held_rx.recv().expect("sibling holds authority");
+
+        let waiters = (0..4)
+            .map(|_| {
+                let repo = repo.path().to_path_buf();
+                let git_bin = git_bin.clone();
+                std::thread::spawn(move || {
+                    capture_declared_base_with_git_and_timeout(
+                        &repo,
+                        Some("main"),
+                        &git_bin,
+                        &[],
+                        timeout,
+                    )
+                })
+            })
+            .collect::<Vec<_>>();
+        let tip = homeboy_test_support::git::output(origin.path(), &["rev-parse", "HEAD"]);
+        for waiter in waiters {
+            let base = waiter
+                .join()
+                .expect("waiter thread")
+                .expect("waiter succeeds once the live sibling releases")
+                .expect("declared base");
+            assert_eq!(base.sha, tip);
+        }
+        sibling
+            .join()
+            .expect("sibling thread")
+            .expect("sibling authority");
+        assert_eq!(
+            std::fs::read_to_string(&fetches).unwrap(),
+            "x",
+            "concurrent fetches of one verified base must coalesce into one"
+        );
+        assert_eq!(
+            homeboy_test_support::git::output(
+                repo.path(),
+                &["rev-parse", "refs/remotes/origin/main"]
+            ),
+            tip
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn declared_base_timeout_surfaces_subphase_stderr_and_budget() {
@@ -4501,12 +4581,22 @@ fn fetch_declared_base_sha(
     // Materializing a verified remote tip must also advance its tracking ref.
     // Otherwise a later Cook transport retry can pin an older tracking commit
     // and mistake this already-converged base for unique destination work.
-    let refspec = format!("+{sha}:refs/remotes/origin/{base_ref}");
+    //
+    // Sibling Cooks finishing together all fetch the same verified tip. The
+    // authority wait has its own budget, sized for a sibling's full fetch with
+    // its in-place retries, so queueing never shrinks this fetch's deadline.
+    // Whoever holds the authority first fetches; each waiter then finds the
+    // tracking ref already at the verified tip and reuses that result.
+    let tracking_ref = format!("refs/remotes/origin/{base_ref}");
+    let refspec = format!("+{sha}:{tracking_ref}");
     let fetch = homeboy_core::git::with_remote_tracking_authority_until(
         worktree_path,
         "fetch declared promotion base",
-        Instant::now() + timeout,
-        |remaining| {
+        Instant::now() + declared_base_authority_wait(timeout),
+        |_| {
+            if tracking_ref_at(worktree_path, git, environment, &tracking_ref, sha) {
+                return Ok(None);
+            }
             run_declared_base_git(
                 worktree_path,
                 git,
@@ -4520,10 +4610,14 @@ fn fetch_declared_base_sha(
                 environment,
                 base_ref,
                 "fetch",
-                remaining,
+                timeout,
             )
+            .map(Some)
         },
     )?;
+    let Some(fetch) = fetch else {
+        return Ok(());
+    };
     if !fetch.status.success() {
         return Err(declared_base_git_failure(
             worktree_path,
@@ -4536,6 +4630,40 @@ fn fetch_declared_base_sha(
         ));
     }
     Ok(())
+}
+
+/// How long a base fetch waits for remote-tracking authority held by a live
+/// sibling: one sibling fetch including its in-place transport retries
+/// (`run_declared_base_git` retries within three deadlines, each attempt
+/// bounded by one more).
+fn declared_base_authority_wait(timeout: Duration) -> Duration {
+    timeout * 4
+}
+
+/// Whether the remote-tracking ref already names the verified commit and that
+/// commit is present locally, so a fetch would change nothing.
+fn tracking_ref_at(
+    worktree_path: &Path,
+    git: &str,
+    environment: &[(String, String)],
+    tracking_ref: &str,
+    sha: &str,
+) -> bool {
+    Command::new(git)
+        .args([
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{tracking_ref}^{{commit}}"),
+        ])
+        .current_dir(worktree_path)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .envs(environment.iter().map(|(key, value)| (key, value)))
+        .output()
+        .is_ok_and(|output| {
+            output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == sha
+        })
 }
 
 fn transport_environment(worktree_path: &Path) -> Vec<(String, String)> {
