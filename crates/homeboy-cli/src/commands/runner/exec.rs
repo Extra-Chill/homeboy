@@ -190,6 +190,9 @@ pub(super) fn execute(input: RunnerExecInput) -> CmdResult<RunnerExecOutput> {
     request.artifact_outputs = artifact_outputs;
     request.artifact_dir_outputs = artifact_dir_outputs;
     request.summary_outputs = summary_outputs;
+    if !detach {
+        runner::cancel_attached_execs_on_interrupt()?;
+    }
     runner::exec_request(request)
 }
 
