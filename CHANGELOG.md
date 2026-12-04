@@ -4,6 +4,16 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.529.0] - 2026-12-04
+
+### Added
+- list each preview gate with its source
+
+### Fixed
+- read ship baseline checks from the PR's base branch
+- infer --kind agent-task from Cook discovery flags and accept --kind cook
+- route component deps to its JSON handler instead of panicking
+
 ## [0.528.2] - 2026-12-04
 
 ### Fixed
