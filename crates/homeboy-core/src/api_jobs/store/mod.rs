@@ -3411,16 +3411,7 @@ impl JobStore {
         let reserve = crate::lab_capacity::gate_reserve(&crate::lab_capacity::allowed_cpus());
         let gate_host = crate::lab_capacity::GateHost::observe();
         let live_waiters = self.live_admission_waiters();
-        let (
-            thresholds,
-            class,
-            previous,
-            gate,
-            active,
-            weighted_wait,
-            orchestration_slot,
-            host,
-        ) = {
+        let (thresholds, class, previous, gate, active, weighted_wait, orchestration_slot, host) = {
             let inner = self.inner.lock().expect("job store mutex poisoned");
             let stored = self.read_stored_job(&inner, job_id, false)?;
             if stored.job.status != JobStatus::Queued {
