@@ -633,7 +633,8 @@ Test reconciliation consumes Homeboy's `homeboy/test-outcomes/v1` and `homeboy/t
 | `import-observations` | No | `false` | Download and best-effort import earlier `homeboy-observations-*` artifacts from the same workflow run before command execution. |
 | `php-version` | No | | PHP version (sets up via `shivammathur/setup-php`) |
 | `node-version` | No | | Node.js version (sets up via `actions/setup-node`) |
-| `auto-setup` | No | `true` | Install component dependencies with `homeboy component setup`. The package manager comes from the component and its extensions, not the action. Recognized transient registry failures get up to three attempts within the same setup timeout; lockfile and dependency resolution errors fail immediately. Turning this off does not skip extension setup. |
+| `auto-setup` | No | `true` | Install component dependencies with `homeboy component setup`. The package manager comes from the component and its extensions, not the action. Recognized transient registry failures get up to three attempts within the same setup timeout; lockfile and dependency resolution errors fail immediately. Turning this off does not skip extension setup; see `extension-setup`. |
+| `extension-setup` | No | `auto` | When to run `homeboy extension setup`. `auto` runs it when quality or release commands are present and skips it for operations-only invocations (`deploy`, `git`), which still install and pin the extension. `always` runs it on every invocation. |
 | `scope` | No | `auto` | Execution scope: `auto` uses changed scope on PRs and full scope elsewhere; `changed` forces `--changed-since` when a base SHA is available; `full` scans the full workspace. |
 | `comment-key` | No | *(auto)* | Shared PR comment key so multiple jobs aggregate into one sticky comment |
 | `comment-section-key` | No | *(auto)* | Section key within the shared PR comment |
@@ -1138,7 +1139,7 @@ When multiple jobs invoke Homeboy Action on the same PR, they **merge into one s
 ## How It Works
 
 1. **Installs Homeboy** — Downloads the correct binary for your runner from GitHub Releases (or builds from source with `source: '.'`)
-2. **Installs and sets up extensions** — Materializes the extension trees for runtime detection, then runs extension setup after PHP, Node.js, and the declared package manager are available.
+2. **Installs and sets up extensions** — Materializes the extension trees for runtime detection, then runs extension setup after PHP, Node.js, and the declared package manager are available. Operations-only invocations (`deploy`, `git`) skip extension setup unless `extension-setup: always` is set.
 3. **Validates Portable Config** — Requires `homeboy.json` at repo root
 4. **Runs Commands** — Executes each command with `--path` pointing at your workspace
 5. **Release** — If `commands` includes `release`, checks for releasable commits, bumps version, generates changelog, tags, pushes, and creates a GitHub Release

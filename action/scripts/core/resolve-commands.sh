@@ -24,11 +24,26 @@
 #   RELEASE_COMMANDS      — comma-separated release command list
 #   OPERATIONS_COMMANDS   — comma-separated operations command list
 #   has-test              — true when an exact test or review test command is present
+#   extension-setup       — true when the extension runtime setup must run
+#
+# Extension runtime setup (`homeboy extension setup`) prepares what quality
+# and release workloads execute: toolchains, linters, test helpers. Operations
+# commands never use it, so an operations-only invocation skips it unless the
+# caller sets EXTENSION_SETUP_INPUT=always.
 
 set -euo pipefail
 
 COMMANDS_INPUT="${COMMANDS_INPUT:-}"
 SCOPE_CONTEXT="${SCOPE_CONTEXT:-manual}"
+EXTENSION_SETUP_INPUT="${EXTENSION_SETUP_INPUT:-auto}"
+
+case "${EXTENSION_SETUP_INPUT}" in
+  auto|always) ;;
+  *)
+    echo "::error::extension-setup must be 'auto' or 'always' (got '${EXTENSION_SETUP_INPUT}')."
+    exit 1
+    ;;
+esac
 
 if [ "${HOMEBOY_PREPARE_ONLY:-false}" = "true" ]; then
   ALL_COMMANDS=""
@@ -104,6 +119,13 @@ if [ ${#RELEASE_COMMANDS[@]} -gt 0 ]; then
   RELEASE_COMMANDS_OUTPUT="$(IFS=','; printf '%s' "${RELEASE_COMMANDS[*]}")"
 fi
 
+EXTENSION_SETUP=false
+if [ "${EXTENSION_SETUP_INPUT}" = "always" ] || [ -n "${RESOLVED_COMMANDS}" ] || [ -n "${RELEASE_COMMANDS_OUTPUT}" ]; then
+  EXTENSION_SETUP=true
+elif [ -n "${OPERATIONS_COMMANDS}" ]; then
+  echo "Operations-only invocation: skipping extension runtime setup (set extension-setup: always to force it)."
+fi
+
 if [ -n "${RESOLVED_COMMANDS}" ]; then
   echo "Quality commands: ${RESOLVED_COMMANDS}"
 fi
@@ -117,6 +139,7 @@ fi
 echo "RESOLVED_COMMANDS=${RESOLVED_COMMANDS}" >> "${GITHUB_ENV}"
 echo "resolved-commands=${RESOLVED_COMMANDS}" >> "${GITHUB_OUTPUT}"
 echo "has-test=${HAS_TEST}" >> "${GITHUB_OUTPUT}"
+echo "extension-setup=${EXTENSION_SETUP}" >> "${GITHUB_OUTPUT}"
 
 echo "RELEASE_COMMANDS=${RELEASE_COMMANDS_OUTPUT}" >> "${GITHUB_ENV}"
 echo "release-commands=${RELEASE_COMMANDS_OUTPUT}" >> "${GITHUB_OUTPUT}"
