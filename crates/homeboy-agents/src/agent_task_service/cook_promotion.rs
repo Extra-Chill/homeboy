@@ -1801,7 +1801,7 @@ fn regate_candidate_gates_owned(
     // scope: they reach the gate runner without explicit supervision and rely
     // on the active scope for the declared budgets on a Lab runner (#15856).
     let supervision = replacement_gate_supervision(&gates);
-    let repro = gates.repro.clone();
+    let declared_gates = gates.clone();
     let job_submission: std::rc::Rc<dyn Fn(&str, &str, &Value) -> Result<()>> = {
         let lifecycle_store = lifecycle_store.clone();
         let run_id = run_id.to_string();
@@ -1885,7 +1885,7 @@ fn regate_candidate_gates_owned(
         super::cook_baseline::compare_gate_failures_to_verified_base(
             &observation_store,
             &mut replacement,
-            &repro,
+            &declared_gates,
             &target_path,
             &verified_base.sha,
             gate_timeout,
