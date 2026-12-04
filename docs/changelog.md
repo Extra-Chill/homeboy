@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.525.1] - 2026-12-04
+
+### Fixed
+- run the changed-crate gate under cargo-nextest
+
 ## [0.525.0] - 2026-12-04
 
 ### Added
