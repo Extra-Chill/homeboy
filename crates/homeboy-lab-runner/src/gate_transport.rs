@@ -106,11 +106,30 @@ impl LabGateTransport for NativeLabGateTransport {
 /// Read the receipt of a finished gate job a controller submitted but did not
 /// live to see finish, through the same terminal projection that controller
 /// would have applied (#18727). The submission record names the request the
-/// job ran and where it wrote its receipt; a job without one, or submitted for
+/// job ran, the closure it sealed and where it wrote its receipt; a job
+/// without one, or submitted for
 /// another request, has nothing to adopt. Never waits on a running gate.
 fn finished_gate_job_receipt(
     request: &LabGateRequest,
     job: &LabGateSubmittedJob,
+) -> Result<Option<LabGateReceipt>> {
+    adopt_finished_gate_job(request, job, || {
+        crate::execution::observe_daemon_job_until_terminal(
+            &job.runner_id,
+            &job.job_id,
+            std::time::Duration::from_secs(30),
+            &|| false,
+        )
+    })
+}
+
+/// Settle an adopted job against the extension closure its submitting
+/// controller sealed and recorded with the submission, never against the
+/// controller's current extension directories (#20098).
+fn adopt_finished_gate_job(
+    request: &LabGateRequest,
+    job: &LabGateSubmittedJob,
+    observe_terminal: impl FnOnce() -> Result<crate::execution::DaemonTerminalObservation>,
 ) -> Result<Option<LabGateReceipt>> {
     let text = |key: &str| job.submission.get(key).and_then(serde_json::Value::as_str);
     if text("schema")
@@ -119,23 +138,28 @@ fn finished_gate_job_receipt(
     {
         return Ok(None);
     }
-    let (Some(controller_run_id), Some(receipt_file)) =
-        (text("controller_run_id"), text("receipt_file"))
-    else {
+    let (Some(controller_run_id), Some(receipt_file), Some(sealed_provenance)) = (
+        text("controller_run_id"),
+        text("receipt_file"),
+        job.submission.get("sealed_provenance"),
+    ) else {
         return Ok(None);
     };
+    let sealed_provenance: Vec<
+        homeboy_agents::agent_task_gate::AgentTaskGateExtensionInputProvenance,
+    > = serde_json::from_value(sealed_provenance.clone()).map_err(|error| {
+        Error::invalid_argument(
+            "gate.resources",
+            format!("submitted Lab gate job has an unreadable sealed closure: {error}"),
+        )
+    })?;
     if text("request_sha256") != Some(request.identity()?.as_str()) {
         return Err(Error::invalid_argument(
             "gate.receipt",
             "finished Lab gate job ran another request than this gate",
         ));
     }
-    let terminal = crate::execution::observe_daemon_job_until_terminal(
-        &job.runner_id,
-        &job.job_id,
-        std::time::Duration::from_secs(30),
-        &|| false,
-    )?;
+    let terminal = observe_terminal()?;
     let resource_run = homeboy_core::engine::run_dir::RunDir::create()?;
     let invocation = homeboy_core::engine::invocation::InvocationGuard::acquire(
         &resource_run,
@@ -144,13 +168,6 @@ fn finished_gate_job_receipt(
     let tmp_dir = invocation.context().tmp_dir.clone();
     std::fs::create_dir_all(&tmp_dir)
         .map_err(|error| Error::internal_io(error.to_string(), None))?;
-    // Sealing the declared closure is deterministic: it reproduces the
-    // provenance the submitting controller sealed before submission.
-    let (_, sealed_provenance) =
-        homeboy_agents::agent_task_gate::placement::seal_extension_resources(
-            &tmp_dir.join("adopted-resources"),
-            &request.environment.extension_inputs,
-        )?;
     let receipt = settle_terminal_gate_job(
         TerminalGateJob {
             request,
@@ -1011,19 +1028,15 @@ fn execute_owned(
         "resource_snapshot": snapshot.snapshot_identity,
         "private_input_sha256": at_files.iter().map(|spec| &spec.content_sha256).collect::<Vec<_>>(),
     });
-    // What a later controller needs to read this job's receipt back and bind
-    // it to the request it ran, recorded with the submitted job (#18727).
-    let submission = |evidence_run_id: Option<&str>| -> Result<serde_json::Value> {
-        Ok(serde_json::json!({
-            "schema": homeboy_agents::agent_task_gate::placement::LAB_GATE_JOB_SUBMISSION_SCHEMA,
-            "request_sha256": request.identity()?,
-            "candidate": request.candidate,
-            "gate_index": request.index,
-            "controller_run_id": run_id,
-            "evidence_run_id": evidence_run_id,
-            "receipt_file": receipt_file,
-            "materialization": materialization,
-        }))
+    let submission = |evidence_run_id: Option<&str>| {
+        gate_job_submission(
+            request,
+            run_id,
+            evidence_run_id,
+            &receipt_file,
+            &materialization,
+            &sealed_provenance,
+        )
     };
     let mut execution = crate::RunnerExecRequest::new(&request.runner_id, options);
     execution.workspace_ref = Some(candidate.workspace_ref);
@@ -1248,6 +1261,31 @@ fn execute_owned(
     Ok(receipt)
 }
 
+/// What a later controller needs to read a submitted job's receipt back and
+/// bind it to the request it ran, recorded with the submitted job (#18727).
+/// It carries the closure the job runs, so adoption settles against the
+/// sealed package rather than the controller's live extensions (#20098).
+fn gate_job_submission(
+    request: &LabGateRequest,
+    controller_run_id: &str,
+    evidence_run_id: Option<&str>,
+    receipt_file: &str,
+    materialization: &serde_json::Value,
+    sealed_provenance: &[homeboy_agents::agent_task_gate::AgentTaskGateExtensionInputProvenance],
+) -> Result<serde_json::Value> {
+    Ok(serde_json::json!({
+        "schema": homeboy_agents::agent_task_gate::placement::LAB_GATE_JOB_SUBMISSION_SCHEMA,
+        "request_sha256": request.identity()?,
+        "candidate": request.candidate,
+        "gate_index": request.index,
+        "controller_run_id": controller_run_id,
+        "evidence_run_id": evidence_run_id,
+        "receipt_file": receipt_file,
+        "materialization": materialization,
+        "sealed_provenance": sealed_provenance,
+    }))
+}
+
 /// What a controller needs to turn a gate job's terminal daemon record into
 /// its verified receipt: the request it submitted and where the job writes
 /// its receipt. A controller watching the job to its end and a later
@@ -1403,19 +1441,6 @@ fn settle_terminal_gate_job(
     }
     let actual_sources = serde_json::to_value(&receipt.report.environment.extension_inputs)
         .map_err(|error| Error::internal_json(error.to_string(), None))?;
-    let (_, revalidated_provenance) =
-        homeboy_agents::agent_task_gate::placement::seal_extension_resources(
-            &job.tmp_dir.join("revalidated-resources"),
-            &request.environment.extension_inputs,
-        )?;
-    homeboy_agents::agent_task_gate::placement::verify_extension_resource_closure(
-        job.sealed_provenance,
-        &revalidated_provenance,
-    )
-    .map_err(|mut error| {
-        error.details["stage"] = serde_json::json!("controller_closure_revalidation");
-        error
-    })?;
     for (actual, original) in receipt
         .report
         .environment
@@ -1702,6 +1727,9 @@ mod workspace_tests;
 
 #[cfg(test)]
 mod observation_tests;
+
+#[cfg(test)]
+mod settlement_tests;
 
 #[cfg(test)]
 mod secret_env_tests {
