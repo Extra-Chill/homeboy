@@ -1,12 +1,12 @@
-# Batch landing
+# Ship
 
-`homeboy agent-task batch-land` is an opt-in, workflow-callable landing step
-for already-published child Cooks. Existing `fanout cook-batch` behavior is
+`homeboy agent-task ship` is an opt-in, workflow-callable landing step
+for one or more already-published child Cooks. Existing `fanout cook-batch` behavior is
 unchanged. Supply each child's published PR URL. A bare URL binds to the newest
 Cook that published to that PR; `COOK_ID=PR_URL` pins a specific Cook:
 
 ```sh
-homeboy agent-task batch-land \
+homeboy agent-task ship \
   --child https://github.com/OWNER/REPO/pull/1 \
   --child cook-two=https://github.com/OWNER/REPO/pull/2 \
   --required-check test --method squash --max-reruns 1 --max-updates 1

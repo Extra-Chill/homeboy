@@ -229,7 +229,7 @@ pub enum CookTerminalOutcome {
     },
 }
 
-/// One batch-landing decision recorded on a published Cook run.
+/// One `agent-task ship` decision recorded on a published Cook run.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentTaskLandingEvent {
     pub at: String,
@@ -306,7 +306,7 @@ pub struct AgentTaskRunRecord {
     /// verified against this durable cook run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate_adoption: Option<AgentTaskCandidateAdoptionAttempt>,
-    /// Batch-landing decisions for this run's publication, appended before
+    /// `agent-task ship` decisions for this run's publication, appended before
     /// each side effect so a later landing run resumes from them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub landing_events: Vec<AgentTaskLandingEvent>,

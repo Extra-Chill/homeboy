@@ -1,4 +1,4 @@
-//! Workflow-callable batch landing. Unknown failures are never assumed flaky.
+//! `agent-task ship`: land one or more published Cook PRs. Unknown failures are never assumed flaky.
 use super::{args::CookFeedbackArgs, CmdResult};
 #[path = "landing_observations.rs"]
 mod observations;
@@ -12,7 +12,7 @@ use std::{
 };
 
 #[derive(Args, Debug)]
-pub struct BatchLandArgs {
+pub struct ShipArgs {
     /// Published children as a PR URL, or COOK_ID=PR_URL to pin the Cook (repeatable).
     /// A bare URL binds to the newest Cook that published to that PR.
     #[arg(long = "child", required = true)]
@@ -92,7 +92,7 @@ impl Child {
     }
 }
 
-pub(crate) fn land(args: BatchLandArgs) -> CmdResult<Value> {
+pub(crate) fn land(args: ShipArgs) -> CmdResult<Value> {
     let mut children = Vec::new();
     // Validate all identities before performing any remote mutations.
     for (cook, url, repo) in parse_children(&args.children)? {
@@ -228,14 +228,14 @@ fn batch_result(children: &[Child], flakes: Vec<Value>) -> Value {
             .collect::<Vec<_>>();
         json!({"summary": format!("{} of {} children not merged; {}", blocked.len(), children.len(), blocked.join("; "))})
     });
-    json!({"schema": "homeboy/batch-landing/v1", "complete": merged, "all_merged": merged,
+    json!({"schema": "homeboy/ship/v1", "complete": merged, "all_merged": merged,
         "children": children.iter().map(|c| json!({"cook_id": c.cook, "pr": c.url,
             "merged": c.merged, "state": if c.merged { "merged" } else { "blocked" },
             "operator_reason": c.reason, "events": c.events})).collect::<Vec<_>>(),
         "flake_ledger": flakes, "failure": failure})
 }
 
-fn repair(child: &mut Child, args: &BatchLandArgs, sha: &str, message: &str) -> Result<()> {
+fn repair(child: &mut Child, args: &ShipArgs, sha: &str, message: &str) -> Result<()> {
     // Do not repeatedly enqueue feedback for the same candidate while its Cook repairs it.
     if child
         .events
@@ -263,8 +263,8 @@ fn repair(child: &mut Child, args: &BatchLandArgs, sha: &str, message: &str) -> 
         text: Some(message.into()),
         file: None,
         stdin: false,
-        author: "homeboy-landing".into(),
-        source: "batch-landing".into(),
+        author: "homeboy-ship".into(),
+        source: "ship".into(),
         idempotency_key: Some(format!("landing-{}-{sha}", child.cook)),
         status: false,
     })
@@ -274,7 +274,7 @@ fn repair(child: &mut Child, args: &BatchLandArgs, sha: &str, message: &str) -> 
     Ok(())
 }
 
-fn advance(child: &mut Child, args: &BatchLandArgs) -> Result<()> {
+fn advance(child: &mut Child, args: &ShipArgs) -> Result<()> {
     let pr = gh_json(&[
         "pr",
         "view",
