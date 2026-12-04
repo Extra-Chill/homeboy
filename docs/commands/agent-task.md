@@ -736,6 +736,12 @@ not block publication or discard the agent's reported evidence. Renames into
 these directories count as additions. Deletions, including cleanup of old notes,
 are not flagged, and untracked worktree files are not candidate evidence.
 
+Before Cook pushes a PR branch, it checks the target tip. If the tip has moved
+since the original gates ran, Cook merges the candidate onto that tip and reruns
+its recorded gates in an isolated checkout. A merge conflict, a non-passing gate,
+or further target movement before push stops publication. The completion reports
+the original gated base, the observed target tip, and whether Cook re-verified.
+
 ### Gate execution and reports
 
 Status and diagnose expose the first rejecting gate as `failure` (or `null`

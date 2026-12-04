@@ -31,7 +31,9 @@ pub use destination::cook_can_be_succeeded;
 pub use fingerprint::{
     candidate_fingerprint, AgentTaskCandidateFingerprint, AgentTaskPromotionCandidate,
 };
-pub(crate) use promote::{active_gate_supervision, with_gate_supervision};
+pub(crate) use promote::{
+    active_gate_supervision, verify_publication_candidate, with_gate_supervision,
+};
 pub(crate) use promote::{capture_declared_base, materialize_declared_base_sha};
 pub(crate) use promote::{emit_promotion_progress, emit_promotion_progress_with_output};
 pub(crate) use promote::{gate_setup_outcome_failure, promotion_gate_commands};
