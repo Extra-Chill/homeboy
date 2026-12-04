@@ -4,6 +4,19 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.530.0] - 2026-12-04
+
+### Added
+- weight gate admission by measured CPU demand with a light lane
+
+### Changed
+- serve bench controls as workload settings and drop dead HOMEBOY_BENCH_* inputs
+
+### Fixed
+- flush the Cook ID before admission
+- cook-batch children resolve auto placement like single Cooks
+- keep unexecuted re-verification gates retryable
+
 ## [0.529.8] - 2026-12-04
 
 ### Fixed
