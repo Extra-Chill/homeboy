@@ -50,6 +50,7 @@ mod ai_tests;
 mod host_only;
 mod observation;
 pub(super) mod raw_output;
+pub(crate) mod workflow_test;
 
 const DETACHED_REVIEW_RUN_ID_ENV: &str = "HOMEBOY_DETACHED_REVIEW_RUN_ID";
 const DETACHED_OWNERSHIP_TRANSFER_DEADLINE: Duration = Duration::from_secs(5);
@@ -1956,6 +1957,7 @@ fn build_test_args(args: &ReviewArgs, review_context: &ReviewExecutionContext) -
         // The markdown renderer owns stdout; retain child output in run evidence.
         json_summary: args.summary || args.report.as_deref() == Some("pr-comment"),
         preflight_only: false,
+        preview: false,
         restore_checkout: true,
     }
 }
