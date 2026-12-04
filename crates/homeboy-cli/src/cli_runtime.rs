@@ -2797,7 +2797,8 @@ fn preflight_hot_command(
         preflight_input,
         output_file,
         command_identity,
-        || crate::commands::resources::run_preflight(),
+        crate::commands::resources::run_preflight,
+        live_lab_readiness,
     )
 }
 
@@ -2808,6 +2809,9 @@ fn preflight_hot_command_with_input(
     output_file: Option<&str>,
     command_identity: &output::CommandIdentity,
     preflight: impl FnOnce() -> crate::commands::CmdResult<crate::commands::resources::DoctorOutput>,
+    observe_lab: impl Fn(
+        Option<&str>,
+    ) -> crate::core::Result<crate::runner::runners::LabRunnerReadiness>,
 ) -> Option<i32> {
     if controller_owned_unmaterialized_resume(cli) {
         return None;
@@ -2833,7 +2837,7 @@ fn preflight_hot_command_with_input(
                 parsed_command_runner_evidence(
                     cli,
                     &preflight_input,
-                    live_lab_readiness,
+                    &observe_lab,
                     crate::runner::lab_runner_wait_target,
                 )
                 .0
@@ -2852,11 +2856,7 @@ fn preflight_hot_command_with_input(
                     )
                     .is_some()
                 {
-                    match wait_for_review_runner_capacity(
-                        runner,
-                        readiness.clone(),
-                        live_lab_readiness,
-                    ) {
+                    match wait_for_review_runner_capacity(runner, readiness.clone(), &observe_lab) {
                         Ok(ready) => lab_readiness = Some(ready),
                         Err(error) => {
                             let code =
@@ -2948,6 +2948,9 @@ fn preflight_hot_command_with_input(
             );
             let required_lab_placement =
                 local_execution_denial.is_some() || required_lab_placement(cli, hot_command);
+            // ConnectedReady already includes the runner's job-binary readiness.
+            // A second PATH capability probe can reject a daemon with a valid
+            // configured binary. Dispatch owns the workload-specific checks.
             let runner_admits_offload = resource_policy::runner_admits_lab_dispatch(
                 hot_command,
                 &resources,
@@ -2956,19 +2959,6 @@ fn preflight_hot_command_with_input(
                 lab_readiness.as_ref(),
                 required_lab_placement,
             );
-            let runner_admits_offload = runner_admits_offload
-                && selected_lab_runner.is_none_or(|runner_id| {
-                    review_test_runner_requirements(cli).is_none_or(|requirements| {
-                        crate::runner::runners::runner_capability_inventory(runner_id)
-                            .map(|inventory| {
-                                requirements.is_satisfied_by(
-                                    &inventory.runtime_ids,
-                                    &inventory.capabilities,
-                                )
-                            })
-                            .unwrap_or(false)
-                    })
-                });
             let auto_local_capacity_fallback = local_execution_denial.is_none()
                 && resource_policy::admits_auto_local_capacity_fallback(
                     hot_command,
@@ -3533,6 +3523,7 @@ fn preflight_hot_command_with(
         output_file,
         command_identity,
         preflight,
+        live_lab_readiness,
     )
 }
 
@@ -3638,43 +3629,6 @@ fn review_test_config_provenance(
         source.component_id,
         source.source_path.display()
     )
-}
-
-/// Runtimes and capabilities a runner must offer to admit a portable review test.
-struct ReviewTestRunnerRequirements {
-    required_runtimes: std::collections::BTreeSet<String>,
-    required_capabilities: std::collections::BTreeSet<String>,
-}
-
-impl ReviewTestRunnerRequirements {
-    fn is_satisfied_by(
-        &self,
-        runtime_ids: &std::collections::BTreeSet<String>,
-        capabilities: &std::collections::BTreeSet<String>,
-    ) -> bool {
-        self.required_runtimes.is_subset(runtime_ids)
-            && self.required_capabilities.is_subset(capabilities)
-    }
-}
-
-fn review_test_runner_requirements(cli: &Cli) -> Option<ReviewTestRunnerRequirements> {
-    let Commands::Review(review) = &cli.command else {
-        return None;
-    };
-    let crate::commands::review::ReviewCommand::Test(test) = review.command.as_ref()? else {
-        return None;
-    };
-    let contract = test.lab_contract();
-    contract
-        .is_portable()
-        .then(|| ReviewTestRunnerRequirements {
-            required_runtimes: ["homeboy".to_string()].into(),
-            required_capabilities: contract
-                .extra_required_capabilities
-                .iter()
-                .map(|capability| (*capability).to_string())
-                .collect(),
-        })
 }
 
 fn review_test_deferred_workload_eligible(
@@ -4864,6 +4818,61 @@ mod tests {
                     ["placement"]["local_fallback"],
                 false
             );
+        });
+    }
+
+    #[test]
+    fn full_review_auto_dispatches_to_a_ready_runner_on_a_cool_controller() {
+        use crate::core::parsed_command_preflight;
+        use crate::runner::runners::{LabRunnerReadiness, LabRunnerReadinessState};
+        use homeboy_lab_contract::EffectiveExecutionPlacement;
+
+        crate::test_support::with_isolated_home(|_| {
+            let fixture = tempfile::tempdir().unwrap();
+            std::fs::write(
+                fixture.path().join("homeboy.json"),
+                r#"{"id":"review-ready-fixture","scripts":{"test":["./test.sh"]}}"#,
+            )
+            .unwrap();
+            for action in ["test", "lint"] {
+                let _scope = parsed_command_preflight::isolate_captured_result_for_test();
+                let argv = [
+                    "homeboy",
+                    "--placement",
+                    "auto",
+                    "review",
+                    action,
+                    "--path",
+                    fixture.path().to_str().unwrap(),
+                ];
+                let cli = Cli::parse_from(argv);
+                let argv = argv.map(str::to_owned);
+                let input = resource_policy::parsed_command_preflight_input(&cli, &argv);
+                let mut resources = hot_resources();
+                resources.recommendation = crate::commands::resources::ResourceRecommendation::Ok;
+                resources.load.recommendation = resources.recommendation;
+                assert_eq!(
+                    preflight_hot_command_with_input(
+                        &cli,
+                        &argv,
+                        input,
+                        None,
+                        &output::CommandIdentity::with_operation("review", action),
+                        || Ok((resources, 0)),
+                        |_| Ok(LabRunnerReadiness {
+                            state: LabRunnerReadinessState::ConnectedReady,
+                            selected_runner_id: Some("ready-lab".into()),
+                            available_runner_ids: vec!["ready-lab".into()],
+                            reasons: vec![],
+                            remediation_commands: vec![],
+                        }),
+                    ),
+                    None
+                );
+                let result = parsed_command_preflight::captured_result().unwrap();
+                assert_eq!(result.placement.selected, EffectiveExecutionPlacement::Lab);
+                assert_eq!(result.generic_route_runner_id.as_deref(), Some("ready-lab"));
+            }
         });
     }
 

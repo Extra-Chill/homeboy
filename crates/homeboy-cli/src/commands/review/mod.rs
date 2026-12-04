@@ -47,6 +47,7 @@ use crate::core::io::output_file::{write_output_file_atomically, OutputWriteOpti
 
 #[cfg(all(test, unix))]
 mod ai_tests;
+mod host_only;
 mod observation;
 pub(super) mod raw_output;
 
@@ -683,11 +684,14 @@ pub fn run(mut args: ReviewArgs) -> CmdResult<Value> {
                 requested_source.as_deref(),
                 "lint",
             )
+            .map(host_only::with_placement)
         }
         Some(ReviewCommand::Test(test_args)) => {
             let deadline = ReviewPreflightDeadline::start();
             let requested_source = test_args.release_readiness_source.clone();
             let component = load_component_with_deadline(&test_args.comp, deadline)?;
+            let comparison = host_only::Comparison::prepare(&test_args, &component);
+            let exact_comparison = test_args.review_exact_test_ids.is_some();
             let result = prepare_local_review_dependencies(
                 &component,
                 &None,
@@ -695,12 +699,19 @@ pub fn run(mut args: ReviewArgs) -> CmdResult<Value> {
                 test_args.comp.path.is_some(),
             )
             .and_then(|()| test::run(test_args));
-            to_value_with_readiness_provenance(
+            let (mut value, mut code) = to_value_with_readiness_provenance(
                 result,
                 &component,
                 requested_source.as_deref(),
                 "test",
             )
+            .map(host_only::with_placement)?;
+            if exact_comparison {
+                host_only::attach_comparison_identity(&mut value, &component.local_path);
+            } else if let Some(comparison) = comparison.filter(|_| code != 0) {
+                comparison.diagnose(&mut value, &mut code);
+            }
+            Ok((value, code))
         }
         Some(ReviewCommand::Build(build_args)) => to_value(build::run(build_args)),
         Some(ReviewCommand::Ci(args)) => to_value(ci::run(args)),
@@ -1920,6 +1931,7 @@ fn build_test_args(args: &ReviewArgs, review_context: &ReviewExecutionContext) -
     test::TestArgs {
         comp: args.effective_component_args().clone(),
         release_readiness_source: None,
+        review_exact_test_ids: None,
         extension_override: args.extension_override.clone(),
         skip_lint: true,
         coverage: false,
