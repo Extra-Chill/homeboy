@@ -125,3 +125,25 @@ fn a_lone_stale_run_keeps_its_own_notification() {
     assert!(notifications.iter().all(|(_, marker)| marker.is_some()));
     assert!(notifications[0].0.body.contains("--very-long-argv"));
 }
+
+#[test]
+fn routine_runs_announce_only_when_they_do_not_pass() {
+    let routine = |id, kind: &str, status| RunRecord {
+        kind: kind.to_string(),
+        ..run(id, status, "2026-10-13T15:32:28Z", None)
+    };
+    let notifications = completion_notifications(claimed(vec![
+        routine("artifacts-pass", "cleanup.artifacts", "pass"),
+        routine("cleanup-pass", "cleanup", "pass"),
+        routine("workflow-pass", "workflow", "pass"),
+        routine("artifacts-fail", "cleanup.artifacts", "fail"),
+        routine("cleanup-error", "cleanup", "error"),
+        run("standalone", "pass", "2026-10-13T15:32:28Z", None),
+    ]));
+
+    let ids: Vec<&str> = notifications
+        .iter()
+        .map(|(event, _)| event.run_id.as_str())
+        .collect();
+    assert_eq!(ids, ["artifacts-fail", "cleanup-error", "standalone"]);
+}
