@@ -4,6 +4,16 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.523.1] - 2026-12-04
+
+### Fixed
+- regate the harvested candidate after a PR rebase
+- announce cleanup runs only when they do not pass
+- name gate-failed outcome in the status headline
+- keep each child's observed state when the deadline passes
+- cancel attached execs on interrupt only from the runner exec CLI
+- bound each transport attempt below the outbox in-flight lease
+
 ## [0.523.0] - 2026-12-04
 
 ### Changed
