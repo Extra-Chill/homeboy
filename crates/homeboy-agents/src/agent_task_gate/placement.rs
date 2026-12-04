@@ -1746,6 +1746,11 @@ fn lab_gate_path(runtime_id: &str) -> String {
     }
 }
 
+/// Whether the gate declares `name` itself, as a variable or a preserve mapping.
+fn gate_declares(environment: &AgentTaskGateEnvironmentPolicy, name: &str) -> bool {
+    environment.variables.contains_key(name) || environment.preserve.contains_key(name)
+}
+
 fn execute_with_context_and_resources(
     request: LabGateRequest,
     cwd: &Path,
@@ -1766,7 +1771,7 @@ fn execute_with_context_and_resources(
     let cwd = request.gate_cwd(root)?;
     let cwd = cwd.as_path();
     let mut environment = request.environment.clone();
-    let mut playwright_provenance = None;
+    let mut playwright_provenance = Vec::new();
     environment.lab_runner = None;
     // Runner credentials and its operator registry are not gate inputs. Lab
     // gates receive declared variables/preserve mappings even when the
@@ -1781,13 +1786,7 @@ fn execute_with_context_and_resources(
     // mode drops its PLAYWRIGHT_BROWSERS_PATH. Like PATH above, map the
     // runner's existing browser cache when the gate declares none; an explicit
     // declaration wins and an absent cache maps nothing.
-    if !environment
-        .variables
-        .contains_key("PLAYWRIGHT_BROWSERS_PATH")
-        && !environment
-            .preserve
-            .contains_key("PLAYWRIGHT_BROWSERS_PATH")
-    {
+    if !gate_declares(&environment, "PLAYWRIGHT_BROWSERS_PATH") {
         let declared_playwright_cache =
             std::env::var_os("PLAYWRIGHT_BROWSERS_PATH").map(PathBuf::from);
         let host_home = homeboy_core::paths::home_root().ok();
@@ -1800,8 +1799,25 @@ fn execute_with_context_and_resources(
             &mut report,
         );
         environment.variables.extend(values);
-        playwright_provenance = report.preserved.into_iter().next();
+        playwright_provenance.extend(report.preserved);
         // Resolved paths are variables, not preserve-source mappings.
+    }
+    // Replace mode also drops the runner's PLAYWRIGHT_HOST_PLATFORM_OVERRIDE,
+    // which selects the browser build Playwright's postinstall downloads during
+    // dependency hydration (#19953). Same rule: map the runner's value when the
+    // gate declares none; an explicit declaration wins; absent maps nothing.
+    const PLAYWRIGHT_HOST_PLATFORM: &str = "PLAYWRIGHT_HOST_PLATFORM_OVERRIDE";
+    if !gate_declares(&environment, PLAYWRIGHT_HOST_PLATFORM) {
+        if let Some(value) = std::env::var_os(PLAYWRIGHT_HOST_PLATFORM) {
+            environment.variables.insert(
+                PLAYWRIGHT_HOST_PLATFORM.to_string(),
+                value.to_string_lossy().into_owned(),
+            );
+            playwright_provenance.push((
+                PLAYWRIGHT_HOST_PLATFORM.to_string(),
+                PLAYWRIGHT_HOST_PLATFORM.to_string(),
+            ));
+        }
     }
     if let Some(resources) = resources {
         if resources.len() != environment.extension_inputs.len()
@@ -1975,9 +1991,7 @@ fn execute_with_context_and_resources(
     }
     report.environment.lab_runner = Some(request.runner_id.clone());
     report.setup = setup.clone();
-    if let Some((name, source)) = playwright_provenance {
-        report.environment.preserved.insert(name, source);
-    }
+    report.environment.preserved.extend(playwright_provenance);
     // The gate already ran: any change left after generated-path restoration
     // fails it with its evidence intact. Without an executed gate the mismatch
     // stays fatal.
@@ -3462,6 +3476,72 @@ mod tests {
                         .get("PLAYWRIGHT_BROWSERS_PATH")
                         .map(String::as_str),
                     preserved,
+                    "{case}"
+                );
+            });
+        }
+    }
+
+    /// The runner's Playwright host platform override reaches a Lab gate that
+    /// declares none, with replayable provenance; a declaration wins (#19953).
+    #[test]
+    fn lab_gate_carries_the_runner_playwright_host_platform_override() {
+        const NAME: &str = "PLAYWRIGHT_HOST_PLATFORM_OVERRIDE";
+        // (case, runner value, declared, expected observed, expected provenance)
+        let cases = [
+            (
+                "runner",
+                Some("ubuntu24.04-x64"),
+                None,
+                "ubuntu24.04-x64",
+                Some(NAME),
+            ),
+            (
+                "declared",
+                Some("ubuntu24.04-x64"),
+                Some("ubuntu22.04-x64"),
+                "ubuntu22.04-x64",
+                None,
+            ),
+            ("absent", None, None, "unset", None),
+        ];
+        for (case, runner, declared, expected, provenance) in cases {
+            homeboy_core::test_support::with_isolated_home(|_| {
+                let _env = match runner {
+                    Some(value) => homeboy_core::test_support::EnvVarGuard::set(NAME, value),
+                    None => homeboy_core::test_support::EnvVarGuard::unset(NAME),
+                };
+                let temp = tempfile::tempdir().unwrap();
+                repository(temp.path());
+                let mut request = gate_printing_path_and_home(temp.path());
+                request.argv = vec![
+                    "sh".to_string(),
+                    "-c".to_string(),
+                    format!("printf '%s' \"${{{NAME}-unset}}\""),
+                ];
+                if let Some(declared) = declared {
+                    request
+                        .environment
+                        .variables
+                        .insert(NAME.to_string(), declared.to_string());
+                }
+
+                let receipt = execute_with_context(request, temp.path(), &lab_context()).unwrap();
+
+                assert_eq!(
+                    receipt.report.status,
+                    AgentTaskGateStatus::Succeeded,
+                    "{case}"
+                );
+                assert_eq!(receipt.report.stdout, expected, "{case}");
+                assert_eq!(
+                    receipt
+                        .report
+                        .environment
+                        .preserved
+                        .get(NAME)
+                        .map(String::as_str),
+                    provenance,
                     "{case}"
                 );
             });
