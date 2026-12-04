@@ -66,8 +66,26 @@ if [ "$USE_SUDO" = true ] && ! command -v sudo >/dev/null 2>&1; then
   exit 1
 fi
 
-curl -fsSL "${BASE_URL}/${ASSET}" -o "${TMP_DIR}/${ASSET}"
-curl -fsSL "${BASE_URL}/${ASSET}.sha256" -o "${TMP_DIR}/${ASSET}.sha256"
+# A slow download keeps going; a stalled one (under 1 KiB/s for a minute, or
+# no connection within 20s) fails fast and resumes where it stopped, a bounded
+# number of times. Without these bounds one stalled transfer held the upgrade
+# until the controller's installer timeout.
+download() {
+  attempt=1
+  while :; do
+    curl -fsSL --connect-timeout 20 --speed-limit 1024 --speed-time 60 -C - "$1" -o "$2" && return 0
+    status=$?
+    if [ "$attempt" -ge 5 ]; then
+      echo "Download failed after $attempt attempts (curl exit $status): $1" >&2
+      return "$status"
+    fi
+    echo "Download attempt $attempt failed (curl exit $status); resuming: $1" >&2
+    attempt=$((attempt + 1))
+    sleep 2
+  done
+}
+download "${BASE_URL}/${ASSET}" "${TMP_DIR}/${ASSET}"
+download "${BASE_URL}/${ASSET}.sha256" "${TMP_DIR}/${ASSET}.sha256"
 if command -v sha256sum >/dev/null 2>&1; then
   (cd "$TMP_DIR" && sha256sum -c "${ASSET}.sha256")
 else
