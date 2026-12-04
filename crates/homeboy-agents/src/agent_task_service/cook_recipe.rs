@@ -2652,6 +2652,7 @@ fn claim_lifecycle_record(
             work.stage = CookContinuationStage::Claimed {
                 claim_identity: claim_identity.clone(),
                 owner_pid: std::process::id(),
+                owner_boot_id: homeboy_core::process::boot_id(),
                 cancel_requested: false,
             };
             claimed = true;
@@ -2915,6 +2916,7 @@ pub fn claim_continuation_for_recovery_and_clear_failure_in_store(
             work.stage = CookContinuationStage::Claimed {
                 claim_identity: claim_identity.clone(),
                 owner_pid: std::process::id(),
+                owner_boot_id: homeboy_core::process::boot_id(),
                 cancel_requested: false,
             };
             work.retries = 0;
@@ -4080,6 +4082,7 @@ mod tests {
                                     stage: CookContinuationStage::Claimed {
                                         claim_identity: "dead".into(),
                                         owner_pid: u32::MAX,
+                                        owner_boot_id: None,
                                         cancel_requested: false,
                                     },
                                     retries: 0,
@@ -5380,6 +5383,135 @@ mod tests {
             .is_none());
     }
 
+    /// #20091: after a reboot a continuation claim's PID can name an unrelated
+    /// live process. A claim taken under an earlier boot is abandoned, so the
+    /// first reconcile pass after startup reclaims it instead of waiting for a
+    /// progress timeout and fencing whatever process now holds that PID.
+    #[test]
+    fn a_continuation_claim_from_a_previous_boot_is_reclaimed() {
+        if homeboy_core::process::boot_id().is_none() {
+            return; // No boot evidence on this platform.
+        }
+        let context = homeboy_core::test_support::HermeticTestContext::new();
+        let store = CookRecipeStore::new(context.path_roots());
+        store.persist_recipe(&recipe()).unwrap();
+        store.enqueue_terminal_continuation("cook", "run").unwrap();
+        let claim_as = |owner_boot_id: Option<String>| {
+            store
+                .lifecycle_store()
+                .mutate_record("run", |record| {
+                    let mut continuation = record.cook_continuation().cloned().unwrap();
+                    continuation.work.as_mut().expect("continuation").stage =
+                        CookContinuationStage::Claimed {
+                            claim_identity: "pre-reboot".into(),
+                            // A live PID: this very process.
+                            owner_pid: std::process::id(),
+                            owner_boot_id,
+                            cancel_requested: false,
+                        };
+                    record.set_cook_continuation_for_test(Some(continuation));
+                    true
+                })
+                .unwrap();
+        };
+
+        claim_as(homeboy_core::process::boot_id());
+        assert!(matches!(
+            store.scheduled_continuation_gate("cook", "run"),
+            ScheduledContinuationGate::HeldByLiveOwner
+        ));
+
+        claim_as(Some("previous-boot".into()));
+        assert!(matches!(
+            store.scheduled_continuation_gate("cook", "run"),
+            ScheduledContinuationGate::Ready
+        ));
+        assert!(
+            store
+                .claim_continuation_for("cook", "run")
+                .unwrap()
+                .is_some(),
+            "the pre-reboot claim is reclaimable"
+        );
+    }
+
+    /// #20153: at most one live terminal continuation worker per Cook. A
+    /// worker started for another attempt while the first worker's pass runs
+    /// exits at once, claiming nothing and running no pass.
+    #[test]
+    fn a_second_continuation_worker_for_a_cook_exits_while_the_first_runs() {
+        let context = homeboy_core::test_support::HermeticTestContext::new();
+        let store = CookRecipeStore::new(context.path_roots());
+        let mut two_attempts = recipe();
+        let mut second = two_attempts.attempts[0].clone();
+        second.attempt = 2;
+        second.run_id = "run-2".to_string();
+        second.lineage = Some(super::super::cook_lineage::CookAttemptLineage::retry("run"));
+        two_attempts.attempts.push(second);
+        store.persist_recipe(&two_attempts).unwrap();
+        store.enqueue_terminal_continuation("cook", "run").unwrap();
+        store
+            .enqueue_terminal_continuation("cook", "run-2")
+            .unwrap();
+
+        let mut second_worker = None;
+        let first = crate::agent_task_service::run_terminal_cook_continuation(
+            &store,
+            "cook",
+            "run",
+            &|_| Ok(None),
+            |_, _| {
+                second_worker = Some(std::thread::scope(|scope| {
+                    scope
+                        .spawn(|| {
+                            let mut ran = false;
+                            let step = crate::agent_task_service::run_terminal_cook_continuation(
+                                &store,
+                                "cook",
+                                "run-2",
+                                &|_| Ok(None),
+                                |_, _| {
+                                    ran = true;
+                                    Ok((0, CookDisposition::Terminal, None))
+                                },
+                                Value::Null,
+                                Value::Null,
+                            );
+                            (step, ran)
+                        })
+                        .join()
+                        .unwrap()
+                }));
+                Ok((0, CookDisposition::Terminal, None))
+            },
+            Value::Null,
+            Value::Null,
+        );
+
+        assert!(
+            matches!(
+                first,
+                Ok(crate::agent_task_service::WorkJobStep::Complete(_))
+            ),
+            "the first worker's pass completes"
+        );
+        let (step, ran) = second_worker.expect("first pass ran");
+        assert!(!ran, "a second worker ran a pass beside the live one");
+        match step {
+            Ok(crate::agent_task_service::WorkJobStep::Continue { progress, .. }) => {
+                assert_eq!(progress["waiting_for"], "cook_driver_or_claim");
+                assert_eq!(progress["driver_pid"], std::process::id().to_string());
+            }
+            Ok(_) => panic!("the second worker did not exit for the live one"),
+            Err(error) => panic!("the second worker failed: {error:?}"),
+        }
+        assert_eq!(
+            continuation_state_in_store(&store, "cook", "run-2").unwrap(),
+            CookContinuationState::Pending,
+            "the second worker claimed nothing"
+        );
+    }
+
     #[test]
     fn terminal_annotation_preserves_enqueued_continuation() {
         let context = homeboy_core::test_support::HermeticTestContext::new();
@@ -5572,6 +5704,7 @@ mod tests {
             CookContinuationStage::Claimed {
                 claim_identity: "dead".into(),
                 owner_pid: u32::MAX,
+                owner_boot_id: None,
                 cancel_requested: false,
             },
         ] {
@@ -6221,6 +6354,7 @@ mod tests {
                     c.work.as_mut().expect("continuation").stage = CookContinuationStage::Claimed {
                         claim_identity: "dead".into(),
                         owner_pid: u32::MAX,
+                        owner_boot_id: None,
                         cancel_requested: false,
                     };
                 });

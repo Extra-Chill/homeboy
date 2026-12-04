@@ -382,6 +382,12 @@ pub fn admitted() {
     }
 }
 
+/// Every SIGINT/SIGTERM this process has observed, scope or not. Compare two
+/// readings to learn whether the process was told to stop between them.
+pub fn termination_signal_count() -> usize {
+    crate::server::process_cleanup::termination_signals().0
+}
+
 /// Whether the active scope must stop. Always `None` outside a scope.
 pub fn stop_requested() -> Option<WaitStop> {
     current().and_then(|scope| scope.stop_requested())

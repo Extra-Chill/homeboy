@@ -19,6 +19,10 @@ pub(crate) const OWNER_PID_DETAIL: &str = "owner_pid";
 pub struct ProcessOwner {
     pub pid: u32,
     pub start_identity: Option<ProcessStartIdentity>,
+    /// The host boot the owner was recorded under. An owner from an earlier
+    /// boot is dead whatever process now holds its PID (#20091).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_id: Option<String>,
 }
 
 impl ProcessOwner {
@@ -35,6 +39,7 @@ impl ProcessOwner {
         Self {
             pid,
             start_identity,
+            boot_id: homeboy_core::process::boot_id(),
         }
     }
 
@@ -43,6 +48,9 @@ impl ProcessOwner {
     }
 
     pub(crate) fn observation(&self) -> ProcessIdentityState {
+        if homeboy_core::process::recorded_on_previous_boot(self.boot_id.as_deref()) {
+            return ProcessIdentityState::Dead;
+        }
         homeboy_core::process::process_identity_state_with_start_identity(
             self.pid,
             None,
@@ -168,6 +176,7 @@ impl StoredRunOwner {
             identity: StoredOwnerIdentity::Process(ProcessOwner {
                 pid,
                 start_identity,
+                boot_id: None,
             }),
         }
     }
@@ -287,6 +296,7 @@ impl From<&ExecutionStepProcess> for ProcessOwner {
         Self {
             pid: step.pid,
             start_identity: step.process_start_identity.clone(),
+            boot_id: None,
         }
     }
 }
@@ -329,4 +339,25 @@ pub(crate) fn local_cancellable_owner(
         return None;
     }
     Some((owner.pid, owner.start_identity?))
+}
+
+#[cfg(test)]
+mod boot_tests {
+    use super::*;
+
+    /// #20091: an owner recorded under an earlier host boot is dead, even when
+    /// its PID and start identity now match a live process.
+    #[test]
+    fn an_owner_from_a_previous_boot_is_dead_whatever_holds_its_pid() {
+        let current = ProcessOwner::current();
+        if current.boot_id.is_none() {
+            return; // No boot evidence on this platform.
+        }
+        assert_eq!(current.liveness(), OwnerLiveness::Live);
+        let previous_boot = ProcessOwner {
+            boot_id: Some("previous-boot".to_string()),
+            ..current
+        };
+        assert_eq!(previous_boot.observation(), ProcessIdentityState::Dead);
+    }
 }

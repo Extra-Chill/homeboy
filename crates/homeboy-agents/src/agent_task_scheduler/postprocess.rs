@@ -1712,6 +1712,7 @@ mod tests {
                     owner: ProcessOwner {
                         pid: i32::MAX as u32,
                         start_identity: None,
+                        boot_id: None,
                     },
                     heartbeat_unix_secs: 0,
                 })
@@ -1802,6 +1803,7 @@ mod tests {
                 ProcessOwner {
                     pid: i32::MAX as u32,
                     start_identity: None,
+                    boot_id: None,
                 },
                 true,
             ),

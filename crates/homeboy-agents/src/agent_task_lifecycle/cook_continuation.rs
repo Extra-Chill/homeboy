@@ -65,6 +65,10 @@ pub enum CookContinuationStage {
     Claimed {
         claim_identity: String,
         owner_pid: u32,
+        /// The host boot the claim was taken under. A claim from an earlier
+        /// boot is abandoned whatever process now holds its PID (#20091).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner_boot_id: Option<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         cancel_requested: bool,
     },
@@ -98,8 +102,16 @@ impl CookContinuationWork {
     /// than any fixed window, and taking over a live claim would admit two
     /// drivers.
     pub fn claim_abandoned(&self) -> bool {
-        self.owner_pid()
-            .is_some_and(|pid| !homeboy_engine_primitives::command::process_is_running(pid))
+        let CookContinuationStage::Claimed {
+            owner_pid,
+            owner_boot_id,
+            ..
+        } = &self.stage
+        else {
+            return false;
+        };
+        homeboy_core::process::recorded_on_previous_boot(owner_boot_id.as_deref())
+            || !homeboy_engine_primitives::command::process_is_running(*owner_pid)
     }
 
     /// The claim held by a live owner.
@@ -129,6 +141,7 @@ impl CookContinuation {
                 stage: CookContinuationStage::Claimed {
                     claim_identity: "test-claim".to_string(),
                     owner_pid: std::process::id(),
+                    owner_boot_id: homeboy_core::process::boot_id(),
                     cancel_requested: false,
                 },
                 retries: 0,
@@ -178,6 +191,7 @@ mod tests {
                     work: Some(work(CookContinuationStage::Claimed {
                         claim_identity: "1-x".into(),
                         owner_pid: 1,
+                        owner_boot_id: None,
                         cancel_requested: false,
                     })),
                     scheduler: None,

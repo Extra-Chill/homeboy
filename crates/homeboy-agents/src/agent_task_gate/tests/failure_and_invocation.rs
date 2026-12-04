@@ -1995,3 +1995,21 @@ fn unresolvable_comparison_ref_is_an_environment_failure() {
         AgentTaskGateFailureClassification::CandidateCode
     );
 }
+
+/// #20091: a gate whose process died with its host (a stop signal no gate
+/// budget sent) never reached a verdict. It is recorded as retryable
+/// `interrupted`, not as a failure that spends the gate failure budget.
+#[cfg(unix)]
+#[test]
+fn a_gate_killed_by_host_shutdown_is_interrupted_not_failed() {
+    let temp = tempfile::tempdir().unwrap();
+    let report = run_gate_command(temp.path(), 1, "kill -TERM $$").unwrap();
+    assert_eq!(report.signal, Some(libc::SIGTERM));
+    assert_eq!(
+        report.status,
+        AgentTaskGateStatus::Unavailable,
+        "{report:#?}"
+    );
+    assert_eq!(report.termination, AgentTaskGateTermination::Interrupted);
+    assert!(report.failure_evidence.is_none(), "{report:#?}");
+}

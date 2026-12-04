@@ -1027,3 +1027,57 @@ fn lifecycle_commands_expand_an_unambiguous_run_id_prefix() {
         }
     });
 }
+
+/// #20091: per-Cook status never waits on a held lifecycle lock. It returns
+/// the last committed projection promptly and names the lock holder's pid.
+#[cfg(unix)]
+#[test]
+fn status_under_a_held_lifecycle_lock_is_bounded_and_names_the_holder() {
+    crate::test_support::with_isolated_home(|_| {
+        agent_task_lifecycle::submit_plan(
+            &AgentTaskPlan::new("cook-locked", Vec::new()),
+            Some("cook-locked"),
+        )
+        .unwrap();
+        let path = homeboy::core::paths::homeboy_data()
+            .unwrap()
+            .join("agent-task-runs/lifecycle.lock");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        homeboy::core::config::lock_exclusive_bounded(&file, &path, "lifecycle mutation").unwrap();
+
+        let started = std::time::Instant::now();
+        let (value, _) = status(StatusArgs {
+            run_id: "cook-locked".into(),
+            ..Default::default()
+        })
+        .expect("status under a held lock");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "status waited on the held lock"
+        );
+        assert_eq!(value["staleness"]["stale"], true, "{value:#}");
+        assert_eq!(
+            value["staleness"]["lock_holder_pid"],
+            std::process::id(),
+            "{value:#}"
+        );
+        assert_eq!(
+            value["staleness"]["lock_holder_operation"],
+            "lifecycle mutation"
+        );
+
+        drop(file);
+        let (value, _) = status(StatusArgs {
+            run_id: "cook-locked".into(),
+            ..Default::default()
+        })
+        .expect("status once the lock is free");
+        assert!(value.get("staleness").is_none(), "{value:#}");
+    });
+}
