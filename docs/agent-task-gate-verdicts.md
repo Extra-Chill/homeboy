@@ -74,6 +74,11 @@ neither run names its failures, a red base and red candidate are reported as
 base/head lists as evidence. If only one side names failures, the runs are not comparable
 and the candidate failure blocks as `candidate_broke_gate`.
 `--baseline-policy=strict` stops before provider dispatch when a base gate is red.
+`--baseline-policy=require-pass` still observes and compares the base, and keeps
+the comparison and its `failure_attribution` on the gate as evidence, but never
+accepts a candidate failure as inherited: a gate the base also fails stays
+`failed` with `baseline_comparison.result` `candidate_regression`, so the Cook
+repairs it within its attempt budget and publishes a draft if it stays red.
 Repro gates retain their separate requirement to demonstrate the issue on base.
 
 Cook reports, control-plane status/list summaries, and shared CLI verdicts expose
