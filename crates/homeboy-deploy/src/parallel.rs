@@ -11,6 +11,10 @@ pub(crate) const REMOTE_PROBE_CONCURRENCY_ENV: &str = "HOMEBOY_DEPLOY_PROBE_CONC
 /// default `MaxSessions` (10) on the target.
 pub(crate) const DEFAULT_REMOTE_PROBE_CONCURRENCY: usize = 6;
 
+/// Bound for concurrent project component resolution. Checkout-less
+/// components resolve through GitHub HTTP calls, not the deploy target.
+pub(crate) const COMPONENT_RESOLUTION_CONCURRENCY: usize = 8;
+
 /// Bound for concurrent read-only per-component remote probes (version files,
 /// content-manifest comparison). `HOMEBOY_DEPLOY_PROBE_CONCURRENCY=1` restores
 /// strictly serial probing.
