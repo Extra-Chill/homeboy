@@ -1478,36 +1478,10 @@ fn cook_notification_payload_fixtures() {
     });
 }
 
-/// #17610: a publication on a base the remote has since moved past names the
-/// drift and both SHAs; an unchanged or unmeasured base adds nothing.
+/// A published Cook announces `Completed` with the PR link and the remote
+/// commit, even when the verified target is still current.
 #[test]
-fn base_drift_fact_names_how_far_the_gated_base_is_behind() {
-    let finalization = |behind_by: serde_json::Value| {
-        serde_json::json!({
-            "publication_intent": {"target": {
-                "base": "main",
-                "verified_base_sha": "c8517ce14aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                "publication_base_sha": "1616ef534bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-                "publication_base_behind_by": behind_by,
-            }}
-        })
-    };
-
-    assert_eq!(
-        base_drift_fact(&finalization(serde_json::json!(19))).as_deref(),
-        Some("base_behind_by: 19 (gated c8517ce14aaa, main tip 1616ef534bbb)")
-    );
-    assert_eq!(base_drift_fact(&finalization(serde_json::json!(0))), None);
-    assert_eq!(
-        base_drift_fact(&finalization(serde_json::Value::Null)),
-        None
-    );
-}
-
-/// #19370: a Cook that published its PR announces `Completed` with the PR
-/// link, and base drift stays a fact on the completed notification.
-#[test]
-fn published_cook_announces_completed_and_keeps_the_base_drift_fact() {
+fn published_cook_announces_completed_with_the_publication_revision() {
     homeboy_core::test_support::with_isolated_home(|_| {
         for behind_by in [0_u64, 5] {
             let finalization = json!({
@@ -1518,12 +1492,16 @@ fn published_cook_announces_completed_and_keeps_the_base_drift_fact() {
                     {"name": "lint", "status": "passed"},
                     {"name": "test", "status": "passed"}
                 ],
-                "publication_intent": {"target": {
-                    "base": "main",
-                    "verified_base_sha": "fef1e29be4c1aaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                    "publication_base_sha": "693009d07d01bbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-                    "publication_base_behind_by": behind_by,
-                }},
+                "normalized_gate_results": [{"id": "test", "name": "test", "kind": "command", "status": "passed"}],
+                "publication_proof": {
+                    "publication_sha": "cccccccccccccccccccccccccccccccccccccccc",
+                    "target": {
+                        "base": "main",
+                        "verified_base_sha": "fef1e29be4c1aaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                        "publication_base_sha": "693009d07d01bbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                        "publication_base_behind_by": behind_by,
+                    }
+                },
             });
             let run_id = format!("run-published-{behind_by}");
             let plan = crate::agent_task_scheduler::AgentTaskPlan::new("notify-plan", Vec::new());
@@ -1554,15 +1532,16 @@ fn published_cook_announces_completed_and_keeps_the_base_drift_fact() {
                 .links
                 .iter()
                 .any(|link| link.url.ends_with("/pull/1862")));
-            let base = payload.facts.iter().find(|fact| fact.label == "Base");
-            if behind_by > 0 {
-                assert_eq!(
-                    base.map(|fact| fact.value.as_str()),
-                    Some("base_behind_by: 5 (gated fef1e29be4c1, main tip 693009d07d01)")
-                );
+            let publication = payload
+                .facts
+                .iter()
+                .find(|fact| fact.label == "Publication");
+            let expected = if behind_by > 0 {
+                "published cccccccccccc · verified against main@fef1e29be4c1 · base_behind_by: 5 (main tip 693009d07d01)"
             } else {
-                assert!(base.is_none());
-            }
+                "published cccccccccccc · verified against main@fef1e29be4c1"
+            };
+            assert_eq!(publication.map(|fact| fact.value.as_str()), Some(expected));
         }
     });
 }

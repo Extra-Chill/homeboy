@@ -23,7 +23,17 @@ fn finalized_receipt_fixture(
             serde_json::json!({
                 "status": "review_ready",
                 "pr_number": 13968,
-                "pr_url": "https://example.invalid/pull/13968"
+                "pr_url": "https://example.invalid/pull/13968",
+                "normalized_gate_results": [{"id": "test", "name": "test", "kind": "command", "status": "passed"}],
+                "publication_proof": {
+                    "publication_sha": "cccccccccccccccccccccccccccccccccccccccc",
+                    "target": {
+                        "base": "release/next",
+                        "verified_base_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                        "publication_base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                        "publication_base_behind_by": 2
+                    }
+                }
             }),
         )
         .expect("persist finalization receipt");
@@ -158,6 +168,39 @@ fn recover_preflight_reports_no_step_for_a_finalized_cook() {
         );
         assert!(lifecycle_store.read_aggregate(run_id).is_err());
     }
+}
+
+#[test]
+fn published_cook_status_names_the_pushed_commit_and_verified_target() {
+    let cook_id = "public-publication-identity";
+    let run_id = "public-publication-identity-attempt-1";
+    let (context, store) = finalized_receipt_fixture(cook_id, run_id);
+    store
+        .mutate_record(run_id, |record| {
+            record.candidate = Some(
+                homeboy_lab_contract::agent_task_outcome::AgentTaskCandidate {
+                    base_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+                    candidate_sha: "dddddddddddddddddddddddddddddddddddddddd".to_string(),
+                    tree_sha: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".to_string(),
+                },
+            );
+            true
+        })
+        .expect("record the original candidate separately from publication");
+    let output = context
+        .command(TestBinary::HomeboyFixture)
+        .args(["agent-task", "status", cook_id, "--human"])
+        .output()
+        .expect("read Cook status");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stdout}\n{stderr}");
+    assert!(
+        format!("{stdout}\n{stderr}").contains(
+            "published cccccccccccc · verified against release/next@bbbbbbbbbbbb · base_behind_by: 2 (release/next tip aaaaaaaaaaaa)"
+        ),
+        "{stdout}\n{stderr}"
+    );
 }
 
 /// A queued terminal continuation belongs to its daemon worker. Recovery of a

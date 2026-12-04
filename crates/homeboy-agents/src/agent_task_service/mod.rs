@@ -136,7 +136,8 @@ pub(crate) use cook_delivery::CookDeliveryState;
 pub use cook_delivery::{
     CookDelivery, CookDeliveryArtifacts, CookDeliveryBlocker, CookDeliveryBlockerCode,
     CookDeliveryCandidate, CookDeliveryDestination, CookDeliveryGate, CookDeliveryLifecycle,
-    CookDeliveryPublication, CookManualPublication, CookOutcome, COOK_DELIVERY_SCHEMA,
+    CookDeliveryPublication, CookManualPublication, CookOutcome, CookPublishedRevision,
+    COOK_DELIVERY_SCHEMA,
 };
 pub use cook_delivery_artifacts::*;
 pub use cook_lineage::{CookAttemptLineage, CookLineageKind};

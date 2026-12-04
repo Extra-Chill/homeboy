@@ -1079,6 +1079,8 @@ pub struct AgentTaskCookCompletion {
     pub finalization_requested: bool,
     /// `true` only when durable finalization evidence identifies a PR.
     pub pr_finalized: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub published_revision: Option<super::cook_delivery::CookPublishedRevision>,
     /// Closed end-to-end outcome vocabulary for consumers that must not treat
     /// a provider-only success as Cook completion.
     pub state: &'static str,

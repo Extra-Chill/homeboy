@@ -26,7 +26,6 @@ use homeboy_core::notification_payload::{
 use homeboy_core::notification_route::{self, NotificationRoute};
 use homeboy_core::notify::{terminal_rejection_result, NotifyDelivery, NotifyEvent, NotifyOutcome};
 use homeboy_core::notify_outbox::{self, NotifyOnceMarker, NotifyOutboxDisposition};
-use homeboy_engine_primitives::text::short_sha;
 use serde_json::{json, Map, Value};
 
 use crate::agent_task_service::AgentTaskCookReport;
@@ -606,10 +605,10 @@ fn terminal_payload(
     // The pull request link is the single most useful thing a completed cook
     // can hand a reviewer.
     if let Some(finalization) = &report.finalization {
-        if let Some(fact) = base_drift_fact(finalization).filter(|_| !cancelled) {
-            payload = payload.with_fact("Base", fact);
-        }
         let publication = crate::agent_task_service::publication_receipt(finalization);
+        if let Some(revision) = publication.revision.filter(|_| !cancelled) {
+            payload = payload.with_fact("Publication", revision.headline());
+        }
         if publication.published {
             if let Some(url) = publication.pr_url.as_deref() {
                 if kind == NotifyEventKind::Completed {
@@ -669,29 +668,6 @@ fn terminal_payload(
     } else {
         payload
     }
-}
-
-/// Report the target tip observed during publication and whether gates ran on it.
-pub(crate) fn base_drift_fact(finalization: &Value) -> Option<String> {
-    let target = finalization.pointer("/publication_intent/target")?;
-    let short = |key: &str| target[key].as_str().map(short_sha).unwrap_or("unknown");
-    if let Some(reverified) = target["publication_base_reverified"].as_bool() {
-        return Some(format!(
-            "gated on {}, target now {}, re-verified: {}",
-            short("verified_base_sha"),
-            short("publication_base_sha"),
-            if reverified { "yes" } else { "no" },
-        ));
-    }
-    let behind_by = target["publication_base_behind_by"]
-        .as_u64()
-        .filter(|count| *count > 0)?;
-    let base = target["base"].as_str().unwrap_or("base");
-    Some(format!(
-        "base_behind_by: {behind_by} (gated {}, {base} tip {})",
-        short("verified_base_sha"),
-        short("publication_base_sha"),
-    ))
 }
 
 /// One bounded line per bench gate: verdict, policy, deltas, artifact (#18869).

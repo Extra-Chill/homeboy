@@ -248,7 +248,10 @@ pub(super) fn cook_completion_with_stores(
             .then_some(finalization)
             .flatten()
     });
-    let pr_finalized = finalization.is_some_and(cook_finalization_is_pr_receipt);
+    let publication = finalization.map(super::cook_delivery::publication_receipt);
+    let pr_finalized = publication
+        .as_ref()
+        .is_some_and(|receipt| receipt.published);
     let recovery_run_id = (!pr_finalized && finalization_requested)
         .then(|| canonical_finalization_recovery_run_id_with_stores(stores, selected_candidate))
         .flatten();
@@ -281,6 +284,7 @@ pub(super) fn cook_completion_with_stores(
         candidate_produced,
         finalization_requested,
         pr_finalized,
+        published_revision: publication.and_then(|receipt| receipt.revision),
         state,
         next_action,
     })
