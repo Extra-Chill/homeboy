@@ -58,7 +58,7 @@ so concurrent submitters admit exactly one Cook.
 `cook --task-url <url>` refuses to admit a second Cook while another Cook for
 the same task URL is in flight. The validation error's
 `details.concurrent_task_cook` names that Cook's `cook_id`, `run_id`, `status`,
-`phase`, `status_command` and `cancel_command`. Task URLs match ignoring query,
+`phase`, `status_command`, and `cancel_command`. Task URLs match ignoring query,
 fragment, trailing slash and case. Terminal Cooks (succeeded, failed, cancelled,
 or `candidate_recoverable` with no live owner) do not block a fresh Cook. Cooks
 that both name an explicit `--head` and push different heads are separate slices
@@ -221,6 +221,7 @@ Choosing between the commands that act on an existing run:
 | `run-plan` | Run an `AgentTaskPlan` through the built-in Pi executor. |
 | `run <run-id>` | Execute one exact durable run id, bypassing older queued work. |
 | `status <run-id\|cook-id\|pr-url> [--exact] [--watch]` | Read durable run status. A GitHub PR URL resolves to its recorded publishing Cook; `--exact` requires a concrete run ID and bypasses alias resolution. `--watch` emits changed snapshots and exits when terminal or timed out. |
+| `status --batch <workflow-instance>` | Read one compact row per declared child of a cook-batch instance. `status <id> <id> ...` and `status --all` use the same columns. |
 | `reconcile <run-id>\|--all [--dry-run\|--apply]` | Preview one durable run/group or the active fleet; mutate only with `--apply`. |
 | `artifacts <run-id>` | List artifacts and evidence refs recorded for a completed run. |
 | `cancel <run-id>` | Mark a queued or stale-running durable run as cancelled. Retains the writing process's PID and redacted argv in `metadata.cancellation_actor`, visible through status and independent of daemon job retention. |
@@ -359,6 +360,11 @@ The instance id is derived from the compiled definition, so re-running the same 
 succeeded instance, and retries a failed or cancelled one as a fresh instance
 resumed from it; `--fanout-id NAME` runs the same batch as a separate instance.
 
+- `homeboy agent-task status --batch <instance>` shows one row per declared
+  child, including children not yet admitted: Cook ID, state, PR URL,
+  passed/failed/pending candidate gate counts, and elapsed time. JSON uses
+  `elapsed_ms` for duration and null for unavailable values (shown as `-` in
+  the terminal view). `--run-plan` returns it as `batch_status_command`.
 - `homeboy workflow cancel <instance>` cancels the instance and every child step
   it is running; no further child starts.
 

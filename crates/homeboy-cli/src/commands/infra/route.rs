@@ -4940,6 +4940,7 @@ fn controller_owns_agent_task_lifecycle_command(cli: &Cli) -> homeboy::core::Res
             Some(&args.run_id)
         }
         AgentTaskCommand::Recover(args) => Some(&args.id),
+        AgentTaskCommand::Status(args) if args.batch.is_some() => return Ok(true),
         AgentTaskCommand::Status(args)
             if !args.exact
                 && crate::agents::agent_task_service::is_github_pull_request_url(&args.run_id) =>
