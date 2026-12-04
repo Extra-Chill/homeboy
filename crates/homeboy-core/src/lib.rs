@@ -201,7 +201,6 @@ pub mod source_snapshot;
 pub mod stream_capture;
 pub(crate) mod structured_sidecar;
 pub mod tag_gap;
-pub mod trace_secrets;
 pub(crate) mod transient_workspace_policy;
 pub mod transport_json;
 

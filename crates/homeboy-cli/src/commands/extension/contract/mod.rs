@@ -1190,7 +1190,6 @@ fn output_file_mode(value: CommandOutputFileMode) -> &'static str {
         CommandOutputFileMode::None => "none",
         CommandOutputFileMode::GenericEnvelope => "generic_envelope",
         CommandOutputFileMode::ReviewStableArtifact => "review_stable_artifact",
-        CommandOutputFileMode::TraceJsonSummaryArtifact => "trace_json_summary_artifact",
     }
 }
 

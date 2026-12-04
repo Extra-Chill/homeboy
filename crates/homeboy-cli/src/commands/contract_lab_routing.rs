@@ -215,7 +215,6 @@ impl Commands {
                 return CommandPortabilityContract::lab_optional(args.lab_contract())
             }
             Commands::Rig(args) => return args.portability_contract(),
-            Commands::Trace(args) => return args.portability_contract(),
             _ => return CommandPortabilityContract::none(),
         };
         CommandPortabilityContract::lab(contract)

@@ -85,6 +85,10 @@ pub struct WorkloadKindConfig {
     /// Whether running a workload can mutate the environment it runs in.
     #[serde(default, skip_serializing_if = "WorkloadSafetyClass::is_read_only")]
     pub safety_class: WorkloadSafetyClass,
+    /// Adapters that read this kind's browser summaries and artifact maps
+    /// for `runs report browser-evidence-compare`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub browser_evidence: Vec<crate::trace_config::TraceBrowserEvidenceAdapterConfig>,
 }
 
 /// A statically declared workload.

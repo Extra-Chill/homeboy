@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use crate::commands::{
     agent_task, cleanup, component, config, daemon, deploy, extension, git, harvest, project,
-    release, review, rig, runner, runs, scratch, self_cmd, server, ssh, trace, upgrade, workflow,
+    release, review, rig, runner, runs, scratch, self_cmd, server, ssh, upgrade, workflow,
     workload, worktree,
 };
 
@@ -191,11 +191,6 @@ pub enum Commands {
     Ssh(ssh::SshArgs),
     /// Manage SSH server configurations
     Server(server::ServerArgs),
-    /// Capture black-box behavioral traces for a component
-    #[command(
-        after_help = "Command-shaped trace modes:\n  homeboy trace list --profiles\n  homeboy trace <component> list\n  homeboy trace compare before.json after.json\n  homeboy trace compare <component> <scenario> --baseline-target <target> --candidate <target>\n  homeboy trace matrix <component> <scenario> --axis name=value1,value2\n  homeboy trace compare-variant --rig <rig-id> --scenario <scenario>\n  homeboy trace compare-bundle --component <component> --scenario <scenario>\n  homeboy trace overlay-locks --stale"
-    )]
-    Trace(trace::TraceArgs),
     /// Run, compare, replay and inspect extension-declared workload kinds
     Workload(workload::WorkloadArgs),
     /// Deploy components to remote server

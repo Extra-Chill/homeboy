@@ -5,8 +5,7 @@ use homeboy::core::command_execution_plan::CommandSourceMaterialization;
 use homeboy::core::component::{self, TargetSpec};
 use homeboy::core::git;
 use homeboy::core::lab_routing::{
-    self, ExecutionPlacementOutcomeTarget, LabDispatchObserver, LabRouteOutcome, LabRoutingRequest,
-    NoopLabDispatchObserver,
+    self, ExecutionPlacementOutcomeTarget, LabRouteOutcome, LabRoutingRequest,
 };
 use homeboy::core::parsed_command_preflight::controller_execution_denied_error as lab_policy_unavailable;
 use homeboy::core::redaction::RedactionPolicy;
@@ -383,7 +382,6 @@ fn dispatch_materialized_lab_command(
         && detach_after_handoff
         && run_handoff.is_none()
         && retry_handoff.is_none();
-    let observer = lab_dispatch_observer(cli, &normalized_args, route_runner_id);
 
     let capture_mutation_patch = cli.command.lab_offload_captures_mutation_patch();
     let mutation_flag = cli.command.lab_offload_mutation_flag();
@@ -438,8 +436,7 @@ fn dispatch_materialized_lab_command(
             )
         })
         .transpose()?;
-    // Only durable agent-task handoffs own placement outcomes. Dispatch
-    // observations (trace and detached fanout) persist through their observers.
+    // Only durable agent-task handoffs own placement outcomes.
     let placement_outcome_target = placement_outcome_target(
         retry_handoff
             .as_ref()
@@ -525,7 +522,6 @@ fn dispatch_materialized_lab_command(
             job_overrides,
         },
         route_runner_id,
-        observer,
     )
     .map_err(|error| match retry_handoff.as_ref() {
         Some(handoff) => {
@@ -3465,7 +3461,6 @@ impl crate::agents::agent_task_service::AgentTaskCookAttemptDispatcher
                             job_overrides: self.job_overrides.clone(),
                         },
                         Some(&self.runner_id),
-                        Box::new(NoopLabDispatchObserver),
                     );
                     match outcome {
                         Err(error) if agent_task_lifecycle::preacceptance_retry_safe(run_id)? => {
@@ -4080,9 +4075,6 @@ fn source_path_for_generic_detached_lab_handoff(args: &[String]) -> homeboy::cor
 }
 
 fn lab_route_dispatch_timeout(command: &Commands) -> Option<std::time::Duration> {
-    if matches!(command, Commands::Trace(_)) {
-        return Some(lab_routing::lab_trace_dispatch_timeout());
-    }
     // An explicitly runner-scoped provider catalog read is still a diagnostic
     // read. Bound its dispatch so `--runner <id>` degrades to a labelled
     // dispatch-timeout error, with durable runner/job identity to follow, well
@@ -4823,25 +4815,6 @@ fn has_lab_changed_files_json(args: &[String]) -> bool {
     args.iter().any(|arg| {
         arg == "--lab-changed-files-json" || arg.starts_with("--lab-changed-files-json=")
     })
-}
-
-/// Build the Lab dispatch observer for the parsed command. Only `trace`
-/// participates in dispatch observation; every other command uses the no-op
-/// observer. The core routing service owns the observation lifecycle; this
-/// adapter only supplies the implementation.
-fn lab_dispatch_observer(
-    cli: &Cli,
-    normalized_args: &[String],
-    runner_id: Option<&str>,
-) -> Box<dyn LabDispatchObserver> {
-    match &cli.command {
-        Commands::Trace(args) => {
-            crate::commands::trace::start_lab_dispatch_observation(args, normalized_args, runner_id)
-                .map(|observation| Box::new(observation) as Box<dyn LabDispatchObserver>)
-                .unwrap_or_else(|| Box::new(NoopLabDispatchObserver))
-        }
-        _ => Box::new(NoopLabDispatchObserver),
-    }
 }
 
 fn placement_outcome_target<'a>(

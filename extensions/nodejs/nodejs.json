@@ -249,9 +249,6 @@
       "strategy": "file_args"
     }
   },
-  "trace": {
-    "extension_script": "scripts/trace/trace-runner.sh"
-  },
   "workloads": {
     "bench": {
       "script": "scripts/workload/bench-workload.sh",
@@ -292,6 +289,12 @@
         "findings_key": "fingerprint"
       },
       "safety_class": "read_only"
+    },
+    "trace": {
+      "script": "scripts/workload/trace-workload.sh",
+      "list_probes": [
+        { "type": "script" }
+      ]
     }
   },
   "actions": [

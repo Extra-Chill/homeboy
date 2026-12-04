@@ -86,8 +86,7 @@ pub(crate) const AGENT_TASK_AUTH_STATUS_LAB_LABEL: &str = "agent-task auth statu
 // classification matches on; they live in the homeboy-lab-contract crate and are
 // re-exported here so existing `spec::*_LAB_LABEL` call sites are unchanged.
 pub(crate) use homeboy_lab_contract::lab::labels::{
-    LINT_LAB_LABEL, REVIEW_LAB_LABEL, RIG_CHECK_LAB_LABEL, TEST_LAB_LABEL, TRACE_LAB_LABEL,
-    WORKLOAD_LAB_LABEL,
+    LINT_LAB_LABEL, REVIEW_LAB_LABEL, RIG_CHECK_LAB_LABEL, TEST_LAB_LABEL, WORKLOAD_LAB_LABEL,
 };
 
 pub(crate) const RIG_SOURCE_MANAGEMENT_LAB_LABEL: &str = "rig source management";
@@ -172,18 +171,6 @@ const fn command_spec_with_output_notes(
     }
 }
 
-const fn lab_command_spec_with_output_notes(
-    name: &'static str,
-    json_family: CommandJsonFamily,
-    lab_notes: &'static str,
-    output_notes: &'static str,
-) -> CommandSpec {
-    CommandSpec {
-        output_notes,
-        ..lab_command_spec(name, json_family, lab_notes)
-    }
-}
-
 const fn lab_command_spec(
     name: &'static str,
     json_family: CommandJsonFamily,
@@ -205,19 +192,6 @@ const fn lab_command_spec_with_summary(
     CommandSpec {
         lab_support_summary,
         ..lab_command_spec(name, json_family, lab_notes)
-    }
-}
-
-const fn lab_command_spec_with_output_notes_and_summary(
-    name: &'static str,
-    json_family: CommandJsonFamily,
-    lab_notes: &'static str,
-    output_notes: &'static str,
-    lab_support_summary: &'static [CommandLabSupportSummary],
-) -> CommandSpec {
-    CommandSpec {
-        lab_support_summary,
-        ..lab_command_spec_with_output_notes(name, json_family, lab_notes, output_notes)
     }
 }
 
@@ -269,12 +243,6 @@ const WORKLOAD_LAB_SUPPORT: &[CommandLabSupportSummary] = &[CommandLabSupportSum
     contract_labels: &[WORKLOAD_LAB_LABEL],
     message_label: "workload run",
     hint_label: "workload run",
-}];
-
-const TRACE_LAB_SUPPORT: &[CommandLabSupportSummary] = &[CommandLabSupportSummary {
-    contract_labels: &[TRACE_LAB_LABEL],
-    message_label: TRACE_LAB_LABEL,
-    hint_label: TRACE_LAB_LABEL,
 }];
 
 const RIG_LAB_SUPPORT: &[CommandLabSupportSummary] = &[CommandLabSupportSummary {

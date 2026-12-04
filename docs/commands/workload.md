@@ -203,6 +203,21 @@ shared baseline engine. The bundled manifests gate p95 latency per case at a
 five percent regression threshold. A `compare.metrics` entry with `per_case`
 matches `<case-id>/<name>` without aggregating unrelated cases together.
 
+## Traces
+
+The Node.js and WordPress extensions declare `workloads.trace`. Each trace
+scenario is a workload: `workload list --kind trace <component>` lists the
+project-owned scenarios, and `workload run --kind trace <component>
+--workload <scenario>` runs one. The adapter
+(`scripts/workload/trace-workload.sh`) maps the generic runner environment
+onto the extension's trace runner and publishes its trace results as the
+envelope `payload`, with one case per scenario, numeric `metrics` plus
+`span/<id>/duration_ms` timings, and the files left in the artifact
+directory. Rig-owned scenarios come from `trace_workloads` (see
+[Rig workloads](#rig-workloads)). `runs report browser-evidence-compare`
+reads browser evidence from trace runs through the adapters a kind declares
+under `workloads.<kind>.browser_evidence`.
+
 ## Base-vs-head corpus compare
 
 `homeboy workload compare --kind bench` evaluates a component change by running the same

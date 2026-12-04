@@ -164,7 +164,6 @@ const REPRESENTATIVE_INVOCATIONS: &[&[&str]] = &[
     &["review"],
     &["review", "lint"],
     &["review", "test"],
-    &["trace"],
     &["workload", "run", "--kind", "example"],
     &["rig", "check", "target"],
     &["worktree", "cleanup"],
