@@ -16,7 +16,7 @@ use homeboy_core::engine::command::CommandCaptureMetadata;
 use homeboy_core::env_materialization_plan::EnvMaterializationPlan;
 use homeboy_core::error::{Error, ErrorCode, Result};
 use homeboy_core::lab_contract::{LabRunnerWorkload, LabRunnerWorkloadAgentTaskDispatchKind};
-use homeboy_core::observation::{NewRunRecord, ObservationStore, RunStatus};
+use homeboy_core::observation::{ObservationStore, RunStatus};
 use homeboy_core::runner_execution_envelope::{
     BinaryProvenance, ExtensionProvenance, OrchestrationTargetProvenance, PathMaterializationEntry,
     PathMaterializationPlan, RunnerExecutionNextAction, RunnerExecutionRecord,
@@ -116,7 +116,7 @@ pub(crate) use daemon::{
     daemon_observation_was_lost, observe_daemon_job_until_terminal,
     observe_daemon_job_until_terminal_with, read_daemon_job, reserve_daemon_admission,
     reserve_daemon_admission_with_recovery, result_event_data, DaemonAdmissionReservation,
-    DaemonTerminalObservation,
+    DaemonTerminalObservation, DAEMON_TERMINAL_WAIT_MAX_BACKOFF,
 };
 pub use daemon_api::{canonical_daemon_body, daemon_api_get};
 pub(crate) use failure::{
@@ -141,6 +141,7 @@ mod queue_wait;
 mod request;
 #[cfg(test)]
 mod workspace_progress_tests;
+pub use daemon::cancel_attached_execs_on_interrupt;
 pub use request::{exec_request, RunnerExecRequest};
 
 // Public surface re-exported by the parent `runner` module. These mirror the

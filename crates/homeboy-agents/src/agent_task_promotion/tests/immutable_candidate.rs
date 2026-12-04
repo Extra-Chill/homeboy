@@ -442,6 +442,111 @@ fn an_earlier_attempts_candidate_at_head_is_superseded_by_the_retry() {
     }
 }
 
+#[test]
+fn regate_reapplies_rebased_pr_candidate() {
+    fixture(|repo, candidate, store| {
+        // The published PR and the provider's rebased HEAD diverged. Harvest
+        // retained both parents, with the published PR as the promotion base.
+        let trunk = candidate.base_sha;
+        std::fs::write(repo.join("old-pr-only"), "old PR contents\n").unwrap();
+        git(repo, &["add", "old-pr-only"]);
+        git(repo, &["commit", "-m", "published PR"]);
+        let published = git_head(repo, "HEAD");
+        let rebased = git_head(repo, &format!("{}^", candidate.candidate_sha));
+        let candidate_sha = homeboy_core::git::run_git_trimmed(
+            repo,
+            &[
+                "commit-tree",
+                &candidate.tree_sha,
+                "-p",
+                &published,
+                "-p",
+                &rebased,
+                "-m",
+                "harvested rebase",
+            ],
+        )
+        .unwrap();
+        git(
+            repo,
+            &["update-ref", "refs/homeboy/candidates/test", &candidate_sha],
+        );
+        let candidate = AgentTaskCandidate {
+            base_sha: published.clone(),
+            candidate_sha,
+            tree_sha: candidate.tree_sha,
+        };
+        let mut options = request(repo, Some(candidate.clone()));
+        options.source_run_id = Some("test".into());
+        let mut source: Value = serde_json::from_str(&options.source).unwrap();
+        source["metadata"]["candidate_harvest_shape"] = json!("rebased_head_merged");
+        source["metadata"]["source_provenance"]["cook_pr_head_resolution"] = json!({
+            "source": "fetched_remote_pr_head", "remote_head": published, "local_head": published,
+        });
+        options.source = source.to_string();
+        let mut provider = FakePromotionWorkspaceProvider {
+            workspace_path: Some(repo.into()),
+            ..Default::default()
+        };
+        provider.run_verify_command = true;
+        options.gates.verify = vec!["exit 1".into()];
+        options.gates.repro = options.gates.verify.clone();
+        let failed = promote_with_provider_and_checkpoint_in_observation_store(
+            options.clone(),
+            &mut provider,
+            &mut |_| Ok(()),
+            store,
+        )
+        .unwrap();
+        assert!(failed.status.gate_failed());
+        let checkpoint = serde_json::to_value(failed).unwrap();
+
+        // A regate should run the replacement command on the restored tree,
+        // not silently accept the old PR head or a previous gate verdict.
+        git(repo, &["reset", "--hard", &published]);
+        options.gates.verify = vec!["grep -qx uncommitted dirty && test ! -e old-pr-only".into()];
+        let regate = || {
+            super::super::resume_promoted_patch_replacement_gates_in_observation_store(
+                options.clone(),
+                repo,
+                &checkpoint,
+                store,
+                || Ok(()),
+            )
+        };
+
+        std::fs::write(repo.join("base"), "operator edit\n").unwrap();
+        assert_eq!(
+            regate().unwrap_err().details["kind"],
+            "candidate_tree_mismatch"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("base")).unwrap(),
+            "operator edit\n"
+        );
+        git(repo, &["reset", "--hard", &trunk]);
+        assert_eq!(
+            regate().unwrap_err().details["kind"],
+            "candidate_tree_mismatch"
+        );
+        assert_eq!(git_head(repo, "HEAD"), trunk);
+        git(repo, &["reset", "--hard", &published]);
+
+        let regated = regate().expect("regate the harvested rebase from the published PR head");
+        assert_eq!(regated.status, AgentTaskPromotionStatus::Applied);
+        assert_eq!(regated.candidate, Some(candidate.clone()));
+        assert_eq!(
+            regated.deterministic_gates[0].status,
+            crate::agent_task_gate::AgentTaskGateStatus::Succeeded
+        );
+        assert_eq!(git_head(repo, "HEAD"), published);
+        assert_eq!(
+            crate::agent_task_candidate_tree::workspace_tree(repo).unwrap(),
+            candidate.tree_sha
+        );
+    });
+}
+
 /// Gate feedback onto a destination that never received the previous
 /// candidate (clean at base) lays the new full candidate over the base.
 #[test]

@@ -106,7 +106,8 @@
               "enum": ["frozen-lockfile", "locked-or-refresh", "install"]
             },
             "command": { "type": "string" },
-            "fallback_command": { "type": "string" }
+            "fallback_command": { "type": "string" },
+            "berry_command": { "type": "string" }
           }
         },
         "commands": {
@@ -158,6 +159,7 @@
             }
           }
         },
+        "after_restore_script": { "type": "string", "description": "Yarn Berry package script to rerun in the destination after an online output-cache restore." },
         "package_identity": { "$ref": "#/$defs/package_identity" },
         "outputs": {
           "type": "array",
@@ -172,6 +174,7 @@
       "required": ["command"],
       "properties": {
         "command": { "type": "string" },
+        "berry_command": { "type": "string", "description": "Command for Yarn 2+ projects." },
         "success_exit_codes": {
           "type": "array",
           "items": { "type": "integer", "minimum": 0 }

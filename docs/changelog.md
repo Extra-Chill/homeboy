@@ -4,6 +4,175 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.524.2] - 2026-12-04
+
+### Fixed
+- name the holder of every timed-out bounded lock
+- expose stalled Cook continuations and skip already-published candidates
+
+## [0.524.1] - 2026-12-04
+
+### Fixed
+- read the Cook cancellation fence without the store lock
+- keep control-plane effect terminal rows bounded
+- persist gate heartbeats once a minute instead of every tick
+
+## [0.524.0] - 2026-12-04
+
+### Added
+- add require-pass baseline policy so a red base never excuses a gate
+
+### Fixed
+- reuse hydrated dependencies across Cook attempts
+
+## [0.523.1] - 2026-12-04
+
+### Fixed
+- regate the harvested candidate after a PR rebase
+- announce cleanup runs only when they do not pass
+- name gate-failed outcome in the status headline
+- keep each child's observed state when the deadline passes
+- cancel attached execs on interrupt only from the runner exec CLI
+- bound each transport attempt below the outbox in-flight lease
+
+## [0.523.0] - 2026-12-04
+
+### Changed
+- rename batch-land to ship
+
+## [0.522.0] - 2026-12-03
+
+### Changed
+- consolidate Homeboy commands under their owners
+
+## [0.521.2] - 2026-12-03
+
+### Fixed
+- admit over an orphaned task worktree, reclaiming or preserving it
+- follow the owned Cook attempt without masking recovery
+- classify Cook feedback retries as operator rework
+
+## [0.521.1] - 2026-12-03
+
+### Fixed
+- validate Lab gate environment at admission and stop on runner validation errors
+
+## [0.521.0] - 2026-12-03
+
+### Changed
+- make fuzz an extension-declared workload
+
+## [0.520.3] - 2026-12-03
+
+### Changed
+- Release the Cook driver before joining its base-gate observation
+
+### Fixed
+- report bytes reclaimed by resource lifecycle deletions
+
+## [0.520.2] - 2026-12-03
+
+### Fixed
+- ship sealed gate extension packages without snapshot excludes
+- let recover replace a recovery step whose job already finished
+
+## [0.520.1] - 2026-12-03
+
+### Fixed
+- scope test dependency hydration to the selected package
+- reclaim orphaned Cook baselines in unattended retention
+- acknowledge a workflow Cook step refused before its Cook record existed
+
+## [0.520.0] - 2026-12-03
+
+### Added
+- split dependency hydration into cache-wait and install phases
+
+### Fixed
+- start auto-launched daemons under the user manager even without XDG_RUNTIME_DIR
+
+## [0.519.18] - 2026-12-03
+
+### Fixed
+- record how a killed step child ended instead of 'exit status unknown'
+- reject gate-environment feature skew at admission and converge lagging runners
+- name the orphaned task worktree path in the admission error
+
+## [0.519.17] - 2026-12-03
+
+### Changed
+- consolidate bounded I/O and shared helpers
+
+## [0.519.16] - 2026-12-03
+
+### Changed
+- consolidate Git common-dir, repo paths, and SHA display
+
+### Fixed
+- project --extension extensions into isolated Cook gates
+
+## [0.519.15] - 2026-12-03
+
+### Fixed
+- reject a blank prompt from any source before dispatch
+- name the failed gate's reason per attempt and the generated-path contract on dirty trees
+- surface dependency setup failures and keep artifact downloads out of cwd
+- queue Cook feedback without waiting for recovery
+- explain why Cook regating is refused
+- migrate legacy Cook continuation schedulers
+
+## [0.519.14] - 2026-12-03
+
+### Changed
+- remove redundant forwarding functions
+
+## [0.519.13] - 2026-12-03
+
+### Fixed
+- unify PID liveness checks
+
+## [0.519.12] - 2026-12-03
+
+### Changed
+- unify owner liveness and remove locked write twins
+
+### Fixed
+- treat runner capacity_reached as retryable admission, not invalid input
+
+## [0.519.11] - 2026-12-03
+
+### Changed
+- consolidate lifecycle record annotations
+
+## [0.519.10] - 2026-12-03
+
+### Fixed
+- run extension setup after toolchain provisioning
+
+## [0.519.9] - 2026-12-03
+
+### Fixed
+- bound automatic-retention workflow output
+
+## [0.519.8] - 2026-12-03
+
+### Changed
+- store slice 3 daemon custody in typed run owners
+
+## [0.519.7] - 2026-12-03
+
+### Fixed
+- share package cache keys across exact-ref source modes
+- stabilize manual preflight, Lab prune, and baseline tests
+
+## [0.519.6] - 2026-12-03
+
+### Fixed
+- a cancel during promotion ends it without re-gating or publishing
+- resume automatic repo-artifact retention across passes
+- use the core Git API in the pre-apply Cook recovery test
+- gate recovered Cook candidates before requiring a title
+
 ## [0.519.5] - 2026-12-02
 
 ### Fixed

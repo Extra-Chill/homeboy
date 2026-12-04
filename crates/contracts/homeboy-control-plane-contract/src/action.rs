@@ -96,7 +96,7 @@ pub fn action_effect_id(
         return EffectId(legacy);
     }
 
-    let mut digest = homeboy_engine_primitives::content_hash::sha256_hasher();
+    let mut digest = homeboy_engine_primitives::content_hash::Sha256::default();
     for component in [provenance, target_id, action, idempotency_key] {
         digest.update((component.len() as u64).to_be_bytes());
         digest.update(component.as_bytes());

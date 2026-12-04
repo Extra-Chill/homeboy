@@ -9,7 +9,9 @@ use super::super::types::{ComponentDeployResult, DeployConfig};
 use super::super::version_overrides::{
     find_deploy_override, is_self_deploy, prefer_installed_binary,
 };
-use super::{bound_captured_read, ARTIFACT_VERSION_READ_LIMIT_BYTES};
+use homeboy_engine_primitives::bounded_io::{read_bounded, CaptureMode};
+
+use super::ARTIFACT_VERSION_READ_LIMIT_BYTES;
 
 fn failed_preflight_file_artifact_result(
     component: &Component,
@@ -387,15 +389,19 @@ pub(super) fn validate_predeploy_artifact_version(
                 error
             )
         })?;
-        let (content, capture) = bound_captured_read(&mut entry, ARTIFACT_VERSION_READ_LIMIT_BYTES)
-            .map_err(|error| {
-                format!(
-                    "Failed to read version target '{}' from artifact '{}': {}",
-                    entry_name,
-                    artifact_path.display(),
-                    error
-                )
-            })?;
+        let capture = read_bounded(
+            &mut entry,
+            ARTIFACT_VERSION_READ_LIMIT_BYTES,
+            CaptureMode::Tail,
+        )
+        .map_err(|error| {
+            format!(
+                "Failed to read version target '{}' from artifact '{}': {}",
+                entry_name,
+                artifact_path.display(),
+                error
+            )
+        })?;
         if capture.truncated {
             homeboy_core::log_status!(
                 "deploy",
@@ -403,12 +409,13 @@ pub(super) fn validate_predeploy_artifact_version(
                  inspecting the retained {} of {} bytes (trailing tail) for the version string.",
                 entry_name,
                 artifact_path.display(),
-                capture.limit_bytes,
-                capture.retained_bytes,
+                ARTIFACT_VERSION_READ_LIMIT_BYTES,
+                capture.bytes.len(),
                 capture.seen_bytes
             );
         }
 
+        let content = String::from_utf8_lossy(&capture.bytes);
         let observed = version::parse_version(&content, &pattern).ok_or_else(|| {
             format!(
                 "Artifact '{}' contains version target '{}' but Homeboy could not parse a version with the configured pattern. Refusing to deploy unverified content.",

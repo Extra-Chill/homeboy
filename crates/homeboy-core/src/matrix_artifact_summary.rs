@@ -7,9 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::artifact_ref::{ArtifactRef, EvidenceRef, ARTIFACT_REF_SCHEMA};
-use crate::observation::{
-    ArtifactRecord, FindingRecord, NewRunRecord, ObservationStore, RunStatus,
-};
+use crate::observation::{ArtifactRecord, FindingRecord, ObservationStore, RunStatus};
 
 pub const MATRIX_ARTIFACT_SUMMARY_SCHEMA: &str = "homeboy/matrix-artifact-summary/v1";
 pub const GENERIC_MATRIX_SUMMARY_SCHEMA: &str = "homeboy/matrix-summary/v1";
@@ -763,7 +761,7 @@ pub fn persist_settings_matrix_parent_run(
     let store = ObservationStore::open_initialized()?;
     let cwd = std::env::current_dir().ok();
     let run = store.start_run(
-        NewRunRecord::builder("bench.matrix")
+        crate::observation::NewRunRecordBuilder::new("bench.matrix")
             .component_id(component)
             .command(command)
             .optional_cwd_path(cwd.as_deref())

@@ -10,8 +10,6 @@
 //! With no provider registered (no agent-task subsystem present) the no-op
 //! recovers nothing.
 
-use serde_json::Value;
-
 use super::store::RecoveredTerminalJob;
 use super::types::DaemonLinkedDurableRunState;
 
@@ -73,15 +71,4 @@ pub(crate) fn linked_durable_run_state(run_id: &str) -> Option<DaemonLinkedDurab
 /// Read canonical controller cancellation without requiring an aggregate result.
 pub fn durable_run_is_cancelled(run_id: &str) -> bool {
     with_provider(|provider| provider.durable_run_is_cancelled(run_id))
-}
-
-/// Build a [`RecoveredTerminalJob`] from its parts. Used by the agent-task
-/// provider implementation to construct the core recovery type.
-pub fn recovered_terminal_job(
-    status: super::JobStatus,
-    terminal_result: Value,
-    run_id: String,
-    artifacts: Vec<super::JobArtifactMetadata>,
-) -> RecoveredTerminalJob {
-    RecoveredTerminalJob::new(status, terminal_result, run_id, artifacts)
 }

@@ -8,6 +8,7 @@ fn options(path: &Path) -> RunnerWorkspaceSyncOptions {
         changed_since_base: None,
         git_fetch_refs: Vec::new(),
         snapshot_includes: Vec::new(),
+        exact_snapshot: false,
         allow_dirty_lab_workspace: false,
         validation_dependency_ids: Some(Vec::new()),
         run_isolation_token: None,

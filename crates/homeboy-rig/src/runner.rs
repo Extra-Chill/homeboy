@@ -36,7 +36,7 @@ use super::state::{
 };
 use homeboy_core::engine::command::run_in_optional;
 use homeboy_core::error::{Error, Result};
-use homeboy_core::observation::{NewRunRecord, ObservationStore, RunStatus};
+use homeboy_core::observation::{ObservationStore, RunStatus};
 use homeboy_core::resource_lifecycle_index::{
     ResourceLifecycleIndex, ResourceLifecycleResourceStatus,
 };
@@ -1240,9 +1240,7 @@ fn create_repair_symlink(rig: &RigSpec, target_path: &Path, link_path: &Path) ->
 }
 
 #[cfg(unix)]
-fn create_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
-    std::os::unix::fs::symlink(target, link)
-}
+use std::os::unix::fs::symlink as create_symlink;
 
 #[cfg(not(unix))]
 fn create_symlink(_target: &Path, _link: &Path) -> std::io::Result<()> {
@@ -1526,7 +1524,7 @@ impl RigRunObserver {
         let cwd = std::env::current_dir().ok();
         let run = store
             .start_run(
-                NewRunRecord::builder("rig")
+                homeboy_core::observation::NewRunRecordBuilder::new("rig")
                     .command(format!("rig.{command}"))
                     .optional_cwd_path(cwd.as_deref())
                     .current_homeboy_version()

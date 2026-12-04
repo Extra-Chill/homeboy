@@ -1267,7 +1267,7 @@ mod tests {
             assert!(is_unsupervised_local_cook(&cli), "{placement}");
         }
 
-        let status = Cli::try_parse_from(["homeboy", "--placement", "local", "status"])
+        let status = Cli::try_parse_from(["homeboy", "--placement", "local", "project", "status"])
             .expect("parse status invocation");
         assert!(!is_unsupervised_local_cook(&status));
     }

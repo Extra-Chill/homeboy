@@ -64,6 +64,18 @@ pub(crate) fn prepare_cook_request(
     // gate requirement.
     validate_cook_request(args, provenance, PrTitlePolicy::for_component(component))?;
     apply_component_default_verify_gates(args, component)?;
+    // Queued Lab admission also prepares here, before it persists a replay.
+    let mut gates: homeboy::agents::agent_task_gate::VerifyGateOptions = args.gates.clone().into();
+    args.repro.apply_to(&mut gates);
+    // Preview and queued admission both prepare against the captured placement,
+    // before provisioning a destination or starting a provider attempt.
+    let cook_uses_lab =
+        homeboy::core::parsed_command_preflight::captured_result().is_some_and(|result| {
+            result.placement.selected == homeboy_lab_contract::EffectiveExecutionPlacement::Lab
+        });
+    gates.validate_gate_environment_placement(cook_uses_lab)?;
+    gates.select_extension_inputs()?;
+    args.gates.gate_extension_inputs = gates.gate_environment.extension_inputs;
     repository
 }
 
@@ -887,14 +899,6 @@ pub(crate) fn snapshot_cook_prompt(args: &mut AgentTaskCookArgs) -> homeboy::cor
     }
 
     let content = homeboy::agents::agent_task_prompts::read_prompt_input("-")?;
-    if content.is_empty() {
-        return Err(homeboy::core::Error::validation_invalid_argument(
-            "prompt",
-            "agent-task cook --prompt - received empty stdin",
-            None,
-            Some(vec!["Pipe a non-empty prompt, for example: homeboy agent-task cook --prompt - < task.md".to_string()]),
-        ));
-    }
     let size_bytes = content.len();
     let sha256 = format!(
         "sha256:{}",
@@ -983,14 +987,6 @@ pub(super) fn snapshot_cook_prompt_bounded(
         return Ok(());
     }
     let content = homeboy::agents::agent_task_prompts::read_prompt_input_bounded("-", timeout)?;
-    if content.is_empty() {
-        return Err(homeboy::core::Error::validation_invalid_argument(
-            "prompt",
-            "agent-task cook --prompt - received empty stdin",
-            None,
-            Some(vec!["Pipe a non-empty prompt, for example: homeboy agent-task cook --prompt - < task.md".to_string()]),
-        ));
-    }
     let size_bytes = content.len();
     let sha256 = format!(
         "sha256:{}",

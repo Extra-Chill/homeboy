@@ -145,6 +145,7 @@ fn changed_since_private_origin_without_controller_closure_falls_back_to_snapsho
             changed_since_base: changed_since.resolved_base,
             git_fetch_refs: Vec::new(),
             snapshot_includes: Vec::new(),
+            exact_snapshot: false,
             allow_dirty_lab_workspace: false,
             validation_dependency_ids: None,
             run_isolation_token: None,
@@ -310,6 +311,7 @@ fn changed_since_promisor_base_without_controller_closure_falls_back_to_snapshot
                 changed_since_base: Some(base.clone()),
                 git_fetch_refs: Vec::new(),
                 snapshot_includes: Vec::new(),
+                exact_snapshot: false,
                 allow_dirty_lab_workspace: false,
                 validation_dependency_ids: None,
                 run_isolation_token: None,
@@ -486,6 +488,7 @@ fn git_materialization_keeps_homeboy_state_outside_checkout_and_refuses_dirty_st
                     changed_since_base: None,
                     git_fetch_refs: Vec::new(),
                     snapshot_includes: Vec::new(),
+                    exact_snapshot: false,
                     allow_dirty_lab_workspace: false,
                     validation_dependency_ids: None,
                     run_isolation_token: None,
@@ -554,6 +557,7 @@ fn controller_routed_git_sync_materializes_bundle_for_public_remote() {
                 changed_since_base: None,
                 git_fetch_refs: Vec::new(),
                 snapshot_includes: Vec::new(),
+                exact_snapshot: false,
                 allow_dirty_lab_workspace: false,
                 validation_dependency_ids: None,
                 run_isolation_token: None,
@@ -876,6 +880,7 @@ fn controller_routed_git_sync_rejects_shallow_source_checkout() {
                 changed_since_base: None,
                 git_fetch_refs: Vec::new(),
                 snapshot_includes: Vec::new(),
+                exact_snapshot: false,
                 allow_dirty_lab_workspace: false,
                 validation_dependency_ids: None,
                 run_isolation_token: None,
@@ -918,6 +923,7 @@ fn controller_routed_git_sync_rejects_shallow_source_checkout() {
                 changed_since_base: None,
                 git_fetch_refs: Vec::new(),
                 snapshot_includes: Vec::new(),
+                exact_snapshot: false,
                 allow_dirty_lab_workspace: false,
                 validation_dependency_ids: None,
                 run_isolation_token: None,
@@ -1020,6 +1026,7 @@ fn git_sync_of_detached_extension_source_preserves_source_revision() {
                 changed_since_base: None,
                 git_fetch_refs: Vec::new(),
                 snapshot_includes: Vec::new(),
+                exact_snapshot: false,
                 allow_dirty_lab_workspace: false,
                 validation_dependency_ids: None,
                 run_isolation_token: None,
@@ -1767,7 +1774,7 @@ fn promisor_configured_transport_seals_local_lab_bundle_without_runner_transport
         )
         .unwrap();
         let timing_run = timing_store
-            .start_run(homeboy_core::observation::NewRunRecord::builder("test").build())
+            .start_run(homeboy_core::observation::NewRunRecordBuilder::new("test").build())
             .unwrap();
         let _timing =
             homeboy_core::observation::phase_context::for_run(&timing_store, &timing_run.id);

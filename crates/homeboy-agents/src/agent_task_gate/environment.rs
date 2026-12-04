@@ -256,7 +256,6 @@ impl SelectedGateEnvironment {
         &self,
     ) -> homeboy_core::deps::DependencyHydrationEnvironment {
         homeboy_core::deps::DependencyHydrationEnvironment {
-            runner_workspace_root: None,
             isolate_download_cache: self.isolate_download_cache,
             clear: self.report.mode == AgentTaskGateEnvironmentMode::Replace,
             remove: self

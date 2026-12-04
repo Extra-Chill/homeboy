@@ -51,7 +51,7 @@ fn cancelling_either_runner_call_reaps_its_child_scope() {
                 .parse::<u32>()
                 .unwrap();
             assert!(
-                !homeboy_core::process::pid_is_running(pid),
+                !homeboy_engine_primitives::command::process_is_running(pid),
                 "runner child leaked on cancellation"
             );
             fs::remove_file(&accepted).unwrap();

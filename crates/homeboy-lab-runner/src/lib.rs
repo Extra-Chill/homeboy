@@ -467,7 +467,7 @@ pub use connection::{
 };
 pub(crate) use connection::{
     configured_runner_homeboy_build_identity, configured_runner_homeboy_handshake_evidence,
-    daemon_lab_handoff_capabilities, status_for_admission,
+    daemon_http_lab_handoff_capabilities, status_for_admission,
 };
 pub use connection::{
     install_runner_service, repoint_local_runner_service, runner_service_status,
@@ -484,6 +484,7 @@ mod upgrade_runners;
 pub use availability_provider::register as register_runner_availability_provider;
 pub use continuation_provider::register as register_runner_continuation_provider;
 pub use daemon_exec_driver::register as register_runner_daemon_exec_driver;
+pub use evidence::read_remote_artifact;
 pub use evidence::register_runner_evidence_provider;
 pub use evidence::runner_artifact_store_token;
 pub use evidence::runner_job_log_snapshot_for_session;
@@ -496,7 +497,8 @@ pub use evidence::{
 };
 pub(crate) use execution::exec_with_status_snapshot;
 pub use execution::{
-    daemon_api_get, daemon_api_post, ensure_runner_extension_parity, exec, exec_request,
+    cancel_attached_execs_on_interrupt, daemon_api_get, daemon_api_post,
+    ensure_runner_extension_parity, exec, exec_request,
     finish_scheduled_terminal_runner_exec_recovery, probe_extension_parity_from_show,
     promote_runner_exec_artifact_dirs_in_store, promote_runner_exec_artifacts_in_store,
     promote_runner_exec_summaries_in_store, promoted_output,
@@ -2353,7 +2355,7 @@ mod tests {
                 runtime_paths: None,
                 active_jobs: 0,
                 termination_evidence: None,
-                repair_plan: vec![crate::daemon_repair::action_step(
+                repair_plan: vec![homeboy_core::daemon::DaemonRepairStep::executable(
                     crate::daemon_repair::RUNNER_REFRESH_HOMEBOY,
                     crate::daemon_repair::refresh_homeboy_action_for_ref(
                         "homeboy-lab",

@@ -726,7 +726,12 @@ impl CookRegateInputs {
             &mut recorded,
             &recipe.promotion_transport["attempt_dispatch"],
         );
-        Ok(self.apply(recorded))
+        let mut gates = self.apply(recorded);
+        if self.gates.is_some() {
+            gates.select_extension_inputs()?;
+            gates.validate_extension_inputs()?;
+        }
+        Ok(gates)
     }
 
     /// The gates a regate executes: the recorded policy with these operator
@@ -1352,7 +1357,9 @@ pub fn recovers_as_run(id: &str) -> Result<bool> {
     };
     let terminal_admission = record.state().is_terminal()
         && agent_task_lifecycle::is_unmaterialized_cook_admission(&record);
-    Ok(!terminal_admission && cook_recovery_delegation(id).is_none())
+    Ok(!terminal_admission
+        && !capacity_stopped_cook(&record)
+        && cook_recovery_delegation(id).is_none())
 }
 
 pub fn plan_cook_recovery(id: &str) -> Result<CookRecoveryPlan> {
@@ -1378,6 +1385,19 @@ fn plan_cook_recovery_with_probe_policy(id: &str, live_probes: bool) -> Result<C
         if let Some(plan) = unmaterialized_cook_recovery_plan(&record) {
             return Ok(plan);
         }
+        if capacity_stopped_cook(&record)
+            && !super::recipe_exists(id)?
+            && super::load_recipe_for_attempt(id)?.is_none()
+        {
+            return Ok(CookRecoveryPlan {
+                cook_id: record.metadata["cook_id"].as_str().unwrap_or(id).to_string(),
+                run_id: record.run_id.clone(),
+                status: "pre_execution_failure".into(),
+                step: CookRecoveryStep::none(
+                    "Lab runner capacity stopped this Cook before provider dispatch. Its durable Cook recipe is missing, so recovery cannot re-admit it; rerun the original Cook command.",
+                ),
+            });
+        }
     }
     if let Ok(index) = store.read_cook_index(id) {
         if index.cancellation_fence.is_some()
@@ -1389,6 +1409,14 @@ fn plan_cook_recovery_with_probe_policy(id: &str, live_probes: bool) -> Result<C
         }
     }
     plan_cook_recovery_for_cook(id, live_probes)
+}
+
+fn capacity_stopped_cook(record: &agent_task_lifecycle::AgentTaskRunRecord) -> bool {
+    record.state() == homeboy_lifecycle_contract::RunExecutionState::Failed
+        && record.metadata["cook_id"].is_string()
+        && homeboy_core::substrate_wait::capacity_refusal(
+            &record.metadata["pre_execution_failure"]["details"],
+        )
 }
 
 /// A fenced mission still reaches a candidate it already produced: the
@@ -1533,6 +1561,13 @@ fn plan_cook_recovery_for_cook(id: &str, live_probes: bool) -> Result<CookRecove
             Err(error) if live_probes => return Err(error),
             Err(error) => CookRecoveryStep::none(error.message),
         }
+    } else if agent_task_lifecycle::cook_continuation_stall(&record).is_some() {
+        CookRecoveryStep::Continue { rearm: false }
+    } else if super::live_cook_continuation(&record).is_some() {
+        let id = homeboy_core::error::posix_quote_arg(&run_id);
+        CookRecoveryStep::none(format!(
+            "The current attempt has a live terminal continuation. Watch with `homeboy agent-task status {id} --watch` or stop it with `homeboy agent-task recover {id} --cancel-step`."
+        ))
     } else if let Some(pr) = publication.as_deref() {
         // A recorded publication is the Cook's delivery, whatever gate or
         // continuation status the attempt last recorded: re-running gates or
@@ -1558,6 +1593,18 @@ fn plan_cook_recovery_for_cook(id: &str, live_probes: bool) -> Result<CookRecove
         .unwrap_or_else(|| {
             CookRecoveryStep::none("The Cook recipe or its recovery context could not be read.")
         })
+    };
+    let step = match step {
+        CookRecoveryStep::None { reason }
+            if homeboy_core::substrate_wait::capacity_refusal(
+                &record.metadata["pre_execution_failure"]["details"],
+            ) =>
+        {
+            CookRecoveryStep::none(format!(
+                "Lab runner capacity stopped this Cook before provider dispatch. {reason}"
+            ))
+        }
+        step => step,
     };
     // A failed review-rework successor retries inside the same rework budget
     // and against the same open PR as the feedback that started it.
@@ -1606,12 +1653,13 @@ fn refuse_regate_over_live_gate(run_id: &str, cook_id: &str) -> Result<()> {
     let mut error = Error::validation_invalid_argument(
         "regate",
         format!(
-            "the candidate's gates are still running ({}); a regate would start a second gate run. Watch the live gate instead",
+            "the candidate's gates are still running on attempt `{run_id}` ({}); a regate would start a second gate run. Watch it with `{watch}` instead",
             gate.describe()
         ),
         Some(run_id.to_string()),
-        Some(vec![watch.clone()]),
+        None,
     );
+    error.details["next_command"] = Value::String(watch.clone());
     error.details["live_gate"] = serde_json::json!({
         "run_id": run_id,
         "owner": gate,
@@ -1620,11 +1668,88 @@ fn refuse_regate_over_live_gate(run_id: &str, cook_id: &str) -> Result<()> {
     Err(error)
 }
 
+fn regate_refusal(id: &str, reason: String, next: String) -> Error {
+    let mut error = Error::invalid_argument_for("regate", format!("{reason} Next: `{next}`."), id);
+    error.details["next_command"] = Value::String(next);
+    error
+}
+
+fn fenced_regate_refusal(id: &str, cook_id: &str, fence: &Value) -> Error {
+    let actor = fence["actor"].as_str().unwrap_or("controller");
+    let when = fence["cancelled_at"].as_str().unwrap_or("unknown time");
+    let reason = fence["reason"].as_str().unwrap_or("no reason recorded");
+    let cook = homeboy_core::error::posix_quote_arg(cook_id);
+    regate_refusal(
+        id,
+        format!("Cook `{cook_id}` is fenced by a cancellation from `{actor}` at {when} ({reason}). Inspect its status for any preserved candidates."),
+        format!("homeboy agent-task status {cook} --full"),
+    )
+}
+
+fn attempt_regate_refusal(
+    id: &str,
+    record: &agent_task_lifecycle::AgentTaskRunRecord,
+    state: &agent_task_lifecycle::CookRunState,
+    fence: Option<&Value>,
+    cook_id: &str,
+) -> Error {
+    if let Some(fence) = fence {
+        return fenced_regate_refusal(id, cook_id, fence);
+    }
+    let run_id = &record.run_id;
+    let phase = state.phase.as_str();
+    let run = homeboy_core::error::posix_quote_arg(run_id);
+    let owner = super::live_cook_continuation(record)
+        .and_then(|owner| owner.owner_pid())
+        .or_else(|| record.owner_pid().filter(|_| state.live_owner))
+        .or_else(|| record.current_execution_step_process().map(|step| step.pid))
+        .map(|pid| format!("owner pid {pid}"))
+        .or_else(|| {
+            record
+                .runner_id()
+                .map(|runner| format!("runner `{runner}`"))
+        })
+        .unwrap_or_else(|| "no owner recorded".to_string());
+    regate_refusal(
+        id,
+        format!("Cook attempt `{run_id}` is in flight (phase `{phase}`, {owner})."),
+        format!("homeboy agent-task status {run} --watch"),
+    )
+}
+
+fn reconcile_regate_refusal(
+    store: &agent_task_lifecycle::AgentTaskLifecycleStore,
+    id: &str,
+    run_id: &str,
+) -> Error {
+    let run = homeboy_core::error::posix_quote_arg(run_id);
+    let next = format!("homeboy agent-task reconcile {run} --apply");
+    if let Some(claim) = store
+        .operation_claim(run_id, &format!("promote:{run_id}"))
+        .ok()
+        .flatten()
+        .filter(|claim| claim.is_held())
+    {
+        let owner = claim.lease_owner.as_deref().unwrap_or("unknown");
+        let deadline = claim.lease_deadline.as_deref().unwrap_or("unknown");
+        return regate_refusal(
+            id,
+            format!("Cook attempt `{run_id}` has a held promotion claim (holder `{owner}`, lease expires at {deadline}). Wait for the holder to finish; if it does not, reconcile once the lease expires."),
+            next,
+        );
+    }
+    regate_refusal(
+        id,
+        format!("Cook attempt `{run_id}` has reconciliation pending; reconcile before re-running its gates."),
+        next,
+    )
+}
+
 /// The one admission decision for review feedback on a published Cook.
 ///
-/// `agent-task cook-feedback` asks it before recording feedback, and
-/// `agent-task cook --task-url <PR>` asks it before routing an owned PR to
-/// that command, so the two never disagree about whether feedback can land.
+/// `cook --task-url <PR>` uses the live decision before routing an owned PR.
+/// `cook-feedback` uses only the recorded checks at submission; its worker
+/// performs the live checks when recovery can proceed.
 /// `Ok` means the owning Cook can take a review rework (or has no
 /// publication, so ordinary recovery decides); an error is the refusal.
 pub fn published_feedback_admission(id: &str) -> Result<()> {
@@ -1751,7 +1876,7 @@ pub fn published_feedback_candidate(id: &str) -> Result<Option<String>> {
 
 /// `Ok(None)`: no publication. `Ok(Some(pr))`: a review rework of `pr` is
 /// admissible. With `live_probes`, the PR must also still be open on GitHub.
-fn published_feedback_decision(
+pub(super) fn published_feedback_decision(
     store: &agent_task_lifecycle::AgentTaskLifecycleStore,
     recipe: &super::cook_recipe::AgentTaskCookRecipe,
     live_probes: bool,
@@ -1805,6 +1930,8 @@ fn published_feedback_decision(
     }
     if live_probes {
         check_published_pr_open(&pr)?;
+    } else {
+        published_feedback_pr_url(&pr)?;
     }
     Ok(Some(pr))
 }
@@ -2244,28 +2371,32 @@ fn plan_recovery_step(
     if regate {
         refuse_regate_over_live_gate(&plan.run_id, &plan.cook_id)?;
         let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
-        let index_fenced = store
+        let fence = store
             .read_cook_index(&plan.cook_id)
-            .is_ok_and(|index| index.cancellation_fence.is_some());
+            .ok()
+            .and_then(|index| index.cancellation_fence);
+        let index_fenced = fence.is_some();
         // Regate is admitted exactly when the run state's legal actions name
         // it, the same projection `status` reads (#17976). A cancelled mission
         // whose latest attempt settled unowned defers to the candidate's own
         // fenced verdict below: cancellation preserves earlier candidates.
-        let regate_legal = match agent_task_lifecycle::exact_record(&plan.run_id) {
-            Ok(record) => {
-                let state = agent_task_lifecycle::CookRunState::of(&record)
-                    .with_cook_index_fence(index_fenced);
-                state.allows_regate() || (index_fenced && state.terminal && !state.live_owner)
+        if let Ok(record) = agent_task_lifecycle::exact_record(&plan.run_id) {
+            let state =
+                agent_task_lifecycle::CookRunState::of(&record).with_cook_index_fence(index_fenced);
+            if !(state.allows_regate() || (index_fenced && state.terminal && !state.live_owner)) {
+                return Err(attempt_regate_refusal(
+                    id,
+                    &record,
+                    &state,
+                    fence.as_ref(),
+                    &plan.cook_id,
+                ));
             }
-            Err(_) => !index_fenced,
-        };
-        if !regate_legal || plan.step == CookRecoveryStep::Reconcile {
-            return Err(Error::validation_invalid_argument(
-                "regate",
-                "Cook is fenced, in flight, or has a held claim",
-                Some(id.into()),
-                None,
-            ));
+        } else if let Some(fence) = &fence {
+            return Err(fenced_regate_refusal(id, &plan.cook_id, fence));
+        }
+        if plan.step == CookRecoveryStep::Reconcile {
+            return Err(reconcile_regate_refusal(&store, id, &plan.run_id));
         }
         if !overrides.is_empty() || corrected_gates.is_some() || !publish.is_empty() {
             return Err(Error::validation_invalid_argument(
@@ -2282,6 +2413,9 @@ fn plan_recovery_step(
         } else {
             // A Cook whose admission never materialized has no recipe: no
             // provider ran, so there is no candidate to re-gate.
+            if let Some(fence) = &fence {
+                return Err(fenced_regate_refusal(id, &plan.cook_id, fence));
+            }
             let next = match &plan.step {
                 CookRecoveryStep::None { reason } => reason.clone(),
                 _ => format!(
@@ -2316,6 +2450,9 @@ fn plan_recovery_step(
                 }
             })
             .ok_or_else(|| {
+                if let Some(fence) = &fence {
+                    return fenced_regate_refusal(id, &plan.cook_id, fence);
+                }
                 Error::validation_invalid_argument(
                     "regate",
                     "no candidate-bearing attempt",
@@ -2329,27 +2466,25 @@ fn plan_recovery_step(
         let candidate_state =
             agent_task_lifecycle::CookRunState::of(&record).with_cook_index_fence(index_fenced);
         if !candidate_state.allows_regate() {
-            return Err(Error::validation_invalid_argument(
-                "regate",
-                "candidate is retired, in flight, or fenced",
-                Some(plan.run_id),
-                None,
+            return Err(attempt_regate_refusal(
+                id,
+                &record,
+                &candidate_state,
+                fence.as_ref(),
+                &plan.cook_id,
             ));
         }
         plan.status = candidate_state.status.to_string();
         plan.step = CookRecoveryStep::Regate;
     }
     // A live owner that stopped making progress, or outlived the
-    // continuation deadline, no longer owns the Cook: fence it and resume
-    // from the gated candidate through the abandoned-claim recovery (#19676).
+    // continuation deadline, no longer owns the Cook: fence it before
+    // re-planning so recovery can never race its gates.
     if !preflight
+        && plan.step == (CookRecoveryStep::Continue { rearm: false })
         && agent_task_lifecycle::exact_record(&plan.run_id)
             .ok()
-            .is_some_and(|record| {
-                agent_task_lifecycle::CookRunState::of(&record).phase
-                    == agent_task_lifecycle::CookRunPhase::Continuing
-                    && agent_task_lifecycle::cook_continuation_stall(&record).is_some()
-            })
+            .is_some_and(|record| agent_task_lifecycle::cook_continuation_stall(&record).is_some())
         && agent_task_lifecycle::fence_stalled_cook_continuation_in_store(
             &agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?,
             &plan.run_id,
@@ -2360,41 +2495,50 @@ fn plan_recovery_step(
     }
     // Ownership wins over every operator override.
     // Report the durable claim and progress without touching admission or gates.
-    let live_record = agent_task_lifecycle::exact_record(&plan.run_id)
-        .ok()
-        .filter(|record| {
-            agent_task_lifecycle::CookRunState::of(record).phase
-                == agent_task_lifecycle::CookRunPhase::Continuing
-        });
-    if let Some((record, owner)) = live_record
-        .as_ref()
-        .and_then(|record| super::live_cook_continuation(record).map(|owner| (record, owner)))
-    {
-        return Ok(ControlFlow::Break((
-            CookRecoveryReport {
-                schema: COOK_RECOVERY_SCHEMA,
-                cook_id: plan.cook_id.clone(),
-                run_id: plan.run_id,
-                status: "in_flight".into(),
-                step: CookRecoveryStep::none(format!(
-                    "Continuation owner pid {} is in flight; homeboy agent-task status {} --watch",
-                    owner.owner_pid().unwrap_or_default(),
-                    plan.cook_id
-                )),
-                preflight,
-                overrides: None,
-                regate: None,
-                gate_placement: None,
-                admission: None,
-                result: Some(serde_json::json!({
-                    "continuation": owner,
-                    "progress": record.metadata.get("cook_progress"),
-                    "next_action": format!("homeboy agent-task status {} --watch", plan.cook_id),
-                })),
-                failure: None,
-            },
-            0,
-        )));
+    let live_record = agent_task_lifecycle::exact_record(&plan.run_id).ok();
+    if let Some(record) = live_record.as_ref() {
+        let stall = agent_task_lifecycle::cook_continuation_stall(record).filter(|_| preflight);
+        let owner = super::live_cook_continuation(record);
+        if stall.is_some() || owner.is_some() {
+            let status = if stall.is_some() {
+                "stalled"
+            } else {
+                "in_flight"
+            };
+            let next_action = format!("homeboy agent-task status {} --watch", plan.cook_id);
+            let step = if stall.is_some() {
+                plan.step
+            } else {
+                let pid = owner
+                    .and_then(|owner| owner.owner_pid())
+                    .unwrap_or_default();
+                CookRecoveryStep::none(format!(
+                    "Continuation owner pid {pid} is in flight; {next_action}"
+                ))
+            };
+            return Ok(ControlFlow::Break((
+                CookRecoveryReport {
+                    schema: COOK_RECOVERY_SCHEMA,
+                    cook_id: plan.cook_id.clone(),
+                    run_id: plan.run_id,
+                    status: status.into(),
+                    step,
+                    preflight,
+                    overrides: None,
+                    regate: None,
+                    gate_placement: None,
+                    admission: None,
+                    result: Some(serde_json::json!({
+                        "continuation": owner,
+                        "progress": agent_task_lifecycle::cook_live_phase(record),
+                        "next_action": stall.as_ref().map_or(next_action.as_str(), |stall| stall.next_action.as_str()),
+                        "stall": stall,
+                    })),
+                    failure: None,
+                },
+                0,
+            )));
+        }
     }
     let continuation_title = validate_step_inputs(&mut plan, &overrides, &publish)?;
     if !overrides.is_empty() {
@@ -2949,7 +3093,7 @@ fn reproduced_blocker(
         return None;
     }
     let mut attempts = ledger.attempts;
-    if !attempts.iter().any(|attempt| *attempt == record.run_id) {
+    if !attempts.contains(&record.run_id) {
         attempts.push(record.run_id.clone());
     }
     Some(CookRecoveryNoProgress {
@@ -4228,6 +4372,40 @@ mod tests {
             serde_json::json!({"run_id": id, "failure": {"message": ack.message}})
         };
         (ensure_recover_failure_contract(report, code, id), code)
+    }
+
+    #[test]
+    fn recover_capacity_stopped_cook_explains_missing_recipe() {
+        homeboy_core::test_support::with_isolated_home(|_| {
+            let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment().unwrap();
+            let run_id = "capacity-stopped-attempt";
+            let plan = crate::agent_task_schedule::AgentTaskPlan::new(run_id, Vec::new());
+            agent_task_lifecycle::submit_plan(&plan, Some(run_id)).unwrap();
+            store.record_pre_execution_failure(run_id, &plan, "transport_dispatcher_prepare", &Error::new(
+                homeboy_core::ErrorCode::ValidationInvalidArgument,
+                "Lab runner at capacity (capacity_reached)",
+                serde_json::json!({"runner_availability": {"reasons": ["capacity_reached"]}}),
+            )).unwrap();
+            store
+                .mutate_record(run_id, |record| {
+                    record.metadata["cook_id"] = serde_json::json!("capacity-stopped-cook");
+                    // Simulate a failure written by the old controller.
+                    record.metadata["pre_execution_failure"]["retryable"] =
+                        serde_json::json!(false);
+                    record.metadata["pre_execution_failure"]["failure_classification"] =
+                        serde_json::json!("invalid_input");
+                    true
+                })
+                .unwrap();
+            let (report, code) = control_plane_recover(run_id);
+            assert_ne!(code, 0, "{report:#}");
+            assert_recover_contract(run_id, &report, code);
+            let message = report["failure"]["message"].as_str().unwrap();
+            assert!(
+                message.contains("capacity") && message.contains("recipe is missing"),
+                "{report:#}"
+            );
+        });
     }
 
     fn assert_recover_contract(context: &str, report: &Value, code: i32) {

@@ -776,7 +776,7 @@ fn update_command_for_options(
     install: bool,
 ) -> String {
     let mut command = format!(
-        "homeboy deps update {} --path {}",
+        "homeboy component deps update {} --path {}",
         shell_word(package),
         shell_word(downstream_path)
     );

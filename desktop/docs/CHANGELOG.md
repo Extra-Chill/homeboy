@@ -6,6 +6,16 @@ The desktop app currently shells out to the standalone Rust CLI (`homeboy`) for 
 
 For current behavior, prefer the code and other documentation (for example `docs/CLI.md`).
 
+## [0.16.0] - 2026-12-03
+
+### Changed
+- consolidate Homeboy commands under their owners
+
+## [0.15.0] - 2026-12-03
+
+### Changed
+- make fuzz an extension-declared workload
+
 ## [0.14.0] - 2026-11-30
 
 ### Added

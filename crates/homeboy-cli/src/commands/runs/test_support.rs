@@ -13,7 +13,7 @@ pub(super) fn sample_run(
     rig_id: &str,
     metadata: Value,
 ) -> NewRunRecord {
-    NewRunRecord::builder(kind)
+    homeboy::core::observation::NewRunRecordBuilder::new(kind)
         .component_id(component_id)
         .command(format!("homeboy {kind} {component_id}"))
         .cwd_path(std::path::Path::new("/tmp/homeboy-fixture"))

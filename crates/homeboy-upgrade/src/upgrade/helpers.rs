@@ -4,6 +4,7 @@ use homeboy_core::extension::catalog::{discover_extensions, DiscoveredExtension}
 use homeboy_core::extension::lifecycle;
 use homeboy_core::extension::lifecycle::is_git_url;
 use homeboy_core::{build_identity, git};
+use homeboy_engine_primitives::text::short_sha;
 use semver::Version;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -271,6 +272,20 @@ fn complete_without_controller_replacement(
             })?
         }
     };
+    // Advisory only: never rotate an unselected runner or hold controller
+    // admission while observing runner versions.
+    let runner_advisory = if skip_runners && !initial_completion.superseded {
+        super::validation::current_controller_runner_skew(&previous_version)
+            .map(|(_, advisory)| advisory)
+            .unwrap_or_else(|error| {
+                Some(format!(
+                    "could not check configured runner versions: {}",
+                    error.message
+                ))
+            })
+    } else {
+        None
+    };
     let final_selection_guard =
         acquire_controller_selection_guard(operation, "controller upgrade result")?;
     completion = reconcile_controller_identity(
@@ -339,6 +354,8 @@ fn complete_without_controller_replacement(
         extensions: Some(extensions_status.clone()),
         runners: Some(if completion.superseded {
             superseded_runner_status()
+        } else if let Some(advisory) = runner_advisory.as_deref() {
+            component_status("skipped", advisory)
         } else {
             runner_component_status(
                 runner_disposition,
@@ -359,9 +376,10 @@ fn complete_without_controller_replacement(
                         "PARTIAL: controller is already current, but configured runners did not converge"
                         .to_string()
                     }
-                    RunnerConvergenceDisposition::Skipped => {
-                        "Already at latest version; runner convergence skipped".to_string()
-                    }
+                    RunnerConvergenceDisposition::Skipped => match runner_advisory {
+                        Some(advisory) => format!("Already at latest version; {advisory}"),
+                        None => "Already at latest version; runner convergence skipped".to_string(),
+                    },
                     RunnerConvergenceDisposition::Converged => {
                         "Already at latest version; configured runners converged".to_string()
                     }
@@ -2412,7 +2430,7 @@ fn acquire_controller_selection_guard(
         operation_name,
         "active controller",
         homeboy_core::runtime_promotion::RuntimePromotionOwnerStatus {
-            status_command: format!("homeboy upgrade status {operation_id}"),
+            status_command: format!("homeboy self status {operation_id}"),
             operation_id,
         },
         CONTROLLER_UPGRADE_PROMOTION_WAIT_TIMEOUT,
@@ -2435,7 +2453,7 @@ fn acquire_controller_selection_guard_fast(
         operation_name,
         "active controller",
         homeboy_core::runtime_promotion::RuntimePromotionOwnerStatus {
-            status_command: format!("homeboy upgrade status {operation_id}"),
+            status_command: format!("homeboy self status {operation_id}"),
             operation_id,
         },
     )?;
@@ -2487,7 +2505,7 @@ fn acquire_controller_upgrade_lease(
     operation_name: &str,
 ) -> Result<homeboy_core::runtime_promotion::RuntimePromotionLease> {
     let lease = if let Some(operation_id) = operation.id().map(str::to_string) {
-        let status_command = format!("homeboy upgrade status {operation_id}");
+        let status_command = format!("homeboy self status {operation_id}");
         homeboy_core::runtime_promotion::acquire_waiting_for_target_with_status(
             operation_name,
             "active controller",
@@ -3099,7 +3117,7 @@ fn synthetic_snapshot_provenance(source_path: &Path) -> Option<(String, bool)> {
         "false" => false,
         _ => return None,
     };
-    Some((source_head[..12].to_string(), dirty))
+    Some((short_sha(source_head).to_owned(), dirty))
 }
 
 // Match homeboy-product-identity's build-time snapshot provenance contract.
@@ -3115,9 +3133,74 @@ mod runner_source_upgrade_tests {
     use super::*;
     use tempfile::tempdir;
 
+    #[cfg(unix)]
     #[test]
-    fn controller_upgrade_fetches_catalog_once() {
-        homeboy_core::test_support::with_isolated_home(|_| {
+    fn current_controller_upgrade_reports_runner_skew() {
+        use super::super::runner_upgrade_provider::replace_test_runner_upgrade_provider;
+        use super::super::{RunnerCheckEntry, RunnerUpgradeProvider};
+
+        struct ConfiguredRunners;
+        impl RunnerUpgradeProvider for ConfiguredRunners {
+            fn configured_runner_ids(&self) -> Result<Vec<String>> {
+                Ok(vec!["lab-behind".into(), "lab-current".into()])
+            }
+
+            fn check_configured_runners(
+                &self,
+                targets: &[String],
+                target: &str,
+            ) -> Result<Vec<RunnerCheckEntry>> {
+                assert_eq!(targets, ["lab-behind", "lab-current"]);
+                Ok(targets
+                    .iter()
+                    .zip(["0.519.6", target])
+                    .map(|(id, version)| RunnerCheckEntry {
+                        runner_id: id.clone(),
+                        homeboy_path: "homeboy".into(),
+                        target_version: target.into(),
+                        selected_binary_version: Some(version.into()),
+                        selected_binary_status: if version == target {
+                            "current"
+                        } else {
+                            "stale"
+                        }
+                        .into(),
+                        service_binaries: vec![],
+                        converged: version == target,
+                        error: None,
+                    })
+                    .collect())
+            }
+
+            fn preflight_configured_runners_for_upgrade(
+                &self,
+                _: &[String],
+                _: &str,
+            ) -> Result<Vec<RunnerUpgradeEntry>> {
+                panic!("the controller-only upgrade must not plan a runner mutation")
+            }
+
+            fn upgrade_configured_runners(
+                &self,
+                _: Option<&str>,
+                _: &[String],
+                _: &[ExtensionUpgradeEntry],
+                _: Option<&homeboy_core::runtime_promotion::RuntimePromotionLease>,
+            ) -> Result<(Vec<RunnerUpgradeEntry>, Vec<RunnerUpgradeEntry>)> {
+                panic!("runner mutation remains opt-in")
+            }
+        }
+
+        homeboy_core::test_support::with_isolated_home(|home| {
+            let tools = home.path().join("tools");
+            std::fs::create_dir_all(&tools).unwrap();
+            homeboy_test_support::write_executable(
+                &tools.join("homeboy"),
+                &format!("#!/bin/sh\necho '{}'\n", build_identity::current().display),
+                0o755,
+            )
+            .unwrap();
+            let _path = homeboy_core::test_support::EnvVarGuard::set("PATH", tools.as_os_str());
             let body = serde_json::json!([{
                 "tag_name": format!("v{}", current_version()),
                 "assets": [
@@ -3134,6 +3217,8 @@ mod runner_source_upgrade_tests {
                 // Exercise the detected binary path too: the old verdict code
                 // re-detected the method before fetching the catalog again.
                 TEST_INSTALL_METHOD.set(Some(InstallMethod::Binary));
+                let previous =
+                    replace_test_runner_upgrade_provider(Some(Box::new(ConfiguredRunners)));
                 let result = run_upgrade_with_operation(
                     false,
                     Some(InstallMethod::Binary),
@@ -3144,6 +3229,7 @@ mod runner_source_upgrade_tests {
                     None,
                     None,
                 );
+                replace_test_runner_upgrade_provider(previous);
                 TEST_INSTALL_METHOD.set(None);
                 let result = result.expect("same-version controller upgrade succeeds");
                 assert_eq!(result.previous_version, current_version());
@@ -3152,6 +3238,17 @@ mod runner_source_upgrade_tests {
                     Some(RunnerConvergenceDisposition::Skipped)
                 );
                 assert!(result.runners_updated.is_empty() && result.runners_skipped.is_empty());
+                assert!(
+                    result
+                        .message
+                        .contains("runner lab-behind (0.519.6) is behind controller"),
+                    "{}",
+                    result.message
+                );
+                assert!(result
+                    .message
+                    .contains("homeboy upgrade --runner-only --upgrade-runner lab-behind"));
+                assert!(!result.message.contains("lab-current"));
             });
             assert_eq!(count, 1, "selection and verdict must share one catalog");
         });
@@ -3300,7 +3397,7 @@ mod runner_source_upgrade_tests {
                     "active controller",
                     homeboy_core::runtime_promotion::RuntimePromotionOwnerStatus {
                         operation_id: operation_id.clone(),
-                        status_command: format!("homeboy upgrade status {operation_id}"),
+                        status_command: format!("homeboy self status {operation_id}"),
                     },
                 )
                 .expect("protect final identity");
@@ -3320,7 +3417,7 @@ mod runner_source_upgrade_tests {
                         "active controller",
                         homeboy_core::runtime_promotion::RuntimePromotionOwnerStatus {
                             operation_id: "contender".to_string(),
-                            status_command: "homeboy upgrade status contender".to_string(),
+                            status_command: "homeboy self status contender".to_string(),
                         },
                         std::time::Duration::from_secs(2),
                         |event| {
@@ -3382,7 +3479,7 @@ mod runner_source_upgrade_tests {
                         "active controller",
                         homeboy_core::runtime_promotion::RuntimePromotionOwnerStatus {
                             operation_id: "restart-contender".to_string(),
-                            status_command: "homeboy upgrade status restart-contender".to_string(),
+                            status_command: "homeboy self status restart-contender".to_string(),
                         },
                         std::time::Duration::from_secs(2),
                         |event| {
@@ -3452,7 +3549,7 @@ mod runner_source_upgrade_tests {
                     "active controller",
                     homeboy_core::runtime_promotion::RuntimePromotionOwnerStatus {
                         operation_id: "selection-owner".to_string(),
-                        status_command: "homeboy upgrade status selection-owner".to_string(),
+                        status_command: "homeboy self status selection-owner".to_string(),
                     },
                 )
                 .expect("acquire blocking selection");
@@ -3491,7 +3588,7 @@ mod runner_source_upgrade_tests {
                     "active controller",
                     homeboy_core::runtime_promotion::RuntimePromotionOwnerStatus {
                         operation_id: operation_id.clone(),
-                        status_command: format!("homeboy upgrade status {operation_id}"),
+                        status_command: format!("homeboy self status {operation_id}"),
                     },
                 )
                 .expect("protect final identity");
@@ -3524,7 +3621,7 @@ mod runner_source_upgrade_tests {
                     "active controller",
                     homeboy_core::runtime_promotion::RuntimePromotionOwnerStatus {
                         operation_id: operation_id.clone(),
-                        status_command: format!("homeboy upgrade status {operation_id}"),
+                        status_command: format!("homeboy self status {operation_id}"),
                     },
                 )
                 .expect("protect final identity");

@@ -1,3 +1,4 @@
+use homeboy_engine_primitives::bounded_io::{read_bounded, CaptureMode};
 use serde::Serialize;
 use std::fs;
 use std::io::Read;
@@ -191,6 +192,31 @@ pub fn stored_prompt_ref_id(spec: &str) -> Option<&str> {
 }
 
 pub fn read_prompt_input(spec: &str) -> Result<String> {
+    non_empty_prompt(spec, read_prompt_source(spec)?)
+}
+
+/// A prompt that resolves to nothing is a broken input (a failed heredoc or
+/// `sed` leaves an empty file), never a task to dispatch.
+fn non_empty_prompt(spec: &str, content: String) -> Result<String> {
+    if !content.trim().is_empty() {
+        return Ok(content);
+    }
+    let source = match spec.trim() {
+        "-" => "stdin".to_string(),
+        spec if spec.starts_with('@') => format!("`{spec}`"),
+        _ => "the literal --prompt value".to_string(),
+    };
+    Err(Error::validation_invalid_argument(
+        "prompt",
+        format!("prompt input from {source} is empty"),
+        Some(spec.to_string()),
+        Some(vec![
+            "Write the prompt before dispatching, for example: homeboy agent-task cook --prompt - < task.md".to_string(),
+        ]),
+    ))
+}
+
+fn read_prompt_source(spec: &str) -> Result<String> {
     if spec.trim() == "-" {
         let mut buf = String::new();
         std::io::stdin().read_to_string(&mut buf).map_err(|error| {
@@ -223,8 +249,12 @@ pub fn read_prompt_input(spec: &str) -> Result<String> {
 /// a cloned path or stdin handle, so returning at the deadline cannot mutate
 /// controller state even if an underlying filesystem or pipe remains blocked.
 pub fn read_prompt_input_bounded(spec: &str, timeout: Duration) -> Result<String> {
+    non_empty_prompt(spec, read_prompt_source_bounded(spec, timeout)?)
+}
+
+fn read_prompt_source_bounded(spec: &str, timeout: Duration) -> Result<String> {
     if spec.trim() == "-" {
-        return read_bounded("stdin", timeout, || read_limited(std::io::stdin()));
+        return read_before_deadline("stdin", timeout, || read_limited(std::io::stdin()));
     }
     if let Some(prompt) = resolve_stored_prompt_ref(spec)? {
         return Ok(prompt);
@@ -255,7 +285,7 @@ pub fn read_prompt_input_bounded(spec: &str, timeout: Duration) -> Result<String
         return Err(prompt_size_error(&path.display().to_string()));
     }
     let label = path.display().to_string();
-    read_bounded(&label, timeout, move || {
+    read_before_deadline(&label, timeout, move || {
         let file = fs::File::open(&path).map_err(|error| {
             Error::internal_io(error.to_string(), Some(path.display().to_string()))
         })?;
@@ -263,19 +293,15 @@ pub fn read_prompt_input_bounded(spec: &str, timeout: Duration) -> Result<String
     })
 }
 
-fn read_limited(mut reader: impl Read) -> Result<String> {
-    let mut bytes = Vec::new();
-    reader
-        .by_ref()
-        .take(MAX_PROMPT_INPUT_BYTES + 1)
-        .read_to_end(&mut bytes)
+fn read_limited(reader: impl Read) -> Result<String> {
+    let capture = read_bounded(reader, MAX_PROMPT_INPUT_BYTES as usize, CaptureMode::Prefix)
         .map_err(|error| {
             Error::internal_io(error.to_string(), Some("read prompt input".to_string()))
         })?;
-    if bytes.len() as u64 > MAX_PROMPT_INPUT_BYTES {
+    if capture.truncated {
         return Err(prompt_size_error("input"));
     }
-    String::from_utf8(bytes).map_err(|error| {
+    String::from_utf8(capture.bytes).map_err(|error| {
         Error::validation_invalid_argument(
             "prompt",
             format!("prompt input is not valid UTF-8: {error}"),
@@ -285,7 +311,7 @@ fn read_limited(mut reader: impl Read) -> Result<String> {
     })
 }
 
-fn read_bounded(
+fn read_before_deadline(
     label: &str,
     timeout: Duration,
     operation: impl FnOnce() -> Result<String> + Send + 'static,
@@ -369,9 +395,27 @@ mod tests {
         assert_eq!(error.details["max_bytes"], MAX_PROMPT_INPUT_BYTES);
     }
 
+    /// An empty prompt file (a failed heredoc or `sed`) or a blank literal is
+    /// rejected before dispatch, through both the Cook and preview readers.
+    #[test]
+    fn empty_prompt_inputs_are_rejected() {
+        let empty = tempfile::NamedTempFile::new().expect("empty prompt file");
+        fs::write(empty.path(), " \n\t\n").expect("write blank prompt");
+        let file = format!("@{}", empty.path().display());
+        for spec in [file.as_str(), "", "  \n"] {
+            for result in [
+                read_prompt_input(spec),
+                read_prompt_input_bounded(spec, Duration::from_secs(1)),
+            ] {
+                let error = result.expect_err("blank prompt is rejected");
+                assert!(error.message.contains("is empty"), "{spec:?}: {error:?}");
+            }
+        }
+    }
+
     #[test]
     fn bounded_reader_has_a_portable_open_stdin_timeout_contract() {
-        let error = read_bounded("stdin", Duration::from_millis(10), || {
+        let error = read_before_deadline("stdin", Duration::from_millis(10), || {
             std::thread::sleep(Duration::from_secs(1));
             Ok("late".to_string())
         })

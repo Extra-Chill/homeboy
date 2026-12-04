@@ -553,6 +553,11 @@ fn live_continuation_is_visible_and_recovery_leaves_its_claim_untouched() {
         let (cook, run) = (&options.identity.cook_id, &options.identity.initial_run_id);
         let recipes = CookRecipeStore::from_current_data_root().unwrap();
         recipes.enqueue_terminal_continuation(cook, run).unwrap();
+        let pending = crate::agent_task_service::plan_cook_recovery(cook).unwrap();
+        assert_eq!(
+            pending.step,
+            crate::agent_task_service::CookRecoveryStep::Publish
+        );
         let _claim = recipes.claim_continuation_for(cook, run).unwrap().unwrap();
         let store = test_lifecycle_store();
         let before = store.read_record(run).unwrap();
@@ -561,7 +566,7 @@ fn live_continuation_is_visible_and_recovery_leaves_its_claim_untouched() {
             status.state,
             homeboy_control_plane_contract::ControlPlaneState::Running
         );
-        assert_eq!(status.phase.as_deref(), Some("publishing"));
+        assert_eq!(status.phase.as_deref(), Some("continuing"));
         assert_eq!(status.owner.unwrap().id, std::process::id().to_string());
         let performer = PublishCandidate(std::sync::Mutex::new(CaptureBackend::default()));
         let (report, exit) =
@@ -1367,6 +1372,7 @@ fn cook_recovery_classifies_stalled_gate_setup_as_gate_environment_unavailable()
             download_cache: Default::default(),
             download_auth: Default::default(),
             install_attempts: 1,
+            output_cache: None,
             termination: DependencyHydrationTermination::NoProgress,
             status: DependencyHydrationStatus::Failed,
             exit_code: None,

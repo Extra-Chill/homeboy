@@ -433,7 +433,7 @@ fn health_response(job_store: &JobStore) -> HttpResponse {
         // The cached lease is no longer proven live. Preserve the snapshot,
         // but fail closed until the background updater observes this revision.
         let stale_reason_code = if lease.is_none() {
-            state_path()
+            crate::paths::daemon_state_file()
                 .and_then(|path| validate_lease_file(&path))
                 .ok()
                 .and_then(|validation| validation.stale_reason_code)

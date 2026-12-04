@@ -27,7 +27,7 @@ fn git_failure_message(context: &str, detail: &str) -> String {
     }
 }
 
-fn ensure_git_success(
+pub(super) fn ensure_git_success(
     git_root: &Path,
     args: &[&str],
     context: &str,
@@ -1019,7 +1019,7 @@ mod tests {
             .parse()
             .expect("numeric pid");
         assert!(
-            !crate::process::pid_is_running(pid as u32),
+            !homeboy_engine_primitives::command::process_is_running(pid as u32),
             "timeout must terminate every subprocess in the Git process group"
         );
     }

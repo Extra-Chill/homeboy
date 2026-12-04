@@ -558,7 +558,7 @@ pub fn adopt_cook_candidate(
             super::cook_baseline::compare_gate_failures_to_verified_base(
                 &lifecycle_store.open_observation_initialized()?,
                 &mut promotion,
-                &options.gates.repro,
+                &options.gates,
                 &gate_root,
                 &candidate_base_sha,
                 options.gates.gate_timeout(),

@@ -2,7 +2,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use homeboy_core::git::{normalize_pr_ref, run_git};
+use homeboy_core::git::{git_common_dir, normalize_pr_ref, run_git};
 use homeboy_core::{Error, Result};
 use serde::{Deserialize, Serialize};
 
@@ -27,15 +27,12 @@ pub fn materialize_ref(checkout: &Path, reference: &str) -> Result<ComponentRefM
         return Err(invalid("ref must be a PR, branch, or commit"));
     }
     // Serialize fetch/FETCH_HEAD and worktree creation across rig invocations.
-    let common = run_git(
-        checkout,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-        "resolve repository",
-    )?;
+    let common = git_common_dir(checkout, None)?;
     let roots = homeboy_core::paths::PathRoots::from_environment()?;
     let managed_root = roots.config().join("worktrees").join("rig-refs");
     std::fs::create_dir_all(&managed_root).map_err(|error| invalid(&error.to_string()))?;
-    let lock_key = homeboy_engine_primitives::content_hash::sha256_hex(common.trim().as_bytes());
+    let lock_key =
+        homeboy_engine_primitives::content_hash::sha256_hex(common.as_os_str().as_encoded_bytes());
     let lock = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -142,7 +139,7 @@ pub fn materialize_ref(checkout: &Path, reference: &str) -> Result<ComponentRefM
                 .trim_end_matches(".git")
                 .to_string()
         });
-    let identity = format!("{}\n{}", common.trim(), repository_key);
+    let identity = format!("{}\n{}", common.display(), repository_key);
     let key = homeboy_engine_primitives::content_hash::sha256_hex(identity.as_bytes());
     let parent = managed_root.join(key);
     std::fs::create_dir_all(&parent).map_err(|error| invalid(&error.to_string()))?;
@@ -161,15 +158,8 @@ pub fn materialize_ref(checkout: &Path, reference: &str) -> Result<ComponentRefM
         &["rev-parse", "--abbrev-ref", "HEAD"],
         "verify detached rig worktree",
     )?;
-    let worktree_common = run_git(
-        &path,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-        "verify worktree repository",
-    )?;
-    if actual.trim() != head_sha
-        || branch.trim() != "HEAD"
-        || worktree_common.trim() != common.trim()
-    {
+    let worktree_common = git_common_dir(&path, None)?;
+    if actual.trim() != head_sha || branch.trim() != "HEAD" || worktree_common != common {
         return Err(invalid("managed rig worktree no longer matches its detached head; remove it with git worktree remove before retrying"));
     }
     Ok(ComponentRefMaterialization {

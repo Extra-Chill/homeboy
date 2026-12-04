@@ -874,7 +874,6 @@ impl AgentTaskScheduler {
                     harvest_preflight.candidate_baseline.as_ref(),
                     &scratch.path,
                     &data_root,
-                    &self.harvest_context,
                 ) {
                     Ok(workspace) => workspace,
                     Err(error) => {

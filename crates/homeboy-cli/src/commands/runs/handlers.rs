@@ -9,9 +9,6 @@ use std::path::PathBuf;
 
 use serde_json::Value;
 
-use homeboy::core::api_jobs;
-use homeboy::core::artifact_address::ArtifactAddress;
-use homeboy::core::observation::evidence_report::directory_publication_guidance;
 use homeboy::core::observation::runs_service;
 use homeboy::core::observation::{
     merge_metadata, ArtifactListFilter, FindingListFilter, ObservationStore, RunCursor,
@@ -24,15 +21,18 @@ use homeboy::runner::runners as runner;
 use homeboy_engine_primitives::shell::shell_arg;
 
 use super::bench::run_contains_scenario;
+use super::common::{
+    active_runner_job_run_summary_if_durable, directory_publication_guidance_for_artifacts,
+};
 use super::common::{run_summaries_with_artifact_indexes, RunSummary};
 use super::types::{
     actionable_for_run_detail, actionable_for_run_list, RunDetail, RunsArtifactArgs,
     RunsArtifactCommand, RunsArtifactCommandHint, RunsArtifactGetArgs, RunsArtifactGetHandleArgs,
     RunsArtifactGetOutput, RunsArtifactPage, RunsArtifactPathGuide, RunsArtifactPreviewHandleArgs,
     RunsArtifactPullEntry, RunsArtifactPullSummary, RunsArtifactsArgs, RunsArtifactsOutput,
-    RunsCancelOutput, RunsDirectoryArtifactPublicationGuidance, RunsEnvKeyOutput, RunsEnvOutput,
-    RunsEnvSourceLayerOutput, RunsEnvSummary, RunsFieldSelectionOutput, RunsListArgs,
-    RunsListOutput, RunsOutput, RunsSelectedField, RunsShowOutput, RunsStaleRunSummary,
+    RunsCancelOutput, RunsEnvKeyOutput, RunsEnvOutput, RunsEnvSourceLayerOutput, RunsEnvSummary,
+    RunsFieldSelectionOutput, RunsListArgs, RunsListOutput, RunsOutput, RunsSelectedField,
+    RunsShowOutput, RunsStaleRunSummary,
 };
 use super::{remote, remote_artifact, CmdResult};
 
@@ -602,7 +602,7 @@ fn stale_run_summary(
             run.status == RunStatus::Running.as_str()
                 && runs_service::stale_running_reason(
                     run,
-                    &homeboy::core::process::pid_is_running,
+                    &homeboy_engine_primitives::command::process_is_running,
                 )
                 .is_some()
                 // A direct daemon snapshot is authoritative for runner-backed
@@ -694,27 +694,6 @@ mod runner_enrichment_tests {
         assert_eq!(summary.omitted_run_count, 90);
         assert_eq!(summary.action.command, "homeboy runs reconcile --dry-run");
     }
-}
-
-fn active_runner_job_run_summary_if_durable(
-    job: api_jobs::ActiveRunnerJobSummary,
-) -> Option<RunSummary> {
-    let summary = api_jobs::active_runner_job_run_summary_if_durable(job)?;
-    Some(RunSummary {
-        id: summary.id,
-        kind: summary.kind,
-        status: summary.status,
-        started_at: summary.started_at,
-        finished_at: None,
-        component_id: None,
-        rig_id: None,
-        git_sha: None,
-        command: Some(summary.command),
-        cwd: summary.cwd,
-        status_note: Some(summary.status_note),
-        artifact_index: None,
-        sub_runs: Vec::new(),
-    })
 }
 
 pub(crate) fn show_run_in_store(store: &ObservationStore, run_id: &str) -> CmdResult<RunsOutput> {
@@ -833,7 +812,6 @@ pub(crate) fn artifacts_from_args(
                 directory_publication: Vec::new(),
                 preview_entrypoints: Vec::new(),
                 matrix_summary: None,
-                fuzz_result_envelopes: Vec::new(),
                 pull: None,
             }),
             0,
@@ -852,10 +830,6 @@ pub(crate) fn artifacts_from_args(
     })?;
     let matrix_summary =
         homeboy::core::artifacts::summarize_matrix_artifacts(&run_id, &artifacts, &findings);
-    let fuzz_result_envelopes = artifacts
-        .iter()
-        .filter_map(homeboy::fuzz::inspect_fuzz_result_envelope_artifact)
-        .collect();
     let directory_publication = directory_publication_guidance_for_artifacts(&artifacts);
     let resource_lifecycle_index = resource_lifecycle_index_from_artifacts(&artifacts)?;
     let pull = if args.pull {
@@ -879,7 +853,6 @@ pub(crate) fn artifacts_from_args(
             directory_publication,
             preview_entrypoints,
             matrix_summary,
-            fuzz_result_envelopes,
             pull,
         }),
         0,
@@ -940,24 +913,6 @@ fn token_is_unique(token: &str, artifacts: &[homeboy::core::observation::Artifac
         == 1
 }
 
-fn directory_publication_guidance_for_artifacts(
-    artifacts: &[homeboy::core::observation::ArtifactRecord],
-) -> Vec<RunsDirectoryArtifactPublicationGuidance> {
-    artifacts
-        .iter()
-        .filter_map(|artifact| {
-            let address = ArtifactAddress::from_record(artifact);
-            directory_publication_guidance(artifact, &address).map(|guidance| {
-                RunsDirectoryArtifactPublicationGuidance {
-                    artifact_id: artifact.id.clone(),
-                    kind: artifact.kind.clone(),
-                    guidance,
-                }
-            })
-        })
-        .collect()
-}
-
 /// Best-effort retrieval of each artifact's bytes to the operator-local
 /// artifact root so a completed run is self-contained.
 ///
@@ -994,7 +949,13 @@ fn pull_artifacts_to_local(
                 }
             }
             runs_service::ArtifactStorage::Remote => {
-                let output = pull_dir.map(|dir| dir.join(sanitize_artifact_filename(&artifact.id)));
+                let output = pull_dir.map(|dir| {
+                    dir.join(
+                        homeboy::core::runner_download_cache::sanitize_artifact_file_name(
+                            &artifact.id,
+                        ),
+                    )
+                });
                 match runs_service::download_remote_artifact(artifact.clone(), output) {
                     Ok(outcome) => {
                         pulled_count += 1;
@@ -1025,7 +986,13 @@ fn pull_artifacts_to_local(
                 }
             }
             runs_service::ArtifactStorage::PublicUrl => {
-                let output = pull_dir.map(|dir| dir.join(sanitize_artifact_filename(&artifact.id)));
+                let output = pull_dir.map(|dir| {
+                    dir.join(
+                        homeboy::core::runner_download_cache::sanitize_artifact_file_name(
+                            &artifact.id,
+                        ),
+                    )
+                });
                 match runs_service::download_public_artifact(artifact.clone(), output) {
                     Ok(outcome) => {
                         pulled_count += 1;
@@ -1116,16 +1083,6 @@ fn pull_artifacts_to_local(
         failed_count,
         entries,
     })
-}
-
-/// Derive a filesystem-safe filename from an artifact id for `--pull-dir`
-/// targets.
-///
-/// One implementation, shared with the runner download cache writer
-/// (#10586), so the `--pull-dir` path and the default cache path sanitize
-/// remote names identically.
-fn sanitize_artifact_filename(artifact_id: &str) -> String {
-    homeboy::core::runner_download_cache::sanitize_artifact_file_name(artifact_id)
 }
 
 pub fn env(store: &ObservationStore, run_id: &str) -> CmdResult<RunsOutput> {
@@ -1280,6 +1237,9 @@ pub fn artifact_command(store: &ObservationStore, args: RunsArtifactArgs) -> Cmd
     match args.command {
         RunsArtifactCommand::Attach(args) => remote_artifact::attach(store, args),
         RunsArtifactCommand::Get(args) => artifact_get(store, args),
+        RunsArtifactCommand::Show(_) => Err(Error::internal_unexpected(
+            "artifact show requires raw output",
+        )),
         RunsArtifactCommand::GetHandle(args) => artifact_get_handle(store, args),
         RunsArtifactCommand::Preview(args) => remote_artifact::preview(store, args),
         RunsArtifactCommand::PreviewHandle(args) => artifact_preview_handle(store, args),
@@ -1496,13 +1456,6 @@ pub(super) fn apply_field_selection(
     ))
 }
 
-pub(super) fn require_run(
-    store: &ObservationStore,
-    run_id: &str,
-) -> homeboy::core::Result<RunRecord> {
-    runs_service::require_run(store, run_id)
-}
-
 pub(super) fn run_detail(
     store: &ObservationStore,
     run_id: &str,
@@ -1566,7 +1519,7 @@ mod pull_tests {
     use std::fs;
     use std::sync::{Mutex, MutexGuard, OnceLock};
 
-    use homeboy::core::observation::{ArtifactRecord, NewRunRecord, ObservationStore};
+    use homeboy::core::observation::{ArtifactRecord, ObservationStore};
     use homeboy::test_support::with_isolated_home;
 
     use super::*;
@@ -1604,7 +1557,7 @@ mod pull_tests {
         with_isolated_home(|home| {
             let store = ObservationStore::open_initialized().expect("store");
             let run = store
-                .start_run(NewRunRecord::builder("bench").build())
+                .start_run(homeboy::core::observation::NewRunRecordBuilder::new("bench").build())
                 .expect("run");
             let source = home.path().join("source.bin");
             let bytes = b"artifact bytes\0not a command-result envelope\xff";
@@ -1673,18 +1626,6 @@ mod pull_tests {
     }
 
     #[test]
-    fn sanitize_artifact_filename_is_path_safe() {
-        assert_eq!(
-            sanitize_artifact_filename("finding-packets.json"),
-            "finding-packets.json"
-        );
-        assert_eq!(sanitize_artifact_filename("../../etc/passwd"), "etc_passwd");
-        assert_eq!(sanitize_artifact_filename("a/b\\c"), "a_b_c");
-        assert_eq!(sanitize_artifact_filename("..."), "artifact");
-        assert_eq!(sanitize_artifact_filename(""), "artifact");
-    }
-
-    #[test]
     fn pull_classifies_each_artifact_and_records_failures_without_aborting() {
         let _guard = artifact_root_test_lock();
         with_isolated_home(|home| {
@@ -1713,7 +1654,7 @@ mod pull_tests {
             fs::write(&local_source, b"{}").expect("source");
             let store = ObservationStore::open_initialized().expect("store");
             let run = store
-                .start_run(NewRunRecord::builder("bench").build())
+                .start_run(homeboy::core::observation::NewRunRecordBuilder::new("bench").build())
                 .expect("run");
             let local = store
                 .record_artifact(&run.id, "summary", &local_source)
@@ -1796,7 +1737,7 @@ mod pull_tests {
             let store = ObservationStore::open_initialized().expect("store");
             let run = store
                 .start_run(
-                    NewRunRecord::builder("review")
+                    homeboy::core::observation::NewRunRecordBuilder::new("review")
                         .component_id("homeboy")
                         .build(),
                 )

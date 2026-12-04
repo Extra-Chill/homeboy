@@ -20,7 +20,7 @@ fn shipped_discovery_bypasses_runtime_with_builtin_and_extension_commands() {
         ("long-help", &["--help"][..]),
         ("short-help", &["-h"][..]),
         ("version", &["--version"][..]),
-        ("nested-help", &["status", "--help"][..]),
+        ("nested-help", &["project", "status", "--help"][..]),
         ("extension-help", &["sample-cli", "--help"][..]),
     ] {
         let sentinel = home.path().join(format!("{case}-runtime-initialized"));
@@ -49,7 +49,7 @@ fn shipped_discovery_bypasses_runtime_with_builtin_and_extension_commands() {
         assert!(!stdout.is_empty(), "{} produced no output", args.join(" "));
         if matches!(case, "long-help" | "short-help") {
             assert!(
-                stdout.contains("status"),
+                stdout.contains("project"),
                 "missing built-in command: {stdout}"
             );
             assert!(

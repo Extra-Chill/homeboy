@@ -367,11 +367,36 @@ pub struct WorktreeCreateReconciliation {
     pub current: WorktreeCreateEvidence,
 }
 
+/// What creation did with an unrecorded checkout occupying its path (#20023).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WorktreeOrphanAction {
+    /// Git proved nothing would be lost; the checkout was removed.
+    Reclaimed,
+    /// Its unique work was snapshotted to `preserved_ref`, then removed.
+    Preserved,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorktreeOrphanDisposition {
+    pub path: String,
+    pub action: WorktreeOrphanAction,
+    /// Why the checkout was not reclaimable as-is; empty when reclaimed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasons: Vec<String>,
+    /// A ref in the source repository whose commit holds the checkout's
+    /// tracked and untracked changes on top of its `HEAD`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preserved_ref: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct WorktreeCreateOutput {
     pub record: TaskWorktreeRecord,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reconciliation: Option<WorktreeCreateReconciliation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub orphan: Option<WorktreeOrphanDisposition>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub handoff_freshness: Option<WorktreeHandoffFreshness>,
 }

@@ -1,3 +1,4 @@
+use super::run_owner::OwnerLiveness;
 use super::*;
 use homeboy_core::cook_status::GateVerdict;
 use homeboy_lifecycle_contract::RunExecutionState;
@@ -172,19 +173,6 @@ impl ExecutionSupervisor {
     }
 }
 
-/// Reconciled local ownership evidence for a running record.
-///
-/// A PID is only live when its persisted process identity still matches. An
-/// unavailable probe is intentionally distinct from a dead owner: callers may
-/// inspect it, but must not reclaim work from it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LocalOwnerLiveness {
-    Absent,
-    Live,
-    Dead,
-    Unverifiable,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentTaskRecordHealthReason {
@@ -241,7 +229,7 @@ pub enum CookTerminalOutcome {
     },
 }
 
-/// One batch-landing decision recorded on a published Cook run.
+/// One `agent-task ship` decision recorded on a published Cook run.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentTaskLandingEvent {
     pub at: String,
@@ -298,9 +286,7 @@ pub struct AgentTaskRunRecord {
     execution_custody: Option<ExecutionCustody>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     detached_handoff: Option<DetachedHandoff>,
-    /// The processes holding this run, at most one per role (#19767). Handing
-    /// a role on replaces its owner; liveness is read only through
-    /// `run_owner_liveness`.
+    /// The owners holding this run, at most one per role (#19767).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     run_owners: Vec<super::StoredRunOwner>,
     /// Continuation a terminal Cook attempt owes; changes only through
@@ -320,7 +306,7 @@ pub struct AgentTaskRunRecord {
     /// verified against this durable cook run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate_adoption: Option<AgentTaskCandidateAdoptionAttempt>,
-    /// Batch-landing decisions for this run's publication, appended before
+    /// `agent-task ship` decisions for this run's publication, appended before
     /// each side effect so a later landing run resumes from them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub landing_events: Vec<AgentTaskLandingEvent>,
@@ -958,7 +944,7 @@ impl AgentTaskRunRecord {
             && self.runner_id().is_some()
             && self.runner_job_id().is_some()
             && self.lab_handoff.is_none()
-            && self.local_owner_liveness() == LocalOwnerLiveness::Absent
+            && self.run_owner(RunOwnerRole::Runner).is_none()
             && !self.has_planned_runner_execution()
             && !self.has_live_execution_step_owner()
             && self.totals.is_none()
@@ -1046,7 +1032,8 @@ impl AgentTaskRunRecord {
     }
 
     pub(crate) fn owner_process_is_running(&self) -> bool {
-        self.local_owner_liveness() == LocalOwnerLiveness::Live
+        self.run_owner(RunOwnerRole::Runner)
+            .is_some_and(|owner| owner.liveness() == OwnerLiveness::Live)
     }
 
     /// Durable step custody replaces the caller's expiring retry lease.
@@ -1279,17 +1266,17 @@ impl AgentTaskRunRecord {
         }
     }
 
-    pub(crate) fn local_owner_liveness(&self) -> LocalOwnerLiveness {
-        super::run_owner::local_owner_liveness(self)
-    }
-
     pub(crate) fn owner_pid(&self) -> Option<u32> {
         self.run_owner(super::RunOwnerRole::Runner)
-            .map(|owner| owner.process.pid)
+            .and_then(super::StoredRunOwner::pid)
     }
 
     pub fn run_owner(&self, role: super::RunOwnerRole) -> Option<&super::StoredRunOwner> {
         self.run_owners.iter().find(|owner| owner.role == role)
+    }
+
+    pub fn daemon_run_owner(&self, role: super::RunOwnerRole) -> Option<&super::DaemonJobOwner> {
+        self.run_owner(role)?.job_owner()
     }
 
     /// Hand `role` to this process, replacing that role's previous owner.

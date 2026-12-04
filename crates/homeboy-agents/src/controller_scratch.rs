@@ -709,7 +709,7 @@ pub fn retained_storage_inventory() -> Result<Vec<ControllerScratchRetainedResou
                     "resource is not explicitly reconstructable",
                     "unknown/unmanaged",
                 )
-            } else if homeboy_core::process::pid_is_running(resource.owner_pid) {
+            } else if homeboy_engine_primitives::command::process_is_running(resource.owner_pid) {
                 ("owner process is still running", "active")
             } else if resource.finalized_at.is_none() {
                 ("resource has not been finalized by its owning run", "stale")
@@ -1421,7 +1421,7 @@ fn cleanup_unlocked(
             reason: if recovery_pending {
                 "recovery will be re-evaluated on apply".to_string()
             } else if resource.lifecycle_state == "interrupted"
-                && !homeboy_core::process::pid_is_running(resource.owner_pid)
+                && !homeboy_engine_primitives::command::process_is_running(resource.owner_pid)
                 && recovery_evidence_is_current(resource)
             {
                 "interrupted_owner_dead".to_string()
@@ -1998,7 +1998,7 @@ fn cleanup_lifecycle_block_reason(
     if !terminal {
         return Ok(Some("owning run is still active".to_string()));
     }
-    if homeboy_core::process::pid_is_running(resource.owner_pid) {
+    if homeboy_engine_primitives::command::process_is_running(resource.owner_pid) {
         return Ok(Some("owner process is still running".to_string()));
     }
     // Derive the effective lifecycle instead of reconciling the row: an
@@ -2011,7 +2011,7 @@ fn cleanup_lifecycle_block_reason(
         ));
     }
     let interrupted_owner_dead = lifecycle_state == "interrupted"
-        && !homeboy_core::process::pid_is_running(resource.owner_pid)
+        && !homeboy_engine_primitives::command::process_is_running(resource.owner_pid)
         && recovery_evidence_is_current(resource);
     // Only the time-window comparison honors the override. All the guards above
     // (still-active run, running owner, not yet finalized) have already returned,
@@ -3470,7 +3470,9 @@ mod tests {
                 }
                 "active_run_stale_pid" => {
                     resource.run_id = observation
-                        .start_run(homeboy_core::observation::NewRunRecord::builder("test").build())
+                        .start_run(
+                            homeboy_core::observation::NewRunRecordBuilder::new("test").build(),
+                        )
                         .expect("running run")
                         .id;
                     resource.finalized_at = None;
@@ -3971,7 +3973,7 @@ mod tests {
             resource.lifecycle_state = "released".to_string();
             if case == "active_run" {
                 resource.run_id = observation
-                    .start_run(homeboy_core::observation::NewRunRecord::builder("test").build())
+                    .start_run(homeboy_core::observation::NewRunRecordBuilder::new("test").build())
                     .expect("active run")
                     .id;
             }
@@ -4185,7 +4187,7 @@ mod tests {
         let source = tempfile::tempdir().unwrap();
         let observation = ObservationStore::open_initialized().unwrap();
         let running = observation
-            .start_run(homeboy_core::observation::NewRunRecord::builder("test").build())
+            .start_run(homeboy_core::observation::NewRunRecordBuilder::new("test").build())
             .unwrap();
         let (allocation, workspace, base) =
             recorded_attempt(roots.data(), source.path(), "terminal");
@@ -4612,7 +4614,7 @@ mod tests {
         let data_root = tempfile::tempdir().expect("data root");
         let (_observation_root, observation) = observation_store();
         let running = observation
-            .start_run(homeboy_core::observation::NewRunRecord::builder("test").build())
+            .start_run(homeboy_core::observation::NewRunRecordBuilder::new("test").build())
             .expect("running run");
         let aged = recovery_run_dir(data_root.path(), "aged-run", 20);
         let recent = recovery_run_dir(data_root.path(), "recent-run", 1);
@@ -5081,7 +5083,7 @@ mod tests {
         let data_root = tempfile::tempdir().expect("data root");
         let (_observation_root, observation) = observation_store();
         let run = observation
-            .start_run(homeboy_core::observation::NewRunRecord::builder("test").build())
+            .start_run(homeboy_core::observation::NewRunRecordBuilder::new("test").build())
             .expect("start run");
         observation
             .finish_run(&run.id, homeboy_core::observation::RunStatus::Pass, None)

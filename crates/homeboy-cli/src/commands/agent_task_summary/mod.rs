@@ -1051,16 +1051,34 @@ fn compact_status_text(text: &str, limit: usize) -> String {
 }
 
 #[test]
-fn partial_publication_status_names_partial_success() {
-    let payload = serde_json::json!({
-        "schema": "homeboy/control-plane-run/v1",
-        "run": "cook-partial",
-        "state": "succeeded",
-        "publication": {"state": "succeeded_partial", "id": "https://github.com/o/r/pull/1"}
-    });
-    assert!(render_status_summary(&payload)
-        .unwrap()
-        .starts_with("Agent task succeeded_partial\n"));
+fn status_headline_names_the_candidate_outcome() {
+    for (candidate, publication, headline) in [
+        (None, "succeeded_partial", "succeeded_partial"),
+        (
+            Some("gate_failed"),
+            "draft_published",
+            "finished: gates failed (draft published)",
+        ),
+        (
+            Some("gate_failed"),
+            "not_published",
+            "finished: gates failed",
+        ),
+        (Some("apply_ready"), "published", "succeeded"),
+    ] {
+        let payload = serde_json::json!({
+            "schema": "homeboy/control-plane-run/v1",
+            "run": "cook",
+            "state": "succeeded",
+            "candidate": candidate.map(|state| serde_json::json!({"state": state})),
+            "publication": {"state": publication, "id": "https://github.com/o/r/pull/1"}
+        });
+        let summary = render_status_summary(&payload).unwrap();
+        assert!(
+            summary.starts_with(&format!("Agent task {headline}\n")),
+            "{summary}"
+        );
+    }
 }
 
 const PSI_RESOURCES: [&str; 3] = ["cpu", "io", "memory"];
@@ -1217,19 +1235,47 @@ fn render_status_summary(payload: &Value) -> Option<String> {
     let state = string_value(payload, &["state"]).unwrap_or("unknown");
     // The headline and the JSON envelope's `status` both name the task's own
     // state from this one projection, so they cannot disagree (#18638).
-    let headline = if state == "succeeded"
-        && string_value(payload, &["publication", "state"]) == Some("succeeded_partial")
-    {
-        "succeeded_partial"
-    } else {
-        state
+    // A run that published a gate-failed candidate finished its work, but the
+    // candidate did not pass: say so instead of "succeeded".
+    let publication = string_value(payload, &["publication", "state"]);
+    let headline = match (
+        state,
+        string_value(payload, &["candidate", "state"]),
+        publication,
+    ) {
+        ("succeeded", Some("gate_failed"), Some("draft_published")) => {
+            "finished: gates failed (draft published)"
+        }
+        ("succeeded", Some("gate_failed"), _) => "finished: gates failed",
+        ("succeeded", _, Some("succeeded_partial")) => "succeeded_partial",
+        _ => state,
     };
     let mut lines = vec![format!("Agent task {headline}"), format!("Run: {run_id}")];
     if let Some(cook_id) = string_value(payload, &["cook_id"]) {
         lines.push(format!("Cook ID: {cook_id}"));
     }
     if let Some(phase) = string_value(payload, &["phase"]) {
-        lines.push(format!("Phase: {phase}"));
+        let qualifier = if payload["provisional"] == true {
+            " (provisional)"
+        } else {
+            ""
+        };
+        lines.push(format!("Phase: {phase}{qualifier}"));
+    }
+    if string_value(payload, &["owner", "kind"]) == Some("cook_continuation") {
+        if let Some(pid) = payload["live_phase"]["owner_pid"].as_u64() {
+            lines.push(format!("Terminal continuation worker: PID {pid}"));
+        }
+        if let Some(job) = string_value(payload, &["live_phase", "runner_job_id"]) {
+            lines.push(format!("Lab gate job: {job}"));
+        }
+        let phase = &payload["live_phase"];
+        if let (Some(retry), Some(limit)) = (
+            phase["continuation_retry"].as_u64(),
+            phase["continuation_retry_limit"].as_u64(),
+        ) {
+            lines.push(format!("Continuation retry: {retry} of {limit}"));
+        }
     }
     // What the Cook is waiting on before its provider starts (#19554).
     if let Some(line) = payload
@@ -1404,6 +1450,14 @@ fn render_status_summary(payload: &Value) -> Option<String> {
 /// dependency installs that ran, as `status` records them (#19838).
 fn recorded_gate_and_hydration_lines(payload: &Value) -> Vec<String> {
     let mut lines = Vec::new();
+    let setup = &payload["failure"]["dependency_setup"];
+    if let Some(message) = string_value(setup, &["message"]) {
+        lines.push(message.to_string());
+        if let Some(tail) = string_value(setup, &["stderr_tail"]).filter(|tail| !tail.is_empty()) {
+            lines.push("Stderr tail:".to_string());
+            lines.extend(tail.lines().map(|line| format!("  {line}")));
+        }
+    }
     for failure in payload
         .get("gate_failures")
         .and_then(Value::as_array)
@@ -1438,8 +1492,11 @@ fn recorded_gate_and_hydration_lines(payload: &Value) -> Vec<String> {
         let root = string_value(step, &["package_root"])
             .map(|root| format!(" in {root}"))
             .unwrap_or_default();
+        let cache = string_value(step, &["cache"])
+            .map(|cache| format!(", cache {cache}"))
+            .unwrap_or_default();
         lines.push(format!(
-            "Dependency hydration: {} `{}`{root} (exit {})",
+            "Dependency hydration: {} `{}`{root} (exit {}{cache})",
             string_value(step, &["provider"]).unwrap_or("unknown"),
             string_value(step, &["command"]).unwrap_or_default(),
             step["exit_code"].as_i64().unwrap_or_default(),

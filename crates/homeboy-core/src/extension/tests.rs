@@ -28,11 +28,6 @@ fn extension_capability_owns_labels_and_scripts() {
         },
         "build": { "extension_script": "build.sh" },
         "bench": { "extension_script": "bench.sh" },
-        "fuzz": {
-            "extension_script": "fuzz.sh",
-            "env": ["HOMEBOY_SETTINGS_JSON", "SAMPLE_RUNTIME_BIN"],
-            "workloads": [{ "id": "parser", "label": "Parser fuzz" }]
-        },
         "trace": { "extension_script": "trace.sh" },
         "deps": { "extension_script": "deps.sh" }
     }))
@@ -68,7 +63,6 @@ fn extension_capability_owns_labels_and_scripts() {
         (ExtensionCapability::Test, "test", "test.sh", true),
         (ExtensionCapability::Build, "build", "build.sh", false),
         (ExtensionCapability::Bench, "bench", "bench.sh", true),
-        (ExtensionCapability::Fuzz, "fuzz", "fuzz.sh", false),
         (ExtensionCapability::Trace, "trace", "trace.sh", true),
         (ExtensionCapability::Deps, "deps", "deps.sh", true),
     ] {
@@ -77,31 +71,6 @@ fn extension_capability_owns_labels_and_scripts() {
         assert_eq!(capability.script_path(&manifest), Some(script));
         assert_eq!(capability.requires_script(), requires_script);
     }
-
-    assert_eq!(manifest.fuzz_workloads()[0].id, "parser");
-    assert_eq!(
-        manifest.fuzz.as_ref().map(|fuzz| fuzz.env.clone()),
-        Some(vec![
-            "HOMEBOY_SETTINGS_JSON".to_string(),
-            "SAMPLE_RUNTIME_BIN".to_string()
-        ])
-    );
-}
-
-#[test]
-fn fuzz_manifest_support_does_not_require_execution_script() {
-    let manifest: ExtensionManifest = serde_json::from_value(serde_json::json!({
-        "name": "Example",
-        "version": "0.0.0",
-        "fuzz": {
-            "workloads": [{ "id": "parser", "label": "Parser fuzz" }]
-        }
-    }))
-    .unwrap();
-
-    assert!(ExtensionCapability::Fuzz.has_manifest_support(&manifest));
-    assert_eq!(ExtensionCapability::Fuzz.script_path(&manifest), None);
-    assert_eq!(manifest.fuzz_workloads()[0].id, "parser");
 }
 
 #[test]
@@ -153,7 +122,6 @@ fn manifest_parses_declared_structured_sidecars() {
             },
             "lint.findings": true,
             "lint.producers": true,
-            "fuzz.results": true,
             "trace.results": true,
             "trace.artifacts": true,
             "test.coverage": false
@@ -162,30 +130,27 @@ fn manifest_parses_declared_structured_sidecars() {
     .unwrap();
 
     let sidecars = super::catalog::structured_sidecars(&manifest);
-    assert_eq!(sidecars.len(), 7);
+    assert_eq!(sidecars.len(), 6);
     assert_eq!(sidecars[0].name, "findings");
     assert_eq!(sidecars[0].path, "findings.json");
     assert_eq!(sidecars[0].schema_version.as_deref(), Some("1"));
     assert_eq!(sidecars[0].producer, None);
-    assert_eq!(sidecars[1].name, "fuzz.results");
-    assert_eq!(sidecars[1].path, "fuzz-results.json");
-    assert_eq!(sidecars[1].producer.as_deref(), Some("fuzz"));
-    assert_eq!(sidecars[2].name, "lint.findings");
-    assert_eq!(sidecars[2].path, "lint-findings.json");
-    assert_eq!(sidecars[2].schema_version.as_deref(), Some("v1"));
+    assert_eq!(sidecars[1].name, "lint.findings");
+    assert_eq!(sidecars[1].path, "lint-findings.json");
+    assert_eq!(sidecars[1].schema_version.as_deref(), Some("v1"));
+    assert_eq!(sidecars[1].producer.as_deref(), Some("lint"));
+    assert_eq!(sidecars[2].name, "lint.producers");
+    assert_eq!(sidecars[2].path, "lint-producers.json");
     assert_eq!(sidecars[2].producer.as_deref(), Some("lint"));
-    assert_eq!(sidecars[3].name, "lint.producers");
-    assert_eq!(sidecars[3].path, "lint-producers.json");
+    assert_eq!(sidecars[3].name, "producer.summary");
+    assert_eq!(sidecars[3].path, "producer-summary.json");
     assert_eq!(sidecars[3].producer.as_deref(), Some("lint"));
-    assert_eq!(sidecars[4].name, "producer.summary");
-    assert_eq!(sidecars[4].path, "producer-summary.json");
-    assert_eq!(sidecars[4].producer.as_deref(), Some("lint"));
-    assert_eq!(sidecars[5].name, "trace.artifacts");
-    assert_eq!(sidecars[5].path, "artifacts");
+    assert_eq!(sidecars[4].name, "trace.artifacts");
+    assert_eq!(sidecars[4].path, "artifacts");
+    assert_eq!(sidecars[4].producer.as_deref(), Some("trace"));
+    assert_eq!(sidecars[5].name, "trace.results");
+    assert_eq!(sidecars[5].path, "trace.json");
     assert_eq!(sidecars[5].producer.as_deref(), Some("trace"));
-    assert_eq!(sidecars[6].name, "trace.results");
-    assert_eq!(sidecars[6].path, "trace.json");
-    assert_eq!(sidecars[6].producer.as_deref(), Some("trace"));
 }
 
 #[test]

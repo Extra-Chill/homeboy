@@ -94,6 +94,7 @@ const MAX_DRAIN_PER_PASS: usize = 32;
 /// the reclaim mirrors how the job store reconciles expired reservations when
 /// the daemon opens it.
 const INFLIGHT_RECLAIM_SECS: i64 = 300;
+const _: () = assert!((crate::notify::TRANSPORT_DEADLINE.as_secs() as i64) < INFLIGHT_RECLAIM_SECS);
 
 /// Dead letters are terminal evidence, kept long enough to diagnose and no longer.
 const DEAD_LETTER_RETENTION: Duration = Duration::from_secs(7 * 86_400);
@@ -799,7 +800,7 @@ mod tests {
             }))
             .unwrap();
         manifest.id = "outbox-test-transport".to_string();
-        crate::extension::catalog::save_manifest(&manifest).unwrap();
+        crate::config::save(&manifest).unwrap();
     }
 
     fn set_default_transport(id: &str) {

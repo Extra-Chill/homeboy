@@ -325,7 +325,7 @@ mod tests {
 
     use super::*;
     use homeboy::core::engine::run_dir::RunDir;
-    use homeboy::core::observation::{NewRunRecord, ObservationStore};
+    use homeboy::core::observation::ObservationStore;
     use homeboy_core::extension::trace::parsing::{TraceArtifact, TraceResults, TraceStatus};
 
     fn sample_results(artifacts: Vec<TraceArtifact>) -> TraceResults {
@@ -357,7 +357,7 @@ mod tests {
             let store = ObservationStore::open_initialized().expect("store");
             let run = store
                 .start_run(
-                    NewRunRecord::builder("trace")
+                    homeboy::core::observation::NewRunRecordBuilder::new("trace")
                         .component_id("homeboy")
                         .build(),
                 )
@@ -416,7 +416,7 @@ mod tests {
             let store = ObservationStore::open_initialized().expect("store");
             let run = store
                 .start_run(
-                    NewRunRecord::builder("trace")
+                    homeboy::core::observation::NewRunRecordBuilder::new("trace")
                         .component_id("homeboy")
                         .build(),
                 )

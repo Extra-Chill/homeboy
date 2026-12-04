@@ -9321,7 +9321,7 @@ mod tests {
         crate::test_support::with_isolated_home(|_| {
             let workspace = tempfile::tempdir().expect("workspace");
             let remote_cwd = workspace.path().join("workspace");
-            std::fs::create_dir_all(crate::lab::offload::remote_lab_artifact_dir(
+            std::fs::create_dir_all(homeboy_lab_contract::lab_workspace_artifact_dir(
                 &remote_cwd.display().to_string(),
             ))
             .expect("artifact root");

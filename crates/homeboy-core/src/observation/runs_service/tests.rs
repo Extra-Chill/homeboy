@@ -10,7 +10,7 @@ use serde_json::Value;
 use std::sync::{mpsc, Mutex};
 
 fn sample_run(kind: &str) -> NewRunRecord {
-    NewRunRecord::builder(kind)
+    crate::observation::NewRunRecordBuilder::new(kind)
         .component_id("homeboy")
         .command(format!("homeboy {kind}"))
         .cwd_path(std::path::Path::new("/tmp/homeboy-fixture"))
@@ -512,7 +512,7 @@ fn load_run_with_artifacts_uses_the_resolved_canonical_run_id() {
         let store = ObservationStore::open_initialized().expect("store");
         let run = store
             .start_run(
-                NewRunRecord::builder("bench")
+                crate::observation::NewRunRecordBuilder::new("bench")
                     .component_id("homeboy")
                     .metadata(serde_json::json!({"run_id": "durable-label"}))
                     .build(),
@@ -843,7 +843,7 @@ fn require_run_rejects_ambiguous_requested_run_id_alias() {
         let store = ObservationStore::open_initialized().expect("store");
         let first = store
             .start_run(
-                NewRunRecord::builder("bench")
+                crate::observation::NewRunRecordBuilder::new("bench")
                     .component_id("homeboy")
                     .cwd_path(std::path::Path::new("/tmp/homeboy-fixture-a"))
                     .rig_id("studio-a")
@@ -853,7 +853,7 @@ fn require_run_rejects_ambiguous_requested_run_id_alias() {
             .expect("first run");
         let second = store
             .start_run(
-                NewRunRecord::builder("bench")
+                crate::observation::NewRunRecordBuilder::new("bench")
                     .component_id("homeboy")
                     .cwd_path(std::path::Path::new("/tmp/homeboy-fixture-b"))
                     .rig_id("studio-b")

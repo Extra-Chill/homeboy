@@ -20,7 +20,8 @@ use crate::build_identity;
 use crate::error::{Error, ExecutableAction, RemoteCommandFailedDetails, Result, TargetDetails};
 use crate::http_api::{self, AnalysisJobRunner, HttpMethod, UnsupportedAnalysisJobRunner};
 use crate::paths;
-use crate::process::{pid_has_ownership_token, pid_is_running};
+use crate::process::pid_has_ownership_token;
+use homeboy_engine_primitives::command::process_is_running;
 use homeboy_lab_contract::lab::execution_envelope::lab_runner_workload_from_execution_envelope;
 use homeboy_runner_contract::{
     RunnerApiSubmitRequest, RunnerExecutionEnvelope, RUNNER_API_SUBMIT_REQUEST_SCHEMA,
@@ -28,7 +29,7 @@ use homeboy_runner_contract::{
 };
 const VERSION: &str = homeboy_product_identity::product_version();
 
-mod artifact_download;
+pub(crate) mod artifact_download;
 #[cfg(test)]
 mod completion_notify_tests;
 mod completion_tracker;
@@ -256,7 +257,7 @@ impl LocalControllerJobClient {
                     .map(|state| state.lease_id))
             },
         )?;
-        let mut client = Self::at(&daemon.address, state_path()?)?;
+        let mut client = Self::at(&daemon.address, crate::paths::daemon_state_file()?)?;
         client.admission_guard = Mutex::new(Some(admission_guard));
         Ok(client)
     }
@@ -277,7 +278,7 @@ impl LocalControllerJobClient {
     /// Observation and cancellation read the serving lease rather than calling
     /// `ensure_running`: looking at a job never starts or restarts a daemon.
     pub fn connect_existing_job(job_id: &str) -> Result<Self> {
-        Self::connect_to_serving_lease(job_id, state_path()?)
+        Self::connect_to_serving_lease(job_id, crate::paths::daemon_state_file()?)
     }
 
     /// Connect to an existing controller job served from `config_root`. This
@@ -305,7 +306,7 @@ impl LocalControllerJobClient {
 
     pub fn connect() -> Result<Self> {
         let daemon = ensure_running(DEFAULT_ADDR)?;
-        Self::at(&daemon.address, state_path()?)
+        Self::at(&daemon.address, crate::paths::daemon_state_file()?)
     }
 
     fn at(address: &str, state_path: PathBuf) -> Result<Self> {
@@ -1426,14 +1427,12 @@ pub fn parse_bind_addr(addr: &str) -> Result<SocketAddr> {
     Ok(parsed)
 }
 
-pub(super) fn state_path() -> Result<PathBuf> {
-    paths::daemon_state_file()
-}
-
 /// This daemon's stable job-ownership scope: its resolved state directory.
 /// A restart in place keeps the scope while minting a new lease (#16104).
 pub(crate) fn daemon_scope() -> Result<crate::api_jobs::DaemonScope> {
-    Ok(daemon_scope_for_state_path(&state_path()?))
+    Ok(daemon_scope_for_state_path(
+        &crate::paths::daemon_state_file()?,
+    ))
 }
 
 pub(super) fn daemon_scope_for_state_path(state_path: &Path) -> crate::api_jobs::DaemonScope {
@@ -1441,7 +1440,7 @@ pub(super) fn daemon_scope_for_state_path(state_path: &Path) -> crate::api_jobs:
 }
 
 pub fn read_status() -> Result<DaemonStatus> {
-    read_status_for_state_path(state_path()?)
+    read_status_for_state_path(crate::paths::daemon_state_file()?)
 }
 
 /// Startup observes the exact candidate store before moving admission. Normal
@@ -2487,11 +2486,15 @@ fn completion_notifications(
         }
         // A workflow instance announces only a stopped chain (#18540): its
         // steps' Cooks already announce their own outcomes, and a looping
-        // workflow would otherwise notify on every successful pass.
+        // workflow would otherwise notify on every successful pass. Cleanup
+        // is routine maintenance that runs on a schedule and inside gates,
+        // so it too announces only when it did not pass.
         if run.as_ref().is_some_and(|run| {
-            run.kind == "workflow"
-                && crate::observation::RunStatus::from_label(&run.status)
-                    == Some(crate::observation::RunStatus::Pass)
+            matches!(
+                run.kind.as_str(),
+                "workflow" | "cleanup" | "cleanup.artifacts"
+            ) && crate::observation::RunStatus::from_label(&run.status)
+                == Some(crate::observation::RunStatus::Pass)
         }) {
             continue;
         }
@@ -2548,7 +2551,7 @@ fn daemon_endpoint_identity(path: &str) -> Result<serde_json::Value> {
                 None,
             )
         })?;
-    let validation = validate_lease_file(&state_path()?)?;
+    let validation = validate_lease_file(&crate::paths::daemon_state_file()?)?;
     let state = validation
         .state
         .filter(|_| validation.running && validation.fresh)
@@ -2748,22 +2751,9 @@ fn validate_admission_lease(expected_lease_id: &str, actual_lease_id: &str) -> R
     ))
 }
 
-/// Construct the workspace claim authority below an already-resolved data root.
-/// The daemon shares the one `workspace-authority` namespace with the
-/// controller, so a workspace has exactly one authority record.
-///
-/// Callers that hold a lease across register/renew/release resolve this once
-/// and thread the value, so the whole trio addresses one installation even if
-/// the ambient environment is repointed underneath them.
-pub(crate) fn daemon_workspace_claim_store_in_root(
-    data_root: &std::path::Path,
-) -> crate::workspace_claim::WorkspaceClaimStore {
-    crate::workspace_claim::WorkspaceClaimStore::in_data_root(data_root)
-}
-
 pub(crate) fn daemon_workspace_claim_store() -> Result<crate::workspace_claim::WorkspaceClaimStore>
 {
-    Ok(daemon_workspace_claim_store_in_root(
+    Ok(crate::workspace_claim::WorkspaceClaimStore::in_data_root(
         &crate::paths::homeboy_data()?,
     ))
 }
@@ -3334,7 +3324,7 @@ fn lifecycle_stop_request(body: Option<serde_json::Value>) -> Result<LifecycleSt
 }
 
 fn validate_lifecycle_stop_request(request: &LifecycleStopRequest) -> Result<()> {
-    let path = state_path()?;
+    let path = crate::paths::daemon_state_file()?;
     let validation = validate_lease_file(&path)?;
     let state = validation.state.ok_or_else(|| {
         Error::validation_invalid_argument(
@@ -3369,7 +3359,7 @@ fn refresh_daemon_freshness_snapshot(job_store: &JobStore) {
 }
 
 fn daemon_freshness_report(job_store: &JobStore) -> Result<DaemonFreshnessReport> {
-    let path = state_path()?;
+    let path = crate::paths::daemon_state_file()?;
     let validation = validate_lease_file(&path)?;
     // Restart-safe jobs do not protect this daemon from replacement, and
     // another daemon's jobs in the shared ledger neither occupy nor protect it.
@@ -3400,7 +3390,7 @@ pub fn observed_runner_environment() -> Result<homeboy_runner_contract::RunnerEn
 /// One runner-owned observation. Capacity and freshness share the exact typed
 /// job snapshot, rather than straddling transitions through separate probes.
 fn describe_runner(job_store: &JobStore) -> Result<serde_json::Value> {
-    let validation = validate_lease_file(&state_path()?)?;
+    let validation = validate_lease_file(&crate::paths::daemon_state_file()?)?;
     let lease = validation
         .state
         .as_ref()
@@ -4763,7 +4753,7 @@ mod tests {
                 .unwrap()
                 .local_addr()
                 .unwrap();
-            let state_path = state_path().unwrap();
+            let state_path = crate::paths::daemon_state_file().unwrap();
             fs::create_dir_all(state_path.parent().unwrap()).unwrap();
             fs::write(
                 &state_path,
@@ -5509,7 +5499,7 @@ mod tests {
 
             // A publication gap must invalidate even a previously fresh snapshot.
             assert_eq!(computed["fresh"], true);
-            fs::remove_file(state_path().unwrap()).unwrap();
+            fs::remove_file(crate::paths::daemon_state_file().unwrap()).unwrap();
             let revision = store.health_revision.load(Ordering::Acquire);
             let response = route_with_body("GET", "/health", None, &store);
             assert!(response.body["lease"].is_null());
@@ -5657,7 +5647,7 @@ mod tests {
             let own_lease = "lease-dead-controller-a";
             write_test_lease(own_lease);
             // Point the recorded lease at a reaped child so the daemon is dead.
-            let path = state_path().expect("state path");
+            let path = crate::paths::daemon_state_file().expect("state path");
             let mut child = std::process::Command::new("true").spawn().expect("spawn");
             let dead_pid = child.id();
             child.wait().expect("reap");
@@ -6642,7 +6632,7 @@ mod tests {
     #[test]
     fn removing_a_lease_the_daemon_already_released_is_idempotent() {
         crate::test_support::with_isolated_home(|_| {
-            let path = state_path().expect("state path");
+            let path = crate::paths::daemon_state_file().expect("state path");
             let persisted_identity = || {
                 let state: DaemonState =
                     serde_json::from_str(&fs::read_to_string(&path).expect("read lease"))
@@ -6695,7 +6685,7 @@ mod tests {
             });
             let client = LocalControllerJobClient {
                 endpoint: format!("http://{old_address}"),
-                state_path: state_path().expect("state path"),
+                state_path: crate::paths::daemon_state_file().expect("state path"),
                 client: reqwest::blocking::Client::builder()
                     .no_proxy()
                     .build()
@@ -6752,7 +6742,7 @@ mod tests {
             let started = serve(replacement, json!({"job": job}));
             let client = LocalControllerJobClient {
                 endpoint: format!("http://{admitting_address}"),
-                state_path: state_path().expect("state path"),
+                state_path: crate::paths::daemon_state_file().expect("state path"),
                 client: reqwest::blocking::Client::builder()
                     .no_proxy()
                     .build()
@@ -6800,7 +6790,10 @@ mod tests {
             startup_token: String::new(),
             address: address.to_string(),
             pid: std::process::id(),
-            state_path: state_path().expect("state path").display().to_string(),
+            state_path: crate::paths::daemon_state_file()
+                .expect("state path")
+                .display()
+                .to_string(),
             started_at: now.clone(),
             last_seen_at: now,
             build_identity: build_identity::current(),
@@ -6811,7 +6804,11 @@ mod tests {
             runtime_paths: capture_daemon_runtime_snapshot(),
             service_manager: None,
         };
-        write_lease(&state_path().expect("state path"), &state).expect("write lease");
+        write_lease(
+            &crate::paths::daemon_state_file().expect("state path"),
+            &state,
+        )
+        .expect("write lease");
     }
 
     impl RunnerExecDriver for EnqueueTestDriver {
@@ -6928,7 +6925,7 @@ mod tests {
     #[test]
     fn a_non_daemon_owner_lock_holder_reads_as_starting() {
         with_isolated_home(|_| {
-            let state = state_path().expect("state path");
+            let state = crate::paths::daemon_state_file().expect("state path");
             drop(acquire_daemon_owner_lock_at(&state, Duration::ZERO).expect("serve lock"));
             let _recovery = try_acquire_daemon_owner_lock()
                 .expect("recovery lock")
@@ -7011,7 +7008,7 @@ mod tests {
     fn a_free_owner_lock_reports_a_present_lease_dead() {
         with_isolated_home(|_| {
             let state = write_state("127.0.0.1:31002".parse().unwrap(), None).expect("lease");
-            assert!(pid_is_running(state.pid));
+            assert!(process_is_running(state.pid));
 
             let status = read_status().expect("status");
 
@@ -7032,7 +7029,7 @@ mod tests {
     #[test]
     fn a_held_owner_lock_reports_its_holder_as_the_live_lease() {
         with_isolated_home(|_| {
-            let state = state_path().expect("state path");
+            let state = crate::paths::daemon_state_file().expect("state path");
             let _lock = acquire_daemon_owner_lock_at(&state, Duration::ZERO).expect("serve lock");
             let lease = write_state("127.0.0.1:31003".parse().unwrap(), None).expect("lease");
 
@@ -7056,7 +7053,7 @@ mod tests {
     #[test]
     fn a_brief_probe_does_not_make_a_starting_serve_give_up() {
         with_isolated_home(|_| {
-            let state = state_path().expect("state path");
+            let state = crate::paths::daemon_state_file().expect("state path");
             let probe = try_acquire_daemon_owner_lock_at(&state)
                 .expect("probe lock")
                 .expect("lock is free");
@@ -7139,7 +7136,7 @@ mod tests {
             )
             .unwrap();
             let owner = controller
-                .start_run(crate::observation::NewRunRecord::builder("agent-task").build())
+                .start_run(crate::observation::NewRunRecordBuilder::new("agent-task").build())
                 .unwrap();
             let runner = events
                 .iter()
@@ -7460,10 +7457,6 @@ pub(super) fn error_response(status_code: u16, err: Error) -> HttpResponse {
     }
 }
 
-pub(crate) fn artifact_response_for_path(path: &str) -> Option<HttpResponse> {
-    artifact_download::route(path)
-}
-
 fn config_paths_body() -> Result<serde_json::Value> {
     // Boundary: one `GET /config/paths` request is one unit of work, so the rig
     // directory is joined onto the same root this response already
@@ -7486,7 +7479,7 @@ fn write_state(
     addr: SocketAddr,
     service_manager: Option<DaemonServiceManager>,
 ) -> Result<DaemonState> {
-    let path = state_path()?;
+    let path = crate::paths::daemon_state_file()?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| {
             Error::internal_io(e.to_string(), Some(format!("create {}", parent.display())))
@@ -7524,7 +7517,7 @@ fn write_state(
 }
 
 fn heartbeat_lease() -> Result<DaemonState> {
-    let path = state_path()?;
+    let path = crate::paths::daemon_state_file()?;
     let mut validation = validate_lease_file(&path)?;
     let Some(mut state) = validation
         .state
@@ -7642,7 +7635,7 @@ pub(crate) fn acquire_daemon_operation_lock() -> Result<DaemonOperationLock> {
 /// itself must neither wait behind a lifecycle command nor reclaim its lock,
 /// and must not recreate a removed state directory to look for it.
 pub(super) fn try_acquire_daemon_operation_lock() -> Result<Option<DaemonOperationLock>> {
-    let state = state_path()?;
+    let state = crate::paths::daemon_state_file()?;
     let Some(parent) = state.parent() else {
         return Ok(None);
     };
@@ -7657,7 +7650,7 @@ pub(super) fn try_acquire_daemon_operation_lock() -> Result<Option<DaemonOperati
 pub(super) fn acquire_daemon_operation_lock_with_wait(
     wait: Duration,
 ) -> Result<DaemonOperationLock> {
-    let state = state_path()?;
+    let state = crate::paths::daemon_state_file()?;
     let Some(parent) = state.parent() else {
         return Err(Error::internal_io(
             "daemon state path has no parent directory",
@@ -7739,7 +7732,7 @@ fn claim_daemon_operation_lock_after_wait(path: &Path) -> Result<DaemonOperation
             let live: Vec<u32> = holders
                 .iter()
                 .copied()
-                .filter(|pid| pid_is_running(*pid))
+                .filter(|pid| process_is_running(*pid))
                 .collect();
             if !live.is_empty() {
                 let mut error = Error::internal_unexpected(format!(
@@ -7808,7 +7801,7 @@ const DAEMON_OWNER_CONTENDER_FILE: &str = "owner.contender.json";
 /// holder writes no record: the lock file is emptied, so a probe reads it as
 /// held without an identity, which counts as starting.
 pub(super) fn try_acquire_daemon_owner_lock() -> Result<Option<DaemonOwnerLock>> {
-    let state = state_path()?;
+    let state = crate::paths::daemon_state_file()?;
     try_acquire_daemon_owner_lock_at(&state)
 }
 
@@ -7855,7 +7848,10 @@ pub(super) fn try_acquire_daemon_owner_lock_at(state: &Path) -> Result<Option<Da
 /// Retries for [`DAEMON_OWNER_LOCK_ACQUIRE_WINDOW`] so a brief probe cannot
 /// make a starting daemon exit.
 fn acquire_daemon_owner_lock() -> Result<DaemonOwnerLock> {
-    acquire_daemon_owner_lock_at(&state_path()?, DAEMON_OWNER_LOCK_ACQUIRE_WINDOW)
+    acquire_daemon_owner_lock_at(
+        &crate::paths::daemon_state_file()?,
+        DAEMON_OWNER_LOCK_ACQUIRE_WINDOW,
+    )
 }
 
 fn acquire_daemon_owner_lock_at(state: &Path, window: Duration) -> Result<DaemonOwnerLock> {
@@ -7942,7 +7938,7 @@ fn owner_holder_is_live(holder: &DaemonOwnerHolder) -> bool {
                 Some(identity),
             ) == crate::process::ProcessIdentityState::Live
         }
-        None => pid_is_running(holder.pid),
+        None => process_is_running(holder.pid),
     }
 }
 
@@ -8036,7 +8032,7 @@ pub(super) fn try_acquire_daemon_job_admission_fence() -> Result<Option<DaemonAd
 }
 
 fn daemon_admission_fence_timeout_error(wait: Duration) -> Error {
-    let path = state_path()
+    let path = crate::paths::daemon_state_file()
         .map(|state| state.with_file_name("admission.lock"))
         .unwrap_or_else(|_| PathBuf::from("daemon admission lock"));
     daemon_admission_fence_timeout_error_at(&path, wait)
@@ -8221,7 +8217,7 @@ fn pending_admission_report(reason: Option<String>) -> serde_json::Value {
 }
 
 fn drain_path() -> Result<std::path::PathBuf> {
-    Ok(state_path()?.with_extension("drain"))
+    Ok(crate::paths::daemon_state_file()?.with_extension("drain"))
 }
 
 fn daemon_draining() -> bool {
@@ -8229,7 +8225,7 @@ fn daemon_draining() -> bool {
     let Ok(lease) = std::fs::read_to_string(path) else {
         return false;
     };
-    validate_lease_file(&match state_path() {
+    validate_lease_file(&match crate::paths::daemon_state_file() {
         Ok(path) => path,
         Err(_) => return false,
     })
@@ -8243,7 +8239,7 @@ pub fn drain_then_replace(lease_id: &str) -> Result<()> {
     let _fence = try_acquire_daemon_job_admission_fence()?.ok_or_else(|| {
         Error::internal_unexpected("daemon admission busy; retry homeboy daemon recover")
     })?;
-    let state = validate_lease_file(&state_path()?)?
+    let state = validate_lease_file(&crate::paths::daemon_state_file()?)?
         .state
         .ok_or_else(|| Error::internal_unexpected("no daemon lease"))?;
     if state.lease_id != lease_id {
@@ -8339,7 +8335,7 @@ fn acquire_daemon_admission_lock() -> Result<DaemonAdmissionGuard> {
 }
 
 fn open_daemon_admission_lock() -> Result<(PathBuf, File)> {
-    let state = state_path()?;
+    let state = crate::paths::daemon_state_file()?;
     let parent = state
         .parent()
         .ok_or_else(|| Error::internal_unexpected("daemon state path has no parent directory"))?;

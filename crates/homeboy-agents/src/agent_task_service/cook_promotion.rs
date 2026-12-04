@@ -613,18 +613,20 @@ fn cook_gate_supervision(
         on_heartbeat: Arc::new({
             let run_id = run_id.clone();
             let gate_store = gate_store.clone();
+            let throttle =
+                std::sync::Mutex::new(agent_task_lifecycle::PromotionHeartbeatThrottle::default());
             move |status| {
-                agent_task_lifecycle::record_promotion_progress_in_store(
+                let due = throttle
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .due(status.runner_job_id.as_deref(), std::time::Instant::now());
+                if !due {
+                    return Ok(());
+                }
+                agent_task_lifecycle::record_promotion_gate_heartbeat_in_store(
                     &gate_store,
                     &run_id,
-                    "gate",
-                    None,
-                    Some(&format!(
-                        "gate elapsed={}ms last-progress={}ms",
-                        status.elapsed_ms,
-                        status.last_progress_ms_ago.unwrap_or(status.elapsed_ms),
-                    )),
-                    Some(&status.output_tail),
+                    &status,
                 )
             }
         }),
@@ -640,6 +642,8 @@ fn cook_gate_supervision(
             // does not: regating a preserved candidate is the path that
             // mission cancellation keeps open.
             let fenced_at_start = fenced();
+            let cancel_store = lifecycle_store.clone();
+            let run_id = run_id.clone();
             // A signalled terminal continuation worker stops its gates too
             // (#19844). The scope is captured because gate supervision may be
             // polled off this thread.
@@ -649,6 +653,7 @@ fn cook_gate_supervision(
                     .as_ref()
                     .is_some_and(|scope| scope.stop_requested().is_some())
                     || (!fenced_at_start && fenced())
+                    || super::cook_gate_setup::promotion_cancel_requested(&cancel_store, &run_id)
             }
         }),
     }
@@ -1808,7 +1813,7 @@ fn regate_candidate_gates_owned(
     // scope: they reach the gate runner without explicit supervision and rely
     // on the active scope for the declared budgets on a Lab runner (#15856).
     let supervision = replacement_gate_supervision(&gates);
-    let repro = gates.repro.clone();
+    let declared_gates = gates.clone();
     let job_submission: std::rc::Rc<dyn Fn(&str, &str, &Value) -> Result<()>> = {
         let lifecycle_store = lifecycle_store.clone();
         let run_id = run_id.to_string();
@@ -1892,7 +1897,7 @@ fn regate_candidate_gates_owned(
         super::cook_baseline::compare_gate_failures_to_verified_base(
             &observation_store,
             &mut replacement,
-            &repro,
+            &declared_gates,
             &target_path,
             &verified_base.sha,
             gate_timeout,
@@ -2170,7 +2175,7 @@ pub(crate) fn replacement_gate_execution_owner_live(
 fn owns_replacement_gate(record: &agent_task_lifecycle::AgentTaskRunRecord) -> bool {
     record
         .run_owner(ReplacementGate)
-        .is_some_and(|owner| owner.process.pid == std::process::id())
+        .is_some_and(|owner| owner.pid() == Some(std::process::id()))
 }
 
 /// Written immediately before the first replacement gate command executes.
@@ -2299,7 +2304,7 @@ impl AdmittedGateJob {
         serde_json::json!({
             "runner_id": self.runner_id,
             "job_id": self.job_id,
-            "owner_pid": self.owner_pid,
+            (crate::agent_task_lifecycle::run_owner::OWNER_PID_DETAIL): self.owner_pid,
             "status": self.state.status,
             "running": self.running(),
             "adoptable": self.adoptable(),
@@ -2328,7 +2333,7 @@ fn dead_owner_admitted_gate_jobs(
     }
     let owner_pid = record
         .run_owner(ReplacementGate)
-        .map(|owner| owner.process.pid);
+        .and_then(|owner| owner.pid());
     let jobs = entry["jobs"].as_array()?;
     Some(
         jobs.iter()

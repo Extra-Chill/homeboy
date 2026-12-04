@@ -431,6 +431,7 @@ fn isolated_gate_discovers_only_selected_extension_copies_with_replayable_proven
             id: "selected-fixture".to_string(),
             source: selected.display().to_string(),
             identity: None,
+            sealed_manifest: None,
         }],
         ..AgentTaskGateEnvironmentPolicy::default()
     };
@@ -539,6 +540,7 @@ fn isolated_gate_resolves_a_symlinked_extension_root_with_source_provenance() {
             id: "selected-fixture".to_string(),
             source: link.display().to_string(),
             identity: None,
+            sealed_manifest: None,
         }],
         ..AgentTaskGateEnvironmentPolicy::default()
     };
@@ -594,6 +596,7 @@ fn replay_policy_rejects_extension_content_drift_after_candidate_evidence() {
             id: "selected-fixture".to_string(),
             source: source.path().display().to_string(),
             identity: None,
+            sealed_manifest: None,
         }],
         ..AgentTaskGateEnvironmentPolicy::default()
     };
@@ -679,6 +682,7 @@ fn isolated_gate_shared_closure_runs_rust_inventory_and_tests_and_rejects_drift(
         id: "rust".to_string(),
         source: rust.display().to_string(),
         identity: None,
+        sealed_manifest: None,
     };
     let runtime = tempfile::tempdir().unwrap();
     let home = runtime.path().join("home");
@@ -746,6 +750,77 @@ fn isolated_gate_shared_closure_runs_rust_inventory_and_tests_and_rejects_drift(
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn gate_extension_symlinks_survive_sealing_and_materialization() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("fixture");
+    let link = "node_modules/.bin/tool";
+    let target = "../tool/bin/tool.js";
+    fs::create_dir_all(source.join("node_modules/.bin")).unwrap();
+    fs::create_dir_all(source.join("node_modules/tool/bin")).unwrap();
+    fs::write(source.join("node_modules/tool/bin/tool.js"), "tool").unwrap();
+    symlink(target, source.join(link)).unwrap();
+    let input = AgentTaskGateExtensionInput {
+        id: "fixture".into(),
+        source: source.display().to_string(),
+        identity: None,
+        sealed_manifest: None,
+    };
+    let seal = root.path().join("sealed");
+    let (sealed, expected) =
+        placement::seal_extension_resources(&seal, std::slice::from_ref(&input)).unwrap();
+    assert_eq!(
+        fs::read_link(Path::new(&sealed[0].source).join(link)).unwrap(),
+        Path::new(target)
+    );
+    let home = root.path().join("gate-home");
+    let mut report = AgentTaskGateEnvironment::default();
+    materialize_extension_inputs(&mut report, &home, &sealed).unwrap();
+    placement::verify_extension_resource_closure(&expected, &report.extension_inputs).unwrap();
+    let installed = home
+        .join(&report.extension_inputs[0].destination)
+        .join(link);
+    assert_eq!(fs::read_link(&installed).unwrap(), Path::new(target));
+    assert_eq!(fs::read_to_string(installed).unwrap(), "tool");
+
+    fs::remove_file(source.join(link)).unwrap();
+    symlink("../tool/bin/./tool.js", source.join(link)).unwrap();
+    assert_ne!(
+        extension_tree_identity(&source).unwrap(),
+        expected[0].identity
+    );
+
+    // From node_modules/.bin, ../../outside stays inside the root but is
+    // dangling. From this shallower link directory it actually escapes.
+    fs::create_dir_all(source.join("bin")).unwrap();
+    fs::write(root.path().join("outside"), "private").unwrap();
+    let escape = source.join("bin/escape");
+    symlink("../../outside", &escape).unwrap();
+    let mut gates = VerifyGateOptions::default();
+    gates.gate_environment.isolate_home = true;
+    gates.gate_environment.extension_inputs = vec![input];
+    let preview_error = gates.validate_extension_inputs().unwrap_err();
+    assert!(
+        preview_error.message.contains("bin/escape"),
+        "{preview_error}"
+    );
+    assert!(preview_error.message.contains("escapes the input root"));
+    let seal_error =
+        placement::seal_extension_resources(&seal, &gates.gate_environment.extension_inputs)
+            .unwrap_err();
+    assert_eq!(preview_error.message, seal_error.message);
+
+    fs::remove_file(&escape).unwrap();
+    symlink(source.join("node_modules/tool/bin/tool.js"), &escape).unwrap();
+    let error = gates.validate_extension_inputs().unwrap_err();
+    assert!(
+        error.message.contains("bin/escape") && error.message.contains("target must be relative")
+    );
+}
+
 #[test]
 fn isolated_gate_shared_closure_resolves_installed_metadata_and_rejects_unsafe_paths() {
     let root = tempfile::tempdir().unwrap();
@@ -768,6 +843,7 @@ fn isolated_gate_shared_closure_resolves_installed_metadata_and_rejects_unsafe_p
         id: "fixture".to_string(),
         source: source.display().to_string(),
         identity: None,
+        sealed_manifest: None,
     };
     let mut report = AgentTaskGateEnvironment::default();
     materialize_extension_inputs(&mut report, &home, &[input.clone()]).unwrap();

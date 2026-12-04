@@ -629,7 +629,14 @@ pub(super) fn run_cook_with_runtime(
                 error
             );
         }
+    } else {
+        drop(driver);
     }
+    // A base observation still running on a loaded runner must not hold the
+    // Cook: its continuation gates the candidate as soon as the driver lease
+    // is free, and this wait is not execution time.
+    drop(_execution);
+    super::cook_baseline::join_deferred_base_observations();
     result
 }
 

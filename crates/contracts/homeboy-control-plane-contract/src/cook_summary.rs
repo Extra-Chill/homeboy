@@ -6,6 +6,7 @@
 //! caller reads `.cook_summary.status` identically everywhere instead of
 //! grepping surface-specific payloads.
 
+use homeboy_engine_primitives::text::truncate_chars_including_suffix;
 use serde::{Deserialize, Serialize};
 
 pub const COOK_SUMMARY_SCHEMA: &str = "homeboy/cook-summary/v1";
@@ -115,8 +116,8 @@ pub struct CookSummary {
     /// `candidate_recoverable`, `succeeded`, `partial_failure`, `failed`,
     /// `cancelled`, `unknown`).
     pub phase: String,
-    /// The run's execution ended. A `continuing` run is terminal but still
-    /// carried by its continuation owner.
+    /// The Cook has settled. This stays false while a live continuation
+    /// owns the attempt, even if the provider execution has ended.
     pub terminal: bool,
     /// The candidate (or published) commit.
     pub head_sha: Option<String>,
@@ -204,21 +205,29 @@ impl CookSummary {
         }
         for gate in &mut self.gates {
             gate.failing_tests.truncate(COOK_SUMMARY_FAILING_TEST_LIMIT);
-            gate.reason = gate
-                .reason
-                .as_deref()
-                .map(|reason| truncated(reason, COOK_SUMMARY_GATE_REASON_MAX_CHARS));
+            gate.reason = gate.reason.as_deref().map(|reason| {
+                truncate_chars_including_suffix(reason, COOK_SUMMARY_GATE_REASON_MAX_CHARS, "...")
+            });
         }
-        self.notification = self
-            .notification
-            .as_deref()
-            .map(|notification| truncated(notification, COOK_SUMMARY_NOTIFICATION_MAX_CHARS));
+        self.notification = self.notification.as_deref().map(|notification| {
+            truncate_chars_including_suffix(
+                notification,
+                COOK_SUMMARY_NOTIFICATION_MAX_CHARS,
+                "...",
+            )
+        });
         // Undelivered items are the accounting's point: keep them first.
         self.delivery.sort_by_key(CookDeliveryItem::is_delivered);
         self.delivery.truncate(COOK_SUMMARY_DELIVERY_LIMIT);
         for item in &mut self.delivery {
-            item.item = bounded_text(&item.item);
-            item.reason = item.reason.as_deref().map(bounded_text);
+            item.item = truncate_chars_including_suffix(
+                &item.item,
+                COOK_SUMMARY_DELIVERY_TEXT_MAX_CHARS,
+                "...",
+            );
+            item.reason = item.reason.as_deref().map(|reason| {
+                truncate_chars_including_suffix(reason, COOK_SUMMARY_DELIVERY_TEXT_MAX_CHARS, "...")
+            });
         }
         while self.serialized_len() > COOK_SUMMARY_MAX_BYTES {
             if let Some(gate) = self
@@ -311,18 +320,6 @@ impl CookSummary {
         }
         Ok(())
     }
-}
-
-fn bounded_text(text: &str) -> String {
-    truncated(text, COOK_SUMMARY_DELIVERY_TEXT_MAX_CHARS)
-}
-
-fn truncated(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_string();
-    }
-    let kept: String = text.chars().take(max_chars - 3).collect();
-    format!("{kept}...")
 }
 
 #[cfg(test)]

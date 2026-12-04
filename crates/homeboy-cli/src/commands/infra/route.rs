@@ -149,13 +149,6 @@ pub(crate) fn route_after_parse_with_provenance(
     }
 
     // This is a command safety boundary, not an offload fallback decision.
-    // Reject before resolving any source workspace so explicit local execution
-    // cannot be obscured by unrelated route-materialization failures.
-    if cli.placement == homeboy::cli_surface::Placement::Local
-        && destructive_fuzz_requires_lab(&cli.command)
-    {
-        return Err(destructive_fuzz_local_execution_error());
-    }
 
     if let (Some(runner_id), Commands::Rig(args)) = (cli.runner.as_deref(), &cli.command) {
         if let Some(rig_id) = args.up_dry_run_rig_id() {
@@ -556,9 +549,6 @@ fn dispatch_materialized_lab_command(
                     route_runner_id,
                     Some("Lab dispatch did not run the command"),
                 ));
-            }
-            if destructive_fuzz_requires_lab(&cli.command) {
-                return Err(destructive_fuzz_local_execution_error());
             }
             if let Some(warning) = agent_task_local_fanout_warning(&cli.command, lab_readiness) {
                 eprintln!("{warning}");
@@ -2130,6 +2120,16 @@ fn supervise_terminal_cook_worker(
             Some(&worker.start_identity),
         ) {
             ProcessIdentityState::Live | ProcessIdentityState::Unverifiable => {
+                let mut progress = progress;
+                if let Ok(record) = agent_task_lifecycle::exact_record(&request.run_id) {
+                    if let Some(live) = agent_task_lifecycle::cook_live_phase(&record) {
+                        progress["live_phase"] = serde_json::json!(live);
+                        if let Some(wait) = live.admission_wait {
+                            progress["waiting_for"] = serde_json::json!(wait.waiting_for);
+                            progress["next_check_at"] = serde_json::json!(wait.next_check_at);
+                        }
+                    }
+                }
                 return Ok(WorkJobStep::Continue {
                     checkpoint: to_checkpoint(&request)?,
                     progress,
@@ -2184,21 +2184,20 @@ fn supervise_terminal_cook_worker(
     }
 
     let store = crate::agents::agent_task_service::CookRecipeStore::from_current_data_root()?;
-    let wait = match crate::agents::agent_task_service::terminal_cook_supervision_step(
+    match crate::agents::agent_task_service::terminal_cook_supervision_step(
         &store,
         &request.cook_id,
         &request.run_id,
     )? {
         Some(WorkJobStep::Complete(result)) => return Ok(WorkJobStep::Complete(result)),
-        Some(WorkJobStep::Continue { wait, .. }) => Some(wait),
-        None => None,
-    };
-    if let Some(wait) = wait {
-        return Ok(WorkJobStep::Continue {
-            checkpoint: to_checkpoint(&request)?,
-            progress,
-            wait,
-        });
+        Some(WorkJobStep::Continue { wait, progress, .. }) => {
+            return Ok(WorkJobStep::Continue {
+                checkpoint: to_checkpoint(&request)?,
+                progress,
+                wait,
+            })
+        }
+        None => {}
     }
     request.worker = Some(spawn_terminal_cook_worker(&request)?);
     Ok(WorkJobStep::Continue {
@@ -2452,6 +2451,7 @@ fn schedule_terminal_cook_continuation_with(
 
 pub(crate) fn register_execution_orchestration() {
     crate::agents::agent_task_service::register_execution_step_hooks();
+    crate::agents::agent_task_service::register_cook_feedback_work();
     crate::agents::agent_task_service::register_execution_step_runner_target(Arc::new(
         homeboy::runner::lab_runner_wait_target,
     ));
@@ -4860,7 +4860,7 @@ fn placement_outcome_target<'a>(
 mod local_detach;
 mod rig_source;
 use rig_source::*;
-fn is_runs_list_runner_option(args: &[String]) -> bool {
+pub(crate) fn is_runs_list_runner_option(args: &[String]) -> bool {
     let Some(runs_index) = args.iter().position(|arg| arg == "runs") else {
         return false;
     };
@@ -4883,7 +4883,6 @@ fn is_command_local_runner_option(command: &Commands) -> bool {
         // This command coordinates its own sync and runner executions. Routing
         // the coordinator itself would make its child executions re-enter Lab.
         Commands::Extension(args) => args.owns_runner_execution(),
-        Commands::Fuzz(args) => args.consumes_runner_as_plan_input(),
         _ => false,
     }
 }
@@ -5013,26 +5012,6 @@ fn lab_offload_command_for_materialized_args(
         )
     })?;
     lab_offload_command(&cli.command)
-}
-
-fn destructive_fuzz_requires_lab(command: &Commands) -> bool {
-    matches!(
-        command,
-        Commands::Fuzz(args) if args.destructive_local_execution_requires_override()
-    )
-}
-
-fn destructive_fuzz_local_execution_error() -> homeboy::core::Error {
-    homeboy::core::Error::validation_invalid_argument(
-        "allow_local_destructive_fuzz",
-        "destructive fuzz refused local controller execution".to_string(),
-        Some("--allow-destructive".to_string()),
-        Some(vec![
-            "Use --placement lab or pass --runner <runner-id> to run destructive fuzz on Lab.".to_string(),
-            "Configure a default Lab runner so destructive fuzz offloads automatically.".to_string(),
-            "If local execution is absolutely intentional, pass --allow-local-destructive-fuzz together with --allow-destructive.".to_string(),
-        ]),
-    )
 }
 
 fn lab_route_source_path_args(

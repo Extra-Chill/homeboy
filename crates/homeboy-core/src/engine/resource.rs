@@ -360,7 +360,7 @@ mod tests {
         )
         .unwrap();
         let timing_run = timing_store
-            .start_run(crate::observation::NewRunRecord::builder("test").build())
+            .start_run(crate::observation::NewRunRecordBuilder::new("test").build())
             .unwrap();
         let _timing = crate::observation::phase_context::for_run(&timing_store, &timing_run.id);
 

@@ -837,7 +837,6 @@ pub(super) fn prepare_attempt_workspace(
         candidate_baseline,
         scratch_root,
         scratch_root,
-        &HarvestExecutionContext::default(),
     )
 }
 
@@ -847,7 +846,6 @@ pub(super) fn prepare_attempt_workspace_in_root(
     candidate_baseline: Option<&crate::agent_task::AgentTaskCandidate>,
     scratch_root: &Path,
     data_root: &Path,
-    context: &HarvestExecutionContext,
 ) -> Result<Option<Arc<AttemptWorkspace>>, HarvestError> {
     let Some(root) = request.workspace.root.as_deref().map(PathBuf::from) else {
         return Ok(None);
@@ -966,10 +964,6 @@ pub(super) fn prepare_attempt_workspace_in_root(
         request.metadata["cook_hydrate_dependencies"]
             .as_bool()
             .unwrap_or(true),
-        context
-            .snapshot_signaled()
-            .then(|| homeboy_core::deps::runner_cache::workspace_family(&root))
-            .flatten(),
     );
     request.metadata["cook_attempt_workspace_setup"] = setup;
     let attempt_base_sha = run_git_trimmed(&attempt_root, &["rev-parse", "HEAD"])?;
@@ -1017,7 +1011,6 @@ fn hydrate_attempt_workspace(
     source_root: &Path,
     component_id: Option<String>,
     hydrate_dependencies: bool,
-    runner_workspace_root: Option<PathBuf>,
 ) -> serde_json::Value {
     let mut outcomes = Vec::new();
     if let Some(outcome) = homeboy_core::deps::hydrate_git_submodules(
@@ -1033,13 +1026,7 @@ fn hydrate_attempt_workspace(
         attempt_root,
         hydrate_dependencies,
         ATTEMPT_SETUP_WORKSPACE,
-        &homeboy_core::deps::DependencyHydrationPolicy {
-            environment: homeboy_core::deps::DependencyHydrationEnvironment {
-                runner_workspace_root,
-                ..Default::default()
-            },
-            ..Default::default()
-        },
+        &homeboy_core::deps::DependencyHydrationPolicy::default(),
         component_id.as_deref(),
         None,
     ) {

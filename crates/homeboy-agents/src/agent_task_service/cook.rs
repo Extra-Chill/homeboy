@@ -1318,7 +1318,7 @@ pub fn live_owner_continuation_denial(
     );
     error.details["continuation_admission"] = serde_json::json!({
         "first_authoritative_denial": "live_owner_in_progress",
-        "owner_pid": child_owner_pid.or_else(|| record.owner_pid()),
+        (crate::agent_task_lifecycle::run_owner::OWNER_PID_DETAIL): child_owner_pid.or_else(|| record.owner_pid()),
         "phase": phase,
         "status_command": format!("homeboy agent-task status {}", record.run_id),
         "logs_command": format!("homeboy runs logs {}", record.run_id),
@@ -1396,7 +1396,7 @@ pub fn cook_continuation_owner_denial(
     );
     error.details["continuation_admission"] = serde_json::json!({
         "first_authoritative_denial": "live_owner_in_progress",
-        "owner_pid": owner.trim().parse::<u32>().ok(),
+        (crate::agent_task_lifecycle::run_owner::OWNER_PID_DETAIL): owner.trim().parse::<u32>().ok(),
         "phase": phase,
         "status_command": format!("homeboy agent-task status {}", record.run_id),
         "logs_command": format!("homeboy runs logs {}", record.run_id),
@@ -1882,7 +1882,9 @@ mod cook_deadline_tests {
 
         let error = live_owner_continuation_denial(&record).expect("live gate owner denial");
         assert_eq!(
-            error.details["continuation_admission"]["owner_pid"], gate_owner_pid,
+            error.details["continuation_admission"]
+                [crate::agent_task_lifecycle::run_owner::OWNER_PID_DETAIL],
+            gate_owner_pid,
             "the batch parent PID is not the gate owner"
         );
         assert_eq!(error.details["continuation_admission"]["phase"], "gate");
@@ -1891,7 +1893,8 @@ mod cook_deadline_tests {
         let error = live_owner_continuation_denial(&record)
             .expect("live exact-child gate owner fences a dead parent");
         assert_eq!(
-            error.details["continuation_admission"]["owner_pid"],
+            error.details["continuation_admission"]
+                [crate::agent_task_lifecycle::run_owner::OWNER_PID_DETAIL],
             gate_owner_pid
         );
     }

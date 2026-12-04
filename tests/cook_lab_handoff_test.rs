@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use homeboy::agents::agent_task_lifecycle::{self, AgentTaskLifecycleStore};
 use homeboy_core::api_jobs::JobStore;
-use homeboy_core::observation::{NewRunRecord, ObservationStore, RunListFilter};
+use homeboy_core::observation::{ObservationStore, RunListFilter};
 use homeboy_core::test_support::{bounded_output, HermeticTestContext, TestBinary};
 
 /// Run the fixture binary through the shared hermetic harness.
@@ -1236,7 +1236,7 @@ fn detached_cook_admission_does_not_schedule_unrelated_recovery_records() {
     for index in 0..100 {
         store
             .start_run_with_id(
-                NewRunRecord::builder("runner_execution")
+                homeboy::core::observation::NewRunRecordBuilder::new("runner_execution")
                     .cwd_path(Path::new("/workspace"))
                     .metadata(serde_json::json!({
                         "kind": "runner_exec",

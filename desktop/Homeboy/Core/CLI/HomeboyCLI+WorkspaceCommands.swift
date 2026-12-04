@@ -4,10 +4,10 @@ import Foundation
 extension HomeboyCLI {
     // MARK: - Workspace Status Command
 
-    /// Run `homeboy status --full` to get full context including extensions and components
+    /// Run `homeboy project status --full` to get full context including extensions and components
     /// This is the primary way the desktop app discovers the workspace state
     func initWorkspace() async throws -> InitOutput {
-        let args = HomeboyCommandRegistry.arguments("status", appending: ["--full"])
+        let args = HomeboyCommandRegistry.arguments("project status", appending: ["--full"])
         return try await cli.executeCommand(args, dataType: InitOutput.self, source: "Status", timeout: 30)
     }
 

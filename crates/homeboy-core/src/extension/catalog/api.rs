@@ -56,7 +56,6 @@ fn api_descriptor_from_manifest(extension: &ExtensionManifest) -> ExtensionApiDe
         ExtensionCapability::Test,
         ExtensionCapability::Build,
         ExtensionCapability::Bench,
-        ExtensionCapability::Fuzz,
         ExtensionCapability::Trace,
         ExtensionCapability::Deps,
     ]

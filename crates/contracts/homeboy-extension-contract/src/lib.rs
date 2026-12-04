@@ -25,9 +25,7 @@
 //! detail resolvers. [`exec_context`] belongs here too: it is the environment
 //! contract an extension script reads at execution time.
 //!
-//! Modules reached only indirectly are still part of this surface. `fuzz_config`
 //! is glob-imported by [`manifest`], and `runtime_helper` is reached through
-//! `fuzz_config` and `workload_kind`. [`workload_kind`] (the extension-declared
 //! `workloads.<kind>` sections) is manifest schema; [`workload_result`] (the
 //! generic envelope every kind's runner writes) is an extension-produced
 //! result.
@@ -146,7 +144,6 @@ pub mod exec_context;
 pub mod extension_contract_producer;
 pub mod external_check_detail_resolver;
 pub mod external_storage_retention;
-pub mod fuzz_config;
 pub mod hook_event;
 pub mod manifest;
 pub mod manifest_action_config;

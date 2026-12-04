@@ -9,6 +9,7 @@
 
 pub mod artifact_ref_scheme;
 pub mod baseline;
+pub mod bounded_io;
 pub mod canonical_json;
 pub mod cargo_target;
 pub mod clock;
@@ -18,7 +19,6 @@ pub mod command_path;
 pub mod content_hash;
 pub mod detail_output;
 pub mod fs_index_lock;
-pub mod git_remote_tracking_authority;
 pub mod host_telemetry;
 pub mod identifier;
 pub mod local_files;

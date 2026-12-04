@@ -484,6 +484,9 @@ pub(super) fn run_gate_argv(
             visibility,
             reveal_policy,
             environment: with_controller_extension_sources(gate_environment, cwd),
+            required_environment_features: placement::required_environment_features(
+                gate_environment,
+            )?,
             package_artifacts: package_artifacts.to_vec(),
             declared_plan: declared_plan.cloned(),
             timeout_seconds,
@@ -506,11 +509,37 @@ pub(super) fn run_gate_argv(
     let (permit, wait) = match homeboy_engine_primitives::phase_timing::PhaseTimer::current().time(
         "stage.local_gate_admission",
         || {
-            admission::acquire(cwd, index, || {
-                execution
-                    .supervision
-                    .is_some_and(|policy| (policy.is_cancelled)())
-            })
+            let started = std::time::Instant::now();
+            let mut last = None::<(String, std::time::Instant)>;
+            admission::acquire(
+                cwd,
+                index,
+                || {
+                    execution
+                        .supervision
+                        .is_some_and(|policy| (policy.is_cancelled)())
+                },
+                |reason, poll| {
+                    if let Some(policy) = execution.supervision {
+                        if last.as_ref().is_none_or(|(prior, at)| {
+                            prior != reason || at.elapsed() >= policy.heartbeat_interval
+                        }) {
+                            (policy.on_heartbeat)(&AgentTaskGateLiveStatus {
+                                visibility,
+                                reveal_policy,
+                                elapsed_ms: started.elapsed().as_millis(),
+                                admission_wait: Some(super::GateAdmissionWait {
+                                    waiting_for: reason.to_owned(),
+                                    next_check_at: chrono::Utc::now() + poll,
+                                }),
+                                ..Default::default()
+                            })?;
+                            last = Some((reason.to_owned(), std::time::Instant::now()));
+                        }
+                    }
+                    Ok(())
+                },
+            )
         },
     )? {
         admission::Admission::Admitted(permit, wait) => (permit, wait),
@@ -763,7 +792,9 @@ pub(super) fn run_gate_argv_local(
                     let live_status = AgentTaskGateLiveStatus {
                         visibility,
                         reveal_policy,
+                        admission_wait: None,
                         elapsed_ms: heartbeat.elapsed.as_millis(),
+                        runner_job_id: None,
                         last_progress_ms_ago: heartbeat
                             .last_progress_elapsed
                             .map(|elapsed| elapsed.as_millis()),

@@ -622,14 +622,14 @@ mod guidance_tests {
 #[cfg(test)]
 mod stale_runner_tests {
     use super::*;
-    use crate::observation::{NewRunRecord, ObservationStore};
+    use crate::observation::ObservationStore;
 
     #[test]
     fn stale_runner_child_finalizes_matching_running_observation() {
         crate::test_support::with_isolated_home(|_| {
             let store = ObservationStore::open_initialized().expect("store");
             let started = store
-                .start_run(NewRunRecord::builder("bench").build())
+                .start_run(crate::observation::NewRunRecordBuilder::new("bench").build())
                 .expect("run");
             let run_id = started.id;
             let job = StaleRunnerJobInfo {

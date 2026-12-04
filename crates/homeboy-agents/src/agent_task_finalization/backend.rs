@@ -1323,7 +1323,10 @@ mod remote_base_tests {
                     &super::super::tests::options(),
                     "feature",
                     &[],
-                    super::super::build_finalization_proof(&super::super::tests::options(), vec![]),
+                    super::super::proof::build_finalization_proof(
+                        &super::super::tests::options(),
+                        vec![],
+                    ),
                     &base("main", &sha),
                 );
                 intent.target.publication_route = Some(route.clone());

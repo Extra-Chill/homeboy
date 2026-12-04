@@ -15,9 +15,9 @@ use std::time::Duration;
 use crate::error::{Error, Result};
 use crate::execution_contract::encode_uri_component;
 use crate::process::{
-    pid_has_ownership_token, pid_is_running, signal_pid, wait_for_pid_exit, SIGNAL_KILL,
-    SIGNAL_TERMINATE,
+    pid_has_ownership_token, signal_pid, wait_for_pid_exit, SIGNAL_KILL, SIGNAL_TERMINATE,
 };
+use homeboy_engine_primitives::command::process_is_running;
 use serde::Serialize;
 
 use super::acquire_daemon_job_admission_fence;
@@ -64,7 +64,7 @@ fn failed_startup_guard_reaps_its_exact_launcher_even_with_a_corrupt_lease() {
             }
             drop(attempt);
             assert!(
-                !pid_is_running(pid),
+                !process_is_running(pid),
                 "unpublished owned launcher must be reaped"
             );
             let mut status = 0;
@@ -372,7 +372,7 @@ pub(super) fn terminate_service_managed_daemon(state: &super::DaemonState) -> Re
         &super::DaemonLeaseIdentity::from_state(state),
     )?;
     if current.pid != state.pid
-        || !pid_is_running(state.pid)
+        || !process_is_running(state.pid)
         || !super::probe_daemon_owner_lock_at(&path)?
             .holder()
             .is_some_and(|holder| holder.published(&current))
@@ -427,7 +427,7 @@ pub fn ensure_running_with_replacement_operation(
         .state
         .filter(|state| state.startup_token == operation_id)
     {
-        if pid_is_running(state.pid) {
+        if process_is_running(state.pid) {
             return Ok(DaemonStartResult {
                 pid: state.pid,
                 address: state.address,
@@ -479,7 +479,7 @@ pub struct DaemonAttestAbsentResult {
 pub fn attest_absent(job_ids: &[uuid::Uuid]) -> Result<DaemonAttestAbsentResult> {
     let _lock = acquire_daemon_operation_lock()?;
     let _admission_fence = acquire_daemon_job_admission_fence()?;
-    let state_path = super::state_path()?;
+    let state_path = crate::paths::daemon_state_file()?;
     let owner_lock = try_acquire_daemon_owner_lock()?;
     let (live_lease_id, ownership_proof) = if owner_lock.is_some() {
         (
@@ -529,7 +529,7 @@ fn ensure_running_locked(addr: &str) -> Result<DaemonStartResult> {
     ensure_running_with_operations(
         acquire_daemon_operation_lock,
         read_status,
-        pid_is_running,
+        process_is_running,
         || start_or_return_live_unlocked(addr),
     )
 }
@@ -537,7 +537,7 @@ fn ensure_running_locked(addr: &str) -> Result<DaemonStartResult> {
 fn ensure_running_with_operations<Lock, AcquireLock, ReadStatus, PidIsRunning, Start>(
     acquire_lock: AcquireLock,
     read_status: ReadStatus,
-    pid_is_running: PidIsRunning,
+    probe_pid: PidIsRunning,
     start: Start,
 ) -> Result<DaemonStartResult>
 where
@@ -549,7 +549,7 @@ where
     let _lock = acquire_lock()?;
     let status = read_status()?;
     if let Some(state) = status.state {
-        if status.reachable && pid_is_running(state.pid) {
+        if status.reachable && probe_pid(state.pid) {
             return Ok(DaemonStartResult {
                 pid: state.pid,
                 address: state.address,
@@ -947,7 +947,7 @@ fn cleanup_startup_lease_at_path(startup_token: &str, state_path: &Path) -> Resu
     };
     if let Some(state) = state.filter(|state| state.startup_token == startup_token) {
         let identity = super::DaemonLeaseIdentity::from_state(&state);
-        if !pid_is_running(state.pid) {
+        if !process_is_running(state.pid) {
             super::remove_lease_if_identity_matches(state_path, &identity)?;
             cleanup.push(format!(
                 "startup cleanup observed an exit race and removed the stale token lease for pid {}",
@@ -994,7 +994,7 @@ fn terminate_token_owned_startup_process(
         startup_token,
         super::FORCE_STOP_WAIT,
         |pid, token| pid_has_ownership_token(pid, DAEMON_STARTUP_TOKEN_ENV, token),
-        pid_is_running,
+        process_is_running,
         signal_pid,
         wait_for_pid_exit,
     )
@@ -1212,8 +1212,12 @@ fn spawn_and_wait_for_lease_attempt(
     })?;
     // Recheck at the actual spawn boundary, including startup retries.
     super::service_manager::refuse_managed_spawn()?;
-    let mut command = daemon_command(exe);
+    let user_manager = user_manager_runtime_dir();
+    let mut command = daemon_command(exe, user_manager.is_some());
     configure_daemon_environment(&mut command, std::env::vars_os());
+    if let Some(runtime_dir) = &user_manager {
+        command.env("XDG_RUNTIME_DIR", runtime_dir);
+    }
     // The spawned process is the daemon itself: its PID is the lease PID. The
     // startup token in argv is the portable, exact ownership proof used when a
     // platform cannot inspect a process environment.
@@ -1358,8 +1362,8 @@ impl DaemonLog {
 /// give its jobs kernel-enforced cgroups. With a systemd user manager it starts
 /// in its own delegated scope instead; `--scope` execs the daemon in place, so
 /// the spawned PID stays the lease PID (#18449).
-fn daemon_command(exe: PathBuf) -> Command {
-    if keeps_test_process_group() || !systemd_user_manager_reachable() {
+fn daemon_command(exe: PathBuf, user_manager: bool) -> Command {
+    if keeps_test_process_group() || !user_manager {
         return Command::new(exe);
     }
     let mut command = Command::new("systemd-run");
@@ -1374,13 +1378,32 @@ fn keeps_test_process_group() -> bool {
     cfg!(debug_assertions) && std::env::var_os(TEST_KEEP_DAEMON_IN_PROCESS_GROUP_ENV).is_some()
 }
 
-fn systemd_user_manager_reachable() -> bool {
-    cfg!(target_os = "linux")
-        && std::env::var_os("XDG_RUNTIME_DIR")
-            .is_some_and(|dir| Path::new(&dir).join("systemd/private").exists())
-        && std::env::var_os("PATH").is_some_and(|path| {
+/// The runtime directory of this user's systemd manager, when one is
+/// reachable. Callers with a scrubbed environment (a workflow step that admits
+/// only `HOME` and `PATH`, cron) have no `XDG_RUNTIME_DIR`, yet the manager is
+/// still at its fixed per-user path; without this fallback their daemon would
+/// start inside the caller's own cgroup and die with it.
+fn user_manager_runtime_dir() -> Option<PathBuf> {
+    if !cfg!(target_os = "linux")
+        || !std::env::var_os("PATH").is_some_and(|path| {
             std::env::split_paths(&path).any(|dir| dir.join("systemd-run").is_file())
         })
+    {
+        return None;
+    }
+    // SAFETY: getuid cannot fail.
+    let per_user = PathBuf::from(format!("/run/user/{}", unsafe { libc::getuid() }));
+    reachable_user_manager(
+        std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+        per_user,
+    )
+}
+
+fn reachable_user_manager(inherited: Option<PathBuf>, per_user: PathBuf) -> Option<PathBuf> {
+    inherited
+        .into_iter()
+        .chain([per_user])
+        .find(|dir| dir.join("systemd/private").exists())
 }
 
 fn detach_from_launcher_session(command: &mut Command) {
@@ -1531,6 +1554,34 @@ fn default_artifact_output_path(artifact_id: &str) -> PathBuf {
 #[cfg(test)]
 mod termination_tests {
     use super::*;
+
+    /// A launcher whose environment lost `XDG_RUNTIME_DIR` still starts its
+    /// daemon under the user manager, so the daemon outlives the launcher's
+    /// cgroup (a workflow step's cgroup is stopped when the step ends).
+    #[test]
+    fn user_manager_is_found_without_an_inherited_runtime_dir() {
+        let manager = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(manager.path().join("systemd")).unwrap();
+        std::fs::write(manager.path().join("systemd/private"), "").unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let manager = manager.path().to_path_buf();
+        for (inherited, per_user, expected) in [
+            (None, manager.clone(), Some(manager.clone())),
+            (
+                Some(elsewhere.path().into()),
+                manager.clone(),
+                Some(manager.clone()),
+            ),
+            (
+                Some(manager.clone()),
+                elsewhere.path().into(),
+                Some(manager.clone()),
+            ),
+            (None, elsewhere.path().into(), None),
+        ] {
+            assert_eq!(reachable_user_manager(inherited, per_user), expected);
+        }
+    }
 
     #[test]
     fn starting_owner_is_polled_until_its_lease_is_ready() {

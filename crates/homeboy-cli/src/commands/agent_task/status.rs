@@ -9,6 +9,7 @@
 mod adapters;
 #[cfg(test)]
 mod cook_summary_contract_tests;
+mod dependency_failure;
 mod diagnose;
 mod diagnostics;
 mod projections;
@@ -289,8 +290,13 @@ fn status_without_ci(args: StatusArgs) -> CmdResult<Value> {
     if let Ok(record) = bounded_exact_record(&target.run_id) {
         let outcome = cook_outcome_record(&args, &record);
         let outcome = outcome.as_ref().unwrap_or(&record);
-        summary = Some(super::cook_summary::of_record(outcome));
-        value["terminal_outcome"] = json!(outcome.terminal_outcome());
+        summary = Some(homeboy::agents::agent_task_service::cook_summary(outcome));
+        let provisional = agent_task_lifecycle::CookRunState::of(&record).is_provisional();
+        if provisional {
+            attach_live_cook_observation(&mut value, &record);
+        } else {
+            value["terminal_outcome"] = json!(outcome.terminal_outcome());
+        }
         value["recoverable"] = json!(recoverable);
         if agent_task_lifecycle::is_unmaterialized_cook_admission(&record)
             && matches!(value["state"].as_str(), Some("running" | "queued"))
@@ -321,10 +327,19 @@ fn status_without_ci(args: StatusArgs) -> CmdResult<Value> {
                 .get("candidate_ref")
                 .cloned()
                 .unwrap_or(Value::Null);
-            value["gated_sha"] = promotion
-                .pointer("/candidate/candidate_sha")
-                .cloned()
-                .unwrap_or(Value::Null);
+            if agent_task_service::CookDelivery::from_run_metadata(&record.metadata).is_some_and(
+                |delivery| {
+                    delivery.gates.iter().any(|gate| {
+                        gate.state
+                            == homeboy::agents::agent_task_gate::AgentTaskGateStatus::Succeeded
+                    })
+                },
+            ) {
+                value["gated_sha"] = promotion
+                    .pointer("/candidate/candidate_sha")
+                    .cloned()
+                    .unwrap_or(Value::Null);
+            }
             value["publication_sha"] = promotion
                 .get("publication_sha")
                 .cloned()
@@ -354,7 +369,7 @@ fn status_without_ci(args: StatusArgs) -> CmdResult<Value> {
         // The typed immutable candidate commit harvest recorded (#16303).
         if let Some(candidate) = &record.candidate {
             value["candidate_commit"] = json!(candidate);
-            value["gated_sha"] = json!(candidate.candidate_sha);
+            value["candidate_sha"] = json!(candidate.candidate_sha);
             value["tree"] = json!(candidate.tree_sha);
         }
         // Which repository holds the candidate, proven from any cwd (#18856).
@@ -393,7 +408,9 @@ fn status_without_ci(args: StatusArgs) -> CmdResult<Value> {
             });
             value["lab_staging_diagnostic"] = collected_diagnostic_value(diagnostic);
         }
-        attach_gate_failure(&mut value, &record);
+        if !provisional {
+            attach_gate_failure(&mut value, &record);
+        }
         // The decisive attempt's evidence, as `diagnose` reads it (#19838).
         attach_recorded_gate_and_hydration_evidence(&mut value, outcome);
         attach_recovery_step(&mut value, &record);
@@ -437,8 +454,7 @@ fn cook_outcome_record(
     args: &StatusArgs,
     continuation: &AgentTaskRunRecord,
 ) -> Option<AgentTaskRunRecord> {
-    if args.exact || !homeboy::agents::agent_task_lifecycle::CookRunState::of(continuation).terminal
-    {
+    if args.exact || agent_task_lifecycle::CookRunState::of(continuation).is_provisional() {
         return None;
     }
     let selected = resolve_cook_reader_target(&args.run_id, false).ok()?;
@@ -448,6 +464,13 @@ fn cook_outcome_record(
     bounded_exact_record(&selected.run_id)
         .ok()
         .filter(|record| homeboy::agents::agent_task_lifecycle::CookRunState::of(record).terminal)
+}
+
+fn attach_live_cook_observation(value: &mut Value, record: &AgentTaskRunRecord) {
+    value["provisional"] = json!(true);
+    if let Some(phase) = agent_task_lifecycle::cook_live_phase(record) {
+        value["live_phase"] = json!(phase);
+    }
 }
 
 /// The latest admitted recovery step (for example `recover --regate`) and its
@@ -473,7 +496,8 @@ fn bounded_exact_record(run_id: &str) -> homeboy::core::Result<AgentTaskRunRecor
 }
 
 fn attach_promotion_replay(value: &mut Value, run_id: &str, requested_id: &str) {
-    if !value["failure"].is_null()
+    if value["provisional"] == true
+        || !value["failure"].is_null()
         || crate::commands::agent_task_summary::live_gate_verifying(value)
     {
         return;
@@ -1437,7 +1461,7 @@ mod gate_failure_projection_tests {
                 Some(&fence),
                 "cancelled",
                 "cancelled",
-                "gate npm test#1: cancelled: cancelled by operator at 2026-01-02T00:33:32Z (exit 0)"
+                "gate npm test#1: cancelled: cancelled by operator at 2026-01-02T00:33:32Z;"
                     .to_string(),
             ),
             (
@@ -1446,7 +1470,7 @@ mod gate_failure_projection_tests {
                 None,
                 "gate_environment_unavailable",
                 "unavailable",
-                "gate npm test#1: unavailable (exit 0)".to_string(),
+                "gate npm test#1: unavailable;".to_string(),
             ),
         ] {
             let report = json!({"deterministic_gates": [gate]});

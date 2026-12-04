@@ -145,6 +145,8 @@ pub struct WorktreeProvision {
     pub destination: WorktreeProvisionDestination,
     pub action: WorktreeProvisionAction,
     pub idempotency_key: String,
+    /// An unrecorded checkout that occupied the destination path (#20023).
+    pub orphan: Option<worktree::WorktreeOrphanDisposition>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -383,6 +385,7 @@ impl NativeWorktreeProvider {
                 destination: WorktreeProvisionDestination { ownership },
                 action: WorktreeProvisionAction::Admitted,
                 idempotency_key: worktree_provision_idempotency_key(&intent),
+                orphan: None,
             });
         }
         let created = worktree::create(worktree::WorktreeCreateOptions {
@@ -413,6 +416,7 @@ impl NativeWorktreeProvider {
             },
             action: WorktreeProvisionAction::Ensured,
             idempotency_key: worktree_provision_idempotency_key(&intent),
+            orphan: created.orphan,
         })
     }
 

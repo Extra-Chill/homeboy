@@ -1049,6 +1049,10 @@ or rejected-artifact tracker.
 
 Configure per-component in the component's homeboy/component config under
 `extensions.wordpress.settings`. All settings have safe defaults.
+For WP Codebox PHPUnit and bench runs, pass object overrides with
+`--setting-json 'wp_config_defines={"IS_ATOMIC":true}'`. Passing an entire
+object with `--setting` sends a string, which the adapters reject before
+starting the sandbox.
 
 | Setting | Type | Default | Purpose |
 |---|---|---|---|

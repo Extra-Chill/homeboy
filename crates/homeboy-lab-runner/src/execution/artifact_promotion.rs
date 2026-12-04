@@ -3,7 +3,7 @@
 //! Boundary: the `runner exec` command runs the job via the core runner and
 //! adapts the result for output; this module owns promoting declared runner-side
 //! outputs into observation-store artifacts — resolving/downloading runner
-//! sources, recording file/directory artifacts, deriving typed fuzz artifacts,
+//! sources, recording file/directory artifacts, classifying typed artifacts,
 //! and building the promoted-output/structured-summary views. It operates on
 //! core runner types, not command types.
 
@@ -15,13 +15,11 @@ use super::artifact_transfer::{self, StagedArtifact};
 use crate::runners::{
     self as runner, RunnerExecOutput, RunnerExecPromotedOutput, RunnerExecStructuredSummary,
 };
+use homeboy_core::extension::workload::WORKLOAD_RESULT_ARTIFACT_KIND;
 use homeboy_core::observation::{ArtifactRecord, ObservationStore};
 use homeboy_core::performance_hotspots::PERFORMANCE_HOTSPOTS_SUMMARY_SCHEMA;
 use homeboy_core::Error;
-use homeboy_fuzz::{
-    parse_fuzz_observation_set_value, rank_fuzz_observation_set_hotspots, FUZZ_HOTSPOT_SET_SCHEMA,
-    FUZZ_OBSERVATION_SET_SCHEMA, FUZZ_RESULT_ENVELOPE_SCHEMA,
-};
+use homeboy_extension_contract::{WorkloadResult, WORKLOAD_RESULT_SCHEMA};
 use homeboy_runner_contract::RunnerKind;
 
 /// The store-rooted counterpart of `promote_runner_exec_artifacts`.
@@ -389,11 +387,9 @@ fn record_runner_exec_output(
             format!("{run_id}\0{binding}\0{role}\0{declaration}\0{content_hash}").as_bytes()
         )
     );
-    let record =
-        store.record_artifact_with_id(run_id, &kind, record_path, &artifact_id, metadata)?;
-    let mut records = vec![record.clone()];
-    records.extend(persist_derived_fuzz_artifacts(store, run_id, &record)?);
-    Ok(records)
+    store
+        .record_artifact_with_id(run_id, &kind, record_path, &artifact_id, metadata)
+        .map(|record| vec![record])
 }
 
 fn typed_artifact_metadata(
@@ -409,9 +405,15 @@ fn typed_artifact_metadata(
     };
 
     let canonical_kind = match schema {
-        FUZZ_RESULT_ENVELOPE_SCHEMA => Some("fuzz_result_envelope"),
-        FUZZ_OBSERVATION_SET_SCHEMA => Some("fuzz_observation_set"),
-        FUZZ_HOTSPOT_SET_SCHEMA => Some("fuzz_hotspot_set"),
+        WORKLOAD_RESULT_SCHEMA => {
+            let Ok(result) = serde_json::from_value::<WorkloadResult>(json.clone()) else {
+                return (kind.to_string(), metadata);
+            };
+            if result.validate(&result.kind, None).is_err() {
+                return (kind.to_string(), metadata);
+            }
+            Some(WORKLOAD_RESULT_ARTIFACT_KIND)
+        }
         PERFORMANCE_HOTSPOTS_SUMMARY_SCHEMA => Some("performance_hotspots_summary"),
         _ => None,
     };
@@ -423,77 +425,6 @@ fn typed_artifact_metadata(
     metadata["typed_artifact_kind"] = serde_json::json!(canonical_kind);
     metadata["promoted_kind"] = serde_json::json!(kind);
     (canonical_kind.to_string(), metadata)
-}
-
-fn persist_derived_fuzz_artifacts(
-    store: &ObservationStore,
-    run_id: &str,
-    source_record: &ArtifactRecord,
-) -> homeboy_core::Result<Vec<ArtifactRecord>> {
-    if source_record.artifact_type != "file" || source_record.kind != "fuzz_result_envelope" {
-        return Ok(Vec::new());
-    }
-
-    let Some(json) = read_json_file(Path::new(&source_record.path)) else {
-        return Ok(Vec::new());
-    };
-    let Some(observation_set) = parse_fuzz_observation_set_value(&json) else {
-        return Ok(Vec::new());
-    };
-
-    let mut records = Vec::new();
-    let observation_record = persist_json_artifact(
-        store,
-        run_id,
-        "fuzz_observation_set",
-        &observation_set,
-        serde_json::json!({
-            "schema": FUZZ_OBSERVATION_SET_SCHEMA,
-            "typed_artifact_kind": "fuzz_observation_set",
-            "derived_from_artifact_id": source_record.id,
-            "derived_from_artifact_kind": source_record.kind,
-        }),
-    )?;
-    records.push(observation_record);
-
-    let hotspot_set = rank_fuzz_observation_set_hotspots(&observation_set);
-    let hotspot_record = persist_json_artifact(
-        store,
-        run_id,
-        "fuzz_hotspot_set",
-        &hotspot_set,
-        serde_json::json!({
-            "schema": FUZZ_HOTSPOT_SET_SCHEMA,
-            "typed_artifact_kind": "fuzz_hotspot_set",
-            "derived_from_artifact_id": source_record.id,
-            "derived_from_artifact_kind": source_record.kind,
-            "derived_from_observation_set_id": observation_set.id,
-        }),
-    )?;
-    records.push(hotspot_record);
-    Ok(records)
-}
-
-fn persist_json_artifact(
-    store: &ObservationStore,
-    run_id: &str,
-    kind: &str,
-    value: &impl serde::Serialize,
-    metadata: serde_json::Value,
-) -> homeboy_core::Result<ArtifactRecord> {
-    let file = crate::staging_temp::file().map_err(|err| {
-        Error::internal_io(
-            err.to_string(),
-            Some(format!("create derived {kind} artifact")),
-        )
-    })?;
-    serde_json::to_writer_pretty(&file, value).map_err(|err| {
-        Error::internal_io(
-            err.to_string(),
-            Some(format!("write derived {kind} artifact")),
-        )
-    })?;
-    store.record_artifact_with_metadata(run_id, kind, file.path(), metadata)
 }
 
 fn read_json_file(path: &Path) -> Option<serde_json::Value> {

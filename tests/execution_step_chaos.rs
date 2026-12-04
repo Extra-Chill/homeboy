@@ -139,7 +139,7 @@ fn start_daemon(context: &HermeticTestContext, delivery_gate: bool) -> i32 {
 /// A killed daemon group can be orphaned onto this test binary when it is a
 /// child subreaper; the production probe reads such a zombie as exited.
 fn alive(pid: i32) -> bool {
-    homeboy_core::process::pid_is_running(pid as u32)
+    homeboy_engine_primitives::command::process_is_running(pid as u32)
 }
 
 fn sql_rows(path: &Path, sql: &str) -> Vec<Value> {

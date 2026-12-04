@@ -257,30 +257,6 @@ fn ci_active(receipt: &Value) -> bool {
             .is_some_and(|checks| !checks.is_empty())
 }
 
-/// Whether a live Cook driver is in its CI wait for `cook_id`, so review
-/// feedback recorded now is picked up by that wait on its next poll instead
-/// of needing a continuation of its own. The receipt must still be pending
-/// with the driver polling it, the Cook's latest attempt must report the
-/// `awaiting_ci` phase, and the attempt's continuation claim or the Cook
-/// driver lock must have a live holder.
-pub(crate) fn driver_awaits_ci(store: &CookRecipeStore, cook_id: &str) -> Result<bool> {
-    let polling = cook_ci_status_in(store, cook_id)?.is_some_and(|receipt| {
-        receipt["status"] == AWAITING_CI_PHASE && receipt.get(CI_WAIT_STOPPED_FIELD).is_none()
-    });
-    if !polling {
-        return Ok(false);
-    }
-    let lifecycle = store.lifecycle_store();
-    let run_id = super::resolve_cook_continuation_run_id_in_store(store, &lifecycle, cook_id)?;
-    let Ok(record) = lifecycle.read_record(&run_id) else {
-        return Ok(false);
-    };
-    if record.metadata["cook_progress"]["phase"] != AWAITING_CI_PHASE {
-        return Ok(false);
-    }
-    Ok(super::live_cook_continuation(&record).is_some() || store.cook_driver_held(cook_id)?)
-}
-
 /// Re-poll an `awaiting_ci` receipt until it leaves `awaiting_ci` or the
 /// cadence ends the wait. Intervals back off from `interval` to
 /// `max_interval`, and no sleep runs past the idle limit or the ceiling. A

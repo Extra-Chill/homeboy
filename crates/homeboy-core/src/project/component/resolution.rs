@@ -596,6 +596,7 @@ mod tests {
     use super::*;
     use crate::component::Component;
     use crate::project::{ProjectComponentAttachment, ProjectComponentOverrides};
+    use crate::test_support::write_standalone_component;
     use crate::test_support::{with_isolated_home, EnvVarGuard};
     use std::collections::HashMap;
     use tempfile::TempDir;
@@ -866,20 +867,6 @@ mod tests {
     // =========================================================================
     // Checkout-less resolution from a GitHub Release (#14782)
     // =========================================================================
-
-    fn write_standalone_component(home: &TempDir, component_id: &str, extra: serde_json::Value) {
-        let components_dir = home
-            .path()
-            .join(".config")
-            .join("homeboy")
-            .join("components");
-        std::fs::create_dir_all(&components_dir).expect("components dir");
-        std::fs::write(
-            components_dir.join(format!("{component_id}.json")),
-            extra.to_string(),
-        )
-        .expect("write standalone component config");
-    }
 
     #[cfg(unix)]
     fn write_fake_binary(path: &std::path::Path, script: &str) {

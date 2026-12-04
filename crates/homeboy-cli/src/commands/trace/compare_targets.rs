@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use crate::commands::trace::compare_artifacts::{self, CompareArtifactSet, CompareObservation};
 use homeboy::core::component;
 use homeboy::core::git;
-use homeboy::core::observation::{NewRunRecord, RunStatus};
+use homeboy::core::observation::RunStatus;
 use homeboy_core::extension::trace as extension_trace;
 use homeboy_core::extension::trace::{TraceCheckoutProvenance, TraceCommandOutput};
 
@@ -169,7 +169,7 @@ pub(super) fn run_compare_targets(args: TraceArgs) -> CmdResult<TraceCommandOutp
             aggregate: &candidate_aggregate,
         },
     );
-    compare_artifacts::persist_compare_pair_artifact(&artifact_paths.pair, &pair_artifact)?; // homeboy-audit: allow-thin-command-adapter
+    homeboy::core::engine::local_files::write_json_file(&artifact_paths.pair, &pair_artifact)?; // homeboy-audit: allow-thin-command-adapter
     let pair_json = serde_json::to_value(&pair_artifact).map_err(|err| {
         homeboy::core::Error::internal_json(
             err.to_string(),
@@ -288,7 +288,7 @@ fn start_compare_observation(
 ) -> Option<CompareObservation> {
     let cwd = std::env::current_dir().ok();
     CompareObservation::start(
-        NewRunRecord::builder("trace")
+        homeboy::core::observation::NewRunRecordBuilder::new("trace")
             .component_id(component_id.to_string())
             .command(std::env::args().collect::<Vec<_>>().join(" "))
             .optional_cwd_path(cwd.as_deref())

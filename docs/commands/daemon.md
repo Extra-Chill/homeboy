@@ -365,7 +365,7 @@ preview/apply rules for future write endpoints.
 ## Related
 
 - [self](self.md)
-- [status](status.md)
+- [project status](project.md#status-dashboard)
 
 ## Workflow cadences
 

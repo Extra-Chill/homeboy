@@ -242,6 +242,19 @@ impl CookOptions {
         &self,
     ) -> homeboy::core::Result<serde_json::Map<String, serde_json::Value>> {
         let mut flags = self.explicit.clone();
+        if !self.gates.gate_extension_inputs.is_empty() {
+            let values = self
+                .gates
+                .gate_extension_inputs
+                .iter()
+                .map(|input| serde_json::to_string(input).map(serde_json::Value::String))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|error| homeboy::core::Error::internal_json(error.to_string(), None))?;
+            flags.insert(
+                "gate-extension-input".into(),
+                serde_json::Value::Array(values),
+            );
+        }
         if flags.contains_key("gate-input") {
             let mut policy = AgentTaskGateEnvironmentPolicy {
                 data_inputs: self.gates.gate_inputs.clone(),
@@ -408,8 +421,10 @@ pub struct VerifyGateArgs {
     )]
     #[arg(value_parser = ["ordered-fail-fast", "continue-all"])]
     pub gate_execution_policy: String,
-    /// How Cook handles gates already failing on the base commit.
-    #[arg(long, default_value = "new-failures-only", value_parser = ["strict", "new-failures-only"])]
+    /// How Cook handles gates already failing on the base commit: `strict`
+    /// stops before dispatch, `new-failures-only` excuses failures the base
+    /// shares, `require-pass` records the base but requires every gate to pass.
+    #[arg(long, default_value = "new-failures-only", value_parser = ["strict", "new-failures-only", "require-pass"])]
     pub baseline_policy: String,
     /// Wall-clock timeout, in seconds, for each verification gate command
     /// (default 1800 = 30 min). A gate exceeding this fails. `None` when not
@@ -841,10 +856,10 @@ impl From<VerifyGateArgs> for VerifyGateOptions {
                 "continue-all" => AgentTaskGateExecutionPolicy::ContinueAll,
                 _ => AgentTaskGateExecutionPolicy::OrderedFailFast,
             },
-            baseline_policy: if args.baseline_policy == "strict" {
-                homeboy::agents::agent_task_gate::BaselinePolicy::Strict
-            } else {
-                homeboy::agents::agent_task_gate::BaselinePolicy::NewFailuresOnly
+            baseline_policy: match args.baseline_policy.as_str() {
+                "strict" => homeboy::agents::agent_task_gate::BaselinePolicy::Strict,
+                "require-pass" => homeboy::agents::agent_task_gate::BaselinePolicy::RequirePass,
+                _ => homeboy::agents::agent_task_gate::BaselinePolicy::NewFailuresOnly,
             },
             gate_timeout_seconds,
             gate_heartbeat_interval_seconds: args.gate_heartbeat_interval_seconds,
@@ -1318,6 +1333,7 @@ mod tests {
                 id: "wordpress".to_string(),
                 source: "/opt/extensions/wordpress".to_string(),
                 identity: Some("sha256:content".to_string()),
+                sealed_manifest: None,
             }]
         );
 

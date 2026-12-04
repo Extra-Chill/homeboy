@@ -1,3 +1,5 @@
+mod contract;
+
 use clap::{Args, Subcommand};
 use homeboy_core::extension;
 use homeboy_engine_primitives::shell::shell_arg;
@@ -51,6 +53,8 @@ pub struct ExtensionArgs {
 
 #[derive(Subcommand)]
 enum ExtensionCommand {
+    /// Inspect, export, validate, and normalize Homeboy contract metadata
+    Contract(contract::ContractArgs),
     /// Show available extensions with compatibility status
     List {
         /// Project ID to filter compatible extensions
@@ -137,6 +141,9 @@ enum ExtensionCommand {
         /// Git ref to check out for URL installs (branch, tag, or commit)
         #[arg(long = "ref")]
         revision: Option<String>,
+        /// Install the extension tree without running its runtime setup
+        #[arg(long)]
+        skip_setup: bool,
     },
     /// Relink an installed symlinked extension to a new local source path
     Relink {
@@ -230,8 +237,26 @@ enum ExtensionCommand {
     },
 }
 
-pub fn run(args: ExtensionArgs) -> CmdResult<ExtensionOutput> {
+#[derive(Serialize)]
+#[serde(untagged)]
+pub enum Output {
+    Extension(Box<ExtensionOutput>),
+    Contract(Box<contract::ContractOutput>),
+}
+
+pub fn run(args: ExtensionArgs) -> CmdResult<Output> {
     match args.command {
+        ExtensionCommand::Contract(args) => {
+            contract::run(args).map(|(output, code)| (Output::Contract(Box::new(output)), code))
+        }
+        command => run_extension_command(command)
+            .map(|(output, code)| (Output::Extension(Box::new(output)), code)),
+    }
+}
+
+fn run_extension_command(command: ExtensionCommand) -> CmdResult<ExtensionOutput> {
+    match command {
+        ExtensionCommand::Contract(_) => unreachable!("handled by run"),
         ExtensionCommand::List {
             project,
             live_readiness,
@@ -282,7 +307,8 @@ pub fn run(args: ExtensionArgs) -> CmdResult<ExtensionOutput> {
             source,
             id,
             revision,
-        } => refresh_extension(&source, id.as_deref(), revision.as_deref()),
+            skip_setup,
+        } => refresh_extension(&source, id.as_deref(), revision.as_deref(), skip_setup),
         ExtensionCommand::Relink {
             extension_id,
             source,
@@ -1532,8 +1558,10 @@ fn refresh_extension(
     source: &str,
     id: Option<&str>,
     revision: Option<&str>,
+    skip_setup: bool,
 ) -> CmdResult<ExtensionOutput> {
-    let result = homeboy_core::extension::lifecycle::refresh(source, id, revision)?;
+    let result =
+        homeboy_core::extension::lifecycle::refresh_with_setup(source, id, revision, !skip_setup)?;
     let linked = is_live_extension_link(&result.path.to_string_lossy());
 
     Ok((
@@ -2823,14 +2851,18 @@ mod tests {
                     source: source_arg.into_owned(),
                     id: Some("demo".to_owned()),
                     revision: None,
+                    skip_setup: false,
                 },
             })
             .expect("refresh from nested declared root");
+            let Output::Extension(first) = first else {
+                panic!("expected extension output")
+            };
             let ExtensionOutput::Refresh {
                 linked,
                 source: recorded,
                 ..
-            } = first
+            } = *first
             else {
                 panic!("expected refresh output")
             };
@@ -2848,7 +2880,10 @@ mod tests {
                     },
                 })
                 .expect("diff installed");
-                let ExtensionOutput::DiffInstalled { mut extensions, .. } = output else {
+                let Output::Extension(output) = output else {
+                    panic!("expected extension output")
+                };
+                let ExtensionOutput::DiffInstalled { mut extensions, .. } = *output else {
                     panic!("expected diff output")
                 };
                 extensions.pop().expect("installed extension")
@@ -2875,6 +2910,7 @@ mod tests {
                     source: "demo".to_owned(),
                     id: None,
                     revision: None,
+                    skip_setup: false,
                 },
             })
             .expect("refresh by installed id");

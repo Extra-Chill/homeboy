@@ -10,7 +10,9 @@
 use homeboy_core::git::run_git_trimmed;
 use homeboy_core::git::run_git_trimmed_with_env;
 
-use crate::agent_task_gate::{AgentTaskGatePackageArtifactProvenance, AgentTaskGateReport};
+use crate::agent_task_gate::{
+    AgentTaskGatePackageArtifactProvenance, AgentTaskGateReport, BaselinePolicy, VerifyGateOptions,
+};
 use homeboy_core::observation::store::{
     coordination::{ExpectedRevision, RecordWrite},
     ObservationStore,
@@ -737,26 +739,41 @@ impl Drop for InFlightBaseObservationDone {
 }
 
 /// A base gate observation running concurrently with the provider attempt
-/// (#19801). Dropping it waits for the observation to finish, so its result is
-/// recorded before the Cook that started it returns.
+/// (#19801). Dropping it hands the worker to
+/// [`join_deferred_base_observations`], so the Cook that started it can
+/// release its driver lease and hand the candidate to its gates first, while
+/// the process still records the base result before it exits.
 pub(crate) struct ConcurrentBaseObservation {
     handle: Option<std::thread::JoinHandle<()>>,
-}
-
-impl ConcurrentBaseObservation {
-    #[cfg(test)]
-    pub(crate) fn is_finished(&self) -> bool {
-        self.handle
-            .as_ref()
-            .is_none_or(std::thread::JoinHandle::is_finished)
-    }
 }
 
 impl Drop for ConcurrentBaseObservation {
     fn drop(&mut self) {
         if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
+            deferred_base_observations()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(handle);
         }
+    }
+}
+
+fn deferred_base_observations() -> &'static std::sync::Mutex<Vec<std::thread::JoinHandle<()>>> {
+    static DEFERRED: std::sync::OnceLock<std::sync::Mutex<Vec<std::thread::JoinHandle<()>>>> =
+        std::sync::OnceLock::new();
+    DEFERRED.get_or_init(Default::default)
+}
+
+/// Wait for every base observation a finished Cook left running in this
+/// process. Called once the Cook driver no longer holds the Cook.
+pub(crate) fn join_deferred_base_observations() {
+    let handles = std::mem::take(
+        &mut *deferred_base_observations()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+    );
+    for handle in handles {
+        let _ = handle.join();
     }
 }
 
@@ -1203,9 +1220,11 @@ pub(crate) fn recorded_base_explains_failure(
     store: &ObservationStore,
     gate: &AgentTaskGateReport,
     base_sha: &str,
-    repro: &[String],
+    declared: &VerifyGateOptions,
 ) -> bool {
-    if !awaits_base_comparison(gate, repro) {
+    if declared.baseline_policy == BaselinePolicy::RequirePass
+        || !awaits_base_comparison(gate, declared)
+    {
         return false;
     }
     await_base_observations_in_flight(base_sha);
@@ -1225,19 +1244,54 @@ pub(crate) fn recorded_base_explains_failure(
 /// repro still red on the candidate is the candidate's failure, and the Cook
 /// retries with it as feedback. A bench gate already compared the base with
 /// the candidate, so its verdict is never an inherited failure either.
-pub(crate) fn awaits_base_comparison(gate: &AgentTaskGateReport, repro: &[String]) -> bool {
+pub(crate) fn awaits_base_comparison(
+    gate: &AgentTaskGateReport,
+    declared: &VerifyGateOptions,
+) -> bool {
     gate.status == AgentTaskGateStatus::Failed
         && gate.baseline_comparison.is_none()
         && gate.bench_compare.is_none()
         && !gate.invocation().is_ok_and(|invocation| {
-            !crate::agent_task_gate::base_explainable(&invocation.reviewer_command(), repro)
+            !crate::agent_task_gate::base_explainable(
+                &invocation.reviewer_command(),
+                &declared.repro,
+            )
         })
+}
+
+/// `--baseline-policy require-pass`: the base comparison still runs and stays
+/// on the gate as evidence, but a base that fails the same way never excuses
+/// the candidate. The gate stays failed and is attributed to the candidate,
+/// so the Cook spends its attempt budget repairing it like any regression.
+fn withhold_inherited_acceptance(
+    declared: &VerifyGateOptions,
+    before: Vec<AgentTaskGateReport>,
+    gates: &mut [AgentTaskGateReport],
+) {
+    if declared.baseline_policy != BaselinePolicy::RequirePass {
+        return;
+    }
+    for (gate, failed) in gates.iter_mut().zip(before) {
+        if gate.status != AgentTaskGateStatus::AcceptedInheritedFailure {
+            continue;
+        }
+        let mut comparison = gate.baseline_comparison.take();
+        if let Some(comparison) = &mut comparison {
+            comparison.result = AgentTaskGateDifferentialResult::CandidateRegression;
+            comparison.diagnostic = Some(format!(
+                "baseline policy require-pass: the base fails this gate too, which does not excuse the candidate; {}",
+                comparison.diagnostic.as_deref().unwrap_or_default()
+            ));
+        }
+        *gate = failed;
+        gate.baseline_comparison = comparison;
+    }
 }
 
 pub(crate) fn compare_gate_failures_to_verified_base(
     store: &ObservationStore,
     promotion: &mut AgentTaskPromotionReport,
-    repro: &[String],
+    declared: &VerifyGateOptions,
     repository_root: &std::path::Path,
     base_sha: &str,
     timeout: std::time::Duration,
@@ -1250,7 +1304,7 @@ pub(crate) fn compare_gate_failures_to_verified_base(
     if !promotion
         .deterministic_gates
         .iter()
-        .any(|gate| awaits_base_comparison(gate, repro))
+        .any(|gate| awaits_base_comparison(gate, declared))
     {
         return Ok(());
     }
@@ -1258,7 +1312,7 @@ pub(crate) fn compare_gate_failures_to_verified_base(
         store,
         &mut promotion.deterministic_gates,
         1,
-        repro,
+        declared,
         repository_root,
         base_sha,
         timeout,
@@ -1273,34 +1327,37 @@ pub(crate) fn compare_gate_failures(
     store: &ObservationStore,
     gates: &mut [AgentTaskGateReport],
     first_gate_index: usize,
-    repro: &[String],
+    declared: &VerifyGateOptions,
     repository_root: &std::path::Path,
     base_sha: &str,
     timeout: std::time::Duration,
     component_id: Option<&str>,
     checkpoint: impl FnMut(usize, usize) -> Result<()>,
 ) -> Result<()> {
+    let before = gates.to_vec();
     // Every gate started here replays on base; durable progress names it.
     crate::agent_task_gate::execution_start::with_base_replay(|| {
         replay_gate_failures_on_base(
             store,
             gates,
             first_gate_index,
-            repro,
+            declared,
             repository_root,
             base_sha,
             timeout,
             component_id,
             checkpoint,
         )
-    })
+    })?;
+    withhold_inherited_acceptance(declared, before, gates);
+    Ok(())
 }
 
 fn replay_gate_failures_on_base(
     store: &ObservationStore,
     gates: &mut [AgentTaskGateReport],
     first_gate_index: usize,
-    repro: &[String],
+    declared: &VerifyGateOptions,
     repository_root: &std::path::Path,
     base_sha: &str,
     timeout: std::time::Duration,
@@ -1309,7 +1366,7 @@ fn replay_gate_failures_on_base(
 ) -> Result<()> {
     let unresolved = gates
         .iter()
-        .filter(|gate| awaits_base_comparison(gate, repro))
+        .filter(|gate| awaits_base_comparison(gate, declared))
         .count();
     if unresolved == 0 {
         return Ok(());
@@ -1317,7 +1374,7 @@ fn replay_gate_failures_on_base(
     await_base_observations_in_flight(base_sha);
     let mut compared = 0;
     for gate in &mut *gates {
-        if !awaits_base_comparison(gate, repro)
+        if !awaits_base_comparison(gate, declared)
             || gate
                 .environment
                 .package_artifact_replay_requirements()
@@ -1352,7 +1409,7 @@ fn replay_gate_failures_on_base(
         let unresolved_gates = || {
             gates
                 .iter()
-                .filter(|gate| awaits_base_comparison(gate, repro))
+                .filter(|gate| awaits_base_comparison(gate, declared))
         };
         let gate_commands: Vec<String> = unresolved_gates()
             .map(|gate| gate.command.join(" "))
@@ -1371,7 +1428,7 @@ fn replay_gate_failures_on_base(
             // A base without its dependencies cannot say whether the
             // failure predates the candidate.
             for gate in &mut *gates {
-                if awaits_base_comparison(gate, repro) {
+                if awaits_base_comparison(gate, declared) {
                     gate.baseline_comparison = Some(AgentTaskGateBaselineComparison {
                         base_ref: base_sha.to_string(),
                         exit_code: 124,
@@ -1387,7 +1444,7 @@ fn replay_gate_failures_on_base(
         }
         for (offset, gate) in gates.iter_mut().enumerate() {
             let index = first_gate_index + offset;
-            if !awaits_base_comparison(gate, repro) {
+            if !awaits_base_comparison(gate, declared) {
                 continue;
             }
             compared += 1;
@@ -1873,6 +1930,26 @@ fn parent_snapshot_from_transport(raw: &str) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
+    /// A finished Cook drops its base observation without waiting, so its
+    /// driver lease is free while a loaded runner is still gating the base;
+    /// the process joins the observation afterwards (#20030).
+    #[test]
+    fn dropping_a_base_observation_defers_its_join() {
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observed = finished.clone();
+        let observation = super::observe_base_gates_concurrently("deferred-join-sha", move || {
+            released.recv().ok();
+            observed.store(true, std::sync::atomic::Ordering::SeqCst);
+        })
+        .expect("spawn base observation");
+        drop(observation);
+        assert!(!finished.load(std::sync::atomic::Ordering::SeqCst));
+        release.send(()).unwrap();
+        super::join_deferred_base_observations();
+        assert!(finished.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
     #[test]
     fn base_admission_key_ignores_per_cook_input_paths_but_not_content() {
         use crate::agent_task_gate::{
@@ -2465,7 +2542,7 @@ mod tests {
                 let result = compare_gate_failures_to_verified_base(
                     &store,
                     &mut promotion,
-                    &[],
+                    &VerifyGateOptions::default(),
                     temp.path(),
                     &base,
                     timeout,
@@ -2489,7 +2566,7 @@ mod tests {
                 compare_gate_failures_to_verified_base(
                     &store,
                     &mut second,
-                    &[],
+                    &VerifyGateOptions::default(),
                     &replay_root,
                     &base,
                     timeout,
@@ -2531,7 +2608,7 @@ mod tests {
                     compare_gate_failures_to_verified_base(
                         &store,
                         &mut different_failure,
-                        &[],
+                        &VerifyGateOptions::default(),
                         &replay_root,
                         &base,
                         timeout,
@@ -2555,7 +2632,7 @@ mod tests {
                     compare_gate_failures_to_verified_base(
                         &store,
                         &mut changed,
-                        &[],
+                        &VerifyGateOptions::default(),
                         temp.path(),
                         &base,
                         timeout,
@@ -2572,7 +2649,7 @@ mod tests {
                     compare_gate_failures_to_verified_base(
                         &store,
                         &mut changed,
-                        &[],
+                        &VerifyGateOptions::default(),
                         temp.path(),
                         &new_base,
                         timeout,
@@ -2603,7 +2680,7 @@ mod tests {
                     compare_gate_failures_to_verified_base(
                         &store,
                         &mut packaged,
-                        &[],
+                        &VerifyGateOptions::default(),
                         temp.path(),
                         &base,
                         timeout,
@@ -2623,7 +2700,7 @@ mod tests {
                     compare_gate_failures_to_verified_base(
                         &store,
                         &mut changed,
-                        &[],
+                        &VerifyGateOptions::default(),
                         temp.path(),
                         &base,
                         timeout,
@@ -2742,15 +2819,25 @@ mod tests {
 
     /// An identical base failure excuses an ordinary gate, but never a repro
     /// or bench gate. A missing feature on base cannot excuse a bench verdict.
+    /// Under `require-pass` the base is still compared, and its red result is
+    /// kept as evidence, but the gate stays the candidate's to repair.
     #[test]
     fn differential_gate_comparison_accepts_an_identical_failure_except_for_comparison_gates() {
         let ordinary = "cd packages/missing-component && cargo test";
         let bench = "cd packages/missing-component && homeboy bench compare --cook-gate --base base --head WORKTREE";
-        for (command, repro, inherited) in [
-            (ordinary, Vec::new(), true),
-            (ordinary, vec![ordinary.to_string()], false),
-            (bench, Vec::new(), false),
+        let (excuse, require_pass) = (BaselinePolicy::NewFailuresOnly, BaselinePolicy::RequirePass);
+        // (command, repro, policy, compared, inherited)
+        for (command, repro, policy, compared, inherited) in [
+            (ordinary, Vec::new(), excuse, true, true),
+            (ordinary, Vec::new(), require_pass, true, false),
+            (ordinary, vec![ordinary.to_string()], excuse, false, false),
+            (bench, Vec::new(), excuse, false, false),
         ] {
+            let declared = VerifyGateOptions {
+                repro,
+                baseline_policy: policy,
+                ..VerifyGateOptions::default()
+            };
             homeboy_core::test_support::with_isolated_home(|_| {
                 let temp = tempfile::tempdir().expect("repository");
                 run_git_trimmed(temp.path(), &["init", "-b", "main"]).expect("init");
@@ -2812,7 +2899,7 @@ mod tests {
                     &ObservationStore::open_initialized_at(temp.path().join("observations.sqlite"))
                         .expect("store"),
                     &mut promotion,
-                    &repro,
+                    &declared,
                     temp.path(),
                     &base,
                     std::time::Duration::from_secs(1),
@@ -2822,7 +2909,23 @@ mod tests {
                 .expect("baseline comparison");
 
                 let gate = &promotion.deterministic_gates[0];
-                if inherited {
+                if compared && !inherited {
+                    assert_eq!(gate.status, AgentTaskGateStatus::Failed, "{gate:#?}");
+                    let comparison = gate.baseline_comparison.as_ref().expect("comparison");
+                    assert_eq!(
+                        comparison.result,
+                        AgentTaskGateDifferentialResult::CandidateRegression
+                    );
+                    assert_eq!(
+                        comparison
+                            .failure_attribution
+                            .as_ref()
+                            .expect("attribution")
+                            .classification,
+                        AgentTaskGateFailureOrigin::GateAlreadyRedOnBaseline
+                    );
+                    assert!(promotion.status.gate_failed());
+                } else if inherited {
                     assert_eq!(
                         gate.status,
                         AgentTaskGateStatus::AcceptedInheritedFailure,
@@ -2923,7 +3026,7 @@ mod tests {
                 &ObservationStore::open_initialized_at(temp.path().join("observations.sqlite"))
                     .expect("store"),
                 &mut promotion,
-                &[],
+                &VerifyGateOptions::default(),
                 temp.path(),
                 &base,
                 std::time::Duration::from_secs(30),
@@ -3012,7 +3115,7 @@ mod tests {
                 &ObservationStore::open_initialized_at(temp.path().join("observations.sqlite"))
                     .expect("store"),
                 &mut promotion,
-                &[],
+                &VerifyGateOptions::default(),
                 temp.path(),
                 &base,
                 std::time::Duration::from_secs(5),

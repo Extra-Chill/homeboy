@@ -351,7 +351,7 @@ mod tests {
 
     impl WorkflowObservationAdapter<i32> for FixtureAdapter {
         fn start_record(&self) -> NewRunRecord {
-            NewRunRecord::builder("fixture")
+            crate::observation::NewRunRecordBuilder::new("fixture")
                 .component_id("homeboy")
                 .command("homeboy fixture")
                 .cwd_path(Path::new("/tmp/homeboy"))

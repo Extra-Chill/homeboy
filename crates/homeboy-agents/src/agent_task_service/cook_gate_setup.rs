@@ -83,7 +83,9 @@ pub(super) fn promote_with_gate_setup_retries(
         });
         // A cancel during this promotion stopped its gates; the gate it
         // stopped is not a reason to re-gate the cancelled mission.
-        if !fenced_at_start && mission_fenced(lifecycle_store, cook_id) {
+        if promotion_cancel_requested(lifecycle_store, run_id)
+            || (!fenced_at_start && mission_fenced(lifecycle_store, cook_id))
+        {
             return promoted;
         }
         let (blocking_reason, cause, retry, budget, delay) = match promoted {
@@ -151,8 +153,31 @@ pub(super) fn promote_with_gate_setup_retries(
         let _wait = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
             .into_guard("promote.retry_backoff")
             .with_blocking_reason(blocking_reason);
-        std::thread::sleep(delay);
+        let deadline = std::time::Instant::now() + delay;
+        while std::time::Instant::now() < deadline {
+            if promotion_cancel_requested(lifecycle_store, run_id)
+                || (!fenced_at_start && mission_fenced(lifecycle_store, cook_id))
+            {
+                return Err(Error::internal_unexpected(
+                    "Cook promotion cancelled during retry backoff",
+                ));
+            }
+            std::thread::sleep(
+                deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .min(std::time::Duration::from_secs(1)),
+            );
+        }
     }
+}
+
+/// The continuation's current owner must stop without admitting another gate.
+pub(super) fn promotion_cancel_requested(store: &AgentTaskLifecycleStore, run_id: &str) -> bool {
+    store.read_record(run_id).is_ok_and(|record| {
+        record
+            .cook_continuation_work()
+            .is_some_and(|work| work.cancel_requested())
+    })
 }
 
 /// Whether the Cook mission carries a cancellation fence.

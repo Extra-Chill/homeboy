@@ -114,7 +114,7 @@ homeboy runner connect <runner-id>
 
 After this, `<runner-id>` is both the server ID and the runner ID.
 
-Commands that are both resource-policy hot and portable for Lab offload (full `lint`, `test`, `bench run`, `fuzz run`, and `trace`) auto-select a default runner when `--runner` is omitted. Selection is conservative:
+Commands that are both resource-policy hot and portable for Lab offload (full `lint`, `test`, `bench run`, `workload run`, and `trace`) auto-select a default runner when `--runner` is omitted. Selection is conservative:
 
 - `--runner <id>` always wins.
 - `--require-environment platform=windows,arch=x86_64,execution_kind=vm` filters placement by the runner's observed environment. Fields may be omitted; supplied fields match exactly (including `os_version`). Execution kinds never substitute for one another: a VM cannot satisfy `physical_device`. An unsatisfied requirement returns `runner.environment_mismatch` with the requested environment and each candidate's offer; missing observations cannot match. The selected remote invocation consumes this flag at the controller, so older runners do not need to parse it.
@@ -130,7 +130,7 @@ Commands that are both resource-policy hot and portable for Lab offload (full `l
 On controllers that should not run heavy workloads, configure the denied command classes in global config:
 
 ```sh
-homeboy config set /lab/local_execution '{"denied":["lint","test","bench","fuzz","trace"]}'
+homeboy config set /lab/local_execution '{"denied":["lint","test","bench","workload","trace"]}'
 ```
 
 A denied portable command requires an eligible Lab runner regardless of controller load. Its build, dependency setup, and gate steps run with it on Lab. If no runner is available, the command fails before local execution and points to `homeboy runner doctor <runner> --repair` and `homeboy runner connect <runner>`. `--placement lab-or-local` does not bypass the denial; use `--placement local` only when local execution is intentional.
@@ -182,7 +182,7 @@ Lab offload support is intentionally command-specific:
 | `agent-task auth status` | No | Yes | Runner-resident auth diagnostics. |
 | `bench run` / default bench run | Yes | Yes | Safe single-workspace replay; local baseline/ratchet writes are treated as mutation flags. |
 | `build` | No | No | Local quality gate; extension-owned build commands are not represented in the portable Lab contract yet. |
-| `fuzz run` / default fuzz run | Yes | Yes | Safe single-workspace replay with fuzz-specific case/result artifacts. |
+| `workload run` | Yes | Yes | Extension-declared workload with generic result and case artifacts. |
 | `lint` full workspace | Yes | Yes | Safe single-workspace replay; `--fix` is treated as a mutation flag. |
 | `lint --changed-since` / `lint --changed-only` | No | No | Runs locally for now because changed-file scopes are not represented in the Lab portability contract yet. The Lab plan records the skipped local-only decision. |
 | `review` | Yes | Yes | Scoped lint/test umbrella using the same portable quality gates. |
@@ -275,7 +275,7 @@ browser caches). Each root is `measurement: "measured"` only when a walk visited
 every entry; partial walks and recorded estimates are `"estimated"` lower bounds.
 For an SSH runner the connected daemon observes its own host. The default
 projection omits root paths; `--full` keeps them with their record provenance.
-`homeboy status` carries the same block for this machine.
+`homeboy project status` carries the same block for this machine.
 
 ### `preflight`
 
@@ -1448,3 +1448,37 @@ run there at all. Its `timeout_seconds` is `0` and its hint is labelled
 `runs list --include-active-runner-jobs` deliberately reads the latency-bounded
 indexed active-job snapshot rather than the full status report: it does not
 reconcile the runner session, so a wedged Lab cannot block a listing.
+
+### `source-package`
+
+Inspect a controller-local directory against the exact sealed source-package
+scanner used by Lab staging, before starting an expensive workflow:
+
+```sh
+homeboy runner source-package --path ./workspace
+```
+
+The command is read-only. It does not create a run, runner job, workspace,
+artifact, connection, or source transfer.
+
+It returns the standard JSON envelope. `data.source_package` has schema
+`homeboy/source-package-check/v2` and reports the scanner's configured `limits`
+plus its `accepted`, `excluded`, and `blocked` result sets. An accepted result
+includes the exact package format, file count, bytes, and deterministic digest
+that staging uses. A blocked result instead includes `partial` measured counts,
+bytes, and the five largest contributing entries without a package identity. It
+exits with status 1, which makes it suitable for shell and orchestration
+preflight. Homeboy continues to read persisted v1 checks, which omit `limits`.
+
+Package format and link handling are scanner-owned. The command reports the exact
+v1 or v2 accepted, excluded, and blocked outcome supplied by the shared staging
+scanner, without traversing excluded entries. Special files, unreadable paths,
+per-file size limits, aggregate byte limits, and entry limits are blocking.
+
+When aggregate limits block Lab staging, the structured error repeats the
+measured values and limits under `details.source_package`, identifies the largest
+contributors and automatic exclusions (`.git` and untracked symlinks), and
+provides an executable `preflight_command` continuation. Eligible clean Git
+worktrees continue through Git workspace materialization automatically;
+otherwise reduce generated or vendored source content before retrying the
+original Lab command.
