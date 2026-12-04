@@ -438,6 +438,11 @@ pub struct CookDeliveryPublication {
 }
 
 impl CookDeliveryPublication {
+    /// The recorded remote SHA, falling back to the commit from the receipt.
+    pub(super) fn head_sha(&self) -> Option<&str> {
+        self.pushed_sha.as_deref().or(self.commit.as_deref())
+    }
+
     /// The PR number when recorded, otherwise its URL.
     pub fn pr_identity(&self) -> Option<String> {
         self.pr_number

@@ -1323,6 +1323,24 @@ impl AgentTaskLifecycleStore {
         snapshot_from_run(&resolve_run_payloads(&store, run)?)
     }
 
+    /// Read the record named by a durable Cook alias or an exact attempt ID.
+    /// The compact delivery projection is inline; do not hydrate report artifacts.
+    pub(crate) fn read_cook_status_record(&self, id: &str) -> Result<AgentTaskRunRecord> {
+        let id = sanitize_run_id(id);
+        let store = self.open_observation_readonly()?;
+        let run = store
+            .get_run_by_alias(&id, "agent_task_run")?
+            .ok_or_else(|| {
+                Error::validation_invalid_argument(
+                    "run_id",
+                    format!("agent-task run record not found: {id}"),
+                    Some(id.clone()),
+                    None,
+                )
+            })?;
+        snapshot_from_run(&run)
+    }
+
     /// Read only a run's execution state. The state lives in the record's typed
     /// lifecycle fields, which content-addressing leaves inline, so this skips
     /// resolving payloads (promotion reports, diffs) that state probes never

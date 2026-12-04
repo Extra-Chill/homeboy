@@ -1,10 +1,6 @@
-//! `agent-task list --active`: one row per in-flight Cook (#19802).
-//!
-//! A thin view over the indexed active set `runs list --kind agent-task
-//! --active` reads. Attempt records fold into the Cook that owns them, and
-//! each row reads its phase and wait reason from the projections status
-//! already owns ([`cook_pre_provider_wait_at`], [`cook_live_phase_at`]). One
-//! pass over the store; nothing here recomputes a per-Cook status.
+//! `agent-task list`: one row per Cook. `--active` uses the indexed active
+//! set; scoped historical queries include settled Cooks. Attempts fold into
+//! the Cook that owns them.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -13,7 +9,9 @@ use homeboy_core::{EntityRows, Result};
 use serde::Serialize;
 
 use super::cook_pre_provider_wait_at;
-use super::discovery::{discovery_identity, is_fixture_runner_record};
+use super::discovery::{
+    discovery_identity, is_fixture_runner_record, matches_task_url, published_pr_url,
+};
 use crate::agent_task_lifecycle::cook_run_state::classify_liveness;
 use crate::agent_task_lifecycle::run_owner::SupervisorJobs;
 use crate::agent_task_lifecycle::{
@@ -21,27 +19,28 @@ use crate::agent_task_lifecycle::{
     UnmaterializedAdmissionState,
 };
 
-pub const IN_FLIGHT_COOK_LIST_SCHEMA: &str = "homeboy/agent-task-cook-list/v1";
+pub const COOK_LIST_SCHEMA: &str = "homeboy/agent-task-cook-list/v1";
 
-/// Filters for [`list_in_flight_cooks`].
+/// Filters for [`list_cooks`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct InFlightCookListOptions {
+pub struct CookListOptions {
+    pub active: bool,
     pub repo: Option<String>,
     pub task_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct InFlightCookList {
+pub struct CookList {
     pub schema: &'static str,
     pub count: usize,
     /// One row per Cook, under `data.entities` (#14876).
     #[serde(flatten)]
-    pub cooks: EntityRows<InFlightCook>,
+    pub cooks: EntityRows<CookListRow>,
 }
 
-/// One in-flight Cook with its attempts folded in.
+/// One Cook with its attempts folded in.
 #[derive(Debug, Clone, Serialize)]
-pub struct InFlightCook {
+pub struct CookListRow {
     pub cook_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,
@@ -57,7 +56,7 @@ pub struct InFlightCook {
     pub waiting_detail: Option<String>,
     /// Liveness of the record that carries the Cook (active/stale/...).
     pub liveness: &'static str,
-    /// In-flight attempt run ids folded into this Cook, newest first.
+    /// Attempt run ids folded into this Cook, newest first.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub attempts: Vec<String>,
     pub submitted_at: String,
@@ -69,11 +68,15 @@ pub struct InFlightCook {
     pub last_update_age_seconds: Option<u64>,
 }
 
-/// In-flight Cooks across every repo, newest first.
-pub fn list_in_flight_cooks(options: InFlightCookListOptions) -> Result<InFlightCookList> {
+/// Matching Cooks, newest first.
+pub fn list_cooks(options: CookListOptions) -> Result<CookList> {
     let store = AgentTaskLifecycleStore::from_environment()?;
-    let (records, _) = store.read_active_records()?;
-    Ok(in_flight_cooks(
+    let (records, _) = if options.active {
+        store.read_active_records()?
+    } else {
+        store.read_all_records_with_health()?
+    };
+    Ok(fold_cooks(
         records,
         &options,
         Utc::now(),
@@ -81,12 +84,12 @@ pub fn list_in_flight_cooks(options: InFlightCookListOptions) -> Result<InFlight
     ))
 }
 
-fn in_flight_cooks(
+fn fold_cooks(
     records: Vec<AgentTaskRunRecord>,
-    options: &InFlightCookListOptions,
+    options: &CookListOptions,
     now: DateTime<Utc>,
     live: &SupervisorJobs,
-) -> InFlightCookList {
+) -> CookList {
     let mut seen = BTreeSet::new();
     let mut groups: BTreeMap<String, Vec<AgentTaskRunRecord>> = BTreeMap::new();
     for record in records {
@@ -109,8 +112,8 @@ fn in_flight_cooks(
             .cmp(&a.submitted_at)
             .then_with(|| a.cook_id.cmp(&b.cook_id))
     });
-    InFlightCookList {
-        schema: IN_FLIGHT_COOK_LIST_SCHEMA,
+    CookList {
+        schema: COOK_LIST_SCHEMA,
         count: cooks.len(),
         cooks: EntityRows::new(cooks),
     }
@@ -119,10 +122,10 @@ fn in_flight_cooks(
 fn cook_row(
     cook_id: String,
     mut records: Vec<AgentTaskRunRecord>,
-    options: &InFlightCookListOptions,
+    options: &CookListOptions,
     now: DateTime<Utc>,
     live: &SupervisorJobs,
-) -> Option<InFlightCook> {
+) -> Option<CookListRow> {
     // The Cook's own record first, then its attempts newest first.
     records.sort_by(|a, b| {
         (b.run_id == cook_id)
@@ -130,15 +133,25 @@ fn cook_row(
             .then_with(|| b.submitted_at.cmp(&a.submitted_at))
     });
     let owner = records.first()?;
-    let identity = discovery_identity(owner);
+    let mut identity = discovery_identity(owner);
+    for attempt in &records[1..] {
+        if identity.repo.is_some() && identity.task_url.is_some() {
+            break;
+        }
+        let attempt = discovery_identity(attempt);
+        identity.repo = identity.repo.or(attempt.repo);
+        identity.task_url = identity.task_url.or(attempt.task_url);
+    }
     if options
         .repo
-        .as_deref()
-        .is_some_and(|repo| identity.repo.as_deref() != Some(repo))
-        || options
-            .task_url
-            .as_deref()
-            .is_some_and(|url| identity.task_url.as_deref() != Some(url))
+        .as_ref()
+        .is_some_and(|repo| identity.repo.as_ref() != Some(repo))
+        || options.task_url.as_deref().is_some_and(|url| {
+            !matches_task_url(identity.task_url.as_deref(), url)
+                && !records
+                    .iter()
+                    .any(|record| matches_task_url(published_pr_url(record).as_deref(), url))
+        })
     {
         return None;
     }
@@ -153,7 +166,7 @@ fn cook_row(
         .iter()
         .filter_map(|record| record.updated_at.clone())
         .max_by_key(|at| parse(at));
-    Some(InFlightCook {
+    Some(CookListRow {
         repo: identity.repo,
         task_url: identity.task_url,
         phase,
@@ -205,11 +218,17 @@ fn cook_phase(
             return (live.phase, None, None);
         }
     }
-    let phase = records
-        .iter()
-        .map(|record| CookRunPhase::of_execution(record.state()))
-        .find(|phase| *phase == CookRunPhase::Running)
-        .unwrap_or(CookRunPhase::Queued);
+    let mut phase = CookRunPhase::of_execution(records[0].state());
+    for record in records {
+        match CookRunPhase::of_execution(record.state()) {
+            CookRunPhase::Running => {
+                phase = CookRunPhase::Running;
+                break;
+            }
+            CookRunPhase::Queued => phase = CookRunPhase::Queued,
+            _ => {}
+        }
+    }
     (phase.as_str().to_string(), None, None)
 }
 
