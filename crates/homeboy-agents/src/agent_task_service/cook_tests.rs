@@ -1770,24 +1770,55 @@ fn terminal_cook_recovery_settles_rows_and_one_span_in_both_directions() {
 }
 
 /// #18895: the terminal Cook outcome finalizes the native destination it
-/// provisioned. A published Cook's worktree becomes a cleanup candidate; a
-/// failed Cook's worktree stays preserved.
+/// provisioned; a failed Cook's worktree stays preserved. #20074: a published
+/// Cook's clean, fully-pushed worktree is removed at finalize, so its PR
+/// branch is free to check out elsewhere.
 #[test]
 fn terminal_cook_finalizes_its_provisioned_destination_worktree() {
-    for (gate_green, disposition, reclaimable) in
-        [(true, "succeeded", true), (false, "failed", false)]
-    {
+    use homeboy_core::{test_support, worktree};
+
+    for (gate_green, local_change, disposition, removed) in [
+        (true, None, "succeeded", true),
+        (true, Some("dirty"), "succeeded", false),
+        (true, Some("unpushed"), "succeeded", false),
+        (false, None, "failed", false),
+    ] {
         homeboy_core::test_support::with_isolated_home(|home| {
             let handle = "fixture@fix-issue-15775-fixture";
             let run_id = "cook-18895-attempt-1";
             let (mut options, mut promotion) = seed_moving_base_attempt("cook-18895", run_id);
-            let (primary, target) = prior_candidate_destination(home.path(), handle, run_id);
-            homeboy_core::worktree::record_linked_active_for_test(
-                handle,
-                primary.path(),
-                &target,
-                Some(run_id),
+            let (_repo, primary) = test_support::shared_committed_git_repo_fixture("fixture");
+            let git = test_support::run_git_fixture_command;
+            let remote = home.path().join("remote.git");
+            git(&primary, &["init", "--bare", remote.to_str().unwrap()]);
+            git(
+                &primary,
+                &["remote", "add", "origin", remote.to_str().unwrap()],
             );
+            let destination = worktree::create(worktree::WorktreeCreateOptions {
+                component_id: "fixture".into(),
+                branch: "fix/issue-15775-fixture".into(),
+                from: Some("main".into()),
+                task_url: None,
+                run_id: Some(run_id.into()),
+                cleanup_policy: None,
+                require_handoff_freshness: false,
+                source_path: Some(primary.to_str().unwrap().into()),
+            })
+            .unwrap()
+            .record;
+            assert_eq!(destination.id, handle);
+            let target = std::path::Path::new(&destination.worktree_path);
+            std::fs::write(target.join("candidate.txt"), "candidate\n").unwrap();
+            git(target, &["add", "candidate.txt"]);
+            git(target, &["commit", "-m", "candidate"]);
+            git(target, &["push", "-u", "origin", &destination.branch]);
+            if let Some(change) = local_change {
+                std::fs::write(target.join("candidate.txt"), change).unwrap();
+                if change == "unpushed" {
+                    git(target, &["commit", "-am", "local work"]);
+                }
+            }
             options.workspace.to_worktree = handle.to_string();
             if !gate_green {
                 promotion.status = AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed);
@@ -1817,23 +1848,26 @@ fn terminal_cook_finalizes_its_provisioned_destination_worktree() {
                 .unwrap()
                 .expect("destination record");
             assert_eq!(record.terminal_disposition.as_deref(), Some(disposition));
-            let cleanup =
-                homeboy_core::worktree::cleanup(homeboy_core::worktree::WorktreeCleanupOptions {
-                    force: false,
-                    dry_run: true,
-                    cleanup_branches: false,
-                    allow_unmerged_branches: false,
-                    reaper: None,
-                })
-                .unwrap();
-            let candidate = cleanup.candidates.iter().any(|c| c.record.id == handle);
-            assert_eq!(candidate, reclaimable, "{:#?}", cleanup.skipped);
-            assert!(!cleanup.skipped.iter().any(|s| s.record.id == handle));
-            assert_eq!(
-                record.cleanup_policy == homeboy_core::worktree::CleanupPolicy::PreserveOnFailure,
-                !reclaimable
-            );
-            assert!(target.is_dir());
+            if removed {
+                let operator_checkout = home.path().join("operator-checkout");
+                git(
+                    &primary,
+                    &[
+                        "worktree",
+                        "add",
+                        operator_checkout.to_str().unwrap(),
+                        &record.branch,
+                    ],
+                );
+                assert_eq!(record.state, worktree::TaskWorktreeState::Removed);
+                assert!(!target.exists());
+            } else {
+                assert!(target.is_dir());
+                assert_eq!(
+                    record.cleanup_policy == worktree::CleanupPolicy::PreserveOnFailure,
+                    !gate_green
+                );
+            }
         });
     }
 }
@@ -5454,14 +5488,9 @@ fn lab_preacceptance_failure_falls_back_before_ensuring_one_worktree() {
             );
             let recipe = super::super::load_recipe(cook_id).expect("durable recipe");
             assert_eq!(recipe.attempts.len(), 1, "no transport retry");
-            let worktrees = homeboy_core::worktree::list()
-                .expect("managed worktrees")
-                .worktrees;
-            assert_eq!(worktrees.len(), usize::from(falls_back));
-            if falls_back {
-                let provisioned = homeboy_core::worktree::resolve_if_present(handle)
-                    .unwrap()
-                    .unwrap();
+            let provisioned = homeboy_core::worktree::resolve_if_present(handle).unwrap();
+            assert_eq!(provisioned.is_some(), falls_back);
+            if let Some(provisioned) = provisioned {
                 let plan = agent_task_lifecycle::load_controller_plan(&run_id).unwrap();
                 assert_eq!(
                     plan.tasks[0].workspace.root.as_deref(),
@@ -15747,6 +15776,40 @@ fn promotion_setup_retry_policy() {
     }
 }
 
+#[test]
+fn deterministic_lab_dependency_failure_does_not_regate() {
+    let context = homeboy_core::test_support::HermeticTestContext::new();
+    let store = AgentTaskLifecycleStore::new(context.path_roots());
+    let options = compile_options("deterministic-lab-setup");
+    let calls = std::cell::Cell::new(0);
+    let mut effects = CookSideEffects::for_test(
+        |_, _, run_id| {
+            calls.set(calls.get() + 1);
+            let mut report = promotion(run_id);
+            report.status = AgentTaskPromotionStatus::Gate(GateVerdict::GateEnvironmentUnavailable);
+            let gate = &mut report.deterministic_gates[0];
+            gate.status = crate::agent_task_gate::AgentTaskGateStatus::Unavailable;
+            gate.lab_receipt = Some(serde_json::json!({
+                "error_code": "dependency_step_failed",
+                "stage": "dependency_setup",
+                "retryable": false,
+            }));
+            Ok(report)
+        },
+        |_, _, _, _| Ok(Value::Null),
+    );
+    let report = super::promote_with_gate_setup_retries(
+        &mut effects,
+        &store,
+        &options,
+        "deterministic-lab-setup-run",
+        |_, _, _, _| panic!("deterministic install must not back off"),
+    )
+    .unwrap();
+    assert_eq!(calls.get(), 1);
+    assert!(report.status.gate_deferred());
+}
+
 /// A cancel that lands while a promotion's gates run ends the promotion: the
 /// gate it stopped does not re-gate the cancelled mission. A regate started on
 /// an already-cancelled mission still runs its declared re-gates.
@@ -16787,10 +16850,10 @@ fn exhausted_gate_failure_publishes_incomplete_draft_but_still_fails() {
             );
             git(path, &["commit", "--allow-empty", "-m", "base"]);
             let base_sha = git(path, &["rev-parse", "HEAD"]);
+            git(path, &["push", "origin", "HEAD:main"]);
             std::fs::write(path.join("candidate.txt"), "partial progress\n").unwrap();
             git(path, &["add", "."]);
             git(path, &["commit", "-m", "candidate"]);
-            git(path, &["push", "origin", "HEAD:main"]);
             git(
                 path,
                 &[

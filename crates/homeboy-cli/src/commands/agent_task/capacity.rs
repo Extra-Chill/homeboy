@@ -171,7 +171,12 @@ pub(crate) fn capacity_with_catalog(
             )
             .ok()
             .map(|snapshot| LabAdmissionFacts {
-                active_slots: snapshot.summary.active_job_count,
+                // Held slots exclude queued daemon jobs, matching the
+                // `capacity_reached` predicate (#19863).
+                active_slots: snapshot
+                    .summary
+                    .held_slot_count
+                    .or(snapshot.summary.active_job_count),
                 accepts_jobs: snapshot
                     .summary
                     .accepts_jobs
@@ -187,6 +192,7 @@ pub(crate) fn capacity_with_catalog(
                     .pointer("/observation/capacity/effective_budget")
                     .and_then(Value::as_u64)
                     .map(|budget| budget as usize),
+                report.pointer("/observation/step_queue/holders"),
                 admission.as_ref(),
             );
             (route, report)
@@ -231,11 +237,13 @@ struct LabAdmissionFacts {
 /// uses (#17832): free slots come from the effective admission budget (the
 /// configured concurrency limit, or the host default when unset), not the bare limit, and
 /// `next_admission` carries the readiness verdict that would refuse or queue
-/// the next Cook, with its reasons and pressure evidence.
+/// the next Cook, with its reasons and pressure evidence. Held slots above
+/// the budget are reported as `slot_leak` naming the host's holders (#20092).
 fn lab_route_value(
     runner_id: &str,
     concurrency_limit: Option<usize>,
     effective_budget: Option<usize>,
+    holders: Option<&Value>,
     admission: Option<&LabAdmissionFacts>,
 ) -> Value {
     let active = admission.and_then(|facts| facts.active_slots);
@@ -259,9 +267,19 @@ fn lab_route_value(
             "pressure": facts.pressure,
         })
     });
+    let slot_leak = budget
+        .zip(active)
+        .filter(|(budget, active)| active > budget)
+        .map(|(budget, active)| {
+            json!({
+                "excess_slots": active - budget,
+                "holders": holders.cloned().unwrap_or(Value::Null),
+            })
+        });
     json!({
         "runner_id": runner_id,
         "active_slots": active,
+        "slot_leak": slot_leak,
         "concurrency_limit": concurrency_limit,
         "effective_budget": budget,
         "free_slots": free,

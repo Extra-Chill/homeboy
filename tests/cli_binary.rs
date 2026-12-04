@@ -44,6 +44,8 @@ mod repository_cleanliness;
 mod review_dirty_preflight;
 #[path = "cli_binary/review_option_order.rs"]
 mod review_option_order;
+#[path = "cli_binary/review_workflow_test.rs"]
+mod review_workflow_test;
 #[path = "cli_binary/rig_local_artifact_registration.rs"]
 mod rig_local_artifact_registration;
 #[path = "cli_binary/rig_up_source.rs"]
@@ -58,5 +60,7 @@ mod runner_refresh_progress;
 mod runner_set;
 #[path = "cli_binary/runs_hotspots.rs"]
 mod runs_hotspots;
+#[path = "cli_binary/runs_list_cook.rs"]
+mod runs_list_cook;
 #[path = "cli_binary/unknown_command.rs"]
 mod unknown_command;

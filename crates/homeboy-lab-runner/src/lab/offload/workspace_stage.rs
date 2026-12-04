@@ -228,13 +228,6 @@ fn prepare_lab_offload_workspace_stage_inner(
         preflight_lab_offload_changed_since(lifecycle_args, sync_mode)?
     };
     let mut git_fetch_refs = changed_since_preflight.git_fetch_refs.clone();
-    for git_ref in
-        lab_offload_git_fetch_refs(&changed_since_preflight.args, source_path, sync_mode)?
-    {
-        if !git_fetch_refs.contains(&git_ref) {
-            git_fetch_refs.push(git_ref);
-        }
-    }
     let primary_pins = primary_workspace_base_pins(lifecycle_args, source_path)?;
     for pin in &primary_pins {
         if !git_fetch_refs.contains(pin) {

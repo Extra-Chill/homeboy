@@ -114,5 +114,3 @@ the cache declarations above):
 The npm mapping is appropriate when the runner's `.npmrc` carries download
 authentication. It exposes the whole declared configuration to npm; use only a
 runner-managed file intended for dependency setup.
-
-Related: #17455, #17347 and #17261.

@@ -86,8 +86,7 @@ pub(crate) const AGENT_TASK_AUTH_STATUS_LAB_LABEL: &str = "agent-task auth statu
 // classification matches on; they live in the homeboy-lab-contract crate and are
 // re-exported here so existing `spec::*_LAB_LABEL` call sites are unchanged.
 pub(crate) use homeboy_lab_contract::lab::labels::{
-    BENCH_LAB_LABEL, LINT_LAB_LABEL, REVIEW_LAB_LABEL, RIG_CHECK_LAB_LABEL, RIG_RUN_LAB_LABEL,
-    TEST_LAB_LABEL, TRACE_LAB_LABEL, WORKLOAD_LAB_LABEL,
+    LINT_LAB_LABEL, REVIEW_LAB_LABEL, RIG_CHECK_LAB_LABEL, TEST_LAB_LABEL, WORKLOAD_LAB_LABEL,
 };
 
 pub(crate) const RIG_SOURCE_MANAGEMENT_LAB_LABEL: &str = "rig source management";
@@ -172,18 +171,6 @@ const fn command_spec_with_output_notes(
     }
 }
 
-const fn lab_command_spec_with_output_notes(
-    name: &'static str,
-    json_family: CommandJsonFamily,
-    lab_notes: &'static str,
-    output_notes: &'static str,
-) -> CommandSpec {
-    CommandSpec {
-        output_notes,
-        ..lab_command_spec(name, json_family, lab_notes)
-    }
-}
-
 const fn lab_command_spec(
     name: &'static str,
     json_family: CommandJsonFamily,
@@ -205,19 +192,6 @@ const fn lab_command_spec_with_summary(
     CommandSpec {
         lab_support_summary,
         ..lab_command_spec(name, json_family, lab_notes)
-    }
-}
-
-const fn lab_command_spec_with_output_notes_and_summary(
-    name: &'static str,
-    json_family: CommandJsonFamily,
-    lab_notes: &'static str,
-    output_notes: &'static str,
-    lab_support_summary: &'static [CommandLabSupportSummary],
-) -> CommandSpec {
-    CommandSpec {
-        lab_support_summary,
-        ..lab_command_spec_with_output_notes(name, json_family, lab_notes, output_notes)
     }
 }
 
@@ -265,36 +239,17 @@ const REVIEW_LAB_SUPPORT: &[CommandLabSupportSummary] = &[CommandLabSupportSumma
     hint_label: REVIEW_LAB_LABEL,
 }];
 
-const BENCH_LAB_SUPPORT: &[CommandLabSupportSummary] = &[CommandLabSupportSummary {
-    contract_labels: &[BENCH_LAB_LABEL],
-    message_label: BENCH_LAB_LABEL,
-    hint_label: "bench run",
-}];
-
 const WORKLOAD_LAB_SUPPORT: &[CommandLabSupportSummary] = &[CommandLabSupportSummary {
     contract_labels: &[WORKLOAD_LAB_LABEL],
     message_label: "workload run",
     hint_label: "workload run",
 }];
 
-const TRACE_LAB_SUPPORT: &[CommandLabSupportSummary] = &[CommandLabSupportSummary {
-    contract_labels: &[TRACE_LAB_LABEL],
-    message_label: TRACE_LAB_LABEL,
-    hint_label: TRACE_LAB_LABEL,
+const RIG_LAB_SUPPORT: &[CommandLabSupportSummary] = &[CommandLabSupportSummary {
+    contract_labels: &[RIG_CHECK_LAB_LABEL],
+    message_label: RIG_CHECK_LAB_LABEL,
+    hint_label: RIG_CHECK_LAB_LABEL,
 }];
-
-const RIG_LAB_SUPPORT: &[CommandLabSupportSummary] = &[
-    CommandLabSupportSummary {
-        contract_labels: &[RIG_CHECK_LAB_LABEL],
-        message_label: RIG_CHECK_LAB_LABEL,
-        hint_label: RIG_CHECK_LAB_LABEL,
-    },
-    CommandLabSupportSummary {
-        contract_labels: &[RIG_RUN_LAB_LABEL],
-        message_label: RIG_RUN_LAB_LABEL,
-        hint_label: RIG_RUN_LAB_LABEL,
-    },
-];
 
 const EXTENSION_LAB_SUPPORT: &[CommandLabSupportSummary] = &[
     CommandLabSupportSummary {
@@ -537,14 +492,19 @@ const RIG_SUBCOMMAND_SAFETY: &[CommandPathSafetySpec] = &[
 
 const WORKLOAD_SUBCOMMAND_SAFETY: &[CommandPathSafetySpec] = &[
     paths_safety(
-        &["run", "replay", "minimize"],
+        &["run", "matrix", "replay", "minimize"],
         guarded_safety(WORKLOAD_DANGEROUS_FLAGS),
         "executes an extension-declared workload kind and persists run evidence; a kind declared safety_class destructive is refused unless --allow-destructive is passed with an explicit homeboy/isolation-proof/v1",
     ),
     paths_safety(
-        &["list", "compare", "inspect"],
+        &["list", "inspect", "validate"],
         guarded_safety(&[]),
         "reads declared workloads or persisted run evidence",
+    ),
+    paths_safety(
+        &["compare"],
+        guarded_safety(&[]),
+        "compares stored runs or executes corpus evaluators in run-owned checkouts",
     ),
 ];
 

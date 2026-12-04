@@ -2046,7 +2046,12 @@ struct AnalysisJobRequest {
 impl AnalysisJobRequest {
     fn from_body(kind: JobReadyRunKind, body: Option<Value>) -> Result<Self> {
         let mut parser = AnalysisBodyParser::new(body)?;
-        let mut args = vec![job_ready_slug(kind).to_string()];
+        let mut args = match kind {
+            JobReadyRunKind::Bench => ["workload", "run", "--kind", "bench"]
+                .map(str::to_string)
+                .to_vec(),
+            _ => vec![job_ready_slug(kind).to_string()],
+        };
 
         match kind {
             JobReadyRunKind::Lint => {
@@ -2078,24 +2083,9 @@ impl AnalysisJobRequest {
             JobReadyRunKind::Bench => {
                 parser.push_optional_string("component", &mut args)?;
                 parser.push_optional_flag_value("path", "--path", &mut args)?;
-                parser.push_bool_flag("json_summary", "--json-summary", &mut args)?;
-                parser.push_optional_u64("iterations", "--iterations", &mut args)?;
-                parser.push_optional_u64("warmup", "--warmup", &mut args)?;
-                parser.push_optional_u64("runs", "--runs", &mut args)?;
-                parser.push_optional_u32("concurrency", "--concurrency", &mut args)?;
-                parser.push_string_array("rig", "--rig", &mut args)?;
-                parser.push_string_array("scenario", "--scenario", &mut args)?;
-                parser.push_optional_flag_value("profile", "--profile", &mut args)?;
-                parser.push_optional_number(
-                    "regression_threshold",
-                    "--regression-threshold",
-                    &mut args,
-                )?;
-                parser.push_bool_flag(
-                    "ignore_default_baseline",
-                    "--ignore-default-baseline",
-                    &mut args,
-                )?;
+                parser.push_optional_flag_value("rig", "--rig", &mut args)?;
+                parser.push_optional_flag_value("workload", "--workload", &mut args)?;
+                parser.push_bool_flag("ignore_baseline", "--ignore-baseline", &mut args)?;
                 parser.push_passthrough_args(&mut args)?;
             }
             JobReadyRunKind::Build => {
@@ -2206,29 +2196,6 @@ impl AnalysisBodyParser {
         Ok(())
     }
 
-    fn push_string_array(&mut self, key: &str, flag: &str, args: &mut Vec<String>) -> Result<()> {
-        if let Some(value) = self.take(key) {
-            match value {
-                Value::Array(values) => {
-                    for value in values {
-                        let Some(value) = value.as_str() else {
-                            return Err(invalid_body_type(key, "array of strings", &value));
-                        };
-                        args.push(flag.to_string());
-                        args.push(value.to_string());
-                    }
-                }
-                Value::String(value) => {
-                    args.push(flag.to_string());
-                    args.push(value);
-                }
-                Value::Null => {}
-                other => return Err(invalid_body_type(key, "string or array of strings", &other)),
-            }
-        }
-        Ok(())
-    }
-
     fn push_string_array_values(&mut self, key: &str, args: &mut Vec<String>) -> Result<()> {
         if let Some(value) = self.take(key) {
             match value {
@@ -2262,38 +2229,6 @@ impl AnalysisBodyParser {
                 }
                 Value::Null => {}
                 other => return Err(invalid_body_type(key, "number", &other)),
-            }
-        }
-        Ok(())
-    }
-
-    fn push_optional_u64(&mut self, key: &str, flag: &str, args: &mut Vec<String>) -> Result<()> {
-        if let Some(value) = self.take(key) {
-            match value {
-                Value::Number(number) if number.as_u64().is_some() => {
-                    args.push(flag.to_string());
-                    args.push(number.to_string());
-                }
-                Value::Null => {}
-                other => return Err(invalid_body_type(key, "unsigned integer", &other)),
-            }
-        }
-        Ok(())
-    }
-
-    fn push_optional_u32(&mut self, key: &str, flag: &str, args: &mut Vec<String>) -> Result<()> {
-        if let Some(value) = self.take(key) {
-            match value {
-                Value::Number(number) => {
-                    let Some(parsed) = number.as_u64().and_then(|value| u32::try_from(value).ok())
-                    else {
-                        return Err(invalid_body_type(key, "u32", &Value::Number(number)));
-                    };
-                    args.push(flag.to_string());
-                    args.push(parsed.to_string());
-                }
-                Value::Null => {}
-                other => return Err(invalid_body_type(key, "u32", &other)),
             }
         }
         Ok(())

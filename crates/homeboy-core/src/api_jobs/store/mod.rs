@@ -3352,7 +3352,7 @@ impl JobStore {
                     capacity,
                 ) {
                     Ok(true) => break,
-                    Ok(false) => thread::sleep(std::time::Duration::from_secs(1)),
+                    Ok(false) => thread::sleep(std::time::Duration::from_millis(10)),
                     Err(error) => {
                         // A successor generation re-admitted this job (#18147);
                         // it owns the job now, so this stale waiter stands down.

@@ -735,14 +735,19 @@ mod dedup_tests {
     #[test]
     fn command_run_id_label_extracts_run_id_argument() {
         assert_eq!(
-            command_run_id_label("homeboy bench sample --run-id cook-42 --head"),
+            command_run_id_label(
+                "homeboy workload run --kind bench sample --run-id cook-42 --head"
+            ),
             Some("cook-42")
         );
         assert_eq!(
-            command_run_id_label("homeboy bench sample --run-id=cook-99"),
+            command_run_id_label("homeboy workload run --kind bench sample --run-id=cook-99"),
             Some("cook-99")
         );
-        assert_eq!(command_run_id_label("homeboy bench sample"), None);
+        assert_eq!(
+            command_run_id_label("homeboy workload run --kind bench sample"),
+            None
+        );
         assert_eq!(
             command_run_id_label("homeboy agent-task run-plan --record-run-id cook-100"),
             Some("cook-100")

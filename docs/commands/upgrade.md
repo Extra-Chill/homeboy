@@ -65,7 +65,7 @@ binaries unchanged.
 - `--force`: Force upgrade even if already at the latest version; does not cancel active work.
 - `--skip-extensions`: Skip automatic extension updates.
 - `--upgrade-runner`: Select configured runners to converge with the controller upgrade. Repeat to target multiple runners.
-- `--runner-only`: With `--upgrade-runner`, preserve the controller and refresh only the selected runners. The response explicitly reports this partial scope and the exact controller-plus-runner convergence command.
+- `--runner-only`: Preserve the controller and refresh only runners: those selected with `--upgrade-runner`, or every connected runner when none is selected. The response explicitly reports this partial scope and the exact controller-plus-runner convergence command. A controller upgrade hands its runner phase to the newly installed binary this way, so runner convergence follows the installed release's policy rather than the replaced binary's.
 - `--method`: Override install method detection (`homebrew|source|binary`).
 - `--version <TAG>`: Pin the published release to install (`v0.332.0` or `0.332.0`). When `--method` is omitted, this infers `--method binary` and reports that choice before mutation. An explicit incompatible method is rejected. A pin also implies `--force` at the release gate so a deliberate downgrade is not discarded as "already at latest".
 

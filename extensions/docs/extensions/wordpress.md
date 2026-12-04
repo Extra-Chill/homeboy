@@ -1253,10 +1253,10 @@ Reviewer rerun sequence:
 homeboy review build <component>
 homeboy review test <component> --ci-job wp-codebox-phpunit
 homeboy config set /bench/local_execution '"denied"'
-homeboy bench <component> --ci-profile wp-codebox-validation-bench --runner <runner-id>
+homeboy workload run --kind bench <component> --ci-profile wp-codebox-validation-bench --runner <runner-id>
 ```
 
-Use `wp-codebox-validation-bench` for `homeboy bench --ci-profile` because the
+Use `wp-codebox-validation-bench` for `homeboy workload run --kind bench --ci-profile` because the
 generic bench command requires exactly one bench job. Keep the full
 `wp-codebox-validation` profile as the human-readable checklist that ties local
 smoke coverage, offloaded benchmarks, durable artifacts, and rerun commands

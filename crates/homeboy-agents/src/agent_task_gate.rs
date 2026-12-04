@@ -556,7 +556,7 @@ fn default_gate_no_progress_timeout_seconds() -> u64 {
 /// #18869).
 pub fn base_explainable(command: &str, repro: &[String]) -> bool {
     !repro.iter().any(|declared| declared == command)
-        && !homeboy_core::bench_compare::is_cook_gate_command(command)
+        && !homeboy_core::extension::workload::corpus::is_cook_gate_command(command)
 }
 
 /// Warning for a Cook that declares no repro gate: nothing shows its gates
@@ -998,10 +998,10 @@ pub struct AgentTaskGateReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supervision_regate: Option<AgentTaskGateFailureEvidence>,
     /// Verdict, aggregate summary, and artifact path of a `--verify-bench`
-    /// gate, read from the evidence line `homeboy bench compare --cook-gate`
+    /// gate, read from the evidence line `homeboy workload compare --kind bench --cook-gate`
     /// emits (#18869).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bench_compare: Option<homeboy_core::bench_compare::BenchCompareGateEvidence>,
+    pub bench_compare: Option<homeboy_core::extension::workload::corpus::BenchCompareGateEvidence>,
 }
 
 /// Difference between the admitted candidate tree and the gate workspace
@@ -1890,6 +1890,30 @@ impl AgentTaskGateReport {
                 .host_pressure_end
                 .as_ref()
                 .is_some_and(telemetry::host_contended)
+    }
+
+    /// A typed non-execution that will not improve when retried on this placement.
+    pub(crate) fn non_retryable_lab_failure(&self) -> bool {
+        self.lab_receipt
+            .as_ref()
+            .is_some_and(|receipt| receipt["retryable"] == false)
+    }
+
+    /// Project a deterministic Lab install failure when this gate is running
+    /// as an admission check, rather than judging a provider candidate.
+    pub(crate) fn lab_dependency_hydration_error(&self) -> Option<Error> {
+        let receipt = self.lab_receipt.as_ref()?;
+        if !self.non_retryable_lab_failure()
+            || receipt["error_code"] != homeboy_core::ErrorCode::DependencyStepFailed.as_str()
+            || receipt["stage"] != "dependency_setup"
+        {
+            return None;
+        }
+        Some(Error::new(
+            homeboy_core::ErrorCode::DependencyHydrationFailed,
+            receipt["diagnostic"]["message"].as_str().unwrap_or("Lab dependency hydration failed"),
+            serde_json::json!({"pre_execution_phase": "dependency_hydration", "artifact_ref": receipt["artifact_ref"]}),
+        ).with_retryable(false))
     }
 
     /// Whether the gate environment failed before the command reached a

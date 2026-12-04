@@ -175,6 +175,17 @@ pub struct DependencyHydrationOutcome {
     pub missing_outputs: Vec<String>,
 }
 
+impl DependencyHydrationOutcome {
+    /// Whether Homeboy's supervision stopped the install, rather than the
+    /// install exiting on its own. Only watchdog stops are worth retrying.
+    pub fn stopped_by_watchdog(&self) -> bool {
+        matches!(
+            self.termination,
+            DependencyHydrationTermination::NoProgress | DependencyHydrationTermination::TimedOut
+        )
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum HydrationCacheStatus {

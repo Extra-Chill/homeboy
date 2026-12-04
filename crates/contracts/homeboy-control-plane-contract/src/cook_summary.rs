@@ -140,10 +140,11 @@ pub struct CookSummary {
     /// `not_delivered` item makes the Cook status `succeeded_partial`.
     #[serde(default)]
     pub delivery: Vec<CookDeliveryItem>,
-    /// The Cook's terminal notification outcome, as `<status>` or
-    /// `<status>: <reason>` (`delivered`, `queued`, `rejected: invalid_route`,
-    /// `not_configured`, ...). Absent until a terminal notification was
-    /// attempted.
+    /// The Cook's terminal notification outcome, as `<status>`,
+    /// `<status>: <reason>` or `<status>: <reason> (<details>)` (`delivered`,
+    /// `rejected: invalid_route`, `not_configured`, `queued: transport_rejected
+    /// (HTTP 503, delivery_error, 2/8 attempts)`, `dead_lettered: ...`). Absent
+    /// until a terminal notification was attempted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notification: Option<String>,
 }

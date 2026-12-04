@@ -986,7 +986,8 @@ fn cook_validation_rejects_mismatched_native_handles() {
                 let error = validate_cook_request_with_provenance(&args, None)
                     .expect_err("mismatched handle must fail before admission");
                 assert!(
-                    error.message.contains("expected `homeboy@fix-17598`"),
+                    error.message.contains("expected `homeboy@fix-17598`")
+                        && error.message.contains("drop --to-worktree"),
                     "{error:?}"
                 );
             }

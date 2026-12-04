@@ -28,8 +28,9 @@ pub struct UpgradeArgs {
     #[arg(long = "upgrade-runner", value_name = "RUNNER_ID")]
     pub runners: Vec<String>,
 
-    /// Refresh selected runners without promoting the controller.
-    #[arg(long, requires = "runners")]
+    /// Refresh runners without promoting the controller: the selected runners,
+    /// or every connected runner when none is selected.
+    #[arg(long)]
     pub runner_only: bool,
 
     /// Override install method detection (homebrew|source|binary)

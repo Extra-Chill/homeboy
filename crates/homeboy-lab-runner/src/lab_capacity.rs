@@ -39,17 +39,6 @@ fn apply_limit(body: &mut Value, limit: Option<usize>) {
     capacity["effective_budget"] = json!(budget);
     if let Some(queue) = body.get_mut("step_queue") {
         queue["effective_budget"] = json!(budget);
-        queue["slot_leak"] = queue["active_slots"]
-            .as_u64()
-            .and_then(|active| {
-                (active > budget as u64).then(|| {
-                    json!({
-                        "excess_slots": active - budget as u64,
-                        "holders": queue["holders"],
-                    })
-                })
-            })
-            .unwrap_or(Value::Null);
         let share = queue["owner_max_share_percent"].as_u64().unwrap_or(50) as usize;
         queue["owner_slot_cap"] = json!(homeboy_core::lab_capacity::owner_slot_cap(budget, share));
         let etas: Vec<_> = queue["waiting"]

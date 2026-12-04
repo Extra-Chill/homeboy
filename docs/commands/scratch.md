@@ -5,9 +5,9 @@ outside a Cook. Put those bytes here instead of an ad hoc path such as
 `~/Developer/artifacts` or `~/.nr`. Nothing can see or reclaim an ad hoc path.
 
 ```sh
-dir=$(homeboy scratch allocate --owner '#17240' --purpose 'paired proof' --ttl 2d | jq -r .data.allocation.path)
+dir=$(homeboy scratch allocate --owner 'issue-123' --purpose 'paired proof' --ttl 2d | jq -r .data.allocation.path)
 homeboy scratch list
-homeboy scratch pin <id> --reason 'evidence linked from #17240'
+homeboy scratch pin <id> --reason 'evidence linked from issue-123'
 homeboy scratch unpin <id>
 homeboy scratch release <id>
 ```

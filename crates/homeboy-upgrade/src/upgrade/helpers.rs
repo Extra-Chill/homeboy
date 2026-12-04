@@ -7,7 +7,7 @@ use homeboy_core::{build_identity, git};
 use homeboy_engine_primitives::text::short_sha;
 use semver::Version;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use super::constants::VERSION;
@@ -118,14 +118,6 @@ pub fn run_upgrade_with_operation(
     pinned_version: Option<&str>,
 ) -> Result<UpgradeResult> {
     if runner_only {
-        if runner_targets.is_empty() {
-            return Err(Error::validation_invalid_argument(
-                "runner_only",
-                "--runner-only requires at least one --upgrade-runner target",
-                None,
-                None,
-            ));
-        }
         if pinned_version.is_some() {
             return Err(pinned_version_scope_error(
                 "--runner-only refreshes runners without promoting the controller, so there is no controller release to pin",
@@ -849,14 +841,11 @@ fn run_controller_upgrade_with_operation(
                 } else {
                     operation.set_phase_durable("refreshing configured runners")?;
                     refresh_configured_runners_with_progress(operation, || {
-                        super::with_runner_upgrade(|p| {
-                            p.upgrade_configured_runners(
-                                new_build_identity.as_deref(),
-                                runner_targets,
-                                &extensions_updated,
-                                None,
-                            )
-                        })
+                        upgrade_configured_runners_as_installed_controller(
+                            new_build_identity.as_deref(),
+                            runner_targets,
+                            &extensions_updated,
+                        )
                     })?
                 }
             } else {
@@ -1665,6 +1654,73 @@ fn invalidate_superseded_evidence(result: &mut UpgradeResult) {
     result.extensions_unrefreshed.clear();
     result.runners_updated.clear();
     result.runners_skipped.clear();
+}
+
+/// Converge configured runners under the policy of the controller this
+/// upgrade installed. When this process is the build being replaced, its own
+/// runner selection and convergence rules are a release stale, so the
+/// installed binary runs the runner phase (`upgrade --runner-only`) and its
+/// structured entries are reported here (#20126). A controller that cannot
+/// run that phase falls back to converging from this process.
+fn upgrade_configured_runners_as_installed_controller(
+    installed_identity: Option<&str>,
+    runner_targets: &[String],
+    extension_updates: &[ExtensionUpgradeEntry],
+) -> Result<(Vec<RunnerUpgradeEntry>, Vec<RunnerUpgradeEntry>)> {
+    if installed_identity.is_some_and(|identity| identity != build_identity::current().display) {
+        match active_binary_path()
+            .map_err(|error| error.message)
+            .and_then(|binary| installed_controller_runner_phase(&binary, runner_targets))
+        {
+            Ok(entries) => return Ok(entries),
+            Err(reason) => homeboy_core::log_status!(
+                "upgrade",
+                "Installed controller did not run the runner phase ({reason}); converging runners from this process"
+            ),
+        }
+    }
+    super::with_runner_upgrade(|p| {
+        p.upgrade_configured_runners(installed_identity, runner_targets, extension_updates, None)
+    })
+}
+
+fn installed_controller_runner_phase(
+    binary: &Path,
+    runner_targets: &[String],
+) -> std::result::Result<(Vec<RunnerUpgradeEntry>, Vec<RunnerUpgradeEntry>), String> {
+    #[derive(serde::Deserialize)]
+    struct Envelope {
+        data: RunnerPhase,
+    }
+    #[derive(serde::Deserialize)]
+    struct RunnerPhase {
+        outcome: Option<String>,
+        #[serde(default)]
+        runners_updated: Vec<RunnerUpgradeEntry>,
+        #[serde(default)]
+        runners_skipped: Vec<RunnerUpgradeEntry>,
+    }
+    let mut command = Command::new(binary);
+    command.args(["upgrade", "--runner-only"]);
+    for runner in runner_targets {
+        command.args(["--upgrade-runner", runner]);
+    }
+    // Runner progress streams to the operator; stdout carries the result.
+    let output = command
+        .stdin(Stdio::null())
+        .stderr(Stdio::inherit())
+        .output()
+        .map_err(|error| format!("could not start {}: {error}", binary.display()))?;
+    match serde_json::from_slice::<Envelope>(&output.stdout) {
+        Ok(Envelope { data }) if data.outcome.as_deref() == Some("runner_only") => {
+            Ok((data.runners_updated, data.runners_skipped))
+        }
+        _ => Err(format!(
+            "{} upgrade --runner-only exited {} without a runner-phase result",
+            binary.display(),
+            output.status
+        )),
+    }
 }
 
 fn refresh_configured_runners_with_progress<T>(
@@ -5367,5 +5423,65 @@ mod promoted_daemon_tests {
             "terminal_pre_provider_startup"
         );
         assert_ne!(error.details["restart_required"], true);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod installed_controller_runner_phase_tests {
+    use super::convergence_tests::runner;
+    use super::installed_controller_runner_phase;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// The runner phase runs under the installed controller's policy (#20126):
+    /// its `upgrade --runner-only` result is adopted, and a binary that cannot
+    /// produce one (an older release, or a different command outcome) is
+    /// refused so the caller converges runners itself.
+    #[test]
+    fn runner_phase_adopts_only_the_installed_controllers_runner_only_result() {
+        let entry = serde_json::to_string(&runner("0.1.0", "0.2.0", true)).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let args_file = dir.path().join("args");
+        for (stdout, exit, adopted) in [
+            (
+                format!(r#"{{"data":{{"outcome":"runner_only","runners_updated":[{entry}]}}}}"#),
+                1,
+                true,
+            ),
+            (String::new(), 2, false),
+            (
+                format!(r#"{{"data":{{"outcome":"updated","runners_updated":[{entry}]}}}}"#),
+                0,
+                false,
+            ),
+        ] {
+            let binary = dir.path().join("homeboy");
+            std::fs::write(
+                &binary,
+                format!(
+                    "#!/bin/sh\necho \"$@\" > '{}'\ncat <<'JSON'\n{stdout}\nJSON\nexit {exit}\n",
+                    args_file.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let result = installed_controller_runner_phase(&binary, &["lab".to_string()]);
+
+            assert_eq!(
+                std::fs::read_to_string(&args_file).unwrap().trim(),
+                "upgrade --runner-only --upgrade-runner lab"
+            );
+            match result {
+                Ok((updated, skipped)) => {
+                    assert!(adopted, "unexpected adoption of {stdout}");
+                    assert_eq!(updated, [runner("0.1.0", "0.2.0", true)]);
+                    assert!(skipped.is_empty());
+                }
+                Err(reason) => {
+                    assert!(!adopted, "refused a runner-only result: {reason}");
+                    assert!(reason.contains("without a runner-phase result"));
+                }
+            }
+        }
     }
 }

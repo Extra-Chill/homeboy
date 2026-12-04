@@ -249,13 +249,19 @@
       "strategy": "file_args"
     }
   },
-  "bench": {
-    "extension_script": "scripts/bench/bench-runner.sh"
-  },
-  "trace": {
-    "extension_script": "scripts/trace/trace-runner.sh"
-  },
   "workloads": {
+    "bench": {
+      "script": "scripts/workload/bench-workload.sh",
+      "runtime_helpers": [
+        { "id": "runtime-settings" }
+      ],
+      "list_probes": [{ "type": "script" }],
+      "compare": {
+        "metrics": [
+          { "name": "p95_ms", "per_case": true, "direction": "lower_is_better", "regression_threshold": 5.0 }
+        ]
+      }
+    },
     "fuzz": {
       "script": "scripts/workload/fuzz-workload.sh",
       "env": ["HOMEBOY_NODE_FUZZ_COMMAND", "HOMEBOY_NODE_FUZZ_SCRIPT"],
@@ -283,6 +289,12 @@
         "findings_key": "fingerprint"
       },
       "safety_class": "read_only"
+    },
+    "trace": {
+      "script": "scripts/workload/trace-workload.sh",
+      "list_probes": [
+        { "type": "script" }
+      ]
     }
   },
   "actions": [

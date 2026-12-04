@@ -114,7 +114,7 @@ homeboy runner connect <runner-id>
 
 After this, `<runner-id>` is both the server ID and the runner ID.
 
-Commands that are both resource-policy hot and portable for Lab offload (full `lint`, `test`, `bench run`, `workload run`, and `trace`) auto-select a default runner when `--runner` is omitted. Selection is conservative:
+Commands that are both resource-policy hot and portable for Lab offload (full `lint`, `test`, `bench run`, and `workload run`) auto-select a default runner when `--runner` is omitted. Selection is conservative:
 
 - `--runner <id>` always wins.
 - `--require-environment platform=windows,arch=x86_64,execution_kind=vm` filters placement by the runner's observed environment. Fields may be omitted; supplied fields match exactly (including `os_version`). Execution kinds never substitute for one another: a VM cannot satisfy `physical_device`. An unsatisfied requirement returns `runner.environment_mismatch` with the requested environment and each candidate's offer; missing observations cannot match. The selected remote invocation consumes this flag at the controller, so older runners do not need to parse it.
@@ -122,7 +122,7 @@ Commands that are both resource-policy hot and portable for Lab offload (full `l
 - `--placement local` keeps a portable hot command local even when a default Lab runner is available. It explicitly overrides `/lab/local_execution` and is recorded as `placement_local_override` on observed runs.
 - `lab.preferred_runner` is used when it names an SSH runner, even if that runner is not connected yet.
 - Without `lab.preferred_runner`, Homeboy auto-selects only when exactly one SSH runner is configured or exactly one SSH runner is already connected.
-- With a preferred or uniquely configured Lab runner, `homeboy bench <component>` routes to Lab directly; `--runner <id>` is only needed to override an ambiguous or non-default runner selection.
+- With a preferred or uniquely configured Lab runner, `homeboy workload run --kind bench <component>` routes to Lab directly; `--runner <id>` is only needed to override an ambiguous or non-default runner selection.
 - Local runners are never auto-selected.
 - If the auto-selected runner is disconnected, Homeboy attempts a short bounded `runner connect` before execution. If the attempt fails, local fallback is permitted only if the placement and local execution policies allow it.
 - Explicit `--runner <id>` also attempts to connect a disconnected runner, but connection failure remains a command error instead of falling back silently.
@@ -189,7 +189,6 @@ Lab offload support is intentionally command-specific:
 | `rig check` | No | Yes | Runner-side rig validation without starting local services. |
 | `test` full workspace | Yes | Yes | Safe single-workspace replay with runner extension parity preflight. |
 | `test --changed-since` | No | No | Runs locally for now because changed-since test selection depends on git base refs that Lab sync may not have fetched. The Lab plan records the skipped local-only decision. |
-| `trace` | Yes | Yes | Safe single-workspace replay with Playwright/browser capability gate. |
 | `tunnel preview-consumer run` | No | Yes | Runner-hosted preview consumer execution. |
 | `tunnel service expose` / `tunnel service start` | No | Yes | Runner-hosted private service tunnel lifecycle. |
 | `rig up` | No | No | Stays local because rig pipelines manage local services, leases, ports, and declared filesystem paths that the current single-workspace snapshot cannot safely mirror. |
@@ -354,7 +353,7 @@ The downgrade guard compares semantic versions with the controller, active
 daemon, and configured binary. An intentional rollback requires
 `--allow-downgrade`. No Git history or ancestry proof is fetched.
 Unreleased builds reach Lab only through `runner dev-sync`; a source-built
-controller no longer automatically converges Lab to its commit.
+controller does not converge Lab to its commit.
 
 Refresh always restarts the active daemon in place on the promoted binary.
 Running jobs are re-adopted by the successor on the same state directory;
@@ -515,13 +514,12 @@ install command such as `homeboy extension install <source> --id rust`.
 
 Lab offload for portable resource-pressure commands uses the same capability vocabulary before running on
 an explicit `--runner`. Homeboy currently gates `lint`, `test`,
-`bench`, and `trace` against the source worktree's lightweight tool signals:
+and `bench` against the source worktree's lightweight tool signals:
 
 - `package.json` requires `node` and `npm`.
 - `pnpm-lock.yaml` requires `node` and `pnpm`.
 - `composer.json` requires `php` and `composer`.
 - Docker/Compose files require `docker`.
-- `trace` requires Playwright plus browser binaries.
 
 When an explicit runner is missing required tools, the command fails before
 workspace sync with a `runner_capabilities` validation error and remediation.
@@ -544,12 +542,9 @@ sync the workspace, run the refresh, and inspect the produced evidence.
 Source and fixture paths passed with `--source`/`--fixture` must exist before the
 plan is emitted; `--sync-mode` accepts `snapshot`, `snapshot-git`, or `git`.
 
-Declared produced evidence uses `--produces` and `--summary`. `--produces` was
-spelled `--output` through 0.321.0, which collided with the process-wide global
-`--output <PATH>` ("write the JSON result envelope to this file") and left both
-meanings unreachable in a clap-defined order (#10566). On this command `--output`
-now unambiguously means the global envelope path; use `--produces` to declare a
-produced artifact.
+Declared produced evidence uses `--produces` and `--summary`. On this command
+`--output` is the process-wide global envelope path ("write the JSON result
+envelope to this file"); use `--produces` to declare a produced artifact.
 
 ### `connect`
 
@@ -617,7 +612,7 @@ retired under the runner lock so it cannot pin a dead endpoint.
 #### Broker authentication and pairing
 
 Every authenticated `/runner/*` daemon route (`/runner/staging/capabilities`
-and `/runner/staging/direct`) requires a scoped bearer token (#2990). Lab
+and `/runner/staging/direct`) requires a scoped bearer token. Lab
 runner file transfer (`@file` arguments, provider evidence, structured-output
 download) does not use the daemon: it always runs over direct SSH to the
 runner's `server_id`, and every upload is verified by remote SHA-256 and size

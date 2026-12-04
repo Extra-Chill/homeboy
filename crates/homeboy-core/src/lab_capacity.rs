@@ -771,14 +771,14 @@ static NEXT_TICKET: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUs
 
 /// Holders and ranked waiters for the daemon `/capacity` view.
 pub fn step_queue_snapshot() -> serde_json::Value {
-    // Take host observations before the step state lock.
-    let observation = observe(None);
+    // `observe` takes the state lock itself.
+    let fallback = observe(None).effective_budget;
     let runners = runner_job_holders();
     let mut state = STEP_STATE.lock().unwrap_or_else(|e| e.into_inner());
     let now = Instant::now();
     let now_ms = homeboy_engine_primitives::clock::now_ms();
     state.remote.expire(now);
-    let budget = observation.effective_budget;
+    let budget = fallback;
     let share = owner_max_share_percent();
     let cap = owner_slot_cap(budget, share);
     let holders = state.holders(&runners);
@@ -801,7 +801,6 @@ pub fn step_queue_snapshot() -> serde_json::Value {
         .collect::<Vec<_>>();
     serde_json::json!({
         "effective_budget": budget, "owner_max_share_percent": share, "owner_slot_cap": cap,
-        "active_slots": held.values().sum::<usize>() + observation.local_gate_holders,
         "holders": holders_json(&holders, now_ms), "waiting": waiting,
         "remote_waiter_ttl_seconds": REMOTE_WAITER_TTL.as_secs(),
         "remote_claim_grace_seconds": REMOTE_CLAIM_GRACE.as_secs(),
@@ -1571,7 +1570,8 @@ mod tests {
             assert_eq!(eta_upper_bound_seconds(&remaining, position, 2), expected);
             assert_eq!(eta_from_step_queue(&view, position), expected);
         }
-        // Published holders carry no command or environment.
+        // Published holders name their job and process but carry no command
+        // or environment.
         let mut keys = published[0]
             .as_object()
             .unwrap()
@@ -1584,8 +1584,10 @@ mod tests {
             [
                 "budget_seconds",
                 "elapsed_seconds",
+                "job_id",
                 "kind",
                 "owner",
+                "pid",
                 "priority",
                 "started_at"
             ]
