@@ -60,6 +60,7 @@ wait
             .env("HOMEBOY_DIFFERENTIAL_GATING", "false")
             .env("HOMEBOY_RUN_CANCELLED", "false")
             .env("HOMEBOY_OBSERVATION_WINDOW", "24h")
+            .env("GITHUB_ACTIONS", "true")
             .env("EXTENSION_INPUT", "fixture-extension")
             .env("EXTENSION_REF", "")
             .env("COMPONENT_DIR", root)

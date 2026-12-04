@@ -124,7 +124,19 @@ pub(super) fn resolve_cook_reader_target(
     resolve_cook_reader_target_in_store(&lifecycle_store, run_or_cook_id)
 }
 
-pub(super) fn status(mut args: StatusArgs) -> CmdResult<Value> {
+pub(super) fn status(args: StatusArgs) -> CmdResult<Value> {
+    status_with_workflow_reader(args, |instance| {
+        homeboy::core::daemon::LocalControllerJobClient::connect()?.workflow(instance)
+    })
+}
+
+pub(super) fn status_with_workflow_reader(
+    mut args: StatusArgs,
+    read_workflow: impl FnOnce(&str) -> homeboy::core::Result<Value>,
+) -> CmdResult<Value> {
+    if let Some(instance) = &args.batch {
+        return super::cook_batch::compact_batch_status(instance, read_workflow);
+    }
     if args.all || !args.more_run_ids.is_empty() {
         return batch_status(&args);
     }

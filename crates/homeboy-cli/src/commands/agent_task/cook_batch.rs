@@ -221,6 +221,10 @@ fn cook_batch(mut args: AgentTaskFanoutCookBatchArgs, placement: Placement) -> C
         "agent-task fanout cook-batch",
     )?;
     view["schema"] = json!(COOK_BATCH_SCHEMA);
+    if let Some(instance) = view["instance"].as_str() {
+        view["batch_status_command"] =
+            json!(format!("homeboy agent-task status --batch {instance}"));
+    }
     Ok((view, code))
 }
 
@@ -674,6 +678,13 @@ pub(super) fn batch_rollup(
     read_workflow: impl FnOnce(&str) -> Result<Value>,
 ) -> CmdResult<Value> {
     let view = read_workflow(instance)?;
+    require_cook_batch(instance, &view)?;
+    let mut rollup = batch_status_view(&view);
+    rollup["operation"] = json!(operation);
+    Ok((rollup, 0))
+}
+
+fn require_cook_batch(instance: &str, view: &Value) -> Result<()> {
     if view["workflow"] != COOK_BATCH_WORKFLOW_ID {
         return Err(Error::validation_invalid_argument(
             "run_id",
@@ -685,9 +696,53 @@ pub(super) fn batch_rollup(
             None,
         ));
     }
-    let mut rollup = batch_status_view(&view);
-    rollup["operation"] = json!(operation);
-    Ok((rollup, 0))
+    Ok(())
+}
+
+pub(super) fn compact_batch_status(
+    instance: &str,
+    read_workflow: impl FnOnce(&str) -> Result<Value>,
+) -> CmdResult<Value> {
+    use homeboy::agents::{agent_task_lifecycle, agent_task_service};
+
+    let view = read_workflow(instance)?;
+    require_cook_batch(instance, &view)?;
+    let status = view["status"].as_str().unwrap_or("unknown");
+    let reason = view["reason"].as_str().unwrap_or(status);
+    let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
+    let rows: Vec<_> = view["steps"]["cook"]["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|item| {
+            let record = item["run_id"]
+                .as_str()
+                .and_then(|id| child_record(&store, id));
+            let mut row = if let Some(record) = record {
+                agent_task_service::CookStatusRow::from_record(&store, &record)
+            } else {
+                let child = project_batch_child(instance, item, status, reason, None);
+                let mut row = agent_task_service::CookStatusRow::not_found(
+                    child["child_id"].as_str().unwrap_or_default(),
+                );
+                row.state = child["state"].as_str().unwrap_or("unknown").to_string();
+                row.phase = child_phase(&child).to_string();
+                row.next_action = child["next_action"].as_str().map(str::to_string);
+                row
+            };
+            row.elapsed_ms = item_elapsed_ms(item).or(row.elapsed_ms);
+            row
+        })
+        .collect();
+    Ok((
+        json!({
+            "schema": agent_task_service::COOK_STATUS_BATCH_SCHEMA,
+            "instance": instance,
+            "count": rows.len(),
+            "rows": rows,
+        }),
+        0,
+    ))
 }
 
 /// Enrich a controller snapshot without replacing its workflow fields.
@@ -708,25 +763,7 @@ pub(crate) fn batch_status_view(view: &Value) -> Value {
         .map(|item| {
             let mut child = batch_child(instance, item, status, batch_reason);
             child["phase"] = json!(child_phase(&child));
-            child["elapsed_ms"] = item["elapsed_ms"]
-                .as_u64()
-                .or_else(|| item["usage"]["wall_ms"].as_u64())
-                .map(|ms| json!(ms))
-                .or_else(|| {
-                    item["started_at_ms"]
-                        .as_u64()
-                        .filter(|_| item["phase"] != "done")
-                        .map(|start| {
-                            let end = item["finished_at_ms"].as_u64().unwrap_or_else(|| {
-                                std::time::SystemTime::now()
-                                    .duration_since(std::time::UNIX_EPOCH)
-                                    .unwrap_or_default()
-                                    .as_millis() as u64
-                            });
-                            json!(end.saturating_sub(start))
-                        })
-                })
-                .unwrap_or(Value::Null);
+            child["elapsed_ms"] = json!(item_elapsed_ms(item));
             child
         })
         .collect::<Vec<_>>();
@@ -783,6 +820,24 @@ pub(crate) fn batch_status_view(view: &Value) -> Value {
     enriched
 }
 
+fn item_elapsed_ms(item: &Value) -> Option<u64> {
+    item["elapsed_ms"]
+        .as_u64()
+        .or_else(|| item["usage"]["wall_ms"].as_u64())
+        .or_else(|| {
+            let start = item["started_at_ms"].as_u64()?;
+            let end = item["finished_at_ms"].as_u64().or_else(|| {
+                (item["phase"] != "done").then(|| {
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis() as u64
+                })
+            })?;
+            Some(end.saturating_sub(start))
+        })
+}
+
 /// A child whose workflow item says its Cook ran but whose Cook run cannot be
 /// read: its state is unknown, never inferred from the item outcome.
 const UNREADABLE_COOK_STATE: &str = "unknown";
@@ -809,6 +864,17 @@ fn child_phase(child: &Value) -> &str {
 }
 
 fn batch_child(instance: &str, item: &Value, status: &str, batch_reason: &str) -> Value {
+    let run = item["run_id"].as_str().and_then(child_run);
+    project_batch_child(instance, item, status, batch_reason, run)
+}
+
+fn project_batch_child(
+    instance: &str,
+    item: &Value,
+    status: &str,
+    batch_reason: &str,
+    run: Option<Vec<(&'static str, Value)>>,
+) -> Value {
     let terminal = !matches!(status, "running" | "queued");
     let index = item["index"].as_u64().unwrap_or_default();
     let attempt = item["attempt"].as_u64().unwrap_or(1).max(1);
@@ -828,7 +894,7 @@ fn batch_child(instance: &str, item: &Value, status: &str, batch_reason: &str) -
         "pr_url": Value::Null,
         "merged": Value::Null,
     });
-    if let Some(run) = cook_id.and_then(child_run) {
+    if let Some(run) = run {
         for (key, value) in run {
             child[key] = value;
         }
@@ -880,13 +946,21 @@ fn batch_child(instance: &str, item: &Value, status: &str, batch_reason: &str) -
     child
 }
 
+fn child_record(
+    store: &homeboy::agents::agent_task_lifecycle::AgentTaskLifecycleStore,
+    cook_id: &str,
+) -> Option<homeboy::agents::agent_task_lifecycle::AgentTaskRunRecord> {
+    use homeboy::agents::{agent_task_lifecycle, agent_task_service};
+    let subject = agent_task_service::cook_subject_run_id(cook_id).ok()?;
+    agent_task_lifecycle::exact_record_bounded_in_store(store, &subject).ok()
+}
+
 /// The Cook behind a workflow item, read as `agent-task status <cook>` reads
 /// it, or `None` when it never wrote a run.
 pub(crate) fn child_run(cook_id: &str) -> Option<Vec<(&'static str, Value)>> {
     use homeboy::agents::agent_task_lifecycle;
     let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment().ok()?;
-    let subject = homeboy::agents::agent_task_service::cook_subject_run_id(cook_id).ok()?;
-    let record = agent_task_lifecycle::exact_record_bounded_in_store(&store, &subject).ok()?;
+    let record = child_record(&store, cook_id)?;
     let run = homeboy::agents::agent_task_service::control_plane_run(&record.run_id).ok()?;
     let verdict = crate::commands::cook_verdict::cook_verdict(&run);
     let pr_url =
@@ -1580,6 +1654,108 @@ mod tests {
                     "{child}"
                 );
             }
+        });
+    }
+
+    #[test]
+    fn cook_batch_status_renders_one_compact_row_per_child() {
+        use crate::commands::agent_task_summary::{
+            render_agent_task_summary, AgentTaskSummaryKind,
+        };
+        use homeboy::agents::{
+            agent_task_lifecycle as lifecycle, agent_task_schedule::AgentTaskPlan,
+        };
+
+        crate::test_support::with_isolated_home(|_| {
+            let instance = "wf-cook-batch-compact";
+            let published = format!("{instance}-cook-i1-n0-a1");
+            let failed = format!("{instance}-cook-i1-n1-a1");
+            let waiting = format!("{instance}-cook-i1-n2-a1");
+            let pr = "https://github.com/example/scratch/pull/1";
+            let plan = AgentTaskPlan::new("compact-child", Vec::new());
+            lifecycle::submit_plan(&plan, Some(&published)).unwrap();
+            lifecycle::record_promotion(
+                &published,
+                json!({
+                    "status": "verified_no_changes",
+                    "deterministic_gates": [{"id": "tests", "status": "succeeded"}]
+                }),
+            )
+            .unwrap();
+            let store = lifecycle::AgentTaskLifecycleStore::from_environment().unwrap();
+            lifecycle::record_cook_finalization_in_store(
+                &store,
+                &published,
+                json!({
+                    "status": "review_ready", "pr_number": 1, "pr_url": pr,
+                }),
+            )
+            .unwrap();
+            lifecycle::submit_plan(&plan, Some(&failed)).unwrap();
+            lifecycle::record_promotion(
+                &failed,
+                json!({
+                    "status": "gate_failed",
+                    "deterministic_gates": [
+                        {"id": "tests", "status": "failed"},
+                        {"id": "lint", "status": "skipped"}
+                    ]
+                }),
+            )
+            .unwrap();
+            let parse_status = |selectors: &[&str]| {
+                let cli = Cli::try_parse_from(
+                    ["homeboy", "agent-task", "status"]
+                        .into_iter()
+                        .chain(selectors.iter().copied()),
+                )
+                .unwrap();
+                let Commands::AgentTask(args) = cli.command else {
+                    panic!("expected agent-task")
+                };
+                let super::super::AgentTaskCommand::Status(args) = args.command else {
+                    panic!("expected status")
+                };
+                args
+            };
+            let args = parse_status(&["--batch", instance]);
+            let (report, code) = super::super::status::status_with_workflow_reader(args, |id| {
+                assert_eq!(id, instance);
+                Ok(json!({
+                    "instance": instance, "workflow": "cook-batch", "status": "running",
+                    "steps": {"cook": {"items": [
+                        {"index": 0, "phase": "done", "run_id": published, "elapsed_ms": 1234},
+                        {"index": 1, "phase": "done", "run_id": failed, "usage": {"wall_ms": 456}},
+                        {"index": 2, "phase": "pending"}
+                    ]}}
+                }))
+            })
+            .unwrap();
+            assert_eq!(code, 0);
+            assert_eq!(report["count"], 3);
+            assert_eq!(
+                report["rows"][0]["gates"],
+                json!({"passed": 1, "failed": 0, "pending": 0})
+            );
+            assert_eq!(report["rows"][0]["elapsed_ms"], 1234);
+            assert!(report["rows"][2]["elapsed_ms"].is_null());
+            let (many, _) =
+                super::super::status::status(parse_status(&[&published, &failed])).unwrap();
+            for index in 0..2 {
+                for field in ["cook_id", "state", "pr_url", "gates"] {
+                    assert_eq!(many["rows"][index][field], report["rows"][index][field]);
+                }
+                assert!(many["rows"][index]["elapsed_ms"].is_u64());
+            }
+            let text = render_agent_task_summary(AgentTaskSummaryKind::Status, &report).unwrap();
+            assert_eq!(
+                text.lines().skip(1).collect::<Vec<_>>(),
+                [
+                    format!("{published}\treview_ready\t{pr}\t1/0/0\t1.234s"),
+                    format!("{failed}\tgate_failed\t-\t0/1/1\t0.456s"),
+                    format!("{waiting}\tpending_admission\t-\t-\t-"),
+                ]
+            );
         });
     }
 
