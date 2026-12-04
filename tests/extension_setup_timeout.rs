@@ -64,6 +64,8 @@ wait
             .env("EXTENSION_REF", "")
             .env("COMPONENT_DIR", root)
             .env("RUNNER_TEMP", root)
+            // Use Action admission semantics regardless of load on the test host.
+            .env("GITHUB_ACTIONS", "true")
             .env("GITHUB_ACTION_PATH", &action)
             .env("GITHUB_WORKSPACE", root)
             .env("GITHUB_ENV", &github_env)

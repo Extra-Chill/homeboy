@@ -195,10 +195,12 @@ fn validate_cook_request(
         dispatch.prompt = Some(snapshot.content.clone());
         dispatch.prompt_is_literal = true;
     }
-    if dispatch.prompt.as_deref().is_some_and(|spec| {
-        spec.starts_with('@')
-            && homeboy::agents::agent_task_prompts::stored_prompt_ref_id(spec).is_none()
-    }) {
+    if !dispatch.prompt_is_literal
+        && dispatch.prompt.as_deref().is_some_and(|spec| {
+            spec.starts_with('@')
+                && homeboy::agents::agent_task_prompts::stored_prompt_ref_id(spec).is_none()
+        })
+    {
         resolve_dispatch_prompt(&mut dispatch)?;
     }
     validate_provider_evidence_inputs(&args.provider_evidence_inputs, dispatch.prompt.as_deref())?;
@@ -880,6 +882,7 @@ pub(super) fn resolve_dispatch_prompt(
     };
     let resolved = homeboy::agents::agent_task_prompts::read_prompt_input(spec)?;
     dispatch_args.prompt = Some(resolved);
+    dispatch_args.prompt_is_literal = true;
     Ok(())
 }
 

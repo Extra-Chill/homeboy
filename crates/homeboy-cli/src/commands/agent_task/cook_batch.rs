@@ -65,27 +65,29 @@ const PROMPT_TEMPLATE_VARIABLES: [&str; 5] =
 /// It reads only the invocation and local files, so the controller runs it
 /// before placement preflight or any Lab handoff and fails in seconds (#19557).
 pub(crate) fn validate_static(args: &AgentTaskFanoutCookBatchArgs) -> Result<()> {
-    let children = parse_issues(&args.issues)?;
+    if args.manifest.is_some() && args.repo.is_none() {
+        return Err(Error::validation_missing_argument(vec![
+            "--repo is required with --manifest".into(),
+        ]));
+    }
     if let Some(template) = &args.prompt_template {
         validate_prompt_template(template)?;
     }
+    let mut planned = args.clone();
+    planned.repo.get_or_insert_with(|| "repo".to_string());
+    let definition = compile(&planned, Placement::Auto, None)?;
+    let child_count = batch_child_count(&definition, args.issues.len());
     if let CookBatchJoin::MinSucceeded(min) = args.join {
-        if min as usize > children.len() {
+        if min as usize > child_count {
             return Err(Error::validation_invalid_argument(
                 "join",
-                format!(
-                    "--join {min} needs more children than the {} issues given",
-                    children.len()
-                ),
+                format!("--join {min} needs more children than the {child_count} tasks given"),
                 Some(min.to_string()),
                 None,
             ));
         }
     }
-    // The repository resolves later; its name does not change the plan's shape.
-    let mut planned = args.clone();
-    planned.repo.get_or_insert_with(|| "repo".to_string());
-    super::super::workflow::validate(&compile(&planned, Placement::Auto, None)?)
+    super::super::workflow::validate(&definition)
 }
 
 /// Reject a `{{...}}` reference in `--prompt-template`: the workflow engine
@@ -201,7 +203,7 @@ fn cook_batch(mut args: AgentTaskFanoutCookBatchArgs, placement: Placement) -> C
                 "status": "ready",
                 "mode": "preview",
                 "instance": instance,
-                "children": children.len(),
+                "children": batch_child_count(&definition, children.len()),
                 "max_parallel": definition.steps[1].max_parallel,
                 "join": definition.steps[1].join,
                 "bundle_runner": bundle_runner,
@@ -263,15 +265,29 @@ pub(super) fn compile(
             prepare.extend([flag.to_string(), value.clone()]);
         }
     }
-    for (url, prompt) in issue_prompt_files(&args.issue_prompt_files, &args.issues)? {
-        prepare.extend(["--issue-prompt".to_string(), format!("{url}={prompt}")]);
-    }
-    prepare.extend(args.issues.iter().cloned());
+    let (foreach, task_url) = if let Some(path) = &args.manifest {
+        let children = super::cook_batch_manifest::snapshot(
+            path,
+            &args.branch_prefix,
+            args.repo.as_deref().expect("resolved --repo"),
+        )?;
+        prepare.push("--base-only".into());
+        (json!(children), "{{item.task_url}}")
+    } else {
+        for (url, prompt) in issue_prompt_files(&args.issue_prompt_files, &args.issues)? {
+            prepare.extend(["--issue-prompt".to_string(), format!("{url}={prompt}")]);
+        }
+        prepare.extend(args.issues.iter().cloned());
+        (
+            json!("{{steps.prepare.output/children}}"),
+            "{{item.issue_url}}",
+        )
+    };
 
     let mut cook = args.cook.child_flags()?;
     cook.extend([
         ("repo".into(), json!(args.repo)),
-        ("task-url".into(), json!("{{item.issue_url}}")),
+        ("task-url".into(), json!(task_url)),
         ("prompt".into(), json!("{{item.prompt}}")),
         ("head".into(), json!("{{item.branch}}")),
         ("to-worktree".into(), json!("{{item.worktree}}")),
@@ -305,7 +321,7 @@ pub(super) fn compile(
             {
                 "id": "cook",
                 "needs": ["prepare"],
-                "foreach": "{{steps.prepare.output/children}}",
+                "foreach": foreach,
                 "max_parallel": max_parallel,
                 "join": Value::from(match args.join {
                     CookBatchJoin::All => Join::All,
@@ -317,10 +333,21 @@ pub(super) fn compile(
         ],
     });
     let mut definition = definition;
+    if args.manifest.is_some() {
+        definition["steps"][1]["literal_prompt"] = json!(true);
+    }
     if definition["budget"].is_null() {
         definition.as_object_mut().expect("object").remove("budget");
     }
     WorkflowDefinition::from_value(definition)
+}
+
+fn batch_child_count(definition: &WorkflowDefinition, issue_count: usize) -> usize {
+    definition.steps[1]
+        .foreach
+        .as_ref()
+        .and_then(Value::as_array)
+        .map_or(issue_count, Vec::len)
 }
 
 fn placement_name(placement: Placement) -> String {
@@ -438,7 +465,11 @@ fn issue_prompt_files(entries: &[String], issues: &[String]) -> Result<Vec<(Stri
 
 /// `agent-task batch-prepare`: plan every child of a batch once.
 pub(super) fn batch_prepare(args: AgentTaskBatchPrepareArgs) -> CmdResult<Value> {
-    let issues = parse_issues(&args.issues)?;
+    let issues = if args.base_only {
+        Vec::new()
+    } else {
+        parse_issues(&args.issues)?
+    };
     let mut issue_prompts = BTreeMap::new();
     for entry in &args.issue_prompts {
         let (_, prompt, key) = issue_entry("issue-prompt", entry, &issues)?;
@@ -789,7 +820,7 @@ fn batch_child(instance: &str, item: &Value, status: &str, batch_reason: &str) -
         "child_id": cook_id
             .map(str::to_string)
             .unwrap_or_else(|| declared_id.clone()),
-        "task_url": item["item"]["issue_url"],
+        "task_url": item["item"].get("task_url").unwrap_or(&item["item"]["issue_url"]),
         "issue_ref": item["item"]["issue_ref"],
         "run_id": Value::Null,
         "verdict": Value::Null,
@@ -842,7 +873,7 @@ fn batch_child(instance: &str, item: &Value, status: &str, batch_reason: &str) -
     };
     child["state"] = json!(homeboy::core::workflow::advance::NEVER_STARTED);
     child["reason"] = json!(reason);
-    child["next_action"] = json!(match child["task_url"].as_str() {
+    child["next_action"] = json!(match item["item"]["issue_url"].as_str() {
         Some(url) => format!("re-run this child: homeboy agent-task fanout cook-batch {url} ..."),
         None => format!("homeboy runs show {instance}"),
     });
@@ -929,6 +960,23 @@ mod tests {
         *args
     }
 
+    #[test]
+    fn cook_batch_manifest_conflicts_with_positional_issues() {
+        let error = Cli::try_parse_from([
+            "homeboy",
+            "agent-task",
+            "fanout",
+            "cook-batch",
+            "--manifest",
+            "tasks.json",
+            ISSUES[0],
+        ])
+        .err()
+        .expect("manifest and issues conflict");
+        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+        assert!(error.to_string().contains("--manifest"));
+    }
+
     const ISSUES: [&str; 3] = [
         "https://github.com/chubes4/homeboy-cook-scratch/issues/1",
         "https://github.com/chubes4/homeboy-cook-scratch/issues/2",
@@ -976,6 +1024,7 @@ mod tests {
             .unwrap();
 
             let (value, code) = batch_prepare(AgentTaskBatchPrepareArgs {
+                base_only: false,
                 issues: vec![
                     "https://github.com/Extra-Chill/extrachill-events/issues/12".into(),
                     "https://github.com/Extra-Chill/extrachill-events/issues/13".into(),
@@ -1024,6 +1073,89 @@ mod tests {
                 preview["workflow"]["steps"][1]["cook"]["repo"],
                 "extrachill-events"
             );
+
+            let manifest = home.path().join("tasks.json");
+            std::fs::write(home.path().join("task.md"), "@Keep {{literal}} intact.\n").unwrap();
+            let linear = "https://linear.app/example/issue/ENG-12";
+            std::fs::write(
+                &manifest,
+                json!([
+                    {"prompt_file": "task.md", "task_url": ISSUES[0], "branch": "fix/github"},
+                    {"prompt_file": "task.md", "task_url": linear, "slug": "linear"},
+                    {"prompt_file": "task.md", "branch": "private/no-tracker"}
+                ])
+                .to_string(),
+            )
+            .unwrap();
+            let (preview, _) = cook_batch(
+                parse(&[
+                    "--manifest",
+                    manifest.to_str().unwrap(),
+                    "--repo",
+                    "extrachill-events",
+                    "--verify",
+                    "true",
+                    "--max-concurrency",
+                    "3",
+                    "--join",
+                    "2",
+                    "--preview",
+                ]),
+                Placement::Local,
+            )
+            .unwrap();
+            assert_eq!(preview["children"], 3);
+            assert_eq!(preview["max_parallel"], 3);
+            let definition = WorkflowDefinition::from_value(preview["workflow"].clone()).unwrap();
+            use homeboy::core::workflow::advance::{
+                advance, Command, Event, FinishedStatus, InstanceState, StepResult, SubmissionKind,
+            };
+            let state = InstanceState::new(&definition, "wf-manifest-test", BTreeMap::new());
+            let (state, _) = advance(&definition, &state, &Event::Start, 1);
+            let (_, commands) = advance(
+                &definition,
+                &state,
+                &Event::StepFinished(StepResult {
+                    key: state.steps["prepare"].key.clone().unwrap(),
+                    status: FinishedStatus::Succeeded,
+                    output: Some(json!({"base": "main"})),
+                    error: None,
+                    outcome: None,
+                    run_id: None,
+                    usage: None,
+                }),
+                2,
+            );
+            assert_eq!(commands.len(), 3);
+            for (command, (branch, url)) in commands.iter().zip([
+                ("fix/github", Some(ISSUES[0])),
+                ("fix/linear", Some(linear)),
+                ("private/no-tracker", None),
+            ]) {
+                let Command::SubmitStep(step) = command else {
+                    panic!("expected a Cook submission")
+                };
+                let SubmissionKind::Cook {
+                    args,
+                    prompt_content,
+                    ..
+                } = &step.kind
+                else {
+                    panic!("expected a Cook")
+                };
+                let flag = |name: &str| {
+                    args.windows(2)
+                        .find(|pair| pair[0] == name)
+                        .map(|pair| pair[1].as_str())
+                };
+                assert_eq!(flag("--head"), Some(branch));
+                assert_eq!(flag("--task-url"), url);
+                assert_eq!(
+                    prompt_content.as_deref(),
+                    Some("@Keep {{literal}} intact.\n")
+                );
+                assert_eq!(flag("--prompt"), None);
+            }
 
             let error = cook_batch(
                 parse(&[
@@ -1076,6 +1208,7 @@ mod tests {
             .unwrap();
 
             let (value, code) = batch_prepare(AgentTaskBatchPrepareArgs {
+                base_only: false,
                 issues: vec![
                     "https://github.com/example/monorepo/issues/12".into(),
                     "https://github.com/example/monorepo/issues/13".into(),
@@ -1210,6 +1343,8 @@ mod tests {
             .err()
             .expect("--help exits")
             .to_string();
+        assert!(help.contains("--manifest tasks.json"), "{help}");
+        assert!(help.contains("\"prompt_file\":\"task.md\""), "{help}");
         for name in PROMPT_TEMPLATE_VARIABLES {
             assert!(help.contains(&format!("{{{name}}}")), "{help}");
         }

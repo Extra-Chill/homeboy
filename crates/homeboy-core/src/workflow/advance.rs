@@ -367,6 +367,8 @@ pub enum SubmissionKind {
     Cook {
         args: Vec<String>,
         cook_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt_content: Option<String>,
     },
 }
 
@@ -801,10 +803,18 @@ impl Machine<'_> {
         let key = format!("{instance}/{id}/{iteration}/item-{index}/{attempt}");
         item.key = Some(key.clone());
         let kind = match kind {
-            SubmissionKind::Cook { args, .. } => {
+            SubmissionKind::Cook {
+                args,
+                prompt_content,
+                ..
+            } => {
                 let cook_id = format!("{instance}-{id}-i{iteration}-n{index}-a{attempt}");
                 item.run_id = Some(cook_id.clone());
-                SubmissionKind::Cook { args, cook_id }
+                SubmissionKind::Cook {
+                    args,
+                    cook_id,
+                    prompt_content,
+                }
             }
             other => other,
         };
@@ -1021,10 +1031,18 @@ impl Machine<'_> {
         let key = format!("{instance}/{id}/{iteration}/{attempt}");
         step.key = Some(key.clone());
         let kind = match kind {
-            SubmissionKind::Cook { args, .. } => {
+            SubmissionKind::Cook {
+                args,
+                prompt_content,
+                ..
+            } => {
                 let cook_id = format!("{instance}-{id}-i{iteration}-a{attempt}");
                 step.run_id = Some(cook_id.clone());
-                SubmissionKind::Cook { args, cook_id }
+                SubmissionKind::Cook {
+                    args,
+                    cook_id,
+                    prompt_content,
+                }
             }
             other => other,
         };
@@ -1202,7 +1220,15 @@ fn compile(
         },
         StepKind::Cook(cook) => {
             let mut args = Vec::new();
+            let mut prompt_content = None;
             for (key, value) in cook {
+                if definition.literal_prompt && key == "prompt" {
+                    let text = value
+                        .as_str()
+                        .ok_or("literal Cook prompt must be a string")?;
+                    prompt_content = Some(render(text)?);
+                    continue;
+                }
                 let flag = format!("--{key}");
                 match value {
                     Value::Bool(true) => args.push(flag),
@@ -1210,6 +1236,7 @@ fn compile(
                     // A whole-value template that resolves to an array
                     // repeats the flag, exactly like a literal array.
                     Value::String(text) => match template::resolve_value(text, values)? {
+                        Value::Null => {}
                         Value::Array(items) => {
                             for item in items {
                                 args.push(flag.clone());
@@ -1240,6 +1267,7 @@ fn compile(
             SubmissionKind::Cook {
                 args,
                 cook_id: String::new(),
+                prompt_content,
             }
         }
         StepKind::Approval(_) => unreachable!("approval steps never submit work"),

@@ -117,10 +117,9 @@ fn waiting_upgrade_response(
             return Err(error);
         }
     };
-    // Surface any runner left version-degraded by the upgrade with a prominent
-    // warning and its exact remediation command, instead of burying the drift in
-    // the JSON payload (only ever rediscovered via `homeboy self status`).
-    warn_degraded_runners(&result);
+    for line in runner_upgrade_lines(&result) {
+        homeboy::log_status!("upgrade", "{}", line);
+    }
     warn_dangling_extensions(&result);
 
     upgrade_response(&result)
@@ -134,65 +133,52 @@ fn upgrade_response(result: &upgrade::UpgradeResult) -> CmdResult<Value> {
     Ok((json, result.exit_code()))
 }
 
-/// Configured runners that the upgrade left version-degraded (PATH/version drift
-/// relative to the upgraded controller). Reuses the drift detection already
-/// captured on each entry's `path_drift` — the same signal `homeboy self status`
-/// reports — so this stays a presentation-only surface.
-fn degraded_runners(result: &upgrade::UpgradeResult) -> Vec<&upgrade::RunnerUpgradeEntry> {
+fn runner_upgrade_lines(result: &upgrade::UpgradeResult) -> Vec<String> {
     result
         .runners_updated
         .iter()
         .chain(result.runners_skipped.iter())
-        .filter(|entry| entry.path_drift.is_some())
+        .map(|entry| {
+            if entry.success && entry.path_drift.is_none() {
+                format!(
+                    "{}: {} {}→{}; re-adopted {} jobs",
+                    if entry.upgraded {
+                        "upgraded"
+                    } else {
+                        "current"
+                    },
+                    entry.runner_id,
+                    entry
+                        .daemon_previous_version
+                        .as_deref()
+                        .or(entry.previous_version.as_deref())
+                        .unwrap_or("unknown"),
+                    entry
+                        .daemon_new_version
+                        .as_deref()
+                        .or(entry.new_version.as_deref())
+                        .unwrap_or("unknown"),
+                    entry.readopted_jobs,
+                )
+            } else {
+                let recovery = entry.recovery_commands.first().cloned().unwrap_or_else(|| {
+                    format!(
+                        "homeboy upgrade --runner-only --upgrade-runner {}",
+                        entry.runner_id
+                    )
+                });
+                let drift = entry
+                    .path_drift
+                    .as_deref()
+                    .map(|detail| format!("; {detail}"))
+                    .unwrap_or_default();
+                format!(
+                    "DEGRADED: {}: {}{drift}; recover: {recovery}",
+                    entry.runner_id, entry.detail
+                )
+            }
+        })
         .collect()
-}
-
-/// Human-readable warning lines for any runner left version-degraded after the
-/// upgrade. Empty when every configured runner is aligned with the controller.
-fn degraded_runner_warning_lines(result: &upgrade::UpgradeResult) -> Vec<String> {
-    let degraded = degraded_runners(result);
-    if degraded.is_empty() {
-        return Vec::new();
-    }
-
-    let controller_version = result
-        .new_version
-        .as_deref()
-        .unwrap_or(result.previous_version.as_str());
-
-    let mut lines = Vec::new();
-    lines.push(format!(
-        "DEGRADED: {} configured runner(s) remain version-degraded after upgrading the controller to {}",
-        degraded.len(),
-        controller_version
-    ));
-    for entry in degraded {
-        lines.push(format!(
-            "  {}: {}",
-            entry.runner_id,
-            entry
-                .path_drift
-                .as_deref()
-                .unwrap_or("runner version drift detected")
-        ));
-        let remediation = if entry.recovery_commands.is_empty() {
-            format!(
-                "homeboy upgrade --force --upgrade-runner {}",
-                entry.runner_id
-            )
-        } else {
-            entry.recovery_commands.join(" && ")
-        };
-        lines.push(format!("    remediate: {}", remediation));
-    }
-    lines
-}
-
-/// Emit the post-upgrade degraded-runner warning to the upgrade status channel.
-fn warn_degraded_runners(result: &upgrade::UpgradeResult) {
-    for line in degraded_runner_warning_lines(result) {
-        homeboy::log_status!("upgrade", "{}", line);
-    }
 }
 
 fn extension_warning_lines(result: &upgrade::UpgradeResult) -> Vec<String> {
@@ -337,15 +323,13 @@ mod tests {
     }
 
     #[test]
-    fn only_drifted_runners_emit_degraded_warning_with_remediation() {
+    fn reports_one_line_per_runner_with_recovery_for_drift() {
         let mut result = base_upgrade_result();
         result.new_version = Some("0.265.2".to_string());
         result.runners_updated.push(upgrade::RunnerUpgradeEntry {
             runner_id: "aligned-runner".to_string(),
             ..runner_entry()
         });
-        assert!(degraded_runner_warning_lines(&result).is_empty());
-
         result.runners_skipped.push(upgrade::RunnerUpgradeEntry {
             success: false,
             path_drift: Some(
@@ -357,14 +341,14 @@ mod tests {
             ],
             ..runner_entry()
         });
-        let lines = degraded_runner_warning_lines(&result);
-        assert_eq!(lines.len(), 3);
-        assert!(lines[0].contains("DEGRADED"));
-        assert!(lines[0].contains("0.265.2"));
-        assert!(lines[1].contains("homeboy-lab"));
-        assert!(!lines.iter().any(|line| line.contains("aligned-runner")));
-        assert!(lines[2].contains("remediate"));
-        assert!(lines[2].contains("homeboy upgrade --force --upgrade-runner homeboy-lab"));
+        let lines = runner_upgrade_lines(&result);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(
+            lines[0],
+            "upgraded: aligned-runner 0.265.1→0.265.2; re-adopted 0 jobs"
+        );
+        assert!(lines[1].starts_with("DEGRADED: homeboy-lab:"));
+        assert!(lines[1].contains("recover: homeboy upgrade --force --upgrade-runner homeboy-lab"));
     }
 
     fn runner_entry() -> upgrade::RunnerUpgradeEntry {
@@ -384,6 +368,7 @@ mod tests {
             stale_daemon: None,
             daemon_previous_version: None,
             daemon_new_version: None,
+            readopted_jobs: 0,
             service_binaries: Vec::new(),
             path_binaries: Vec::new(),
             exit_code: 0,

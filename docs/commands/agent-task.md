@@ -291,7 +291,7 @@ Machine-readable `cook`, `recover`, `recover --candidate-ref`, and `status` resp
 | Subcommand | Purpose |
 |---|---|
 | `cook` | Run one workspace task through the patch-artifact handoff workflow. |
-| `fanout cook-batch <issue-url>... --repo <repo>` | Cook independent issues as one workflow instance: one child Cook per issue, a bounded wave, and a join gate. |
+| `fanout cook-batch <issue-url>... \| --manifest <file> --repo <repo>` | Cook independent tasks as one workflow instance: one child Cook per issue, a bounded wave, and a join gate. |
 | `batch-prepare <issue-url>... --repo <repo>` | The `prepare` step of a cook-batch: resolve the base once, name each child, and prepare the shared Lab workspace bundle. |
 | `recover <id>` | Plan or admit the next action. See [Recovery](#recovery). |
 | `review <run-id>` | Build a durable aggregate review envelope from run state, logs, artifacts, and promotion hints. |
@@ -328,6 +328,25 @@ steps and admits that workflow on the local daemon:
 Every child needs a deterministic gate from `--verify`, `--verify-file`,
 `--private-verify`, `--private-verify-file`, `--verify-bench`, `--repro`, or
 `--repro-file`.
+
+For work outside GitHub, pass `--manifest tasks.json --repo homeboy` instead
+of positional issue URLs. A manifest is a non-empty JSON array, for example:
+
+```json
+[
+  {"prompt_file":"prompts/github.md", "task_url":"https://github.com/Extra-Chill/homeboy/issues/6453"},
+  {"prompt_file":"prompts/linear.md", "task_url":"https://linear.app/example/issue/ENG-12", "slug":"eng-12"},
+  {"prompt_file":"prompts/internal.md", "branch":"fix/internal-task"}
+]
+```
+
+Prompt files are read relative to the manifest and snapshotted in the compiled
+workflow. Each child needs a unique destination: `branch` is used verbatim,
+`slug` becomes `<prefix>/<slug>`, and a URL alone gets a stable URL-derived
+branch. With no `task_url`, supply `branch` or `slug`; the child runs as a plain
+prompt Cook. Manifest prompts can appear in preview output and workflow records;
+keep credentials out of them. The `prepare` step still resolves and shares the
+base, while the manifest supplies the fan-out items directly.
 
 Cook and cook-batch share the same provider, model, evidence, attempt and gate
 options. Batch forwards explicitly supplied options unchanged to each child;

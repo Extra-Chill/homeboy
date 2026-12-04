@@ -4,6 +4,29 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.525.1] - 2026-12-04
+
+### Fixed
+- run the changed-crate gate under cargo-nextest
+
+## [0.525.0] - 2026-12-04
+
+### Added
+- cook-batch --manifest for tasks outside GitHub
+
+### Changed
+- run Cook base gates lazily, only to classify failing candidate gates
+
+## [0.524.4] - 2026-12-04
+
+### Fixed
+- converge connected runners without cancelling in-flight jobs
+
+## [0.524.3] - 2026-12-04
+
+### Fixed
+- fail a stalled release download fast and resume it
+
 ## [0.524.2] - 2026-12-04
 
 ### Fixed

@@ -17,13 +17,13 @@ use homeboy_core::git::{run_git, run_git_output};
 use homeboy_core::output::MergeOutput;
 
 use super::connection::configured_runner_homeboy_build_identity;
-use super::execution::exec_with_status_snapshot;
+use super::execution::exec_runner_maintenance;
 use super::execution::reserve_daemon_admission;
 use super::{
     copy_snapshot_to_directory, exec, load, materialize_runner_extension_with_env, merge,
-    plan_controller_snapshot_extension, set_homeboy_command_selection, RunnerCapabilityPreflight,
-    RunnerExecOptions, RunnerExecOutput, RunnerExtensionMaterializationRequest,
-    RunnerExtensionMaterializationSource, RunnerFileTransfer, RunnerKind,
+    plan_controller_snapshot_extension, set_homeboy_command_selection, RunnerExecOptions,
+    RunnerExecOutput, RunnerExtensionMaterializationRequest, RunnerExtensionMaterializationSource,
+    RunnerFileTransfer, RunnerKind,
 };
 
 mod path_binary_sync;
@@ -107,7 +107,7 @@ impl Drop for RefreshLiveGuard {
     }
 }
 
-const DISCONNECTED_SSH_REFRESH_TIMEOUT: Duration = Duration::from_secs(20 * 60);
+pub(crate) const SSH_REFRESH_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 // A reconnect owner is bounded by the runner connection contract. Admission
 // shares that bound so an equivalent refresh can converge while a stuck owner
 // yields the runtime-promotion timeout evidence instead of an open-ended wait.
@@ -169,6 +169,8 @@ pub struct HomeboyBinaryRefreshOutput {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub phase_summary: Vec<HomeboyRefreshPhase>,
     pub daemon_refreshed: bool,
+    #[serde(default)]
+    pub readopted_jobs: usize,
     pub selected_binary_path: String,
     pub reconnect_required: bool,
     pub followup_commands: Vec<String>,
@@ -408,6 +410,7 @@ pub(crate) enum ControllerReleaseInstall {
         identity: Option<String>,
         /// The runner host's `PATH` binaries the refresh converged (#18725).
         path_binaries: Vec<HomeboyPathBinarySync>,
+        readopted_jobs: usize,
     },
     Failed(String),
 }
@@ -438,13 +441,22 @@ pub(crate) fn install_controller_release_with(
     });
     let (output, exit_code) = match refreshed {
         Ok(refreshed) => refreshed,
-        Err(error) => return ControllerReleaseInstall::Failed(error.attributed_message()),
+        Err(error) => {
+            return ControllerReleaseInstall::Failed(logged_convergence_failure(
+                error.attributed_message(),
+                None,
+            ));
+        }
     };
     if let Err(detail) = verify_daemon_refresh(&output, exit_code) {
-        return ControllerReleaseInstall::Failed(detail);
+        return ControllerReleaseInstall::Failed(logged_convergence_failure(
+            detail,
+            output.build_transcript.as_deref(),
+        ));
     }
     ControllerReleaseInstall::Installed {
         path_binaries: output.path_binaries,
+        readopted_jobs: output.readopted_jobs,
         identity: output
             .identity
             .as_ref()
@@ -452,6 +464,28 @@ pub(crate) fn install_controller_release_with(
             .and_then(Value::as_str)
             .map(str::to_string),
     }
+}
+
+pub(crate) fn logged_convergence_failure(detail: String, transcript: Option<&str>) -> String {
+    let persist = || -> std::io::Result<_> {
+        use std::io::Write;
+        let root = homeboy_core::paths::artifact_root().map_err(std::io::Error::other)?;
+        fs::create_dir_all(&root)?;
+        let mut log = tempfile::Builder::new()
+            .prefix("runner-convergence-")
+            .suffix(".log")
+            .tempfile_in(root)?;
+        writeln!(log, "{detail}")?;
+        if let Some(transcript) = transcript {
+            log.write_all(transcript.as_bytes())?;
+        }
+        Ok(log.keep()?.1)
+    };
+    let evidence = match persist() {
+        Ok(path) => format!("log: {}", path.display()),
+        Err(error) => format!("could not save convergence log: {error}"),
+    };
+    format!("{detail}; {evidence}")
 }
 
 /// A refresh command completing is not evidence that its daemon refreshed.
@@ -491,6 +525,7 @@ fn new_refresh_output(
         updated_fields: Vec::new(),
         phase_summary: Vec::new(),
         daemon_refreshed: false,
+        readopted_jobs: 0,
         selected_binary_path: plan.binary_path.clone(),
         reconnect_required: false,
         followup_commands: plan.followup_commands.clone(),
@@ -561,41 +596,17 @@ fn refresh_homeboy_binary_inner_in_roots(
         ));
     }
 
-    let required_commands = match &options.mode {
-        HomeboyBinaryRefreshMode::Materialize => {
-            vec!["bash".to_string()]
-        }
-        HomeboyBinaryRefreshMode::Select { .. } => vec!["bash".to_string()],
-    };
-
     let runner = load(&plan.runner_id)?;
     let previous_homeboy_path = runner.settings.homeboy_path.clone();
     let service_managed = runner.settings.service_managed;
-    let RefreshTransport {
-        fresh_ssh_bootstrap,
-        diagnostic_ssh_bootstrap,
-        connection_status,
-    } = refresh_transport_in_roots(&runner)?;
-    let exec_options =
-        refresh_execution_options(&plan.script, required_commands, diagnostic_ssh_bootstrap);
+    let fresh_ssh_bootstrap = fresh_ssh_bootstrap_eligible_in_roots(&runner)?;
+    let ssh_maintenance = runner.kind == RunnerKind::Ssh;
     set_refresh_live_sub_phase(if plan.mode == "materialize" {
         "materialize"
     } else {
         "verify"
     });
-    // Materialization runs before the promotion lease, so a concurrent refresh
-    // may replace the daemon running it. Materialization is content-addressed
-    // and idempotent: resubmit it once to the daemon that replaced it.
-    let (exec_output, exit_code) = match exec_with_status_snapshot(
-        &plan.runner_id,
-        exec_options.clone(),
-        connection_status.clone(),
-    ) {
-        Err(error) if error.code == homeboy_core::error::ErrorCode::RunnerJobLost => {
-            exec_with_status_snapshot(&plan.runner_id, exec_options, None)?
-        }
-        result => result?,
-    };
+    let (exec_output, exit_code) = execute_refresh_script(&runner, &plan.script)?;
     set_refresh_live_sub_phase("verify");
     output.plan = plan.clone();
     output.build_transcript = Some(refresh_build_transcript(&exec_output));
@@ -643,7 +654,7 @@ fn refresh_homeboy_binary_inner_in_roots(
     };
     // Persist selection only after verifying the candidate and version policy.
     set_refresh_live_sub_phase("promote");
-    let bootstrap = if diagnostic_ssh_bootstrap {
+    let bootstrap = if ssh_maintenance {
         ssh_bootstrap_promote_with(
             &plan,
             || Ok(exec_output.stdout.clone()),
@@ -762,7 +773,7 @@ fn refresh_homeboy_binary_inner_in_roots(
     // an old daemon that appeared while materializing must be retired, while a
     // stale session for a disconnected runner must not block direct connect.
     let post_promotion_status = match post_lease_status {
-        Some(status) => status,
+        Some(ref status) => status.clone(),
         None => super::connection::status(&plan.runner_id)?,
     };
     let refresh_session = reconnect_session_after_promotion(&post_promotion_status);
@@ -776,7 +787,7 @@ fn refresh_homeboy_binary_inner_in_roots(
                 phase_summary,
                 followup_commands: plan.followup_commands.clone(),
                 bootstrap_provenance: Some(refresh_bootstrap_provenance(
-                    diagnostic_ssh_bootstrap,
+                    ssh_maintenance,
                     &plan,
                     &bootstrap,
                     &identity,
@@ -791,19 +802,8 @@ fn refresh_homeboy_binary_inner_in_roots(
 
     promotion_lease.assert_generation()?;
     set_refresh_live_sub_phase("reconnect");
-    // Restart the connected daemon on
-    // its same state directory, so it re-adopts them and the controller
-    // keeps observing them.
-    let route = refresh_reconnect_route(refresh_session.as_ref(), service_managed);
-    let in_place_session = match route {
-        RefreshReconnectRoute::RestartInPlace(session) => Some(session),
-        RefreshReconnectRoute::Reconnect { .. } => None,
-    };
-    if let RefreshReconnectRoute::Reconnect {
-        restart_service: true,
-        ..
-    } = route
-    {
+    // Preserve custody by restarting on the connected daemon's state directory.
+    if refresh_session.is_none() && service_managed {
         // No daemon is connected. Point
         // the unit at the promoted binary and restart it; the reconnect
         // below attaches to the restarted daemon.
@@ -823,41 +823,19 @@ fn refresh_homeboy_binary_inner_in_roots(
             .map_err(|error| {
                 let mut phases = phase_summary.clone();
                 phases.push(refresh_phase("service_restart", true, 1));
-                refresh_error_with_phase_summary(error, &phases)
+                refresh_error_with_phase_summary(
+                    durable_refresh_partial_error_if_needed(
+                        error,
+                        &plan.runner_id,
+                        previous_homeboy_path.as_deref(),
+                    ),
+                    &phases,
+                )
             });
         }
         phase_summary.push(refresh_phase("service_restart", true, 0));
     }
-    if let RefreshReconnectRoute::Reconnect { disconnect, .. } = route {
-        if let Err(error) = disconnect_before_reconnect(disconnect, |session| {
-            super::connection::disconnect_with_session(&plan.runner_id, Some(session), false)
-                .and_then(|report| require_completed_disconnect(&plan.runner_id, &report))
-        }) {
-            return rollback_refresh_error_with(error, || {
-                restore_runner_homeboy_path_if_selected_in_roots(
-                    roots,
-                    &plan.runner_id,
-                    &selected_binary_path,
-                    previous_homeboy_path.as_deref(),
-                )
-                .map(|_| ())
-            })
-            .map_err(|error| {
-                let error = durable_refresh_partial_error_if_needed(
-                    error,
-                    &plan.runner_id,
-                    previous_homeboy_path.as_deref(),
-                );
-                let mut phases = phase_summary.clone();
-                phases.push(refresh_phase("disconnect", true, 1));
-                refresh_error_with_phase_summary(error, &phases)
-            });
-        }
-        if disconnect.is_some() {
-            phase_summary.push(refresh_phase("disconnect", true, 0));
-        }
-    }
-    let reconnected = match in_place_session {
+    let reconnected = match refresh_session.as_ref() {
         Some(session) => super::connection::restart_daemon_in_place(
             &plan.runner_id,
             session,
@@ -881,7 +859,7 @@ fn refresh_homeboy_binary_inner_in_roots(
                     reconnect_required: true,
                     failure: Some(refresh_restart_failure(&plan, &exec_output, &error)),
                     bootstrap_provenance: Some(refresh_bootstrap_provenance(
-                        diagnostic_ssh_bootstrap,
+                        ssh_maintenance,
                         &plan,
                         &bootstrap,
                         &identity,
@@ -934,7 +912,7 @@ fn refresh_homeboy_binary_inner_in_roots(
                     daemon_identity_verification.err().as_deref(),
                 )?),
                 bootstrap_provenance: Some(refresh_bootstrap_provenance(
-                    diagnostic_ssh_bootstrap,
+                    ssh_maintenance,
                     &plan,
                     &bootstrap,
                     &identity,
@@ -992,7 +970,7 @@ fn refresh_homeboy_binary_inner_in_roots(
                         Some(readiness_error.message.as_str()),
                     )?),
                     bootstrap_provenance: Some(refresh_bootstrap_provenance(
-                        diagnostic_ssh_bootstrap,
+                        ssh_maintenance,
                         &plan,
                         &bootstrap,
                         &identity,
@@ -1007,7 +985,20 @@ fn refresh_homeboy_binary_inner_in_roots(
     phase_summary.push(refresh_phase("reconnect_transport", true, 0));
     phase_summary.push(refresh_phase("daemon_identity_verification", true, 0));
     phase_summary.push(refresh_phase("admission_readiness", true, 0));
-    let readiness = Some(refresh_readiness_postcondition(&plan.runner_id)?);
+    let status = super::connection::status_current_controller(&plan.runner_id)?;
+    if refresh_session.is_some() {
+        output.readopted_jobs = status
+            .active_jobs
+            .iter()
+            .filter(|job| {
+                post_promotion_status
+                    .active_jobs
+                    .iter()
+                    .any(|old| old.job_id == job.job_id)
+            })
+            .count();
+    }
+    let readiness = Some(refresh_readiness_from_status(&plan.runner_id, &status));
     let converged = readiness
         .as_ref()
         .is_none_or(|readiness| readiness.state == HomeboyRefreshReadinessState::Ready);
@@ -1041,8 +1032,8 @@ fn refresh_homeboy_binary_inner_in_roots(
             readiness,
             failure,
             bootstrap_provenance: Some(HomeboyBootstrapProvenance {
-                transport: if diagnostic_ssh_bootstrap {
-                    "ssh_bootstrap"
+                transport: if ssh_maintenance {
+                    "ssh_maintenance"
                 } else {
                     "daemon"
                 },
@@ -1055,8 +1046,7 @@ fn refresh_homeboy_binary_inner_in_roots(
                     .and_then(Value::as_str)
                     .map(str::to_string),
                 binary_identity: identity,
-                timeout_ms: diagnostic_ssh_bootstrap
-                    .then_some(DISCONNECTED_SSH_REFRESH_TIMEOUT.as_millis()),
+                timeout_ms: ssh_maintenance.then_some(SSH_REFRESH_TIMEOUT.as_millis()),
                 config_fields_changed: updated_fields.clone(),
             }),
             rollback,
@@ -1081,8 +1071,7 @@ fn sync_runner_path_binaries(
         return Vec::new();
     };
     let script = path_binary_sync_script(selected_binary_path, binaries_dir);
-    let options = refresh_execution_options(&script, vec!["bash".to_string()], false);
-    match exec(&runner.id, options) {
+    match execute_refresh_script(runner, &script) {
         Ok((output, _)) => parse_path_binary_sync(&output.stdout),
         Err(error) => vec![HomeboyPathBinarySync {
             path: "$HOME/.local/bin/homeboy".to_string(),
@@ -1155,7 +1144,7 @@ fn refresh_bootstrap_provenance(
 ) -> HomeboyBootstrapProvenance {
     HomeboyBootstrapProvenance {
         transport: if disconnected_ssh {
-            "ssh_bootstrap"
+            "ssh_maintenance"
         } else {
             "daemon"
         },
@@ -1168,7 +1157,7 @@ fn refresh_bootstrap_provenance(
             .and_then(Value::as_str)
             .map(str::to_string),
         binary_identity: identity.clone(),
-        timeout_ms: disconnected_ssh.then_some(DISCONNECTED_SSH_REFRESH_TIMEOUT.as_millis()),
+        timeout_ms: disconnected_ssh.then_some(SSH_REFRESH_TIMEOUT.as_millis()),
         config_fields_changed: updated_fields.to_vec(),
     }
 }
@@ -1198,85 +1187,9 @@ fn reconnect_transport_exit_code(connected: bool) -> i32 {
     }
 }
 
-/// How a refresh reaches the promoted binary while preserving running jobs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RefreshReconnectRoute<'a> {
-    /// Restart the connected daemon on its own state directory and rebind its
-    /// lease's jobs (`restart_in_place`). Nothing is disconnected and no
-    /// active job is interrupted.
-    RestartInPlace(&'a super::RunnerSession),
-    /// Start a disconnected runner and
-    /// connect afresh. A service-managed runner first repoints and restarts
-    /// its unit (`service_restart`).
-    Reconnect {
-        restart_service: bool,
-        disconnect: Option<&'a super::RunnerSession>,
-    },
-}
-
-pub(crate) fn refresh_reconnect_route<'a>(
-    refresh_session: Option<&'a super::RunnerSession>,
-    service_managed: bool,
-) -> RefreshReconnectRoute<'a> {
-    match refresh_session {
-        Some(session) => RefreshReconnectRoute::RestartInPlace(session),
-        disconnect => RefreshReconnectRoute::Reconnect {
-            restart_service: service_managed,
-            disconnect,
-        },
-    }
-}
-
-/// A refresh rotates a live daemon but starts a disconnected runner directly.
-/// The subsequent connect always uses the promoted configured binary.
-fn disconnect_before_reconnect(
-    session: Option<&super::RunnerSession>,
-    disconnect: impl FnOnce(&super::RunnerSession) -> Result<()>,
-) -> Result<()> {
-    if let Some(session) = session {
-        disconnect(session)?;
-    }
-    Ok(())
-}
-
-/// A disconnect that could not prove the remote daemon stopped returns `Ok`
-/// with `partial: true` and retains the session. Treating
-/// that report as a completed `disconnect` phase let refresh reconnect onto the
-/// very daemon it was meant to retire.
-fn require_completed_disconnect(
-    runner_id: &str,
-    report: &super::RunnerDisconnectReport,
-) -> Result<()> {
-    if report.disconnected && !report.partial {
-        return Ok(());
-    }
-    Err(Error::validation_invalid_argument(
-        "disconnect",
-        format!(
-            "runner `{runner_id}` disconnect did not retire the previous daemon: {}",
-            report
-                .remote_error
-                .as_deref()
-                .unwrap_or("the remote daemon stop was not proven"),
-        ),
-        Some(runner_id.to_string()),
-        report
-            .local_recovery_command
-            .clone()
-            .map(|command| vec![command]),
-    ))
-}
-
 /// Evaluate refresh completion from the admission authority, not from daemon
 /// process startup. This is intentionally shared with `runner status`'s
 /// admission projection so refresh cannot certify a state status rejects.
-fn refresh_readiness_postcondition(runner_id: &str) -> Result<HomeboyRefreshReadiness> {
-    // Run after restart, rebind, and admission probing. The general status
-    // projection may select a peer controller's session; refresh must not.
-    let status = super::connection::status_current_controller(runner_id)?;
-    Ok(refresh_readiness_from_status(runner_id, &status))
-}
-
 fn refresh_readiness_from_status(
     runner_id: &str,
     report: &super::RunnerStatusReport,
@@ -1632,6 +1545,14 @@ pub(crate) fn probe_reconnected_admission_readiness(
                 None,
                 None,
             )
+            .map(Some)
+            .or_else(|error| {
+                if error.details["reservation_id"].is_string() {
+                    Ok(None)
+                } else {
+                    Err(error)
+                }
+            })
             .map(|reservation| {
                 // Drop releases the reservation immediately; readiness is the
                 // only signal we need.
@@ -1695,74 +1616,20 @@ fn admission_readiness_timeout_error(expected_lease_id: &str, source: Error) -> 
     )
 }
 
-struct RefreshTransport {
-    fresh_ssh_bootstrap: bool,
-    diagnostic_ssh_bootstrap: bool,
-    connection_status: Option<super::RunnerStatusReport>,
-}
-
-/// Choose the refresh transport: daemon exec for a fresh connected daemon,
-/// diagnostic SSH only for a fresh bootstrap or a disconnected runner.
-fn refresh_transport_in_roots(runner: &super::Runner) -> Result<RefreshTransport> {
-    let fresh_ssh_bootstrap = fresh_ssh_bootstrap_eligible_in_roots(runner)?;
-    // Reconciliation settles the session's active jobs from the daemon's typed
-    // job view. Consume that postcondition rather than immediately replacing it
-    // with a new observation that can include this recovery operation's records.
-    let admission = (!fresh_ssh_bootstrap)
-        .then(|| reconciled_refresh_admission_in_roots(&runner.id))
-        .transpose()?;
-    let diagnostic_ssh_bootstrap = fresh_ssh_bootstrap
-        || refresh_execution_route(
+// Materialize and inspect the binary through the same SSH control plane
+// that restarts the daemon. The old daemon must not schedule its own upgrade:
+// even convergence-class execs can queue behind reservations and child slots.
+fn execute_refresh_script(runner: &super::Runner, script: &str) -> Result<(RunnerExecOutput, i32)> {
+    let command = vec!["bash".into(), "-lc".into(), script.into()];
+    if runner.kind == RunnerKind::Ssh {
+        exec_runner_maintenance(
             runner,
-            admission
-                .as_ref()
-                .expect("non-bootstrap refresh has admission"),
-        )?
-        .uses_diagnostic_ssh();
-    Ok(RefreshTransport {
-        fresh_ssh_bootstrap,
-        diagnostic_ssh_bootstrap,
-        connection_status: admission.map(|admission| admission.status),
-    })
-}
-
-fn refresh_execution_options(
-    script: &str,
-    required_commands: Vec<String>,
-    disconnected_ssh: bool,
-) -> RunnerExecOptions {
-    if disconnected_ssh {
-        // A fresh SSH runner has no configured Homeboy path yet. This refresh
-        // materializes that path, so its script is the bootstrap capability
-        // check rather than the normal configured-binary preflight.
-        return RunnerExecOptions::diagnostic_raw_shell(script.to_string())
-            .with_diagnostic_ssh_timeout(DISCONNECTED_SSH_REFRESH_TIMEOUT)
-            .with_capability_preflight(RunnerCapabilityPreflight {
-                command: "runner.refresh-homeboy bootstrap".to_string(),
-                timeout: Some(DISCONNECTED_SSH_REFRESH_TIMEOUT),
-                ..Default::default()
-            });
+            RunnerExecOptions::raw_command(command),
+            SSH_REFRESH_TIMEOUT,
+        )
+    } else {
+        exec(&runner.id, RunnerExecOptions::raw_command(command))
     }
-
-    let mut options = RunnerExecOptions::raw_command(vec![
-        "bash".to_string(),
-        "-lc".to_string(),
-        script.to_string(),
-    ])
-    .with_capability_preflight(RunnerCapabilityPreflight {
-        command: "runner.refresh-homeboy".to_string(),
-        required_commands,
-        timeout: None,
-        ..Default::default()
-    });
-    // The refresh is what clears controller/runner build skew. The daemon
-    // admits a convergence job outside bulk pressure admission so a loaded
-    // Lab cannot queue it behind the very work the skew blocks (#18376).
-    options.env.insert(
-        homeboy_core::runner_pressure::ADMISSION_CLASS_ENV.to_string(),
-        homeboy_core::runner_pressure::CONVERGENCE_ADMISSION_CLASS.to_string(),
-    );
-    options
 }
 
 fn fresh_ssh_bootstrap_eligible_in_roots(runner: &super::Runner) -> Result<bool> {
@@ -1781,59 +1648,6 @@ fn fresh_ssh_bootstrap_eligible_in_roots(runner: &super::Runner) -> Result<bool>
         ));
     }
     Ok(true)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RefreshExecutionRoute {
-    Daemon,
-    DiagnosticSsh,
-}
-
-impl RefreshExecutionRoute {
-    fn uses_diagnostic_ssh(self) -> bool {
-        self == Self::DiagnosticSsh
-    }
-}
-
-/// A disconnected SSH runner has no daemon to rotate, so retain its diagnostic
-/// refresh route. A connected incompatible daemon may use that route only when
-/// the shared admission projection proves rotation is safe.
-fn refresh_execution_route(
-    runner: &super::Runner,
-    admission: &super::RunnerAdmissionSnapshot,
-) -> Result<RefreshExecutionRoute> {
-    if runner.kind != RunnerKind::Ssh {
-        return Ok(RefreshExecutionRoute::Daemon);
-    }
-    if !admission.summary.connected {
-        return Ok(RefreshExecutionRoute::DiagnosticSsh);
-    }
-    if admission.summary.daemon_compatible {
-        return Ok(RefreshExecutionRoute::Daemon);
-    }
-    if admission.summary.safe_to_rotate {
-        return Ok(RefreshExecutionRoute::DiagnosticSsh);
-    }
-    let live_jobs = admission
-        .summary
-        .active_job_count
-        .filter(|count| *count > 0)
-        .map(|count| {
-            format!(
-                ": {count} live job(s) must finish or be cancelled (`homeboy runner job cancel {} <job-id>`) first",
-                runner.id
-            )
-        })
-        .unwrap_or_default();
-    Err(Error::validation_invalid_argument(
-        "reconnect",
-        format!(
-            "runner `{}` cannot bootstrap over diagnostic SSH until its authoritative admission snapshot permits daemon rotation{live_jobs}",
-            runner.id
-        ),
-        Some(runner.id.clone()),
-        admission.summary.next_action.clone().map(|action| vec![action]),
-    ))
 }
 
 fn reconciled_refresh_admission_in_roots(
@@ -2507,14 +2321,7 @@ pub(crate) fn acquire_release_slot(runner_id: &str, tag: &str) -> Result<bool> {
         &homeboy_upgrade::upgrade::release_slot::binaries_dir()?,
         &format!("runner-{runner_id}"),
         || {
-            let transport = refresh_transport_in_roots(&runner)?;
-            let options = refresh_execution_options(
-                &script,
-                vec!["bash".to_string()],
-                transport.diagnostic_ssh_bootstrap,
-            );
-            let (output, code) =
-                exec_with_status_snapshot(runner_id, options, transport.connection_status)?;
+            let (output, code) = execute_refresh_script(&runner, &script)?;
             if code != 0 {
                 return Err(Error::internal_unexpected(format!(
                     "runner {runner_id} release acquisition exited {code}: {}",
