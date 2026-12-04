@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.529.2] - 2026-12-04
+
+### Fixed
+- record the verdict when a gate's deadline cancel loses the race to completion
+
 ## [0.529.1] - 2026-12-04
 
 ### Fixed
