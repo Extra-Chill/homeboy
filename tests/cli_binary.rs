@@ -4,6 +4,8 @@ mod agent_tool_dispatch;
 mod build_cache;
 #[path = "cli_binary/control_inside_cook.rs"]
 mod control_inside_cook;
+#[path = "cli_binary/cook_discovery.rs"]
+mod cook_discovery;
 #[path = "cli_binary/cook_model_routes.rs"]
 mod cook_model_routes;
 #[path = "cli_binary/cook_preview_lifecycle.rs"]

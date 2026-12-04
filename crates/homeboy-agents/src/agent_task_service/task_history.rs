@@ -361,7 +361,7 @@ pub fn is_github_pull_request_url(url: &str) -> bool {
     task_source_kind(url) == Some(TaskSourceKind::PullRequest)
 }
 
-fn matches_task_url(recorded: Option<&str>, query: &str) -> bool {
+pub(in crate::agent_task_service) fn matches_task_url(recorded: Option<&str>, query: &str) -> bool {
     recorded.is_some_and(|recorded| {
         recorded == query
             || (is_github_pull_request_url(query)
@@ -438,7 +438,9 @@ fn history_task_url(record: &AgentTaskRunRecord, recipes: &CookRecipeStore) -> O
     })
 }
 
-fn published_pr_url(record: &AgentTaskRunRecord) -> Option<String> {
+pub(in crate::agent_task_service) fn published_pr_url(
+    record: &AgentTaskRunRecord,
+) -> Option<String> {
     CookDelivery::from_run_metadata(&record.metadata)
         .and_then(|delivery| delivery.publication)
         .filter(|publication| publication.published)

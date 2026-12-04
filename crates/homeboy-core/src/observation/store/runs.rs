@@ -90,6 +90,15 @@ const GET_RUN_QUERY: &str = r#"
     WHERE id = ?1
 "#;
 
+/// One run by its resource alias (when present) or primary key.
+const GET_RUN_BY_ALIAS_QUERY: &str = r#"
+    SELECT id, kind, component_id, started_at, finished_at, status, command, cwd,
+           homeboy_version, git_sha, rig_id, metadata_json
+    FROM runs
+    WHERE id = COALESCE((SELECT resource_id FROM control_plane_resource_aliases
+                         WHERE resource_type = ?2 AND alias = ?1), ?1)
+"#;
+
 /// Running runs, newest first, through the status index.
 const ACTIVE_RUNS_QUERY: &str = r#"
     SELECT id, kind, component_id, started_at, finished_at, status, command, cwd,
@@ -1579,6 +1588,19 @@ impl ObservationStore {
             .query_row(GET_RUN_QUERY, [run_id], row_to_run_record)
             .optional()
             .map_err(|error| self.read_error("read run record", error))
+    }
+
+    /// Follow a durable resource alias and read its run in one query.
+    pub fn get_run_by_alias(&self, id: &str, resource_type: &str) -> Result<Option<RunRecord>> {
+        validate_required("run_id", id)?;
+        self.connection
+            .query_row(
+                GET_RUN_BY_ALIAS_QUERY,
+                [id, resource_type],
+                row_to_run_record,
+            )
+            .optional()
+            .map_err(|error| self.read_error("read run by resource alias", error))
     }
 
     /// Ids of the runs whose id starts with `prefix`, at most `limit`: the
