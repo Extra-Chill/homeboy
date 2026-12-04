@@ -571,6 +571,7 @@ pub struct LabHolder {
     pub budget: Option<Duration>,
     /// This daemon's job id for the holder, when it has one.
     pub job_id: Option<String>,
+    pub pid: Option<u32>,
     /// The job that dispatched this one (`HOMEBOY_LAB_PARENT_JOB_ID`), e.g.
     /// the Cook a gate belongs to.
     pub parent_job_id: Option<String>,
@@ -631,6 +632,8 @@ pub fn holders_json(holders: &[LabHolder], now_ms: u64) -> Vec<serde_json::Value
                     .and_then(chrono::DateTime::from_timestamp_millis)
                     .map(|at| at.to_rfc3339()),
                 "elapsed_seconds": elapsed,
+                "job_id": holder.job_id,
+                "pid": holder.pid,
                 "budget_seconds": holder.budget.map(|budget| budget.as_secs()),
             })
         })
@@ -687,6 +690,7 @@ pub fn runner_job_holder<'a>(
         started_at_ms,
         budget: declared_budget(env(LAB_BUDGET_ENV)),
         job_id: None,
+        pid: None,
         parent_job_id: env(LAB_PARENT_JOB_ENV)
             .map(str::trim)
             .filter(|parent| !parent.is_empty())
@@ -738,10 +742,6 @@ impl StepState {
             .cloned()
             .collect()
     }
-
-    fn active_steps(&self) -> usize {
-        self.slots.iter().flatten().count()
-    }
 }
 
 static STEP_STATE: std::sync::Mutex<StepState> = std::sync::Mutex::new(StepState {
@@ -749,18 +749,36 @@ static STEP_STATE: std::sync::Mutex<StepState> = std::sync::Mutex::new(StepState
     queue: Vec::new(),
     remote: RemoteWaiters::new(),
 });
+// Serialize the in-memory step claim with the durable direct-child claim.
+// Acquire this before either the job store or the step state lock.
+static ADMISSION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub(crate) fn lock_admission() -> std::sync::MutexGuard<'static, ()> {
+    ADMISSION.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+pub(crate) fn active_step_slots() -> usize {
+    STEP_STATE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .slots
+        .iter()
+        .flatten()
+        .count()
+}
+
 static NEXT_TICKET: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Holders and ranked waiters for the daemon `/capacity` view.
 pub fn step_queue_snapshot() -> serde_json::Value {
-    // `observe` takes the state lock itself.
-    let fallback = observe(None).effective_budget;
+    // Take host observations before the step state lock.
+    let observation = observe(None);
     let runners = runner_job_holders();
     let mut state = STEP_STATE.lock().unwrap_or_else(|e| e.into_inner());
     let now = Instant::now();
     let now_ms = homeboy_engine_primitives::clock::now_ms();
     state.remote.expire(now);
-    let budget = fallback;
+    let budget = observation.effective_budget;
     let share = owner_max_share_percent();
     let cap = owner_slot_cap(budget, share);
     let holders = state.holders(&runners);
@@ -783,6 +801,7 @@ pub fn step_queue_snapshot() -> serde_json::Value {
         .collect::<Vec<_>>();
     serde_json::json!({
         "effective_budget": budget, "owner_max_share_percent": share, "owner_slot_cap": cap,
+        "active_slots": held.values().sum::<usize>() + observation.local_gate_holders,
         "holders": holders_json(&holders, now_ms), "waiting": waiting,
         "remote_waiter_ttl_seconds": REMOTE_WAITER_TTL.as_secs(),
         "remote_claim_grace_seconds": REMOTE_CLAIM_GRACE.as_secs(),
@@ -806,11 +825,12 @@ pub fn heartbeat_remote_waiter(beat: &RemoteWaiterHeartbeat) -> serde_json::Valu
     let budget = observation.effective_budget;
     let cap = owner_slot_cap(budget, owner_max_share_percent());
     let holders = state.holders(&runners);
-    let active = state.active_steps();
+    let held = held_by_owner(&holders);
+    let active = held.values().sum::<usize>() + observation.local_gate_holders;
     let standing = lab_standing(
         &state.queue,
         &state.remote.contending(now, Some(ticket)),
-        &held_by_owner(&holders),
+        &held,
         cap,
         ticket,
         active,
@@ -1020,15 +1040,16 @@ fn acquire_step_with_observation(
     let share = owner_max_share_percent();
     loop {
         let mut observation = observation(limit);
-        let runners = runner_job_holders();
         let standing = {
+            let _admission = lock_admission();
+            let runners = runner_job_holders();
             let mut state = STEP_STATE.lock().unwrap_or_else(|e| e.into_inner());
             let budget = observation.effective_budget;
             let holders = state.holders(&runners);
             let counts = held_by_owner(&holders);
             observation.active_slots_by_owner = counts.clone();
             let cap = owner_slot_cap(budget, share);
-            let active = state.active_steps();
+            let active = counts.values().sum::<usize>();
             let now = Instant::now();
             state.remote.expire(now);
             let standing = lab_standing(
@@ -1055,6 +1076,7 @@ fn acquire_step_with_observation(
                     started_at_ms: homeboy_engine_primitives::clock::now_ms(),
                     budget: claim.budget,
                     job_id: claim.job_id.map(str::to_string),
+                    pid: None,
                     parent_job_id: None,
                 };
                 let slot = state
@@ -1591,6 +1613,7 @@ mod tests {
             started_at_ms: now_ms,
             budget: None,
             job_id: Some(job_id.into()),
+            pid: None,
             parent_job_id: None,
         };
         let held = |pairs: &[(&str, usize)]| {

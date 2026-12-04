@@ -8484,9 +8484,9 @@ fn cook_dispatch_capacity_waits_without_terminalizing_the_attempt() {
         fn prepare_for_cook(&self) -> Result<()> {
             if self.probes.fetch_add(1, Ordering::SeqCst) == 0 {
                 return Err(Error::new(
-                    homeboy_core::ErrorCode::ValidationInvalidArgument,
+                    homeboy_core::ErrorCode::RunnerCapacityBusy,
                     "Lab runner cannot accept jobs (capacity_reached)",
-                    serde_json::json!({"runner_availability": {"reasons": ["capacity_reached"]}}),
+                    serde_json::json!({"runner_id": "fixture-lab"}),
                 ));
             }
             let record = agent_task_lifecycle::exact_record(&self.run_id)?;

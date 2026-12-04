@@ -2198,6 +2198,7 @@ fn spawn_local_child_reservation_reconciler(
     std::thread::spawn(move || loop {
         maintenance_tick(|| {
             let _ = job_store.reconcile_expired_local_child_reservations();
+            let _ = job_store.reconcile_dead_local_children();
             let _ = job_store.reconcile_expired_admissions();
             // A queued job whose waiting owner went silent leaves the queue
             // before admission can hand it a slot (#18601).
@@ -4011,7 +4012,8 @@ fn enqueue_exec_request(
     // Every runner process shares the runner's connection and declared process
     // capacity. Diagnostic commands are ordinary runner executions too, so
     // admitting them outside this queue can wedge the shared transport.
-    let capacity = plan.concurrency_limit.unwrap_or(usize::MAX).max(1);
+    let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+    let capacity = crate::lab_capacity::admission_budget(cpus, plan.concurrency_limit);
     let local_request = LocalRunnerJobRequest {
         operation,
         source_snapshot: source_snapshot.clone(),

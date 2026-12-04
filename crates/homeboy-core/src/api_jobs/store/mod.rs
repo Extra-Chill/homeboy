@@ -3352,7 +3352,7 @@ impl JobStore {
                     capacity,
                 ) {
                     Ok(true) => break,
-                    Ok(false) => thread::sleep(std::time::Duration::from_millis(10)),
+                    Ok(false) => thread::sleep(std::time::Duration::from_secs(1)),
                     Err(error) => {
                         // A successor generation re-admitted this job (#18147);
                         // it owns the job now, so this stale waiter stands down.
@@ -3511,18 +3511,34 @@ impl JobStore {
                     && stored.local_child.is_some()
             })
             .filter_map(|stored| {
+                let runner = stored.local_runner.as_ref()?;
+                let child = stored.local_child.as_ref()?;
                 let dispatch = stored
                     .pending_execution_envelope
-                    .as_ref()?
-                    .dispatch
-                    .as_ref()?;
-                crate::lab_capacity::runner_job_holder(
-                    |name| dispatch.env.get(name).map(String::as_str),
-                    stored.job.started_at_ms.unwrap_or(stored.job.created_at_ms),
+                    .as_ref()
+                    .and_then(|envelope| envelope.dispatch.as_ref());
+                let started_at_ms = stored.job.started_at_ms.unwrap_or(stored.job.created_at_ms);
+                let holder = crate::lab_capacity::runner_job_holder(
+                    |name| {
+                        dispatch
+                            .and_then(|dispatch| dispatch.env.get(name))
+                            .map(String::as_str)
+                    },
+                    started_at_ms,
                 )
-                .map(|holder| crate::lab_capacity::LabHolder {
-                    // Children name this id as their parent (HOMEBOY_RUNNER_JOB_ID).
+                .unwrap_or_else(|| crate::lab_capacity::LabHolder {
+                    owner: runner.runner_id.clone(),
+                    priority: crate::lab_capacity::LabPriority::Normal,
+                    kind: crate::lab_capacity::HolderKind::RunnerJob,
+                    started_at_ms,
+                    budget: None,
+                    job_id: None,
+                    pid: None,
+                    parent_job_id: None,
+                });
+                Some(crate::lab_capacity::LabHolder {
                     job_id: Some(stored.job.id.to_string()),
+                    pid: child.process.as_ref().map(|process| process.pid),
                     ..holder
                 })
             })
@@ -3950,6 +3966,8 @@ impl JobStore {
             .unwrap_or(0);
         let gate_host = crate::lab_capacity::GateHost::observe();
         let live_waiters = self.live_admission_waiters();
+        let _admission = crate::lab_capacity::lock_admission();
+        let active_steps = crate::lab_capacity::active_step_slots();
         self.durable_transaction(|inner| {
             let job = inner
                 .jobs
@@ -3998,25 +4016,21 @@ impl JobStore {
                     return Ok(false);
                 }
             }
-            if let Some((runner_id, capacity)) = runner_capacity.filter(|_| !reserved_gate) {
+            if let Some((_, capacity)) = runner_capacity.filter(|_| !reserved_gate) {
                 let active = inner.jobs.values().filter(|candidate| {
                     candidate.job.id != job_id
-                        && matches!(candidate.job.status, JobStatus::Queued | JobStatus::Running)
-                        && candidate.local_child.is_some()
+                        && !candidate.job.status.is_terminal()
+                        && candidate.local_runner.is_some()
                         && candidate
-                            .local_runner
+                            .local_child
                             .as_ref()
-                            .is_some_and(|runner| runner.runner_id == runner_id)
+                            .is_some_and(|child| child.gate_slot.is_none())
                 });
-                // Charged holders never take the last slot: remote work progresses.
-                let ceiling = capacity
-                    .saturating_sub(local_gate_holders)
-                    .max(capacity.min(1));
-                if active.count() >= ceiling {
+                if active.count() + active_steps + local_gate_holders >= capacity {
                     return Ok(false);
                 }
                 // Count and reserve CPU weight under the same transaction, so
-                // concurrent gates never admit past the runner's CPUs.
+                // concurrent shared-lane gates never admit past the runner's CPUs.
                 if Self::weighted_gate_wait(inner, job_id, &gate_host, &live_waiters).is_some() {
                     return Ok(false);
                 }
@@ -4097,6 +4111,39 @@ impl JobStore {
     /// daemon is only slow (e.g. durable writes under load), so its lease is
     /// renewed rather than failed; the deadline reaps only reservations whose
     /// worker died or whose daemon generation is gone (#18318).
+    /// Release a spawned child's reservation after both the worker and the
+    /// recorded process identity are gone. A live worker may still harvest a
+    /// result after its child exits, so it retains ownership until it leaves.
+    pub(crate) fn reconcile_dead_local_children(&self) -> Result<()> {
+        let dead = {
+            let inner = self.inner.lock().expect("job store mutex poisoned");
+            inner
+                .jobs
+                .values()
+                .filter_map(|stored| {
+                    let child = stored.local_child.as_ref()?;
+                    let id = stored.job.id;
+                    (self.owns(stored)
+                        && !stored.job.status.is_terminal()
+                        && child.process.is_some()
+                        && !self.local_child_worker_is_live(id)
+                        && matches!(
+                            local_child_liveness(child),
+                            LocalChildLiveness::Dead | LocalChildLiveness::IdentityMismatch
+                        ))
+                    .then_some(id)
+                })
+                .collect::<Vec<_>>()
+        };
+        for id in dead {
+            self.fail(
+                id,
+                "local child exited without a worker to collect its result",
+            )?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn reconcile_expired_local_child_reservations(&self) -> Result<Vec<Uuid>> {
         self.reconcile_expired_local_child_reservations_at(timestamp_ms())
     }
