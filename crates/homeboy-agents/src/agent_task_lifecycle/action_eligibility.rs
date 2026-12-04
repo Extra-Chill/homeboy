@@ -280,6 +280,12 @@ fn resume_availability(
             "terminal runner evidence may be reprojected idempotently without reopening execution",
         );
     }
+    if let Some(waiting) = &state.waiting_owner {
+        return available(format!(
+            "live {}; recover takes the run over from it",
+            waiting.describe()
+        ));
+    }
     match state.phase {
         CookRunPhase::Queued => {
             if record.is_controller_pre_provider_phase()
@@ -743,6 +749,7 @@ mod tests {
                 let owner = ProcessOwner {
                     pid,
                     start_identity,
+                    boot_id: None,
                 };
                 assert_eq!(owner.liveness(), expected, "{label}");
                 assert!(persisted_claim_is_recoverable_for_test(owner), "{label}");

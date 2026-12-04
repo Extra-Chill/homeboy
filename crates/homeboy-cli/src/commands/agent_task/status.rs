@@ -137,6 +137,20 @@ pub(super) fn status_with_workflow_reader(
     if let Some(instance) = &args.batch {
         return super::cook_batch::compact_batch_status(instance, read_workflow);
     }
+    if args.summary {
+        let report = agent_task_service::cook_status_summary(&args.run_id)?;
+        let line = format!(
+            "state={} phase={} stop_reason={} pr_url={} published_sha={}",
+            report.state,
+            report.phase,
+            report.stop_reason.as_deref().unwrap_or("-"),
+            report.pr_url.as_deref().unwrap_or("-"),
+            report.published_sha.as_deref().unwrap_or("-"),
+        );
+        let mut value = json!(report);
+        value["summary"] = json!(line);
+        return Ok((value, 0));
+    }
     if args.all || !args.more_run_ids.is_empty() {
         return batch_status(&args);
     }
@@ -176,7 +190,7 @@ fn batch_status(args: &StatusArgs) -> CmdResult<Value> {
 
 fn status_by_id(args: StatusArgs) -> CmdResult<Value> {
     if super::cook_batch::is_workflow_instance(&args.run_id) {
-        return super::cook_batch::batch_rollup_from_daemon(&args.run_id, "status");
+        return super::cook_batch::batch_rollup_from_store(&args.run_id, "status");
     }
     if args.watch {
         return watch_status(args);
@@ -185,7 +199,26 @@ fn status_by_id(args: StatusArgs) -> CmdResult<Value> {
 }
 
 fn status_once(args: StatusArgs) -> CmdResult<Value> {
+    // Status never waits on the lifecycle lock. A writer holding it may be
+    // about to change what this read returns, so the projection is the last
+    // committed one and names whose write it did not wait for (#20091).
+    let lock_holder = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()
+        .ok()
+        .and_then(|store| store.store_lock_holder());
     let (mut value, code) = status_without_feedback(args.clone())?;
+    if let Some(holder) = lock_holder {
+        value["staleness"] = json!({
+            "stale": true,
+            "reason": "lifecycle_store_locked",
+            "lock_holder_pid": holder.pid,
+            "lock_holder_operation": holder.operation,
+            "lock_held_since": holder.acquired_at,
+            "message": match holder.pid {
+                Some(pid) => format!("the lifecycle store is locked by pid {pid}; this is the last committed projection"),
+                None => "the lifecycle store is locked by an unrecorded holder; this is the last committed projection".to_string(),
+            },
+        });
+    }
     // CI receipts and recipe-only Cooks have no record to project (#18817).
     super::cook_summary::ensure(&mut value);
     let cook_id = bounded_exact_record(&args.run_id)
@@ -308,6 +341,12 @@ fn status_without_ci(args: StatusArgs) -> CmdResult<Value> {
             attach_live_cook_observation(&mut value, &record);
         } else {
             value["terminal_outcome"] = json!(outcome.terminal_outcome());
+            if let Some(revision) =
+                agent_task_service::recorded_finalization_receipt(&outcome.metadata)
+                    .and_then(|receipt| agent_task_service::publication_receipt(receipt).revision)
+            {
+                value["published_revision"] = json!(revision);
+            }
         }
         value["recoverable"] = json!(recoverable);
         if agent_task_lifecycle::is_unmaterialized_cook_admission(&record)
@@ -339,40 +378,17 @@ fn status_without_ci(args: StatusArgs) -> CmdResult<Value> {
                 .get("candidate_ref")
                 .cloned()
                 .unwrap_or(Value::Null);
-            if agent_task_service::CookDelivery::from_run_metadata(&record.metadata).is_some_and(
-                |delivery| {
-                    delivery.gates.iter().any(|gate| {
-                        gate.state
-                            == homeboy::agents::agent_task_gate::AgentTaskGateStatus::Succeeded
-                    })
-                },
-            ) {
-                value["gated_sha"] = promotion
-                    .pointer("/candidate/candidate_sha")
-                    .cloned()
-                    .unwrap_or(Value::Null);
+            if let Some(delivery) =
+                agent_task_service::CookDelivery::from_run_metadata(&record.metadata)
+            {
+                if let Some(sha) = delivery.gated_candidate_sha() {
+                    value["gated_sha"] = json!(sha);
+                }
             }
-            value["publication_sha"] = promotion
-                .get("publication_sha")
-                .cloned()
-                .unwrap_or(Value::Null);
             value["tree"] = promotion
                 .pointer("/candidate/tree_sha")
                 .cloned()
                 .unwrap_or(Value::Null);
-            if value["publication_sha"].is_null() {
-                if let (Some(path), Some(reference)) = (
-                    promotion.pointer("/target/path").and_then(Value::as_str),
-                    promotion.get("candidate_ref").and_then(Value::as_str),
-                ) {
-                    value["publication_sha"] = json!(homeboy::core::git::rev_parse(
-                        std::path::Path::new(path),
-                        reference
-                    ));
-                }
-            }
-            value["identity_note"] =
-                json!("The publication commit carries the gated tree unchanged.");
             value["candidate_sha"] = promotion
                 .pointer("/candidate/candidate_sha")
                 .cloned()
@@ -495,6 +511,11 @@ fn attach_recovery_step(value: &mut Value, record: &AgentTaskRunRecord) {
         if step["state"] == "failed" {
             value["blocker"] = step["failure"].clone();
             value["failure"] = step["failure"].clone();
+        } else if step["blocker"].is_object() {
+            // A step queued in daemon admission outranks the pre-step state.
+            value["blocker"] = step["blocker"].clone();
+            value["blocker_summary"] = step["blocker"]["message"].clone();
+            value["waiting_for"] = json!("step_admission");
         }
         value["recovery_step"] = step;
     }

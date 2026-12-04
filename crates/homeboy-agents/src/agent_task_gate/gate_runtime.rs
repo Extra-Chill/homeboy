@@ -5,12 +5,22 @@ use super::*;
 /// separators are arguments, while pipelines, lists and newlines start another
 /// simple command. Path-style commands (`./scripts/check.sh`) are left to the
 /// gate itself: the candidate may create them. Heredoc bodies are stdin data
-/// for their command, never commands of this shell (#18515).
+/// for their command, never commands of this shell (#18515). Names the
+/// program defines as shell functions are not PATH lookups (#19833).
 pub(super) fn executables(program: &str) -> Vec<String> {
+    let mut functions = Vec::new();
+    for_each_command_argv(program, |argv| {
+        if argv[0] == "function" {
+            if let Some(name) = argv.get(1) {
+                functions.push(name.clone());
+            }
+        }
+    });
     let mut commands = Vec::new();
     for_each_command_argv(program, |argv| {
         let command = &argv[0];
         if !builtin(command)
+            && !functions.contains(command)
             && !command.contains(['$', '`', '*', '?', '/', '('])
             && !commands.contains(command)
         {
@@ -21,6 +31,8 @@ pub(super) fn executables(program: &str) -> Vec<String> {
 }
 
 /// Inspect literal simple-command tokens without executing the shell program.
+/// A `name()` function definition is reported in its equivalent
+/// `function name` form.
 pub(super) fn for_each_command_argv(program: &str, mut visit: impl FnMut(&[String])) {
     let (program, _) = crate::shell_heredoc::split_heredocs(program);
     let mut word = String::new();
@@ -66,15 +78,47 @@ pub(super) fn for_each_command_argv(program: &str, mut visit: impl FnMut(&[Strin
         // under the gate itself rather than as literal PATH lookups.
         if ch == '$' && chars.peek() == Some(&'(') {
             word.push(ch);
-            consume_parenthesized(&mut chars, &mut word);
+            consume_parenthesized(&mut chars, &mut word, 0);
+            continue;
+        }
+        // `name=(...)` and `name+=(...)` assign an array literal: its
+        // elements are words of the assignment, never commands.
+        if ch == '(' && word.ends_with('=') && assignment(&word) {
+            word.push(ch);
+            consume_parenthesized(&mut chars, &mut word, 1);
             continue;
         }
         // A `(( expr ))` arithmetic command starts a command with `((`.
         if ch == '(' && word.is_empty() && words.is_empty() && chars.peek() == Some(&'(') {
             let mut arithmetic = String::from("(");
-            consume_parenthesized(&mut chars, &mut arithmetic);
+            consume_parenthesized(&mut chars, &mut arithmetic, 0);
             words.push(arithmetic);
             continue;
+        }
+        // `name()` and `function name()` define a function: normalise to the
+        // `function name` form and keep reading its body in the same command.
+        if ch == '(' && quote.is_none() {
+            let mut name_words = words.clone();
+            if !word.is_empty() {
+                name_words.push(word.clone());
+            }
+            let definition = match name_words.as_slice() {
+                [name] => Some(name.clone()),
+                [keyword, name] if keyword == "function" => Some(name.clone()),
+                _ => None,
+            };
+            let mut ahead = chars.clone();
+            while ahead
+                .next_if(|next| *next == ' ' || *next == '\t')
+                .is_some()
+            {}
+            if let (Some(name), Some(')')) = (definition, ahead.peek()) {
+                ahead.next();
+                chars = ahead;
+                word.clear();
+                words = vec!["function".to_string(), name];
+                continue;
+            }
         }
         // `2>&1`, `>&2` and `<&0` duplicate a descriptor, and `&>`/`&>>`
         // redirect both streams: those `&`s are redirect syntax, not lists.
@@ -98,13 +142,13 @@ pub(super) fn for_each_command_argv(program: &str, mut visit: impl FnMut(&[Strin
     }
 }
 
-/// Consume a balanced `( ... )` group (the opening `(` is still pending) into
-/// `word`, honouring nested parentheses and quotes.
+/// Consume a balanced `( ... )` group into `word`, honouring nested
+/// parentheses and quotes. `depth` counts the `(`s already consumed.
 fn consume_parenthesized(
     chars: &mut std::iter::Peekable<impl Iterator<Item = char>>,
     word: &mut String,
+    mut depth: usize,
 ) {
-    let mut depth = 0usize;
     let mut quote = None;
     let mut escaped = false;
     for ch in chars.by_ref() {
@@ -137,10 +181,20 @@ fn consume_parenthesized(
     }
 }
 
-/// The first word that is neither an assignment nor a redirection. A bare
+/// The first word that is neither an assignment, a redirection, nor a
+/// reserved word that introduces a command (`do`, `then`, `!`, ...). A bare
 /// redirect operator (`>`, `2>`, `&>`) takes the next word as its target.
 fn command_word_index(words: &[String]) -> Option<usize> {
-    let mut words = words.iter().enumerate();
+    let mut words = words.iter().enumerate().peekable();
+    while words
+        .next_if(|(_, word)| {
+            matches!(
+                word.as_str(),
+                "do" | "then" | "else" | "elif" | "if" | "while" | "until" | "!" | "{"
+            )
+        })
+        .is_some()
+    {}
     while let Some((index, word)) = words.next() {
         if let Some(operator) = redirection(word) {
             if operator.len() == word.len() {
@@ -175,8 +229,14 @@ fn redirection(word: &str) -> Option<&str> {
     Some(&word[..start + operator])
 }
 
+/// `name=`, `name+=`, `name[index]=` and `name[index]+=` assignments.
 fn assignment(word: &str) -> bool {
     word.split_once('=').is_some_and(|(name, _)| {
+        let name = name.strip_suffix('+').unwrap_or(name);
+        let name = match name.strip_suffix(']').and_then(|n| n.split_once('[')) {
+            Some((name, _)) => name,
+            None => name,
+        };
         !name.is_empty()
             && name.chars().enumerate().all(|(i, ch)| {
                 ch == '_' || ch.is_ascii_alphabetic() || (i > 0 && ch.is_ascii_digit())
@@ -292,6 +352,28 @@ mod tests {
             ("echo $(( (1+2) * 3 )) && composer -V", vec!["composer"]),
             ("(cd src && make)", vec!["make"]),
             ("php <<'PHP'\n<?php\nrequire $f;\nPHP\nnode x", vec!["php", "node"]),
+            // #19833: functions the gate defines are not PATH lookups.
+            (
+                "dead(){ if git grep -n -E \"$1\" -- plugins; then exit 1; fi; }\ndead \"SomeSymbol\"",
+                vec![],
+            ),
+            ("check () { :; }; check && php -v", vec!["php"]),
+            ("function check { :; }\ncheck; node x", vec!["node"]),
+            ("function check() { :; }\ncheck", vec![]),
+            // #20236: assignments in command position are never PATH lookups,
+            // while a real command after leading assignments still is.
+            (
+                "pids=(); for i in $(seq 1 3); do node -e 'x' & pids+=($!); done",
+                vec!["node"],
+            ),
+            ("true & pids+=($!); x=1; a[0]=y; arr=()", vec![]),
+            ("for i in 1; do pids+=($!); done", vec![]),
+            ("for i in 1; do x=1; done; for i in 1; do a[0]=y; done", vec![]),
+            ("for i in 1; do arr=(a \"b c\" $(ls)); a[i]+=z; done", vec![]),
+            ("true && x=1 || y+=2 | arr=()", vec![]),
+            ("if true; then x=1; fi", vec![]),
+            ("FOO=1 node x", vec!["node"]),
+            ("for i in 1; do FOO=1 php -v; done", vec!["php"]),
         ] {
             assert_eq!(executables(program), expected, "{program}");
         }

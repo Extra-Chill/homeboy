@@ -282,6 +282,15 @@ impl AgentTaskLifecycleStore {
         ObservationStore::open_initialized_in_roots(&self.roots)
     }
 
+    /// The writer holding this store's lifecycle lock now, if any. Never
+    /// waits, so a bounded reader can mark its projection stale and name the
+    /// holder instead of blocking behind it (#20091).
+    pub fn store_lock_holder(&self) -> Option<homeboy_core::config::BoundedLockHolder> {
+        homeboy_core::config::bounded_lock_holder(
+            &self.data_root().join("agent-task-runs/lifecycle.lock"),
+        )
+    }
+
     fn lock_is_held(&self) -> bool {
         let lock_path = self.data_root().join("agent-task-runs/lifecycle.lock");
         LIFECYCLE_LOCK_PATHS.with(|paths| paths.borrow().contains(&lock_path))
@@ -1321,6 +1330,24 @@ impl AgentTaskLifecycleStore {
             )
         })?;
         snapshot_from_run(&resolve_run_payloads(&store, run)?)
+    }
+
+    /// Read the record named by a durable Cook alias or an exact attempt ID.
+    /// The compact delivery projection is inline; do not hydrate report artifacts.
+    pub(crate) fn read_cook_status_record(&self, id: &str) -> Result<AgentTaskRunRecord> {
+        let id = sanitize_run_id(id);
+        let store = self.open_observation_readonly()?;
+        let run = store
+            .get_run_by_alias(&id, "agent_task_run")?
+            .ok_or_else(|| {
+                Error::validation_invalid_argument(
+                    "run_id",
+                    format!("agent-task run record not found: {id}"),
+                    Some(id.clone()),
+                    None,
+                )
+            })?;
+        snapshot_from_run(&run)
     }
 
     /// Read only a run's execution state. The state lives in the record's typed

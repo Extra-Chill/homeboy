@@ -51,6 +51,11 @@ pub(crate) fn mark_read_only(read_only: bool) {
     });
 }
 
+/// Polling snapshots must not reopen the store for a telemetry write.
+pub(crate) fn skip_persistence() {
+    CURRENT.with_borrow_mut(Option::take);
+}
+
 fn opaque(value: &str) -> Option<String> {
     (!value.is_empty()
         && value.len() <= 128

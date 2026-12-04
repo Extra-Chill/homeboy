@@ -77,10 +77,29 @@ pub fn rename_component(id: &str, new_id: &str) -> Result<Component> {
             None,
         ));
     }
-    let component = crate::component::mutate_portable(id, |component| {
-        component.id = resolved_new_id.clone();
-        Ok(())
-    })?;
+    // A checkout whose homeboy.json already declares the new ID has renamed the
+    // component itself; the registration follows it rather than resolving the
+    // old ID against a manifest that no longer declares it.
+    let adopted = crate::component::inventory::registered_primary_by_id(id)?
+        .filter(|registered| {
+            crate::component::portable::try_discover_from_portable(std::path::Path::new(
+                &registered.local_path,
+            ))
+            .ok()
+            .flatten()
+            .is_some_and(|declared| declared.id == resolved_new_id)
+        })
+        .map(|mut registered| {
+            registered.id = resolved_new_id.clone();
+            registered
+        });
+    let component = match adopted {
+        Some(component) => component,
+        None => crate::component::mutate_portable(id, |component| {
+            component.id = resolved_new_id.clone();
+            Ok(())
+        })?,
+    };
     crate::component::inventory::rename_standalone_registration(id, &component)?;
     update_project_references(id, &resolved_new_id)?;
     Ok(component)

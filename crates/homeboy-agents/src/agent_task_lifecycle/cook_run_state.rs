@@ -506,6 +506,143 @@ impl std::fmt::Display for CookRunStatus {
     }
 }
 
+/// What a Cook declared before it ran (#20062). Its recipe owns these facts;
+/// [`crate::agent_task_service::cook_declaration_in_store`] is the one reader,
+/// and an attempt carries the answer from its registration onward.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CookDeclaration {
+    /// Deterministic gates the Cook declared for its candidate.
+    pub gates: usize,
+    /// The Cook asked Homeboy to publish its candidate as a pull request.
+    pub publication_requested: bool,
+}
+
+/// Why a run whose execution reads `succeeded` has not succeeded as a Cook
+/// (#20062): its declared gates did not all run and pass, or the publication
+/// it requested was never attempted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum UnsettledSuccess {
+    /// The executing side ran the candidate with an empty gate set although
+    /// the Cook declared gates: the gate declaration was lost in transit.
+    GateDeclarationLost { declared: usize },
+    /// Declared gates have no complete passing evidence for the candidate.
+    GateEvidenceMissing { declared: usize, passed: usize },
+    /// The candidate passed its gates, but the requested publication was
+    /// never attempted.
+    PublicationNotAttempted,
+}
+
+impl UnsettledSuccess {
+    /// The diagnostic class `diagnose` reports as the root cause.
+    pub fn class(self) -> &'static str {
+        match self {
+            Self::GateDeclarationLost { .. } => "agent_task.gate_declaration_lost",
+            Self::GateEvidenceMissing { .. } => "agent_task.gate_evidence_missing",
+            Self::PublicationNotAttempted => "agent_task.publication_not_attempted",
+        }
+    }
+
+    pub fn describe(self) -> String {
+        let gates = |count: usize| match count {
+            1 => "1 gate".to_string(),
+            count => format!("{count} gates"),
+        };
+        match self {
+            Self::GateDeclarationLost { declared } => format!(
+                "gate declaration lost: the Cook declared {} but the executing side received none, so no gate ran; candidate not verified or published",
+                gates(declared)
+            ),
+            Self::GateEvidenceMissing { declared, passed } => format!(
+                "missing gate evidence: the Cook declared {} but {passed} passing gate result(s) were recorded for the candidate; candidate not verified or published",
+                gates(declared)
+            ),
+            Self::PublicationNotAttempted => {
+                "candidate verified, but the requested publication was never attempted".to_string()
+            }
+        }
+    }
+}
+
+/// The gate verdicts that count as passing evidence for a candidate.
+fn gate_passed(state: crate::agent_task_gate::AgentTaskGateStatus) -> bool {
+    use crate::agent_task_gate::AgentTaskGateStatus as G;
+    matches!(state, G::Succeeded | G::AcceptedInheritedFailure)
+}
+
+/// The candidate carries gate evidence: at least one recorded gate, and every
+/// recorded gate passed.
+fn candidate_gates_passed(delivery: Option<&crate::agent_task_service::CookDelivery>) -> bool {
+    delivery.is_some_and(|delivery| {
+        !delivery.gates.is_empty() && delivery.gates.iter().all(|gate| gate_passed(gate.state))
+    })
+}
+
+/// Why `record`'s settled `succeeded` execution is not a Cook success, or
+/// `None` when it is one (#20062). A published or no-change delivery, a run
+/// with no candidate, and a Cook whose declaration is unreadable all keep
+/// their execution verdict.
+fn unsettled_success(record: &AgentTaskRunRecord) -> Option<UnsettledSuccess> {
+    let delivery = crate::agent_task_service::CookDelivery::from_run_metadata(&record.metadata);
+    if delivery
+        .as_ref()
+        .is_some_and(|delivery| delivery.published() || delivery.is_no_change())
+    {
+        return None;
+    }
+    let has_candidate = record.candidate.is_some()
+        || delivery
+            .as_ref()
+            .and_then(|delivery| delivery.candidate.as_ref())
+            .is_some_and(|candidate| candidate.candidate.is_some());
+    if !has_candidate {
+        return None;
+    }
+    // A writer that settled the Cook's outcome already decided its
+    // publication; a settled no-change outcome has nothing to gate either.
+    let outcome = crate::agent_task_service::CookOutcome::from_run_metadata(&record.metadata)
+        .and_then(|outcome| outcome.status)
+        .filter(|status| !status.is_in_flight());
+    if matches!(
+        outcome,
+        Some(
+            CookStatus::IntentionalNoChange
+                | CookStatus::NoCandidate
+                | CookStatus::Superseded
+                | CookStatus::Gate(homeboy_lifecycle_contract::GateVerdict::NoChanges)
+        )
+    ) {
+        return None;
+    }
+    let declaration = record.cook_declaration()?;
+    if declaration.gates > 0 && !candidate_gates_passed(delivery.as_ref()) {
+        if crate::agent_task_service::recorded_gate_contract_is_empty(&record.metadata) {
+            return Some(UnsettledSuccess::GateDeclarationLost {
+                declared: declaration.gates,
+            });
+        }
+        let passed = delivery
+            .as_ref()
+            .map(|delivery| {
+                delivery
+                    .gates
+                    .iter()
+                    .filter(|gate| gate_passed(gate.state))
+                    .count()
+            })
+            .unwrap_or_default();
+        return Some(UnsettledSuccess::GateEvidenceMissing {
+            declared: declaration.gates,
+            passed,
+        });
+    }
+    let publication_attempted = delivery
+        .as_ref()
+        .is_some_and(|delivery| delivery.blocker.is_some() || delivery.has_publication_receipt());
+    (declaration.publication_requested && !publication_attempted && outcome.is_none())
+        .then_some(UnsettledSuccess::PublicationNotAttempted)
+}
+
 /// The one classification of a Cook run, read by every surface.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CookRunState {
@@ -529,6 +666,15 @@ pub struct CookRunState {
     /// A gate phase still owned by a live, heartbeating process (#19108).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub live_gate: Option<LiveGateOwner>,
+    /// The record's execution reads `succeeded`, but the Cook has not
+    /// succeeded: the run is classified recoverable and this names why
+    /// (#20062).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unsettled_success: Option<UnsettledSuccess>,
+    /// The live owner has only waited for admission past the takeover
+    /// threshold, so it does not hold the run against `recover` (#20094).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waiting_owner: Option<super::AdmissionWaitingOwner>,
     /// The Cook status label this state reports. A label that reads as in
     /// flight never survives on a terminal record: the record's execution
     /// state outranks a stale label from an earlier exit.
@@ -565,13 +711,23 @@ impl CookRunState {
         // Pending work is not an owner. A settled execution keeps its
         // recovery path until a live continuation actually claims it.
         let live_continuation = crate::agent_task_service::live_cook_continuation(record).is_some();
+        // A `succeeded` execution whose controller has exited is the Cook's
+        // verdict only when its declared gates passed and its requested
+        // publication happened (#20062). While the controller lives, its
+        // gates and publication are still ahead of it (#20030).
+        let unsettled_success = (execution_phase == CookRunPhase::Succeeded
+            && !live_continuation
+            && !record.owner_process_is_running())
+        .then(|| unsettled_success(record))
+        .flatten();
         let phase = if terminal && live_continuation {
             CookRunPhase::Continuing
-        } else if execution_phase == CookRunPhase::Succeeded
-            && record.cook_continuation_work().is_some_and(|work| {
-                matches!(work.stage, super::CookContinuationStage::Pending { .. })
-                    || work.claim_abandoned()
-            })
+        } else if unsettled_success.is_some()
+            || (execution_phase == CookRunPhase::Succeeded
+                && record.cook_continuation_work().is_some_and(|work| {
+                    matches!(work.stage, super::CookContinuationStage::Pending { .. })
+                        || work.claim_abandoned()
+                }))
         {
             CookRunPhase::CandidateRecoverable
         } else {
@@ -581,9 +737,11 @@ impl CookRunState {
             CookRunPhase::Queued | CookRunPhase::Running | CookRunPhase::Continuing => {
                 CookRunStatus::of_phase(phase)
             }
+            _ if unsettled_success.is_some() => CookRunStatus::of_phase(phase),
             _ => settled_status(record, phase),
         };
         let live_gate = live_gate_owner_at(record, now);
+        let waiting_owner = super::admission_waiting_owner_at(record, now);
         Self {
             liveness,
             phase,
@@ -598,6 +756,8 @@ impl CookRunState {
                 || record.owner_process_is_running()
                 || live_gate.is_some(),
             live_gate,
+            unsettled_success,
+            waiting_owner,
             status,
         }
     }
@@ -652,6 +812,7 @@ impl CookRunState {
             CookRunPhase::Failed | CookRunPhase::Cancelled | CookRunPhase::PartialFailure
         );
         next.recoverable = phase == CookRunPhase::CandidateRecoverable;
+        next.unsettled_success = None;
         next.status = CookRunStatus::of_phase(phase);
         Ok(next)
     }
@@ -676,26 +837,35 @@ impl CookRunState {
     /// Why a run in this state has no pull request (#18817). Read surfaces
     /// project this instead of re-deriving it from delivery facts. `None`
     /// while an owner may still publish.
-    pub fn no_pull_request_reason(&self) -> Option<&'static str> {
+    pub fn no_pull_request_reason(&self) -> Option<String> {
         // A finished provider attempt whose controller is still alive has not
         // run its gates yet; it is neither verified nor declined publication.
         if !self.terminal || (self.phase == CookRunPhase::Succeeded && self.live_owner) {
             return None;
         }
-        Some(match self.phase {
-            CookRunPhase::Continuing => "continuation owner is still delivering the candidate",
-            CookRunPhase::CandidateRecoverable if self.fenced => {
-                "mission cancelled; candidate preserved, publication not attempted"
+        if let Some(unsettled) = self.unsettled_success {
+            return Some(unsettled.describe());
+        }
+        if self.status == CookRunStatus::Cook(CookStatus::Superseded) {
+            return Some("task resolved outside Homeboy; nothing left to publish".to_string());
+        }
+        Some(
+            match self.phase {
+                CookRunPhase::Continuing => "continuation owner is still delivering the candidate",
+                CookRunPhase::CandidateRecoverable if self.fenced => {
+                    "mission cancelled; candidate preserved, publication not attempted"
+                }
+                CookRunPhase::CandidateRecoverable => "publication not attempted",
+                CookRunPhase::Succeeded => "execution succeeded; no publication recorded",
+                CookRunPhase::PartialFailure | CookRunPhase::Failed => {
+                    "run ended before a candidate was published"
+                }
+                CookRunPhase::Cancelled => "run was cancelled before publication",
+                CookRunPhase::Unknown => "state written by a newer binary; publication unknown",
+                CookRunPhase::Queued | CookRunPhase::Running => "publication not reached",
             }
-            CookRunPhase::CandidateRecoverable => "publication not attempted",
-            CookRunPhase::Succeeded => "execution succeeded; no publication recorded",
-            CookRunPhase::PartialFailure | CookRunPhase::Failed => {
-                "run ended before a candidate was published"
-            }
-            CookRunPhase::Cancelled => "run was cancelled before publication",
-            CookRunPhase::Unknown => "state written by a newer binary; publication unknown",
-            CookRunPhase::Queued | CookRunPhase::Running => "publication not reached",
-        })
+            .to_string(),
+        )
     }
 }
 
@@ -829,7 +999,11 @@ pub fn legal_actions(
     if !state.terminal || state.live_owner {
         actions.insert(A::Cancel);
     }
-    if state.live_owner || (!state.terminal && !state.liveness.is_reconcilable()) {
+    // An owner only waiting for admission past the takeover threshold does
+    // not hold the run: recover takes it over (#20094).
+    if state.waiting_owner.is_none()
+        && (state.live_owner || (!state.terminal && !state.liveness.is_reconcilable()))
+    {
         return actions;
     }
     if state.fenced {
@@ -841,6 +1015,9 @@ pub fn legal_actions(
         return actions;
     }
     match state.phase {
+        P::Queued if state.waiting_owner.is_some() => {
+            actions.insert(A::Recover);
+        }
         // Admission or a live continuation owns every transition.
         P::Queued | P::Continuing => {}
         // Recovery first reconciles a running record whose owner is gone.
@@ -883,6 +1060,8 @@ mod tests {
             fenced,
             live_owner,
             live_gate: None,
+            unsettled_success: None,
+            waiting_owner: None,
             status: CookRunStatus::of_phase(phase),
         }
     }

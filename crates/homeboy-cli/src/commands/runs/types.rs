@@ -284,6 +284,7 @@ pub enum RunsOutput {
     Env(RunsEnvOutput),
     Artifacts(RunsArtifactsOutput),
     ArtifactAttach(RunsArtifactAttachOutput),
+    ArtifactRegister(RunsArtifactRegisterOutput),
     ArtifactGet(RunsArtifactGetOutput),
     ArtifactPreview(RunsArtifactPreviewOutput),
     ArtifactCapture(RunsArtifactCaptureOutput),
@@ -303,6 +304,7 @@ pub enum RunsOutput {
     ImportFromGhActions(GhActionsImportOutput),
     Refs(RunsRefsOutput),
     Resources(RunsResourcesOutput),
+    ReleaseLock(crate::commands::CommandReport<homeboy::rig::ReleaseLeaseOutcome>),
     Report(ReportOutput),
     /// Domain-owned Cook or workflow payload, preserving the reader schema.
     #[serde(untagged)]
@@ -728,6 +730,8 @@ pub struct RunsArtifactArgs {
 pub(super) enum RunsArtifactCommand {
     /// Attach an existing runner-side output file to a persisted run
     Attach(RunsArtifactAttachArgs),
+    /// Register local command-step evidence with the enclosing rig run.
+    Register(RunsArtifactRegisterArgs),
     /// Copy a recorded file artifact to a local path
     Get(RunsArtifactGetArgs),
     /// Print a bounded excerpt of a recorded text artifact without downloading a file
@@ -746,6 +750,26 @@ pub(super) enum RunsArtifactCommand {
     CleanupPersisted(RunsArtifactCleanupPersistedArgs),
     /// Run a generic artifact postprocess plan over persisted artifact roots
     Postprocess(artifact_postprocess::ArtifactPostprocessArgs),
+}
+
+#[derive(Args, Clone)]
+pub struct RunsArtifactRegisterArgs {
+    /// Stable artifact kind used by run artifact readers.
+    #[arg(long)]
+    pub kind: String,
+    /// Existing local file or directory to retain.
+    #[arg(long)]
+    pub path: std::path::PathBuf,
+    /// Versioned format identifier for the retained artifact.
+    #[arg(long)]
+    pub schema: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct RunsArtifactRegisterOutput {
+    pub command: &'static str,
+    #[serde(flatten)]
+    pub registration: homeboy::rig::LocalArtifactRegistration,
 }
 
 #[derive(Args, Clone)]

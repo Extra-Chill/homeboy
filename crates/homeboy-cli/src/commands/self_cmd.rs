@@ -139,6 +139,8 @@ pub fn run(args: SelfArgs) -> CmdResult<Value> {
             }
             let status = self_status::collect_status_read_only();
             let mut json = serde_json::to_value(status)?;
+            json["placement_policy"] =
+                serde_json::to_value(homeboy::core::placement_policy::resolve())?;
             if let Some(upgrade) = homeboy_upgrade::upgrade::latest_upgrade_operation_status()? {
                 json["upgrade"] = serde_json::to_value(upgrade)?;
             }

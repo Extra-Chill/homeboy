@@ -164,6 +164,9 @@ fn entry_schema() -> String {
 pub enum NotifyOutboxDisposition {
     /// A transport accepted the event on the inline attempt. Nothing queued.
     Delivered,
+    /// The transport exited 0 and intentionally skipped the event. Final:
+    /// nothing queued, nothing to retry, and nothing was delivered.
+    Skipped,
     /// The inline attempt failed and the event is durably queued. A producer
     /// holding an exactly-once claim should **consume** it: the outbox now owns
     /// redelivery, and leaving the claim releasable would let a second observer
@@ -192,7 +195,7 @@ pub struct NotifyOutboxDispatch {
 pub struct NotifyOutboxDrainEntry {
     pub entry_id: String,
     pub attempts: u32,
-    /// `delivered`, `retrying`, `dead_lettered`, or `unreadable`.
+    /// `delivered`, `skipped`, `retrying`, `dead_lettered`, or `unreadable`.
     pub outcome: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_attempt_at: Option<String>,
@@ -207,6 +210,8 @@ pub struct NotifyOutboxDrainReport {
     /// Entries that were due and attempted in this pass.
     pub attempted: usize,
     pub delivered: usize,
+    /// Entries the transport intentionally skipped; released, not retried.
+    pub skipped: usize,
     pub retrying: usize,
     pub dead_lettered: usize,
     /// Entries reclaimed from a drainer that died mid-attempt.
@@ -224,6 +229,7 @@ impl NotifyOutboxDrainReport {
             schema: NOTIFY_OUTBOX_DRAIN_SCHEMA,
             attempted: 0,
             delivered: 0,
+            skipped: 0,
             retrying: 0,
             dead_lettered: 0,
             reclaimed: 0,
@@ -310,6 +316,7 @@ fn terminal_rejection(outcome: &NotifyOutcome) -> Option<NotifyTerminalRejection
 
 fn is_retryable(outcome: &NotifyOutcome) -> bool {
     !outcome.delivered
+        && !outcome.skipped()
         && matches!(outcome.delivery, NotifyDelivery::Transport { .. })
         && terminal_rejection(outcome).is_none()
 }
@@ -337,6 +344,12 @@ pub fn dispatch_with_outbox(
         return NotifyOutboxDispatch {
             outcome,
             disposition: NotifyOutboxDisposition::Delivered,
+        };
+    }
+    if outcome.skipped() {
+        return NotifyOutboxDispatch {
+            outcome,
+            disposition: NotifyOutboxDisposition::Skipped,
         };
     }
     if !is_retryable(&outcome) {
@@ -610,6 +623,18 @@ fn apply_attempt(
         let _ = std::fs::remove_file(claimed);
         return;
     }
+    if outcome.skipped() {
+        report.skipped += 1;
+        report.entries.push(NotifyOutboxDrainEntry {
+            entry_id: entry.entry_id.clone(),
+            attempts: entry.attempts,
+            outcome: "skipped",
+            next_attempt_at: None,
+            error: None,
+        });
+        let _ = std::fs::remove_file(claimed);
+        return;
+    }
 
     entry.last_error = outcome.error.clone();
     if let Some(rejection) = terminal_rejection(&outcome) {
@@ -849,6 +874,43 @@ mod tests {
 
     fn event(run_id: &str) -> NotifyEvent {
         NotifyEvent::run_completed(run_id, "fail")
+    }
+
+    /// #20292: a transport that exits 0 with `status: skipped` declined the
+    /// event on purpose. Inline or on redelivery, that is final: no retry and
+    /// no dead letter, and the outcome carries the transport's reason.
+    #[test]
+    fn an_intentionally_skipped_event_is_final_not_retried() {
+        crate::test_support::with_isolated_home(|_| {
+            install_transport(
+                "outbox.skip",
+                vec!["sh", "-c", "printf '%s\\n' '{\"status\":\"skipped\",\"delivery\":{\"mode\":\"skipped\",\"reason\":\"progress_only_without_post_destination\"},\"attempts\":0}'"],
+            );
+            set_default_transport("outbox.skip");
+
+            let dispatch = dispatch_with_outbox(&event("run-skip"), None);
+            assert_eq!(dispatch.disposition, NotifyOutboxDisposition::Skipped);
+            assert!(!dispatch.outcome.delivered);
+            assert!(dispatch.outcome.skipped());
+            assert!(!dispatch.outcome.unconfirmed());
+            assert!(dispatch.outcome.error.is_none());
+            assert_eq!(
+                dispatch.outcome.skip_reason(),
+                Some("progress_only_without_post_destination")
+            );
+            assert!(pending_entries().is_empty());
+            assert!(dead_letter_entries().is_empty());
+
+            // An entry already queued (before the transport began skipping)
+            // is released by the drain rather than retried.
+            let root = ambient_config_root().expect("config root");
+            enqueue_in_root(&root, &event("run-skip-queued"), None).unwrap();
+            let report = drain(Utc::now());
+            assert_eq!(report.skipped, 1, "{report:?}");
+            assert_eq!(report.retrying + report.dead_lettered, 0);
+            assert!(pending_entries().is_empty());
+            assert!(dead_letter_entries().is_empty());
+        });
     }
 
     #[test]

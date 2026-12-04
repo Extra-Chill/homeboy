@@ -57,6 +57,7 @@ homeboy runs evidence <run-id> [--proof|--dossier] [--full] [--kind <kind>] [--t
 homeboy runs artifacts <run-id> [--runner <runner-id>] [--pull] [--pull-dir <dir>] [--limit <count>] [--offset <count>] [--full]
 homeboy runs refs [--kind bench] [--component <id>] [--rig <id>] [--status <status>] [--since 24h] [--artifact-kind <kind>] [--aggregate-artifact-kind <kind>]
 homeboy runs artifact attach <run-id> --runner <runner-id> --path <runner-path> --name <artifact-name>
+homeboy runs artifact register --kind <kind> --path <file-or-directory> [--schema <format-id>]
 homeboy runs artifact get <run-id> <artifact-id-or-name> [--runner <runner-id>] [--to <path>]
 homeboy runs artifact show <run-id> <artifact-id-or-name> [--tail N | --grep PATTERN]
 homeboy runs artifact get-handle <opaque-handle> [--to <path>]
@@ -68,6 +69,8 @@ homeboy runs findings <run-id> [--tool <tool>] [--file <path>] [--fingerprint <f
 homeboy runs export --run <run-id> --output <dir>
 homeboy runs export --since <duration> --output <dir>
 homeboy runs import <dir>
+homeboy runs resources [--actionable] [--cleanup-plan] [--apply --cleanup-root <dir>]
+homeboy runs resources --release-lock <rig-id> [--force]
 homeboy runs import --from-gh-actions --component <id> --repo <owner/repo> --workflow <workflow.yml> --artifact-glob <glob>
 homeboy runs import --from-gh-actions --component <id> --repo <owner/repo> --run-id <gh-run-id> --artifact-glob <glob>
 homeboy runs report failure-digest --output-dir <dir> --results <json>
@@ -117,7 +120,7 @@ Use `homeboy runs list --running` for in-flight observation runs, `homeboy runs 
 
 The JSON output includes stable run fields: run id, kind, status, timestamps, component id, rig id, git SHA, command, cwd, metadata, and artifact records where relevant.
 
-Workflow instance ids (`wf-…`) are a controller-local run kind: `runs show <wf-id>` returns the daemon workflow view, and `runs watch <wf-id>` streams step progress to stderr and follows chain successors. Watch honors `--interval`, `--timeout` (default `5m`), and `--forever`; workflow notifications via `--notify` are not supported. `runs list --kind workflow` returns the daemon's workflow instances; observation/Cook discovery filters are rejected. Use `workflow list` for registered definitions and daemon cadences, and keep mutations under `workflow`.
+Workflow instance ids (`wf-…`) are a controller-local run kind: `runs show <wf-id>` returns the workflow view read from the durable job store (it never starts or waits on the daemon), and `runs watch <wf-id>` streams step progress to stderr and follows chain successors. Watch honors `--interval`, `--timeout` (default `5m`), and `--forever`; workflow notifications via `--notify` are not supported. `runs list --kind workflow` returns the daemon's workflow instances; observation/Cook discovery filters are rejected. Use `workflow list` for registered definitions and daemon cadences, and keep mutations under `workflow`.
 
 For cook-batch instances, `runs show <wf-cook-batch-id>` and `agent-task status <wf-cook-batch-id>` include `counts` by phase and one `children` row per declared issue. Rows include `phase`, `elapsed_ms` (null when unavailable), PR URL, recorded merged state (null when unknown), and recovery/diagnose commands. A declared child without a durable Cook record is `pending_admission`, including when addressed directly with `agent-task status <child-id>`. Workflow chain successors are retained as `workflow_children`. `runs watch <batch-id>` streams changed counts and child phases until `all-terminal=true`, using the same timeout controls as other workflows.
 
@@ -388,6 +391,8 @@ delete files, or update the local observation store:
 
 - `artifact get`: copies a recorded or selected runner-side file artifact to a local destination.
 - `artifact attach`: copies an existing runner-side file into the persisted local artifact store and inserts an artifact record.
+- `artifact register`: from inside an observed rig command step, records an existing local file or directory in the enclosing run's artifact manifest; Homeboy retains it when the run completes, including failed runs.
+- `resources --release-lock <rig-id>`: releases a rig's active-run lease when its holder is provably gone or past its TTL; `--force` reclaims a live holder's guardrail without stopping the holder.
 - `artifact cleanup-downloads --apply`: deletes locally cached runner artifact download directories that are past the fixed 24h floor and unclaimed by a non-terminal run.
 - `artifact cleanup-persisted --apply`: deletes persisted local artifact files/directories and their database records.
 - `export`: writes an observation bundle directory.

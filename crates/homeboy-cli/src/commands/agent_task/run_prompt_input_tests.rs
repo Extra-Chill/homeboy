@@ -9,7 +9,7 @@ fn dispatch_with_prompt(prompt: Option<&str>) -> DispatchArgs {
         tasks: Vec::new(),
         cwd: None,
         workspace: None,
-        repo: None,
+        repo: Default::default(),
         task_url: None,
         cook: Default::default(),
         required_capabilities: Vec::new(),

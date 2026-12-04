@@ -1289,6 +1289,7 @@ mod tests {
                 bootstrap_provenance: None,
                 rollback: None,
                 path_binaries: Vec::new(),
+                restart_deferred: None,
                 build_transcript: None,
                 artifacts: None,
             };
@@ -1360,6 +1361,7 @@ mod tests {
                 bootstrap_provenance: None,
                 rollback: None,
                 path_binaries: Vec::new(),
+                restart_deferred: None,
                 build_transcript: Some("stdout:\nbuild complete\n\nstderr:\n".to_string()),
                 artifacts: None,
             };

@@ -83,6 +83,11 @@ release_rel_prefix="@ROOT@/$release_slug"
 
 // The precondition runs in a subshell with its output captured, so `exit` in
 // the extension command is scoped and its output becomes evidence.
+//
+// A target that is already a managed release symlink keeps the layout when the
+// precondition fails (#20288): the layout already ran on this host, and the
+// in-place flow would replace the symlink with a real directory that the next
+// deploy migrates back, changing the path under in-flight requests.
 const PRECONDITION: &str = r#"precondition_log="$staged/.homeboy-release-precondition.log"
 ( @PRECONDITION@
 ) >"$precondition_log" 2>&1; precondition_rc=$?
@@ -92,7 +97,12 @@ use_release=1
 echo '@LOG@Release layout precondition passed'
 else
 precondition_tail=$(tail -c 1500 "$precondition_log" 2>/dev/null | tr '\n\t' '  ')
+if [ -L "$target" ] && case "$(readlink "$target")" in "$release_rel_prefix"/*) true ;; *) false ;; esac; then
+use_release=1
+printf '\n@WARN@%s\n' "Release layout precondition failed (exit $precondition_rc), but $target is already a managed release symlink; keeping the release layout instead of replacing it with a real directory: $precondition_tail"
+else
 printf '\n@WARN@%s\n' "Release layout precondition failed (exit $precondition_rc); installing with the in-place exchange flow instead: $precondition_tail"
+fi
 fi
 rm -f "$precondition_log"
 "#;

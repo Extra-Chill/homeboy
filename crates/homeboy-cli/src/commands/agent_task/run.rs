@@ -864,14 +864,12 @@ pub(crate) use super::run_disclosure::detached_cook_route_less_warning;
 pub(crate) use super::run_disclosure::durable_cook_identity_lines;
 #[cfg(test)]
 pub(super) use super::run_disclosure::format_resolved_execution_placement_line;
-pub(crate) use super::run_execution::admit_task_cook_slice;
 pub(crate) use super::run_execution::compile_cook_plan;
 pub(crate) use super::run_execution::cook_prompt_ref;
 pub(super) use super::run_execution::default_cook_prompt_from_task_url;
 #[allow(unused_imports)] // Preserve the existing run module path.
 pub(super) use super::run_execution::dispatch_args_for_cook;
 pub(crate) use super::run_execution::preflight_cook_execution_request;
-pub(crate) use super::run_execution::prepare_cook_request;
 pub(crate) use super::run_execution::promotion_provider;
 #[allow(unused_imports)] // Preserve the existing run module path.
 pub(crate) use super::run_execution::record_cook_provision;
@@ -883,11 +881,14 @@ pub(super) use super::run_execution::resolved_dispatch_args_for_cook;
 pub(crate) use super::run_execution::snapshot_cook_prompt;
 pub(super) use super::run_execution::snapshot_cook_prompt_bounded;
 pub(super) use super::run_execution::validate_cook_provider_execution_plan;
-pub(crate) use super::run_execution::validate_cook_request_with_provenance;
 pub(super) use super::run_execution::validate_cook_source_authority;
 #[cfg(test)]
 pub(super) use super::run_execution::validate_cook_subjects;
+pub(crate) use super::run_execution::{precheck_cook_submission, prepare_cook_request};
 pub(crate) use super::run_execution::{run_cook, CookEntryContext};
+pub(crate) use super::run_execution::{
+    validate_cook_request_with_provenance, validate_cook_reviewer_visible_gates,
+};
 #[cfg(test)]
 pub(super) use super::run_preview::append_preview_lifecycle_replay_argv;
 #[cfg(test)]

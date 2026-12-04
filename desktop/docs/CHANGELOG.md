@@ -6,6 +6,11 @@ The desktop app currently shells out to the standalone Rust CLI (`homeboy`) for 
 
 For current behavior, prefer the code and other documentation (for example `docs/CLI.md`).
 
+## [0.16.1] - 2026-12-05
+
+### Changed
+- slim homeboy rig to its lifecycle commands
+
 ## [0.16.0] - 2026-12-03
 
 ### Changed

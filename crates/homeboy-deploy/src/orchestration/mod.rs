@@ -257,7 +257,7 @@ pub(super) fn prepare_components(
         selection_config.outdated = false;
         selection_config.all = true;
     }
-    let components = plan_components(
+    let planned = plan_components(
         &selection_config,
         &loaded.deployable,
         &loaded.skipped,
@@ -265,6 +265,8 @@ pub(super) fn prepare_components(
         base_path,
         &ctx.client,
     )?;
+    let planned_remote_versions = planned.remote_versions;
+    let components = planned.components;
 
     if components.is_empty() {
         return Ok(PreparedDeployment::Complete(DeployOrchestrationResult {
@@ -431,7 +433,19 @@ pub(super) fn prepare_components(
         .collect();
     let local_build_components = local_build_components(&components, &resolved_release_artifacts);
     version::validate_component_versions(&local_build_components)?;
-    let remote_versions = if config.outdated
+    // `--outdated` planning already probed these components; reuse that pass
+    // unless exact-ref materialization replaced the components it probed.
+    let reusable_remote_versions = planned_remote_versions
+        .filter(|_| exact_ref_checkouts.is_empty())
+        .map(|versions| {
+            versions
+                .into_iter()
+                .filter(|(id, _)| components.iter().any(|component| &component.id == id))
+                .collect::<HashMap<_, _>>()
+        });
+    let remote_versions = if let Some(versions) = reusable_remote_versions {
+        versions
+    } else if config.outdated
         || config.behind_upstream
         || config.dry_run
         || config.check

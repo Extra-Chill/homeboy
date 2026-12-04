@@ -2,6 +2,32 @@
 
 All notable changes to the **wordpress** extension will be documented in this file.
 
+## [4.1.2] - 2026-12-06
+
+### Fixed
+- never downgrade a managed release symlink on a failed release-layout precondition
+
+## [4.1.1] - 2026-12-05
+
+### Changed
+- host-owned /placement/local policy replaces per-feature local_execution keys
+
+## [4.1.0] - 2026-12-05
+
+### Added
+- enable WP Codebox host shell for PHPUnit runs
+
+## [4.0.2] - 2026-12-05
+
+### Changed
+- slim homeboy rig to its lifecycle commands
+- delete the orphaned bench responsiveness sidecar chain
+
+## [4.0.1] - 2026-12-04
+
+### Changed
+- serve bench controls as workload settings and drop dead HOMEBOY_BENCH_* inputs
+
 ## [4.0.0] - 2026-12-04
 
 ### Changed

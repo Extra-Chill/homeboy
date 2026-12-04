@@ -76,9 +76,7 @@ const RUNNER_WAIT_CAP: Duration = Duration::from_secs(30);
 const RUNNER_WAIT_HIGH_CAP: Duration = Duration::from_secs(5);
 const RUNNER_WAIT_DEADLINE: Duration = Duration::from_secs(10 * 60);
 
-/// The suffix Linux appends to `/proc/self/exe` once the running binary has
-/// been unlinked or replaced (for example by a Homeboy self-upgrade).
-pub const DELETED_EXECUTABLE_SUFFIX: &str = " (deleted)";
+pub use super::lifetime::DELETED_EXECUTABLE_SUFFIX;
 
 /// The path a durable step program must be launched from.
 ///
@@ -100,15 +98,12 @@ pub fn launchable_step_program(program: &str) -> String {
 /// raw `std::env::current_exe()`, which names `<path> (deleted)` at that
 /// point; this resolves the launchable startup path instead.
 pub fn durable_step_program() -> Result<PathBuf> {
-    let program = crate::daemon::launchable_executable().map_err(|error| {
+    crate::daemon::launchable_executable().map_err(|error| {
         Error::internal_io(
             error.to_string(),
             Some("resolve launchable Homeboy executable for a durable step".to_string()),
         )
-    })?;
-    Ok(PathBuf::from(launchable_step_program(
-        &program.to_string_lossy(),
-    )))
+    })
 }
 
 /// Runner convergence and pressure refusals have a bounded wait budget.
@@ -199,6 +194,11 @@ pub struct StepJobRequest {
     /// child steps (which need that capacity), or a declared light step.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub waits_for_children: bool,
+    /// Controller orchestration for Lab-placed work: its heavy work runs on a
+    /// Lab runner, so daemon admission gives it a bounded reserved slot
+    /// instead of waiting on controller-host load (#20178).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub orchestration: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
     /// Absolute working directory of the child.
@@ -241,6 +241,7 @@ impl StepJobRequest {
             key: key.into(),
             program: launchable_step_program(&program.into()),
             waits_for_children: false,
+            orchestration: false,
             args,
             cwd: cwd.into(),
             env,
@@ -592,6 +593,7 @@ fn lab_wait_standing(
         "eta_kind": eta.map(|_| "upper_bound_from_declared_budgets"),
         "effective_budget": lab.map(|reply| reply["effective_budget"].clone()),
         "active_slots": lab.map(|reply| reply["active_slots"].clone()),
+        "cpus": lab.map(|reply| reply["cpus"].clone()),
         "load_average_1m": lab.map(|reply| reply["load_average_1m"].clone()),
     })
 }
@@ -858,6 +860,7 @@ impl ControllerJobDriver for StepJobDriver {
             "estimated_start_at": progress.get("estimated_start_at").cloned().unwrap_or(Value::Null),
             "effective_budget": progress.get("effective_budget").cloned().unwrap_or(Value::Null),
             "active_slots": progress.get("active_slots").cloned().unwrap_or(Value::Null),
+            "cpus": progress.get("cpus").cloned().unwrap_or(Value::Null),
             "load_average_1m": progress.get("load_average_1m").cloned().unwrap_or(Value::Null),
         }))
     }
@@ -1190,7 +1193,7 @@ fn run_step(mut checkpoint: StepJobCheckpoint, job: &ControllerJobHandle) -> Res
 
     let mut child_wait = step_child_wait(&checkpoint.request);
     loop {
-        if job.is_cancelled() {
+        if super::replacement_stop::cancellation_actionable(job.job()) {
             record_cgroup_usage(&job_id, cgroup.as_ref());
             let _ = stop_child(&child, cgroup.as_ref());
             let _ = process.wait();
@@ -1544,6 +1547,7 @@ fn await_wait_with(
                             "estimated_start_at": estimated_start.map(|at| at.to_rfc3339()),
                             "effective_budget": queue["effective_budget"],
                             "active_slots": queue["active_slots"],
+                            "cpus": queue["cpus"],
                             "load_average_1m": queue["load_average_1m"],
                             "priority": step_priority(request),
                             "next_attempt_at": (chrono::Utc::now()
@@ -1671,7 +1675,7 @@ fn supervise_adopted(
     job: &ControllerJobHandle,
 ) -> Result<()> {
     loop {
-        if job.is_cancelled() {
+        if super::replacement_stop::cancellation_actionable(job.job()) {
             return stop_child(child, cgroup);
         }
         match child_state(child) {
@@ -1872,6 +1876,7 @@ const STEP_JOB_REQUEST_FIELDS: &[&str] = &[
     "key",
     "program",
     "waits_for_children",
+    "orchestration",
     "args",
     "cwd",
     "env",
@@ -2008,6 +2013,7 @@ mod forward_compat_tests {
         let mut full = request().with_linked_durable_run_id("linked");
         full.root_durable_run_id = Some("root".to_string());
         full.waits_for_children = true;
+        full.orchestration = true;
         full.allows_terminal_linked_run = true;
         full.wait = StepWait {
             not_before: Some("2026-01-01T00:00:00Z".to_string()),
@@ -2700,6 +2706,56 @@ mod tests {
         });
     }
 
+    /// #20228: a daemon stopping for replacement never signals a step's tree,
+    /// even when it observes a cancellation; its successor acts on that.
+    #[test]
+    fn a_stopping_daemon_never_signals_its_running_step() {
+        with_isolated_home(|home| {
+            let marker = home.path().join("grandchild.pid");
+            let script = format!("sleep 60 & echo $! > {}; wait", marker.display());
+            let request = request(&script, EnvMaterializationPlan::default());
+            register_step_job_driver();
+            let lease = format!("stopping-lease-{}", uuid::Uuid::new_v4());
+            let harness = ControllerJobHarness::durable_queued(
+                Arc::new(StepJobDriver),
+                to_value(&request).unwrap(),
+                &home.path().join("step-jobs.sqlite"),
+                &lease,
+            )
+            .unwrap();
+            harness.start_via_controller_boundary().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !marker.exists() {
+                assert!(Instant::now() < deadline, "grandchild never started");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            let grandchild: u32 = std::fs::read_to_string(&marker)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+
+            super::super::replacement_stop::mark_lease_stopping(&lease);
+            crate::daemon::cancel_controller_job(
+                harness.job().unwrap().id,
+                "cancelled while the daemon stops",
+                harness.store(),
+            )
+            .unwrap();
+            std::thread::sleep(Duration::from_millis(500));
+            let stopping = homeboy_engine_primitives::command::process_is_running(grandchild);
+            let still_running = !harness.job().unwrap().status.is_terminal();
+
+            // The successor acts on the cancellation once it owns the step.
+            super::super::replacement_stop::clear_lease_stopping(&lease);
+            let job = harness.wait_until_terminal().unwrap();
+            assert!(stopping, "a stopping daemon signalled its step's tree");
+            assert!(still_running, "a stopping daemon settled its step");
+            assert_eq!(job.status, crate::api_jobs::JobStatus::Cancelled);
+        });
+    }
+
     /// #18449: a cancelled step stops its whole cgroup, so a `setsid`-detached
     /// descendant that left the step's session and process tree dies too.
     #[cfg(target_os = "linux")]
@@ -3047,7 +3103,9 @@ mod tests {
             assert_eq!(
                 events
                     .iter()
-                    .filter(|event| event.message.as_deref() == Some("waiting on Lab capacity"))
+                    .filter(|event| event.message.as_deref().is_some_and(
+                        |message| message.starts_with("waiting on controller host capacity")
+                    ))
                     .count(),
                 1
             );
@@ -3060,6 +3118,120 @@ mod tests {
                 crate::api_jobs::JobStatus::Succeeded
             );
             assert!(marker.exists());
+        });
+    }
+
+    /// Controller-host load the issue observed: 3.0 load per CPU on the
+    /// load-average fallback, against the default 1.0/CPU budget.
+    const CONTROLLER_LOAD_SAMPLE: &str =
+        r#"{"cpu":30000,"load_fallback":true,"observed_load_per_cpu":30000,"logical_cpus":18}"#;
+
+    fn execution_step(script: &str, orchestration: bool) -> StepJobRequest {
+        let mut step = request(script, EnvMaterializationPlan::default());
+        step.terminal_consumer = "agent-task.execution-step".into();
+        step.orchestration = orchestration;
+        step
+    }
+
+    /// #20178: controller-host load admits a Lab-placed orchestration step on
+    /// a reserved slot, while heavy local work still waits. Its wait event and
+    /// the Cook status projection name the controller host, its observed load
+    /// and the threshold, not Lab capacity.
+    #[test]
+    fn controller_load_admits_lab_orchestration_and_defers_local_work() {
+        with_isolated_home(|home| {
+            let _pressure = crate::test_support::EnvVarGuard::set(
+                crate::runner_pressure::SAMPLE_ENV,
+                CONTROLLER_LOAD_SAMPLE,
+            );
+            let orchestrated = home.path().join("orchestrated");
+            let harness = step_harness(
+                &execution_step(&format!("touch {}", orchestrated.display()), true),
+                home.path(),
+            );
+            harness.start_via_controller_boundary().unwrap();
+            assert_eq!(
+                harness.wait_until_terminal().unwrap().status,
+                crate::api_jobs::JobStatus::Succeeded
+            );
+            assert!(orchestrated.exists(), "orchestration step ran under load");
+
+            let local_marker = home.path().join("local");
+            let local = execution_step(&format!("touch {}", local_marker.display()), false);
+            let job = harness.admit_keyed(local.submission().unwrap()).unwrap();
+            crate::daemon::start_controller_job(job.id, harness.store()).unwrap();
+            assert_eq!(
+                harness.store().get(job.id).unwrap().status,
+                crate::api_jobs::JobStatus::Queued
+            );
+            assert!(!local_marker.exists(), "heavy local work stays deferred");
+
+            let events = harness.store().events(job.id).unwrap();
+            let wait = events
+                .iter()
+                .find(|event| {
+                    event
+                        .data
+                        .as_ref()
+                        .is_some_and(|data| data["status"] == "pending_resource_admission")
+                })
+                .expect("pressure wait event");
+            let message = wait.message.as_deref().unwrap();
+            assert!(message.contains("controller host"), "{message}");
+            assert!(!message.contains("Lab"), "{message}");
+            let projection = harness
+                .store()
+                .step_admission_wait(&local.key)
+                .unwrap()
+                .expect("status projection names the step's admission wait");
+            for data in [wait.data.as_ref().unwrap(), &projection] {
+                assert_eq!(data["pending_admission_reason"], "pressure", "{data}");
+                assert_eq!(data["host"], "controller", "{data}");
+                assert_eq!(data["host_role"], "controller", "{data}");
+                assert_eq!(data["observed_load_per_cpu"], 3.0, "{data}");
+                assert_eq!(data["load_per_cpu_threshold"], 1.0, "{data}");
+                assert_eq!(data["message"], message, "{data}");
+            }
+            assert_eq!(projection["reason"], "pressure");
+            assert_eq!(projection["job_id"], json!(job.id));
+            harness.cancel_keyed(job.id, "test cleanup").unwrap();
+        });
+    }
+
+    /// The orchestration lane is bounded: once its reserved slots are busy, a
+    /// further orchestration step waits on controller-host load like any other.
+    #[test]
+    fn orchestration_lane_is_bounded_by_its_reserved_slots() {
+        with_isolated_home(|home| {
+            let _pressure = crate::test_support::EnvVarGuard::set(
+                crate::runner_pressure::SAMPLE_ENV,
+                CONTROLLER_LOAD_SAMPLE,
+            );
+            let first = execution_step("sleep 30", true);
+            let harness = step_harness(&first, home.path());
+            let mut jobs = vec![harness.job().unwrap().id];
+            for _ in 1..=crate::api_jobs::ORCHESTRATION_ADMISSION_SLOTS {
+                let step = execution_step("sleep 30", true);
+                jobs.push(harness.admit_keyed(step.submission().unwrap()).unwrap().id);
+            }
+            for id in &jobs {
+                crate::daemon::start_controller_job(*id, harness.store()).unwrap();
+            }
+            let statuses = jobs
+                .iter()
+                .map(|id| harness.store().get(*id).unwrap().status)
+                .collect::<Vec<_>>();
+            let (overflow, admitted) = statuses.split_last().unwrap();
+            assert!(
+                admitted
+                    .iter()
+                    .all(|status| *status == crate::api_jobs::JobStatus::Running),
+                "{statuses:?}"
+            );
+            assert_eq!(*overflow, crate::api_jobs::JobStatus::Queued);
+            for id in jobs {
+                harness.cancel_keyed(id, "test cleanup").unwrap();
+            }
         });
     }
 

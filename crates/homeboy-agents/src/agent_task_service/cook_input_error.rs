@@ -1,7 +1,8 @@
 //! Input errors a Cook recorded as its failure (#20075).
 //!
-//! An unresolvable base, a pull request that is no longer open, or another
-//! Cook that already owns the work fails the same way however often it is
+//! An unresolvable base, a pull request that is no longer open, a visible gate
+//! that cannot produce a reviewer-safe command, or another Cook that already
+//! owns the work fails the same way however often it is
 //! replayed. [`recorded_cook_input_error`] is the one classifier of those
 //! recorded failures; the recovery planner turns its answer into
 //! [`super::CookRecoveryStep::NotRecoverable`] with the operator step that
@@ -18,18 +19,46 @@ use super::cook_admission_key::ADMITTED_COOK_DETAIL;
 /// not open.
 const PULL_REQUEST_STATE_DETAIL: &str = "pull_request_state";
 
-/// Build the admission refusal when GitHub confirms the PR is no longer open.
-pub fn closed_cook_pull_request(url: &str, state: &str) -> Option<homeboy_core::Error> {
-    if !matches!(state, "MERGED" | "CLOSED") {
-        return None;
-    }
-    let mut error = homeboy_core::Error::invalid_argument_for(
-        "task_url",
-        format!("Pull request is {}", state.to_ascii_lowercase()),
-        url,
-    );
-    error.details[PULL_REQUEST_STATE_DETAIL] = state.into();
-    Some(error)
+/// Error detail listing the tokens that keep every visible gate from producing
+/// a reviewer-safe command (#20235).
+pub(super) const REVIEWER_UNSAFE_GATE_DETAIL: &str = "reviewer_unsafe_gate_tokens";
+
+/// Build the refusal when GitHub confirms the PR is no longer open: a merged
+/// PR is `pr_already_merged`, a closed one `pr_closed` (#20067).
+pub fn closed_cook_pull_request(
+    url: &str,
+    state: &str,
+    merged_at: Option<&str>,
+) -> Option<homeboy_core::Error> {
+    let merged_at = merged_at.filter(|at| !at.is_empty());
+    let (code, observed) = match state {
+        "MERGED" => (
+            homeboy_core::ErrorCode::PrAlreadyMerged,
+            merged_at.map_or_else(|| "merged".to_string(), |at| format!("merged at {at}")),
+        ),
+        "CLOSED" => (homeboy_core::ErrorCode::PrClosed, "is closed".to_string()),
+        _ => return None,
+    };
+    let number = url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(url)
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or_default();
+    let message = format!("PR #{number} {observed}; nothing to cook");
+    Some(homeboy_core::Error::new(
+        code,
+        message.clone(),
+        serde_json::json!({
+            "field": "task_url",
+            "problem": message,
+            "id": url,
+            PULL_REQUEST_STATE_DETAIL: state,
+            "merged_at": merged_at,
+        }),
+    ))
 }
 
 /// A recorded Cook failure caused by its input rather than its execution.
@@ -45,6 +74,8 @@ pub(crate) enum CookInputError {
     PullRequestNotOpen { pull_request: String, state: String },
     /// Another Cook already owns the same work.
     DuplicateCook { cook_id: String },
+    /// No visible gate can produce a reviewer-safe command.
+    ReviewerUnsafeGate { rejected_tokens: Vec<String> },
 }
 
 impl CookInputError {
@@ -64,6 +95,13 @@ impl CookInputError {
             Self::DuplicateCook { cook_id } => {
                 format!("Cook `{cook_id}` already owns this work.")
             }
+            Self::ReviewerUnsafeGate { rejected_tokens } if rejected_tokens.is_empty() => {
+                "The Cook's visible gate command is empty.".to_string()
+            }
+            Self::ReviewerUnsafeGate { rejected_tokens } => format!(
+                "No visible gate can produce a reviewer-safe command; rejected tokens: {}.",
+                rejected_tokens.join(", ")
+            ),
         };
         let step = match self {
             Self::UnresolvableBase {
@@ -82,6 +120,9 @@ impl CookInputError {
                 "Reopen it and re-run the Cook, or start a new Cook for the work."
             }
             Self::DuplicateCook { .. } => "Follow that Cook instead of this one.",
+            Self::ReviewerUnsafeGate { .. } => {
+                "Change the gate to a reviewer-safe command, then start a new Cook."
+            }
         };
         format!("Not recoverable: the failure is an input error that `recover` would replay unchanged. {cause} {step}")
     }
@@ -109,6 +150,10 @@ impl CookInputError {
                 "homeboy agent-task status {} --watch",
                 posix_quote_arg(cook_id)
             ),
+            Self::ReviewerUnsafeGate { .. } => {
+                "homeboy agent-task cook --gate-env NAME=<path> --verify '<command using $NAME>'"
+                    .to_string()
+            }
         }
     }
 }
@@ -163,6 +208,17 @@ pub(super) fn classify(code: &str, details: &Value) -> Option<CookInputError> {
     }
     if code != homeboy_core::ErrorCode::ValidationInvalidArgument.as_str() {
         return None;
+    }
+    if details.get(REVIEWER_UNSAFE_GATE_DETAIL).is_some() {
+        return Some(CookInputError::ReviewerUnsafeGate {
+            rejected_tokens: details[REVIEWER_UNSAFE_GATE_DETAIL]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect(),
+        });
     }
     let problem = details["problem"].as_str().unwrap_or("base is unavailable");
     let base_error = match details["field"].as_str() {

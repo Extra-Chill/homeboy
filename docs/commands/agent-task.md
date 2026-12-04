@@ -30,18 +30,44 @@ is ignored. With no qualifying PR, it
 chooses a fresh issue-derived branch (adding `-2`, `-3`, … when an earlier
 attempt occupied the default name), rather than adopting closed or merged work.
 Several open linked PRs are refused with their URLs; select one with
-`--task-url <PR URL>`. If the PR already has a publishing Cook in this
+`--task-url <PR URL>`. Cook checks a task PR at admission and again before
+provider dispatch. A merged or closed PR stops the Cook with `pr_already_merged`
+or `pr_closed`, respectively, without starting the pending provider attempt.
+If the PR already has a publishing Cook in this
 installation, `cook` refuses before admission and prints the command to submit
 feedback to that Cook. Use that command instead of creating a second Cook on
 the same branch. Cook refuses stacked PRs (PRs targeting a non-default
 branch) during destination preflight. After the parent branch is merged,
 retarget the PR to the repository's default branch on GitHub and rerun Cook.
 
+When the task worktree for the PR head was already retired, a PR-URL Cook
+re-materializes a fresh checkout of the PR's current head on the same handle
+and publishes to the same branch and PR; `--preview` reports the destination
+action `rematerialize` with the handle, branch and head SHA. A PR head that no
+longer exists on the remote, or lives in a deleted repository, is refused with
+`reason: pr_head_missing`; a head in another repository this Cook cannot push
+to is refused with `reason: pr_head_not_pushable`.
+
 `--repo` accepts a registered component slug (`blocks-engine`), a local
 checkout path (`~/Developer/blocks-engine`, or any clone whose remote matches a
 registered component), or a GitHub `owner/repo` (`Extra-Chill/blocks-engine`);
 all three resolve to the same component. An unmatched value fails with the
 accepted forms and the closest registered components.
+
+Repeat `--repo` for one task that spans several components, for example
+`--repo static-site-importer --repo blocks-engine`. The first `--repo` is the
+primary component: the provider runs in its worktree and its PR is the Cook's
+own. Each further `--repo` gets one Homeboy-managed worktree on the Cook's
+branch. The provider prompt lists these worktrees. Verify gates reach each
+candidate as `{workspace:<component>}`, where the primary resolves to the gate
+root. A placeholder naming a component the Cook does not declare is refused
+before anything is provisioned. On finalization, Cook commits each changed
+linked worktree, pushes it, and opens or reuses its PR. Every PR, the primary
+included, then gets a linked-PR section listing the others in merge order,
+which is the `--repo` order. The finalization evidence records that order
+under `linked_pull_requests.merge_order`
+(`homeboy/agent-task-linked-publication/v1`). Cook does not merge them in that
+order automatically yet (#20277).
 Output plan metadata `cook_issue_resolution` reports `pr_rework` or
 `fresh_branch` and the issue/PR URLs or chosen head. GitHub lookup failures
 stop resolution rather than guessing.
@@ -52,8 +78,11 @@ stop resolution rather than guessing.
 admission idempotent. While a Cook admitted with that key is in flight, another
 submission with the same key admits nothing and returns that Cook's `cook_id`,
 `latest_run_id` and status. Once the Cook is terminal, the key is free again.
-The check and claim run under one durable per-key lock held through admission,
-so concurrent submitters admit exactly one Cook.
+An existing claim is checked before runner readiness, and a Cook waiting for
+runner eligibility still owns its key. The durable check and claim run under
+one per-key lock held through admission, so concurrent submitters admit exactly
+one Cook. A duplicate response includes the existing Cook ID on stdout's first
+line.
 
 ### One In-Flight Cook Per Task URL
 
@@ -65,8 +94,9 @@ fragment, trailing slash and case. Terminal Cooks (succeeded, failed, cancelled,
 or `candidate_recoverable` with no live owner) do not block a fresh Cook. Cooks
 that both name an explicit `--head` and push different heads are separate slices
 of one task and run in parallel. A Cook still pending resource admission counts
-as in flight, and the check runs at submit, so a refusal exits non-zero before
-anything is admitted; a replayed admission is never refused later. A Cook
+as in flight. A duplicate is refused before checking runner eligibility, exits
+non-zero, and includes the existing Cook ID on stdout's first line. Replaying
+an already admitted Cook does not repeat the task-slice decision. A Cook
 without `--head` whose prompt differs from every in-flight Cook for an issue URL
 runs as its own slice on a derived head, `fix/issue-<n>-<repo>-<prompt hash>`.
 The same prompt, or an explicit `--head` matching an in-flight Cook's, is
@@ -235,15 +265,18 @@ Choosing between the commands that act on an existing run:
 | `run <run-id>` | Execute one exact durable run id, bypassing older queued work. |
 | `status <run-id\|cook-id\|pr-url> [--exact] [--watch]` | Read durable run status. A GitHub PR URL resolves to its recorded publishing Cook; `--exact` requires a concrete run ID and bypasses alias resolution. `--watch` emits changed snapshots and exits when terminal or timed out. |
 | `status --batch <workflow-instance>` | Read one compact row per declared child of a cook-batch instance. `status <id> <id> ...` and `status --all` use the same columns. |
+| `status <cook-id\|run-id> --summary` | Print one line from the local durable store, without runner probes. Use a full ID; Cook IDs follow the latest recorded attempt. |
 | `reconcile <run-id>\|--all [--dry-run\|--apply]` | Preview one durable run/group or the active fleet; mutate only with `--apply`. |
 | `artifacts <run-id>` | List artifacts and evidence refs recorded for a completed run. |
 | `cancel <run-id>` | Mark a queued or stale-running durable run as cancelled. Retains the writing process's PID and redacted argv in `metadata.cancellation_actor`, visible through status and independent of daemon job retention. |
 | `retry <run-id>` | Submit a fresh durable run from an existing run's plan. A stopped Cook is recovered with `recover <cook-or-attempt-id>`, which owns the Cook's next-attempt provider-route overrides; `retry <cook-id> --run` performs the Cook's recovery step through `recover`. Any other retry of a Cook ID, or of a superseded attempt ID, resolves to the Cook's latest durable attempt and names it; a non-retryable latest attempt is refused with its state. |
 | `prompts save\|list\|show\|remove` | Manage markdown prompts in Homeboy-owned storage. |
 | `history --task-url <url> [--limit N] [--cursor C]` | Attempt history as data: every Cook and attempt for the task URL, newest first, read from the durable run store (`homeboy/agent-task-history/v1`). Without `--task-url` the error points to `list --active`. |
-| `list --active [--repo R] [--task-url U]` | In-flight Cooks across repos, one row per Cook (`homeboy/agent-task-cook-list/v1`). |
+| `list [--active] [--repo R] [--task-url U]` | One row per Cook (`homeboy/agent-task-cook-list/v1`). Without `--active`, a repo or task URL is required and finished Cooks are included. |
 
-`agent-task list --active` reads the same indexed active set as `runs list --kind agent-task --active` in one pass, without recomputing per-Cook status. Attempt records fold into the Cook named by their `cook_id`, so each row under `data.entities` is one Cook: `cook_id`, `repo`, `task_url`, the Cook `phase` (for example `gating`, `publishing`, or a controller setup phase such as `workspace_base_capture`) rather than the lifecycle state, `waiting_for` and `waiting_detail` when the Cook is held, `liveness`, the folded `attempts`, `age_seconds` since admission, and `last_update_age_seconds`. Rows are newest first. `--human` renders the rows as a compact table.
+`agent-task status --summary` prints `state`, `phase`, `stop_reason`, `pr_url`, and `published_sha` (`-` when absent). It is a snapshot, not a live runner check. Use `--output` to save the structured fields as JSON.
+
+`agent-task list --task-url <url>` matches the original task URL or the URL of a PR the Cook published. `--repo` can narrow either search. `agent-task list --active` reads the same indexed active set as `runs list --kind agent-task --active` in one pass, without recomputing per-Cook status. Attempt records fold into the Cook named by their `cook_id`, so each row under `data.entities` is one Cook: `cook_id`, `repo`, `task_url`, the Cook `phase` (for example `gating`, `publishing`, or a controller setup phase such as `workspace_base_capture`) rather than the lifecycle state, `waiting_for` and `waiting_detail` when the Cook is held, `liveness`, the folded `attempts`, `age_seconds` since admission, and `last_update_age_seconds`. Rows are newest first. `--human` renders the rows as a compact table.
 
 `agent-task history --task-url <url>` returns one entry per Cook record (`kind: "cook"`) and attempt (`kind: "attempt"`) with `cook_id`, `run_id`, `admitted_at`, `finished_at`, `state`, `outcome` (the terminal outcome kind, else the lifecycle state), `failure_class`, `candidate_head_sha`, `pr_url`, and a `summary` bounded to 280 characters. A PR URL also matches the Cook that published that PR, so `--task-url <pr>` returns the original Cook and every PR-task rework of it; cap rework from this count rather than from tracker comments. Detached Cooks are included, and only matching records count toward the page limit. `next_cursor` is present only when more matches remain; otherwise `search_status` is `complete`. Daemon clients read the same page over `GET /v1/control-plane/task-history?task_url=<url>[&limit=N][&cursor=C]`.
 
@@ -519,6 +552,11 @@ homeboy agent-task cook --prompt @task.md \
   --verify 'bash "$ACCEPT_GATE"'
 ```
 
+The standard device paths `/dev/null`, `/dev/stdin`, `/dev/stdout`,
+`/dev/stderr` and `/dev/fd/<n>` exist on every runner, so they are accepted,
+standalone or as a redirect target (`cargo test > /dev/null`). Every
+submission applies this check before any handoff, including `cook --detach`.
+
 Every admission path accepts this form, including detached unmaterialized
 admission: it snapshots the `--gate-env` value into the recorded admission
 inputs the way it snapshots `--verify`, after the same redaction check. Values
@@ -761,9 +799,11 @@ are not flagged, and untracked worktree files are not candidate evidence.
 
 Before Cook pushes a PR branch, it checks the target tip. If the tip has moved
 since the original gates ran, Cook merges the candidate onto that tip and reruns
-its recorded gates in an isolated checkout. A merge conflict, a non-passing gate,
-or further target movement before push stops publication. The completion reports
-the original gated base, the observed target tip, and whether Cook re-verified.
+its recorded gates in an isolated checkout. A merge conflict or a non-passing gate
+stops publication. Cook pushes the commit on the tip it verified; later target
+movement is ordinary PR drift that the PR's own checks cover, so an active
+target cannot starve publication. The completion reports the original gated
+base, the observed target tip, and whether Cook re-verified.
 
 ### Gate execution and reports
 
@@ -1322,6 +1362,15 @@ step, a blocked step, or a stale interrupted adoption and then
 performs the requested recovery. If a stopped step has not finished,
 it admits nothing and exits nonzero.
 
+A live owner that has only waited for Lab admission for 15 minutes or
+more does not block `recover`. Eligibility reports the owner pid and
+what it waits on. `recover` sends SIGTERM to the owner, waits up to the
+process-tree grace period, records `admission_wait_takeover`, and then
+performs the recovery. `diagnose` reports a queued run's admission
+queue as root cause `agent_task.admission_wait`, with the queue
+position, capacity or pressure against budget, holders, and an ETA
+when one can be estimated.
+
 `--wait[=DURATION]` follows status/watch progress on stderr for up to
 30m by default; timing out exits nonzero without cancelling
 daemon-owned work.
@@ -1454,7 +1503,9 @@ For a green candidate whose agent explicitly declares `completion: incomplete`, 
 routes record their receipts only after the candidate and PR dossier pass
 validation and the body has rendered.
 
-Once deterministic gates pass, a missing or failed review form never blocks publication: Cook publishes the gated candidate SHA as a draft, with deterministic task, diff-stat and gate evidence plus the review failure reason. `--publish-incomplete-draft` remains opt-in preservation for candidates that failed their gates.
+Once deterministic gates pass, a missing or failed review form never blocks publication: Cook opens a draft PR with deterministic task, diff-stat and gate evidence plus the review failure reason. `--publish-incomplete-draft` remains opt-in preservation for candidates that failed their gates.
+
+Cook completion, status and terminal notifications identify the commit observed on the remote after push and the pinned target used for verification: `published <sha> · verified against <branch>@<sha>`. If the target moved before publication, the line also reports the observed target tip and whether Cook re-verified, or the recorded base drift. The `published_revision` JSON object retains the full SHAs; a candidate ref alone is not evidence of publication.
 
 `agent-task cook --publish-incomplete-draft` opts into preserving a non-empty
 candidate when the attempt budget is exhausted. Cook selects the most recent
@@ -1527,10 +1578,11 @@ output tail even when the runner is unavailable. Replay admission has an
 independent 500 ms budget; a timeout does not suppress the rest of the diagnosis.
 
 When the recorded failure is an unresolvable base, a merged or closed pull
-request, or another Cook already owning the work, `recovery_step.kind` is
-`not_recoverable`. Its `reason` explains what blocked the Cook, and its
-`operator_step` points to correcting the base, handling the pull request, or
-following the owning Cook instead of replaying the same inputs with `recover`.
+request, a visible gate that cannot produce a reviewer-safe command, or another
+Cook already owning the work, `recovery_step.kind` is `not_recoverable`. Its
+`reason` explains what blocked the Cook, and its `operator_step` points to
+correcting the base, handling the pull request, changing the gate, or following
+the owning Cook instead of replaying the same inputs with `recover`.
 
 After a failed Lab Cook handoff, `recovery_placement` shows the recorded
 placement decision and runner, plus bounded observations of runner readiness

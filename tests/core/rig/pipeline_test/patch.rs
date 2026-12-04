@@ -52,7 +52,6 @@ fn rig_with_patch(component_path: &str, step: PipelineStep) -> RigSpec {
         bench_profiles: Default::default(),
         bench_setting_presets: Default::default(),
         fuzz_profiles: Default::default(),
-        app_launcher: None,
     }
 }
 

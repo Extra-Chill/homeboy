@@ -87,9 +87,9 @@ pub struct AgentTaskPromotionGateOutcome {
 }
 
 impl AgentTaskPromotionReport {
-    /// Whether the report can cross the finalization boundary. Proven inherited
-    /// failures are non-regressions, not rejections; they retain their baseline-red
-    /// evidence.
+    /// Whether the report can cross the finalization boundary. Every gate must
+    /// pass on the candidate; a gate the base also fails is baseline-red
+    /// evidence, not verification (#19943).
     pub fn finalization_eligible(&self) -> bool {
         !self.deterministic_gates.is_empty() && self.finalization_blocking_gates().next().is_none()
     }
@@ -97,8 +97,6 @@ impl AgentTaskPromotionReport {
     /// Whether this report is an already-applied candidate carrying a passing
     /// verdict: the one rule both recovery step selection and the publication
     /// guard apply, so they cannot disagree about what may publish (#17508).
-    /// A proven inherited failure passes (see [`Self::finalization_eligible`])
-    /// while staying recorded as baseline-red evidence.
     pub fn applied_with_passing_verdict(&self) -> bool {
         matches!(
             self.status,
@@ -197,7 +195,7 @@ impl AgentTaskPromotionReport {
         self.deterministic_gates.iter().filter(move |gate| {
             applied
                 && gate.visibility == HomeboyGateVisibility::Visible
-                && durable_gate_passed(gate)
+                && gate_finalization_eligible(gate)
                 && self.gate_candidate_identity_matches(gate)
         })
     }
@@ -265,17 +263,6 @@ impl AgentTaskPromotionReport {
                     .provenance
                     .pointer("/historical_task_base")
                     .and_then(Value::as_str)
-    }
-}
-
-fn durable_gate_passed(gate: &AgentTaskGateReport) -> bool {
-    match gate.status {
-        AgentTaskGateStatus::Succeeded => gate.exit_code == 0,
-        AgentTaskGateStatus::Failed
-        | AgentTaskGateStatus::Skipped
-        | AgentTaskGateStatus::AcceptedInheritedFailure
-        | AgentTaskGateStatus::Deferred
-        | AgentTaskGateStatus::Unavailable => false,
     }
 }
 
@@ -436,24 +423,9 @@ fn promotion_report_schema() -> String {
     AGENT_TASK_PROMOTION_REPORT_SCHEMA.to_string()
 }
 
+/// A gate that fails on the immutable base does not verify the candidate
+/// (#19943): an accepted inherited failure keeps its baseline-red evidence but
+/// never crosses the finalization boundary.
 fn gate_finalization_eligible(gate: &AgentTaskGateReport) -> bool {
-    match gate.status {
-        AgentTaskGateStatus::Succeeded => gate.exit_code == 0,
-        AgentTaskGateStatus::AcceptedInheritedFailure => {
-            !gate.setup_stalled()
-                && gate.failure_evidence.as_ref().is_some_and(|evidence| {
-                    evidence.classification
-                        == crate::agent_task_gate::AgentTaskGateFailureClassification::CandidateCode
-                })
-                && gate.baseline_comparison.as_ref().is_some_and(|comparison| {
-                    comparison.matches_candidate_failure
-                        && comparison.result
-                            == crate::agent_task_gate::AgentTaskGateDifferentialResult::BaselineRed
-                })
-        }
-        AgentTaskGateStatus::Failed
-        | AgentTaskGateStatus::Skipped
-        | AgentTaskGateStatus::Deferred
-        | AgentTaskGateStatus::Unavailable => false,
-    }
+    gate.status == AgentTaskGateStatus::Succeeded && gate.exit_code == 0
 }

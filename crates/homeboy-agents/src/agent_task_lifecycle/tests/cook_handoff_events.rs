@@ -21,11 +21,13 @@ fn detached_handoff_authority_table() {
     live.launcher = Some(ProcessOwner {
         pid,
         start_identity: Some(identity.clone()),
+        boot_id: None,
     });
     let mut unverified = expired.clone();
     unverified.launcher = Some(ProcessOwner {
         pid,
         start_identity: None,
+        boot_id: None,
     });
     unverified.deadline = Some(now + chrono::Duration::seconds(1));
     let mut admitted = expired.clone();

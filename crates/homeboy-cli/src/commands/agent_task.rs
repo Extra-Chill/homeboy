@@ -38,6 +38,7 @@ mod run_continuation;
 mod run_destination;
 mod run_disclosure;
 mod run_execution;
+mod run_linked_components;
 mod run_preview;
 mod run_provider_evidence;
 mod run_repository;

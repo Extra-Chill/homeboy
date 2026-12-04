@@ -210,6 +210,7 @@ fn admission_failure_is_visible_in_status_and_diagnose_without_provider_evidence
             "controller_target_preparation"
         );
         let (report, exit) = status(StatusArgs {
+            summary: false,
             run_id: run_id.to_string(),
             batch: None,
             more_run_ids: Vec::new(),
@@ -261,6 +262,12 @@ fn diagnose_classifies_input_errors_as_not_recoverable_with_the_operator_step() 
             None,
         );
         duplicate.details["admission_key_admitted_cook"] = json!({"cook_id": "cook-owner"});
+        // #20235: a visible gate that cannot produce a reviewer-safe command.
+        let unsafe_gate = homeboy::agents::agent_task_service::validate_reviewer_visible_gates(
+            &["bash /Users/me/x".to_string()],
+            None,
+        )
+        .unwrap_err();
         for (run_id, error, why, operator_step) in [
             (
                 "cook-20075-base",
@@ -285,6 +292,12 @@ fn diagnose_classifies_input_errors_as_not_recoverable_with_the_operator_step() 
                 duplicate,
                 "Cook `cook-owner` already owns this work",
                 "homeboy agent-task status cook-owner --watch",
+            ),
+            (
+                "cook-20235-unsafe-gate",
+                unsafe_gate,
+                "rejected tokens: `/Users/me/x` (machine-local absolute path)",
+                "homeboy agent-task cook --gate-env NAME=<path> --verify '<command using $NAME>'",
             ),
         ] {
             agent_task_lifecycle::record_unmaterialized_cook_admission_in_store(
@@ -328,6 +341,7 @@ fn diagnose_classifies_input_errors_as_not_recoverable_with_the_operator_step() 
             let next = diagnosis["_homeboy_actionable"]["next_actions"].to_string();
             assert!(next.contains(operator_step), "{run_id}: {next}");
             assert!(!next.contains("agent-task recover"), "{run_id}: {next}");
+            assert!(!next.contains("agent-task diagnose"), "{run_id}: {next}");
         }
     });
 }
@@ -367,6 +381,53 @@ fn diagnose_projects_causal_pre_execution_provider_evidence() {
             diagnosis["root_cause"]["details"]["error_code"],
             "validation.invalid_argument"
         );
+    });
+}
+
+/// #20094: a run queued behind Lab admission names that queue as its root
+/// cause, with its standing and the live owner `recover` can take over.
+#[test]
+fn diagnose_names_the_admission_queue_a_queued_run_waits_in() {
+    with_temp_home(|| {
+        let run_id = "run-cli-diagnose-lab-admission-wait";
+        agent_task_lifecycle::submit_plan(&test_plan(), Some(run_id)).expect("submit plan");
+        let owner = std::process::id();
+        let identity = homeboy::core::process::process_start_identity(owner)
+            .unwrap()
+            .expect("start identity");
+        agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
+            record.metadata["lab_admission_wait"] = json!({
+                "status": "pending_resource_admission",
+                "started_at": (chrono::Utc::now() - chrono::Duration::minutes(75)).to_rfc3339(),
+                "blocker": "runner homeboy-lab cannot accept jobs (capacity_reached)",
+                "owner": {"pid": owner, "start_identity": identity},
+            });
+        })
+        .expect("record admission wait");
+
+        let (diagnosis, exit_code) = diagnose(DiagnoseArgs {
+            run_id: run_id.to_string(),
+            full: false,
+        })
+        .expect("diagnose queued run");
+
+        assert_eq!(exit_code, 0);
+        assert_eq!(diagnosis["diagnosis_outcome"], "root_cause_identified");
+        assert_eq!(
+            diagnosis["root_cause"]["class"],
+            "agent_task.admission_wait"
+        );
+        let message = diagnosis["root_cause"]["message"].as_str().unwrap();
+        for expected in [
+            "Lab admission",
+            "capacity_reached",
+            "not in the Lab queue",
+            "ETA unknown",
+            &format!("owner pid {owner}"),
+            &format!("homeboy agent-task recover {run_id}"),
+        ] {
+            assert!(message.contains(expected), "{expected}: {message}");
+        }
     });
 }
 
@@ -482,6 +543,7 @@ fn cancelled_lab_json_failure_is_compactly_visible_in_status_and_diagnose() {
         assert!(!compact_diagnosis.contains("/private/lab-staging-recipe.json"));
 
         let (status_value, status_exit) = status(StatusArgs {
+            summary: false,
             run_id: run_id.to_string(),
             batch: None,
             more_run_ids: Vec::new(),
@@ -1625,6 +1687,7 @@ fn status_returns_control_plane_run_for_a_cancelled_retry() {
         .expect("cancel retry");
 
         let status_args = || StatusArgs {
+            summary: false,
             run_id: retry_run_id.to_string(),
             batch: None,
             more_run_ids: Vec::new(),
@@ -8009,6 +8072,7 @@ fn every_cook_read_surface_reports_the_same_canonical_verdict() {
 
             // agent-task status: the canonical control-plane projection.
             let (status_value, _) = status(StatusArgs {
+                summary: false,
                 run_id: run_id.to_string(),
                 more_run_ids: Vec::new(),
                 batch: None,
@@ -8747,4 +8811,130 @@ fn failed_admission_step_publishes_the_cook_reports_declared_cause() {
         !summary.contains("without reporting a failure cause"),
         "{summary}"
     );
+}
+
+/// #20062: a Cook that declared a gate and requested publication, whose
+/// attempt settled `succeeded` with no gate result and no pull request, is
+/// neither succeeded nor "candidate verified"; status and diagnose name the
+/// missing gate evidence.
+#[test]
+fn succeeded_attempt_without_declared_gate_evidence_names_it_in_status_and_diagnose() {
+    with_temp_home(|| {
+        let cook = "gate-evidence-cook";
+        let run = "gate-evidence-attempt-1";
+        persist_recipe_only_cook(cook, run);
+        let recipes =
+            homeboy::agents::agent_task_service::CookRecipeStore::from_current_data_root().unwrap();
+        let mut recipe = recipes.load_recipe(cook).unwrap();
+        recipe.gate_policy["verify"] = json!(["cargo test"]);
+        recipe.finalization["no_finalize"] = json!(false);
+        recipes.persist_recipe(&recipe).unwrap();
+        agent_task_lifecycle::submit_plan(&recipe.attempts[0].plan, Some(run)).unwrap();
+        agent_task_lifecycle::record_cook_attempt_in_store(&test_lifecycle_store(), cook, 1, run)
+            .unwrap();
+        agent_task_lifecycle::rewrite_record_for_test(run, |record| {
+            record.set_state_for_test(RunExecutionState::Succeeded);
+            record.candidate = Some(homeboy::agents::agent_task::AgentTaskCandidate {
+                base_sha: "c".repeat(40),
+                candidate_sha: "a".repeat(40),
+                tree_sha: "d".repeat(40),
+            });
+        })
+        .unwrap();
+
+        let (status_value, _) = status(StatusArgs {
+            run_id: run.into(),
+            exact: true,
+            interval: "5s".into(),
+            timeout: "30m".into(),
+            ..Default::default()
+        })
+        .expect("status");
+        assert_eq!(status_value["state"], "candidate_recoverable");
+        assert_eq!(
+            status_value["cook_summary"]["status"],
+            "candidate_recoverable"
+        );
+        let why = status_value["cook_summary"]["why_no_pr"]
+            .as_str()
+            .expect("why_no_pr");
+        assert!(why.contains("missing gate evidence"), "{why}");
+        assert!(!why.contains("candidate verified"), "{why}");
+
+        let (diagnosis, _) = diagnose(DiagnoseArgs {
+            run_id: run.into(),
+            full: false,
+        })
+        .expect("diagnose");
+        assert_eq!(diagnosis["diagnosis_outcome"], "root_cause_identified");
+        assert_eq!(
+            diagnosis["root_cause"]["class"],
+            "agent_task.gate_evidence_missing"
+        );
+        assert!(diagnosis["summary"]
+            .as_str()
+            .unwrap()
+            .contains("missing gate evidence"));
+    });
+}
+
+/// A relaunched attempt whose owner died before its recipe recorded it is a
+/// Cook attempt, not a plain run: `recover <attempt-id>` performs its
+/// mission's next step instead of re-running the attempt's plan (#20081).
+#[test]
+#[cfg(unix)]
+fn recover_stale_undeclared_attempt_performs_its_missions_next_step() {
+    use homeboy::agents::agent_task_service as service;
+    with_temp_home(|| {
+        let cook_id = "cook-stale-relaunch";
+        let declared = "cook-stale-relaunch-attempt-1";
+        let stale = "cook-stale-relaunch-attempt-2-abcd1234";
+        persist_recipe_only_cook(cook_id, declared);
+        agent_task_lifecycle::submit_plan(&test_plan(), Some(stale)).expect("relaunched attempt");
+        agent_task_lifecycle::mark_running(stale).expect("running");
+        let mut owner = Command::new("true").spawn().expect("owner process");
+        let dead_pid = owner.id();
+        owner.wait().expect("reap owner");
+        agent_task_lifecycle::rewrite_record_for_test(stale, |record| {
+            record.metadata["cook_id"] = json!(cook_id);
+            record.set_runner_pid_for_test(dead_pid);
+        })
+        .expect("stale attempt fixture");
+
+        let submitted = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&submitted);
+        let (report, exit_code) = service::with_scheduling_daemon_start(
+            || Ok(()),
+            || {
+                service::with_recovery_step_submit_for_test(
+                    move |intent| {
+                        captured.lock().unwrap().push(intent.run_id.clone());
+                        Ok("recovery-step-job".to_string())
+                    },
+                    || {
+                        super::super::recover::recover(RecoverArgs {
+                            id: stale.to_string(),
+                            idempotency_key: Some("recover-stale-attempt".to_string()),
+                            ..Default::default()
+                        })
+                    },
+                )
+            },
+        )
+        .expect("recover answers");
+
+        assert_eq!(exit_code, 0, "{report:#}");
+        assert_eq!(report["cook_id"], cook_id, "{report:#}");
+        assert_eq!(report["run_id"], declared, "{report:#}");
+        assert_eq!(report["step"]["kind"], "continue", "{report:#}");
+        assert!(report["admission"].is_object(), "{report:#}");
+        assert_eq!(*submitted.lock().unwrap(), vec![declared.to_string()]);
+        assert_eq!(
+            agent_task_lifecycle::exact_record(stale)
+                .expect("stale attempt record")
+                .provider_executions_consumed(),
+            0,
+            "the attempt's plan must not run as a plain durable run"
+        );
+    });
 }

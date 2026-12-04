@@ -779,15 +779,26 @@ fn create_with_store_unlocked(
     // A claimant whose path is gone (Git reports it prunable) is stale
     // residue, not an owner: drop exactly that registration and continue
     // (#19787). Live claimants keep refusing.
+    //
+    // A live claimant that is a finalized (succeeded) task worktree is a
+    // completed loop, not an owner: the next Cook of the same branch reclaims
+    // it through the guarded finalized-removal path (clean, pushed, no live
+    // owner), whatever its path is named. A component rename leaves exactly
+    // this behind: the old-id path still holds the rework branch (#20224).
     let mut pruned_stale_claimant = false;
+    let mut reclaimed_claimants = Vec::new();
     for registration in registrations
         .iter()
         .filter(|registration| registration.path != desired_path)
     {
-        if !(registration.prunable && !registration.path.exists())
-            || !remove_exact_stale_worktree_registration(&source_checkout, &registration.path)?
-        {
-            return Err(branch_ownership_error(&options.branch, registration));
+        if registration.prunable && !registration.path.exists() {
+            if !remove_exact_stale_worktree_registration(&source_checkout, &registration.path)? {
+                return Err(branch_ownership_error(&options.branch, registration));
+            }
+        } else {
+            let claimant =
+                reclaim_finalized_branch_claimant(store_dir, &options.branch, registration)?;
+            reclaimed_claimants.push(claimant);
         }
         pruned_stale_claimant = true;
     }
@@ -846,6 +857,7 @@ fn create_with_store_unlocked(
         restore_recorded_branch_if_missing(&source_checkout, &record)?;
         verify_linked_worktree_identity(&source_checkout, &worktree_path, &options.branch)?;
         return Ok(WorktreeCreateOutput {
+            reclaimed_claimants,
             orphan: None,
             handoff_freshness: handoff_observation
                 .map(|observation| complete_handoff_freshness(&record, observation))
@@ -902,6 +914,7 @@ fn create_with_store_unlocked(
         pin_worktree_identity(&worktree_path)?;
         let current = create_evidence(&record, "registered".to_string())?;
         return Ok(WorktreeCreateOutput {
+            reclaimed_claimants,
             orphan: None,
             handoff_freshness: handoff_observation
                 .map(|observation| complete_handoff_freshness(&record, observation))
@@ -1002,6 +1015,7 @@ fn create_with_store_unlocked(
         .transpose()?;
     write_record_unlocked(store_dir, &record)?;
     Ok(WorktreeCreateOutput {
+        reclaimed_claimants,
         orphan,
         handoff_freshness: handoff_observation
             .map(|observation| complete_handoff_freshness(&record, observation))
@@ -1583,15 +1597,94 @@ pub(super) fn verify_create_record_identity(
     Ok(())
 }
 
+/// Remove the finished task worktree holding `branch` at another path, and
+/// return its evidence. "Finished" means its lifecycle owner recorded a
+/// terminal disposition and no live lease or claim still owns the workspace.
+///
+/// A clean, pushed claimant goes through the guarded finalized-removal path.
+/// Any other finished claimant holds residue from its terminal attempt (#20217
+/// class: staged gate edits, unpushed commits): its work is snapshotted under
+/// `refs/homeboy/preserved/` first, exactly like an orphan at admission
+/// (#20023), and the snapshot ref is recorded in the evidence.
+///
+/// Anything else holding the branch keeps refusing: an unrecorded checkout, a
+/// record whose owner has not recorded a terminal disposition, a live owner,
+/// or a live cwd.
+fn reclaim_finalized_branch_claimant(
+    store_dir: &Path,
+    branch: &str,
+    registration: &BranchWorktreeRegistration,
+) -> Result<WorktreeReclaimedClaimant> {
+    let refusal = |reason: String| claimant_refusal(branch, registration, Some(reason));
+    let (records, _) = scan_registry(store_dir)?;
+    let Some(record) = records.into_iter().find(|record| {
+        record.branch == branch
+            && normalize_missing_path(Path::new(&record.worktree_path)) == registration.path
+    }) else {
+        return Err(refusal("claimant has no task-worktree record".to_string()));
+    };
+    let claims = workspace_claim_store_for_worktrees(store_dir)?;
+    if record.terminal_disposition.is_none() || registry_active(&record, &claims) {
+        return Err(refusal(format!(
+            "claimant task worktree '{}' is still owned: no terminal disposition or a live owner",
+            record.id
+        )));
+    }
+    let remove = |record: &TaskWorktreeRecord, force: bool| {
+        remove_with_store_unlocked_until(
+            WorktreeRemoveOptions {
+                id: record.id.clone(),
+                force,
+                cleanup_branch: false,
+                allow_unmerged_branch: false,
+                reason: Some(format!(
+                    "declared branch '{branch}' reclaimed by a new task worktree"
+                )),
+                reaper: Some("worktree create".to_string()),
+            },
+            store_dir,
+            None,
+            (!force).then(|| record.clone()),
+        )
+    };
+    let mut evidence = WorktreeReclaimedClaimant {
+        claimant: create_evidence(&record, "removed".to_string())?,
+        preserved_ref: None,
+    };
+    if remove(&record, false).is_err() {
+        let disposition =
+            unrecorded::retire_orphan_at_admission(Path::new(&record.source_checkout), &registration.path)?
+                .ok_or_else(|| {
+                    refusal(format!(
+                        "finished claimant '{}' is in use (live cwd or build lock) or not a linked checkout of this repository",
+                        record.id
+                    ))
+                })?;
+        remove(&record, true)?;
+        evidence.preserved_ref = disposition.preserved_ref;
+    }
+    Ok(evidence)
+}
+
 fn branch_ownership_error(branch: &str, registration: &BranchWorktreeRegistration) -> Error {
+    claimant_refusal(branch, registration, None)
+}
+
+fn claimant_refusal(
+    branch: &str,
+    registration: &BranchWorktreeRegistration,
+    reason: Option<String>,
+) -> Error {
+    let mut tried = vec![
+        format!("owner_path={}", registration.path.display()),
+        format!("registration={}", registration.status),
+    ];
+    tried.extend(reason);
     Error::validation_invalid_argument(
         "branch",
         "Declared branch is already claimed by another Git worktree path",
         Some(branch.to_string()),
-        Some(vec![
-            format!("owner_path={}", registration.path.display()),
-            format!("registration={}", registration.status),
-        ]),
+        Some(tried),
     )
 }
 

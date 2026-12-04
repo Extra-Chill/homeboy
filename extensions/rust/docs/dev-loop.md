@@ -144,7 +144,7 @@ For local iteration, use the narrowest command that proves the change:
 # From the component checkout, check formatting without running the full lint gate.
 cargo fmt --all -- --check
 HOMEBOY_RUST_SCCACHE=1 homeboy review test my-rust-component --skip-lint -- --lib
-HOMEBOY_BENCH_ITERATIONS=5 HOMEBOY_RUST_SCCACHE=1 HOMEBOY_RUST_LINKER=mold homeboy workload run --kind bench my-rust-component --workload rust-warm-build
+HOMEBOY_RUST_SCCACHE=1 HOMEBOY_RUST_LINKER=mold homeboy workload run --kind bench my-rust-component --workload rust-warm-build --setting iterations=5
 ```
 
 Use `HOMEBOY_RUST_BENCH_PROFILES=1` to measure the loop itself:

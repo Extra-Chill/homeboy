@@ -70,3 +70,11 @@ tag, and only then moves `v2`. Re-publish an existing version with
 repository is frozen; the publish job pushes with the `HOMEBOY_ACTION_DEPLOY_KEY`
 write deploy key (on the freeze bypass list), because releases can change
 `.github/workflows/` files and the `homeboy-ci` app has no `workflows` permission.
+
+The action's major version tracks its own consumer contract: the `action.yml`
+inputs and outputs and the `workflow_call` inputs, outputs and secrets of its
+reusable workflows. A breaking Homeboy CLI commit that the action absorbs
+without changing that contract releases as a minor
+(`action/scripts/release/contract-bump.py`). Removing an input, output or
+secret, making one required, or changing an input's type still needs an
+explicit `-f bump=major`.

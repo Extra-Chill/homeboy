@@ -69,23 +69,15 @@ inputs:
     required: false
     default: 'auto'
   rig:
-    description: 'Bench rig pair/list to pass to `homeboy bench --rig` when command includes bench.'
+    description: 'Bench rig pair/list to pass to `homeboy workload run --kind bench --rig` when command includes bench.'
     required: false
     default: ''
   scenario:
-    description: 'Bench scenario ID to pass to `homeboy bench --scenario` when command includes bench.'
-    required: false
-    default: ''
-  runs:
-    description: 'Bench run count to pass to `homeboy bench --runs` when command includes bench.'
+    description: 'Bench workload ID to pass to `homeboy workload run --kind bench --workload` when command includes bench.'
     required: false
     default: ''
   iterations:
-    description: 'Bench iteration count to pass to `homeboy bench --iterations` when command includes bench.'
-    required: false
-    default: ''
-  regression-threshold:
-    description: 'Bench regression threshold to pass to `homeboy bench --regression-threshold` when command includes bench.'
+    description: 'Bench iteration count to pass to `homeboy workload run --kind bench --setting iterations=N` when command includes bench.'
     required: false
     default: ''
   differential-gating:
@@ -127,9 +119,13 @@ inputs:
 
   # ── Environment setup ──
   auto-setup:
-    description: 'Run `homeboy component setup` to install component dependencies after runtime provisioning. Set false to manage component dependencies yourself; extension setup still runs.'
+    description: 'Run `homeboy component setup` to install component dependencies after runtime provisioning. Set false to manage component dependencies yourself; extension setup is controlled by `extension-setup`.'
     required: false
     default: 'true'
+  extension-setup:
+    description: 'When to run `homeboy extension setup` for the installed extensions. `auto` runs it when quality or release commands are present and skips it for operations-only invocations (deploy, git); `always` runs it on every invocation.'
+    required: false
+    default: 'auto'
   php-version:
     description: 'PHP version override. Auto-detected from homeboy.json or composer.json if not set.'
     required: false
@@ -323,6 +319,8 @@ runs:
         PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
         SCOPE_INPUT: ${{ inputs.scope }}
+        COMMANDS_INPUT: ${{ inputs.commands }}
+        HOMEBOY_PREPARE_ONLY: ${{ inputs.prepare-only }}
       run: bash ${{ github.action_path }}/scripts/core/phase-progress.sh run changed_scope_resolution -- bash ${{ github.action_path }}/scripts/scope/resolve.sh
 
     - name: Resolve commands
@@ -330,6 +328,7 @@ runs:
       shell: bash
       env:
         COMMANDS_INPUT: ${{ inputs.commands }}
+        EXTENSION_SETUP_INPUT: ${{ inputs.extension-setup }}
         HOMEBOY_PREPARE_ONLY: ${{ inputs.prepare-only }}
       run: bash ${{ github.action_path }}/scripts/core/phase-progress.sh run changed_scope_resolution -- bash ${{ github.action_path }}/scripts/core/resolve-commands.sh
 
@@ -376,6 +375,7 @@ runs:
           php-version=${{ inputs.php-version }}
           node-version=${{ inputs.node-version }}
           auto-setup=${{ inputs.auto-setup }}
+        EXTENSION_SETUP: ${{ steps.resolve-commands.outputs.extension-setup }}
       run: bash ${{ github.action_path }}/scripts/setup/provisioning-reuse.sh check
 
     - name: Install pre-built binary
@@ -586,7 +586,7 @@ runs:
       run: HOMEBOY_ACTION_SETUP_TIMEOUT_SECONDS="${{ inputs.setup-timeout-seconds }}" bash ${{ github.action_path }}/scripts/core/run-setup-with-timeout.sh 'enable declared package manager' -- bash ${{ github.action_path }}/scripts/setup/enable-package-manager.sh
 
     - name: Set up extension
-      if: steps.provisioning.outputs.reuse != 'true' && inputs.prepare-only != 'true' && steps.read-config.outputs.portable-extension != ''
+      if: steps.provisioning.outputs.reuse != 'true' && inputs.prepare-only != 'true' && steps.resolve-commands.outputs.extension-setup == 'true' && steps.read-config.outputs.portable-extension != ''
       shell: bash
       env:
         GH_TOKEN: ${{ github.token }}
@@ -629,6 +629,7 @@ runs:
         PORTABLE_PHP_OUTPUT: ${{ steps.detect-env.outputs.portable-php }}
         PORTABLE_NODE_OUTPUT: ${{ steps.detect-env.outputs.portable-node }}
         INSTALLED_EXTENSION: ${{ inputs.prepare-only != 'true' && steps.read-config.outputs.portable-extension || '' }}
+        EXTENSION_SETUP: ${{ steps.resolve-commands.outputs.extension-setup }}
       run: bash ${{ github.action_path }}/scripts/setup/provisioning-reuse.sh record
 
     # Save the provisioned tree before commands can replace it (for example,
@@ -701,9 +702,7 @@ runs:
         EXTRA_ARGS: ${{ inputs.args }}
         BENCH_RIG: ${{ inputs.rig }}
         BENCH_SCENARIO: ${{ inputs.scenario }}
-        BENCH_RUNS: ${{ inputs.runs }}
         BENCH_ITERATIONS: ${{ inputs.iterations }}
-        BENCH_REGRESSION_THRESHOLD: ${{ inputs.regression-threshold }}
         HOMEBOY_DIFFERENTIAL_GATING: ${{ inputs.differential-gating }}
         RUN_GROUP_PREFIX: homeboy
         HOMEBOY_ACTION_EXECUTION_TIMEOUT_SECONDS: ${{ inputs.execution-timeout-seconds }}

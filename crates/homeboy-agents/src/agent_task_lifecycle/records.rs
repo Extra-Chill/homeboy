@@ -227,6 +227,11 @@ pub enum CookTerminalOutcome {
     SupersededByActiveCook {
         owner: Value,
     },
+    /// The task was resolved outside the Cook; `reason` names the evidence
+    /// (#20209).
+    ResolvedExternally {
+        reason: String,
+    },
 }
 
 /// One `agent-task ship` decision recorded on a published Cook run.
@@ -294,6 +299,12 @@ pub struct AgentTaskRunRecord {
     /// records copied through deep Cook call stacks stay small.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cook_continuation: Option<Box<CookContinuation>>,
+    /// What the owning Cook declared for this attempt (#20062), copied from
+    /// its recipe when the attempt registers with the Cook through the
+    /// lifecycle store that owns both, so read-time classification never
+    /// consults a recipe outside that store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cook_declaration: Option<CookDeclaration>,
     /// The run's canonical execution placement decision. The record is its
     /// only owner; it changes only through
     /// [`AgentTaskRunRecord::adopt_execution_placement`].
@@ -302,6 +313,10 @@ pub struct AgentTaskRunRecord {
     /// Cook-owned Lab preacceptance receipt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     lab_preacceptance: Option<LabPreacceptanceReceipt>,
+    /// `recover`'s takeover from an owner that only waited for admission
+    /// (#20094); set only by the typed admission-wait takeover transition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    admission_wait_takeover: Option<super::AdmissionWaitTakeover>,
     /// Controller-owned progress for an externally prepared candidate being
     /// verified against this durable cook run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -755,8 +770,10 @@ impl AgentTaskRunRecord {
             detached_handoff: None,
             run_owners: Vec::new(),
             cook_continuation: None,
+            cook_declaration: None,
             execution_placement_decision: None,
             lab_preacceptance: None,
+            admission_wait_takeover: None,
             candidate_adoption: None,
             landing_events: Vec::new(),
             adoption_run_id: None,
@@ -818,6 +835,14 @@ impl AgentTaskRunRecord {
             if let Some(owner) = self.metadata.get("superseded_by_active_cook") {
                 CookTerminalOutcome::SupersededByActiveCook {
                     owner: owner.clone(),
+                }
+            } else if let Some(blocker) = delivery
+                .as_ref()
+                .and_then(|delivery| delivery.blocker.as_ref())
+                .filter(|blocker| blocker.code == CookDeliveryBlockerCode::ResolvedExternally)
+            {
+                CookTerminalOutcome::ResolvedExternally {
+                    reason: blocker.message.clone(),
                 }
             } else if let Some(publication) = delivery
                 .as_ref()
@@ -1114,6 +1139,16 @@ impl AgentTaskRunRecord {
         self.detached_handoff = handoff;
     }
 
+    /// What the owning Cook declared for this attempt, or `None` for a run
+    /// outside any Cook or registered without a readable recipe.
+    pub fn cook_declaration(&self) -> Option<CookDeclaration> {
+        self.cook_declaration
+    }
+
+    pub(crate) fn set_cook_declaration(&mut self, declaration: Option<CookDeclaration>) {
+        self.cook_declaration = declaration;
+    }
+
     pub fn cook_continuation(&self) -> Option<&CookContinuation> {
         self.cook_continuation.as_deref()
     }
@@ -1213,6 +1248,18 @@ impl AgentTaskRunRecord {
         receipt: Option<LabPreacceptanceReceipt>,
     ) {
         self.lab_preacceptance = receipt;
+    }
+
+    pub fn admission_wait_takeover(&self) -> Option<&super::AdmissionWaitTakeover> {
+        self.admission_wait_takeover.as_ref()
+    }
+
+    pub(crate) fn set_admission_wait_takeover(
+        &mut self,
+        _: &SealedWrite,
+        takeover: super::AdmissionWaitTakeover,
+    ) {
+        self.admission_wait_takeover = Some(takeover);
     }
 
     pub(crate) fn execution_custody(&self) -> Option<&ExecutionCustody> {

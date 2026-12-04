@@ -293,6 +293,69 @@ struct CandidateMismatch {
     mutation: Option<AgentTaskGateWorkspaceMutation>,
 }
 
+/// A private Git worktree holding exactly an admitted candidate, removed
+/// (with its worktree registration) when dropped.
+pub struct PinnedCandidateCheckout {
+    repository: PathBuf,
+    root: PathBuf,
+    _scratch: tempfile::TempDir,
+}
+
+impl PinnedCandidateCheckout {
+    /// The checkout's repository root, the directory to materialize.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+}
+
+impl Drop for PinnedCandidateCheckout {
+    fn drop(&mut self) {
+        let root = self.root.display().to_string();
+        if homeboy_core::git::run_git(
+            &self.repository,
+            &["worktree", "remove", "--force", &root],
+            "remove pinned Lab gate candidate checkout",
+        )
+        .is_err()
+        {
+            let _ = fs::remove_dir_all(&self.root);
+            let _ = homeboy_core::git::run_git(
+                &self.repository,
+                &["worktree", "prune"],
+                "prune pinned Lab gate candidate checkout",
+            );
+        }
+    }
+}
+
+/// The Lab gate workspace is not the admitted candidate. The runner never
+/// judged the candidate, so this is a retryable materialization fault of the
+/// transport, never a validation verdict: Cook keeps the candidate and
+/// `agent-task recover --regate` re-gates the same candidate (#20079).
+fn candidate_materialization_fault(
+    expected: &crate::agent_task_promotion::AgentTaskCandidateFingerprint,
+    actual_head: Option<&str>,
+    cause: impl std::fmt::Display,
+) -> Error {
+    let workspace = actual_head.map_or_else(String::new, |head| format!(", workspace HEAD {head}"));
+    Error::new(
+        homeboy_core::ErrorCode::RunnerLabTransportFailure,
+        format!(
+            "Lab gate workspace differs from the controller candidate (candidate HEAD {}{workspace}): {cause}",
+            expected.head
+        ),
+        serde_json::json!({
+            "field": "gate.candidate",
+            "stage": "candidate_materialization",
+            "gate_disposition": "unavailable",
+            "expected_head": expected.head,
+            "actual_head": actual_head,
+            "expected_tree": expected.tree,
+        }),
+    )
+    .with_retryable(true)
+}
+
 impl LabGateRequest {
     pub fn identity(&self) -> Result<String> {
         serde_json::to_vec(self)
@@ -310,37 +373,61 @@ impl LabGateRequest {
             })
     }
 
-    /// Controller side: the directory the Lab materializes for this gate. A
-    /// subdirectory candidate materializes its repository root, the tree its
-    /// fingerprint names, rather than the subdirectory as its own Git root.
-    pub fn materialization_root(&self, cwd: &Path) -> Result<PathBuf> {
-        let Some(subpath) = self.candidate_subpath.as_deref() else {
-            return Ok(cwd.to_path_buf());
-        };
-        let subpath = validated_subpath(subpath)?;
-        let canonical = fs::canonicalize(cwd).map_err(|error| {
-            Error::internal_io(error.to_string(), Some(cwd.display().to_string()))
-        })?;
-        let mut root = canonical.as_path();
-        if !root.ends_with(subpath) {
+    /// Controller side: the directory the Lab materializes for this gate, a
+    /// private checkout of exactly the admitted candidate (its recorded HEAD
+    /// and content tree), never the controller checkout's current state. A
+    /// checkout whose branch or base advances after the candidate was
+    /// fingerprinted (for example release commits landing on `main` during a
+    /// Cook) therefore cannot change what the gate sees (#20079). The checkout
+    /// is the repository root the fingerprint names, so a subdirectory
+    /// candidate gates from its subpath inside it (#17235).
+    pub fn pinned_candidate_checkout(&self, cwd: &Path) -> Result<PinnedCandidateCheckout> {
+        let AgentTaskPromotionCandidate::Git { fingerprint } = &self.candidate else {
             return Err(Error::invalid_argument(
-                "gate.candidate_subpath",
-                format!(
-                    "Lab gate candidate subpath `{}` is not a suffix of {}",
-                    subpath.display(),
-                    canonical.display()
-                ),
+                "gate.candidate",
+                "Lab gates materialize only Git candidates",
+            ));
+        };
+        if fingerprint.head.is_empty() || fingerprint.tree.is_empty() {
+            return Err(Error::invalid_argument(
+                "gate.candidate",
+                "Lab gate candidate has no recorded HEAD and tree",
             ));
         }
-        for _ in subpath.components() {
-            root = root.parent().ok_or_else(|| {
-                Error::invalid_argument(
-                    "gate.candidate_subpath",
-                    "Lab gate candidate subpath escapes the filesystem root",
-                )
+        let scratch = tempfile::Builder::new()
+            .prefix("homeboy-lab-gate-candidate-")
+            .tempdir()
+            .map_err(|error| {
+                Error::internal_io(error.to_string(), Some("pinned candidate checkout".into()))
             })?;
-        }
-        Ok(root.to_path_buf())
+        let root = scratch.path().join("candidate");
+        let root_arg = root.display().to_string();
+        homeboy_core::git::run_git(
+            cwd,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                "--no-checkout",
+                &root_arg,
+                &fingerprint.head,
+            ],
+            "create pinned Lab gate candidate checkout",
+        )
+        .map_err(|error| candidate_materialization_fault(fingerprint, None, error.message))?;
+        // Constructed before populating it, so a failed checkout is removed.
+        let checkout = PinnedCandidateCheckout {
+            repository: cwd.to_path_buf(),
+            root,
+            _scratch: scratch,
+        };
+        homeboy_core::git::run_git(
+            &checkout.root,
+            &["read-tree", "--reset", "-u", &fingerprint.tree],
+            "check out pinned Lab gate candidate tree",
+        )
+        .map_err(|error| candidate_materialization_fault(fingerprint, None, error.message))?;
+        Ok(checkout)
     }
 
     /// Runner side: the gate's working directory inside the materialized
@@ -390,11 +477,21 @@ impl LabGateRequest {
                 }
                 (expected, actual)
             }
+            (AgentTaskPromotionCandidate::Git { fingerprint }, _) => {
+                return Ok(Some(CandidateMismatch {
+                    error: candidate_materialization_fault(
+                        fingerprint,
+                        None,
+                        "the workspace is not a Git checkout",
+                    ),
+                    mutation: None,
+                }))
+            }
             _ => {
                 return Ok(Some(CandidateMismatch {
                     error: Error::invalid_argument(
                         "gate.candidate",
-                        "Lab gate workspace differs from the controller candidate",
+                        "Lab gates materialize only Git candidates",
                     ),
                     mutation: None,
                 }))
@@ -433,19 +530,16 @@ impl LabGateRequest {
             }
             Err(cause) => mutation.path_comparison_error = Some(cause.message),
         }
-        let mut error = Error::invalid_argument(
-            "gate.candidate",
-            "Lab gate workspace differs from the controller candidate",
-        );
         let diagnostic_paths = bounded_mismatch_paths(&mutation.differing_paths);
-        if !diagnostic_paths.is_empty() {
-            error
-                .message
-                .push_str(&format!(": {}", diagnostic_paths.join(", ")));
-        }
-        error.details["expected_head"] = serde_json::json!(expected.head);
-        error.details["actual_head"] = serde_json::json!(actual.head);
-        error.details["expected_tree"] = serde_json::json!(mutation.expected_tree);
+        let cause = if diagnostic_paths.is_empty() {
+            format!(
+                "tree {} became {}",
+                mutation.expected_tree, mutation.actual_tree
+            )
+        } else {
+            diagnostic_paths.join(", ")
+        };
+        let mut error = candidate_materialization_fault(expected, Some(&actual.head), cause);
         error.details["actual_tree"] = serde_json::json!(mutation.actual_tree);
         match &mutation.path_comparison_error {
             Some(cause) => error.details["path_comparison_error"] = serde_json::json!(cause),
@@ -1545,6 +1639,10 @@ pub(super) fn preflight(
         timeout_seconds: timeout.as_secs().max(1),
         no_progress_timeout_seconds: timeout.as_secs().max(1),
     };
+    // A Cook retrying admission reuses the readiness it already proved (#20123).
+    if super::preflight_reuse::reuse(&request)? {
+        return Ok(());
+    }
     // Anything the transport returns before a receipt exists never judged
     // readiness: type it as the transport's non-execution, exactly as a gate
     // dispatch does, so Cook can tell it from a runner that is not ready.
@@ -1591,6 +1689,7 @@ pub(super) fn preflight(
             serde_json::json!({"gate_disposition":"unavailable", "stage":"readiness", "artifact_ref":receipt.artifact_ref, "diagnostic":diagnostic}),
         ));
     }
+    super::preflight_reuse::record_pass(&request);
     Ok(())
 }
 
@@ -1647,6 +1746,11 @@ fn lab_gate_path(runtime_id: &str) -> String {
     }
 }
 
+/// Whether the gate declares `name` itself, as a variable or a preserve mapping.
+fn gate_declares(environment: &AgentTaskGateEnvironmentPolicy, name: &str) -> bool {
+    environment.variables.contains_key(name) || environment.preserve.contains_key(name)
+}
+
 fn execute_with_context_and_resources(
     request: LabGateRequest,
     cwd: &Path,
@@ -1667,7 +1771,7 @@ fn execute_with_context_and_resources(
     let cwd = request.gate_cwd(root)?;
     let cwd = cwd.as_path();
     let mut environment = request.environment.clone();
-    let mut playwright_provenance = None;
+    let mut playwright_provenance = Vec::new();
     environment.lab_runner = None;
     // Runner credentials and its operator registry are not gate inputs. Lab
     // gates receive declared variables/preserve mappings even when the
@@ -1682,13 +1786,7 @@ fn execute_with_context_and_resources(
     // mode drops its PLAYWRIGHT_BROWSERS_PATH. Like PATH above, map the
     // runner's existing browser cache when the gate declares none; an explicit
     // declaration wins and an absent cache maps nothing.
-    if !environment
-        .variables
-        .contains_key("PLAYWRIGHT_BROWSERS_PATH")
-        && !environment
-            .preserve
-            .contains_key("PLAYWRIGHT_BROWSERS_PATH")
-    {
+    if !gate_declares(&environment, "PLAYWRIGHT_BROWSERS_PATH") {
         let declared_playwright_cache =
             std::env::var_os("PLAYWRIGHT_BROWSERS_PATH").map(PathBuf::from);
         let host_home = homeboy_core::paths::home_root().ok();
@@ -1701,8 +1799,25 @@ fn execute_with_context_and_resources(
             &mut report,
         );
         environment.variables.extend(values);
-        playwright_provenance = report.preserved.into_iter().next();
+        playwright_provenance.extend(report.preserved);
         // Resolved paths are variables, not preserve-source mappings.
+    }
+    // Replace mode also drops the runner's PLAYWRIGHT_HOST_PLATFORM_OVERRIDE,
+    // which selects the browser build Playwright's postinstall downloads during
+    // dependency hydration (#19953). Same rule: map the runner's value when the
+    // gate declares none; an explicit declaration wins; absent maps nothing.
+    const PLAYWRIGHT_HOST_PLATFORM: &str = "PLAYWRIGHT_HOST_PLATFORM_OVERRIDE";
+    if !gate_declares(&environment, PLAYWRIGHT_HOST_PLATFORM) {
+        if let Some(value) = std::env::var_os(PLAYWRIGHT_HOST_PLATFORM) {
+            environment.variables.insert(
+                PLAYWRIGHT_HOST_PLATFORM.to_string(),
+                value.to_string_lossy().into_owned(),
+            );
+            playwright_provenance.push((
+                PLAYWRIGHT_HOST_PLATFORM.to_string(),
+                PLAYWRIGHT_HOST_PLATFORM.to_string(),
+            ));
+        }
     }
     if let Some(resources) = resources {
         if resources.len() != environment.extension_inputs.len()
@@ -1876,9 +1991,7 @@ fn execute_with_context_and_resources(
     }
     report.environment.lab_runner = Some(request.runner_id.clone());
     report.setup = setup.clone();
-    if let Some((name, source)) = playwright_provenance {
-        report.environment.preserved.insert(name, source);
-    }
+    report.environment.preserved.extend(playwright_provenance);
     // The gate already ran: any change left after generated-path restoration
     // fails it with its evidence intact. Without an executed gate the mismatch
     // stays fatal.
@@ -2505,6 +2618,123 @@ mod tests {
         });
     }
 
+    #[test]
+    fn cook_admission_retry_reuses_a_passing_preflight_without_a_new_lab_job() {
+        // #20123: one Cook re-admitting with an unchanged requirement set must
+        // not queue another readiness job behind full gates on the Lab.
+        struct ReadyRunner {
+            previous: Arc<dyn LabGateTransport>,
+            ready_jobs: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl LabGateTransport for ReadyRunner {
+            fn gate_runner_capabilities(&self, runner_id: &str) -> Result<GateRunnerCapabilities> {
+                if runner_id != "reuse-runner" {
+                    return self.previous.gate_runner_capabilities(runner_id);
+                }
+                Ok(GateRunnerCapabilities {
+                    version: Some("0.519.6".to_string()),
+                    optional: homeboy_lab_contract::runner_optional_capabilities(),
+                })
+            }
+
+            fn execute(
+                &self,
+                cwd: &Path,
+                request: &LabGateRequest,
+                supervision: Option<&GateSupervision>,
+            ) -> Result<LabGateReceipt> {
+                if request.runner_id != "reuse-runner" {
+                    return self.previous.execute(cwd, request, supervision);
+                }
+                assert!(request.preflight_only);
+                self.ready_jobs
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                execute_with_context(request.clone(), cwd, &runner_context(&request.runner_id))
+            }
+        }
+        use std::sync::atomic::Ordering::SeqCst;
+        homeboy_core::test_support::with_isolated_home(|home| {
+            let ready_jobs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            register_lab_gate_transport(Arc::new(ReadyRunner {
+                previous: active_transport(),
+                ready_jobs: ready_jobs.clone(),
+            }));
+            let observation = homeboy_core::observation::ObservationStore::open_initialized_at(
+                home.path().join("cook-observations.db"),
+            )
+            .unwrap();
+            let run = observation
+                .start_run(
+                    homeboy_core::observation::NewRunRecordBuilder::new("agent-task").build(),
+                )
+                .unwrap();
+            let checkout = tempfile::tempdir().unwrap();
+            repository(checkout.path());
+            let source = tempfile::tempdir().unwrap();
+            fs::write(source.path().join("target"), "extension content").unwrap();
+            let mut gates = VerifyGateOptions {
+                gate_environment: AgentTaskGateEnvironmentPolicy {
+                    isolate_home: true,
+                    hydrate_dependencies: false,
+                    hydrate_rust_cache: false,
+                    lab_runner: Some("reuse-runner".into()),
+                    extension_inputs: vec![AgentTaskGateExtensionInput {
+                        id: "fixture".into(),
+                        source: source.path().display().to_string(),
+                        identity: None,
+                        sealed_manifest: None,
+                    }],
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let cook = |cook_id: &str| {
+                super::super::preflight_reuse::enter_cook_scope(
+                    cook_id,
+                    Some((observation.database_path().to_path_buf(), run.id.clone())),
+                )
+            };
+
+            {
+                let _cook = cook("cook-a");
+                gates.preflight(checkout.path()).unwrap();
+                assert_eq!(ready_jobs.load(SeqCst), 1);
+                // The admission retry: same runner and requirement set.
+                gates.preflight(checkout.path()).unwrap();
+                assert_eq!(ready_jobs.load(SeqCst), 1, "no new Lab job is submitted");
+            }
+            let artifacts = observation.list_artifacts(&run.id).unwrap();
+            assert_eq!(artifacts.len(), 1);
+            assert_eq!(
+                artifacts[0].kind,
+                super::super::preflight_reuse::PREFLIGHT_REUSE_ARTIFACT
+            );
+            let evidence = &artifacts[0].metadata_json;
+            assert_eq!(evidence["cook_id"], "cook-a");
+            assert_eq!(evidence["runner_id"], "reuse-runner");
+            assert_eq!(evidence["lab_job_submitted"], false);
+
+            // Another Cook, or a changed requirement set, preflights afresh.
+            {
+                let _cook = cook("cook-b");
+                gates.preflight(checkout.path()).unwrap();
+            }
+            assert_eq!(ready_jobs.load(SeqCst), 2);
+            gates
+                .gate_environment
+                .variables
+                .insert("GATE_FLAVOR".into(), "changed".into());
+            {
+                let _cook = cook("cook-a");
+                gates.preflight(checkout.path()).unwrap();
+            }
+            assert_eq!(ready_jobs.load(SeqCst), 3);
+            // Outside a Cook nothing is reused.
+            gates.preflight(checkout.path()).unwrap();
+            assert_eq!(ready_jobs.load(SeqCst), 4);
+        });
+    }
+
     /// A runner transport whose every job fails with `fail()` before a receipt.
     struct FailingBeforeReceipt {
         previous: Arc<dyn LabGateTransport>,
@@ -2979,10 +3209,16 @@ mod tests {
             )
             .unwrap();
             assert_eq!(fingerprint.tree, head_tree.trim());
-            assert_eq!(
-                request.materialization_root(&component).unwrap(),
-                fs::canonicalize(controller.path()).unwrap()
-            );
+            // The Lab materializes the repository root at the candidate.
+            let pinned = request.pinned_candidate_checkout(&component).unwrap();
+            request
+                .verify_materialized_candidate(pinned.root())
+                .unwrap();
+            assert!(request
+                .gate_cwd(pinned.root())
+                .unwrap()
+                .join("comp.php")
+                .is_file());
             let serialized = serde_json::to_value(&request).unwrap();
             assert_eq!(serialized["candidate_subpath"], "plugins/comp");
 
@@ -3023,10 +3259,6 @@ mod tests {
             .unwrap()
             .get("candidate_subpath")
             .is_none());
-        assert_eq!(
-            request.materialization_root(temp.path()).unwrap(),
-            temp.path()
-        );
         assert_eq!(request.gate_cwd(temp.path()).unwrap(), temp.path());
         for subpath in ["../escape", "/absolute", "plugins/../..", "missing"] {
             request.candidate_subpath = Some(subpath.to_string());
@@ -3244,6 +3476,72 @@ mod tests {
                         .get("PLAYWRIGHT_BROWSERS_PATH")
                         .map(String::as_str),
                     preserved,
+                    "{case}"
+                );
+            });
+        }
+    }
+
+    /// The runner's Playwright host platform override reaches a Lab gate that
+    /// declares none, with replayable provenance; a declaration wins (#19953).
+    #[test]
+    fn lab_gate_carries_the_runner_playwright_host_platform_override() {
+        const NAME: &str = "PLAYWRIGHT_HOST_PLATFORM_OVERRIDE";
+        // (case, runner value, declared, expected observed, expected provenance)
+        let cases = [
+            (
+                "runner",
+                Some("ubuntu24.04-x64"),
+                None,
+                "ubuntu24.04-x64",
+                Some(NAME),
+            ),
+            (
+                "declared",
+                Some("ubuntu24.04-x64"),
+                Some("ubuntu22.04-x64"),
+                "ubuntu22.04-x64",
+                None,
+            ),
+            ("absent", None, None, "unset", None),
+        ];
+        for (case, runner, declared, expected, provenance) in cases {
+            homeboy_core::test_support::with_isolated_home(|_| {
+                let _env = match runner {
+                    Some(value) => homeboy_core::test_support::EnvVarGuard::set(NAME, value),
+                    None => homeboy_core::test_support::EnvVarGuard::unset(NAME),
+                };
+                let temp = tempfile::tempdir().unwrap();
+                repository(temp.path());
+                let mut request = gate_printing_path_and_home(temp.path());
+                request.argv = vec![
+                    "sh".to_string(),
+                    "-c".to_string(),
+                    format!("printf '%s' \"${{{NAME}-unset}}\""),
+                ];
+                if let Some(declared) = declared {
+                    request
+                        .environment
+                        .variables
+                        .insert(NAME.to_string(), declared.to_string());
+                }
+
+                let receipt = execute_with_context(request, temp.path(), &lab_context()).unwrap();
+
+                assert_eq!(
+                    receipt.report.status,
+                    AgentTaskGateStatus::Succeeded,
+                    "{case}"
+                );
+                assert_eq!(receipt.report.stdout, expected, "{case}");
+                assert_eq!(
+                    receipt
+                        .report
+                        .environment
+                        .preserved
+                        .get(NAME)
+                        .map(String::as_str),
+                    provenance,
                     "{case}"
                 );
             });
@@ -3764,6 +4062,86 @@ mod tests {
         });
     }
 
+    /// #20078: a base branch that receives a release commit after the
+    /// candidate was fingerprinted does not change what the gate sees when the
+    /// workspace comes from the pinned candidate, and a workspace that is not
+    /// the candidate is refused with both commit SHAs named.
+    #[test]
+    fn materialized_workspace_is_judged_against_the_pinned_candidate() {
+        enum Workspace {
+            PinnedCheckout,
+            AdvancedBase,
+            UncommittedEdit,
+        }
+        let release = |root: &Path| {
+            fs::write(root.join("Cargo.toml"), "version = \"0.2.0\"\n").unwrap();
+            fs::write(root.join("Cargo.lock"), "lock 0.2.0\n").unwrap();
+            homeboy_test_support::git::run(root, &["add", "."]);
+            homeboy_test_support::git::run(root, &["commit", "-qm", "release: v0.2.0"]);
+        };
+        for (workspace, differing_paths, head_moves) in [
+            (Workspace::PinnedCheckout, None, false),
+            (
+                Workspace::AdvancedBase,
+                Some(vec!["Cargo.lock", "Cargo.toml"]),
+                true,
+            ),
+            (
+                Workspace::UncommittedEdit,
+                Some(vec!["candidate.txt"]),
+                false,
+            ),
+        ] {
+            homeboy_core::test_support::with_isolated_home(|_| {
+                let temp = tempfile::tempdir().unwrap();
+                let root = temp.path();
+                repository(root);
+                let request = request(root);
+                let AgentTaskPromotionCandidate::Git { fingerprint } = &request.candidate else {
+                    panic!("Git candidate");
+                };
+                let checkout;
+                let gate_root = match workspace {
+                    Workspace::PinnedCheckout => {
+                        release(root);
+                        checkout = request.pinned_candidate_checkout(root).unwrap();
+                        checkout.root().to_path_buf()
+                    }
+                    Workspace::AdvancedBase => {
+                        release(root);
+                        root.to_path_buf()
+                    }
+                    Workspace::UncommittedEdit => {
+                        fs::write(root.join("candidate.txt"), "edited\n").unwrap();
+                        root.to_path_buf()
+                    }
+                };
+                let result = request.verify_materialized_candidate(&gate_root);
+                let Some(paths) = differing_paths.clone() else {
+                    result.expect("the pinned candidate verifies");
+                    return;
+                };
+                let error = result.expect_err("a workspace that is not the candidate");
+                let workspace_head = homeboy_core::git::run_git(
+                    &gate_root,
+                    &["rev-parse", "HEAD"],
+                    "workspace head",
+                )
+                .unwrap()
+                .trim()
+                .to_string();
+                assert_eq!(workspace_head != fingerprint.head, head_moves);
+                for sha in [&fingerprint.head, &workspace_head] {
+                    assert!(error.message.contains(sha.as_str()), "{}", error.message);
+                }
+                assert_eq!(error.details["expected_head"], fingerprint.head.as_str());
+                assert_eq!(error.details["actual_head"], workspace_head.as_str());
+                assert_eq!(error.details["differing_paths"], serde_json::json!(paths));
+                assert_eq!(error.retryable, Some(true));
+            });
+        }
+    }
+
     #[test]
     fn pre_run_candidate_mismatch_refuses_execution_and_names_changed_paths() {
         homeboy_core::test_support::with_isolated_home(|_| {
@@ -3787,6 +4165,15 @@ mod tests {
             assert!(error
                 .message
                 .contains("differs from the controller candidate"));
+            // The runner never judged the candidate: a retryable
+            // materialization fault, never a validation verdict (#20079).
+            assert_eq!(
+                error.code,
+                homeboy_core::ErrorCode::RunnerLabTransportFailure
+            );
+            assert_eq!(error.retryable, Some(true));
+            assert_eq!(error.details["stage"], "candidate_materialization");
+            assert!(is_lab_gate_transport_failure(&error));
             assert!(
                 !marker.exists(),
                 "a mismatched workspace never runs the gate"

@@ -456,3 +456,30 @@ fn stored_gates_deferred_reads_as_gate_environment_unavailable() {
     );
     assert_eq!(serde_json::to_value(blocker).unwrap(), current);
 }
+
+/// #20070/#20071: when the target moved before publication, the revision line
+/// names the observed tip and whether gates re-ran on it, instead of drift alone.
+#[test]
+fn published_revision_headline_reports_base_reverification() {
+    let revision = |reverified: Option<bool>| CookPublishedRevision {
+        publication_sha: "cccccccccccccccccccccccccccccccccccccccc".into(),
+        base: "main".into(),
+        verified_base_sha: "fef1e29be4c1aaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+        verification_passed: true,
+        base_behind_by: Some(3),
+        base_tip_sha: Some("693009d07d01bbbbbbbbbbbbbbbbbbbbbbbbbbbb".into()),
+        base_reverified: reverified,
+    };
+    assert_eq!(
+        revision(Some(true)).headline(),
+        "published cccccccccccc · verified against main@fef1e29be4c1 · target now 693009d07d01, re-verified: yes"
+    );
+    assert_eq!(
+        revision(Some(false)).headline(),
+        "published cccccccccccc · verified against main@fef1e29be4c1 · target now 693009d07d01, re-verified: no"
+    );
+    assert_eq!(
+        revision(None).headline(),
+        "published cccccccccccc · verified against main@fef1e29be4c1 · base_behind_by: 3 (main tip 693009d07d01)"
+    );
+}

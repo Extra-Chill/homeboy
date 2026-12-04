@@ -48,7 +48,7 @@ pub(crate) const COOK_DELIVERY_KEY: &str = "cook_delivery";
 
 /// Evidence pointer of a blocker [`ensure_published`] records in the
 /// `cook_delivery` record itself, for steps that leave no receipt of their own.
-const RECORDED_BLOCKER_EVIDENCE: &str = "/cook_delivery/blocker";
+pub(super) const RECORDED_BLOCKER_EVIDENCE: &str = "/cook_delivery/blocker";
 
 /// One typed read of where a Cook's candidate is on its way to publication.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -343,6 +343,9 @@ pub enum CookDeliveryBlockerCode {
     FeedbackUnconsumed,
     Policy,
     Cancelled,
+    /// The task was resolved outside the Cook, so its candidate has nothing
+    /// left to deliver (#20209).
+    ResolvedExternally,
     /// The candidate's gate verdict stopped delivery.
     #[serde(untagged)]
     Gate(GateVerdict),
@@ -359,6 +362,7 @@ impl CookDeliveryBlockerCode {
             Self::FeedbackUnconsumed => "cook_feedback.unconsumed",
             Self::Policy => "policy",
             Self::Cancelled => "cancelled",
+            Self::ResolvedExternally => "resolved_externally",
         }
     }
 
@@ -428,6 +432,8 @@ pub struct CookDeliveryPublication {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pushed_sha: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<CookPublishedRevision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pr_number: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pr_url: Option<String>,
@@ -437,7 +443,60 @@ pub struct CookDeliveryPublication {
     pub delivery: Vec<homeboy_control_plane_contract::CookDeliveryItem>,
 }
 
+/// The remote commit and the pinned target recorded by its publication proof.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CookPublishedRevision {
+    pub publication_sha: String,
+    pub base: String,
+    pub verified_base_sha: String,
+    pub verification_passed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_behind_by: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_tip_sha: Option<String>,
+    /// Whether gates re-ran on the moved target before publication (#20070).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_reverified: Option<bool>,
+}
+
+impl CookPublishedRevision {
+    pub fn headline(&self) -> String {
+        use homeboy_engine_primitives::text::short_sha;
+
+        let verification = if self.verification_passed {
+            "verified against"
+        } else {
+            "not verified against"
+        };
+        let mut line = format!(
+            "published {} · {verification} {}@{}",
+            short_sha(&self.publication_sha),
+            self.base,
+            short_sha(&self.verified_base_sha),
+        );
+        if let (Some(reverified), Some(tip)) = (self.base_reverified, self.base_tip_sha.as_deref())
+        {
+            line.push_str(&format!(
+                " · target now {}, re-verified: {}",
+                short_sha(tip),
+                if reverified { "yes" } else { "no" }
+            ));
+        } else if let Some(behind) = self.base_behind_by.filter(|count| *count > 0) {
+            line.push_str(&format!(" · base_behind_by: {behind}"));
+            if let Some(tip) = self.base_tip_sha.as_deref() {
+                line.push_str(&format!(" ({} tip {})", self.base, short_sha(tip)));
+            }
+        }
+        line
+    }
+}
+
 impl CookDeliveryPublication {
+    /// The recorded remote SHA, falling back to the commit from the receipt.
+    pub(super) fn head_sha(&self) -> Option<&str> {
+        self.pushed_sha.as_deref().or(self.commit.as_deref())
+    }
+
     /// The PR number when recorded, otherwise its URL.
     pub fn pr_identity(&self) -> Option<String> {
         self.pr_number
@@ -557,6 +616,13 @@ impl CookDelivery {
             )
         } else if finalization.is_some_and(is_no_change_receipt) {
             (CookDeliveryState::NoChange, None)
+        } else if let Some(resolved) = recorded
+            .and_then(|recorded| recorded.blocker.clone())
+            .filter(|blocker| blocker.code == CookDeliveryBlockerCode::ResolvedExternally)
+        {
+            // A task resolved outside the Cook outranks its candidate's own
+            // gate verdict: there is nothing left to repair (#20209).
+            blocked(resolved)
         } else if matches!(
             promotion_status,
             Some(
@@ -657,6 +723,10 @@ impl CookDelivery {
                 CookDeliveryState::Blocked,
                 Some(Code::ReviewFormIncomplete | Code::FeedbackUnconsumed),
             ) => (recoverable, Some(CookStatus::CandidateRecoverable)),
+            (CookDeliveryState::Blocked, Some(Code::ResolvedExternally)) => (
+                Some(RunExecutionState::Succeeded),
+                Some(CookStatus::Superseded),
+            ),
             (CookDeliveryState::Blocked, Some(Code::PublishRefused)) => {
                 (None, Some(CookStatus::FinalizationFailed))
             }
@@ -695,6 +765,26 @@ impl CookDelivery {
     /// (`verification_pending`), e.g. after a dependency rebase re-armed it.
     pub fn awaits_verification(&self) -> bool {
         self.promotion() == Some(AgentTaskPromotionStatus::VerificationPending)
+    }
+
+    /// The candidate commit the recorded gates passed on (`gated_sha`): the
+    /// commit an operator may publish when the Cook did not publish it. At
+    /// least one gate succeeded and none failed; deferred gates are allowed
+    /// because landing still requires green CI on the PR head.
+    pub fn gated_candidate_sha(&self) -> Option<&str> {
+        let passed = self
+            .gates
+            .iter()
+            .any(|gate| gate.state == AgentTaskGateStatus::Succeeded);
+        let failed = self
+            .gates
+            .iter()
+            .any(|gate| gate.state == AgentTaskGateStatus::Failed);
+        if !passed || failed {
+            return None;
+        }
+        let candidate = self.candidate.as_ref()?.candidate.as_ref()?;
+        Some(candidate.candidate_sha.as_str())
     }
 
     /// A publication receipt was recorded, whatever it proves.
@@ -988,20 +1078,44 @@ fn read_publication(
         .cloned()
         .and_then(|delivery| serde_json::from_value(delivery).ok())
         .unwrap_or_default();
+    let published = receipt && (pr_number.is_some() || pr_url.is_some());
+    let proof = &finalization["publication_proof"];
+    let pushed_sha = string_at(proof, "/publication_sha")
+        .or_else(|| string_at(proof, "/binding/remote_sha"))
+        .or_else(|| string_at(proof, "/git_tracking/verified_remote_sha"));
+    let revision = (|| {
+        if !published {
+            return None;
+        }
+        let target = &proof["target"];
+        let verification_passed = finalization
+            .get("normalized_gate_results")
+            .and_then(|gates| {
+                serde_json::from_value::<Vec<homeboy_core::gate::HomeboyGateResult>>(gates.clone())
+                    .ok()
+            })
+            .is_some_and(|gates| {
+                crate::agent_task_finalization::validate_finalization_gates(&gates).is_ok()
+            });
+        Some(CookPublishedRevision {
+            publication_sha: pushed_sha.clone()?,
+            base: string_at(target, "/base")?,
+            verified_base_sha: string_at(target, "/verified_base_sha")?,
+            verification_passed,
+            base_behind_by: target["publication_base_behind_by"].as_u64(),
+            base_tip_sha: string_at(target, "/publication_base_sha"),
+            base_reverified: target["publication_base_reverified"].as_bool(),
+        })
+    })();
     CookDeliveryPublication {
-        published: receipt && (pr_number.is_some() || pr_url.is_some()),
+        published,
         draft,
         delivery,
-        commit: string_at(finalization, "/publication_proof/binding/candidate_sha")
-            .or_else(|| string_at(finalization, "/publication_proof/git_identity/commit_sha")),
-        pushed_sha: string_at(finalization, "/publication_proof/binding/remote_sha")
-            .or_else(|| {
-                string_at(
-                    finalization,
-                    "/publication_proof/git_tracking/verified_remote_sha",
-                )
-            })
+        commit: string_at(proof, "/binding/candidate_sha")
+            .or_else(|| string_at(proof, "/git_identity/commit_sha")),
+        pushed_sha: pushed_sha
             .or_else(|| lease_receipt.and_then(|receipt| string_at(receipt, "/remote_sha"))),
+        revision,
         pr_number,
         pr_url,
         status,

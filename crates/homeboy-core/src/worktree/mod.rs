@@ -49,10 +49,10 @@ pub use types::{
     WorktreeQueueCreateRequest, WorktreeQueueCreateRow, WorktreeQueueCreateStatus,
     WorktreeQueueLockHolder, WorktreeReclaimCandidate, WorktreeReclaimCounts,
     WorktreeReclaimOptions, WorktreeReclaimOutput, WorktreeReclaimRemoved, WorktreeReclaimSkipped,
-    WorktreeReconciliationAction, WorktreeReconciliationAuthority, WorktreeReconciliationResult,
-    WorktreeRemoveOptions, WorktreeRemoveOutput, WorktreeSafetyReport, WorktreeStaleLeaseRelease,
-    WorktreeStatusOutput, TERMINAL_WORKSPACE_AUTHORITY_CAPABILITY,
-    TERMINAL_WORKSPACE_AUTHORITY_SCHEMA,
+    WorktreeReclaimedClaimant, WorktreeReconciliationAction, WorktreeReconciliationAuthority,
+    WorktreeReconciliationResult, WorktreeRemoveOptions, WorktreeRemoveOutput,
+    WorktreeSafetyReport, WorktreeStaleLeaseRelease, WorktreeStatusOutput,
+    TERMINAL_WORKSPACE_AUTHORITY_CAPABILITY, TERMINAL_WORKSPACE_AUTHORITY_SCHEMA,
 };
 pub use unrecorded::{remove_linked_checkout, UNRECORDED_WORKTREE_LIVENESS};
 
@@ -1049,8 +1049,10 @@ pub(crate) fn read_record_for_test(id: &str) -> TaskWorktreeRecord {
     read_record(&metadata_dir().expect("task worktree store"), id).expect("read record")
 }
 
-#[cfg(test)]
-pub(crate) fn record_removed_for_test(id: &str, worktree_path: &Path) {
+/// Register a retired (removed) task-worktree record against the current test home.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn record_removed_for_test(id: &str, worktree_path: &Path) {
     record_for_test(id, worktree_path, TaskWorktreeState::Removed, None);
 }
 

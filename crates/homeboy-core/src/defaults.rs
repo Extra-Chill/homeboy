@@ -4,23 +4,12 @@ use std::collections::HashMap;
 
 mod builtins;
 mod io;
-mod policy;
 
 pub use io::{
     config_exists, config_exists_in_root, config_file_value, config_file_value_in_root,
     config_path, config_path_in_root, load_config, load_config_and_file_value_for_read,
     load_config_for_read, load_config_uncached_in_root, reset_config, reset_config_in_root,
     save_config, save_config_in_root,
-};
-pub use policy::resolve_release_gate_local_hot_policy_from;
-pub use policy::{
-    agent_task_local_execution_denied_error, resolve_agent_task_local_execution_policy,
-    AgentTaskLocalExecutionPolicy, AGENT_TASK_LOCAL_EXECUTION_POINTER,
-};
-pub use policy::{
-    resolve_release_gate_local_hot_policy, BenchConfig, BenchLocalExecutionPolicy,
-    LabLocalExecutionPolicy, ReleaseGateConfig, ReleaseGateLocalHotPolicy,
-    RELEASE_GATE_LOCAL_HOT_ENV,
 };
 
 #[cfg(any(test, feature = "test-support"))]
@@ -40,8 +29,10 @@ pub struct HomeboyConfig {
     #[serde(default)]
     pub defaults: Defaults,
 
+    /// Host placement policy, `/placement/local`. A host policy file
+    /// overrides it; read it through [`crate::placement_policy::resolve`].
     #[serde(default)]
-    pub bench: BenchConfig,
+    pub placement: crate::placement_policy::PlacementConfig,
 
     #[serde(default)]
     pub lab: LabConfig,
@@ -83,15 +74,6 @@ pub struct HomeboyConfig {
     /// Extension and executor settings addressed through `/settings/...`.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub settings: HashMap<String, Value>,
-
-    /// Release-gate routing safety policy.
-    ///
-    /// Controls whether release-gate hot commands (lint/test/audit) may be
-    /// bypassed to local execution through explicit placement or a
-    /// stale-runner local fallback when a default Lab runner is configured.
-    /// See issues #4603 / #4605.
-    #[serde(default)]
-    pub release_gate: ReleaseGateConfig,
 
     /// Bounded retention policy shared by terminal run evidence and runtime
     /// resources. Individual commands may request a narrower scope.
@@ -169,7 +151,7 @@ impl Default for HomeboyConfig {
     fn default() -> Self {
         Self {
             defaults: Defaults::default(),
-            bench: BenchConfig::default(),
+            placement: Default::default(),
             lab: LabConfig::default(),
             agent_task: AgentTaskConfig::default(),
             notifications: NotificationConfig::default(),
@@ -178,7 +160,6 @@ impl Default for HomeboyConfig {
             github_app: None,
             git_hosts: HashMap::new(),
             settings: HashMap::new(),
-            release_gate: ReleaseGateConfig::default(),
             retention: RetentionConfig::default(),
             cargo_target_root: None,
             artifact_root: None,
@@ -479,8 +460,6 @@ pub struct AutomationConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct LabConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub local_execution: Option<LabLocalExecutionPolicy>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preferred_runner: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runner_workspace_ttl: Option<String>,
@@ -561,17 +540,6 @@ pub struct AgentTaskConfig {
     /// …). With no template declared, nothing is appended.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub prompt_templates: HashMap<String, String>,
-    /// Whether agent tasks may execute locally on this controller, settable via
-    /// `homeboy config set /agent_task/local_execution denied`.
-    ///
-    /// `denied` rejects any agent-task submission whose placement selects local
-    /// execution (`--placement local`, or `lab-or-local` / `auto` falling back)
-    /// before admission. Defaults to `allowed`.
-    #[serde(
-        default,
-        skip_serializing_if = "AgentTaskLocalExecutionPolicy::is_allowed"
-    )]
-    pub local_execution: AgentTaskLocalExecutionPolicy,
 }
 
 /// Fallback ceiling on concurrent child cooks in a batch fanout when neither
@@ -810,75 +778,5 @@ mod tests {
             let loaded = load_config();
             assert!(!loaded.settings.contains_key("cache_marker"));
         });
-    }
-
-    #[test]
-    fn agent_task_local_execution_defaults_to_allowed_and_round_trips_denied() {
-        let parsed: HomeboyConfig = serde_json::from_str(r#"{"agent_task":{}}"#).unwrap();
-        assert_eq!(
-            parsed.agent_task.local_execution,
-            AgentTaskLocalExecutionPolicy::Allowed
-        );
-        // The default is not serialized, so existing config files are unchanged.
-        let value = serde_json::to_value(&parsed.agent_task).unwrap();
-        assert!(value.get("local_execution").is_none());
-
-        let denied: HomeboyConfig =
-            serde_json::from_str(r#"{"agent_task":{"local_execution":"denied"}}"#).unwrap();
-        assert!(denied.agent_task.local_execution.is_denied());
-        let value = serde_json::to_value(&denied.agent_task).unwrap();
-        assert_eq!(value["local_execution"], "denied");
-    }
-
-    #[test]
-    fn agent_task_local_execution_denied_error_names_policy_and_reason() {
-        let error = agent_task_local_execution_denied_error(Some("runner `lab` is disconnected"));
-        let rendered = format!("{error:?}");
-        assert!(rendered.contains(AGENT_TASK_LOCAL_EXECUTION_POINTER));
-        assert!(rendered.contains("runner `lab` is disconnected"));
-        assert!(rendered.contains("--placement lab"));
-        assert!(rendered.contains("homeboy runner status"));
-    }
-
-    #[test]
-    fn release_gate_local_hot_fails_closed_by_default_and_env_overrides_config() {
-        struct EnvGuard {
-            previous: Option<String>,
-        }
-        impl EnvGuard {
-            fn set(value: &str) -> Self {
-                let previous = std::env::var(RELEASE_GATE_LOCAL_HOT_ENV).ok();
-                std::env::set_var(RELEASE_GATE_LOCAL_HOT_ENV, value);
-                Self { previous }
-            }
-        }
-        impl Drop for EnvGuard {
-            fn drop(&mut self) {
-                match &self.previous {
-                    Some(value) => std::env::set_var(RELEASE_GATE_LOCAL_HOT_ENV, value),
-                    None => std::env::remove_var(RELEASE_GATE_LOCAL_HOT_ENV),
-                }
-            }
-        }
-
-        let default_config: HomeboyConfig = serde_json::from_str("{}").unwrap();
-        let allowed_config: HomeboyConfig =
-            serde_json::from_str(r#"{"release_gate":{"local_hot":"allowed"}}"#).unwrap();
-        assert_eq!(
-            default_config.release_gate.local_hot,
-            ReleaseGateLocalHotPolicy::FailClosed
-        );
-
-        let _env = EnvGuard::set("allowed");
-        assert_eq!(
-            resolve_release_gate_local_hot_policy_from(&default_config),
-            ReleaseGateLocalHotPolicy::Allowed
-        );
-
-        let _env = EnvGuard::set("fail-closed");
-        assert_eq!(
-            resolve_release_gate_local_hot_policy_from(&allowed_config),
-            ReleaseGateLocalHotPolicy::FailClosed
-        );
     }
 }

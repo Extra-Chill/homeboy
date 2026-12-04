@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+pub mod gate_weight;
+
 /// Configured slot capacity, defaulting to one slot per logical CPU.
 /// Load is diagnostic only: jobs already occupy slots, and host overload is
 /// handled separately by the runner's PSI pressure verdict.
@@ -105,17 +107,41 @@ pub fn gate_admission_reason(
     }
 }
 
+/// Readiness jobs ([`crate::runner_pressure::READINESS_ADMISSION_CLASS`]) a
+/// runner holds at once. They never run the gate command, so they bypass full
+/// gate slots, runner job capacity, CPU weight and bulk CPU/IO pressure; this
+/// small bound keeps the lane itself from overloading the host (#20123).
+pub const READINESS_LANE_SLOTS: usize = 2;
+
+/// A readiness job waits for one of the [`READINESS_LANE_SLOTS`].
+pub const READINESS_SLOT_REASON: &str = "readiness_slot";
+
+/// Why a readiness job must wait, or `None` to admit it. `active` is the
+/// number of other readiness jobs holding a child. Only the memory guard and
+/// the lane bound hold it; full gate capacity and CPU pressure never do.
+pub fn readiness_admission_reason(
+    pressure: &crate::runner_pressure::RunnerPressure,
+    thresholds: &crate::runner_pressure::PressureThresholds,
+    active: usize,
+) -> Option<String> {
+    pressure
+        .convergence_admission_reason(thresholds)
+        .or_else(|| (active >= READINESS_LANE_SLOTS).then(|| READINESS_SLOT_REASON.to_string()))
+}
+
 /// Environment a Lab gate job declares its CPU demand in, as a count of
-/// logical CPUs. The controller sets it on every Lab gate submission; direct
-/// runner jobs without it reserve no CPU weight (they hold only a child slot).
+/// logical CPUs. The controller sets it on every Lab gate submission from the
+/// gate's [`gate_weight::GateWeight`]; direct runner jobs without it reserve no
+/// CPU weight (they hold only a child slot). An operator may also set it in
+/// the controller's environment as the default for gates never measured.
 pub const LAB_GATE_CPU_WEIGHT_ENV: &str = "HOMEBOY_LAB_GATE_CPU_WEIGHT";
 
-/// CPUs a Lab gate reserves when nothing declares its demand: a conservative
-/// multi-core test suite, so a 32-CPU runner runs four undeclared gates at once.
+/// CPUs a gate reserves when it was never measured and nothing declares its
+/// demand: a conservative multi-core test suite.
 pub const DEFAULT_GATE_CPU_WEIGHT: usize = 8;
 
-/// The CPU demand a controller declares for the Lab gates it submits: the
-/// operator's [`LAB_GATE_CPU_WEIGHT_ENV`], else [`DEFAULT_GATE_CPU_WEIGHT`].
+/// The weight of a gate with no measurement or declaration: the operator's
+/// [`LAB_GATE_CPU_WEIGHT_ENV`], else [`DEFAULT_GATE_CPU_WEIGHT`].
 pub fn declared_gate_cpu_weight() -> usize {
     parse_gate_cpu_weight(std::env::var(LAB_GATE_CPU_WEIGHT_ENV).ok().as_deref())
         .unwrap_or(DEFAULT_GATE_CPU_WEIGHT)
@@ -193,12 +219,21 @@ pub fn weighted_gate_admission_reason(
         Some(GATE_CPU_WEIGHT_REASON)
     } else if host
         .load_average_1m
-        .is_some_and(|load| load > host.cpus as f64)
+        .is_some_and(|load| load_exceeds_cpus(load, host.cpus))
     {
         Some(GATE_LOAD_REASON)
     } else {
         None
     }
+}
+
+/// Load per logical CPU above which a Lab holds new gate work.
+pub const LOAD_PER_CPU_LIMIT: f64 = 1.0;
+
+/// Whether a measured one-minute `load` exceeds [`LOAD_PER_CPU_LIMIT`] on a
+/// `cpus`-CPU host: the load gate admission and admission waits both read.
+pub fn load_exceeds_cpus(load: f64, cpus: usize) -> bool {
+    load > cpus as f64 * LOAD_PER_CPU_LIMIT
 }
 
 /// A gate waits behind an earlier queued gate (FIFO).
@@ -212,7 +247,10 @@ pub const GATE_LOAD_REASON: &str = "gate_load";
 pub fn is_weighted_gate_reason(reason: &str) -> bool {
     matches!(
         reason,
-        GATE_QUEUE_REASON | GATE_CPU_WEIGHT_REASON | GATE_LOAD_REASON
+        GATE_QUEUE_REASON
+            | GATE_CPU_WEIGHT_REASON
+            | GATE_LOAD_REASON
+            | gate_weight::GATE_LIGHT_LANE_REASON
     )
 }
 
@@ -846,6 +884,7 @@ pub fn heartbeat_remote_waiter(beat: &RemoteWaiterHeartbeat) -> serde_json::Valu
         "active_slots": active,
         "effective_budget": budget,
         "owner_slot_cap": cap,
+        "cpus": observation.cpus,
         "load_average_1m": observation.load_average_1m,
         "holders": holders_json(&holders, homeboy_engine_primitives::clock::now_ms()),
         "ttl_seconds": REMOTE_WAITER_TTL.as_secs(),

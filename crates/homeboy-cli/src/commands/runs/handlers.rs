@@ -29,8 +29,9 @@ use super::types::{
     actionable_for_run_detail, actionable_for_run_list, RunDetail, RunsArtifactArgs,
     RunsArtifactCommand, RunsArtifactCommandHint, RunsArtifactGetArgs, RunsArtifactGetHandleArgs,
     RunsArtifactGetOutput, RunsArtifactPage, RunsArtifactPathGuide, RunsArtifactPreviewHandleArgs,
-    RunsArtifactPullEntry, RunsArtifactPullSummary, RunsArtifactsArgs, RunsArtifactsOutput,
-    RunsCancelOutput, RunsEnvKeyOutput, RunsEnvOutput, RunsEnvSourceLayerOutput, RunsEnvSummary,
+    RunsArtifactPullEntry, RunsArtifactPullSummary, RunsArtifactRegisterArgs,
+    RunsArtifactRegisterOutput, RunsArtifactsArgs, RunsArtifactsOutput, RunsCancelOutput,
+    RunsEnvKeyOutput, RunsEnvOutput, RunsEnvSourceLayerOutput, RunsEnvSummary,
     RunsFieldSelectionOutput, RunsListArgs, RunsListOutput, RunsOutput, RunsSelectedField,
     RunsShowOutput, RunsStaleRunSummary,
 };
@@ -1233,9 +1234,28 @@ fn env_source_layer_output(value: &Value) -> Option<RunsEnvSourceLayerOutput> {
     })
 }
 
+/// `runs artifact register`: retain local command-step evidence on the
+/// enclosing rig run through the manifest that run exported to the step.
+pub(crate) fn artifact_register(args: &RunsArtifactRegisterArgs) -> CmdResult<RunsOutput> {
+    Ok((
+        RunsOutput::ArtifactRegister(RunsArtifactRegisterOutput {
+            command: "runs.artifact.register",
+            registration: homeboy::rig::register_current_run_artifact_with_schema(
+                &args.kind,
+                &args.path,
+                args.schema.as_deref(),
+            )?,
+        }),
+        0,
+    ))
+}
+
 pub fn artifact_command(store: &ObservationStore, args: RunsArtifactArgs) -> CmdResult<RunsOutput> {
     match args.command {
         RunsArtifactCommand::Attach(args) => remote_artifact::attach(store, args),
+        RunsArtifactCommand::Register(_) => Err(Error::internal_unexpected(
+            "artifact register is dispatched before opening the observation store",
+        )),
         RunsArtifactCommand::Get(args) => artifact_get(store, args),
         RunsArtifactCommand::Show(_) => Err(Error::internal_unexpected(
             "artifact show requires raw output",

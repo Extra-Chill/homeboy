@@ -112,6 +112,25 @@ fn inherited_red_is_visible_in_completion_and_report_summary() {
 }
 
 #[test]
+fn task_resolved_outside_homeboy_completes_without_an_alert() {
+    homeboy_core::test_support::with_isolated_home(|_| {
+        let mut report = report("superseded", None);
+        report.stop_reason = Some(
+            "task resolved outside Homeboy: https://github.com/o/r/issues/1 is closed as completed, merged, or closed without merging"
+                .to_string(),
+        );
+        let payload = terminal_payload(&report, Some("homeboy"), 0);
+        assert_eq!(payload.kind, NotifyEventKind::Completed);
+        assert!(payload.title.as_deref().unwrap().contains("superseded"));
+        assert!(payload
+            .facts
+            .iter()
+            .any(|fact| fact.label == "Resolved externally"
+                && fact.value.contains("issues/1 is closed")));
+    });
+}
+
+#[test]
 fn terminal_outcomes_lead_with_work_and_offer_only_useful_actions() {
     homeboy_core::test_support::with_isolated_home(|_| {
         for (status, code, title, facts, actions) in [
@@ -430,6 +449,9 @@ fn started_payload_answers_what_did_i_just_start() {
     );
     assert!(body.contains("3"), "{body}");
     assert!(payload.actions.is_empty());
+
+    let untitled = started_payload("cook-abc", "run-1", "", None, "main", 3, "claude");
+    assert_eq!(untitled.title.as_deref(), Some("cook-abc — started"));
 }
 
 #[test]
@@ -942,6 +964,75 @@ fn silent_exit_zero_transport_is_recorded_as_unconfirmed_not_delivered() {
         assert_eq!(outcome["error_class"], "transport_unconfirmed");
         assert!(outcome["transport_result"].is_null());
         assert_eq!(homeboy_core::notify_outbox::pending_entries().len(), 1);
+    });
+}
+
+/// #20292: a transport that exits 0 with `status: skipped` declined the event
+/// on purpose. The start records `skipped: <reason>` on the Cook summary with
+/// no retry or dead letter, and a skipped terminal never counts as announced.
+#[test]
+fn intentionally_skipped_notification_is_final_and_never_hides_a_terminal() {
+    homeboy_core::test_support::with_isolated_home(|_| {
+        install_transport(
+            "extension",
+            vec!["sh", "-c", "printf '%s\\n' '{\"schema\":\"homeboy/discord-notification-result/v1\",\"status\":\"skipped\",\"delivery\":{\"mode\":\"skipped\",\"reason\":\"progress_only_without_post_destination\"},\"attempts\":0}'"],
+        );
+        let store = test_lifecycle_store();
+        let cook_id = "cook-skip";
+        let run_id = "cook-skip-attempt-1-aaaa";
+        seed_run_with_route(run_id, "thread-42");
+        store
+            .mutate_record(run_id, |record| {
+                record.metadata["cook_id"] = serde_json::json!(cook_id);
+                true
+            })
+            .unwrap();
+        let line = || {
+            crate::agent_task_service::cook_summary_in_store(
+                &store,
+                &store.read_record(run_id).unwrap(),
+            )
+            .notification
+        };
+        let no_retry = || {
+            assert!(homeboy_core::notify_outbox::pending_entries().is_empty());
+            assert!(homeboy_core::notify_outbox::dead_letter_entries().is_empty());
+        };
+
+        cook_started(&store, cook_id, run_id, "task", None, "main", 3, "claude");
+        let started = latest_delivery(cook_id);
+        assert_eq!(started["status"], "skipped");
+        assert_eq!(
+            started["skip_reason"],
+            "progress_only_without_post_destination"
+        );
+        assert!(started["error_class"].is_null());
+        assert_eq!(
+            started["transport_result"]["reason"],
+            "progress_only_without_post_destination"
+        );
+        assert_eq!(
+            line().as_deref(),
+            Some("skipped: progress_only_without_post_destination")
+        );
+        no_retry();
+
+        let mut terminal = report("durable_failure", None);
+        terminal.cook_id = cook_id.to_string();
+        terminal.latest_run_id = Some(run_id.to_string());
+        cook_terminal_in_store(&store, &terminal, None, 1);
+        let outcome = latest_delivery(cook_id);
+        assert_eq!(outcome["event_id"], "terminal");
+        assert_eq!(outcome["status"], "skipped");
+        no_retry();
+        assert!(!cook_terminal_announced(cook_id));
+        assert!(
+            crate::agent_task_lifecycle::claim_cook_terminal_notification_in_store(
+                &store, cook_id, "test"
+            )
+            .unwrap(),
+            "a skipped terminal leaves the outcome eligible for a later observer"
+        );
     });
 }
 
@@ -1478,36 +1569,10 @@ fn cook_notification_payload_fixtures() {
     });
 }
 
-/// #17610: a publication on a base the remote has since moved past names the
-/// drift and both SHAs; an unchanged or unmeasured base adds nothing.
+/// A published Cook announces `Completed` with the PR link and the remote
+/// commit, even when the verified target is still current.
 #[test]
-fn base_drift_fact_names_how_far_the_gated_base_is_behind() {
-    let finalization = |behind_by: serde_json::Value| {
-        serde_json::json!({
-            "publication_intent": {"target": {
-                "base": "main",
-                "verified_base_sha": "c8517ce14aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                "publication_base_sha": "1616ef534bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-                "publication_base_behind_by": behind_by,
-            }}
-        })
-    };
-
-    assert_eq!(
-        base_drift_fact(&finalization(serde_json::json!(19))).as_deref(),
-        Some("base_behind_by: 19 (gated c8517ce14aaa, main tip 1616ef534bbb)")
-    );
-    assert_eq!(base_drift_fact(&finalization(serde_json::json!(0))), None);
-    assert_eq!(
-        base_drift_fact(&finalization(serde_json::Value::Null)),
-        None
-    );
-}
-
-/// #19370: a Cook that published its PR announces `Completed` with the PR
-/// link, and base drift stays a fact on the completed notification.
-#[test]
-fn published_cook_announces_completed_and_keeps_the_base_drift_fact() {
+fn published_cook_announces_completed_with_the_publication_revision() {
     homeboy_core::test_support::with_isolated_home(|_| {
         for behind_by in [0_u64, 5] {
             let finalization = json!({
@@ -1518,12 +1583,16 @@ fn published_cook_announces_completed_and_keeps_the_base_drift_fact() {
                     {"name": "lint", "status": "passed"},
                     {"name": "test", "status": "passed"}
                 ],
-                "publication_intent": {"target": {
-                    "base": "main",
-                    "verified_base_sha": "fef1e29be4c1aaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                    "publication_base_sha": "693009d07d01bbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-                    "publication_base_behind_by": behind_by,
-                }},
+                "normalized_gate_results": [{"id": "test", "name": "test", "kind": "command", "status": "passed"}],
+                "publication_proof": {
+                    "publication_sha": "cccccccccccccccccccccccccccccccccccccccc",
+                    "target": {
+                        "base": "main",
+                        "verified_base_sha": "fef1e29be4c1aaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                        "publication_base_sha": "693009d07d01bbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                        "publication_base_behind_by": behind_by,
+                    }
+                },
             });
             let run_id = format!("run-published-{behind_by}");
             let plan = crate::agent_task_scheduler::AgentTaskPlan::new("notify-plan", Vec::new());
@@ -1554,15 +1623,16 @@ fn published_cook_announces_completed_and_keeps_the_base_drift_fact() {
                 .links
                 .iter()
                 .any(|link| link.url.ends_with("/pull/1862")));
-            let base = payload.facts.iter().find(|fact| fact.label == "Base");
-            if behind_by > 0 {
-                assert_eq!(
-                    base.map(|fact| fact.value.as_str()),
-                    Some("base_behind_by: 5 (gated fef1e29be4c1, main tip 693009d07d01)")
-                );
+            let publication = payload
+                .facts
+                .iter()
+                .find(|fact| fact.label == "Publication");
+            let expected = if behind_by > 0 {
+                "published cccccccccccc · verified against main@fef1e29be4c1 · base_behind_by: 5 (main tip 693009d07d01)"
             } else {
-                assert!(base.is_none());
-            }
+                "published cccccccccccc · verified against main@fef1e29be4c1"
+            };
+            assert_eq!(publication.map(|fact| fact.value.as_str()), Some(expected));
         }
     });
 }

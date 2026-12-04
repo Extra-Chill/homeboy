@@ -105,6 +105,8 @@ pub enum ErrorCode {
     ValidationInvalidArgument,
     ValidationInvalidJson,
     ValidationMultipleErrors,
+    PrAlreadyMerged,
+    PrClosed,
 
     /// The invoked command path was removed from the CLI on purpose.
     CommandRemoved,
@@ -137,11 +139,17 @@ pub enum ErrorCode {
     /// A Lab runner is configured, but none is ready for a Lab-preferring
     /// `--placement auto` workload. Auto never substitutes the controller.
     RunnerLabUnavailable,
+    /// The host placement policy (`/placement/local: denied`) forbids local
+    /// workload execution, and no Lab runner can take the work.
+    PlacementLocalDeniedByHost,
     /// Controller and runner run different Homeboy builds.
     RunnerVersionSkew,
     /// The serving local daemon runs a different build than the submitter and
     /// cannot read a request shape the submitter's build produces.
     DaemonStaleCapability,
+    /// No local daemon is running to serve the request; the details carry the
+    /// recorded termination state and the repair command.
+    DaemonUnavailable,
     RunnerMachineAlreadyRegistered,
     RuntimePromotionContended,
     RuntimePromotionWaitTimeout,
@@ -213,6 +221,8 @@ impl ErrorCode {
             ErrorCode::ValidationInvalidArgument => "validation.invalid_argument",
             ErrorCode::ValidationInvalidJson => "validation.invalid_json",
             ErrorCode::ValidationMultipleErrors => "validation.multiple_errors",
+            ErrorCode::PrAlreadyMerged => "pr_already_merged",
+            ErrorCode::PrClosed => "pr_closed",
             ErrorCode::CommandRemoved => "command.removed",
 
             ErrorCode::ProjectNotFound => "project.not_found",
@@ -241,8 +251,10 @@ impl ErrorCode {
             ErrorCode::RunnerJobLost => "runner.job_lost",
             ErrorCode::RunnerJobCancelled => "runner.job_cancelled",
             ErrorCode::RunnerLabUnavailable => "runner.lab_unavailable",
+            ErrorCode::PlacementLocalDeniedByHost => "placement.local_denied_by_host",
             ErrorCode::RunnerVersionSkew => "runner.version_skew",
             ErrorCode::DaemonStaleCapability => "daemon.stale_capability",
+            ErrorCode::DaemonUnavailable => "daemon.unavailable",
             ErrorCode::RunnerMachineAlreadyRegistered => "runner.machine_already_registered",
             ErrorCode::RuntimePromotionContended => "runtime_promotion.contended",
             ErrorCode::RuntimePromotionWaitTimeout => "runtime_promotion.wait_timeout",
@@ -292,6 +304,8 @@ impl ErrorCode {
             "validation.invalid_argument" => Self::ValidationInvalidArgument,
             "validation.invalid_json" => Self::ValidationInvalidJson,
             "validation.multiple_errors" => Self::ValidationMultipleErrors,
+            "pr_already_merged" => Self::PrAlreadyMerged,
+            "pr_closed" => Self::PrClosed,
             "command.removed" => Self::CommandRemoved,
             "project.not_found" => Self::ProjectNotFound,
             "project.no_active" => Self::ProjectNoActive,
@@ -319,8 +333,10 @@ impl ErrorCode {
             "runner.job_lost" => Self::RunnerJobLost,
             "runner.job_cancelled" => Self::RunnerJobCancelled,
             "runner.lab_unavailable" => Self::RunnerLabUnavailable,
+            "placement.local_denied_by_host" => Self::PlacementLocalDeniedByHost,
             "runner.version_skew" => Self::RunnerVersionSkew,
             "daemon.stale_capability" => Self::DaemonStaleCapability,
+            "daemon.unavailable" => Self::DaemonUnavailable,
             "runner.machine_already_registered" => Self::RunnerMachineAlreadyRegistered,
             "runtime_promotion.contended" => Self::RuntimePromotionContended,
             "runtime_promotion.wait_timeout" => Self::RuntimePromotionWaitTimeout,
@@ -1449,7 +1465,7 @@ impl Error {
                 .to_string(),
         )
         .with_hint(format!(
-            "If the holder (pid {}) is dead or wedged and will never finish, reclaim the lock with `homeboy rig release-lock {} --force`; without `--force` the lock is only released when its holder is provably gone or past its TTL.",
+            "If the holder (pid {}) is dead or wedged and will never finish, reclaim the lock with `homeboy runs resources --release-lock {} --force`; without `--force` the lock is only released when its holder is provably gone or past its TTL.",
             info.held_by_pid, held_rig_id
         ));
         if let Some(run_id) = held_by_run_id {

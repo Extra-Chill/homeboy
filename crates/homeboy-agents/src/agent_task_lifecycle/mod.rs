@@ -30,6 +30,7 @@ use lifecycle_store as store;
 
 mod acceptance_verifier;
 mod action_eligibility;
+mod admission_wait_owner;
 pub mod agent_task_handoff_event;
 pub mod agent_task_lifecycle_event;
 mod aggregate_transition;
@@ -37,6 +38,7 @@ pub(crate) mod artifact_materialization;
 mod cancellation;
 mod control_plane_identities;
 mod conversion;
+mod cook_base_gate;
 mod cook_baselines;
 mod cook_continuation;
 mod cook_delivery_writer;
@@ -80,6 +82,7 @@ pub use acceptance_verifier::{
     AgentTaskAcceptanceVerifier, AgentTaskAcceptanceVerifierProvenance,
 };
 pub use action_eligibility::*;
+pub use admission_wait_owner::*;
 pub(crate) use aggregate_transition::*;
 pub use cancellation::*;
 pub use control_plane_identities::{
@@ -87,12 +90,13 @@ pub use control_plane_identities::{
     canonical_fanout_mission, canonical_mission, split_transport_retry_suffix,
     CanonicalControlPlaneIdentities,
 };
+pub use cook_base_gate::*;
 pub use cook_continuation::*;
 pub use cook_effects::*;
 pub use cook_liveness::*;
 pub use cook_run_state::{
-    legal_actions, live_gate_owner, CookRunEvent, CookRunPhase, CookRunState, CookRunStatus,
-    LiveGateOwner, LIVE_GATE_HEARTBEAT_WINDOW_SECONDS,
+    legal_actions, live_gate_owner, CookDeclaration, CookRunEvent, CookRunPhase, CookRunState,
+    CookRunStatus, LiveGateOwner, UnsettledSuccess, LIVE_GATE_HEARTBEAT_WINDOW_SECONDS,
 };
 pub use detached_handoff::*;
 pub(crate) use durable_progress::{

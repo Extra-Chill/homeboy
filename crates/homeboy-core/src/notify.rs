@@ -424,6 +424,29 @@ impl NotifyOutcome {
     /// envelope, prose only, or an envelope whose status is not the expected
     /// confirmation. A silent success is not a delivery.
     pub fn unconfirmed(&self) -> bool {
+        self.exited_zero_undelivered() && !self.skipped()
+    }
+
+    /// The transport exited 0 and reported `status: skipped`: it deliberately
+    /// declined this event (for example progress on a host with no post
+    /// destination). A skip is final and successful non-delivery — never
+    /// retried, never dead-lettered, and never a confirmed delivery.
+    pub fn skipped(&self) -> bool {
+        self.exited_zero_undelivered()
+            && self
+                .result
+                .as_ref()
+                .is_some_and(|result| result["status"] == SKIPPED_STATUS)
+    }
+
+    /// The transport's `delivery.reason` for a skipped event.
+    pub fn skip_reason(&self) -> Option<&str> {
+        self.skipped()
+            .then(|| self.result.as_ref()?["delivery"]["reason"].as_str())
+            .flatten()
+    }
+
+    fn exited_zero_undelivered(&self) -> bool {
         !self.delivered
             && matches!(
                 self.delivery,
@@ -439,6 +462,8 @@ impl NotifyOutcome {
 const DELIVERED_STATUS: &str = "delivered";
 /// The result `status` a transport prints to confirm a dry run would deliver.
 const DRY_RUN_STATUS: &str = "dry_run";
+/// The result `status` a transport prints when it intentionally skips an event.
+const SKIPPED_STATUS: &str = "skipped";
 
 /// Find the unique installed declaration, shared by admission and delivery.
 pub(crate) fn declared_transport<'a>(
@@ -622,7 +647,7 @@ fn run_transport_within(
             let not_configured = !delivered
                 && terminal_rejection_result(result.as_ref())
                     .is_some_and(|rejection| rejection.reason_code == "not_configured");
-            NotifyOutcome {
+            let mut outcome = NotifyOutcome {
                 delivered,
                 event_kind: event.kind,
                 delivery: if not_configured {
@@ -636,15 +661,18 @@ fn run_transport_within(
                         payload_env: payload_env_names,
                     }
                 },
-                error: (!delivered).then(|| {
-                    if output.status.success() {
-                        unconfirmed_message(confirmation, result.as_ref(), &output)
-                    } else {
-                        transport_failure_message(&output)
-                    }
-                }),
+                error: None,
                 result,
+            };
+            // An intentional skip is a final answer, not a failure to explain.
+            if !outcome.delivered && !outcome.skipped() {
+                outcome.error = Some(if output.status.success() {
+                    unconfirmed_message(confirmation, outcome.result.as_ref(), &output)
+                } else {
+                    transport_failure_message(&output)
+                });
             }
+            outcome
         }
         Err(err) => NotifyOutcome {
             delivered: false,

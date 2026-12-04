@@ -2,6 +2,25 @@
 
 All notable changes to Homeboy Action will be documented in this file.
 
+## [2.29.2] - 2026-12-05
+
+### Changed
+- skip changed-scope resolution for operations-only invocations
+
+## [2.29.1] - 2026-12-04
+
+### Changed
+- serve bench controls as workload settings and drop dead HOMEBOY_BENCH_* inputs
+
+## [2.29.0] - 2026-12-04
+
+### Added
+- skip extension setup for operations-only invocations
+
+### Fixed
+- route breaking and non-breaking deps-refresh edges independently
+- release CLI-absorbed breaking commits as minor when the action contract holds
+
 ## [2.28.10] - 2026-12-04
 
 ### Fixed

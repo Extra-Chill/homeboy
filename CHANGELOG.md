@@ -4,6 +4,159 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.533.0] - 2026-12-06
+
+### Added
+- cook accepts repeated --repo for linked multi-component tasks
+
+### Fixed
+- never downgrade a managed release symlink on a failed release-layout precondition
+
+## [0.532.0] - 2026-12-05
+
+### Changed
+- host-owned /placement/local policy replaces per-feature local_execution keys
+
+## [0.531.10] - 2026-12-05
+
+### Fixed
+- ship lands operator-published PRs against the Cook's gated candidate
+
+## [0.531.9] - 2026-12-05
+
+### Fixed
+- re-materialize a retired PR-rework workspace from the PR head
+
+## [0.531.8] - 2026-12-05
+
+### Fixed
+- never ship a stale head; always check base freshness before merging
+
+## [0.531.7] - 2026-12-05
+
+### Fixed
+- count resumable workflow jobs as re-adoptable so convergence stops deferring
+
+## [0.531.6] - 2026-12-05
+
+### Fixed
+- exit 2 on lint infrastructure failures so Cook gates stay retryable
+
+## [0.531.5] - 2026-12-05
+
+### Fixed
+- never cost in-flight work when replacing a runner daemon
+- replace unmaintained serde_yml/libyml with serde_yaml_ng
+- report a stopped daemon as daemon_unavailable and recover stale attempts through their mission
+- accept dead-owner attempt recovery under its bound submission identity
+- reap provider descendants that leave the process group on attempt teardown
+- restore the destination after every gate round
+- stop publication when a command gate fails on base
+- restore build after concurrent superseded-continuation changes
+
+## [0.531.4] - 2026-12-05
+
+### Fixed
+- keep nested-component files out of changed-file lint scope
+- settle a resumed or workspace-less Cook as superseded when its task was resolved outside Homeboy
+- gate preflight skips bash assignments; --preview runs the executable check
+- accept portable /dev paths in gates and check gates before detached handoff
+
+## [0.531.3] - 2026-12-05
+
+### Fixed
+- publish on the verified tip instead of chasing a moving target
+
+## [0.531.2] - 2026-12-05
+
+### Fixed
+- settle transport-retried attempts as superseded instead of alerting
+
+## [0.531.1] - 2026-12-05
+
+### Fixed
+- keep attached exec alive through transport outages and report daemon cancellation
+- end a Cook as superseded when its task was resolved outside Homeboy
+- requeue Cooks when Lab capacity is exhausted
+
+## [0.531.0] - 2026-12-05
+
+### Added
+- land Cook batches in rank order
+
+## [0.530.3] - 2026-12-05
+
+### Changed
+- one owner for the pinned Cook base SHA, plus a pinned-candidate gate regression test
+
+### Fixed
+- skip shell-defined functions in gate executable preflight
+- name the binding admission gate and project the base_gates phase
+- stall watchdog names the recorded wait and stops paging capacity queues
+- reclaim a finished branch claimant at another path, preserving its residue
+
+## [0.530.2] - 2026-12-05
+
+### Changed
+- slim homeboy rig to its lifecycle commands
+- delete the orphaned bench responsiveness sidecar chain
+
+## [0.530.1] - 2026-12-05
+
+### Fixed
+- carry the runner's Playwright host platform override into Lab gates
+
+## [0.530.0] - 2026-12-04
+
+### Added
+- weight gate admission by measured CPU demand with a light lane
+
+### Changed
+- serve bench controls as workload settings and drop dead HOMEBOY_BENCH_* inputs
+
+### Fixed
+- flush the Cook ID before admission
+- cook-batch children resolve auto placement like single Cooks
+- keep unexecuted re-verification gates retryable
+
+## [0.529.8] - 2026-12-04
+
+### Fixed
+- give Lab orchestration steps a light admission lane and name the pressured host
+
+## [0.529.7] - 2026-12-04
+
+### Changed
+- resolve checkout-less release components once, concurrently
+
+### Fixed
+- release CLI-absorbed breaking commits as minor when the action contract holds
+- materialize Lab gate workspaces from the pinned candidate, not the live checkout
+- admit preflight-only gate jobs in a light lane and reuse passing preflights
+- rename adopts the id the checkout manifest declares
+- keep a re-raised controller failure's typed cause
+
+## [0.529.6] - 2026-12-04
+
+### Fixed
+- never report a Cook succeeded when its declared gates or publication did not happen
+
+## [0.529.5] - 2026-12-04
+
+### Changed
+- Hydrate gate dependencies from the checkout's own component; roll up environment gate failures as unavailable
+
+## [0.529.4] - 2026-12-04
+
+### Fixed
+- pin an explicit --cwd Cook base to the worktree HEAD
+- gate ordered PR batches and verify drop recommendations
+- reject duplicate submissions before runner admission
+- show the published commit and verified target
+- add fast Cook summaries and find finished Cooks
+- stop before dispatch when the task PR is merged or closed
+- serialize shared asset installs across parallel update units
+
 ## [0.529.3] - 2026-12-04
 
 ### Fixed

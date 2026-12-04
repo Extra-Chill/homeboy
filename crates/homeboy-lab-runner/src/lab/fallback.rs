@@ -124,6 +124,14 @@ pub(super) fn run_local(
 }
 
 pub(super) fn local_execution_denied_error(reason: &str, runner_id: Option<&str>) -> Error {
+    if let Some(denial) = homeboy_core::placement_policy::local_denial() {
+        return homeboy_core::placement_policy::local_denied_by_host_error(
+            &denial,
+            "Lab placement refused local execution",
+            runner_id,
+            Some(reason),
+        );
+    }
     let mut hints = vec![
         "Use --runner <runner-id> to offload to Lab.".to_string(),
         "Use --placement local only when local execution on this controller is intentional."

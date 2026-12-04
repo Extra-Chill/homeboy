@@ -8,6 +8,14 @@ the same Homeboy data root. `HOMEBOY_LOCAL_GATE_SLOTS` sets a positive slot limi
 `HOMEBOY_LOCAL_GATE_MAX_LOAD` sets a positive one-minute load threshold (default:
 available CPUs). A gate waits while every slot is held, or while host load is at
 the threshold and another local gate already runs (one gate always progresses).
+Each gate also reserves its CPU weight, the same measured, declared, or default
+weight that Lab admission uses (see [Lab capacity](lab-capacity.md#weighted-gate-admission)).
+A gate waits (`cpu_weight`) while the weight of the running gates plus its own
+would exceed the host's CPUs. Light gates (measured weight 1, p90 wall time
+under 60 s) bypass slots, load, and the heavy queue. They are bounded only by
+`HOMEBOY_GATE_LIGHT_SLOTS` (default 2). `agent-task capacity` reports
+`reserved_cpu_weight`, `light_lane`, and each holder's and waiter's
+`cpu_weight`, `weight_source`, `light`, and current `hold`.
 Hosts without `/proc/loadavg` still enforce slots; capacity reports the missing
 load. Waiters rank like the Lab step queue: `HOMEBOY_LAB_PRIORITY` lane, then the
 least-occupied owner (the `HOMEBOY_WORKFLOW_INSTANCE` when set, else the Cook),

@@ -63,21 +63,17 @@ struct CookStartupAdmission {
 }
 
 impl CookStartupAdmission {
-    fn establish(
-        cli: &mut Cli,
-        normalized_args: &mut Vec<String>,
-    ) -> homeboy::core::Result<Option<Self>> {
+    fn establish(cli: &Cli) -> homeboy::core::Result<Option<Self>> {
         if cli.placement != crate::cli_surface::Placement::Local {
             return Ok(None);
         }
-        let Commands::AgentTask(agent_task) = &mut cli.command else {
+        let Commands::AgentTask(agent_task) = &cli.command else {
             return Ok(None);
         };
-        let crate::commands::agent_task::AgentTaskCommand::Cook(cook) = &mut agent_task.command
-        else {
+        let crate::commands::agent_task::AgentTaskCommand::Cook(cook) = &agent_task.command else {
             return Ok(None);
         };
-        if cook.preview {
+        if cook.preview || cook.detach {
             return Ok(None);
         }
 
@@ -88,7 +84,7 @@ impl CookStartupAdmission {
             .dispatch
             .run_id
             .clone()
-            .unwrap_or_else(|| format!("agent-task-{}", Uuid::new_v4()));
+            .unwrap_or_else(crate::commands::route::new_cook_id);
         let inherited_launcher_id = std::env::var(COOK_STARTUP_LAUNCHER_ID_ENV).ok();
         let launcher_id = inherited_launcher_id
             .clone()
@@ -96,12 +92,6 @@ impl CookStartupAdmission {
         let owns_launcher = inherited_launcher_id.is_none();
         let is_local_detached_child =
             std::env::var_os(homeboy::core::daemon::step_job::STEP_JOB_ID_ENV).is_some();
-        if cook.dispatch.run_id.is_none() {
-            cook.dispatch.run_id = Some(cook_id.clone());
-            let owned = crate::command_capability::homeboy_owned_args(normalized_args).len();
-            normalized_args.splice(owned..owned, ["--run-id".to_string(), cook_id.clone()]);
-        }
-
         let store =
             homeboy::agents::agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
         let mut record = if inherited_launcher_id.is_some() && is_local_detached_child {
@@ -580,37 +570,51 @@ mod release_deadline_tests {
     }
 }
 
-/// Only portable workload contracts are covered, not read-only subcommands
-/// (bench history) or runner-side invocations of those workloads.
-fn lab_local_execution_denial(cli: &Cli) -> Option<&'static str> {
-    use crate::core::resource_policy_context as context;
-    if crate::core::lab_routing::is_lab_offload_subprocess()
-        || context::is_managed_runner_placement_context()
-        || context::has_lab_execution_provenance()
-    {
-        return None;
+/// The host placement policy, when it denies local execution and this command
+/// is a workload (lint, test, build, bench, fuzz, trace, workload, review in
+/// every shape, Cook). Read-only and controller-owned commands are not
+/// workloads. No environment marker exempts a process: a denying host never
+/// runs workloads, so a process on it is on the controller.
+fn host_placement_denial(
+    cli: &Cli,
+) -> Option<crate::core::placement_policy::EffectivePlacementPolicy> {
+    resource_policy::hot_command_for_cli(cli)?;
+    crate::core::placement_policy::local_denial()
+}
+
+/// Refuse, before anything is spawned or admitted, every workload request the
+/// host placement policy forbids: an explicit local placement, and a workload
+/// shape with no Lab route. Lab-routable workloads continue with a required
+/// Lab placement that fails with the same error when no runner is ready.
+fn enforce_host_placement_policy(cli: &Cli) -> crate::core::Result<()> {
+    let Some(denial) = host_placement_denial(cli) else {
+        return Ok(());
+    };
+    let hot = resource_policy::hot_command_for_cli(cli)
+        .expect("a host placement denial applies only to workloads");
+    if matches!(
+        cli.placement,
+        crate::cli_surface::Placement::Local | crate::cli_surface::Placement::LabOrLocal
+    ) {
+        return Err(crate::core::placement_policy::local_denied_by_host_error(
+            &denial,
+            &format!("`{}`: the requested local placement is refused", hot.label),
+            cli.runner.as_deref(),
+            None,
+        ));
     }
-    let contract = cli
-        .command
-        .lab_contract()
-        .filter(|contract| contract.is_portable())?;
-    let config = crate::core::defaults::load_config();
-    match contract.hot_label {
-        "review lint" => config.lab_local_execution_denial("lint"),
-        "review test" => config.lab_local_execution_denial("test").or_else(|| {
-            // The ordinary test pipeline can also run the lint gate.
-            if let Commands::Review(review) = &cli.command {
-                if matches!(&review.command, Some(crate::commands::review::ReviewCommand::Test(args)) if !args.skip_lint) {
-                    return config.lab_local_execution_denial("lint");
-                }
-            }
-            None
-        }),
-        "review" => config
-            .lab_local_execution_denial("lint")
-            .or_else(|| config.lab_local_execution_denial("test")),
-        class => config.lab_local_execution_denial(class),
+    if !hot.lab_offload_supported {
+        return Err(crate::core::placement_policy::local_denied_by_host_error(
+            &denial,
+            &format!(
+                "`{}` has no Lab route and would run on this host",
+                hot.label
+            ),
+            cli.runner.as_deref(),
+            hot.lab_offload_unsupported_reason,
+        ));
     }
+    Ok(())
 }
 
 fn generic_route_policy_snapshot(
@@ -1451,6 +1455,28 @@ impl CliRuntime {
         };
         let mut cli = compiled.value;
         let command_provenance = compiled.provenance;
+        // A durable snapshot has no placement or runner to resolve. Dispatch
+        // before prefix resolution and preflight can perform additional reads.
+        if matches!(&cli.command, Commands::AgentTask(args)
+            if matches!(&args.command, crate::commands::agent_task::AgentTaskCommand::Status(status) if status.summary))
+        {
+            if let Some(path) = output_file.as_deref() {
+                if let Some(exit) = output_file_path_exit_code(path, &command_identity) {
+                    return exit;
+                }
+            }
+            crate::invocation::skip_persistence();
+            crate::commands::utils::response::set_human_output(true);
+            let code = commands::output_runtime::run_command(
+                cli.command,
+                command_spec,
+                output_file.as_deref(),
+                &command_identity,
+                command_provenance,
+                cli.placement,
+            );
+            return std::process::ExitCode::from(exit_code_to_u8(code));
+        }
         // Forward the client's resolved wait policy rather than asking a
         // non-TTY worker to infer it again.
         if cli.resolve_wait_default(std::io::stdout().is_terminal()) {
@@ -1474,7 +1500,9 @@ impl CliRuntime {
                 return std::process::ExitCode::from(2);
             }
         }
-        if let Err(error) = normalize_cook_step_identity(&mut cli, &mut normalized) {
+        if let Err(error) = enforce_host_placement_policy(&cli)
+            .and_then(|()| normalize_cook_step_identity(&mut cli, &mut normalized))
+        {
             output_runtime::emit_json_result_for_identity(
                 Err(error),
                 output_file.as_deref(),
@@ -1484,8 +1512,29 @@ impl CliRuntime {
             return std::process::ExitCode::from(2);
         }
 
-        place_colocated_auto_cook(&mut cli, crate::runner::lab_runner_wait_target);
-        if let Err(error) = place_required_environment(&mut cli) {
+        let pending_cook_receipt =
+            match crate::commands::route::allocate_cli_cook_id(&mut cli, &mut normalized) {
+                Ok(receipt) => receipt,
+                Err(error) => {
+                    output_runtime::emit_json_result_for_identity(
+                        Err(error),
+                        output_file.as_deref(),
+                        2,
+                        &command_identity,
+                    );
+                    return std::process::ExitCode::from(2);
+                }
+            };
+        let early_detach = matches!(&cli.command, Commands::AgentTask(agent_task)
+            if matches!(&agent_task.command, commands::agent_task::AgentTaskCommand::Cook(cook) if cook.detach));
+        if !early_detach {
+            place_colocated_auto_cook(&mut cli, crate::runner::lab_runner_wait_target);
+        }
+        if let Err(error) = if early_detach {
+            Ok(())
+        } else {
+            place_required_environment(&mut cli)
+        } {
             output_runtime::emit_json_result_for_identity(
                 Err(error),
                 output_file.as_deref(),
@@ -1586,21 +1635,27 @@ impl CliRuntime {
         if let Commands::AgentTask(agent_task) = &cli.command {
             if let crate::commands::agent_task::AgentTaskCommand::Cook(cook) = &agent_task.command {
                 cook.export_lab_admission();
-                if !cook.preview {
-                    if let Err(err) =
-                        crate::commands::agent_task::run::validate_cook_request_with_provenance(
-                            cook,
-                            Some(&command_provenance),
-                        )
-                    {
-                        output_runtime::emit_json_result_for_identity(
-                            Err(err),
-                            output_file.as_deref(),
-                            2,
-                            &command_identity,
-                        );
-                        return std::process::ExitCode::from(2);
-                    }
+                // `--detach` returns before admission, so it applies only the
+                // pure reviewer-safe gate rule here; its detached child runs
+                // the full validation (#20235).
+                let validation = if cook.preview {
+                    Ok(())
+                } else if cook.detach {
+                    crate::commands::agent_task::run::validate_cook_reviewer_visible_gates(cook)
+                } else {
+                    crate::commands::agent_task::run::validate_cook_request_with_provenance(
+                        cook,
+                        Some(&command_provenance),
+                    )
+                };
+                if let Err(err) = validation {
+                    output_runtime::emit_json_result_for_identity(
+                        Err(err),
+                        output_file.as_deref(),
+                        2,
+                        &command_identity,
+                    );
+                    return std::process::ExitCode::from(2);
                 }
             }
         }
@@ -1615,6 +1670,69 @@ impl CliRuntime {
                 &command_identity,
             );
             return std::process::ExitCode::from(2);
+        }
+
+        // Cook identity belongs to the controller's durable state, not to
+        // placement. Refuse duplicates before acquiring a handoff or observing
+        // runner readiness, and carry a derived slice head into any replay.
+        if let Commands::AgentTask(agent_task) = &mut cli.command {
+            if let crate::commands::agent_task::AgentTaskCommand::Cook(cook) =
+                &mut agent_task.command
+            {
+                if !cook.preview {
+                    match crate::commands::agent_task::run::precheck_cook_submission(
+                        cook,
+                        &mut normalized,
+                    ) {
+                        Ok(None) => {}
+                        Ok(Some(report)) => {
+                            match output_runtime::emit_existing_keyed_cook(
+                                &report,
+                                output_file.as_deref(),
+                            ) {
+                                Ok(code) => {
+                                    return std::process::ExitCode::from(exit_code_to_u8(code))
+                                }
+                                Err(err) => {
+                                    output_runtime::emit_json_result_for_identity(
+                                        Err(err),
+                                        output_file.as_deref(),
+                                        2,
+                                        &command_identity,
+                                    );
+                                    return std::process::ExitCode::from(2);
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            if err.details.get(homeboy::agents::agent_task_service::CONCURRENT_TASK_COOK_DETAIL).is_some() {
+                                output_runtime::emit_duplicate_cook_result(
+                                    Err(err), output_file.as_deref(), 2, &command_identity,
+                                );
+                            } else {
+                                output_runtime::emit_json_result_for_identity(
+                                    Err(err), output_file.as_deref(), 2, &command_identity,
+                                );
+                            }
+                            return std::process::ExitCode::from(2);
+                        }
+                    }
+                }
+            }
+        }
+
+        // The duplicate precheck has passed: announce this submission's ID
+        // before any handoff or runner admission can block.
+        if let Some(cook_id) = pending_cook_receipt.as_deref() {
+            if let Err(error) = crate::commands::route::emit_cli_cook_receipt(cook_id) {
+                output_runtime::emit_json_result_for_identity(
+                    Err(error),
+                    output_file.as_deref(),
+                    2,
+                    &command_identity,
+                );
+                return std::process::ExitCode::from(2);
+            }
         }
 
         // A resolved-but-route-less transport (evidence.transport is set) was
@@ -1654,7 +1772,7 @@ impl CliRuntime {
                 || {
                     crate::core::notification_route::with_current(
                         notification_route.clone(),
-                        || CookStartupAdmission::establish(&mut cli, &mut normalized),
+                        || CookStartupAdmission::establish(&cli),
                     )
                 },
             ) {
@@ -1682,6 +1800,36 @@ impl CliRuntime {
                     eprintln!("{warning}");
                 }
             }
+        }
+
+        if early_detach {
+            let result = crate::core::notification_route::with_current_resolution(
+                Some(notification_resolution.evidence.clone()),
+                || {
+                    crate::core::notification_route::with_current(
+                        notification_route.clone(),
+                        || {
+                            crate::commands::route::detach_cook_before_admission(
+                                &cli,
+                                &normalized,
+                                output_file.as_deref(),
+                            )
+                        },
+                    )
+                },
+            );
+            return match result {
+                Ok(()) => std::process::ExitCode::SUCCESS,
+                Err(error) => {
+                    output_runtime::emit_json_result_for_identity(
+                        Err(error),
+                        output_file.as_deref(),
+                        2,
+                        &command_identity,
+                    );
+                    std::process::ExitCode::from(2)
+                }
+            };
         }
 
         // Exact internal adapters run through the shared command executor
@@ -1726,39 +1874,19 @@ impl CliRuntime {
             return std::process::ExitCode::from(exit_code_to_u8(exit_code));
         }
         if crate::core::parsed_command_preflight::captured_result().is_none() {
-            let (lab_readiness, selected_runner_id) = parsed_command_runner_evidence(
+            let result = match resolve_live_parsed_command_preflight(
                 &cli,
-                &preflight_input,
-                live_lab_readiness,
-                crate::runner::lab_runner_wait_target,
-            );
-            let result = match crate::core::parsed_command_preflight::resolve_with_local_execution_policy(
                 normalized.clone(),
                 preflight_input.clone(),
-                crate::core::parsed_command_preflight::ParsedCommandPolicySnapshot {
-                    resource_admission_evidence:
-                        crate::core::parsed_command_preflight::ResourceAdmissionEvidence::Unavailable,
-                    resource_policy: None,
-                    lab_readiness: lab_readiness
-                        .as_ref()
-                        .map(|readiness| parsed_lab_readiness_snapshot(&cli, readiness)),
-                    selected_runner_id: selected_runner_id.clone(),
-                    generic_route: generic_route_policy_snapshot(&cli, selected_runner_id.clone()),
-                    deferred_pressure_refusal: false,
-                    runner_admitted: selected_runner_id.as_ref().is_some_and(|runner_id| {
-                        lab_readiness.as_ref().is_some_and(|readiness| {
-                            readiness.state
-                                == crate::runner::runners::LabRunnerReadinessState::ConnectedReady
-                                && readiness.available_runner_ids.contains(runner_id)
-                        })
-                    }),
-                    auto_local_capacity_fallback: false,
-                },
-                lab_local_execution_denial(&cli),
             ) {
                 Ok(result) => result,
                 Err(err) => {
-                    output_runtime::emit_json_result_for_identity(Err(err), output_file.as_deref(), 2, &command_identity);
+                    output_runtime::emit_json_result_for_identity(
+                        Err(err),
+                        output_file.as_deref(),
+                        2,
+                        &command_identity,
+                    );
                     return std::process::ExitCode::from(2);
                 }
             };
@@ -1948,6 +2076,46 @@ impl CliRuntime {
         self.extension_discovery
             .get_or_init(collect_extension_cli_info_metadata_only)
     }
+}
+
+/// Resolve a parsed command's placement from live Lab evidence, the decision
+/// the CLI captures when hot-command preflight did not. A cook-batch resolves
+/// its children's placement through this same resolver (#20151).
+pub(crate) fn resolve_live_parsed_command_preflight(
+    cli: &Cli,
+    normalized: Vec<String>,
+    preflight_input: crate::core::parsed_command_preflight::ParsedCommandPreflightInput,
+) -> crate::core::Result<crate::core::parsed_command_preflight::ParsedCommandPreflightResult> {
+    let (lab_readiness, selected_runner_id) = parsed_command_runner_evidence(
+        cli,
+        &preflight_input,
+        live_lab_readiness,
+        crate::runner::lab_runner_wait_target,
+    );
+    crate::core::parsed_command_preflight::resolve_with_local_execution_policy(
+        normalized,
+        preflight_input,
+        crate::core::parsed_command_preflight::ParsedCommandPolicySnapshot {
+            resource_admission_evidence:
+                crate::core::parsed_command_preflight::ResourceAdmissionEvidence::Unavailable,
+            resource_policy: None,
+            lab_readiness: lab_readiness
+                .as_ref()
+                .map(|readiness| parsed_lab_readiness_snapshot(cli, readiness)),
+            selected_runner_id: selected_runner_id.clone(),
+            generic_route: generic_route_policy_snapshot(cli, selected_runner_id.clone()),
+            deferred_pressure_refusal: false,
+            runner_admitted: selected_runner_id.as_ref().is_some_and(|runner_id| {
+                lab_readiness.as_ref().is_some_and(|readiness| {
+                    readiness.state
+                        == crate::runner::runners::LabRunnerReadinessState::ConnectedReady
+                        && readiness.available_runner_ids.contains(runner_id)
+                })
+            }),
+            auto_local_capacity_fallback: false,
+        },
+        host_placement_denial(cli).as_ref(),
+    )
 }
 
 /// Revalidate the recorded Cook through the normal placement policy when an
@@ -2851,8 +3019,7 @@ fn preflight_hot_command_with_input(
     }
     if let Some(hot_command) = resource_policy::hot_command_for_cli(cli) {
         if let Ok((resources, _)) = preflight.expect("native resource preflight")() {
-            let local_execution_denial = lab_local_execution_denial(cli)
-                .filter(|_| !cli.placement.is_explicit_local_override());
+            let local_execution_denial = host_placement_denial(cli);
             let mut lab_readiness = if hot_command.lab_offload_supported {
                 parsed_command_runner_evidence(
                     cli,
@@ -3091,7 +3258,7 @@ fn preflight_hot_command_with_input(
                         runner_admitted: runner_admits_offload,
                         auto_local_capacity_fallback,
                     },
-                    local_execution_denial,
+                    local_execution_denial.as_ref(),
                 ) {
                     Ok(result) => result,
                     Err(err) => {
@@ -3212,6 +3379,7 @@ fn place_colocated_auto_cook(
     if cook
         && cli.placement == crate::cli_surface::Placement::Auto
         && cli.runner.is_none()
+        && host_placement_denial(cli).is_none()
         && lab_wait_target()
             .ok()
             .flatten()
@@ -3226,9 +3394,7 @@ fn place_required_environment(cli: &mut Cli) -> crate::core::Result<()> {
     let Some(requested) = &cli.require_environment else {
         return Ok(());
     };
-    let requires_remote = cli.placement.requests_lab()
-        || (cli.placement != crate::cli_surface::Placement::Local
-            && lab_local_execution_denial(cli).is_some());
+    let requires_remote = cli.placement.requests_lab() || host_placement_denial(cli).is_some();
     let mut offered = Vec::new();
     for runner in crate::runner::runners::list()? {
         if cli.runner.as_ref().is_some_and(|id| id != &runner.id) {
@@ -3595,9 +3761,12 @@ fn run_workflow_review_test(
             let status = if plan.commands.is_empty() { "skipped" } else { "ready" };
             Ok((serde_json::json!({ "preflight": status, "plan": plan }), 0))
         }
-        Ok(Some(_)) if !cli.placement.is_explicit_local_override() && lab_local_execution_denial(cli).is_some() => {
-            Err(homeboy::core::Error::validation_invalid_argument(
-                "placement", "local review test is disabled by policy; use --placement local to opt in", None, None,
+        Ok(Some(_)) if host_placement_denial(cli).is_some() => {
+            Err(homeboy::core::placement_policy::local_denied_by_host_error(
+                &host_placement_denial(cli).expect("checked above"),
+                "workflow-derived review test runs in the local checkout",
+                cli.runner.as_deref(),
+                None,
             ))
         }
         Ok(Some(_)) if cli.runner.is_some() || cli.placement.requests_lab() => {
@@ -5246,7 +5415,7 @@ mod tests {
             std::env::set_var("HOMEBOY_CALLER_CONTEXT", "existing-checkout-caller");
             std::env::remove_var(COOK_STARTUP_LAUNCHER_ID_ENV);
             std::env::remove_var(homeboy::core::daemon::step_job::STEP_JOB_ID_ENV);
-            let mut normalized = vec![
+            let normalized = vec![
                 "homeboy",
                 "--placement",
                 "local",
@@ -5264,7 +5433,7 @@ mod tests {
             .into_iter()
             .map(str::to_string)
             .collect::<Vec<_>>();
-            let mut cli = Cli::parse_from(&normalized);
+            let cli = Cli::parse_from(&normalized);
             let mut primary_argv = normalized.clone();
             let destination = primary_argv
                 .iter()
@@ -5272,13 +5441,13 @@ mod tests {
                 .unwrap()
                 + 1;
             primary_argv[destination] = repository.to_str().unwrap().to_string();
-            let mut primary_cli = Cli::parse_from(&primary_argv);
-            assert!(CookStartupAdmission::establish(&mut primary_cli, &mut primary_argv).is_err());
+            let primary_cli = Cli::parse_from(&primary_argv);
+            assert!(CookStartupAdmission::establish(&primary_cli).is_err());
             assert!(
                 !homeboy::core::paths::observation_db().unwrap().exists(),
                 "unverified checkout must not create a caller owner"
             );
-            let admission = CookStartupAdmission::establish(&mut cli, &mut normalized)
+            let admission = CookStartupAdmission::establish(&cli)
                 .unwrap()
                 .expect("durable admission");
             let observation = homeboy::core::observation::ObservationStore::open_readonly_at(
@@ -5325,7 +5494,7 @@ mod tests {
             std::env::remove_var(COOK_STARTUP_LAUNCHER_ID_ENV);
             std::env::remove_var(homeboy::core::daemon::step_job::STEP_JOB_ID_ENV);
             let destination = home.path().join("repository@unmaterialized");
-            let mut normalized = vec![
+            let normalized = vec![
                 "homeboy",
                 "--placement",
                 "local",
@@ -5343,10 +5512,8 @@ mod tests {
             .into_iter()
             .map(str::to_string)
             .collect::<Vec<_>>();
-            let mut cli = Cli::parse_from(&normalized);
-            let admission = CookStartupAdmission::establish(&mut cli, &mut normalized)
-                .unwrap()
-                .unwrap();
+            let cli = Cli::parse_from(&normalized);
+            let admission = CookStartupAdmission::establish(&cli).unwrap().unwrap();
             let observation = homeboy::core::observation::ObservationStore::open_readonly_at(
                 homeboy::core::paths::observation_db().unwrap(),
             )
@@ -5931,6 +6098,60 @@ mod tests {
             .expect("spawn Cook preview runtime-routing test")
             .join()
             .expect("Cook preview runtime-routing test");
+    }
+
+    /// #20235: `cook --detach` applies the reviewer-safe gate rule in the
+    /// submitting process, so a machine-local gate exits non-zero before any
+    /// handoff or durable Cook record exists.
+    #[test]
+    fn cook_detach_rejects_machine_local_gate_before_handoff() {
+        std::thread::Builder::new()
+            .name("cook-detach-reviewer-unsafe-gate".to_string())
+            .stack_size(32 * 1024 * 1024)
+            .spawn(|| {
+                crate::test_support::with_isolated_home(|home| {
+                    let output = home.path().join("result.json");
+                    let started = std::time::Instant::now();
+                    let exit = CliRuntime::new().run_from_args(argv(&[
+                        "homeboy",
+                        "--output",
+                        output.to_str().unwrap(),
+                        "agent-task",
+                        "cook",
+                        "--detach",
+                        "--backend",
+                        "fixture",
+                        "--prompt",
+                        "exercise the detached gate check",
+                        "--repo",
+                        "fixture",
+                        "--to-worktree",
+                        "fixture@task",
+                        "--verify",
+                        "bash /Users/me/x",
+                    ]));
+                    assert_eq!(exit, std::process::ExitCode::from(2));
+                    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+                    let result = std::fs::read_to_string(&output).expect("result");
+                    assert!(
+                        result.contains(
+                            "Cook has no visible gate that can produce a reviewer-safe command"
+                        ) && result.contains("`/Users/me/x` (machine-local absolute path)"),
+                        "{result}"
+                    );
+                    assert!(!result.contains("handoff/v1"), "{result}");
+                    let store =
+                        homeboy::agents::agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()
+                            .expect("store");
+                    let records =
+                        homeboy::agents::agent_task_lifecycle::list_records_in_store(&store)
+                            .expect("records");
+                    assert!(records.is_empty(), "{records:?}");
+                });
+            })
+            .expect("spawn Cook detach gate test")
+            .join()
+            .expect("Cook detach gate test");
     }
 
     #[test]

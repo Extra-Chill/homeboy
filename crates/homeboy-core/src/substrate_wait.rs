@@ -163,27 +163,9 @@ pub fn claim_runner_reconnect_attempt(dir: &Path, runner: &str, now: SystemTime)
     Ok(true)
 }
 
-/// A runner with no free slot, with no hard readiness blocker. Also
-/// recognizes the structured details persisted by older controllers under
-/// validation errors.
+/// A busy runner, with no hard readiness blocker. Also recognizes the
+/// structured details persisted by older controllers under validation errors.
 pub fn capacity_refusal(details: &serde_json::Value) -> bool {
-    transient_refusal_naming(details, |reason| reason == "capacity_reached")
-}
-
-/// A live runner that is only busy (no free slot or host pressure), with no
-/// hard readiness blocker. Busy runners free up as their jobs finish, so
-/// admitted work keeps waiting through this refusal for as long as it lasts
-/// instead of failing at a deadline (#20092).
-fn runner_busy_refusal(error: &Error) -> bool {
-    error.code == ErrorCode::RunnerCapacityBusy
-        || transient_refusal_naming(&error.details, |reason| {
-            RUNNER_BUSY_REASONS.contains(&reason)
-        })
-}
-
-/// Whether a structured refusal names a reason matching `named` and every
-/// reason it names is transient.
-fn transient_refusal_naming(details: &serde_json::Value, named: impl Fn(&str) -> bool) -> bool {
     [
         &details["runner_availability"]["reasons"],
         &details["readiness_reasons"],
@@ -191,9 +173,7 @@ fn transient_refusal_naming(details: &serde_json::Value, named: impl Fn(&str) ->
     .into_iter()
     .filter_map(serde_json::Value::as_array)
     .any(|reasons| {
-        reasons
-            .iter()
-            .any(|reason| named(reason.as_str().unwrap_or_default()))
+        reasons.iter().any(|reason| reason == "capacity_reached")
             && reasons_are_transient(
                 reasons
                     .iter()
@@ -304,35 +284,6 @@ pub fn wait_through<T>(
     label: &str,
     deadline: Duration,
     cancelled: impl Fn() -> bool,
-    on_wait: impl FnMut(&Error, Duration),
-    attempt: impl FnMut() -> Result<T>,
-) -> Result<T> {
-    wait(label, deadline, false, cancelled, on_wait, attempt)
-}
-
-/// Keep an already queued job in place through slot and pressure refusals.
-/// Other transient failures still use the standard substrate deadline.
-pub fn wait_for_queued_admission<T>(
-    label: &str,
-    cancelled: impl Fn() -> bool,
-    on_wait: impl FnMut(&Error, Duration),
-    attempt: impl FnMut() -> Result<T>,
-) -> Result<T> {
-    wait(
-        label,
-        SUBSTRATE_WAIT_DEADLINE,
-        true,
-        cancelled,
-        on_wait,
-        attempt,
-    )
-}
-
-fn wait<T>(
-    label: &str,
-    deadline: Duration,
-    queued: bool,
-    cancelled: impl Fn() -> bool,
     mut on_wait: impl FnMut(&Error, Duration),
     mut attempt: impl FnMut() -> Result<T>,
 ) -> Result<T> {
@@ -347,13 +298,8 @@ fn wait<T>(
             }
             Err(error) => error,
         };
-        let busy = queued && runner_busy_refusal(&error);
-        let remaining = if busy {
-            MAX_BACKOFF
-        } else {
-            deadline.saturating_sub(started.elapsed())
-        };
-        if !(busy || is_transient_error(&error)) || remaining.is_zero() || cancelled() {
+        let remaining = deadline.saturating_sub(started.elapsed());
+        if !is_transient_error(&error) || remaining.is_zero() || cancelled() {
             return Err(record_wait(error, started.elapsed()));
         }
         crate::foreground_wait::waiting(crate::foreground_wait::WaitSubject::from_refusal(
@@ -378,7 +324,7 @@ fn wait<T>(
                     .min(Duration::from_millis(250)),
             );
         }
-        if cancelled() || (!busy && started.elapsed() >= deadline) {
+        if cancelled() || started.elapsed() >= deadline {
             return Err(record_wait(error, started.elapsed()));
         }
         backoff = backoff.saturating_mul(2).min(MAX_BACKOFF);

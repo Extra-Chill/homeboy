@@ -71,7 +71,6 @@ fn rig(id: &str, resources: RigResourcesSpec) -> RigSpec {
         bench_profiles: Default::default(),
         bench_setting_presets: Default::default(),
         fuzz_profiles: Default::default(),
-        app_launcher: None,
     }
 }
 
@@ -335,7 +334,7 @@ fn test_no_ttl_keeps_live_holder_locked_and_reports_reclaim_command() {
         assert!(
             conflict.hints.iter().any(|hint| hint
                 .message
-                .contains("homeboy rig release-lock studio --force")),
+                .contains("homeboy runs resources --release-lock studio --force")),
             "conflict must surface the exact reclaim command"
         );
     });

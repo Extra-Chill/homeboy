@@ -1,6 +1,7 @@
 use homeboy::cli_runtime::CliRuntime;
 
 fn main() -> std::process::ExitCode {
+    homeboy_core::daemon::record_running_executable();
     let args: Vec<String> = std::env::args().collect();
     #[cfg(target_os = "linux")]
     {

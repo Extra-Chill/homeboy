@@ -93,14 +93,13 @@ pub struct HistoryArgs {
 
 #[derive(Args, Debug)]
 pub struct ListArgs {
-    /// List in-flight Cooks (queued or running). Required: history is read
-    /// per task with `agent-task history --task-url`.
-    #[arg(long, required = true)]
+    /// Only list in-flight Cooks (queued or running).
+    #[arg(long, required_unless_present_any = ["repo", "task_url"])]
     pub active: bool,
     /// Only Cooks for this repo (component or repository identity).
     #[arg(long)]
     pub repo: Option<String>,
-    /// Only Cooks for this task URL.
+    /// Only Cooks for this task URL or that published this PR URL.
     #[arg(long)]
     pub task_url: Option<String>,
 }
@@ -166,8 +165,8 @@ pub enum AgentTaskCommand {
     /// List every Cook and attempt for a task URL from the durable run store,
     /// newest first, with outcome, failure class, candidate head and PR URL.
     History(HistoryArgs),
-    /// List in-flight Cooks across repos, one row per Cook with its phase,
-    /// wait reason and age. Attempts fold into their Cook.
+    /// List in-flight Cooks, or include finished Cooks when scoped by repo or task URL.
+    /// Attempts fold into their Cook.
     List(ListArgs),
     /// Reconcile one durable agent-task run or explicit Cook group, or the whole
     /// active fleet with `--all`. This is a preview by default; use `--apply`
@@ -206,6 +205,9 @@ pub enum AgentTaskCommand {
     /// `fanout cook-batch` compiles to a `homeboy/workflow/v1` fan-out: each
     /// child is an ordinary `agent-task cook` that finalizes its own pull
     /// request when its deterministic gates pass.
+    #[command(
+        after_help = "Land published children with `homeboy agent-task ship --batch <instance>`. Add --ordered to land in batch order."
+    )]
     Fanout(AgentTaskFanoutArgs),
     /// Plan a cook-batch: resolve its base once, name each child, and prepare
     /// the shared Lab workspace bundle. The `prepare` step of `fanout cook-batch`.

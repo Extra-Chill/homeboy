@@ -311,7 +311,7 @@ fn preview_replay_rewrites_repository_and_component_identity_without_losing_flag
         "--prompt",
         "fix it",
     ]);
-    args.dispatch.repo = Some("blocks-engine".to_string());
+    args.dispatch.repo.set_primary("blocks-engine".to_string());
     args.component = Some("php-transformer".to_string());
     let mut replay = vec![
         "homeboy".to_string(),
@@ -755,6 +755,7 @@ fn compiled_plan_preview_emits_placement_admission_schema() {
                 { "event": "cook_preview_progress", "phase": "base_preparation" },
                 { "event": "cook_preview_progress", "phase": "placement_projection" },
                 { "event": "cook_preview_progress", "phase": "gate_contract_validation" },
+                { "event": "cook_preview_progress", "phase": "gate_executable_preflight" },
                 { "event": "cook_preview_progress", "phase": "provider_preflight" },
                 { "event": "cook_preview_progress", "phase": "plan_compilation" },
             ])
@@ -775,6 +776,51 @@ fn compiled_plan_preview_emits_placement_admission_schema() {
         assert_eq!(
             preview["resolved"]["placement"]["admission"]["deferred_to"],
             "execution_placement_admission"
+        );
+    });
+}
+
+/// #20236: preview resolves gate executables like submission does, so a gate
+/// that needs a missing executable fails at preview, not after submission.
+#[test]
+fn cook_preview_fails_when_a_gate_needs_a_missing_executable() {
+    crate::test_support::with_isolated_home(|_| {
+        let (repository, workspace) = linked_preview_workspace();
+        let _capacity = declare_preview_fixture_capacity(repository.path());
+        let mut args = cook(&[
+            "homeboy",
+            "agent-task",
+            "cook",
+            "--base",
+            "main",
+            "--preview",
+            "--backend",
+            "fixture",
+            "--repo",
+            "fixture-repository",
+            "--prompt",
+            "-",
+            "--to-worktree",
+            workspace.to_str().expect("UTF-8 workspace"),
+            "--no-finalize",
+            "--verify",
+            "pids=(); true & pids+=($!); homeboy-missing-executable-20236 --version",
+        ]);
+        args.prompt_snapshot = Some(super::super::args::CookPromptSnapshot {
+            content: "Inspect the task workspace.".to_string(),
+            source: "stdin".to_string(),
+            sha256: "sha256:fixture".to_string(),
+            size_bytes: "Inspect the task workspace.".len(),
+        });
+        let error = preview_cook(args, None).expect_err("preview must fail");
+        assert_eq!(
+            error.code,
+            homeboy::core::ErrorCode::GateRuntimeUnavailable,
+            "{error:?}"
+        );
+        assert_eq!(
+            error.details["executable"],
+            "homeboy-missing-executable-20236"
         );
     });
 }

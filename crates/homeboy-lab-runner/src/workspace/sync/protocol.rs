@@ -119,6 +119,18 @@ pub(super) fn io(error: impl std::fmt::Display) -> Error {
     )
 }
 
+/// A finished protocol child that exited unsuccessfully, reported through the
+/// canonical command-failure evidence (action, exit status or signal, bounded
+/// stdout and stderr) under the materialization protocol context.
+pub(super) fn child_output(output: std::process::Output, action: &str) -> Result<()> {
+    super::super::util::shell_output_failure(output, action).map_err(|mut error| {
+        if error.details.get("context").is_none() {
+            error.details["context"] = serde_json::json!("workspace materialization protocol");
+        }
+        error
+    })
+}
+
 pub(super) fn json<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     homeboy_core::transport_json::decode("workspace_materialization_protocol", bytes)
 }
@@ -335,9 +347,7 @@ pub(super) fn materialization_commit_controlled(
                 fs::File::open(&bundle).materialization("open", &bundle, "runner")?,
                 "install materialization Git metadata",
             )?;
-            if !output.status.success() {
-                return Err(io(String::from_utf8_lossy(&output.stderr)));
-            }
+            child_output(output, "install materialization Git metadata")?;
         }
         if root.prepared_git {
             let command = super::super::snapshot::synthetic_git_checkout_command(

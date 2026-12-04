@@ -4,6 +4,8 @@ mod agent_tool_dispatch;
 mod build_cache;
 #[path = "cli_binary/control_inside_cook.rs"]
 mod control_inside_cook;
+#[path = "cli_binary/cook_discovery.rs"]
+mod cook_discovery;
 #[path = "cli_binary/cook_model_routes.rs"]
 mod cook_model_routes;
 #[path = "cli_binary/cook_preview_lifecycle.rs"]
@@ -40,6 +42,8 @@ mod product_identity_test;
 mod recover_preflight;
 #[path = "cli_binary/repository_cleanliness.rs"]
 mod repository_cleanliness;
+#[path = "cli_binary/review_batch.rs"]
+mod review_batch;
 #[path = "cli_binary/review_dirty_preflight.rs"]
 mod review_dirty_preflight;
 #[path = "cli_binary/review_option_order.rs"]

@@ -22,6 +22,7 @@ homeboy review [component] --changed-since=<ref>
 homeboy review [component] --changed-since=<ref> --ci-profile=<profile>
 homeboy review [component] --changed-only
 homeboy review [component]
+homeboy review batch [component] --prs 18,7,42 [--target main] [--remote origin]
 homeboy review lint [component]
 homeboy review test [component]
 homeboy review build [component]
@@ -48,6 +49,29 @@ command** for agents. Run it through normal/Lab routing — never with
 `--placement local` or a source/`cargo` invocation, which are
 debugging aids, not proof. See
 [Release-gate proof: canonical non-local command path](../operations/release-gate-proof-path.md).
+
+## Combined PR gate
+
+`homeboy review batch --prs 18,7,42` fetches the target and the numbered PR
+heads from one Git remote (`origin` by default). It targets the remote's default
+branch unless you name a branch with `--target`. Homeboy pins those commits for
+the whole run, then merges the heads in the order listed into a disposable local
+checkout. It never lands the PRs or changes the source checkout.
+
+Homeboy runs the component's `default_verify_gates` from its directory in the
+combined checkout, binding `__HOMEBOY_COOK_BASE_SHA__` to the target SHA. If no
+commands are declared, it uses the standard full `review` lint and test run.
+Run this only for PRs and gate commands you trust to execute on your machine.
+
+A passing batch runs the gate set once. After a failure, Homeboy checks the
+unmodified target and bisects ordered prefixes to find a passing prefix followed
+by a failing one. A merge conflict identifies the PR and files without running
+gates on the conflicted checkout. The JSON report records each probe and the
+pinned input SHAs. `suspect_pr` identifies the PR at the passing/failing
+boundary; `drop_pr` is set only when the remaining batch has passed in the
+original order. If the target itself fails, the report says `base_failed` and
+recommends no omission. The command exits nonzero whenever the requested batch
+does not pass, even if the report recommends a PR to drop.
 
 ## Individual Quality Gates
 
@@ -183,6 +207,13 @@ against the Git base, not against the full saved population; it never removes
 out-of-scope fingerprints. To persist an improvement found by a scoped run,
 rerun without the scope or overrides. `--ignore-baseline` disables comparison
 and ratcheting; `--baseline` explicitly records the current run instead.
+
+`review lint` exits `1` only for findings. When the lint phase fails on
+infrastructure (a tool crash, a config error, or a runner that found nothing to
+analyse), it exits `2` with `failure.category: "infrastructure"`, even if the
+underlying runner exited `1`. Cook gates read that as an environment failure, so
+the candidate stays recoverable with `recover --regate` instead of being
+rejected.
 
 ### `review test`
 

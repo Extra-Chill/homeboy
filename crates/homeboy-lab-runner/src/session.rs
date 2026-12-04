@@ -494,6 +494,9 @@ pub enum RunnerBinaryConvergenceStatus {
     SkippedUnverifiable,
     /// Installing the controller's release failed; the existing binary stays configured.
     Failed,
+    /// The runner daemon's active work deferred the restart; the existing
+    /// binary stays configured and the restart is pending (#20228).
+    Deferred,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

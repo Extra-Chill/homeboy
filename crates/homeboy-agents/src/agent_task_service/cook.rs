@@ -1079,6 +1079,8 @@ pub struct AgentTaskCookCompletion {
     pub finalization_requested: bool,
     /// `true` only when durable finalization evidence identifies a PR.
     pub pr_finalized: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub published_revision: Option<super::cook_delivery::CookPublishedRevision>,
     /// Closed end-to-end outcome vocabulary for consumers that must not treat
     /// a provider-only success as Cook completion.
     pub state: &'static str,
@@ -1495,19 +1497,22 @@ pub fn validate_reviewer_visible_gates(verify: &[String], cook_id: Option<&str>)
             }
         }
     }
+    let rejected_tokens = rejected.clone();
     let rejected = if rejected.is_empty() {
         "the gate command is empty".to_string()
     } else {
         format!("rejected tokens: {}", rejected.join(", "))
     };
-    Err(Error::validation_invalid_argument(
+    let mut error = Error::validation_invalid_argument(
         "verification",
         format!(
             "Cook has no visible gate that can produce a reviewer-safe command; {rejected}. Pass machine-local values as `--gate-env NAME=<path>` and reference \"$NAME\" in --verify, or assign them inline in the gate (`NAME=<path> && bash \"$NAME\"`); move checks that need runtime-computed local values into --private-verify, before provider work"
         ),
         cook_id.map(str::to_string),
         None,
-    ))
+    );
+    error.details[super::cook_input_error::REVIEWER_UNSAFE_GATE_DETAIL] = rejected_tokens.into();
+    Err(error)
 }
 
 /// A held draft's title, in precedence order: the operator's `--title`, the

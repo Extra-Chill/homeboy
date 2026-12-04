@@ -175,6 +175,30 @@ mod tests {
     }
 
     #[test]
+    fn component_rename_adopts_the_id_its_checkout_manifest_now_declares() {
+        crate::test_support::with_isolated_home(|home| {
+            let repo = write_component_repo(home, "engine");
+            let manifest = r#"{"id":"engine-monorepo","remote_path":"wp-content/plugins/engine"}"#;
+            fs::write(repo.join("homeboy.json"), manifest).unwrap();
+
+            let renamed = rename("engine", "engine-monorepo").expect("adopt the declared id");
+
+            assert_eq!(renamed.id, "engine-monorepo");
+            assert!(inventory::registered_primary_by_id("engine")
+                .unwrap()
+                .is_none());
+            let registered = inventory::registered_primary_by_id("engine-monorepo")
+                .unwrap()
+                .expect("registration follows the manifest");
+            assert_eq!(registered.local_path, repo.to_string_lossy());
+            assert_eq!(
+                fs::read_to_string(repo.join("homeboy.json")).unwrap(),
+                manifest
+            );
+        });
+    }
+
+    #[test]
     fn component_rename_dotted_noop_errors_without_changing_files() {
         crate::test_support::with_isolated_home(|home| {
             let repo = write_component_repo(home, "liberatesh");
