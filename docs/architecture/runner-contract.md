@@ -39,9 +39,8 @@ does not establish an idle job observation.
 
 The service-observation endpoint is required for this direct path. A runner that
 does not serve it is unobserved, rather than silently falling back to a second
-truth path. Existing transport and daemon lifecycle remain separate delivery
-boundaries under #13881; this observation change does not claim runner-owned
-upgrades.
+truth path. Service observation does not cover transport, daemon lifecycle, or
+runner-owned upgrades.
 
 Explicit managed refresh of a pre-describe runner-owned service has a separate
 bounded migration authority. Owned, fresh, idle health reads bracket a complete
@@ -223,9 +222,7 @@ controller's SSH loopback tunnel is the trust boundary.
 
 The daemon advertises the operation as the `runner-api-watch` capability
 (version 1) in `GET /capabilities`, so controllers can negotiate it before
-relying on it. Controller-side adoption — the Cook handoff consuming `watch` —
-is a later step of
-[#13881](https://github.com/Extra-Chill/homeboy/issues/13881).
+relying on it.
 
 ## Failure context
 
@@ -524,9 +521,7 @@ Each produces a distinct `FAILED_STEP` label and either dumps
 diagnostics or replays the tool output.
 
 **Consolidation target:** factor this classifier into a future shared
-runtime helper under `crates/homeboy-core/src/extension/runtime/` (tracked in
-[Extra-Chill/homeboy#1459](https://github.com/Extra-Chill/homeboy/issues/1459))
-so rust, swift, and future extensions produce the same categorized
+runtime helper under `crates/homeboy-core/src/extension/runtime/` so rust, swift, and future extensions produce the same categorized
 surface without re-implementing the logic. The helper does not exist
 yet — this is a follow-up deliverable, not a current reference.
 
@@ -553,10 +548,9 @@ those features themselves.
 #### Changed-scope selection cap (`HOMEBOY_MAX_CHANGED_TEST_FILES`)
 
 `homeboy review test --changed-since` can map a small raw diff onto a
-very large test-file selection: drift detection widened a 3-file PR into
-161 selected test files, and handing all of it to the extension as a
-single invocation blew the test-phase budget
-([#12365](https://github.com/Extra-Chill/homeboy/issues/12365)). To keep
+very large test-file selection: drift detection can widen a 3-file PR into
+hundreds of selected test files, and handing all of it to the extension as a
+single invocation exhausts the test-phase budget. To keep
 that failure fast and named, core enforces a bounded, opt-in cap on the
 changed-scope selection *before* the extension is invoked:
 

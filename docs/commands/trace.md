@@ -200,8 +200,6 @@ normalized mismatch metrics plus source/candidate/diff artifact refs in
 `candidate_runs` child artifact addresses so follow-up reports can consume the
 persisted compare record instead of rediscovering temp paths.
 
-Known trace lab plumbing issues are tracked separately and are not papered over by this report path: [#3621](https://github.com/Extra-Chill/homeboy/issues/3621) for Docker preflight detection and [#3631](https://github.com/Extra-Chill/homeboy/issues/3631) for runner daemon restart exec diagnostics.
-
 ## Repeated Runs
 
 Use `--repeat N` to execute the same trace scenario multiple times and aggregate timing spans.

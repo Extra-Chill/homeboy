@@ -118,7 +118,7 @@ own arguments.
 - `limit` — Maximum records inspected per cleanup invocation (default: 1000).
 - `controller_scratch_recovery_days` — Age after which a terminal run's controller scratch recovery directory (`<artifact_root>/controller-scratch-recovery/<run>`) is reclaimed by the `controller-scratch` cleanup category (default: 14). A run that is still active, or that still has a scratch lease on disk, keeps its recovery.
 - `release_artifact_max_count` — Maximum published versions retained per repository in the durable release artifact store (default: 5). The newest release of every repository is always retained regardless of this value.
-- `release_artifact_max_bytes` — Byte budget for retained release artifacts, per repository (default: 2 GiB). Applies alongside `release_artifact_max_count`; the stricter bound wins. A count alone cannot bound this store because per-release payloads span two orders of magnitude across repositories (#14223).
+- `release_artifact_max_bytes` — Byte budget for retained release artifacts, per repository (default: 2 GiB). Applies alongside `release_artifact_max_count`; the stricter bound wins. A count alone cannot bound this store because per-release payloads span two orders of magnitude across repositories.
 - `shared_store_days` — Age threshold for shared Cargo target stores.
 - `shared_store_max_bytes` — Byte budget for shared Cargo target stores.
 - `shared_store_lease_seconds` — Lease TTL that keeps an in-use shared Cargo target store alive.

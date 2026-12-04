@@ -354,7 +354,7 @@ The downgrade guard compares semantic versions with the controller, active
 daemon, and configured binary. An intentional rollback requires
 `--allow-downgrade`. No Git history or ancestry proof is fetched.
 Unreleased builds reach Lab only through `runner dev-sync`; a source-built
-controller no longer automatically converges Lab to its commit.
+controller does not converge Lab to its commit.
 
 Refresh always restarts the active daemon in place on the promoted binary.
 Running jobs are re-adopted by the successor on the same state directory;
@@ -544,12 +544,9 @@ sync the workspace, run the refresh, and inspect the produced evidence.
 Source and fixture paths passed with `--source`/`--fixture` must exist before the
 plan is emitted; `--sync-mode` accepts `snapshot`, `snapshot-git`, or `git`.
 
-Declared produced evidence uses `--produces` and `--summary`. `--produces` was
-spelled `--output` through 0.321.0, which collided with the process-wide global
-`--output <PATH>` ("write the JSON result envelope to this file") and left both
-meanings unreachable in a clap-defined order (#10566). On this command `--output`
-now unambiguously means the global envelope path; use `--produces` to declare a
-produced artifact.
+Declared produced evidence uses `--produces` and `--summary`. On this command
+`--output` is the process-wide global envelope path ("write the JSON result
+envelope to this file"); use `--produces` to declare a produced artifact.
 
 ### `connect`
 
@@ -617,7 +614,7 @@ retired under the runner lock so it cannot pin a dead endpoint.
 #### Broker authentication and pairing
 
 Every authenticated `/runner/*` daemon route (`/runner/staging/capabilities`
-and `/runner/staging/direct`) requires a scoped bearer token (#2990). Lab
+and `/runner/staging/direct`) requires a scoped bearer token. Lab
 runner file transfer (`@file` arguments, provider evidence, structured-output
 download) does not use the daemon: it always runs over direct SSH to the
 runner's `server_id`, and every upload is verified by remote SHA-256 and size

@@ -52,7 +52,7 @@ Every live `ready_check` is bounded at 30s, overridable with
 has its process group terminated and reports `ready_reason:
 "ready_check_timeout"`; the surrounding metadata is still returned. The bound
 is per extension, not aggregate: live inventory over *n* extensions is bounded
-by *n* times the per-check budget (#10517).
+by *n* times the per-check budget.
 
 ### Invalid installed manifests
 

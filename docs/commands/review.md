@@ -54,8 +54,8 @@ debugging aids, not proof. See
 Review lint rejects manual changes to configured version fields unless authorized
 by release provenance or `release.manual_version_targets`. Dependency and lockfile
 changes are allowed when configured versions remain unchanged, including derived
-and extension-declared lockfiles. `release.manual_release_lockfiles` remains
-accepted for compatibility but is no longer needed to exempt lockfile edits.
+and extension-declared lockfiles. `release.manual_release_lockfiles` is
+accepted but has no effect; lockfile edits need no exemption.
 
 ### Independent AI review
 
@@ -468,4 +468,3 @@ homeboy review my-plugin --changed-since=main --report=pr-comment
 ## Related
 
 - `homeboy review lint <component> --fix` — apply the extension's lint fixers after review identifies fixable findings
-- Issue [#1500](https://github.com/Extra-Chill/homeboy/issues/1500) — design and motivation
