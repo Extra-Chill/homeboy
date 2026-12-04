@@ -257,11 +257,13 @@ on the consumer with contents and pull-request write access: App-created PRs do
 not require the organization’s “Actions can create PRs” setting. Without App
 credentials, PR creation remains subject to that setting and token permissions.
 
-No outdated edges means no action. If all updates are non-breaking and
-`release.refresh_dependencies` is `true`, the workflow calls `release.yml`
-directly, retaining its failure-marker and release checks. Otherwise (including
-unknown breaking verdicts or consumers not opted into automatic releases), it
-refreshes dependencies and opens/updates `homeboy/deps-refresh`. It runs the same
+No outdated edges means no action. Each updated edge routes on its own. When
+`release.refresh_dependencies` is `true`, non-breaking edges are released
+directly through `release.yml`, retaining its failure-marker and release
+checks. Breaking edges (including unknown breaking verdicts), or every edge for
+consumers not opted into automatic releases, are refreshed on top of the
+post-release default branch and opened/updated as `homeboy/deps-refresh`, so a
+breaking upstream only holds itself back. The PR job runs the same
 `review lint,review test` action entry point as reusable CI, lists versions and
 breaking reasons in the PR, and reports gate failures in both the PR and run.
 Failed/unresolvable edges fail closed rather than triggering a release.
