@@ -738,7 +738,7 @@ dependencies = [
  "reqwest",
  "rusqlite",
  "serde_json",
- "serde_yml",
+ "serde_yaml_ng",
  "shlex",
  "tempfile",
  "uuid",
@@ -886,7 +886,7 @@ dependencies = [
  "serde_json",
  "serde_json_path",
  "serde_path_to_error",
- "serde_yml",
+ "serde_yaml_ng",
  "sha2",
  "shellexpand",
  "tempfile",
@@ -1098,7 +1098,7 @@ dependencies = [
  "homeboy-finding",
  "serde",
  "serde_json",
- "serde_yml",
+ "serde_yaml_ng",
  "shlex",
  "tempfile",
 ]
@@ -1556,16 +1556,6 @@ dependencies = [
  "cc",
  "pkg-config",
  "vcpkg",
-]
-
-[[package]]
-name = "libyml"
-version = "0.0.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3302702afa434ffa30847a83305f0a69d6abd74293b6554c18ec85c7ef30c980"
-dependencies = [
- "anyhow",
- "version_check",
 ]
 
 [[package]]
@@ -2281,18 +2271,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "serde_yml"
-version = "0.0.12"
+name = "serde_yaml_ng"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "59e2dd588bf1597a252c3b920e0143eb99b0f76e4e082f4c92ce34fbc9e71ddd"
+checksum = "7b4db627b98b36d4203a7b458cf3573730f2bb591b28871d916dfa9efabfd41f"
 dependencies = [
  "indexmap",
  "itoa",
- "libyml",
- "memchr",
  "ryu",
  "serde",
- "version_check",
+ "unsafe-libyaml",
 ]
 
 [[package]]
@@ -2729,6 +2717,12 @@ name = "unicode-xid"
 version = "0.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ebc1c04c71510c7f702b52b7c350734c9ff1295c464a03335b00bb84fc54f853"
+
+[[package]]
+name = "unsafe-libyaml"
+version = "0.2.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "673aac59facbab8a9007c7f6108d11f63b603f7cabff99fabf650fea5c32b861"
 
 [[package]]
 name = "untrusted"
