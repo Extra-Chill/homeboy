@@ -12945,8 +12945,9 @@ fn supervision_stopped_gate_is_regated_once_and_ends_as_unavailable_verification
             crate::agent_task_gate::AgentTaskGateTermination::NoProgress
         );
         // The Cook re-gates the unavailable candidate a bounded number of
-        // times, one gate run per promotion (#19693); plus the single
-        // base-checkout observation before provider dispatch (#18557).
+        // times, one gate run per promotion (#19693). Base gates run lazily
+        // (#20058): an unavailable candidate gate is not a failure to
+        // classify, so the base checkout never runs it.
         let ledger = std::fs::read_to_string(&ledger).unwrap();
         let mut runs = std::collections::BTreeMap::<&str, usize>::new();
         for dir in ledger.lines() {
@@ -12955,7 +12956,7 @@ fn supervision_stopped_gate_is_regated_once_and_ends_as_unavailable_verification
         let mut counts: Vec<_> = runs.values().copied().collect();
         counts.sort_unstable();
         let candidate_runs = 1 + super::GATE_UNAVAILABLE_REGATES as usize;
-        assert_eq!(counts, [1, candidate_runs], "{ledger}");
+        assert_eq!(counts, [candidate_runs], "{ledger}");
         let reason = result.value.stop_reason.as_deref().unwrap_or_default();
         assert!(reason.contains("gate infrastructure timeout"), "{reason}");
         assert!(reason.contains("homeboy agent-task recover"), "{reason}");
