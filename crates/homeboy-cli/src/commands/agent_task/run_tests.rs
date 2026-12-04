@@ -377,10 +377,12 @@ fn controller_lint_gate_records_provenance_and_dedupes() {
     args.gates
         .snapshot_file_inputs()
         .expect("snapshot inline gates");
-    args.gates
-        .push_controller_verify(component_lint_gate("data-machine", ".", "main"));
-    args.gates
-        .push_controller_verify(component_lint_gate("data-machine", ".", "main"));
+    for _ in 0..2 {
+        args.gates.push_controller_verify(
+            component_lint_gate("data-machine", ".", "main"),
+            "homeboy-injected",
+        );
+    }
     assert_eq!(
         args.gates.verify,
         [
@@ -389,7 +391,7 @@ fn controller_lint_gate_records_provenance_and_dedupes() {
         ]
     );
     assert_eq!(args.gates.input_sources.len(), 2);
-    assert_eq!(args.gates.input_sources[1].source_kind, "inline");
+    assert_eq!(args.gates.input_sources[1].source_kind, "homeboy-injected");
     // A Homeboy-generated replay retains provenance and is not widened.
     assert!(args.gates.has_retained_contract());
 }
