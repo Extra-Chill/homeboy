@@ -1531,6 +1531,15 @@ impl CliRuntime {
         // Restore command-scoped runner intent before admission and placement
         // routing inspect the typed command. Provider readiness is runner-scoped.
         normalize_agent_task_runner_option(&mut cli, &normalized);
+        if let Err(error) = normalize_runner_hosted_pin(&mut cli, &mut normalized) {
+            output_runtime::emit_json_result_for_identity(
+                Err(error),
+                output_file.as_deref(),
+                2,
+                &command_identity,
+            );
+            return std::process::ExitCode::from(2);
+        }
         crate::invocation::mark_read_only(
             crate::commands::utils::resource_policy::is_cook_state_read(&cli.command),
         );
@@ -3858,6 +3867,37 @@ fn explicit_runner_from_args(args: &[String]) -> Option<String> {
         }
     }
     None
+}
+
+/// Resolve a global `--runner` pin inside a runner-hosted exec before any
+/// admission or placement consumer reads it. A pin naming the hosting runner
+/// executes in place, so it is removed from both the typed CLI and the argv;
+/// a pin naming another runner is a validation error.
+fn normalize_runner_hosted_pin(
+    cli: &mut Cli,
+    normalized_args: &mut Vec<String>,
+) -> crate::core::Result<()> {
+    let Some(hosted) = crate::core::resource_policy_context::runner_hosted_runner_id() else {
+        return Ok(());
+    };
+    let explicit = cli.runner.take();
+    let pinned = explicit.is_some();
+    cli.runner =
+        crate::core::parsed_command_preflight::resolve_hosted_runner_pin(explicit, Some(&hosted))?;
+    if pinned && cli.runner.is_none() {
+        let mut args = std::mem::take(normalized_args).into_iter();
+        while let Some(arg) = args.next() {
+            if arg == "--" {
+                normalized_args.push(arg);
+                normalized_args.extend(args.by_ref());
+            } else if arg == "--runner" {
+                args.next();
+            } else if !arg.starts_with("--runner=") {
+                normalized_args.push(arg);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn is_runs_artifact_get_runner_option(args: &[String]) -> bool {
@@ -6594,6 +6634,93 @@ mod tests {
             Some("homeboy-lab"),
             "hot-machine admission must receive the runner selected in pinned argv"
         );
+    }
+
+    /// Resolve `review test --runner <runner>` through the runner-intent entry
+    /// point, optionally as a runner-hosted exec on `homeboy-lab`.
+    fn resolve_review_test_runner_pin(
+        hosted: bool,
+        runner: &str,
+    ) -> crate::core::Result<homeboy::core::parsed_command_preflight::ParsedCommandPreflightResult>
+    {
+        let hosted_env = crate::runner::RUNNER_HOSTED_EXEC_ENV;
+        let lab_env = crate::core::observation::LAB_OFFLOAD_METADATA_ENV;
+        if hosted {
+            std::env::set_var(hosted_env, "1");
+            std::env::set_var(
+                lab_env,
+                r#"{"schema":"homeboy/lab-offload-subprocess/v1","runner_id":"homeboy-lab"}"#,
+            );
+        } else {
+            std::env::remove_var(hosted_env);
+            std::env::remove_var(lab_env);
+        }
+        let mut normalized = argv(&[
+            "homeboy",
+            "review",
+            "test",
+            "--path",
+            "/tmp/fixture",
+            "--runner",
+            runner,
+        ]);
+        let mut cli = Cli::parse_from(&normalized);
+        let normalized_result = normalize_runner_hosted_pin(&mut cli, &mut normalized);
+        std::env::remove_var(hosted_env);
+        std::env::remove_var(lab_env);
+        normalized_result?;
+        let input = resource_policy::parsed_command_preflight_input(&cli, &normalized);
+        homeboy::core::parsed_command_preflight::resolve_with_local_execution_policy(
+            normalized,
+            input,
+            homeboy::core::parsed_command_preflight::ParsedCommandPolicySnapshot {
+                resource_admission_evidence:
+                    homeboy::core::parsed_command_preflight::ResourceAdmissionEvidence::Unavailable,
+                resource_policy: None,
+                lab_readiness: None,
+                selected_runner_id: cli.runner.clone(),
+                generic_route: generic_route_policy_snapshot(&cli, cli.runner.clone()),
+                deferred_pressure_refusal: false,
+                runner_admitted: false,
+                auto_local_capacity_fallback: false,
+            },
+            None,
+        )
+    }
+
+    #[test]
+    fn runner_hosted_pin_of_hosting_runner_resolves_in_place() {
+        let _lock = env_lock().lock().unwrap_or_else(|err| err.into_inner());
+
+        let result = resolve_review_test_runner_pin(true, "homeboy-lab")
+            .expect("a pin naming the hosting runner executes in place without admission");
+
+        assert_eq!(result.input.runner, RunnerIntent::Default);
+        assert_eq!(result.selected_runner_id, None);
+        assert!(result.placement.runner.is_none());
+        assert!(!result.normalized_args.iter().any(|arg| arg == "--runner"));
+    }
+
+    #[test]
+    fn runner_hosted_pin_of_other_runner_names_both_runners() {
+        let _lock = env_lock().lock().unwrap_or_else(|err| err.into_inner());
+
+        let error = resolve_review_test_runner_pin(true, "other")
+            .expect_err("a different runner cannot be pinned from inside a runner");
+
+        assert_eq!(error.details["field"], "runner");
+        assert!(error.message.contains("other"), "{}", error.message);
+        assert!(error.message.contains("homeboy-lab"), "{}", error.message);
+    }
+
+    #[test]
+    fn runner_pin_outside_runner_hosted_exec_still_requires_admission() {
+        let _lock = env_lock().lock().unwrap_or_else(|err| err.into_inner());
+
+        let error = resolve_review_test_runner_pin(false, "homeboy-lab")
+            .expect_err("an unhosted pin still requires readiness evidence");
+
+        assert_eq!(error.details["field"], "selected_runner_id");
     }
 
     #[test]
