@@ -13,6 +13,7 @@ use homeboy_finding::HomeboyFinding;
 
 pub mod ai;
 mod artifact_findings;
+pub mod batch;
 pub mod render;
 pub mod top_n;
 

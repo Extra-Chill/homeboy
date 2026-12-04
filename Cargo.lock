@@ -1093,12 +1093,14 @@ dependencies = [
  "chrono",
  "glob-match",
  "homeboy-core",
+ "homeboy-engine-primitives",
  "homeboy-extension-contract",
  "homeboy-finding",
  "serde",
  "serde_json",
  "serde_yml",
  "shlex",
+ "tempfile",
 ]
 
 [[package]]

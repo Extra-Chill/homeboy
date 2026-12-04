@@ -42,6 +42,8 @@ mod product_identity_test;
 mod recover_preflight;
 #[path = "cli_binary/repository_cleanliness.rs"]
 mod repository_cleanliness;
+#[path = "cli_binary/review_batch.rs"]
+mod review_batch;
 #[path = "cli_binary/review_dirty_preflight.rs"]
 mod review_dirty_preflight;
 #[path = "cli_binary/review_option_order.rs"]
