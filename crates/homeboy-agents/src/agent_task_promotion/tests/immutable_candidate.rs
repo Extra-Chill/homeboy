@@ -1,6 +1,6 @@
 //! Fresh promotion must use Git objects, never patch evidence.
 use super::super::promote::{
-    promote_with_provider_and_checkpoint_in_observation_store, CandidateDestinationMoved,
+    promote_with_provider_and_checkpoint_in_observation_store, CandidateDestinationBaseMismatch,
     CandidateTreeMismatch,
 };
 use super::super::types::AgentTaskPromotionStatus;
@@ -285,7 +285,7 @@ fn ignored_local_pr_head_is_preserved_and_aligned_but_unrelated_movement_is_refu
         .unwrap_err();
         assert!(error
             .to_string()
-            .contains("candidate destination HEAD moved"));
+            .contains("differs from the candidate base"));
         assert_eq!(git_head(repo, "HEAD"), unrelated);
         assert!(!repo.join("dirty").exists());
 
@@ -344,7 +344,7 @@ fn moved_destination_is_a_typed_error_and_never_materializes() {
         .unwrap_err();
         assert!(std::error::Error::source(&error)
             .unwrap()
-            .downcast_ref::<CandidateDestinationMoved>()
+            .downcast_ref::<CandidateDestinationBaseMismatch>()
             .is_some());
         assert_eq!(git_head(repo, "HEAD"), head);
         assert!(!repo.join("dirty").exists());
