@@ -450,6 +450,8 @@ pub struct RunnerUpgradeEntry {
     /// Login-shell `PATH` binaries the runner refresh converged (#18725).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub path_binaries: Vec<HomeboyPathBinarySync>,
+    #[serde(default)]
+    pub readopted_jobs: usize,
     pub exit_code: i32,
     pub detail: String,
 }
