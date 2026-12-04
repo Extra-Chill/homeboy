@@ -66,7 +66,6 @@ pub use commits::{
 };
 pub use common_dir::git_common_dir;
 pub use gh_client::{github_cli_env, retry_transient_github_failures, GhClient};
-pub use github::publication_repository;
 pub use github::push_markdown_body_file_arg;
 pub use github::{
     gh_probe_succeeds, github_token_from_env_or_gh, issue_close, issue_comment, issue_create,
@@ -78,6 +77,7 @@ pub use github::{
     IssueState, PrCreateOptions, PrEditOptions, PrFindOptions, PrMergeOptions, PrMergeReadiness,
     PrMergeabilityReconcileOptions, PrMergeabilityReconcileOutput, PrReadinessBlocker, PrState,
 };
+pub use github::{parse_pr_view, publication_repository, PrViewRecord};
 pub use github_pr_comments::{pr_comment, repo_comment, PrCommentMode, PrCommentOptions};
 pub use github_types::{
     GithubPrCheckRollup, GithubPrFleetItem, GithubPrFleetOutput, GithubPrFleetSummary,
