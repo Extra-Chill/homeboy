@@ -94,6 +94,7 @@ const MAX_DRAIN_PER_PASS: usize = 32;
 /// the reclaim mirrors how the job store reconciles expired reservations when
 /// the daemon opens it.
 const INFLIGHT_RECLAIM_SECS: i64 = 300;
+const _: () = assert!((crate::notify::TRANSPORT_DEADLINE.as_secs() as i64) < INFLIGHT_RECLAIM_SECS);
 
 /// Dead letters are terminal evidence, kept long enough to diagnose and no longer.
 const DEAD_LETTER_RETENTION: Duration = Duration::from_secs(7 * 86_400);
@@ -761,6 +762,39 @@ pub fn dead_letter_entries() -> Vec<NotifyOutboxEntry> {
 /// Every entry currently claimed under an already-resolved config root.
 pub fn inflight_entries_in_root(config_root: &Path) -> Vec<NotifyOutboxEntry> {
     read_dir_entries(&inflight_dir_in_root(config_root))
+}
+
+/// Where a queued notification stands now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotifyOutboxEntryState {
+    /// Pending or mid-attempt: the drain is still retrying it with backoff.
+    Retrying,
+    /// The drain gave up on it after its attempt budget or a terminal rejection.
+    DeadLettered,
+}
+
+/// The current state of the entry `entry_id`, or `None` once the drain
+/// delivered it (or a dead letter aged out). Lets a producer that recorded
+/// `queued` report retry progress from the outbox instead of a stale copy.
+pub fn entry_state(entry_id: &str) -> Option<(NotifyOutboxEntryState, NotifyOutboxEntry)> {
+    let config_root = ambient_config_root()?;
+    let file = format!("{entry_id}.json");
+    [
+        (
+            pending_dir_in_root(&config_root),
+            NotifyOutboxEntryState::Retrying,
+        ),
+        (
+            inflight_dir_in_root(&config_root),
+            NotifyOutboxEntryState::Retrying,
+        ),
+        (
+            dead_letter_dir_in_root(&config_root),
+            NotifyOutboxEntryState::DeadLettered,
+        ),
+    ]
+    .into_iter()
+    .find_map(|(dir, state)| read_entry(&dir.join(&file)).map(|entry| (state, entry)))
 }
 
 fn read_dir_entries_opt(dir: Option<PathBuf>) -> Vec<NotifyOutboxEntry> {

@@ -131,6 +131,7 @@ fn hydration_scope_follows_verify_gate_directories() {
         DependencyInstallPlanStep,
     };
     let step = |provider: &str, root: &str| DependencyInstallPlanStep {
+        adapter_id: None,
         provider_id: provider.to_string(),
         invocation: DependencyInstallInvocation::Argv {
             argv: vec![provider.to_string(), "install".to_string()],
@@ -139,6 +140,7 @@ fn hydration_scope_follows_verify_gate_directories() {
         outputs: Vec::new(),
         cache_key_files: Vec::new(),
         download_cache_env: None,
+        after_restore: None,
     };
     let plan = vec![
         step("pnpm", ""),

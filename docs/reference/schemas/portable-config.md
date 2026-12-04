@@ -123,7 +123,7 @@ homeboy component create --local-path /path/to/repo --changelog-target "CHANGELO
 | `extract_command` | Post-upload command (supports `{artifact}`, `{targetDir}`) |
 | `version_targets` | Version detection patterns (`file`, `pattern`, optional `artifact_path`) |
 | `changelog_target` | Path to changelog file |
-| `scripts` | Optional component-owned `lint`, `test`, `build`, `bench`, and `trace` shell commands |
+| `scripts` | Optional component-owned `lint`, `test`, `build`, and `bench` shell commands |
 | `deps` | Declarative dependency manifest (`provider`, `commands`, `outputs`, `packages`); see [deps](../../commands/component-deps.md) |
 | `runtimes` | Runtime IDs mapped to version requirements, independent of extensions |
 | `extensions` | Extension configuration (e.g., `{"wordpress": {}}`) |

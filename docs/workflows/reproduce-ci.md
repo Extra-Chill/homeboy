@@ -28,7 +28,7 @@ homeboy review ci run --path /path/to/repo --extension <extension-id> --profile 
 ```
 
 The command IDs `lint`, `test`, and `build` invoke their `homeboy review`
-subcommands; `bench` invokes `homeboy bench`. They run locally in the selected
+subcommands; `bench` invokes `homeboy workload run --kind bench`. They run locally in the selected
 checkout with the selected extension and declared job environment. Job `args`
 are command flags for lint and build, and runner arguments for test and bench.
 Other command values name external executables (use `./` for a checkout-relative
@@ -41,8 +41,8 @@ For jobs that map directly to native Homeboy commands, you can also run the comm
 homeboy review lint <component-id> --ci-job <job-id>
 homeboy review test <component-id> --ci-job <job-id>
 homeboy review build <component-id> --ci-job <job-id>
-homeboy bench <component-id> --ci-job <job-id>
-homeboy bench <component-id> --ci-profile <profile-id>
+homeboy workload run --kind bench <component-id> --ci-job <job-id>
+homeboy workload run --kind bench <component-id> --ci-profile <profile-id>
 ```
 
 For a PR-shaped gate with an additional declared CI profile:

@@ -14,7 +14,7 @@
     "timeout_secs": 300
   },
   "build_artifact": "target/release/homeboy",
-  "changelog_target": "docs/changelog.md",
+  "changelog_target": "CHANGELOG.md",
   "default_verify_gates": [
     "sh scripts/cook-changed-crate-tests.sh __HOMEBOY_COOK_BASE_SHA__"
   ],

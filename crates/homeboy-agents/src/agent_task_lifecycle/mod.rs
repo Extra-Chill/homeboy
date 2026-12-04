@@ -91,11 +91,13 @@ pub use cook_continuation::*;
 pub use cook_effects::*;
 pub use cook_liveness::*;
 pub use cook_run_state::{
-    legal_actions, live_gate_owner, CookRunEvent, CookRunPhase, CookRunState, CookRunStatus,
-    LiveGateOwner, LIVE_GATE_HEARTBEAT_WINDOW_SECONDS,
+    legal_actions, live_gate_owner, CookDeclaration, CookRunEvent, CookRunPhase, CookRunState,
+    CookRunStatus, LiveGateOwner, UnsettledSuccess, LIVE_GATE_HEARTBEAT_WINDOW_SECONDS,
 };
 pub use detached_handoff::*;
-pub(crate) use durable_progress::record_promotion_gate_heartbeat_in_store;
+pub(crate) use durable_progress::{
+    record_promotion_gate_heartbeat_in_store, PromotionHeartbeatThrottle,
+};
 pub use durable_progress::{
     record_promotion_gate_start_in_store, record_promotion_progress_in_store, PromotionGatePosition,
 };

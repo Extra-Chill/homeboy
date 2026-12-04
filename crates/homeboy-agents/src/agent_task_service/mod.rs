@@ -31,7 +31,10 @@ pub use cook_ci::{
 pub(crate) mod cook_activity;
 mod cook_admission_key;
 mod cook_adoption;
-pub use cook_admission_key::COOK_ADMISSION_KEY_METADATA;
+pub use cook_admission_key::{
+    acquire_cook_admission_key, precheck_cook_admission_key, CookAdmissionKeyClaim,
+    COOK_ADMISSION_KEY_METADATA,
+};
 /// Per-attempt Cook timeline `agent-task status` reports (#17893).
 mod cook_attempt_timeline;
 /// Fresh provider attempts start from a clean Cook base tree; gate-guided
@@ -59,7 +62,9 @@ mod cook_delivery;
 mod cook_delivery_artifacts;
 mod cook_summary;
 pub(crate) use cook_summary::cook_summary_in_store;
-pub use cook_summary::{cook_summary, cook_summary_for_run};
+pub use cook_summary::{
+    cook_status_summary, cook_summary, cook_summary_for_run, CookStatusSummary,
+};
 mod cook_status_batch;
 pub use cook_status_batch::{
     cook_status_batch, cook_status_batch_in_store, CookStatusBatch, CookStatusBatchSelection,
@@ -81,8 +86,11 @@ mod cook_recipe;
 /// Repro gates that must fail on the Cook base and pass on the candidate.
 mod cook_repro;
 mod cook_self_review;
+mod cook_task_pr;
 pub use cook_repro::{CookReproBaseEvidence, CookReproBaseResult};
-/// One row per in-flight Cook for `agent-task list --active`.
+mod cook_input_error;
+pub use cook_input_error::closed_cook_pull_request;
+/// One row per Cook for `agent-task list`.
 mod cook_list;
 /// The one Cook recovery decision and its `agent-task recover` executor.
 mod cook_recovery;
@@ -90,10 +98,7 @@ mod cook_recovery;
 mod cook_step;
 /// Resource supervision of a running Cook against its declared budgets.
 mod cook_supervision;
-pub use cook_list::{
-    list_in_flight_cooks, InFlightCook, InFlightCookList, InFlightCookListOptions,
-    IN_FLIGHT_COOK_LIST_SCHEMA,
-};
+pub use cook_list::{list_cooks, CookList, CookListOptions, CookListRow, COOK_LIST_SCHEMA};
 mod discovery;
 mod lab_admission;
 pub use lab_admission::{
@@ -134,7 +139,8 @@ pub(crate) use cook_delivery::CookDeliveryState;
 pub use cook_delivery::{
     CookDelivery, CookDeliveryArtifacts, CookDeliveryBlocker, CookDeliveryBlockerCode,
     CookDeliveryCandidate, CookDeliveryDestination, CookDeliveryGate, CookDeliveryLifecycle,
-    CookDeliveryPublication, CookManualPublication, CookOutcome, COOK_DELIVERY_SCHEMA,
+    CookDeliveryPublication, CookManualPublication, CookOutcome, CookPublishedRevision,
+    COOK_DELIVERY_SCHEMA,
 };
 pub use cook_delivery_artifacts::*;
 pub use cook_lineage::{CookAttemptLineage, CookLineageKind};
@@ -154,6 +160,7 @@ pub use cook_recovery::{
     STORE_BUSY_CODE,
 };
 pub(crate) use cook_recovery::{incomplete_review_recovery_command, regate_recovery_command};
+pub use cook_task_pr::COOK_TASK_PR_FIELDS;
 
 /// Observe the local controller daemon with the one freshness report
 /// `homeboy daemon status` renders (#16181). Queued work is scheduled by that

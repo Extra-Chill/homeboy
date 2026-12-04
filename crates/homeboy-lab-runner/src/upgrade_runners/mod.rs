@@ -18,7 +18,7 @@ pub(super) use commands::*;
 pub(super) use extensions::*;
 pub(super) use failure::*;
 pub(super) use orchestration::*;
-pub(super) use reporting::*;
+use reporting::*;
 pub(super) use service_binaries::*;
 pub(super) use version::*;
 

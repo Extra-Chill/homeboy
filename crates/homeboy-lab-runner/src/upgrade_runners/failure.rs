@@ -1,6 +1,13 @@
 use super::*;
 use homeboy_upgrade::upgrade::RunnerUpgradeEntry;
 
+pub(super) fn runner_upgrade_recovery_command(runner_id: &str) -> String {
+    format!(
+        "homeboy upgrade --runner-only --upgrade-runner {}",
+        shell_arg(runner_id)
+    )
+}
+
 /// Builds a non-recoverable runner upgrade failure entry, preserving every
 /// `RunnerUpgradeEntry` field at its canonical "failed before completion" value.
 ///
@@ -13,10 +20,7 @@ pub fn runner_upgrade_failure_entry(
     exit_code: i32,
     detail: String,
 ) -> RunnerUpgradeEntry {
-    let recovery_commands = vec![format!(
-        "homeboy upgrade --upgrade-runner {}",
-        shell_arg(runner_id)
-    )];
+    let recovery_commands = vec![runner_upgrade_recovery_command(runner_id)];
     RunnerUpgradeEntry {
         runner_id: runner_id.to_string(),
         homeboy_path,
@@ -33,6 +37,7 @@ pub fn runner_upgrade_failure_entry(
         stale_daemon: None,
         daemon_previous_version: None,
         daemon_new_version: None,
+        readopted_jobs: 0,
         service_binaries: Vec::new(),
         path_binaries: Vec::new(),
         exit_code,

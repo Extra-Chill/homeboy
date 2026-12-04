@@ -86,6 +86,7 @@ Reviewer-facing output should include:
 
 ## Start Here
 
+- [Cook a change](../workflows/cook-a-change.md)
 - [Review a branch](../workflows/review-a-branch.md)
 - [Capture evidence](../workflows/capture-evidence.md)
 - [Run multi-step workflows](../commands/workflow.md)

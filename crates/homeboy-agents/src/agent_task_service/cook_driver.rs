@@ -1,7 +1,6 @@
 //! Cook runtime driver and durable error reporting.
 
 use super::cook::*;
-use serde::Deserialize;
 
 /// Process-local dependencies for one Cook invocation. Production callers must
 /// bind every dependency explicitly; there are no environment-derived stores or
@@ -632,11 +631,6 @@ pub(super) fn run_cook_with_runtime(
     } else {
         drop(driver);
     }
-    // A base observation still running on a loaded runner must not hold the
-    // Cook: its continuation gates the candidate as soon as the driver lease
-    // is free, and this wait is not execution time.
-    drop(_execution);
-    super::cook_baseline::join_deferred_base_observations();
     result
 }
 
@@ -789,25 +783,9 @@ pub(super) fn run_cook_reported(
     ) {
         Ok(result) => result,
         Err(mut error) => {
-            if let Some(admitted) = error
-                .details
-                .get(super::cook_admission_key::ADMITTED_COOK_DETAIL)
-                .cloned()
+            if let Some(report) =
+                super::cook_admission_key::admitted_cook_report(store, lifecycle_store, &error)
             {
-                // The key's in-flight Cook is the answer: report its identity
-                // and status instead of admitting another (#18450).
-                let mut report = stores.report(CookReportInput {
-                    cook_id: admitted["cook_id"].as_str().unwrap_or_default().to_string(),
-                    status: homeboy_core::cook_status::CookStatus::deserialize(&admitted["status"])
-                        .unwrap_or(homeboy_core::cook_status::CookStatus::InFlight),
-                    disposition: CookDisposition::InFlight,
-                    attempts: Vec::new(),
-                    finalization: None,
-                    stop_reason: Some(error.message.clone()),
-                    exit_code: 0,
-                    invocation_latest_run_id: admitted["run_id"].as_str(),
-                });
-                report.value.failure_context = None;
                 return Ok(report);
             }
             if error.details["concurrent_cook_creation_loser"] == Value::Bool(true) {

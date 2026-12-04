@@ -39,7 +39,6 @@ rig package / local spec
 | `package <target>` | Validate rig package artifacts without touching the environment. |
 | `down <id>` | Run the rig's `down` pipeline and stop managed services. |
 | `repair <id>` | Repair safe declared drift without running the full `up` pipeline. |
-| `run <id>` | Refresh, check, and benchmark a rig profile end-to-end. |
 | `status <id>` | Show running services and last `up` / `check` state. |
 | `runs <id>` | List persisted observation runs for the rig. |
 | `release-lock <id>` | Release a stuck active-run rig lease after verifying no owner is active. |
@@ -304,10 +303,6 @@ If the user replaced an installed config file with their own file, update preser
 
 Validates rig package artifacts without touching the live environment.
 
-### `run`
-
-Refreshes, checks, and benchmarks a rig profile end-to-end.
-
 ### `release-lock`
 
 Releases a stale active-run lock after the holder is gone or its TTL has expired.
@@ -432,5 +427,5 @@ State is ephemeral. Deleting it makes the next command re-probe the environment;
 ## See Also
 
 - [rig-spec.md](./rig-spec.md) - full spec schema reference.
-- [bench.md](./bench.md) - rig-pinned benchmark runs.
+- [workload.md](./workload.md) - rig-pinned benchmark runs.
 - [rig-matrix-axis-composition.md](../architecture/rig-matrix-axis-composition.md) - future design for derived rig variants.

@@ -531,7 +531,7 @@ fn native_job_command(
         "lint" => &["review", "lint"][..],
         "build" => &["review", "build"],
         "test" => &["review", "test"],
-        "bench" => &["bench"],
+        "bench" => &["workload", "run", "--kind", "bench"],
         _ => return Ok(None),
     };
     let executable = std::env::current_exe().map_err(|error| {
@@ -547,11 +547,17 @@ fn native_job_command(
         .arg(&ctx.component_id)
         .arg("--path")
         .arg(&ctx.source_path)
-        .args(["--extension", extension_id, "--ci-job", job_id]);
-    // Test and bench already consume the job args as runner passthrough.
-    // Lint and build take job args as flags to their command surface.
-    if matches!(job.command.as_str(), "lint" | "build") {
-        command.args(&job.args);
+        .args(["--extension", extension_id]);
+    if job.command == "bench" {
+        if !job.args.is_empty() {
+            command.arg("--").args(&job.args);
+        }
+    } else {
+        command.args(["--ci-job", job_id]);
+        // Test consumes the job args as runner passthrough; lint and build take flags.
+        if matches!(job.command.as_str(), "lint" | "build") {
+            command.args(&job.args);
+        }
     }
     Ok(Some(command))
 }

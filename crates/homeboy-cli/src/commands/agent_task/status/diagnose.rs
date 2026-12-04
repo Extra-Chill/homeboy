@@ -166,6 +166,21 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
             .unwrap_or(ranked_reasons.len());
         ranked_reasons.insert(index, inherited);
     }
+    // A `succeeded` execution whose declared gates never ran (or whose
+    // requested publication never happened) is not a Cook success; that gap
+    // is the root cause (#20062).
+    if let Some(unsettled) = cook_state.unsettled_success {
+        ranked_reasons.insert(
+            0,
+            CollectedDiagnostic {
+                task_id: record.run_id.clone(),
+                class: unsettled.class().into(),
+                message: unsettled.describe(),
+                source: "cook_run_state".into(),
+                data: serde_json::to_value(unsettled).unwrap_or(Value::Null),
+            },
+        );
+    }
     let recovery_attempt = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()
         .ok()
         .and_then(|store| agent_task_service::recovery_step_projection(&store, &record));
@@ -760,7 +775,7 @@ pub(super) fn attach_gate_failure(value: &mut Value, record: &AgentTaskRunRecord
 /// What the run recorded about its red gates and its dependency installs
 /// (#19838): each failed or inherited-failure gate's exit code, bounded output
 /// tail and artifact handle, and the Lab dependency hydration steps from the
-/// run's hydration stage receipt.
+/// run's hydration stage receipt and visible Lab gate setup evidence.
 pub(super) fn attach_recorded_gate_and_hydration_evidence(
     value: &mut Value,
     record: &AgentTaskRunRecord,
@@ -769,18 +784,46 @@ pub(super) fn attach_recorded_gate_and_hydration_evidence(
     if !failures.is_empty() {
         value["gate_failures"] = json!(failures);
     }
-    let steps = homeboy::runner::recorded_lab_hydration_steps(&record.run_id)
+    let mut steps = homeboy::runner::recorded_lab_hydration_steps(&record.run_id)
         .unwrap_or_default()
         .into_iter()
         .map(|step| {
-            json!({
+            let mut value = json!({
                 "provider": step.provider_id,
                 "command": step.command.join(" "),
                 "package_root": step.package_root,
                 "exit_code": step.exit_code,
-            })
+            });
+            if let Some(cache) = step.cache {
+                value["cache"] = json!(cache);
+            }
+            value
         })
         .collect::<Vec<_>>();
+    if let Ok(Some(report)) = agent_task_service::recorded_promotion_report_typed(&record.metadata)
+    {
+        for gate in report.deterministic_gates {
+            if gate.lab_receipt.is_none()
+                || gate.visibility
+                    != homeboy::agents::agent_task_gate::AgentTaskGateVisibility::Visible
+            {
+                continue;
+            }
+            steps.extend(gate.setup.into_iter().map(|step| {
+                let mut value = json!({
+                    "gate": gate.id,
+                    "provider": step.provider_id,
+                    "command": step.command.join(" "),
+                    "package_root": step.package_root,
+                    "exit_code": step.exit_code,
+                });
+                if let Some(cache) = step.output_cache {
+                    value["cache"] = json!(cache);
+                }
+                value
+            }));
+        }
+    }
     if !steps.is_empty() {
         value["dependency_hydration_steps"] = json!(steps);
     }

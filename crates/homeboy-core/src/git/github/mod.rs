@@ -67,7 +67,8 @@ pub(in crate::git) use checks::{classify_check, latest_checks, CheckClass};
 pub(in crate::git) use client::resolve_component_github;
 // The single `gh pr view` request/parse contract shared by `pulls::pr_view`
 // and the sibling consumers `crate::git::pr_land` / `crate::git::pr_refresh`.
-pub(in crate::git) use pr_view_record::{parse_pr_view, pr_view_args, PrViewRecord};
+pub(in crate::git) use pr_view_record::pr_view_args;
+pub use pr_view_record::{parse_pr_view, PrViewRecord};
 
 // Public probe/token helpers.
 pub use client::{gh_probe_succeeds, github_token_from_env_or_gh, publication_repository};

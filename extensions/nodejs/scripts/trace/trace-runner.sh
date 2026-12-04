@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Node.js trace runner for `homeboy trace`.
+# Node.js trace runner for the `trace` workload kind (run through
+# `scripts/workload/trace-workload.sh`).
 #
 # Dispatches project-owned black-box trace scenarios and writes the trace JSON
 # envelope Homeboy core expects.

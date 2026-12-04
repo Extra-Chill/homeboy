@@ -7,7 +7,6 @@ pub const LAB_CAPABILITY_PLAYWRIGHT: &str = "playwright";
 /// this one is satisfied by the execution pipeline's own parity gate rather than
 /// by probing a runner binary.
 pub const LAB_CAPABILITY_EXTENSION_PARITY: &str = "extension_parity";
-pub const LAB_TRACE_EXTRA_CAPABILITIES: &[&str] = &[LAB_CAPABILITY_PLAYWRIGHT];
 pub const LAB_NO_SECRET_ENV_SOURCES: &[LabSecretEnvSource] = &[];
 /// Runner identity retained by a child already executing on Lab. Unlike the
 /// controller transport marker, consumers must treat this as provenance only.
@@ -15,7 +14,6 @@ pub const LAB_EXECUTION_RUNNER_ID_ENV: &str = "HOMEBOY_LAB_EXECUTION_RUNNER_ID";
 pub const LAB_NO_EXTRA_CAPABILITIES: &[&str] = &[];
 pub const LAB_AGENT_TASK_SECRET_ENV_SOURCES: &[LabSecretEnvSource] =
     &[LabSecretEnvSource::AgentTask];
-pub const LAB_TRACE_SECRET_ENV_SOURCES: &[LabSecretEnvSource] = &[LabSecretEnvSource::Trace];
 /// `test` / `review test` declare the target component's extension-declared
 /// `test.secret_env` names so an offloaded Lab child can resolve them from the
 /// runner's own `secret_env` refs (#15938); values never cross from the
@@ -120,7 +118,6 @@ pub enum LabSecretEnvSource {
     /// `test.secret_env_projections`). Runner-deferred: the Lab runner
     /// resolves them from its own `secret_env` refs (#15938).
     ComponentTest,
-    Trace,
     Tunnel,
 }
 

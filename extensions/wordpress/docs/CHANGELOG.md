@@ -2,6 +2,17 @@
 
 All notable changes to the **wordpress** extension will be documented in this file.
 
+## [4.0.0] - 2026-12-04
+
+### Changed
+- trace runs only as a workload kind
+- move benchmarks onto the generic workload engine
+- consolidate Homeboy commands under their owners
+- make fuzz an extension-declared workload
+
+### Fixed
+- resume interrupted WP Codebox release downloads
+
 ## [3.58.18] - 2026-12-03
 
 ### Fixed

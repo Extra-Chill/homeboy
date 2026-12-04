@@ -5,7 +5,6 @@
 
 use serde::Serialize;
 
-use crate::commands::bench::{BenchOutput, RigRunBenchPlan};
 use crate::commands::CommandReport;
 use homeboy::core::EntityRows;
 use homeboy::rig::{self, RigResourcesSpec, RigSpec};
@@ -29,7 +28,6 @@ pub enum RigCommandOutput {
     App(RigAppOutput),
     ArtifactRegister(RigArtifactRegisterOutput),
     ReleaseLock(RigReleaseLockOutput),
-    Run(Box<RigRunOutput>),
 }
 
 #[derive(Serialize)]
@@ -37,18 +35,6 @@ pub struct RigArtifactRegisterOutput {
     pub command: &'static str,
     #[serde(flatten)]
     pub registration: rig::LocalArtifactRegistration,
-}
-
-#[derive(Serialize)]
-pub struct RigRunOutput {
-    pub command: &'static str,
-    pub rig_id: String,
-    pub profile: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub source_update: Option<rig::RigSourceUpdateResult>,
-    pub bench_invocation: RigRunBenchPlan,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub bench: Option<BenchOutput>,
 }
 
 pub type RigReleaseLockOutput = CommandReport<rig::ReleaseLeaseOutcome>;

@@ -22,9 +22,9 @@ homeboy harvest production api --apply --author 'Remote agent <agent@example.inv
 
 ## Deploy drift protection
 
-Deploy already protects remote drift through the in-place content manifest added for [issue #10058](https://github.com/Extra-Chill/homeboy/issues/10058). Harvest uses the generic `content_diff` primitive after materializing the bounded remote component because recovery requires the actual bytes, while deploy checks need only compact remote hash evidence.
+Deploy protects remote drift through the in-place content manifest. Harvest uses the generic `content_diff` primitive after materializing the bounded remote component because recovery requires the actual bytes, while deploy checks need only compact remote hash evidence.
 
-Both answers are produced by the same directory walk (`content_diff::scan_tree`), so they can no longer disagree about what is in a tree ([issue #10290](https://github.com/Extra-Chill/homeboy/issues/10290)). The two call sites still differ, but only through named options:
+Both answers are produced by the same directory walk (`content_diff::scan_tree`), so they cannot disagree about what is in a tree. The two call sites still differ, but only through named options:
 
 | | `harvest` | `deploy --check` |
 |---|---|---|

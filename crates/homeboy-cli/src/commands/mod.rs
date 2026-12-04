@@ -61,15 +61,6 @@ pub(crate) fn parse_key_json(s: &str) -> Result<(String, serde_json::Value), Str
 /// default `u64` parser would emit a raw `invalid digit found in string`
 /// error that gives no guidance. This parser points them at `--run-id`
 /// instead.
-pub(crate) fn parse_runs_count(s: &str) -> Result<u64, String> {
-    s.parse::<u64>().map_err(|_| {
-        format!(
-            "`{s}` is not a valid number. --runs is a numeric repetition count \
-             (how many independent substrate spawns to run); use --run-id for a \
-             custom proof label."
-        )
-    })
-}
 
 static SKIP_DEPS_HYDRATION: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -213,8 +204,6 @@ pub mod agent_task;
 pub(crate) mod agent_task_dispatch;
 pub(crate) mod agent_task_summary;
 pub mod artifact_postprocess;
-pub mod bench;
-pub(crate) mod bench_summary;
 pub mod build;
 pub mod ci;
 pub mod cleanup;
@@ -251,7 +240,6 @@ pub mod self_cmd;
 pub mod server;
 pub mod ssh;
 pub mod test;
-pub mod trace;
 pub mod upgrade;
 pub mod utils;
 pub mod workflow;

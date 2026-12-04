@@ -140,6 +140,18 @@ fn validate_cook_request(
     title_policy: PrTitlePolicy,
 ) -> homeboy::core::Result<()> {
     validate_cook_source_authority(args, provenance)?;
+    if args
+        .admission_key
+        .as_ref()
+        .is_some_and(|key| key.trim().is_empty())
+    {
+        return Err(homeboy::core::Error::validation_invalid_argument(
+            "admission-key",
+            "--admission-key must not be empty",
+            None,
+            None,
+        ));
+    }
     if let Some(task_url) = args.dispatch.task_url.as_deref() {
         homeboy::agents::agent_task_service::owned_pr_rework_admission(task_url)?;
     }
@@ -154,12 +166,17 @@ fn validate_cook_request(
             cook_provision_repository(args),
             args.head.as_deref(),
         ) {
+            // `--head` alone names the destination; a disagreeing explicit
+            // handle is refused here, before admission, naming the flag to
+            // drop (#20064).
             if !Path::new(handle).is_dir() {
-                homeboy::core::worktree_provider::validate_native_handle(
-                    handle,
-                    &repository,
-                    head,
-                )?;
+                homeboy::core::worktree_provider::validate_native_handle(handle, &repository, head)
+                    .map_err(|mut error| {
+                        error.message.push_str(
+                            "; drop --to-worktree and Cook derives the worktree handle from --head",
+                        );
+                        error
+                    })?;
             }
         }
     }
@@ -195,10 +212,12 @@ fn validate_cook_request(
         dispatch.prompt = Some(snapshot.content.clone());
         dispatch.prompt_is_literal = true;
     }
-    if dispatch.prompt.as_deref().is_some_and(|spec| {
-        spec.starts_with('@')
-            && homeboy::agents::agent_task_prompts::stored_prompt_ref_id(spec).is_none()
-    }) {
+    if !dispatch.prompt_is_literal
+        && dispatch.prompt.as_deref().is_some_and(|spec| {
+            spec.starts_with('@')
+                && homeboy::agents::agent_task_prompts::stored_prompt_ref_id(spec).is_none()
+        })
+    {
         resolve_dispatch_prompt(&mut dispatch)?;
     }
     validate_provider_evidence_inputs(&args.provider_evidence_inputs, dispatch.prompt.as_deref())?;
@@ -406,9 +425,28 @@ pub(crate) fn preflight_cook_execution_request(
     args.gates.snapshot_file_inputs()?;
     args.repro.snapshot_file_inputs()?;
     validate_cook_request_with_provenance(args, provenance)?;
-    admit_task_cook_slice(args)?;
     confirm_model_override(args)?;
     Ok(())
+}
+
+/// Check the durable identities before asking the runner about eligibility.
+pub(crate) fn precheck_cook_submission(
+    args: &mut AgentTaskCookArgs,
+    argv: &mut Vec<String>,
+) -> homeboy::core::Result<Option<agent_task_service::AgentTaskCookReport>> {
+    if let Some(key) = args.admission_key.as_deref() {
+        if let Some(report) = agent_task_service::precheck_cook_admission_key(
+            key,
+            args.dispatch.run_id.as_deref().or(args.cook_id.as_deref()),
+        )? {
+            return Ok(Some(report));
+        }
+    }
+    if let Some(head) = admit_task_cook_slice(args)? {
+        let owned = crate::command_capability::homeboy_owned_args(argv).len();
+        argv.splice(owned..owned, ["--head".to_string(), head]);
+    }
+    Ok(None)
 }
 
 /// Admit a Cook for a `--task-url` beside the Cooks already in flight for it
@@ -587,14 +625,6 @@ pub(super) fn run_preflight_cook_execution(
         record_cook_argument_provenance(&mut initial_plan, provenance);
     }
     if let Some(key) = &args.admission_key {
-        if key.trim().is_empty() {
-            return Err(homeboy::core::Error::validation_invalid_argument(
-                "admission-key",
-                "--admission-key must not be empty",
-                None,
-                None,
-            ));
-        }
         initial_plan.metadata[agent_task_service::COOK_ADMISSION_KEY_METADATA] =
             Value::String(key.clone());
     }
@@ -880,6 +910,7 @@ pub(super) fn resolve_dispatch_prompt(
     };
     let resolved = homeboy::agents::agent_task_prompts::read_prompt_input(spec)?;
     dispatch_args.prompt = Some(resolved);
+    dispatch_args.prompt_is_literal = true;
     Ok(())
 }
 

@@ -1017,10 +1017,6 @@ fn register_startup_providers_after_reconcile(
     // Register the orchestration service behind daemon HTTP control-plane
     // routes without making core depend on the agent-task subsystem.
     crate::agents::orchestration::register();
-    // Register the bench agent-task matrix provider so core's cross-rig
-    // bench comparison can project rig entries into an agent-task matrix
-    // without depending on the agent-task subsystem.
-    crate::agents::agent_task::bench_matrix_provider::register();
     // Register the agent-task terminal-recovery provider so core's job store
     // can recover terminal jobs from durable agent-task runs.
     crate::agents::api_jobs_terminal_recovery::register();
@@ -1445,6 +1441,33 @@ impl CliRuntime {
         };
         let mut cli = compiled.value;
         let command_provenance = compiled.provenance;
+        // A durable snapshot has no placement or runner to resolve. Dispatch
+        // before prefix resolution and preflight can perform additional reads.
+        if matches!(&cli.command, Commands::AgentTask(args)
+            if matches!(&args.command, crate::commands::agent_task::AgentTaskCommand::Status(status) if status.summary))
+        {
+            if let Some(path) = output_file.as_deref() {
+                if let Some(exit) = output_file_path_exit_code(path, &command_identity) {
+                    return exit;
+                }
+            }
+            crate::invocation::skip_persistence();
+            crate::commands::utils::response::set_human_output(true);
+            let code = commands::output_runtime::run_command(
+                cli.command,
+                command_spec,
+                output_file.as_deref(),
+                &command_identity,
+                command_provenance,
+                cli.placement,
+            );
+            return std::process::ExitCode::from(exit_code_to_u8(code));
+        }
+        // Forward the client's resolved wait policy rather than asking a
+        // non-TTY worker to infer it again.
+        if cli.resolve_wait_default(std::io::stdout().is_terminal()) {
+            normalized.insert(1, "--wait".to_string());
+        }
         if let (Commands::Runs(runs), Some(json_path)) = (&cli.command, output_file.as_deref()) {
             if runs.artifact_destination_conflicts_with(std::path::Path::new(json_path)) {
                 let error = crate::core::Error::validation_invalid_argument(
@@ -1538,6 +1561,15 @@ impl CliRuntime {
         // Restore command-scoped runner intent before admission and placement
         // routing inspect the typed command. Provider readiness is runner-scoped.
         normalize_agent_task_runner_option(&mut cli, &normalized);
+        if let Err(error) = normalize_runner_hosted_pin(&mut cli, &mut normalized) {
+            output_runtime::emit_json_result_for_identity(
+                Err(error),
+                output_file.as_deref(),
+                2,
+                &command_identity,
+            );
+            return std::process::ExitCode::from(2);
+        }
         crate::invocation::mark_read_only(
             crate::commands::utils::resource_policy::is_cook_state_read(&cli.command),
         );
@@ -1615,8 +1647,85 @@ impl CliRuntime {
             return std::process::ExitCode::from(2);
         }
 
+        // Cook identity belongs to the controller's durable state, not to
+        // placement. Refuse duplicates before acquiring a handoff or observing
+        // runner readiness, and carry a derived slice head into any replay.
+        if let Commands::AgentTask(agent_task) = &mut cli.command {
+            if let crate::commands::agent_task::AgentTaskCommand::Cook(cook) =
+                &mut agent_task.command
+            {
+                if !cook.preview {
+                    match crate::commands::agent_task::run::precheck_cook_submission(
+                        cook,
+                        &mut normalized,
+                    ) {
+                        Ok(None) => {}
+                        Ok(Some(report)) => {
+                            match output_runtime::emit_existing_keyed_cook(
+                                &report,
+                                output_file.as_deref(),
+                            ) {
+                                Ok(code) => {
+                                    return std::process::ExitCode::from(exit_code_to_u8(code))
+                                }
+                                Err(err) => {
+                                    output_runtime::emit_json_result_for_identity(
+                                        Err(err),
+                                        output_file.as_deref(),
+                                        2,
+                                        &command_identity,
+                                    );
+                                    return std::process::ExitCode::from(2);
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            if err.details.get(homeboy::agents::agent_task_service::CONCURRENT_TASK_COOK_DETAIL).is_some() {
+                                output_runtime::emit_duplicate_cook_result(
+                                    Err(err), output_file.as_deref(), 2, &command_identity,
+                                );
+                            } else {
+                                output_runtime::emit_json_result_for_identity(
+                                    Err(err), output_file.as_deref(), 2, &command_identity,
+                                );
+                            }
+                            return std::process::ExitCode::from(2);
+                        }
+                    }
+                }
+            }
+        }
+
+        // A resolved-but-route-less transport (evidence.transport is set) was
+        // an explicit caller choice, even though it carries no route; ambient
+        // discovery must not override that choice with an unrelated
+        // installed transport. Only truly empty context falls through here.
+        let cook_notification_commands = Self::cook_notification_commands(&cli.command);
+        if cook_notification_commands.is_some()
+            && notification_route.is_none()
+            && notification_resolution.evidence.transport.is_none()
+        {
+            notification_resolution =
+                match crate::core::notification_route_resolver::resolve_installed_with_evidence() {
+                    Ok(resolution) => resolution,
+                    Err(err) => {
+                        output_runtime::emit_json_result_for_identity(
+                            Err(err),
+                            output_file.as_deref(),
+                            2,
+                            &command_identity,
+                        );
+                        return std::process::ExitCode::from(2);
+                    }
+                };
+            notification_route = notification_resolution.route.clone();
+            if let Some(route) = &notification_route {
+                cli.notification_transport = Some(route.transport.clone());
+                cli.notification_route = Some(route.route.clone());
+            }
+        }
         // Startup creates the handoff parent before routing or supervision.
-        // Bind the explicit route now so a daemon settling that parent can
+        // Bind the resolved route now so a daemon settling that parent can
         // still notify even if no attempt was ever materialized.
         let mut cook_startup_admission =
             match crate::core::notification_route::with_current_resolution(
@@ -1640,50 +1749,17 @@ impl CliRuntime {
                 }
             };
 
-        // A resolved-but-route-less transport (evidence.transport is set) was
-        // an explicit caller choice, even though it carries no route; ambient
-        // discovery must not override that choice with an unrelated
-        // installed transport. Only truly empty context falls through here.
-        if Self::admits_ambient_notification_route(&cli.command)
-            && notification_route.is_none()
-            && notification_resolution.evidence.transport.is_none()
-        {
-            notification_resolution =
-                match crate::core::notification_route_resolver::resolve_installed_with_evidence() {
-                    Ok(resolution) => resolution,
-                    Err(err) => {
-                        output_runtime::emit_json_result_for_identity(
-                            Err(err),
-                            output_file.as_deref(),
-                            2,
-                            &command_identity,
-                        );
-                        return std::process::ExitCode::from(2);
-                    }
-                };
-            notification_route = notification_resolution.route.clone();
-            if let Some(route) = &notification_route {
-                cli.notification_transport = Some(route.transport.clone());
-                cli.notification_route = Some(route.route.clone());
-            }
-        }
-        if cli.detach_after_handoff()
-            && notification_route.is_none()
-            && matches!(
-                &cli.command,
-                Commands::AgentTask(agent_task)
-                    if matches!(
-                        &agent_task.command,
-                        crate::commands::agent_task::AgentTaskCommand::Cook(_)
+        if cli.detach_after_handoff() && notification_route.is_none() {
+            if let Some((command, status_command)) = cook_notification_commands {
+                if let Some(warning) =
+                    crate::commands::agent_task::run::detached_cook_route_less_warning(
+                        &notification_resolution.evidence,
+                        command,
+                        status_command,
                     )
-            )
-        {
-            if let Some(warning) =
-                crate::commands::agent_task::run::detached_cook_route_less_warning(
-                    &notification_resolution.evidence,
-                )
-            {
-                eprintln!("{warning}");
+                {
+                    eprintln!("{warning}");
+                }
             }
         }
 
@@ -1903,13 +1979,22 @@ impl CliRuntime {
         std::process::ExitCode::from(exit_code_to_u8(exit_code))
     }
 
-    /// Commands that create a Cook-owned durable route may ask installed extensions
-    /// to resolve an ambient destination. Previews remain entirely side-effect-free.
-    fn admits_ambient_notification_route(command: &Commands) -> bool {
+    /// Cook and cook-batch resolve caller context before placement, including
+    /// previews. Looking up a route does not admit any durable work.
+    fn cook_notification_commands(command: &Commands) -> Option<(&'static str, &'static str)> {
+        use crate::commands::agent_task::{AgentTaskCommand, AgentTaskFanoutCommand};
         let Commands::AgentTask(agent_task) = command else {
-            return false;
+            return None;
         };
-        agent_task.command.admits_durable_cook_work()
+        match &agent_task.command {
+            AgentTaskCommand::Cook(_) => Some(("cook", "homeboy agent-task status <cook-id>")),
+            AgentTaskCommand::Fanout(fanout)
+                if matches!(&fanout.command, AgentTaskFanoutCommand::CookBatch(_)) =>
+            {
+                Some(("cook-batch", "homeboy runs show <instance>"))
+            }
+            _ => None,
+        }
     }
 
     fn build_augmented_command(&self) -> Command {
@@ -2835,7 +2920,8 @@ fn preflight_hot_command(
         preflight_input,
         output_file,
         command_identity,
-        || crate::commands::resources::run_preflight(),
+        crate::commands::resources::run_preflight,
+        live_lab_readiness,
     )
 }
 
@@ -2846,9 +2932,18 @@ fn preflight_hot_command_with_input(
     output_file: Option<&str>,
     command_identity: &output::CommandIdentity,
     preflight: impl FnOnce() -> crate::commands::CmdResult<crate::commands::resources::DoctorOutput>,
+    observe_lab: impl Fn(
+        Option<&str>,
+    ) -> crate::core::Result<crate::runner::runners::LabRunnerReadiness>,
 ) -> Option<i32> {
     if controller_owned_unmaterialized_resume(cli) {
         return None;
+    }
+    let mut preflight = Some(preflight);
+    if let Some(exit_code) = run_workflow_review_test(cli, output_file, command_identity, || {
+        preflight.take().expect("single resource preflight")()
+    }) {
+        return Some(exit_code);
     }
     if let Err(err) = preflight_review_test_capability(cli) {
         output_runtime::emit_json_result_for_identity(Err(err), output_file, 2, command_identity);
@@ -2864,14 +2959,14 @@ fn preflight_hot_command_with_input(
         return Some(0);
     }
     if let Some(hot_command) = resource_policy::hot_command_for_cli(cli) {
-        if let Ok((resources, _)) = preflight() {
+        if let Ok((resources, _)) = preflight.expect("native resource preflight")() {
             let local_execution_denial = lab_local_execution_denial(cli)
                 .filter(|_| !cli.placement.is_explicit_local_override());
             let mut lab_readiness = if hot_command.lab_offload_supported {
                 parsed_command_runner_evidence(
                     cli,
                     &preflight_input,
-                    live_lab_readiness,
+                    &observe_lab,
                     crate::runner::lab_runner_wait_target,
                 )
                 .0
@@ -2890,11 +2985,7 @@ fn preflight_hot_command_with_input(
                     )
                     .is_some()
                 {
-                    match wait_for_review_runner_capacity(
-                        runner,
-                        readiness.clone(),
-                        live_lab_readiness,
-                    ) {
+                    match wait_for_review_runner_capacity(runner, readiness.clone(), &observe_lab) {
                         Ok(ready) => lab_readiness = Some(ready),
                         Err(error) => {
                             let code =
@@ -2986,6 +3077,9 @@ fn preflight_hot_command_with_input(
             );
             let required_lab_placement =
                 local_execution_denial.is_some() || required_lab_placement(cli, hot_command);
+            // ConnectedReady already includes the runner's job-binary readiness.
+            // A second PATH capability probe can reject a daemon with a valid
+            // configured binary. Dispatch owns the workload-specific checks.
             let runner_admits_offload = resource_policy::runner_admits_lab_dispatch(
                 hot_command,
                 &resources,
@@ -2994,19 +3088,6 @@ fn preflight_hot_command_with_input(
                 lab_readiness.as_ref(),
                 required_lab_placement,
             );
-            let runner_admits_offload = runner_admits_offload
-                && selected_lab_runner.is_none_or(|runner_id| {
-                    review_test_runner_requirements(cli).is_none_or(|requirements| {
-                        crate::runner::runners::runner_capability_inventory(runner_id)
-                            .map(|inventory| {
-                                requirements.is_satisfied_by(
-                                    &inventory.runtime_ids,
-                                    &inventory.capabilities,
-                                )
-                            })
-                            .unwrap_or(false)
-                    })
-                });
             let auto_local_capacity_fallback = local_execution_denial.is_none()
                 && resource_policy::admits_auto_local_capacity_fallback(
                     hot_command,
@@ -3571,6 +3652,7 @@ fn preflight_hot_command_with(
         output_file,
         command_identity,
         preflight,
+        live_lab_readiness,
     )
 }
 
@@ -3599,6 +3681,69 @@ fn nonlocal_cook_requires_durable_admission(cli: &Cli) -> bool {
                 command: crate::commands::agent_task::AgentTaskCommand::Cook(_),
             })
         )
+}
+
+/// Workflow plans describe this checkout, not a portable extension invocation.
+fn run_workflow_review_test(
+    cli: &Cli,
+    output_file: Option<&str>,
+    identity: &output::CommandIdentity,
+    preflight: impl FnOnce() -> crate::commands::CmdResult<crate::commands::resources::DoctorOutput>,
+) -> Option<i32> {
+    use crate::commands::review::{workflow_test, ReviewCommand};
+    let Commands::Review(review) = &cli.command else {
+        return None;
+    };
+    let Some(ReviewCommand::Test(args)) = &review.command else {
+        return None;
+    };
+    let result = match workflow_test::resolve(args) {
+        Err(error) => Err(error),
+        Ok(Some((_, plan))) if args.preview => Ok((serde_json::json!({ "plan": plan }), 0)),
+        Ok(Some((_, plan))) if args.preflight_only => {
+            let status = if plan.commands.is_empty() { "skipped" } else { "ready" };
+            Ok((serde_json::json!({ "preflight": status, "plan": plan }), 0))
+        }
+        Ok(Some(_)) if !cli.placement.is_explicit_local_override() && lab_local_execution_denial(cli).is_some() => {
+            Err(homeboy::core::Error::validation_invalid_argument(
+                "placement", "local review test is disabled by policy; use --placement local to opt in", None, None,
+            ))
+        }
+        Ok(Some(_)) if cli.runner.is_some() || cli.placement.requests_lab() => {
+            Err(homeboy::core::Error::validation_invalid_argument(
+                "placement", "workflow-derived review test runs in the local checkout", None, None,
+            ))
+        }
+        Ok(Some((root, plan))) => {
+            let refusal = (!plan.commands.is_empty() && !cli.placement.is_explicit_local_override())
+                .then(|| {
+                    let mut command = resource_policy::hot_command_for_cli(cli)?;
+                    command.lab_offload_supported = false;
+                    command.lab_offload_unsupported_reason = Some("workflow-derived tests run in the local checkout");
+                    let (resources, _) = preflight().ok()?;
+                    let warning = resource_policy::evaluate(command, &resources)?;
+                    resource_policy::non_interactive_preflight_error(&warning, false, is_interactive_shell(), None, false)
+                })
+                .flatten();
+            match refusal {
+                Some(error) => Err(error),
+                None => workflow_test::run(&root, plan),
+            }
+        }
+        Ok(None) if args.preview => preflight_review_test_capability(cli).map(|()| {
+            (serde_json::json!({ "plan": { "kind": "component", "command": "review test", "component": args.comp.component, "path": args.comp.path } }), 0)
+        }),
+        Ok(None) => return None,
+    };
+    let (result, code) = match result {
+        Ok((value, code)) => (Ok(value), code),
+        Err(error) => (Err(error), 2),
+    };
+    let run = output_runtime::CommandRun::from_stdout_result(result, code).with_identity(identity);
+    Some(output_runtime::OutputService::new(output_file).emit_run(
+        run,
+        crate::command_contract::CommandOutputFileMode::GenericEnvelope,
+    ))
 }
 
 /// `review test --preflight-only`: stop once the capability preflight passed.
@@ -3676,43 +3821,6 @@ fn review_test_config_provenance(
         source.component_id,
         source.source_path.display()
     )
-}
-
-/// Runtimes and capabilities a runner must offer to admit a portable review test.
-struct ReviewTestRunnerRequirements {
-    required_runtimes: std::collections::BTreeSet<String>,
-    required_capabilities: std::collections::BTreeSet<String>,
-}
-
-impl ReviewTestRunnerRequirements {
-    fn is_satisfied_by(
-        &self,
-        runtime_ids: &std::collections::BTreeSet<String>,
-        capabilities: &std::collections::BTreeSet<String>,
-    ) -> bool {
-        self.required_runtimes.is_subset(runtime_ids)
-            && self.required_capabilities.is_subset(capabilities)
-    }
-}
-
-fn review_test_runner_requirements(cli: &Cli) -> Option<ReviewTestRunnerRequirements> {
-    let Commands::Review(review) = &cli.command else {
-        return None;
-    };
-    let crate::commands::review::ReviewCommand::Test(test) = review.command.as_ref()? else {
-        return None;
-    };
-    let contract = test.lab_contract();
-    contract
-        .is_portable()
-        .then(|| ReviewTestRunnerRequirements {
-            required_runtimes: ["homeboy".to_string()].into(),
-            required_capabilities: contract
-                .extra_required_capabilities
-                .iter()
-                .map(|capability| (*capability).to_string())
-                .collect(),
-        })
 }
 
 fn review_test_deferred_workload_eligible(
@@ -3872,6 +3980,37 @@ fn explicit_runner_from_args(args: &[String]) -> Option<String> {
         }
     }
     None
+}
+
+/// Resolve a global `--runner` pin inside a runner-hosted exec before any
+/// admission or placement consumer reads it. A pin naming the hosting runner
+/// executes in place, so it is removed from both the typed CLI and the argv;
+/// a pin naming another runner is a validation error.
+fn normalize_runner_hosted_pin(
+    cli: &mut Cli,
+    normalized_args: &mut Vec<String>,
+) -> crate::core::Result<()> {
+    let Some(hosted) = crate::core::resource_policy_context::runner_hosted_runner_id() else {
+        return Ok(());
+    };
+    let explicit = cli.runner.take();
+    let pinned = explicit.is_some();
+    cli.runner =
+        crate::core::parsed_command_preflight::resolve_hosted_runner_pin(explicit, Some(&hosted))?;
+    if pinned && cli.runner.is_none() {
+        let mut args = std::mem::take(normalized_args).into_iter();
+        while let Some(arg) = args.next() {
+            if arg == "--" {
+                normalized_args.push(arg);
+                normalized_args.extend(args.by_ref());
+            } else if arg == "--runner" {
+                args.next();
+            } else if !arg.starts_with("--runner=") {
+                normalized_args.push(arg);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn is_runs_artifact_get_runner_option(args: &[String]) -> bool {
@@ -4141,7 +4280,15 @@ mod tests {
             ResourceAdmissionEvidence,
         };
         for args in [
-            vec!["homeboy", "--placement", "local", "bench"],
+            vec![
+                "homeboy",
+                "--placement",
+                "local",
+                "workload",
+                "run",
+                "--kind",
+                "bench",
+            ],
             vec!["homeboy", "agent-task", "status", "run-123"],
             vec!["homeboy", "runs", "list", "--kind", "agent-task"],
             vec!["homeboy", "runs", "logs", "run-123"],
@@ -4430,7 +4577,7 @@ mod tests {
     fn placing_commands_keep_live_runner_admission() {
         let _lock = env_lock().lock().unwrap_or_else(|err| err.into_inner());
         for args in [
-            vec!["homeboy", "bench"],
+            vec!["homeboy", "workload", "run", "--kind", "bench"],
             vec![
                 "homeboy",
                 "agent-task",
@@ -4902,6 +5049,61 @@ mod tests {
                     ["placement"]["local_fallback"],
                 false
             );
+        });
+    }
+
+    #[test]
+    fn full_review_auto_dispatches_to_a_ready_runner_on_a_cool_controller() {
+        use crate::core::parsed_command_preflight;
+        use crate::runner::runners::{LabRunnerReadiness, LabRunnerReadinessState};
+        use homeboy_lab_contract::EffectiveExecutionPlacement;
+
+        crate::test_support::with_isolated_home(|_| {
+            let fixture = tempfile::tempdir().unwrap();
+            std::fs::write(
+                fixture.path().join("homeboy.json"),
+                r#"{"id":"review-ready-fixture","scripts":{"test":["./test.sh"]}}"#,
+            )
+            .unwrap();
+            for action in ["test", "lint"] {
+                let _scope = parsed_command_preflight::isolate_captured_result_for_test();
+                let argv = [
+                    "homeboy",
+                    "--placement",
+                    "auto",
+                    "review",
+                    action,
+                    "--path",
+                    fixture.path().to_str().unwrap(),
+                ];
+                let cli = Cli::parse_from(argv);
+                let argv = argv.map(str::to_owned);
+                let input = resource_policy::parsed_command_preflight_input(&cli, &argv);
+                let mut resources = hot_resources();
+                resources.recommendation = crate::commands::resources::ResourceRecommendation::Ok;
+                resources.load.recommendation = resources.recommendation;
+                assert_eq!(
+                    preflight_hot_command_with_input(
+                        &cli,
+                        &argv,
+                        input,
+                        None,
+                        &output::CommandIdentity::with_operation("review", action),
+                        || Ok((resources, 0)),
+                        |_| Ok(LabRunnerReadiness {
+                            state: LabRunnerReadinessState::ConnectedReady,
+                            selected_runner_id: Some("ready-lab".into()),
+                            available_runner_ids: vec!["ready-lab".into()],
+                            reasons: vec![],
+                            remediation_commands: vec![],
+                        }),
+                    ),
+                    None
+                );
+                let result = parsed_command_preflight::captured_result().unwrap();
+                assert_eq!(result.placement.selected, EffectiveExecutionPlacement::Lab);
+                assert_eq!(result.generic_route_runner_id.as_deref(), Some("ready-lab"));
+            }
         });
     }
 
@@ -5734,69 +5936,6 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn ambient_notification_discovery_admission_is_shared_by_cook_and_cook_batch() {
-        let cook =
-            Cli::try_parse_from(["homeboy", "agent-task", "cook", "--to-worktree", "fixture"])
-                .expect("parse Cook invocation");
-        let cook_preview = Cli::try_parse_from([
-            "homeboy",
-            "agent-task",
-            "cook",
-            "--to-worktree",
-            "fixture",
-            "--preview",
-        ])
-        .expect("parse Cook preview");
-        let cook_batch = Cli::try_parse_from([
-            "homeboy",
-            "agent-task",
-            "fanout",
-            "cook-batch",
-            "--repo",
-            "fixture",
-            "https://github.com/Extra-Chill/homeboy/issues/14195",
-        ])
-        .expect("parse cook-batch invocation");
-        let cook_batch_preview = Cli::try_parse_from([
-            "homeboy",
-            "agent-task",
-            "fanout",
-            "cook-batch",
-            "--repo",
-            "fixture",
-            "--preview",
-            "https://github.com/Extra-Chill/homeboy/issues/14195",
-        ])
-        .expect("parse cook-batch preview");
-
-        assert!(CliRuntime::admits_ambient_notification_route(&cook.command));
-        assert!(!CliRuntime::admits_ambient_notification_route(
-            &cook_batch.command
-        ));
-        let cook_batch_run = Cli::try_parse_from([
-            "homeboy",
-            "agent-task",
-            "fanout",
-            "cook-batch",
-            "--repo",
-            "fixture",
-            "--run-plan",
-            "https://github.com/Extra-Chill/homeboy/issues/14195",
-        ])
-        .expect("parse admitted batch");
-        assert!(CliRuntime::admits_ambient_notification_route(
-            &cook_batch_run.command
-        ));
-        assert!(!CliRuntime::admits_ambient_notification_route(
-            &cook_preview.command
-        ));
-        assert!(!CliRuntime::admits_ambient_notification_route(
-            &cook_batch_preview.command
-        ));
-    }
-
-    #[cfg(unix)]
-    #[test]
     fn ambient_notification_discovery_is_gated_to_valid_cook_execution() {
         crate::test_support::with_isolated_home(|home| {
             let sentinel = home.path().join("resolver-invoked");
@@ -6543,6 +6682,93 @@ mod tests {
             Some("homeboy-lab"),
             "hot-machine admission must receive the runner selected in pinned argv"
         );
+    }
+
+    /// Resolve `review test --runner <runner>` through the runner-intent entry
+    /// point, optionally as a runner-hosted exec on `homeboy-lab`.
+    fn resolve_review_test_runner_pin(
+        hosted: bool,
+        runner: &str,
+    ) -> crate::core::Result<homeboy::core::parsed_command_preflight::ParsedCommandPreflightResult>
+    {
+        let hosted_env = crate::runner::RUNNER_HOSTED_EXEC_ENV;
+        let lab_env = crate::core::observation::LAB_OFFLOAD_METADATA_ENV;
+        if hosted {
+            std::env::set_var(hosted_env, "1");
+            std::env::set_var(
+                lab_env,
+                r#"{"schema":"homeboy/lab-offload-subprocess/v1","runner_id":"homeboy-lab"}"#,
+            );
+        } else {
+            std::env::remove_var(hosted_env);
+            std::env::remove_var(lab_env);
+        }
+        let mut normalized = argv(&[
+            "homeboy",
+            "review",
+            "test",
+            "--path",
+            "/tmp/fixture",
+            "--runner",
+            runner,
+        ]);
+        let mut cli = Cli::parse_from(&normalized);
+        let normalized_result = normalize_runner_hosted_pin(&mut cli, &mut normalized);
+        std::env::remove_var(hosted_env);
+        std::env::remove_var(lab_env);
+        normalized_result?;
+        let input = resource_policy::parsed_command_preflight_input(&cli, &normalized);
+        homeboy::core::parsed_command_preflight::resolve_with_local_execution_policy(
+            normalized,
+            input,
+            homeboy::core::parsed_command_preflight::ParsedCommandPolicySnapshot {
+                resource_admission_evidence:
+                    homeboy::core::parsed_command_preflight::ResourceAdmissionEvidence::Unavailable,
+                resource_policy: None,
+                lab_readiness: None,
+                selected_runner_id: cli.runner.clone(),
+                generic_route: generic_route_policy_snapshot(&cli, cli.runner.clone()),
+                deferred_pressure_refusal: false,
+                runner_admitted: false,
+                auto_local_capacity_fallback: false,
+            },
+            None,
+        )
+    }
+
+    #[test]
+    fn runner_hosted_pin_of_hosting_runner_resolves_in_place() {
+        let _lock = env_lock().lock().unwrap_or_else(|err| err.into_inner());
+
+        let result = resolve_review_test_runner_pin(true, "homeboy-lab")
+            .expect("a pin naming the hosting runner executes in place without admission");
+
+        assert_eq!(result.input.runner, RunnerIntent::Default);
+        assert_eq!(result.selected_runner_id, None);
+        assert!(result.placement.runner.is_none());
+        assert!(!result.normalized_args.iter().any(|arg| arg == "--runner"));
+    }
+
+    #[test]
+    fn runner_hosted_pin_of_other_runner_names_both_runners() {
+        let _lock = env_lock().lock().unwrap_or_else(|err| err.into_inner());
+
+        let error = resolve_review_test_runner_pin(true, "other")
+            .expect_err("a different runner cannot be pinned from inside a runner");
+
+        assert_eq!(error.details["field"], "runner");
+        assert!(error.message.contains("other"), "{}", error.message);
+        assert!(error.message.contains("homeboy-lab"), "{}", error.message);
+    }
+
+    #[test]
+    fn runner_pin_outside_runner_hosted_exec_still_requires_admission() {
+        let _lock = env_lock().lock().unwrap_or_else(|err| err.into_inner());
+
+        let error = resolve_review_test_runner_pin(false, "homeboy-lab")
+            .expect_err("an unhosted pin still requires readiness evidence");
+
+        assert_eq!(error.details["field"], "selected_runner_id");
     }
 
     #[test]

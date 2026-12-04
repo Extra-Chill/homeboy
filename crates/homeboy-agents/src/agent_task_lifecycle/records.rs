@@ -294,6 +294,12 @@ pub struct AgentTaskRunRecord {
     /// records copied through deep Cook call stacks stay small.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cook_continuation: Option<Box<CookContinuation>>,
+    /// What the owning Cook declared for this attempt (#20062), copied from
+    /// its recipe when the attempt registers with the Cook through the
+    /// lifecycle store that owns both, so read-time classification never
+    /// consults a recipe outside that store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cook_declaration: Option<CookDeclaration>,
     /// The run's canonical execution placement decision. The record is its
     /// only owner; it changes only through
     /// [`AgentTaskRunRecord::adopt_execution_placement`].
@@ -755,6 +761,7 @@ impl AgentTaskRunRecord {
             detached_handoff: None,
             run_owners: Vec::new(),
             cook_continuation: None,
+            cook_declaration: None,
             execution_placement_decision: None,
             lab_preacceptance: None,
             candidate_adoption: None,
@@ -1112,6 +1119,16 @@ impl AgentTaskRunRecord {
     #[cfg(any(test, feature = "test-support"))]
     pub fn set_detached_handoff_for_test(&mut self, handoff: Option<DetachedHandoff>) {
         self.detached_handoff = handoff;
+    }
+
+    /// What the owning Cook declared for this attempt, or `None` for a run
+    /// outside any Cook or registered without a readable recipe.
+    pub fn cook_declaration(&self) -> Option<CookDeclaration> {
+        self.cook_declaration
+    }
+
+    pub(crate) fn set_cook_declaration(&mut self, declaration: Option<CookDeclaration>) {
+        self.cook_declaration = declaration;
     }
 
     pub fn cook_continuation(&self) -> Option<&CookContinuation> {

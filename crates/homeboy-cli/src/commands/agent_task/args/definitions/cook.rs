@@ -118,6 +118,9 @@ pub struct ReproGateArgs {
     /// snapshots the exact file bytes before submission.
     #[arg(long = "repro-file", value_name = "PATH", value_hint = clap::ValueHint::FilePath)]
     pub repro_file: Vec<String>,
+    /// Source paths keyed by their index in the snapshotted repro list.
+    #[arg(skip)]
+    pub(crate) snapshotted_repro_files: BTreeMap<usize, String>,
 }
 
 impl ReproGateArgs {
@@ -133,6 +136,7 @@ impl ReproGateArgs {
                 AgentTaskGateVisibility::Visible,
                 AgentTaskGateRevealPolicy::FullEvidence,
             )?;
+            self.snapshotted_repro_files.insert(self.repro.len(), path);
             self.repro.push(program);
         }
         Ok(())
@@ -388,7 +392,7 @@ pub struct VerifyGateArgs {
     /// controller's invocation directory.
     #[arg(long = "private-verify-file", value_name = "PATH", value_hint = clap::ValueHint::FilePath)]
     pub private_verify_file: Vec<String>,
-    /// Attach `homeboy bench compare` as a visible gate. The file is a bench
+    /// Attach `homeboy workload compare --kind bench` as a visible gate. The file is a bench
     /// compare spec (JSON: component, path, corpus, runner, fail_on,
     /// timeout_seconds). The gate compares the Cook's immutable base with the
     /// candidate checkout and passes or fails by the spec's `fail_on`
@@ -421,8 +425,10 @@ pub struct VerifyGateArgs {
     )]
     #[arg(value_parser = ["ordered-fail-fast", "continue-all"])]
     pub gate_execution_policy: String,
-    /// How Cook handles gates already failing on the base commit.
-    #[arg(long, default_value = "new-failures-only", value_parser = ["strict", "new-failures-only"])]
+    /// How Cook handles gates already failing on the base commit: `strict`
+    /// stops before dispatch, `new-failures-only` excuses failures the base
+    /// shares, `require-pass` records the base but requires every gate to pass.
+    #[arg(long, default_value = "new-failures-only", value_parser = ["strict", "new-failures-only", "require-pass"])]
     pub baseline_policy: String,
     /// Wall-clock timeout, in seconds, for each verification gate command
     /// (default 1800 = 30 min). A gate exceeding this fails. `None` when not
@@ -587,15 +593,17 @@ impl VerifyGateArgs {
 
     /// Append a controller-derived public gate with inline provenance, unless
     /// the identical program is already declared.
-    pub(crate) fn push_controller_verify(&mut self, program: String) {
+    pub(crate) fn push_controller_verify(&mut self, program: String, source_kind: &str) {
         if self.verify.contains(&program) || self.private_verify.contains(&program) {
             return;
         }
-        self.input_sources.push(inline_gate_source(
+        let mut source = inline_gate_source(
             &program,
             AgentTaskGateVisibility::Visible,
             AgentTaskGateRevealPolicy::FullEvidence,
-        ));
+        );
+        source.source_kind = source_kind.to_string();
+        self.input_sources.push(source);
         self.verify.push(program);
     }
 
@@ -605,14 +613,13 @@ impl VerifyGateArgs {
         if self.verify.contains(&program) || self.private_verify.contains(&program) {
             return;
         }
-        self.input_sources.insert(
-            0,
-            inline_gate_source(
-                &program,
-                AgentTaskGateVisibility::Visible,
-                AgentTaskGateRevealPolicy::FullEvidence,
-            ),
+        let mut source = inline_gate_source(
+            &program,
+            AgentTaskGateVisibility::Visible,
+            AgentTaskGateRevealPolicy::FullEvidence,
         );
+        source.source_kind = "homeboy-injected".to_string();
+        self.input_sources.insert(0, source);
         self.verify.insert(0, program);
     }
 
@@ -644,12 +651,6 @@ impl VerifyGateArgs {
             }
             return Ok(());
         }
-        for spec in std::mem::take(&mut self.verify_bench) {
-            let program = bench_gate_program(&spec)?;
-            if !self.verify.contains(&program) {
-                self.verify.push(program);
-            }
-        }
         self.input_sources.extend(self.verify.iter().map(|program| {
             inline_gate_source(
                 program,
@@ -657,6 +658,19 @@ impl VerifyGateArgs {
                 AgentTaskGateRevealPolicy::FullEvidence,
             )
         }));
+        for spec in std::mem::take(&mut self.verify_bench) {
+            let program = bench_gate_program(&spec)?;
+            if !self.verify.contains(&program) {
+                let mut source = inline_gate_source(
+                    &program,
+                    AgentTaskGateVisibility::Visible,
+                    AgentTaskGateRevealPolicy::FullEvidence,
+                );
+                source.source_kind = "verify-bench".to_string();
+                self.input_sources.push(source);
+                self.verify.push(program);
+            }
+        }
         self.input_sources
             .extend(self.private_verify.iter().map(|program| {
                 inline_gate_source(
@@ -701,8 +715,8 @@ fn bench_gate_program(path: &str) -> homeboy::core::Result<String> {
             None,
         )
     })?;
-    let spec = homeboy::core::bench_compare::BenchCompareSpec::parse(&json)?;
-    homeboy::core::bench_compare::cook_gate_program(&spec)
+    let spec = homeboy::core::extension::workload::corpus::BenchCompareSpec::parse(&json)?;
+    homeboy::core::extension::workload::corpus::cook_gate_program(&spec)
 }
 
 fn inline_gate_source(
@@ -854,10 +868,10 @@ impl From<VerifyGateArgs> for VerifyGateOptions {
                 "continue-all" => AgentTaskGateExecutionPolicy::ContinueAll,
                 _ => AgentTaskGateExecutionPolicy::OrderedFailFast,
             },
-            baseline_policy: if args.baseline_policy == "strict" {
-                homeboy::agents::agent_task_gate::BaselinePolicy::Strict
-            } else {
-                homeboy::agents::agent_task_gate::BaselinePolicy::NewFailuresOnly
+            baseline_policy: match args.baseline_policy.as_str() {
+                "strict" => homeboy::agents::agent_task_gate::BaselinePolicy::Strict,
+                "require-pass" => homeboy::agents::agent_task_gate::BaselinePolicy::RequirePass,
+                _ => homeboy::agents::agent_task_gate::BaselinePolicy::NewFailuresOnly,
             },
             gate_timeout_seconds,
             gate_heartbeat_interval_seconds: args.gate_heartbeat_interval_seconds,
@@ -1366,10 +1380,10 @@ mod tests {
         assert!(gates.verify_bench.is_empty());
         assert_eq!(
             gates.verify,
-            vec!["homeboy bench compare --cook-gate --base __HOMEBOY_COOK_BASE_SHA__ --head WORKTREE --path . --corpus '$CAPTURE' --fail-on regressions".to_string()]
+            vec!["homeboy workload compare --kind bench --cook-gate --base __HOMEBOY_COOK_BASE_SHA__ --head WORKTREE --path . --corpus '$CAPTURE' --fail-on regressions".to_string()]
         );
         assert_eq!(gates.input_sources.len(), 1);
-        assert_eq!(gates.input_sources[0].source_kind, "inline");
+        assert_eq!(gates.input_sources[0].source_kind, "verify-bench");
 
         fs::write(&spec, r#"{"corpus":"/c","base":"main"}"#).expect("pin base");
         let mut pinned =
@@ -1865,9 +1879,8 @@ pub struct AgentTaskCookArgs {
     /// `repo@fix-1234-x`. Existing destinations are reused. A missing destination
     /// is created after durable Cook admission through Homeboy's native
     /// worktree lifecycle. When omitted, an explicit
-    /// --cwd is the canonical destination. Otherwise, --repo plus --task-url
-    /// derives an issue-owned destination through Homeboy's native worktree
-    /// lifecycle.
+    /// --cwd is the canonical destination. Otherwise, --repo plus --head (or
+    /// --task-url) derives it; a handle disagreeing with --head is refused.
     /// An explicit --workspace or --cwd Git checkout
     /// can infer --repo when its remote maps to exactly one
     /// configured component; an explicit --repo must match that checkout. When
