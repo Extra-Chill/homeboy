@@ -1492,8 +1492,11 @@ fn recorded_gate_and_hydration_lines(payload: &Value) -> Vec<String> {
         let root = string_value(step, &["package_root"])
             .map(|root| format!(" in {root}"))
             .unwrap_or_default();
+        let cache = string_value(step, &["cache"])
+            .map(|cache| format!(", cache {cache}"))
+            .unwrap_or_default();
         lines.push(format!(
-            "Dependency hydration: {} `{}`{root} (exit {})",
+            "Dependency hydration: {} `{}`{root} (exit {}{cache})",
             string_value(step, &["provider"]).unwrap_or("unknown"),
             string_value(step, &["command"]).unwrap_or_default(),
             step["exit_code"].as_i64().unwrap_or_default(),
