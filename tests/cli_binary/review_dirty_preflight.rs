@@ -37,6 +37,21 @@ fn dirty_detached_review_acknowledges_then_terminalizes_with_its_root_cause() {
     let handoff: Value = serde_json::from_slice(&launcher.stdout).expect("handoff JSON");
     assert_eq!(handoff["schema"], "homeboy/review-local-handoff/v1");
     let run_id = handoff["run_id"].as_str().expect("handoff run id");
+    assert_eq!(
+        handoff["watch_command"],
+        format!("homeboy runs watch {run_id}")
+    );
+    assert_eq!(
+        handoff["logs_command"],
+        format!("homeboy runs logs {run_id}")
+    );
+    assert_eq!(
+        handoff["wait_command"],
+        format!(
+            "homeboy --wait --placement local review fixture --path {} --changed-only --summary",
+            homeboy::core::engine::shell::quote_args(&[repository.display().to_string()])
+        )
+    );
 
     // The launcher has exited. Starting a new real CLI process immediately
     // exercises the watcher against the detached child's persisted ownership.
@@ -55,6 +70,21 @@ fn dirty_detached_review_acknowledges_then_terminalizes_with_its_root_cause() {
     let watched: Value = serde_json::from_slice(&watch.stdout).expect("watch JSON");
     assert_eq!(watched["data"]["payload"]["status"], "error", "{watched:#}");
     assert_eq!(watched["data"]["payload"]["terminal"], true, "{watched:#}");
+
+    let logs = homeboy(fixture.path(), |command| {
+        command.args(["runs", "logs", run_id]);
+    });
+    assert_eq!(logs.status.code(), Some(0), "{logs:?}");
+    let logged: Value = serde_json::from_slice(&logs.stdout).expect("logs JSON");
+    let snapshot = &logged["data"];
+    assert_eq!(snapshot["run_id"], run_id, "{logged:#}");
+    assert_eq!(snapshot["status"], "error", "{logged:#}");
+    assert!(
+        snapshot["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("Review tests require a clean component checkout")),
+        "{logged:#}"
+    );
 
     let show = homeboy(fixture.path(), |command| {
         command.args(["runs", "show", run_id]);

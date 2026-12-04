@@ -118,6 +118,9 @@ pub struct ReproGateArgs {
     /// snapshots the exact file bytes before submission.
     #[arg(long = "repro-file", value_name = "PATH", value_hint = clap::ValueHint::FilePath)]
     pub repro_file: Vec<String>,
+    /// Source paths keyed by their index in the snapshotted repro list.
+    #[arg(skip)]
+    pub(crate) snapshotted_repro_files: BTreeMap<usize, String>,
 }
 
 impl ReproGateArgs {
@@ -133,6 +136,7 @@ impl ReproGateArgs {
                 AgentTaskGateVisibility::Visible,
                 AgentTaskGateRevealPolicy::FullEvidence,
             )?;
+            self.snapshotted_repro_files.insert(self.repro.len(), path);
             self.repro.push(program);
         }
         Ok(())
@@ -589,15 +593,17 @@ impl VerifyGateArgs {
 
     /// Append a controller-derived public gate with inline provenance, unless
     /// the identical program is already declared.
-    pub(crate) fn push_controller_verify(&mut self, program: String) {
+    pub(crate) fn push_controller_verify(&mut self, program: String, source_kind: &str) {
         if self.verify.contains(&program) || self.private_verify.contains(&program) {
             return;
         }
-        self.input_sources.push(inline_gate_source(
+        let mut source = inline_gate_source(
             &program,
             AgentTaskGateVisibility::Visible,
             AgentTaskGateRevealPolicy::FullEvidence,
-        ));
+        );
+        source.source_kind = source_kind.to_string();
+        self.input_sources.push(source);
         self.verify.push(program);
     }
 
@@ -607,14 +613,13 @@ impl VerifyGateArgs {
         if self.verify.contains(&program) || self.private_verify.contains(&program) {
             return;
         }
-        self.input_sources.insert(
-            0,
-            inline_gate_source(
-                &program,
-                AgentTaskGateVisibility::Visible,
-                AgentTaskGateRevealPolicy::FullEvidence,
-            ),
+        let mut source = inline_gate_source(
+            &program,
+            AgentTaskGateVisibility::Visible,
+            AgentTaskGateRevealPolicy::FullEvidence,
         );
+        source.source_kind = "homeboy-injected".to_string();
+        self.input_sources.insert(0, source);
         self.verify.insert(0, program);
     }
 
@@ -646,12 +651,6 @@ impl VerifyGateArgs {
             }
             return Ok(());
         }
-        for spec in std::mem::take(&mut self.verify_bench) {
-            let program = bench_gate_program(&spec)?;
-            if !self.verify.contains(&program) {
-                self.verify.push(program);
-            }
-        }
         self.input_sources.extend(self.verify.iter().map(|program| {
             inline_gate_source(
                 program,
@@ -659,6 +658,19 @@ impl VerifyGateArgs {
                 AgentTaskGateRevealPolicy::FullEvidence,
             )
         }));
+        for spec in std::mem::take(&mut self.verify_bench) {
+            let program = bench_gate_program(&spec)?;
+            if !self.verify.contains(&program) {
+                let mut source = inline_gate_source(
+                    &program,
+                    AgentTaskGateVisibility::Visible,
+                    AgentTaskGateRevealPolicy::FullEvidence,
+                );
+                source.source_kind = "verify-bench".to_string();
+                self.input_sources.push(source);
+                self.verify.push(program);
+            }
+        }
         self.input_sources
             .extend(self.private_verify.iter().map(|program| {
                 inline_gate_source(
@@ -1371,7 +1383,7 @@ mod tests {
             vec!["homeboy workload compare --kind bench --cook-gate --base __HOMEBOY_COOK_BASE_SHA__ --head WORKTREE --path . --corpus '$CAPTURE' --fail-on regressions".to_string()]
         );
         assert_eq!(gates.input_sources.len(), 1);
-        assert_eq!(gates.input_sources[0].source_kind, "inline");
+        assert_eq!(gates.input_sources[0].source_kind, "verify-bench");
 
         fs::write(&spec, r#"{"corpus":"/c","base":"main"}"#).expect("pin base");
         let mut pinned =
@@ -1864,9 +1876,8 @@ pub struct AgentTaskCookArgs {
     /// `repo@fix-1234-x`. Existing destinations are reused. A missing destination
     /// is created after durable Cook admission through Homeboy's native
     /// worktree lifecycle. When omitted, an explicit
-    /// --cwd is the canonical destination. Otherwise, --repo plus --task-url
-    /// derives an issue-owned destination through Homeboy's native worktree
-    /// lifecycle.
+    /// --cwd is the canonical destination. Otherwise, --repo plus --head (or
+    /// --task-url) derives it; a handle disagreeing with --head is refused.
     /// An explicit --workspace or --cwd Git checkout
     /// can infer --repo when its remote maps to exactly one
     /// configured component; an explicit --repo must match that checkout. When

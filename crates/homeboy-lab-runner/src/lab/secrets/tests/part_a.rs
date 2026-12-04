@@ -26,13 +26,13 @@ fn declared_agent_task_secret_env_parses_repeated_and_equals_args() {
 }
 
 #[test]
-fn declared_agent_task_secret_env_ignores_trace_secret_env() {
+fn declared_agent_task_secret_env_ignores_other_commands() {
     let names = declared_agent_task_secret_env(&[
         "homeboy".to_string(),
+        "workload".to_string(),
+        "run".to_string(),
+        "--kind".to_string(),
         "trace".to_string(),
-        "compare".to_string(),
-        "woocommerce-gateway-stripe".to_string(),
-        "real-wallet".to_string(),
         "--secret-env=STRIPE_SECRET_KEY".to_string(),
     ]);
 
@@ -40,98 +40,33 @@ fn declared_agent_task_secret_env_ignores_trace_secret_env() {
 }
 
 #[test]
-fn declared_trace_secret_env_parses_repeated_and_equals_args_after_global_flags() {
-    let names = declared_trace_secret_env(&[
-        "homeboy".to_string(),
-        "--runner".to_string(),
-        "homeboy-lab".to_string(),
-        "trace".to_string(),
-        "compare".to_string(),
-        "woocommerce-gateway-stripe".to_string(),
-        "real-wallet".to_string(),
-        "--secret-env".to_string(),
-        "STRIPE_PUBLISHABLE_KEY".to_string(),
-        "--secret-env=STRIPE_SECRET_KEY".to_string(),
-        "--secret-env".to_string(),
-        "STRIPE_SECRET_KEY".to_string(),
-    ]);
-
-    assert_eq!(
-        names,
-        vec![
-            "STRIPE_PUBLISHABLE_KEY".to_string(),
-            "STRIPE_SECRET_KEY".to_string(),
-        ]
-    );
-}
-
-#[test]
-fn trace_project_id_from_args_reads_compare_and_component_forms() {
-    assert_eq!(
-        trace_project_id_from_args(&[
-            "homeboy".to_string(),
-            "trace".to_string(),
-            "compare".to_string(),
-            "woocommerce-gateway-stripe".to_string(),
-            "real-wallet".to_string(),
-        ]),
-        Some("woocommerce-gateway-stripe".to_string())
-    );
-    assert_eq!(
-        trace_project_id_from_args(&[
-            "homeboy".to_string(),
-            "--runner".to_string(),
-            "homeboy-lab".to_string(),
-            "trace".to_string(),
-            "compare".to_string(),
-            "woocommerce-gateway-stripe".to_string(),
-            "real-wallet".to_string(),
-        ]),
-        Some("woocommerce-gateway-stripe".to_string())
-    );
-    assert_eq!(
-        trace_project_id_from_args(&[
-            "homeboy".to_string(),
-            "trace".to_string(),
-            "compare-variant".to_string(),
-            "--component".to_string(),
-            "woocommerce-gateway-stripe".to_string(),
-            "--scenario".to_string(),
-            "real-wallet".to_string(),
-        ]),
-        Some("woocommerce-gateway-stripe".to_string())
-    );
-}
-
-#[test]
 fn lab_secret_env_handoff_plan_reports_redacted_env_delta_and_exact_names() {
     let args = vec![
         "homeboy".to_string(),
-        "trace".to_string(),
-        "compare".to_string(),
-        "woocommerce-gateway-stripe".to_string(),
-        "real-wallet".to_string(),
-        "--secret-env=HOMEBOY_TRACE_HANDOFF_SECRET_TEST".to_string(),
+        "agent-task".to_string(),
+        "cook".to_string(),
+        "--secret-env=HOMEBOY_TASK_HANDOFF_SECRET_TEST".to_string(),
     ];
     let mut env_delta = HashMap::new();
     env_delta.insert(
         "HOMEBOY_PUBLIC_CONTEXT".to_string(),
         "still-redacted-in-diagnostics".to_string(),
     );
-    std::env::set_var("HOMEBOY_TRACE_HANDOFF_SECRET_TEST", "trace-secret-value");
+    std::env::set_var("HOMEBOY_TASK_HANDOFF_SECRET_TEST", "task-secret-value");
 
-    let plan = build_lab_secret_env_handoff_plan(&[LabSecretEnvSource::Trace], &args, env_delta)
-        .expect("handoff plan");
+    let plan =
+        build_lab_secret_env_handoff_plan(&[LabSecretEnvSource::AgentTask], &args, env_delta)
+            .expect("handoff plan");
 
     assert_eq!(
         plan.env_delta
-            .get("HOMEBOY_TRACE_HANDOFF_SECRET_TEST")
+            .get("HOMEBOY_TASK_HANDOFF_SECRET_TEST")
             .map(String::as_str),
-        Some("trace-secret-value")
+        Some("task-secret-value")
     );
     assert_eq!(
         plan.secret_env_names,
-        vec!["HOMEBOY_TRACE_HANDOFF_SECRET_TEST".to_string()]
+        vec!["HOMEBOY_TASK_HANDOFF_SECRET_TEST".to_string()]
     );
     assert_eq!(
         plan.secret_env_plan
@@ -141,8 +76,8 @@ fn lab_secret_env_handoff_plan_reports_redacted_env_delta_and_exact_names() {
     );
     assert!(plan.runner_deferred_secret_env.is_empty());
     let materialized = plan.secret_env_plan.materialize([(
-        "HOMEBOY_TRACE_HANDOFF_SECRET_TEST".to_string(),
-        "trace-secret-value".to_string(),
+        "HOMEBOY_TASK_HANDOFF_SECRET_TEST".to_string(),
+        "task-secret-value".to_string(),
     )]);
     assert_eq!(
         plan.env_delta,
@@ -150,9 +85,9 @@ fn lab_secret_env_handoff_plan_reports_redacted_env_delta_and_exact_names() {
     );
     let rendered = plan.diagnostics.to_string();
     assert!(rendered.contains("homeboy/lab-secret-env-handoff/v1"));
-    assert!(rendered.contains("HOMEBOY_TRACE_HANDOFF_SECRET_TEST"));
+    assert!(rendered.contains("HOMEBOY_TASK_HANDOFF_SECRET_TEST"));
     assert!(rendered.contains("HOMEBOY_PUBLIC_CONTEXT"));
-    assert!(!rendered.contains("trace-secret-value"));
+    assert!(!rendered.contains("task-secret-value"));
     assert!(!rendered.contains("still-redacted-in-diagnostics"));
     let entries: Vec<SecretEnvHandoffEntry> =
         serde_json::from_value(plan.diagnostics["entries"].clone()).expect("typed entries");
@@ -168,7 +103,7 @@ fn lab_secret_env_handoff_plan_reports_redacted_env_delta_and_exact_names() {
                 remediation: None,
             },
             SecretEnvHandoffEntry {
-                name: "HOMEBOY_TRACE_HANDOFF_SECRET_TEST".to_string(),
+                name: "HOMEBOY_TASK_HANDOFF_SECRET_TEST".to_string(),
                 owner: "controller".to_string(),
                 source: "env".to_string(),
                 destination: "runner".to_string(),
@@ -178,21 +113,19 @@ fn lab_secret_env_handoff_plan_reports_redacted_env_delta_and_exact_names() {
         ]
     );
 
-    std::env::remove_var("HOMEBOY_TRACE_HANDOFF_SECRET_TEST");
+    std::env::remove_var("HOMEBOY_TASK_HANDOFF_SECRET_TEST");
 }
 
 #[test]
 fn lab_secret_env_handoff_plan_consumes_declared_sources_only() {
     let args = vec![
         "homeboy".to_string(),
-        "trace".to_string(),
-        "compare".to_string(),
-        "woocommerce-gateway-stripe".to_string(),
-        "real-wallet".to_string(),
-        "--secret-env=HOMEBOY_UNDECLARED_TRACE_SECRET_TEST".to_string(),
+        "agent-task".to_string(),
+        "cook".to_string(),
+        "--secret-env=HOMEBOY_UNDECLARED_TASK_SECRET_TEST".to_string(),
     ];
-    let _secret = RemovedEnvVar::new("HOMEBOY_UNDECLARED_TRACE_SECRET_TEST");
-    std::env::set_var("HOMEBOY_UNDECLARED_TRACE_SECRET_TEST", "trace-secret-value");
+    let _secret = RemovedEnvVar::new("HOMEBOY_UNDECLARED_TASK_SECRET_TEST");
+    std::env::set_var("HOMEBOY_UNDECLARED_TASK_SECRET_TEST", "task-secret-value");
 
     let plan = build_lab_secret_env_handoff_plan(&[], &args, HashMap::new()).expect("handoff plan");
 
@@ -327,10 +260,8 @@ fn preflight_lab_secret_env_handoff_preserves_unknown_runner_side_status() {
 fn preflight_lab_secret_env_handoff_reports_redacted_controller_forwarded_secret() {
     let args = vec![
         "homeboy".to_string(),
-        "trace".to_string(),
-        "compare".to_string(),
-        "woocommerce-gateway-stripe".to_string(),
-        "real-wallet".to_string(),
+        "agent-task".to_string(),
+        "cook".to_string(),
         "--secret-env=HOMEBOY_CONTROLLER_PREFLIGHT_SECRET".to_string(),
     ];
     std::env::set_var(
@@ -338,7 +269,7 @@ fn preflight_lab_secret_env_handoff_reports_redacted_controller_forwarded_secret
         "controller-secret-value-must-not-leak",
     );
     let handoff =
-        build_lab_secret_env_handoff_plan(&[LabSecretEnvSource::Trace], &args, HashMap::new())
+        build_lab_secret_env_handoff_plan(&[LabSecretEnvSource::AgentTask], &args, HashMap::new())
             .expect("handoff");
     let runner = fixture_runner(HashMap::new());
 
@@ -624,10 +555,11 @@ fn declared_component_test_secret_env_ignores_non_test_commands() {
         write_component_test_secret_fixture(home.path(), source.path());
         let args = vec![
             "homeboy".to_string(),
+            "workload".to_string(),
+            "run".to_string(),
+            "--kind".to_string(),
             "trace".to_string(),
-            "compare".to_string(),
             "lab-test-secret-consumer".to_string(),
-            "real-wallet".to_string(),
             "--path".to_string(),
             source.path().to_string_lossy().to_string(),
         ];

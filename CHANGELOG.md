@@ -4,6 +4,56 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.529.2] - 2026-12-04
+
+### Fixed
+- record the verdict when a gate's deadline cancel loses the race to completion
+
+## [0.529.1] - 2026-12-04
+
+### Fixed
+- coalesce concurrent declared-base fetches and give lock waiters a real fetch budget
+- refuse stacked PRs before worktree provisioning
+
+## [0.529.0] - 2026-12-04
+
+### Added
+- list each preview gate with its source
+
+### Fixed
+- read ship baseline checks from the PR's base branch
+- infer --kind agent-task from Cook discovery flags and accept --kind cook
+- route component deps to its JSON handler instead of panicking
+
+## [0.528.2] - 2026-12-04
+
+### Fixed
+- resolve notification routes through the default transport's resolver
+
+## [0.528.1] - 2026-12-04
+
+### Fixed
+- free the PR branch by removing clean worktrees on finalize
+- count only running daemon jobs as held capacity slots
+
+## [0.528.0] - 2026-12-04
+
+### Changed
+- trace runs only as a workload kind
+
+### Fixed
+- show why a Cook notification failed and how its retries are going in Cook status
+- resolve --runner to in-place execution inside runner-hosted gates
+
+## [0.527.0] - 2026-12-04
+
+### Added
+- wait for lint/test results at a terminal and name follow-up commands in handoffs
+- derive test gates from GitHub PR workflows when a component has none
+
+### Fixed
+- stop suggesting recovery for Cook input errors
+
 ## [0.526.0] - 2026-12-04
 
 ### Added

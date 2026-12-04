@@ -36,7 +36,9 @@ or `pr_closed`, respectively, without starting the pending provider attempt.
 If the PR already has a publishing Cook in this
 installation, `cook` refuses before admission and prints the command to submit
 feedback to that Cook. Use that command instead of creating a second Cook on
-the same branch.
+the same branch. Cook refuses stacked PRs (PRs targeting a non-default
+branch) during destination preflight. After the parent branch is merged,
+retarget the PR to the repository's default branch on GitHub and rerun Cook.
 
 `--repo` accepts a registered component slug (`blocks-engine`), a local
 checkout path (`~/Developer/blocks-engine`, or any clone whose remote matches a
@@ -187,6 +189,13 @@ identifiers in core lifecycle state. Provider-specific execution settings belong
 in `--provider-config`; durable lifecycle commands remain headless and can be
 inspected later with `agent-task status`, `runs logs`, or `agent-task review`.
 
+Cook and cook-batch resolve notifications from the caller's environment before
+local or Lab placement, including in preview. Explicit or propagated notification
+context takes precedence. Otherwise, Homeboy consults the installed resolver for
+`notifications.default_transport` if it declares one, or uses ambient discovery
+when no default resolver is installed. Cook-batch preview and admission report
+`notification_resolution` without exposing the route itself.
+
 To verify that an installed notification resolver receives the current bridge
 context without launching provider work, run the normal read-only Cook preview:
 
@@ -199,6 +208,10 @@ a route, while `route_less`, `resolver_transport`, and `missing_context` provide
 safe remediation without exposing the opaque destination. Detached route-less
 submissions emit the same diagnosis before durable handoff, and `agent-task
 status <cook-id>` preserves it with the latest notification delivery outcome.
+A failed delivery is queued and retried with exponential backoff by the
+daemon's notification outbox; `cook_summary.notification` names the failure
+(HTTP status and transport failure kind) and the attempts made against the
+retry budget, and reports `dead_lettered` once the budget is spent.
 
 ### CI-deferred verification
 
@@ -239,7 +252,7 @@ Choosing between the commands that act on an existing run:
 
 `homeboy runs list --kind agent-task` reads durable Cook discovery directly; `--active` adds the existing liveness buckets and per-record reconcile guidance. Both default to 20 newest rows. Use `--limit 1` for the newest match, `--cursor <next_cursor>` to continue a bounded page, or `--full` for all matching records. `--full` conflicts with `--limit` and `--cursor`.
 
-List filters are `--repo`, `--workspace`, `--task-url`, `--since` (RFC3339 or relative age), `--status` (queued, running, succeeded, failed, cancelled), `--run-placement`, `--parent-id`, and `--branch`. Active mode accepts only `--limit`, `--cursor`, `--branch`, and `--full`; list-only filters conflict with it. Cook-specific flags require `--kind agent-task`. Opaque cursors bind the effective filters, including branch. Older records without a submitted branch do not match branch-scoped discovery.
+List filters are `--repo`, `--workspace`, `--task-url`, `--since` (RFC3339 or relative age), `--status` (queued, running, succeeded, failed, cancelled), `--run-placement`, `--parent-id`, and `--branch`. Active mode accepts only `--limit`, `--cursor`, `--branch`, and `--full`; list-only filters conflict with it. Cook-only discovery flags select `--kind agent-task` when no kind is given; see [durable Cook discovery](runs.md#durable-cook-discovery) for those flags. `--kind cook` is an alias. Opaque cursors bind the effective filters, including branch. Older records without a submitted branch do not match branch-scoped discovery.
 
 `agent-task reconcile <run-id>` previews one run/group; `agent-task reconcile --all` previews the active fleet. Exactly one selector is required. Both mutate only with `--apply`; `--dry-run` explicitly selects preview. Fleet reconciliation is preview-only by default. Pagination flags cannot scope fleet mutation. Applied per-run reconciliation returns the canonical control-plane acknowledgement with the workflow report under `result`.
 
@@ -466,6 +479,16 @@ resource limits. Multi-prompt dispatch and bench matrices use this batch shape.
 Use `homeboy/workflow/v1` for multi-step orchestration and dependency graphs.
 
 ## Gates
+
+### Gate preview
+
+`agent-task cook --preview` lists the resolved candidate gates in execution
+order, with their sources. Human output shows one line per gate; JSON exposes
+the same list in `resolved.gates.entries` and derives the public and private
+counts from it. Public entries show the command or the file path and its first
+line. Sources distinguish operator flags, component `default_verify_gates`,
+extension-inferred gates, and Homeboy-injected gates such as the lint baseline.
+Private entries show their source but omit the command and file path.
 
 ### Gate command validation
 
@@ -738,6 +761,12 @@ warning in the PR's Evidence section asking for removal before merge; they do
 not block publication or discard the agent's reported evidence. Renames into
 these directories count as additions. Deletions, including cleanup of old notes,
 are not flagged, and untracked worktree files are not candidate evidence.
+
+Before Cook pushes a PR branch, it checks the target tip. If the tip has moved
+since the original gates ran, Cook merges the candidate onto that tip and reruns
+its recorded gates in an isolated checkout. A merge conflict, a non-passing gate,
+or further target movement before push stops publication. The completion reports
+the original gated base, the observed target tip, and whether Cook re-verified.
 
 ### Gate execution and reports
 

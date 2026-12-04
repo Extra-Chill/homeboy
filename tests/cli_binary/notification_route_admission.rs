@@ -4,10 +4,136 @@ use std::process::Command;
 
 #[cfg(unix)]
 #[test]
-fn cook_batch_uses_cooks_ambient_route_admission_without_affecting_previews() {
+fn cook_preview_reports_default_resolver_match_and_missing_context() {
+    let home = tempfile::tempdir().expect("home");
+    let sentinel = home.path().join("resolver-invoked");
+    install_default_notification_resolver(home.path(), &sentinel);
+    let path = super::fake_pi::install(home.path(), "test model");
+    let repository = tempfile::tempdir().expect("repository");
+    super::cook_preview_lifecycle::initialize_git_repository(repository.path());
+
+    for placement in ["local", "lab"] {
+        let args = [
+            "--placement",
+            placement,
+            "agent-task",
+            "cook",
+            "--preview",
+            "--repo",
+            repository.path().to_str().unwrap(),
+            "--task-url",
+            "https://github.com/Extra-Chill/homeboy/issues/20034",
+            "--head",
+            "fix/notification-preview",
+            "--base",
+            "main",
+            "--goal",
+            "Verify notification route resolution",
+            "--verify",
+            "cargo test -p homeboy-cli",
+        ];
+        for has_context in [true, false] {
+            let mut preview = command(&home, &args);
+            preview.current_dir(repository.path()).env("PATH", &path);
+            if !has_context {
+                preview.env_remove("HOMEBOY_SESSION_THREAD_ID");
+            }
+            let output = preview.output().expect("run Cook preview");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                sentinel.exists(),
+                "{placement}: resolver did not run: {stderr}"
+            );
+            fs::remove_file(&sentinel).expect("clear resolver sentinel");
+            let result: serde_json::Value =
+                serde_json::from_slice(&output.stdout).expect("Cook preview JSON");
+            if placement == "local" {
+                assert!(output.status.success(), "{result}\n{stderr}");
+                let resolution = &result["data"]["resolved"]["notification_resolution"];
+                assert_eq!(resolution["resolver_transport"], "test.completed");
+                assert_eq!(
+                    resolution["classification"],
+                    if has_context {
+                        "resolver"
+                    } else {
+                        "route_less"
+                    }
+                );
+            } else {
+                // Without a Lab fixture, only assert caller-side resolution,
+                // before the expected placement refusal.
+                assert_eq!(result["diagnostics"]["details"]["field"], "placement");
+            }
+            if has_context {
+                assert!(!stderr.contains("route is route-less"), "{stderr}");
+            } else {
+                assert!(
+                    stderr.contains("resolver transport `test.completed` was consulted"),
+                    "{stderr}"
+                );
+                assert!(
+                    stderr.contains("caller context missing: HOMEBOY_SESSION_THREAD_ID"),
+                    "{stderr}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn cook_startup_persists_the_route_resolved_from_caller_context() {
+    let home = tempfile::tempdir().expect("home");
+    let sentinel = home.path().join("resolver-invoked");
+    install_default_notification_resolver(home.path(), &sentinel);
+    let path = super::fake_pi::install(home.path(), "test model");
+    let run_id = "agent-task-notification-route-fixture";
+    let output = command(
+        &home,
+        &[
+            "--placement",
+            "local",
+            "agent-task",
+            "cook",
+            "--run-id",
+            run_id,
+            "--repo",
+            "nonexistent-fixture",
+            "--head",
+            "fix/notification-route",
+            "--base",
+            "main",
+            "--prompt",
+            "Verify notification route binding",
+            "--no-finalize",
+        ],
+    )
+    .env("PATH", path)
+    .output()
+    .expect("run Cook admission");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(sentinel.exists(), "resolver did not run: {stderr}");
+    assert!(!stderr.contains("route is route-less"), "{stderr}");
+    let store = homeboy_agents::agent_task_lifecycle::AgentTaskLifecycleStore::from_data_root(
+        home.path().join(".local/share/homeboy"),
+    );
+    let record = store.read_record_bounded(run_id).expect("admitted Cook");
+    assert_eq!(
+        record.metadata["notification_route"]["transport"],
+        "test.completed"
+    );
+    assert_eq!(
+        record.metadata["notification_route"]["route"],
+        "discord:v1:thread:42"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn cook_batch_resolves_the_default_route_in_preview_and_execution() {
     let home = tempfile::tempdir().expect("temporary home");
     let sentinel = home.path().join("resolver-invoked");
-    write_notification_resolver(home.path(), &sentinel);
+    install_default_notification_resolver(home.path(), &sentinel);
 
     let output = command(
         &home,
@@ -23,21 +149,20 @@ fn cook_batch_uses_cooks_ambient_route_admission_without_affecting_previews() {
     )
     .output()
     .expect("run cook-batch");
-    assert!(
-        !output.status.success(),
-        "fixture repository must not reach execution"
-    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         sentinel.exists(),
-        "cook-batch must admit the installed ambient route before command execution"
+        "cook-batch must resolve the default route: {stderr}"
     );
+    assert!(!stderr.contains("route is route-less"), "{stderr}");
+    assert_batch_requires_gate(&output);
 
     fs::remove_file(&sentinel).expect("clear resolver sentinel");
     let output = command(
         &home,
         &[
             "--notification-transport",
-            "explicit.completed",
+            "test.completed",
             "--notification-route",
             "opaque-explicit-route",
             "agent-task",
@@ -50,10 +175,7 @@ fn cook_batch_uses_cooks_ambient_route_admission_without_affecting_previews() {
     )
     .output()
     .expect("run explicit cook-batch");
-    assert!(
-        !output.status.success(),
-        "fixture repository must not execute"
-    );
+    assert_batch_requires_gate(&output);
     assert!(
         !sentinel.exists(),
         "an explicit route must take precedence over ambient resolution"
@@ -74,17 +196,13 @@ fn cook_batch_uses_cooks_ambient_route_admission_without_affecting_previews() {
     .env("HOMEBOY_NOTIFICATION_ROUTE", "opaque-propagated-route")
     .output()
     .expect("run propagated cook-batch");
-    assert!(
-        !output.status.success(),
-        "fixture repository must not execute"
-    );
+    assert_batch_requires_gate(&output);
     assert!(
         !sentinel.exists(),
         "a propagated route must take precedence over ambient resolution"
     );
 
     for args in [
-        &["agent-task", "cook", "--preview"][..],
         &[
             "agent-task",
             "fanout",
@@ -103,20 +221,45 @@ fn cook_batch_uses_cooks_ambient_route_admission_without_affecting_previews() {
             "https://github.com/Extra-Chill/homeboy/issues/14195",
         ][..],
     ] {
-        let _ = command(&home, args).output().expect("run preview");
+        let output = command(&home, args).output().expect("run preview");
+        let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
-            !sentinel.exists(),
-            "preview must not invoke an ambient notification resolver: {args:?}"
+            sentinel.exists(),
+            "preview must resolve before execution: {stderr}"
         );
+        assert!(!stderr.contains("route is route-less"), "{stderr}");
+        assert_batch_requires_gate(&output);
+        fs::remove_file(&sentinel).expect("clear resolver sentinel");
     }
 }
 
 #[cfg(unix)]
-fn write_notification_resolver(home: &Path, sentinel: &Path) {
+fn assert_batch_requires_gate(output: &std::process::Output) {
+    assert!(!output.status.success());
+    let result: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("cook-batch diagnostics");
+    assert_eq!(
+        result["diagnostics"]["details"]["field"], "verify",
+        "{result}"
+    );
+}
+
+#[cfg(unix)]
+fn install_default_notification_resolver(home: &Path, sentinel: &Path) {
     let extension = home.join(".config/homeboy/extensions/resolver-test");
     fs::create_dir_all(&extension).expect("extension directory");
+    fs::write(
+        home.join(".config/homeboy/homeboy.json"),
+        r#"{"notifications":{"default_transport":"test.completed"}}"#,
+    )
+    .expect("configure default transport");
     let resolver = format!(
-        "touch '{}'; printf '%s' '{{\"schema\":\"homeboy/notification-route-resolver/v1\",\"status\":\"matched\",\"route\":\"opaque-route\"}}'",
+        r#"cat >/dev/null; touch '{}';
+if [ -n "$HOMEBOY_SESSION_THREAD_ID" ]; then
+  printf '{{"schema":"homeboy/notification-route-resolver/v1","status":"matched","route":"discord:v1:thread:%s"}}' "$HOMEBOY_SESSION_THREAD_ID"
+else
+  printf '%s' '{{"schema":"homeboy/notification-route-resolver/v1","status":"unmatched","missing_context":["HOMEBOY_SESSION_THREAD_ID"]}}'
+fi"#,
         sentinel.display()
     );
     fs::write(
@@ -128,6 +271,10 @@ fn write_notification_resolver(home: &Path, sentinel: &Path) {
                 "id": "test.completed",
                 "command": homeboy_core::test_support::confirming_transport_command(),
                 "route_resolver": { "command": ["sh", "-c", resolver] }
+            }, {
+                "id": "other.completed",
+                "command": homeboy_core::test_support::confirming_transport_command(),
+                "route_resolver": { "command": ["sh", "-c", "cat >/dev/null; printf '%s' '{\"schema\":\"homeboy/notification-route-resolver/v1\",\"status\":\"matched\",\"route\":\"other-route\"}'"] }
             }]
         })
         .to_string(),
@@ -142,6 +289,7 @@ fn command(home: &tempfile::TempDir, args: &[&str]) -> Command {
         .args(args)
         .env_clear()
         .env("HOME", home.path())
+        .env("HOMEBOY_SESSION_THREAD_ID", "42")
         .env("HOMEBOY_NO_UPDATE_CHECK", "1");
     command
 }

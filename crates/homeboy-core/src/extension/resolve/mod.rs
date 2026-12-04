@@ -1054,8 +1054,8 @@ mod tests {
             write_extension_manifest(home.path(), "nodejs", "deps");
 
             let component = component_with_extensions(&["nodejs"]);
-            let err = resolve_extension_for_capability(&component, ExtensionCapability::Trace)
-                .expect_err("nodejs provides deps, not trace");
+            let err = resolve_extension_for_capability(&component, ExtensionCapability::Lint)
+                .expect_err("nodejs provides deps, not lint");
 
             assert!(
                 err.message.contains("no linked extensions that provide"),

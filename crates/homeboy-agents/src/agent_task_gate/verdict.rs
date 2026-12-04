@@ -14,6 +14,7 @@ pub struct GateVerdictEvidence {
 }
 
 thread_local! {
+    static BYPASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static DATA_ROOT: std::cell::RefCell<Option<Option<PathBuf>>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -27,6 +28,18 @@ pub(crate) fn with_data_root<T>(root: Option<&Path>, operation: impl FnOnce() ->
         }
     }
     let _restore = Restore(DATA_ROOT.with(|slot| slot.replace(Some(root.map(Path::to_path_buf)))));
+    operation()
+}
+
+/// Publication on a moved base must execute even if its tree has been seen before.
+pub(crate) fn without_reuse<T>(operation: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            BYPASS.with(|bypass| bypass.set(self.0));
+        }
+    }
+    let _restore = Restore(BYPASS.with(|bypass| bypass.replace(true)));
     operation()
 }
 
@@ -58,6 +71,9 @@ impl GateVerdict {
         environment: &AgentTaskGateEnvironment,
         plan: Option<&homeboy_engine_primitives::test_execution::TestExecutionPlan>,
     ) -> Option<Self> {
+        if BYPASS.with(std::cell::Cell::get) {
+            return None;
+        }
         // Linked ambient directories have no recorded content identity. Never
         // reuse verdicts across a potentially changed external input.
         if !environment.linked_extensions.is_empty()

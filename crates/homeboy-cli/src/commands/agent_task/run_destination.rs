@@ -681,7 +681,6 @@ pub(super) fn resolve_cook_pull_request(args: &mut AgentTaskCookArgs) -> homeboy
         return Ok(());
     };
     let path = cook_pull_request_checkout(args)?;
-    let (base, head) = cook_pull_request_refs(path.as_deref(), url)?;
     // A pull request in another repository is context for the task, not the
     // pull request this Cook updates, so its base and head do not apply.
     // Compare repository names so a fork-first checkout still matches.
@@ -710,6 +709,7 @@ pub(super) fn resolve_cook_pull_request(args: &mut AgentTaskCookArgs) -> homeboy
             return Ok(());
         }
     }
+    let (base, head) = cook_pull_request_refs(url)?;
     for (flag, explicit, canonical) in [("base", &args.base, &base), ("head", &args.head, &head)] {
         if explicit.as_deref().is_some_and(|value| value != canonical) {
             return Err(homeboy::core::Error::validation_invalid_argument(
@@ -758,41 +758,77 @@ fn checkout_on_branch(worktree: &str, branch: &str) -> homeboy::core::Result<boo
     Ok(path.is_dir() && homeboy::core::git::current_branch(&path).as_deref() == Some(branch))
 }
 
-pub(super) fn cook_pull_request_refs(
-    path: Option<&Path>,
-    url: &str,
-) -> homeboy::core::Result<(String, String)> {
-    let cwd = if url.starts_with("https://github.com/") {
-        None
-    } else {
-        path.filter(|path| path.is_dir())
+pub(super) fn cook_pull_request_refs(url: &str) -> homeboy::core::Result<(String, String)> {
+    let invalid_url = || {
+        homeboy::core::Error::validation_invalid_argument(
+            "task_url",
+            "expected a GitHub pull request URL",
+            Some(url.to_string()),
+            None,
+        )
     };
-    let client = cwd
-        .map(homeboy_core::git::GhClient::for_checkout)
-        .unwrap_or_else(|| homeboy_core::git::GhClient::for_host("github.com"));
-    use homeboy::agents::agent_task_service::{closed_cook_pull_request, COOK_TASK_PR_FIELDS};
-    let fields = ["pr", "view", url, "--json", COOK_TASK_PR_FIELDS];
+    let normalized = normalize_cook_task_url(url);
+    let (repository, number) = normalized.rsplit_once("/pull/").ok_or_else(invalid_url)?;
+    let repo = homeboy_core::git::release_download::parse_github_url(repository)
+        .ok_or_else(invalid_url)?;
+    let number = number.parse::<u64>().map_err(|_| invalid_url())?;
+    let endpoint = format!("repos/{}/{}/pulls/{number}", repo.owner, repo.repo);
+    // The PR's base repository supplies its default branch in the same response.
     let output = task_url_github_lookup(
-        match cwd {
-            Some(cwd) => client.output_in_checkout(&fields, cwd),
-            None => client.output(&fields),
-        },
+        homeboy_core::git::GhClient::for_repo(&repo).output(&[
+            "api",
+            &endpoint,
+            "--hostname",
+            &repo.host,
+        ]),
         "canonical pull request refs",
         url,
     )?;
-    let pr = homeboy::core::git::parse_pr_view(&String::from_utf8_lossy(&output.stdout))?;
-    if let Some(error) = closed_cook_pull_request(url, &pr.state, pr.merged_at.as_deref()) {
+    let pr: Value = serde_json::from_slice(&output.stdout)
+        .map_err(|error| homeboy::core::Error::internal_json(error.to_string(), None))?;
+    // REST reports a merged PR as `closed` with `merged: true`.
+    let state = match (pr["merged"].as_bool(), pr["state"].as_str()) {
+        (Some(true), _) => "MERGED",
+        (_, Some("closed")) => "CLOSED",
+        _ => "OPEN",
+    };
+    if let Some(error) = homeboy::agents::agent_task_service::closed_cook_pull_request(
+        url,
+        state,
+        pr["merged_at"].as_str(),
+    ) {
         return Err(error);
     }
-    if pr.base_ref_name.trim().is_empty() || pr.head_ref_name.trim().is_empty() {
+    let branch = |value: &'_ Value| {
+        value
+            .as_str()
+            .filter(|name| !name.trim().is_empty())
+            .map(str::to_owned)
+    };
+    let (Some(base), Some(head), Some(default)) = (
+        branch(&pr["base"]["ref"]),
+        branch(&pr["head"]["ref"]),
+        branch(&pr["base"]["repo"]["default_branch"]),
+    ) else {
         return Err(homeboy::core::Error::validation_invalid_argument(
             "task_url",
-            "pull request lookup returned no canonical base/head refs",
+            "pull request lookup returned no canonical base, head, or repository default branch",
             Some(url.to_string()),
             None,
         ));
+    };
+    if base != default {
+        return Err(homeboy::core::Error::validation_invalid_argument(
+            "task_url",
+            format!("PR targets branch {base}, not the default branch ({default})"),
+            Some(url.to_string()),
+            None,
+        )
+        .with_hint(format!(
+            "After the parent branch is merged, retarget the PR to {default} on GitHub and rerun Cook."
+        )));
     }
-    Ok((pr.base_ref_name, pr.head_ref_name))
+    Ok((base, head))
 }
 
 pub(super) fn validate_cook_base_before_provisioning(

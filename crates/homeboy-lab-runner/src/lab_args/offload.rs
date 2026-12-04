@@ -231,7 +231,7 @@ pub(crate) fn rewrite_lab_offload_args(
         if arg.starts_with("--placement=") {
             continue;
         }
-        if arg == "--wait" {
+        if matches!(arg.as_str(), "--wait" | "--no-wait") {
             continue;
         }
         if arg == "--output" {
@@ -417,7 +417,7 @@ pub(crate) fn rewrite_runner_resident_lab_offload_args(
         if arg.starts_with("--placement=") {
             continue;
         }
-        if arg == "--wait" {
+        if matches!(arg.as_str(), "--wait" | "--no-wait") {
             continue;
         }
         if arg == "--output" {

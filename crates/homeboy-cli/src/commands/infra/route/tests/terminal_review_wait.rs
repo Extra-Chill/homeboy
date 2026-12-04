@@ -75,6 +75,44 @@ fn unavailable_wait_fails_before_any_step_is_queued() {
 }
 
 #[test]
+fn review_lab_handoff_names_wait_watch_and_logs_on_both_outputs() {
+    let original = "{\"status\":\"running\",\"durable_run_id\":\"review-42\"}";
+    let mut output = homeboy::core::lab_routing::LabRouteOutput {
+        stdout: original.to_string(),
+        stderr: String::new(),
+        exit_code: 0,
+        output_file_content: Some(original.to_string()),
+    };
+    let argv = [
+        "/installed/homeboy",
+        "--runner",
+        "lab-a",
+        "review",
+        "test",
+        "fixture",
+        "--no-wait",
+        "--path",
+        "/checkout with spaces",
+        "--",
+        "--no-wait",
+    ]
+    .map(str::to_string);
+    add_review_lab_handoff_commands(&mut output, &argv, Some("review-42"));
+    assert_eq!(
+        output.output_file_content.as_deref(),
+        Some(output.stdout.as_str())
+    );
+    let handoff: serde_json::Value = serde_json::from_str(&output.stdout).unwrap();
+    assert_eq!(handoff["status"], "running");
+    assert_eq!(handoff["watch_command"], "homeboy runs watch review-42");
+    assert_eq!(handoff["logs_command"], "homeboy runs logs review-42");
+    assert_eq!(
+        handoff["wait_command"],
+        "homeboy --wait --runner lab-a review test fixture --path '/checkout with spaces' -- --no-wait"
+    );
+}
+
+#[test]
 fn runner_wait_step_pins_runner_wait_and_resolved_runner_environment() {
     let overrides = runners::LabJobOverrides {
         env: [("DB_SERVICE_HOST".to_string(), "db.fixture".to_string())].into(),
@@ -88,6 +126,9 @@ fn runner_wait_step_pins_runner_wait_and_resolved_runner_environment() {
         "review".to_string(),
         "test".to_string(),
         "--skip-lint".to_string(),
+        "--no-wait".to_string(),
+        "--".to_string(),
+        "--no-wait".to_string(),
     ]);
     let args = runner_wait_step_args(&portable, "lab-a", &overrides);
     assert_eq!(
@@ -103,6 +144,8 @@ fn runner_wait_step_pins_runner_wait_and_resolved_runner_environment() {
             "review",
             "test",
             "--skip-lint",
+            "--",
+            "--no-wait",
         ]
     );
     let key = runner_wait_step_key(&args, Path::new("/src"), "lab-a", "content-a").unwrap();
