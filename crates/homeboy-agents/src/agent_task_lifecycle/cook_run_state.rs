@@ -22,10 +22,8 @@ use homeboy_lifecycle_contract::RunExecutionState;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::run_owner::{
-    live_run_owner_pid, run_owner_liveness, OwnerLiveness, RunOwner, RunOwnerRole, SupervisorJobs,
-};
-use super::AgentTaskRunRecord;
+use super::run_owner::{live_run_owner_pid, OwnerLiveness, RunOwnerRole, SupervisorJobs};
+use super::{AgentTaskRunRecord, StoredRunOwner};
 use crate::agent_task_service::AgentTaskLiveness;
 
 use crate::agent_task_service::CookContinuationState as Continuation;
@@ -195,8 +193,7 @@ pub(crate) fn classify_liveness(
     if record.owner_process_is_running()
         || crate::agent_task_service::live_cook_continuation(record).is_some()
         || record.has_live_execution_step_owner()
-        || RunOwner::execution_supervisor(record, live)
-            .is_some_and(|owner| run_owner_liveness(&owner) == OwnerLiveness::Live)
+        || live.has_live_supervisor(record)
     {
         return AgentTaskLiveness::Active;
     }
@@ -227,13 +224,14 @@ pub(crate) fn classify_liveness(
         return AgentTaskLiveness::Active;
     }
 
-    match record.local_owner_liveness() {
-        crate::agent_task_lifecycle::LocalOwnerLiveness::Live => return AgentTaskLiveness::Active,
-        crate::agent_task_lifecycle::LocalOwnerLiveness::Unverifiable => {
-            return AgentTaskLiveness::Unreconciled;
-        }
-        crate::agent_task_lifecycle::LocalOwnerLiveness::Dead => return AgentTaskLiveness::Stale,
-        crate::agent_task_lifecycle::LocalOwnerLiveness::Absent => {}
+    match record
+        .run_owner(RunOwnerRole::Runner)
+        .map(StoredRunOwner::liveness)
+    {
+        Some(OwnerLiveness::Live) => return AgentTaskLiveness::Active,
+        Some(OwnerLiveness::Unverifiable) => return AgentTaskLiveness::Unreconciled,
+        Some(OwnerLiveness::Dead) => return AgentTaskLiveness::Stale,
+        None => {}
     }
 
     if record.runner_disconnected() {
@@ -564,12 +562,14 @@ impl CookRunState {
             execution_phase,
             CookRunPhase::Queued | CookRunPhase::Running
         );
-        let phase =
-            if terminal && crate::agent_task_service::live_cook_continuation(record).is_some() {
-                CookRunPhase::Continuing
-            } else {
-                execution_phase
-            };
+        // Pending work is not an owner. A settled execution keeps its
+        // recovery path until a live continuation actually claims it.
+        let live_continuation = crate::agent_task_service::live_cook_continuation(record).is_some();
+        let phase = if terminal && live_continuation {
+            CookRunPhase::Continuing
+        } else {
+            execution_phase
+        };
         let status = match phase {
             CookRunPhase::Queued | CookRunPhase::Running | CookRunPhase::Continuing => {
                 CookRunStatus::of_phase(phase)
@@ -587,10 +587,45 @@ impl CookRunState {
             ),
             recoverable: phase == CookRunPhase::CandidateRecoverable,
             fenced: false,
-            live_owner: record.owner_process_is_running() || live_gate.is_some(),
+            live_owner: live_continuation
+                || record.owner_process_is_running()
+                || live_gate.is_some(),
             live_gate,
             status,
         }
+    }
+
+    /// The attempt's execution verdict is not yet the Cook's outcome.
+    pub fn is_provisional(&self) -> bool {
+        self.phase.is_in_flight() || self.live_gate.is_some()
+    }
+
+    /// Only owned, in-flight work overrides settled candidate arbitration.
+    pub(crate) fn is_live_attempt_in_store(
+        store: &super::AgentTaskLifecycleStore,
+        record: &AgentTaskRunRecord,
+    ) -> bool {
+        let state = Self::of(record);
+        if crate::agent_task_service::recovery_step_owner(record).is_some_and(|owner| {
+            owner.ledger_liveness(store.observation_db_path()) == OwnerLiveness::Live
+        }) {
+            return true;
+        }
+        state.is_provisional()
+            && (state.live_owner
+                || record.has_live_execution_step_owner()
+                || (Self::accepted_lab_handoff(record) && record.has_fresh_update())
+                || record
+                    .daemon_run_owner(RunOwnerRole::LabAdmission)
+                    .is_some_and(|owner| {
+                        owner.scope.as_deref() == record.runner_id()
+                            && owner.lease_expires_at_ms.is_some_and(|expires| {
+                                i64::try_from(expires).is_ok_and(|expires| {
+                                    expires > chrono::Utc::now().timestamp_millis()
+                                })
+                            })
+                    })
+                || crate::agent_task_service::cook_driver_owns_unspawned_attempt(store, record))
     }
 
     /// Apply an event, refusing an illegal edge.
@@ -635,7 +670,9 @@ impl CookRunState {
     /// project this instead of re-deriving it from delivery facts. `None`
     /// while an owner may still publish.
     pub fn no_pull_request_reason(&self) -> Option<&'static str> {
-        if !self.terminal {
+        // A finished provider attempt whose controller is still alive has not
+        // run its gates yet; it is neither verified nor declined publication.
+        if !self.terminal || (self.phase == CookRunPhase::Succeeded && self.live_owner) {
             return None;
         }
         Some(match self.phase {
@@ -935,6 +972,20 @@ mod tests {
         }
     }
 
+    /// A provider-succeeded attempt whose controller is still alive has not
+    /// been gated, so it must not read as verified (#20030).
+    #[test]
+    fn succeeded_attempt_reads_verified_only_after_its_controller_exits() {
+        assert_eq!(
+            state(P::Succeeded, false, true).no_pull_request_reason(),
+            None
+        );
+        assert_eq!(
+            state(P::Succeeded, false, false).no_pull_request_reason(),
+            Some("candidate verified; publication not requested")
+        );
+    }
+
     /// The exhaustive transition table. Every (phase, event) pair is listed,
     /// and every legal transition is idempotent under replay.
     #[test]
@@ -1119,6 +1170,36 @@ mod tests {
             CookRunState::of(&record(RunExecutionState::Failed, serde_json::json!({})))
                 .with_cook_index_fence(true);
         assert!(legal_actions(&fenced_failure).is_empty());
+    }
+
+    #[test]
+    fn live_attempt_follows_only_the_current_typed_recovery_owner() {
+        let context = homeboy_core::test_support::HermeticTestContext::new();
+        let store = super::super::AgentTaskLifecycleStore::new(context.path_roots());
+        let jobs = homeboy_core::api_jobs::JobStore::open_without_reconciliation(
+            store.observation_db_path(),
+        )
+        .unwrap();
+        let job = jobs.create_running("recovery-step");
+        let mut record = record(
+            RunExecutionState::CandidateRecoverable,
+            serde_json::json!({"execution_scheduling": {"current_intent_id": "current"}}),
+        );
+        for (intent, expected) in [("superseded", false), ("current", true)] {
+            record.set_run_owner_for_test(StoredRunOwner::job(
+                RunOwnerRole::RecoveryStep,
+                super::super::DaemonJobOwner {
+                    scope: Some(intent.into()),
+                    ..super::super::DaemonJobOwner::new(job.id.to_string())
+                },
+            ));
+            assert_eq!(
+                CookRunState::is_live_attempt_in_store(&store, &record),
+                expected
+            );
+        }
+        jobs.cancel(job.id, "finished").unwrap();
+        assert!(!CookRunState::is_live_attempt_in_store(&store, &record));
     }
 
     #[test]

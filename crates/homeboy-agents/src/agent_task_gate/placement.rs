@@ -7,6 +7,80 @@ use crate::agent_task_promotion::{candidate_fingerprint, AgentTaskPromotionCandi
 pub const LAB_GATE_RECEIPT_SCHEMA: &str = "homeboy/admitted-lab-gate-receipt/v1";
 pub const LAB_GATE_DISPOSITION_SCHEMA: &str = "homeboy/lab-gate-disposition/v1";
 
+/// Inspect the same closure that sealing validates, including shared assets.
+pub fn required_environment_features(
+    environment: &AgentTaskGateEnvironmentPolicy,
+) -> Result<Vec<String>> {
+    if !environment.extension_inputs.is_empty() && !environment.isolate_home {
+        return Err(extension_inputs_require_isolated_home());
+    }
+    extension_input_features(&environment.extension_inputs)
+}
+
+fn extension_input_features(inputs: &[AgentTaskGateExtensionInput]) -> Result<Vec<String>> {
+    let (_, has_relative_symlinks) = inspect_extension_inputs(Path::new("gate-home"), inputs)?;
+    Ok(extension_features(has_relative_symlinks))
+}
+
+fn extension_features(has_relative_symlinks: bool) -> Vec<String> {
+    let mut features = Vec::new();
+    if has_relative_symlinks {
+        features.push(homeboy_lab_contract::GATE_EXTENSION_RELATIVE_SYMLINKS.to_string());
+    }
+    features
+}
+
+#[derive(Debug, Default)]
+pub struct GateRunnerCapabilities {
+    pub version: Option<String>,
+    pub optional: Vec<homeboy_lab_contract::LabCapabilityVersion>,
+}
+
+pub fn require_environment_features(
+    runner_id: &str,
+    features: &[String],
+    advertised: &GateRunnerCapabilities,
+) -> Result<()> {
+    let missing: std::collections::BTreeSet<_> = features
+        .iter()
+        .filter(|feature| {
+            !advertised
+                .optional
+                .iter()
+                .any(|capability| capability.id == **feature && capability.version >= 1)
+        })
+        .map(String::as_str)
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let version = advertised.version.as_deref().unwrap_or("version unknown");
+    let command = format!(
+        "homeboy upgrade --runner-only --upgrade-runner {}",
+        homeboy_core::error::posix_quote_arg(runner_id)
+    );
+    let features = missing.iter().copied().collect::<Vec<_>>().join(", ");
+    Err(Error::new(
+        homeboy_core::ErrorCode::RunnerVersionSkew,
+        format!("runner {runner_id} ({version}) is too old for this gate environment: needs {features}; run {command}"),
+        serde_json::json!({
+            "stage": "admission",
+            "runner_id": runner_id,
+            "runner_version": version,
+            "missing_features": missing,
+            "next_action": command,
+        }),
+    ).with_retryable(true))
+}
+
+pub(super) fn preflight_environment_features(runner_id: &str, features: &[String]) -> Result<()> {
+    if features.is_empty() {
+        return Ok(());
+    }
+    let advertised = active_transport().gate_runner_capabilities(runner_id)?;
+    require_environment_features(runner_id, features, &advertised)
+}
+
 /// Seal only the declared extension/shared closure using the gate owner's
 /// existing copy, path, overlap and identity checks. No registry is exported.
 pub fn seal_extension_resources(
@@ -16,10 +90,24 @@ pub fn seal_extension_resources(
     Vec<AgentTaskGateExtensionInput>,
     Vec<AgentTaskGateExtensionInputProvenance>,
 )> {
+    let sealed = seal_extension_resources_with_features(root, inputs)?;
+    Ok((sealed.inputs, sealed.provenance))
+}
+
+pub struct SealedExtensionResources {
+    pub inputs: Vec<AgentTaskGateExtensionInput>,
+    pub provenance: Vec<AgentTaskGateExtensionInputProvenance>,
+    pub required_features: Vec<String>,
+}
+
+pub fn seal_extension_resources_with_features(
+    root: &Path,
+    inputs: &[AgentTaskGateExtensionInput],
+) -> Result<SealedExtensionResources> {
     let home = root.join("validated-home");
     fs::create_dir_all(&home).map_err(|error| Error::internal_io(error.to_string(), None))?;
     let mut report = AgentTaskGateEnvironment::default();
-    materialize_extension_inputs(&mut report, &home, inputs)?;
+    let has_relative_symlinks = materialize_extension_inputs(&mut report, &home, inputs)?;
     let mut sealed = Vec::new();
     for input in &report.extension_inputs {
         let package = root.join("packages").join(&input.id);
@@ -39,10 +127,15 @@ pub fn seal_extension_resources(
             id: input.id.clone(),
             source: source.display().to_string(),
             identity: Some(input.identity.clone()),
+            sealed_manifest: Some(sealed_extension_manifest(&package)?),
         });
     }
     fs::remove_dir_all(home).map_err(|error| Error::internal_io(error.to_string(), None))?;
-    Ok((sealed, report.extension_inputs))
+    Ok(SealedExtensionResources {
+        inputs: sealed,
+        provenance: report.extension_inputs,
+        required_features: extension_features(has_relative_symlinks),
+    })
 }
 
 /// Compare canonical materialization evidence while allowing source-path remaps.
@@ -99,6 +192,8 @@ pub struct LabGateRequest {
     pub visibility: AgentTaskGateVisibility,
     pub reveal_policy: AgentTaskGateRevealPolicy,
     pub environment: AgentTaskGateEnvironmentPolicy,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_environment_features: Vec<String>,
     pub package_artifacts: Vec<AgentTaskGatePackageArtifactRequirement>,
     pub declared_plan: Option<homeboy_engine_primitives::test_execution::TestExecutionPlan>,
     pub timeout_seconds: u64,
@@ -562,6 +657,10 @@ pub trait LabGateTransport: Send + Sync {
     }
     /// Observe whether the runner runs another Homeboy version than this
     /// controller. Transports without a runner observation report none.
+    fn gate_runner_capabilities(&self, _runner_id: &str) -> Result<GateRunnerCapabilities> {
+        Ok(GateRunnerCapabilities::default())
+    }
+
     fn build_skew(&self, _runner_id: &str) -> Result<Option<RunnerBuildSkew>> {
         Ok(None)
     }
@@ -702,11 +801,11 @@ fn adoption_outcome(job: &LabGateSubmittedJob, adopted: bool, reason: &str) -> s
 /// the recorded candidate and gate command, bound by the receipt's request
 /// identity and candidate (`verify_receipt`). A receipt that cannot be read
 /// withdraws the job; one bound to another request leaves it for another gate.
-fn adopt_finished_gate_job(cwd: &Path, request: &LabGateRequest) -> Option<LabGateReceipt> {
+fn adopt_finished_gate_job(cwd: &Path, request: &LabGateRequest) -> Result<Option<LabGateReceipt>> {
     if request.preflight_only {
-        return None;
+        return Ok(None);
     }
-    let identity = request.identity().ok()?;
+    let identity = request.identity()?;
     let offered = ADOPTABLE_GATE_JOBS.with(|slot| {
         slot.borrow().as_ref().map(|adoption| {
             adoption
@@ -723,7 +822,10 @@ fn adopt_finished_gate_job(cwd: &Path, request: &LabGateRequest) -> Option<LabGa
                 })
                 .collect::<Vec<_>>()
         })
-    })?;
+    });
+    let Some(offered) = offered else {
+        return Ok(None);
+    };
     let settle = |job: &LabGateSubmittedJob, adopted: bool, reason: String, withdraw: bool| {
         ADOPTABLE_GATE_JOBS.with(|slot| {
             let mut slot = slot.borrow_mut();
@@ -763,6 +865,9 @@ fn adopt_finished_gate_job(cwd: &Path, request: &LabGateRequest) -> Option<LabGa
                     format!("receipt_unavailable: {}", error.message),
                     true,
                 );
+                if is_terminal_gate_validation_error(&error) {
+                    return Err(error);
+                }
                 continue;
             }
         };
@@ -784,9 +889,9 @@ fn adopt_finished_gate_job(cwd: &Path, request: &LabGateRequest) -> Option<LabGa
             ),
             true,
         );
-        return Some(receipt);
+        return Ok(Some(receipt));
     }
-    None
+    Ok(None)
 }
 
 pub(crate) fn with_local_reserve_recovery(mut error: Error) -> Error {
@@ -799,6 +904,18 @@ pub(crate) fn with_local_reserve_recovery(mut error: Error) -> Error {
         }
     }
     error
+}
+
+/// Lab gates always materialize their environment in private directories.
+pub(super) fn validate_lab_gate_environment(policy: &AgentTaskGateEnvironmentPolicy) -> Result<()> {
+    if !policy.isolate_home || !policy.isolate_xdg {
+        return Err(Error::invalid_argument(
+            "gate.environment",
+            "Lab gates require private HOME and XDG directories",
+        )
+        .with_hint("Lab gates are always isolated; remove `--isolate-gate-home false`."));
+    }
+    Ok(())
 }
 
 pub(crate) fn declared_runner(command: &str) -> Result<Option<String>> {
@@ -899,6 +1016,13 @@ pub fn is_lab_gate_transport_failure(error: &Error) -> bool {
         && details.get("stage").and_then(serde_json::Value::as_str) != Some("readiness")
         && error.code != homeboy_core::ErrorCode::GateRuntimeUnavailable
         && (error.code != homeboy_core::ErrorCode::RunnerVersionSkew || is_runner_build_skew(error))
+}
+
+/// A typed refusal from the runner, not a missing or unverifiable receipt.
+pub(crate) fn is_terminal_gate_validation_error(error: &Error) -> bool {
+    error.retryable == Some(false)
+        && error.code.as_str().starts_with("validation.")
+        && error.details["stage"] == "terminal_projection"
 }
 
 fn is_retryable_pre_spawn_failure(error: &Error) -> bool {
@@ -1006,7 +1130,7 @@ pub(super) fn dispatch(
         // already ran the gate: adopt its receipt instead of running it again
         // (#18727). Its verdict goes through the same checks as a fresh one.
         let adopted = if attempt == 0 {
-            adopt_finished_gate_job(cwd, request)
+            adopt_finished_gate_job(cwd, request)?
         } else {
             None
         };
@@ -1021,6 +1145,7 @@ pub(super) fn dispatch(
         };
         let result = match executed {
             Ok(receipt) => receipt,
+            Err(error) if is_terminal_gate_validation_error(&error) => return Err(error),
             Err(error) => {
                 let error = gate_execute_unavailable(error, "transport", None);
                 return Ok(non_execution_report(request, &error));
@@ -1223,7 +1348,7 @@ pub fn gate_execute_failure(receipt: &LabGateReceipt) -> Option<serde_json::Valu
 }
 
 pub(super) fn rebuild_terminal_step(report: &mut AgentTaskGateReport) {
-    report.step = PlanStep::builder(
+    report.step = homeboy_core::plan::PlanStepBuilder::new(
         report.id.clone(),
         "agent_task.gate",
         match report.status {
@@ -1261,7 +1386,7 @@ fn fail_for_workspace_mutation(
         mutation.differing_paths.join(", ")
     };
     let explanation = format!(
-        "the gate modified tracked files: {paths}; Lab gates must leave the candidate tree unchanged"
+        "the gate modified tracked files: {paths}; Lab gates must leave the candidate tree unchanged (build outputs the repository marks `linguist-generated` in .gitattributes are restored after each gate)"
     );
     report.stderr = if report.stderr.is_empty() {
         explanation.clone()
@@ -1395,8 +1520,8 @@ pub(super) fn preflight(
     packages: &[AgentTaskGatePackageArtifactRequirement],
     timeout: Duration,
 ) -> Result<()> {
-    // A skewed runner is admitted when it binds the readiness receipt; a
-    // binding failure names the skew (#17761, #17856).
+    let required_environment_features = required_environment_features(environment)?;
+    preflight_environment_features(runner_id, &required_environment_features)?;
     let candidate = candidate_fingerprint(&cwd.display().to_string())?;
     let request = LabGateRequest {
         schema: LabGateRequestSchema::V2,
@@ -1411,6 +1536,7 @@ pub(super) fn preflight(
         visibility: AgentTaskGateVisibility::Visible,
         reveal_policy: AgentTaskGateRevealPolicy::FullEvidence,
         environment: super::with_controller_extension_sources(environment, cwd),
+        required_environment_features,
         package_artifacts: packages.to_vec(),
         declared_plan: None,
         timeout_seconds: timeout.as_secs().max(1),
@@ -1603,12 +1729,7 @@ fn execute_with_context_and_resources(
     );
     environment.variables.insert(homeboy_core::observation::LAB_OFFLOAD_METADATA_ENV.to_string(),
         serde_json::json!({"schema": "homeboy/lab-offload-subprocess/v1", "runner_id": context.runner_id(), "runner_job_execution_context": context.evidence_record()?}).to_string());
-    if !environment.isolate_home || !environment.isolate_xdg {
-        return Err(Error::invalid_argument(
-            "gate.environment",
-            "Lab gates require private HOME and XDG directories",
-        ));
-    }
+    validate_lab_gate_environment(&environment)?;
     // Dependency setup and the gate command each get the Lab gate limit
     // (#19792): setup is bounded by it, and the command's wall-clock budget
     // starts when its process spawns, so setup, materialization, and lock
@@ -1909,6 +2030,7 @@ fn hydrate_lab_gate_workspace(
         is_cancelled: Arc::new(|| false),
         on_progress: Arc::new(|_| {}),
         environment: hydration.environment(),
+        ..Default::default()
     };
     let setup = hydrate_gate_dependencies(
         cwd,
@@ -2101,6 +2223,7 @@ mod tests {
                 id: "fixture".to_string(),
                 source: source.join("fixture").display().to_string(),
                 identity: None,
+                sealed_manifest: None,
             }],
         )
         .unwrap();
@@ -2132,6 +2255,7 @@ mod tests {
                 id: "fixture".to_string(),
                 source: source.join("fixture").display().to_string(),
                 identity: None,
+                sealed_manifest: None,
             }],
         )
         .unwrap();
@@ -2181,6 +2305,7 @@ mod tests {
                 mode: AgentTaskGateEnvironmentMode::Inherit,
                 ..Default::default()
             },
+            required_environment_features: vec![],
             package_artifacts: vec![],
             declared_plan: None,
             timeout_seconds: 30,
@@ -2279,6 +2404,105 @@ mod tests {
                 Duration::from_secs(30),
             )
             .unwrap();
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cook_admission_negotiates_relative_symlinks_before_readiness() {
+        struct FeatureRunner {
+            previous: Arc<dyn LabGateTransport>,
+            ready_jobs: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl LabGateTransport for FeatureRunner {
+            fn gate_runner_capabilities(&self, runner_id: &str) -> Result<GateRunnerCapabilities> {
+                let optional = match runner_id {
+                    "legacy-gate-runner" => Vec::new(),
+                    "relative-symlink-runner" => {
+                        homeboy_lab_contract::runner_optional_capabilities()
+                    }
+                    _ => return self.previous.gate_runner_capabilities(runner_id),
+                };
+                Ok(GateRunnerCapabilities {
+                    version: Some("0.519.6".to_string()),
+                    optional,
+                })
+            }
+
+            fn execute(
+                &self,
+                cwd: &Path,
+                request: &LabGateRequest,
+                supervision: Option<&GateSupervision>,
+            ) -> Result<LabGateReceipt> {
+                if !matches!(
+                    request.runner_id.as_str(),
+                    "legacy-gate-runner" | "relative-symlink-runner"
+                ) {
+                    return self.previous.execute(cwd, request, supervision);
+                }
+                self.ready_jobs
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                execute_with_context(request.clone(), cwd, &runner_context(&request.runner_id))
+            }
+        }
+        homeboy_core::test_support::with_isolated_home(|_| {
+            let ready_jobs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            register_lab_gate_transport(Arc::new(FeatureRunner {
+                previous: active_transport(),
+                ready_jobs: ready_jobs.clone(),
+            }));
+            let checkout = tempfile::tempdir().unwrap();
+            repository(checkout.path());
+            let source = tempfile::tempdir().unwrap();
+            fs::write(source.path().join("target"), "extension content").unwrap();
+            std::os::unix::fs::symlink("target", source.path().join("link")).unwrap();
+            let mut gates = VerifyGateOptions {
+                gate_environment: AgentTaskGateEnvironmentPolicy {
+                    isolate_home: true,
+                    hydrate_dependencies: false,
+                    hydrate_rust_cache: false,
+                    lab_runner: Some("legacy-gate-runner".into()),
+                    extension_inputs: vec![AgentTaskGateExtensionInput {
+                        id: "fixture".into(),
+                        source: source.path().display().to_string(),
+                        identity: None,
+                        sealed_manifest: None,
+                    }],
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            for error in [
+                gates
+                    .preflight(checkout.path())
+                    .expect_err("admission must refuse before readiness"),
+                gates
+                    .preflight_gate_environment_features()
+                    .expect_err("preview must refuse the runner"),
+            ] {
+                assert_eq!(error.retryable, Some(true));
+                assert!(
+                    !is_lab_gate_transport_failure(&error),
+                    "Cook must not defer the refusal"
+                );
+                assert!(error.message.contains("legacy-gate-runner (0.519.6)"));
+                assert!(error.message.contains("extension_inputs.relative_symlinks"));
+                assert!(error
+                    .message
+                    .contains("homeboy upgrade --runner-only --upgrade-runner legacy-gate-runner"));
+            }
+            use std::sync::atomic::Ordering::SeqCst;
+            assert_eq!(ready_jobs.load(SeqCst), 0);
+            gates.gate_environment.lab_runner = Some("relative-symlink-runner".into());
+            gates.preflight_gate_environment_features().unwrap();
+            assert_eq!(
+                ready_jobs.load(SeqCst),
+                0,
+                "preview never submits readiness jobs"
+            );
+            gates.preflight(checkout.path()).unwrap();
+            assert_eq!(ready_jobs.load(SeqCst), 1);
         });
     }
 

@@ -2271,7 +2271,7 @@ mod tests {
                 "active controller",
                 RuntimePromotionOwnerStatus {
                     operation_id: "upgrade-123".to_string(),
-                    status_command: "homeboy upgrade status upgrade-123".to_string(),
+                    status_command: "homeboy self status upgrade-123".to_string(),
                 },
                 Duration::from_secs(1),
                 |_| unreachable!("uncontended owner does not queue"),
@@ -2295,13 +2295,13 @@ mod tests {
             assert_eq!(error.details["holder_operation_id"], "upgrade-123");
             assert_eq!(
                 error.details["holder_status_command"],
-                "homeboy upgrade status upgrade-123"
+                "homeboy self status upgrade-123"
             );
             assert_eq!(events.len(), 1);
             assert_eq!(events[0].owner_operation_id.as_deref(), Some("upgrade-123"));
             assert_eq!(
                 events[0].owner_status_command.as_deref(),
-                Some("homeboy upgrade status upgrade-123")
+                Some("homeboy self status upgrade-123")
             );
         });
     }
@@ -2359,7 +2359,7 @@ mod tests {
                 "active controller",
                 RuntimePromotionOwnerStatus {
                     operation_id: "upgrade-blocker".to_string(),
-                    status_command: "homeboy upgrade status upgrade-blocker".to_string(),
+                    status_command: "homeboy self status upgrade-blocker".to_string(),
                 },
             )
             .expect("hold shared controller selection");
@@ -2370,7 +2370,7 @@ mod tests {
                 "active controller",
                 RuntimePromotionOwnerStatus {
                     operation_id: "upgrade-contender".to_string(),
-                    status_command: "homeboy upgrade status upgrade-contender".to_string(),
+                    status_command: "homeboy self status upgrade-contender".to_string(),
                 },
                 Duration::from_millis(250),
                 |event| events.lock().expect("collect admission events").push(event),
@@ -2411,7 +2411,7 @@ mod tests {
                 "active controller",
                 RuntimePromotionOwnerStatus {
                     operation_id: "refresh-owner".to_string(),
-                    status_command: "homeboy upgrade status refresh-owner".to_string(),
+                    status_command: "homeboy self status refresh-owner".to_string(),
                 },
             )
             .expect("protect extension refresh");
@@ -2423,7 +2423,7 @@ mod tests {
                     "active controller",
                     RuntimePromotionOwnerStatus {
                         operation_id: "replacement".to_string(),
-                        status_command: "homeboy upgrade status replacement".to_string(),
+                        status_command: "homeboy self status replacement".to_string(),
                     },
                     Duration::from_secs(1),
                     |_| {
@@ -2455,7 +2455,7 @@ mod tests {
                 "active controller",
                 RuntimePromotionOwnerStatus {
                     operation_id: "replacement-owner".to_string(),
-                    status_command: "homeboy upgrade status replacement-owner".to_string(),
+                    status_command: "homeboy self status replacement-owner".to_string(),
                 },
                 Duration::from_secs(1),
                 |_| unreachable!("uncontended replacement does not wait"),
@@ -2468,7 +2468,7 @@ mod tests {
                 "active controller",
                 RuntimePromotionOwnerStatus {
                     operation_id: "refresh-contender".to_string(),
-                    status_command: "homeboy upgrade status refresh-contender".to_string(),
+                    status_command: "homeboy self status refresh-contender".to_string(),
                 },
                 Duration::from_millis(25),
                 |event| events.lock().expect("collect wait event").push(event),
@@ -2800,7 +2800,7 @@ mod tests {
                 "active controller",
                 RuntimePromotionOwnerStatus {
                     operation_id: "upgrade-contender".to_string(),
-                    status_command: "homeboy upgrade status upgrade-contender".to_string(),
+                    status_command: "homeboy self status upgrade-contender".to_string(),
                 },
                 Duration::from_millis(250),
                 |event| events.lock().expect("collect admission events").push(event),
@@ -3202,7 +3202,7 @@ mod tests {
                 "active controller",
                 RuntimePromotionOwnerStatus {
                     operation_id: "upgrade".to_string(),
-                    status_command: "homeboy upgrade status upgrade".to_string(),
+                    status_command: "homeboy self status upgrade".to_string(),
                 },
                 Duration::ZERO,
                 |_| {},
@@ -3259,7 +3259,7 @@ mod tests {
                 "active controller",
                 RuntimePromotionOwnerStatus {
                     operation_id: "upgrade".into(),
-                    status_command: "homeboy upgrade status upgrade".into(),
+                    status_command: "homeboy self status upgrade".into(),
                 },
                 Duration::ZERO,
                 |_| {},

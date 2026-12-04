@@ -809,11 +809,23 @@ fn create_with_store_unlocked(
         .require_handoff_freshness
         .then(|| prepare_handoff_freshness(&source_checkout, handoff_base_ref, &git_transport))
         .transpose()?;
+    // An unrecorded checkout at the path is an orphan: reclaim it when Git
+    // proves nothing would be lost, otherwise snapshot its work to a ref and
+    // remove it, then create afresh (#20023).
+    let orphan = match &existing {
+        None if worktree_path.exists() => {
+            unrecorded::retire_orphan_at_admission(&source_checkout, &worktree_path)?
+        }
+        _ => None,
+    };
     if worktree_path.exists() {
         let record = existing.ok_or_else(|| {
             Error::validation_invalid_argument(
                 "branch",
-                "Task worktree path exists without a matching active Homeboy record",
+                format!(
+                    "Task worktree path {} exists without a matching active Homeboy record",
+                    worktree_path.display()
+                ),
                 Some(worktree_path.display().to_string()),
                 Some(vec![
                     "Inspect the existing checkout and adopt or remove it explicitly.".to_string(),
@@ -834,6 +846,7 @@ fn create_with_store_unlocked(
         restore_recorded_branch_if_missing(&source_checkout, &record)?;
         verify_linked_worktree_identity(&source_checkout, &worktree_path, &options.branch)?;
         return Ok(WorktreeCreateOutput {
+            orphan: None,
             handoff_freshness: handoff_observation
                 .map(|observation| complete_handoff_freshness(&record, observation))
                 .transpose()?,
@@ -889,6 +902,7 @@ fn create_with_store_unlocked(
         pin_worktree_identity(&worktree_path)?;
         let current = create_evidence(&record, "registered".to_string())?;
         return Ok(WorktreeCreateOutput {
+            orphan: None,
             handoff_freshness: handoff_observation
                 .map(|observation| complete_handoff_freshness(&record, observation))
                 .transpose()?,
@@ -988,6 +1002,7 @@ fn create_with_store_unlocked(
         .transpose()?;
     write_record_unlocked(store_dir, &record)?;
     Ok(WorktreeCreateOutput {
+        orphan,
         handoff_freshness: handoff_observation
             .map(|observation| complete_handoff_freshness(&record, observation))
             .transpose()?,
@@ -1252,7 +1267,7 @@ fn branch_exists(source: &Path, branch: &str) -> Result<bool> {
     .is_ok())
 }
 
-pub(super) fn verify_linked_worktree_root(worktree: &Path) -> Result<PathBuf> {
+pub fn verify_linked_worktree_root(worktree: &Path) -> Result<PathBuf> {
     verify_linked_worktree_root_until(worktree, None)
 }
 
@@ -1287,7 +1302,7 @@ pub(super) fn verify_linked_worktree_root_until(
     let git_dir = Path::new(git_dir.trim()).canonicalize().map_err(|_| {
         linked_worktree_identity_error(&worktree, "Git worktree directory is unavailable")
     })?;
-    let common_dir = git_common_dir_until(&worktree, deadline)?;
+    let common_dir = git::git_common_dir(&worktree, deadline)?;
     let registrations = common_dir.join("worktrees");
     if git_dir == common_dir || git_dir.parent() != Some(registrations.as_path()) {
         return Err(linked_worktree_identity_error(
@@ -1328,7 +1343,7 @@ pub(super) fn verify_linked_worktree_root_until(
 
 fn verify_linked_worktree_identity(source: &Path, worktree: &Path, branch: &str) -> Result<()> {
     let worktree = verify_linked_worktree_root(worktree)?;
-    if git_common_dir(source)? != git_common_dir(&worktree)? {
+    if git::git_common_dir(source, None)? != git::git_common_dir(&worktree, None)? {
         return Err(linked_worktree_identity_error(
             &worktree,
             "linked-worktree registration belongs to a different repository",
@@ -1494,7 +1509,7 @@ fn remove_exact_stale_worktree_registration(source: &Path, worktree: &Path) -> R
         return Ok(false);
     }
     let expected_gitdir = resolve_gitdir_pointer_path(worktree, ".git");
-    let registrations = git_common_dir(source)?.join("worktrees");
+    let registrations = git::git_common_dir(source, None)?.join("worktrees");
     let entries = fs::read_dir(&registrations).map_err(|error| {
         Error::internal_io(error.to_string(), Some(registrations.display().to_string()))
     })?;
@@ -1528,27 +1543,6 @@ fn remove_exact_stale_worktree_registration(source: &Path, worktree: &Path) -> R
         return Ok(true);
     }
     Ok(false)
-}
-
-fn git_common_dir(source: &Path) -> Result<PathBuf> {
-    git_common_dir_until(source, None)
-}
-
-fn git_common_dir_until(source: &Path, deadline: Option<std::time::Instant>) -> Result<PathBuf> {
-    let raw = run_inventory_git_until(
-        source,
-        &["rev-parse", "--git-common-dir"],
-        "git common dir",
-        deadline,
-    )?;
-    let path = PathBuf::from(raw.trim());
-    let path = if path.is_absolute() {
-        path
-    } else {
-        source.join(path)
-    };
-    path.canonicalize()
-        .map_err(|error| Error::internal_io(error.to_string(), Some(path.display().to_string())))
 }
 
 fn linked_worktree_identity_error(worktree: &Path, reason: &str) -> Error {
@@ -2688,7 +2682,7 @@ fn remove_with_store_unlocked_until(
     let worktree_parent = Path::new(&record.worktree_path)
         .parent()
         .map(Path::to_path_buf);
-    let git_common_dir = git_common_dir_until(Path::new(&record.source_checkout), deadline)?;
+    let git_common_dir = git::git_common_dir(Path::new(&record.source_checkout), deadline)?;
     let result = claims.with_reconciliation_fence(&claim, || {
         if !safety.worktree_missing {
             let mut args = vec!["worktree", "remove"];

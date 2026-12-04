@@ -28,7 +28,6 @@ toml = "1.0.3"
 regex = "1.11"
 libc = "0.2"
 sha2 = "0.10.9"
-fs4 = "0.13"
 
 [dev-dependencies]
 homeboy-test-support = { path = "../homeboy-test-support" }

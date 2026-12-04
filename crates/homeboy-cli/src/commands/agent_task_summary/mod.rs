@@ -1229,7 +1229,27 @@ fn render_status_summary(payload: &Value) -> Option<String> {
         lines.push(format!("Cook ID: {cook_id}"));
     }
     if let Some(phase) = string_value(payload, &["phase"]) {
-        lines.push(format!("Phase: {phase}"));
+        let qualifier = if payload["provisional"] == true {
+            " (provisional)"
+        } else {
+            ""
+        };
+        lines.push(format!("Phase: {phase}{qualifier}"));
+    }
+    if string_value(payload, &["owner", "kind"]) == Some("cook_continuation") {
+        if let Some(pid) = payload["live_phase"]["owner_pid"].as_u64() {
+            lines.push(format!("Terminal continuation worker: PID {pid}"));
+        }
+        if let Some(job) = string_value(payload, &["live_phase", "runner_job_id"]) {
+            lines.push(format!("Lab gate job: {job}"));
+        }
+        let phase = &payload["live_phase"];
+        if let (Some(retry), Some(limit)) = (
+            phase["continuation_retry"].as_u64(),
+            phase["continuation_retry_limit"].as_u64(),
+        ) {
+            lines.push(format!("Continuation retry: {retry} of {limit}"));
+        }
     }
     // What the Cook is waiting on before its provider starts (#19554).
     if let Some(line) = payload
@@ -1404,6 +1424,14 @@ fn render_status_summary(payload: &Value) -> Option<String> {
 /// dependency installs that ran, as `status` records them (#19838).
 fn recorded_gate_and_hydration_lines(payload: &Value) -> Vec<String> {
     let mut lines = Vec::new();
+    let setup = &payload["failure"]["dependency_setup"];
+    if let Some(message) = string_value(setup, &["message"]) {
+        lines.push(message.to_string());
+        if let Some(tail) = string_value(setup, &["stderr_tail"]).filter(|tail| !tail.is_empty()) {
+            lines.push("Stderr tail:".to_string());
+            lines.extend(tail.lines().map(|line| format!("  {line}")));
+        }
+    }
     for failure in payload
         .get("gate_failures")
         .and_then(Value::as_array)

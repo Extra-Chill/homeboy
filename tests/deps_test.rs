@@ -224,7 +224,7 @@ fn stack_plan_walks_declared_downstream_edges_in_order() {
     assert_eq!(steps[0].package, "example-org/html-to-blocks-converter");
     assert_eq!(
         steps[0].update_command,
-        "homeboy deps update example-org/html-to-blocks-converter --path /repo/block-format-bridge"
+        "homeboy component deps update example-org/html-to-blocks-converter --path /repo/block-format-bridge"
     );
     assert_eq!(steps[0].post_update, vec!["composer build"]);
     assert_eq!(steps[1].downstream, "static-site-importer");
@@ -317,7 +317,7 @@ fn stack_plan_derives_edges_from_provider_reported_dependency_identities() {
     assert_eq!(
         steps[0].update_command,
         format!(
-            "homeboy deps update fixture/upstream --path {}",
+            "homeboy component deps update fixture/upstream --path {}",
             downstream_path.display()
         )
     );
@@ -441,8 +441,9 @@ fn stack_apply_dry_run_passes_constraint_to_default_provider_update() {
             downstream: "downstream".to_string(),
             downstream_path: "/tmp/downstream path".to_string(),
             package: "fixture/upstream".to_string(),
-            update_command: "homeboy deps update fixture/upstream --path '/tmp/downstream path'"
-                .to_string(),
+            update_command:
+                "homeboy component deps update fixture/upstream --path '/tmp/downstream path'"
+                    .to_string(),
             rebuild: false,
             post_update: Vec::new(),
             test: Vec::new(),
@@ -454,7 +455,7 @@ fn stack_apply_dry_run_passes_constraint_to_default_provider_update() {
     assert_eq!(result.step_count, 1);
     assert_eq!(
         result.steps[0].command_results[0].command,
-        "homeboy deps update fixture/upstream --path '/tmp/downstream path' --to '^2.0' --no-install"
+        "homeboy component deps update fixture/upstream --path '/tmp/downstream path' --to '^2.0' --no-install"
     );
 }
 

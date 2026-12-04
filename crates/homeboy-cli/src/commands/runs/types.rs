@@ -17,7 +17,6 @@ use homeboy::core::observation::evidence_report::DirectoryArtifactPublicationGui
 use homeboy::core::observation::runs_service;
 use homeboy::core::observation::ArtifactRecord;
 use homeboy::core::resource_lifecycle_index::ResourceLifecycleIndex;
-use homeboy::fuzz::FuzzResultEnvelopeArtifactInspection;
 use homeboy::runner::readonly_probe::ReadOnlyProbeDegradation;
 use homeboy::runner::runners::RunnerArtifactRef;
 
@@ -40,7 +39,6 @@ use super::report::{ReportArgs, ReportOutput};
 use super::resources::{RunsResourcesArgs, RunsResourcesOutput};
 use super::watch::{RunsWatchArgs, RunsWatchOutput};
 use crate::commands::artifact_postprocess;
-use crate::commands::fuzz::FuzzCompareOutput;
 use crate::commands::utils::response::{
     CommandActionableMetadata, CommandArtifactRef, CommandNextAction, CommandNextActionKind,
     CommandResultRefs, CommandRunRef,
@@ -80,7 +78,7 @@ pub(super) enum RunsCommand {
     Compare(RunsCompareArgs),
     /// Rank where run time goes: `--kind` aggregates durable phase spans by
     /// exclusive self time (with inclusive p50/p95 and version comparison),
-    /// `--coverage` reports unattributed gaps; otherwise ranks fuzz artifacts
+    /// `--coverage` reports unattributed gaps; otherwise ranks phase spans
     Hotspots(RunsHotspotsArgs),
     /// Total CPU, instance count and p50/p95 wall time and CPU per step or
     /// phase name, from usage recorded on durable runs
@@ -295,7 +293,7 @@ pub enum RunsOutput {
     ArtifactPostprocess(artifact_postprocess::ArtifactPostprocessCommandOutput),
     Findings(RunsFindingsOutput),
     BenchCompare(BenchCompareOutput),
-    FuzzCompare(FuzzCompareOutput),
+    WorkloadCompare(crate::commands::workload::WorkloadCompareOutput),
     Hotspots(RunsHotspotsOutput),
     Profile(super::profile::RunsProfileOutput),
     Friction(serde_json::Value),
@@ -523,8 +521,6 @@ pub struct RunsArtifactsOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub matrix_summary: Option<MatrixArtifactSummary>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub fuzz_result_envelopes: Vec<FuzzResultEnvelopeArtifactInspection>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub next_commands: Vec<RunsArtifactCommandHint>,
     /// Present only when `--pull` was requested. Summarizes the best-effort
     /// retrieval of each artifact's bytes to the operator-local artifact root.
@@ -736,6 +732,8 @@ pub(super) enum RunsArtifactCommand {
     Attach(RunsArtifactAttachArgs),
     /// Copy a recorded file artifact to a local path
     Get(RunsArtifactGetArgs),
+    /// Print a bounded excerpt of a recorded text artifact without downloading a file
+    Show(RunsArtifactShowArgs),
     /// Retrieve one artifact using the bounded opaque handle emitted by `runs evidence`.
     GetHandle(RunsArtifactGetHandleArgs),
     /// Serve a recorded directory artifact with a local static preview URL
@@ -785,7 +783,7 @@ pub struct RunsArtifactGetArgs {
     /// Pull the artifact from a connected execution runner daemon
     #[arg(long)]
     pub runner: Option<String>,
-    /// Destination file path. Defaults to the artifact name.
+    /// Destination file path. Defaults to Homeboy's download cache.
     #[arg(
         long = "to",
         short = 'o',
@@ -803,10 +801,22 @@ pub struct RunsArtifactGetArgs {
 }
 
 #[derive(Args, Clone)]
+pub struct RunsArtifactShowArgs {
+    pub run_id: String,
+    pub artifact_id: String,
+    /// Print the last N lines (default 40, maximum 200).
+    #[arg(long, conflicts_with = "grep")]
+    pub tail: Option<usize>,
+    /// Print up to 200 lines containing this literal case-sensitive pattern.
+    #[arg(long, value_name = "PATTERN")]
+    pub grep: Option<String>,
+}
+
+#[derive(Args, Clone)]
 pub struct RunsArtifactGetHandleArgs {
     /// Stable bounded opaque artifact handle emitted by `runs evidence`.
     pub handle: String,
-    /// Destination file path. Defaults to the recorded artifact filename.
+    /// Destination file path. Defaults to Homeboy's download cache.
     #[arg(
         long = "to",
         short = 'o',

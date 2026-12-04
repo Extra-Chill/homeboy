@@ -2,6 +2,12 @@
 
 All notable changes to Homeboy Action will be documented in this file.
 
+## [2.28.8] - 2026-12-03
+
+### Fixed
+- run extension setup after toolchain provisioning
+- resolve checkout-less component releases by SemVer
+
 ## [2.28.7] - 2026-12-01
 
 ### Fixed

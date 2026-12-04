@@ -1927,7 +1927,10 @@ fn resolve_component_ids(
                 "project",
                 format!("No components {} in project '{}'", filter_desc, project_id),
                 Some(project_id.to_string()),
-                Some(vec![format!("Check with: homeboy status {}", project_id)]),
+                Some(vec![format!(
+                    "Check with: homeboy project status {}",
+                    project_id
+                )]),
             ));
         }
 

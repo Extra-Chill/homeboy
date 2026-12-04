@@ -1,11 +1,11 @@
 use homeboy::core::error::posix_quote_arg;
+use homeboy_engine_primitives::bounded_io::{read_bounded, CaptureMode};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read};
 use std::time::Duration;
 
 use homeboy::core::secret_env_plan::SecretEnvPlan;
-use homeboy::core::stream_capture::StreamCaptureMetadata;
 use homeboy::core::Error;
 use homeboy::runner::runners::{self as runner, RunnerExecOutput};
 use homeboy_engine_primitives::content_hash;
@@ -269,28 +269,6 @@ pub(super) const RUNNER_EXEC_SCRIPT_LIMIT_BYTES: usize = 1024 * 1024;
 /// retained bytes plus truncation metadata. Reads one byte past the limit so an
 /// overflow is detectable without retaining the entire (potentially unbounded)
 /// source.
-pub(super) fn read_bounded(
-    mut reader: impl Read,
-    limit_bytes: usize,
-) -> io::Result<(Vec<u8>, StreamCaptureMetadata)> {
-    let mut retained = Vec::new();
-    let read = reader
-        .by_ref()
-        .take((limit_bytes as u64).saturating_add(1))
-        .read_to_end(&mut retained)?;
-    let truncated = read > limit_bytes;
-    if truncated {
-        retained.truncate(limit_bytes);
-    }
-    let metadata = StreamCaptureMetadata {
-        limit_bytes,
-        seen_bytes: read,
-        retained_bytes: retained.len(),
-        truncated,
-    };
-    Ok((retained, metadata))
-}
-
 pub(super) fn read_runner_exec_script(path: &str) -> homeboy::core::Result<String> {
     if path == "-" {
         read_runner_exec_script_from_reader(io::stdin().lock(), "stdin")
@@ -309,25 +287,27 @@ pub(super) fn read_runner_exec_script_from_reader(
     reader: impl Read,
     source: &str,
 ) -> homeboy::core::Result<String> {
-    let (bytes, capture) = read_bounded(reader, RUNNER_EXEC_SCRIPT_LIMIT_BYTES).map_err(|err| {
-        homeboy::core::Error::internal_io(
-            err.to_string(),
-            Some(format!("read runner exec script from {source}")),
-        )
-    })?;
+    let capture = read_bounded(reader, RUNNER_EXEC_SCRIPT_LIMIT_BYTES, CaptureMode::Prefix)
+        .map_err(|err| {
+            homeboy::core::Error::internal_io(
+                err.to_string(),
+                Some(format!("read runner exec script from {source}")),
+            )
+        })?;
 
     if capture.truncated {
         return Err(homeboy::core::Error::validation_invalid_argument(
             "script_file",
             format!(
                 "runner exec script exceeds the {} byte limit (retained {} of {}+ bytes); refusing to execute a truncated script",
-                capture.limit_bytes, capture.retained_bytes, capture.seen_bytes
+                RUNNER_EXEC_SCRIPT_LIMIT_BYTES, capture.bytes.len(), capture.seen_bytes
             ),
             Some(source.to_string()),
             None,
         ));
     }
 
+    let bytes = capture.bytes;
     if bytes.is_empty() {
         return Err(homeboy::core::Error::validation_invalid_argument(
             "script_file",

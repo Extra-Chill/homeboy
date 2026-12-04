@@ -254,7 +254,7 @@ mod tests {
     fn wait_until_gone(pid: u32, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         loop {
-            if !homeboy_core::process::pid_is_running(pid) {
+            if !homeboy_engine_primitives::command::process_is_running(pid) {
                 return true;
             }
             if Instant::now() >= deadline {

@@ -357,18 +357,19 @@ fn a_terminal_record_commit_rebases_over_live_writes_but_yields_to_a_terminal_wi
 fn a_non_terminal_annotation_cannot_mint_a_cancellation_receipt() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
     let store = seeded(&context);
-    let mut annotated = store.read_record(RUN_ID).unwrap();
-    assert_eq!(annotated.state(), RunExecutionState::Running);
-    let before = annotated.revision;
-    annotated.metadata["cancellation_provenance"] = json!({
-        "actor": "runner",
-        "cause": "runner_job_cancelled",
-        "reason": "runner job was cancelled",
-        "timestamp": "2026-10-20T00:00:00Z",
-        "recovery_action": "inspect retained runner cancellation evidence",
-    });
+    let before = store.read_record(RUN_ID).unwrap().revision;
+    let committed = store.mutate_record(RUN_ID, |annotated| {
+        assert_eq!(annotated.state(), RunExecutionState::Running);
+        annotated.metadata["cancellation_provenance"] = json!({
+            "actor": "runner",
+            "cause": "runner_job_cancelled",
+            "reason": "runner job was cancelled",
+            "timestamp": "2026-10-20T00:00:00Z",
+            "recovery_action": "inspect retained runner cancellation evidence",
+        });
 
-    let committed = store.commit_record(&mut annotated);
+        true
+    });
 
     let read = store.read_record(RUN_ID).unwrap();
     let row = store

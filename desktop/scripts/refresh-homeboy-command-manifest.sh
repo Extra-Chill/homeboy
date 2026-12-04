@@ -28,7 +28,7 @@ fi
 tmp="$(mktemp)"
 trap 'rm -f "$tmp"' EXIT
 
-homeboy contract manifest | python3 -c '
+homeboy extension contract manifest | python3 -c '
 import json
 import sys
 

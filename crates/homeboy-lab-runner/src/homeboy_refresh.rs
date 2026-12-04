@@ -2900,7 +2900,7 @@ fn build_local_homeboy_binary(
     if !manifest.is_file() {
         return Err(Error::validation_invalid_argument(
             "homeboy_source",
-            "homeboy source path must contain Cargo.toml",
+            "Homeboy checkout must contain Cargo.toml",
             Some(source_path.display().to_string()),
             None,
         ));
@@ -2964,7 +2964,7 @@ fn build_runner_source_snapshot(
     if !source.join("Cargo.toml").is_file() {
         return Err(Error::validation_invalid_argument(
             "homeboy_source",
-            "homeboy source path must contain Cargo.toml",
+            "Homeboy checkout must contain Cargo.toml",
             Some(source.display().to_string()),
             None,
         ));
@@ -2984,7 +2984,7 @@ fn build_runner_source_snapshot(
     let source_commit = git_revision(source).ok_or_else(|| {
         Error::validation_invalid_argument(
             "homeboy_source",
-            "homeboy source snapshot requires an immutable git commit",
+            "Homeboy checkout snapshot requires an immutable git commit",
             Some(source.display().to_string()),
             None,
         )

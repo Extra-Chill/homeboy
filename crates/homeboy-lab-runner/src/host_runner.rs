@@ -26,7 +26,7 @@ fn live_lease_at(path: &std::path::Path) -> Option<serde_json::Value> {
         return None;
     }
     let pid = u32::try_from(lease["pid"].as_u64()?).ok()?;
-    if pid == 0 || unsafe { libc::kill(pid as libc::pid_t, 0) } != 0 {
+    if !homeboy_engine_primitives::command::process_is_running(pid) {
         return None;
     }
     let address: SocketAddr = lease["address"].as_str()?.parse().ok()?;

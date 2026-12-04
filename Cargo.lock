@@ -718,7 +718,7 @@ dependencies = [
 
 [[package]]
 name = "homeboy"
-version = "0.519.5"
+version = "0.522.0"
 dependencies = [
  "base64",
  "chrono",
@@ -798,7 +798,6 @@ dependencies = [
  "homeboy-deploy",
  "homeboy-engine-primitives",
  "homeboy-extension-contract",
- "homeboy-fuzz",
  "homeboy-lab-contract",
  "homeboy-lab-runner",
  "homeboy-lifecycle-contract",
@@ -811,6 +810,8 @@ dependencies = [
  "homeboy-upgrade",
  "homeboy-version",
  "libc",
+ "pulldown-cmark",
+ "regex",
  "reqwest",
  "rusqlite",
  "semver",
@@ -926,7 +927,6 @@ name = "homeboy-engine-primitives"
 version = "0.1.0"
 dependencies = [
  "chrono",
- "fs4",
  "homeboy-error",
  "homeboy-paths",
  "homeboy-product-identity",
@@ -974,17 +974,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "homeboy-fuzz"
-version = "0.1.0"
-dependencies = [
- "homeboy-core",
- "homeboy-engine-primitives",
- "serde",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
 name = "homeboy-lab-contract"
 version = "0.1.0"
 dependencies = [
@@ -1011,7 +1000,6 @@ dependencies = [
  "homeboy-core",
  "homeboy-engine-primitives",
  "homeboy-extension-contract",
- "homeboy-fuzz",
  "homeboy-lab-contract",
  "homeboy-lifecycle-contract",
  "homeboy-product-identity",
@@ -1819,6 +1807,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8fd00f0bb2e90d81d1044c2b32617f68fcb9fa3bb7640c23e9c748e53fb30934"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "pulldown-cmark"
+version = "0.13.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3db2be46835f013dd3f4fa7f5f7402c537787b54ebb6fe2b94bbdd7e2669bb7b"
+dependencies = [
+ "bitflags",
+ "memchr",
+ "unicase",
 ]
 
 [[package]]
@@ -2707,6 +2706,12 @@ name = "typenum"
 version = "1.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "40ce102ab67701b8526c123c1bab5cbe42d7040ccfd0f64af1a385808d2f43de"
+
+[[package]]
+name = "unicase"
+version = "2.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "357cc3acc6a036009fd6c973ed009037c732d60d0b4f6c673e9041497482a28f"
 
 [[package]]
 name = "unicode-ident"

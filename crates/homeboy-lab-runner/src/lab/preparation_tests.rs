@@ -354,7 +354,9 @@ fn in_process_connect_authority_keeps_its_owned_tunnel_alive_through_admission_a
         !availability.accepts_jobs,
         "the restart-safe job still occupies the slot"
     );
-    assert!(homeboy_core::process::pid_is_running(tunnel_pid));
+    assert!(homeboy_engine_primitives::command::process_is_running(
+        tunnel_pid
+    ));
     assert_eq!(
         admitted.session.expect("session").tunnel_pid,
         Some(tunnel_pid)
@@ -368,7 +370,9 @@ fn in_process_connect_authority_keeps_its_owned_tunnel_alive_through_admission_a
         .expect("owned tunnel")
         .wait()
         .expect("reap tunnel");
-    assert!(!homeboy_core::process::pid_is_running(tunnel_pid));
+    assert!(!homeboy_engine_primitives::command::process_is_running(
+        tunnel_pid
+    ));
     daemon.join().expect("daemon");
 }
 

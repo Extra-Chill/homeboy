@@ -679,7 +679,7 @@ fn hash_directory(root: &Path) -> Result<String> {
     let mut files = Vec::new();
     collect_files(root, &mut files)?;
     files.sort();
-    let mut hasher = content_hash::sha256_hasher();
+    let mut hasher = content_hash::Sha256::default();
     for file in files {
         hasher.update(
             file.strip_prefix(root)

@@ -7,8 +7,22 @@ use super::*;
 /// gate itself: the candidate may create them. Heredoc bodies are stdin data
 /// for their command, never commands of this shell (#18515).
 pub(super) fn executables(program: &str) -> Vec<String> {
-    let (program, _) = crate::shell_heredoc::split_heredocs(program);
     let mut commands = Vec::new();
+    for_each_command_argv(program, |argv| {
+        let command = &argv[0];
+        if !builtin(command)
+            && !command.contains(['$', '`', '*', '?', '/', '('])
+            && !commands.contains(command)
+        {
+            commands.push(command.clone());
+        }
+    });
+    commands
+}
+
+/// Inspect literal simple-command tokens without executing the shell program.
+pub(super) fn for_each_command_argv(program: &str, mut visit: impl FnMut(&[String])) {
+    let (program, _) = crate::shell_heredoc::split_heredocs(program);
     let mut word = String::new();
     let mut words = Vec::new();
     let mut quote = None;
@@ -73,13 +87,8 @@ pub(super) fn executables(program: &str) -> Vec<String> {
                 words.push(std::mem::take(&mut word));
             }
             if ch == '\n' || ";|&()".contains(ch) {
-                if let Some(command) = command_word(&words) {
-                    if !builtin(command)
-                        && !command.contains(['$', '`', '*', '?', '/', '('])
-                        && !commands.contains(command)
-                    {
-                        commands.push(command.clone());
-                    }
+                if let Some(index) = command_word_index(&words) {
+                    visit(&words[index..]);
                 }
                 words.clear();
             }
@@ -87,7 +96,6 @@ pub(super) fn executables(program: &str) -> Vec<String> {
             word.push(ch);
         }
     }
-    commands
 }
 
 /// Consume a balanced `( ... )` group (the opening `(` is still pending) into
@@ -131,9 +139,9 @@ fn consume_parenthesized(
 
 /// The first word that is neither an assignment nor a redirection. A bare
 /// redirect operator (`>`, `2>`, `&>`) takes the next word as its target.
-fn command_word(words: &[String]) -> Option<&String> {
-    let mut words = words.iter();
-    while let Some(word) = words.next() {
+fn command_word_index(words: &[String]) -> Option<usize> {
+    let mut words = words.iter().enumerate();
+    while let Some((index, word)) = words.next() {
         if let Some(operator) = redirection(word) {
             if operator.len() == word.len() {
                 words.next();
@@ -141,7 +149,7 @@ fn command_word(words: &[String]) -> Option<&String> {
             continue;
         }
         if !assignment(word) {
-            return Some(word);
+            return Some(index);
         }
     }
     None

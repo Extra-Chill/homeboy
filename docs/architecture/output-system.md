@@ -162,7 +162,7 @@ non-empty `contract_warnings` as a producer bug.
 
 ## Full status report output
 
-The `homeboy status --full` command returns actionable intelligence about the current context.
+The `homeboy project status --full` command returns actionable intelligence about the current context.
 
 ### Status section
 
@@ -184,10 +184,10 @@ Fields (all arrays/counts skip serialization when empty/zero):
   and no commits since the last version tag. **Git/workspace state only**: it
   means "has a release tag that *could* be deployed", NOT "the deploy target is
   behind the latest release". For a target-accurate diff, run
-  `homeboy status <project>` and inspect the `outdated` components. See #4588.
+  `homeboy project status <project>` and inspect the `outdated` components. See #4588.
 - `ready_to_deploy_note`: Present only when `ready_to_deploy` is non-empty.
   A clarifying string warning that the list is git-state-only and pointing at
-  `homeboy status <project>` for the target-accurate deploy diff.
+  `homeboy project status <project>` for the target-accurate deploy diff.
 - `needs_release`: Components with releasable code commits since the current version baseline
 - `has_uncommitted`: Components with uncommitted changes in working directory
 - `config_gaps`: Total count of configuration gaps across all components

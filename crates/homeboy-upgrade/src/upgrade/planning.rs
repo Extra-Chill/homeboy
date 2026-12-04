@@ -1,6 +1,7 @@
+use homeboy_engine_primitives::command_path::is_executable_file;
 use std::collections::HashSet;
 use std::ffi::OsStr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// Resolve the `homeboy` binary via $PATH, returning the first match that
 /// exists on disk. This avoids the stale `/proc/self/exe` problem on Linux
@@ -46,22 +47,6 @@ pub(super) fn path_shadowing_warning(path: &OsStr) -> Option<String> {
         first.display(),
         shadowed.join(", ")
     ))
-}
-
-fn is_executable_file(path: &Path) -> bool {
-    let Ok(metadata) = path.metadata() else {
-        return false;
-    };
-    if !metadata.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        metadata.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    true
 }
 
 #[cfg(all(test, unix))]

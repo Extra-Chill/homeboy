@@ -110,9 +110,9 @@ use super::super::{
     prepare_git_lab_offload_changed_since, remote_runner_homeboy_path, rig_materialization,
     status_for_admission, LabRunnerGateDecision, MaterializedWorkspace, Runner,
     RunnerCapabilityPreflight, RunnerExecOptions, RunnerFileTransfer, RunnerStaleDaemonWarning,
-    RunnerStatusReport, RunnerTunnelMode, RunnerWorkspaceApplyOutput, RunnerWorkspaceOutputPaths,
-    RunnerWorkspaceSyncMode, RunnerWorkspaceSyncOptions, RunnerWorkspaceSyncOutput,
-    WorkspaceCleanupPolicy, WorkspaceTerminalOutcome,
+    RunnerStatusReport, RunnerTunnelMode, RunnerWorkspaceApplyOutput, RunnerWorkspaceSyncMode,
+    RunnerWorkspaceSyncOptions, RunnerWorkspaceSyncOutput, WorkspaceCleanupPolicy,
+    WorkspaceTerminalOutcome,
 };
 
 #[cfg(test)]

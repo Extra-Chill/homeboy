@@ -90,11 +90,6 @@ impl Default for LocalFs {
     }
 }
 
-/// Convenience function to get local filesystem
-pub fn local() -> LocalFs {
-    LocalFs::new()
-}
-
 /// Ensure all app directories exist
 ///
 /// The config root is resolved exactly once and threaded into every derived
@@ -121,7 +116,7 @@ pub fn ensure_app_dirs_in_root(config_root: &Path) -> Result<()> {
         paths::backups_in_root(config_root),
     ];
 
-    let fs = local();
+    let fs = LocalFs::new();
     for dir in dirs {
         fs.ensure_dir(&dir)?;
     }
@@ -397,7 +392,7 @@ mod tests {
     #[test]
     fn local_fs_writes_lists_reads_and_deletes_entries() {
         let dir = tempdir().unwrap();
-        let fs = local();
+        let fs = LocalFs::new();
         let json = dir.path().join("a.json");
 
         fs.write(&json, "{}").unwrap();
@@ -423,7 +418,7 @@ mod tests {
                 let barrier = Arc::clone(&barrier);
                 std::thread::spawn(move || {
                     barrier.wait();
-                    local()
+                    LocalFs::new()
                         .write(&path, &format!(r#"{{"writer":{index}}}"#))
                         .expect("concurrent write succeeds");
                 })

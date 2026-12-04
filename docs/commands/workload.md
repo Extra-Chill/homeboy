@@ -4,7 +4,7 @@ Run, compare, replay and inspect **extension-declared workload kinds** (#15840).
 
 A workload kind (`fuzz`, `bench`, `db-perf`, ...) is not built into Homeboy. An
 extension declares it under `workloads.<kind>` in its manifest, and
-`homeboy workload --kind <kind>` runs whatever is declared. Core reads one
+`homeboy workload run --kind <kind>` runs whatever is declared. Core reads one
 generic result envelope and compares runs by the metrics and findings key the
 kind declares. Everything kind-specific stays in the extension and in the
 envelope's opaque `payload`.
@@ -31,6 +31,10 @@ envelope's opaque `payload`.
   run against the component and checkout the source run used.
 - `inspect <run-id> [--kind <k>] [--full]` shows a persisted run: status,
   cases, metrics, findings and artifacts; `--full` adds the whole envelope.
+- `validate --kind <k> [--result-schema <schema>] <result-file>` checks a
+  standalone result envelope without running a workload or writing a run.
+  A valid envelope can report a failed workload; the validation exit status
+  describes the envelope, not the workload verdict.
 
 `campaign` is a declared capability (`workloads.<k>.campaign`) but has no
 generic command yet.

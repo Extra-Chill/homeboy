@@ -751,7 +751,7 @@ fn serde_json_value_is_empty(value: &serde_json::Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::observation::NewRunRecord;
+
     use crate::test_support::with_isolated_home;
 
     #[test]
@@ -797,7 +797,7 @@ mod tests {
             let store = ObservationStore::open_initialized().expect("store");
             let run = store
                 .start_run(
-                    NewRunRecord::builder("test")
+                    crate::observation::NewRunRecordBuilder::new("test")
                         .command("test")
                         .metadata(serde_json::json!({}))
                         .build(),

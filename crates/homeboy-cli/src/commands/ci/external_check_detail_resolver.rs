@@ -123,10 +123,6 @@ pub(super) fn skipped_for_budget(provider: &str) -> ResolverDiagnostic {
     }
 }
 
-pub(super) fn normalize_target_url(value: &str) -> String {
-    homeboy_core::extension::external_check_detail_api::normalize_target_url(value)
-}
-
 fn diagnostic_kind(kind: ExtensionApiExternalCheckDetailDiagnosticKind) -> &'static str {
     match kind {
         ExtensionApiExternalCheckDetailDiagnosticKind::Unknown => "unknown",
@@ -276,17 +272,4 @@ fn fixture_program(extension: &std::path::Path, fixture_mode_env: &str) -> Strin
     )
     .unwrap();
     name.to_string()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn target_url_normalization_removes_credentials_query_and_fragment() {
-        assert_eq!(
-            normalize_target_url("https://token@example.test/build/42?secret=yes#fragment"),
-            "https://example.test/build/42"
-        );
-    }
 }

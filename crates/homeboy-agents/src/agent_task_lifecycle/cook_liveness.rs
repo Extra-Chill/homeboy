@@ -13,9 +13,7 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::Value;
 
-use super::run_owner::{
-    live_run_owner_pid, run_owner_liveness, OwnerLiveness, RunOwner, RunOwnerRole,
-};
+use super::run_owner::{live_run_owner_pid, RunOwnerRole};
 use super::{AgentTaskRunRecord, CookRunState};
 
 pub const COOK_LIVE_PHASE_SCHEMA: &str = "homeboy/cook-live-phase/v1";
@@ -67,6 +65,10 @@ pub struct CookLivePhase {
     pub owner_live: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub runner_job_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub continuation_retry: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub continuation_retry_limit: Option<u32>,
 }
 
 /// Why a continuation reads as stalled.
@@ -116,7 +118,8 @@ pub fn cook_live_phase_at(
         .metadata
         .get("cook_progress")
         .filter(|progress| progress.is_object());
-    let source = promotion.or(cook)?;
+    let empty = Value::Null;
+    let source = promotion.or(cook).or(continuation_owner.map(|_| &empty))?;
     let text = |progress: &Value, key: &str| {
         progress[key]
             .as_str()
@@ -124,7 +127,7 @@ pub fn cook_live_phase_at(
             .filter(|value| !value.is_empty())
             .map(str::to_string)
     };
-    let raw_phase = text(source, "phase")?;
+    let raw_phase = text(source, "phase").unwrap_or_else(|| "continuing".into());
     let phase = match (promotion.is_some(), raw_phase.as_str()) {
         (true, "gate") => "gating".to_string(),
         (true, "hydration" | "gate_materialization") => "preparing_gates".to_string(),
@@ -147,14 +150,12 @@ pub fn cook_live_phase_at(
         .filter_map(|progress| text(progress, "updated_at"))
         .max_by_key(|at| parse(at));
     let last_progress = text(source, "detail");
-    let owner_pid = continuation_owner
-        .or_else(|| {
-            record
-                .run_owner(RunOwnerRole::Promotion)
-                .map(|owner| owner.process.pid)
-        })
-        .or_else(|| record.owner_pid());
-    let owner_live = owner_pid.is_some_and(process_live);
+    let owner = record
+        .run_owner(RunOwnerRole::Promotion)
+        .or_else(|| record.run_owner(RunOwnerRole::Runner));
+    let owner_pid = continuation_owner.or_else(|| owner.and_then(super::StoredRunOwner::pid));
+    let owner_live = continuation_owner.is_some()
+        || owner.is_some_and(|owner| owner.liveness() == super::run_owner::OwnerLiveness::Live);
     let phase_elapsed_seconds = seconds_since(phase_started_at.as_deref(), now);
     let summary = live_phase_summary(
         &phase,
@@ -180,7 +181,18 @@ pub fn cook_live_phase_at(
         last_progress_at,
         owner_pid,
         owner_live,
-        runner_job_id: record.runner_job_id().map(str::to_string),
+        runner_job_id: if let Some(progress) = promotion {
+            text(progress, "runner_job_id")
+        } else if continuation_owner.is_none() {
+            record.runner_job_id().map(str::to_string)
+        } else {
+            None
+        },
+        continuation_retry: continuation_owner
+            .and_then(|_| record.cook_continuation_work())
+            .map(|work| work.retries),
+        continuation_retry_limit: continuation_owner
+            .map(|_| crate::agent_task_service::MAX_CONTINUATION_RETRIES),
     })
 }
 
@@ -272,10 +284,6 @@ fn continuation_owner_pid(record: &AgentTaskRunRecord) -> Option<u32> {
         .and_then(|work| work.owner_pid())
 }
 
-fn process_live(pid: u32) -> bool {
-    run_owner_liveness(&RunOwner::process(pid)) == OwnerLiveness::Live
-}
-
 fn live_phase_summary(
     phase: &str,
     gate: Option<&str>,
@@ -334,11 +342,14 @@ pub fn fence_stalled_cook_continuation_in_store(
         return Ok(None);
     };
     let owners = [
-        stall.live_phase.owner_pid,
+        stall
+            .live_phase
+            .owner_pid
+            .filter(|_| stall.live_phase.owner_live),
         live_run_owner_pid(&record, RunOwnerRole::Promotion),
     ];
     for pid in owners.into_iter().flatten() {
-        if pid == std::process::id() || !process_live(pid) {
+        if pid == std::process::id() {
             continue;
         }
         let termination = homeboy_core::process::terminate_process_tree(

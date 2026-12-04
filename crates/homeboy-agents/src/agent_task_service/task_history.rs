@@ -665,7 +665,7 @@ mod tests {
 
     /// One cancel is terminal: a `candidate_recoverable` Cook whose
     /// continuation is claimed by a live owner stops holding its task URL
-    /// once its mission is fenced, and the claim is retired (#19738).
+    /// once its mission is fenced. The live claim remains until gate cleanup.
     #[test]
     fn fenced_continuing_cook_frees_its_task_url() {
         homeboy_core::test_support::with_isolated_home(|_| {
@@ -694,7 +694,8 @@ mod tests {
 
             admit(None).expect("a fenced Cook no longer holds its task URL");
             let record = store.read_record(cook).unwrap();
-            assert!(crate::agent_task_service::live_cook_continuation(&record).is_none());
+            let owner = crate::agent_task_service::live_cook_continuation(&record).unwrap();
+            assert!(owner.cancel_requested());
         });
     }
 

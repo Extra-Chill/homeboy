@@ -10,6 +10,7 @@ use homeboy_core::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::agent_task_lifecycle::run_owner::OwnerLiveness;
 use crate::agent_task_lifecycle::{AgentTaskLifecycleStore, AgentTaskRunRecord, DetachedAdmission};
 use crate::agent_task_scheduler::AgentTaskPlan;
 
@@ -405,17 +406,20 @@ pub fn admit_recovery_execution_step(
         let recipe = super::load_recipe(&report.cook_id)?;
         super::reconcile_recipe_attempt_for_continuation(&recipe, &report.run_id)?;
     }
+    // A step whose job already finished no longer holds the run, even while
+    // its terminal delivery is still pending.
+    let finished = open_recovery_step(&store, &store.read_record(&report.run_id)?)?
+        .filter(|step| step.finished)
+        .map(|step| step.intent_id);
     let mut failure = None;
     store.mutate_record(&report.run_id, |record| {
         let result = (|| -> Result<Value> {
-            if let Some(previous) = current_execution_intent(&store, record)? {
-                if matches!(previous.mode, ExecutionStepMode::Recovery { .. })
-                    && record.metadata["recovery_step_terminal"]["intent_id"] != previous.intent_id
-                {
+            if let Some(step) = open_recovery_step(&store, record)? {
+                if finished.as_deref() != Some(step.intent_id.as_str()) {
                     return Ok(step_in_flight_receipt(
                         &report.run_id,
-                        &previous.intent_id,
-                        record.metadata["recovery_step_job"]["job_id"].as_str(),
+                        &step.intent_id,
+                        step.job_id.as_deref(),
                     ));
                 }
             }
@@ -452,15 +456,15 @@ pub fn admit_recovery_execution_step(
         }
     })?;
     let mut receipt = failure.unwrap_or_else(|| Err(invalid("recovery record was not updated")))?;
-    if let Some(intent) = current_execution_intent(&store, &store.read_record(&report.run_id)?)? {
-        let job_id = recovery_job_id(&intent)?;
-        receipt["job_id"] = json!(job_id);
-        store.mutate_record(&report.run_id, |record| {
-            record.metadata["recovery_step_job"] =
-                json!({"intent_id": intent.intent_id, "job_id": job_id});
-            true
-        })?;
-    }
+    let intent = load_execution_intent(
+        &store,
+        receipt["intent_id"]
+            .as_str()
+            .expect("recovery receipt names its intent"),
+    )?;
+    let job_id = recovery_job_id(&intent)?;
+    bind_recovery_step_job(&store, &intent, &job_id)?;
+    receipt["job_id"] = json!(job_id);
     Ok(receipt)
 }
 
@@ -471,31 +475,57 @@ pub fn recovery_step_in_flight(run_id: &str) -> Result<Option<Value>> {
         Ok(record) => record,
         Err(_) => return Ok(None),
     };
-    let Some(intent) = current_execution_intent(&store, &record)? else {
+    if super::live_cook_continuation(&record).is_some() {
+        return Ok(Some(continuation_step_receipt(&record, "step_in_flight")));
+    }
+    Ok(open_recovery_step(&store, &record)?
+        .filter(|step| !step.finished)
+        .map(|step| step_in_flight_receipt(run_id, &step.intent_id, step.job_id.as_deref())))
+}
+
+/// The run's current recovery step until its terminal is delivered.
+struct OpenRecoveryStep {
+    intent_id: String,
+    job_id: Option<String>,
+    /// The bound job already finished; only its delivery is outstanding.
+    finished: bool,
+}
+
+/// Opened without the lifecycle lock: a finished job's liveness comes from
+/// the daemon ledger and cannot change back.
+fn open_recovery_step(
+    store: &AgentTaskLifecycleStore,
+    record: &AgentTaskRunRecord,
+) -> Result<Option<OpenRecoveryStep>> {
+    let Some(intent) = current_execution_intent(store, record)? else {
         return Ok(None);
     };
-    if !matches!(intent.mode, ExecutionStepMode::Recovery { .. }) {
+    if !matches!(intent.mode, ExecutionStepMode::Recovery { .. })
+        || record.metadata["recovery_step_terminal"]["intent_id"] == intent.intent_id
+    {
         return Ok(None);
     }
-    if record.metadata["recovery_step_terminal"]["intent_id"] == intent.intent_id {
-        return Ok(None);
-    }
-    let Some(job_id) = record.metadata["recovery_step_job"]["job_id"].as_str() else {
-        return Ok(Some(step_in_flight_receipt(
-            run_id,
-            &intent.intent_id,
-            None,
-        )));
-    };
-    let client = homeboy_core::daemon::LocalControllerJobClient::connect_existing_job(job_id)?;
-    if client.status(job_id)?.status.is_terminal() {
-        return Ok(None);
-    }
-    Ok(Some(step_in_flight_receipt(
-        run_id,
-        &intent.intent_id,
-        Some(job_id),
-    )))
+    let owner = recovery_step_owner(record);
+    Ok(Some(OpenRecoveryStep {
+        intent_id: intent.intent_id,
+        job_id: owner.map(|job| job.job_id.clone()),
+        finished: owner.is_some_and(|job| {
+            job.ledger_liveness(store.observation_db_path()) == OwnerLiveness::Dead
+        }),
+    }))
+}
+
+fn continuation_step_receipt(record: &AgentTaskRunRecord, status: &str) -> Value {
+    let run_id = &record.run_id;
+    let id = homeboy_core::error::posix_quote_arg(run_id);
+    json!({
+        "status": status,
+        "run_id": run_id,
+        "step": "terminal_continuation",
+        "job_id": crate::agent_task_lifecycle::cook_live_phase(record).and_then(|phase| phase.runner_job_id),
+        "status_command": format!("homeboy agent-task status {id} --watch"),
+        "next_actions": [format!("homeboy agent-task recover {id} --cancel-step")],
+    })
 }
 
 /// The `step_in_flight` refusal: the live step, how to watch it, and the
@@ -529,6 +559,20 @@ pub fn cancel_recovery_step(run_id: &str, wait: std::time::Duration) -> Result<V
     let Some(receipt) = recovery_step_in_flight(run_id)? else {
         return Ok(json!({"status": "no_step_in_flight", "run_id": run_id}));
     };
+    if receipt["step"] == "terminal_continuation" {
+        let record = store.read_record(run_id)?;
+        if crate::agent_task_lifecycle::request_cook_continuation_cancel(&store, run_id)? {
+            let deadline = std::time::Instant::now() + wait;
+            while super::live_cook_continuation(&store.read_record(run_id)?).is_some() {
+                if std::time::Instant::now() >= deadline {
+                    return Ok(continuation_step_receipt(&record, "cancel_pending"));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+            return Ok(continuation_step_receipt(&record, "step_cancelled"));
+        }
+        return Ok(json!({"status": "no_step_in_flight", "run_id": run_id}));
+    }
     let intent_id = receipt["intent_id"]
         .as_str()
         .unwrap_or_default()
@@ -574,12 +618,9 @@ pub fn recovery_step_projection(
     store: &AgentTaskLifecycleStore,
     record: &AgentTaskRunRecord,
 ) -> Option<Value> {
-    let job = &record.metadata["recovery_step_job"];
-    let intent_id = job["intent_id"].as_str()?;
-    if record.metadata["execution_scheduling"]["current_intent_id"].as_str() != Some(intent_id) {
-        return None;
-    }
-    let job_id = job["job_id"].as_str();
+    let job = recovery_step_owner(record)?;
+    let intent_id = job.scope.as_deref()?;
+    let job_id = job.job_id.as_str();
     let step = load_execution_intent(store, intent_id)
         .ok()
         .and_then(|intent| match intent.mode {
@@ -590,14 +631,12 @@ pub fn recovery_step_projection(
         .unwrap_or(Value::Null);
     let terminal = &record.metadata["recovery_step_terminal"];
     let delivered = terminal["intent_id"].as_str() == Some(intent_id);
-    let exit_code = delivered
-        .then(|| terminal["exit_code"].as_i64())
-        .flatten()
-        .or_else(|| {
-            job_id
-                .and_then(step_job::recorded_step_exit_code)
-                .map(i64::from)
-        });
+    let exit_code = (if delivered {
+        terminal["exit_code"].as_i64()
+    } else {
+        None
+    })
+    .or_else(|| step_job::recorded_step_exit_code(job_id).map(i64::from));
     let state = match exit_code {
         Some(0) => "succeeded",
         Some(_) => "failed",
@@ -615,33 +654,30 @@ pub fn recovery_step_projection(
     } else {
         state
     };
-    let failure = (state == "failed")
-        .then(|| {
-            let cause = if delivered {
-                diagnostic_root_cause(&terminal["error"])
-            } else {
-                job_id.and_then(step_job::recorded_step_failure_cause)
-            };
-            let message = cause.unwrap_or_else(|| {
-                format!(
-                    "recovery step ended without success (outcome {}, exit {})",
-                    terminal["outcome"].as_str().unwrap_or("unknown"),
-                    exit_code.map_or("unknown".to_string(), |code| code.to_string())
-                )
-            });
-            json!({
-                "code": "agent_task.recovery_step_failed",
-                "message": message,
-                "details": recovery_step_failure_details(job_id),
-            })
-        })
-        .unwrap_or(Value::Null);
+    let failure = (state == "failed").then(|| {
+        let cause = if delivered {
+            diagnostic_root_cause(&terminal["error"])
+        } else {
+            step_job::recorded_step_failure_cause(job_id)
+        };
+        let message = cause.unwrap_or_else(|| {
+            format!(
+                "recovery step ended without success (outcome {}, exit {})",
+                terminal["outcome"].as_str().unwrap_or("unknown"),
+                exit_code.map_or("unknown".to_string(), |code| code.to_string())
+            )
+        });
+        let mut details = json!({"job_id": job_id});
+        if let Some(path) = step_job::recorded_step_log_path(job_id) {
+            details["evidence_path"] = json!(path.display().to_string());
+        }
+        json!({"code": "agent_task.recovery_step_failed", "message": message, "details": details})
+    });
     // A long regate is not hung: its own log names the gate run in flight
     // and the verdicts of the runs it finished (#19576).
     let progress = (state == "in_flight")
-        .then(|| job_id.and_then(recovery_step_progress))
-        .flatten()
-        .unwrap_or(Value::Null);
+        .then(|| recovery_step_progress(job_id))
+        .flatten();
     Some(json!({
         "step": step,
         "intent_id": intent_id,
@@ -708,15 +744,6 @@ fn recovery_step_progress(job_id: &str) -> Option<Value> {
     }))
 }
 
-/// The step job and the log its cause was read from.
-fn recovery_step_failure_details(job_id: Option<&str>) -> Value {
-    let mut details = json!({ "job_id": job_id });
-    if let Some(path) = job_id.and_then(step_job::recorded_step_log_path) {
-        details["evidence_path"] = json!(path.display().to_string());
-    }
-    details
-}
-
 pub fn recovery_step_exit_code(run_id: &str) -> Result<Option<i32>> {
     let store = AgentTaskLifecycleStore::from_environment()?;
     let record = store.read_record(run_id)?;
@@ -730,15 +757,53 @@ pub fn recovery_step_exit_code(run_id: &str) -> Result<Option<i32>> {
             return Ok(Some(0));
         }
     }
-    let Some(job_id) = record.metadata["recovery_step_job"]["job_id"].as_str() else {
+    let Some(job) = recovery_step_owner(&record) else {
         return Ok(None);
     };
-    let job = homeboy_core::daemon::LocalControllerJobClient::connect_existing_job(job_id)?
-        .status(job_id)?;
-    Ok(job
-        .status
-        .is_terminal()
-        .then(|| step_job::recorded_step_exit_code(job_id).unwrap_or(1)))
+    Ok((job.controller_liveness()? == OwnerLiveness::Dead)
+        .then(|| step_job::recorded_step_exit_code(&job.job_id).unwrap_or(1)))
+}
+
+pub(crate) fn recovery_step_owner(
+    record: &AgentTaskRunRecord,
+) -> Option<&crate::agent_task_lifecycle::DaemonJobOwner> {
+    let job = record.daemon_run_owner(crate::agent_task_lifecycle::RunOwnerRole::RecoveryStep)?;
+    (job.scope.as_deref()?
+        == record.metadata["execution_scheduling"]["current_intent_id"].as_str()?)
+    .then_some(job)
+}
+
+fn bind_recovery_step_job(
+    store: &AgentTaskLifecycleStore,
+    intent: &ExecutionStepIntent,
+    job_id: &str,
+) -> Result<()> {
+    use crate::agent_task_lifecycle::{
+        AgentTaskAdvance, DaemonJobOwner, RunOwnerRole, StoredRunOwner,
+    };
+    store.advance_when(
+        &intent.subject_id,
+        AgentTaskAdvance::RecordDaemonOwner,
+        |record, write| {
+            if record.metadata["execution_scheduling"]["current_intent_id"] != intent.intent_id
+                || recovery_step_owner(record).is_some_and(|job| job.job_id == job_id)
+            {
+                return false;
+            }
+            record.hand_run_owner(
+                write,
+                StoredRunOwner::job(
+                    RunOwnerRole::RecoveryStep,
+                    DaemonJobOwner {
+                        scope: Some(intent.intent_id.clone()),
+                        ..DaemonJobOwner::new(job_id)
+                    },
+                ),
+            );
+            true
+        },
+    )?;
+    Ok(())
 }
 
 fn recovery_job_id(intent: &ExecutionStepIntent) -> Result<String> {
@@ -861,8 +926,8 @@ pub(super) fn consume_execution_terminal_in_store(
             // whose exit status could not be observed. Parsed command failures
             // above remain authoritative.
             delivery.error.clone().filter(|error| {
-                error["data"]["step_outcome"] != "exit_status_unknown"
-                    && error["details"]["step_outcome"] != "exit_status_unknown"
+                error["data"]["step_outcome"] != step_job::STEP_OUTCOME_SIGNALED
+                    && error["details"]["step_outcome"] != step_job::STEP_OUTCOME_SIGNALED
             })
         });
     let reason = diagnostic
@@ -935,8 +1000,8 @@ pub(super) fn consume_execution_terminal_in_store(
                 && (delivery.child.is_some()
                     || delivery.outcome == StepTerminalOutcome::Exited
                     || delivery.error.as_ref().is_some_and(|error| {
-                        error["data"]["step_outcome"] == "exit_status_unknown"
-                            || error["details"]["step_outcome"] == "exit_status_unknown"
+                        error["data"]["step_outcome"] == step_job::STEP_OUTCOME_SIGNALED
+                            || error["details"]["step_outcome"] == step_job::STEP_OUTCOME_SIGNALED
                     }))));
     let mut interrupted_attempt = None;
     let committed = store.transition_when(subject, |stored, write| {
@@ -1170,12 +1235,10 @@ pub(super) fn consume_execution_terminal_in_store(
         disposition = "failed";
     }
     if let Some((run_id, recovery_failures)) = interrupted_attempt {
-        if crate::agent_task_lifecycle::defer_interrupted_cook_execution_in_store(
+        if crate::agent_task_lifecycle::defer_cook_runtime_admission_in_store(
             store,
             &run_id,
-            json!({"job_id": delivery.job_id, "step_key": delivery.key,
-                "recovery_failures": recovery_failures}),
-            EXECUTION_RECOVERY_LIMIT,
+            Some((delivery, recovery_failures, EXECUTION_RECOVERY_LIMIT)),
         )? {
             disposition = "recovered";
         } else {
@@ -1234,6 +1297,7 @@ pub(super) fn consume_execution_terminal_in_store(
 const EXECUTION_RECOVERY_LIMIT: u64 = 20;
 const READINESS_UNOBSERVED_OBSERVATIONS: &str = "readiness_unobserved_observations";
 
+#[cfg(test)]
 pub(crate) fn schedule_execution_intent_with(
     payload: &Value,
     submit: impl FnOnce(Value) -> Result<String>,
@@ -1253,18 +1317,11 @@ pub(super) fn schedule_execution_intent_with_cleanup(
     mut cancel: impl FnMut(&str) -> Result<()>,
 ) -> Result<Value> {
     let intent = ExecutionStepIntent::parse(payload)?;
-    let receipt = schedule_execution_intent_with(payload, &mut submit)?;
+    let job_id = submit(intent.step.submission()?)?;
     if matches!(intent.mode, ExecutionStepMode::Recovery { .. }) {
         let store = store_from_step_env(&intent.step)
             .ok_or_else(|| invalid("recovery execution intent has no rooted environment"))?;
-        store.mutate_record(&intent.subject_id, |record| {
-            if record.metadata["execution_scheduling"]["current_intent_id"] != intent.intent_id {
-                return false;
-            }
-            record.metadata["recovery_step_job"] =
-                json!({"intent_id": intent.intent_id, "job_id": receipt["job_id"]});
-            true
-        })?;
+        bind_recovery_step_job(&store, &intent, &job_id)?;
     }
     if let Some(previous) = &intent.superseded_intent_id {
         let store = store_from_step_env(&intent.step)
@@ -1278,7 +1335,7 @@ pub(super) fn schedule_execution_intent_with_cleanup(
         let job = submit(previous.step.submission()?)?;
         cancel(&job)?;
     }
-    Ok(receipt)
+    Ok(json!({"scheduled": true, "job_id": job_id}))
 }
 
 /// The intent currently authorized by a record's scheduling fence, if any.
@@ -1405,13 +1462,8 @@ pub(super) fn pin_execution_generation_or_defer(
             if error.code == homeboy_core::ErrorCode::RuntimePromotionWaitTimeout
                 && error.details["wait_stage"] == "os_lock" =>
         {
-            let owner = json!({
-                "pid": error.details["holder_pid"], "operation": error.details["holder_operation"],
-                "operation_id": error.details["holder_operation_id"], "status_command": error.details["holder_status_command"],
-                "target": error.details["target"], "generation": error.details["holder_generation"],
-            });
             if crate::agent_task_lifecycle::defer_cook_runtime_admission_in_store(
-                store, run_id, owner,
+                store, run_id, None,
             )? {
                 Ok(None)
             } else {
@@ -1714,13 +1766,22 @@ mod input_tests {
         .unwrap();
         record.metadata = json!({
             "execution_scheduling": {"current_intent_id": "intent-1"},
-            "recovery_step_job": {"intent_id": "intent-1"},
             "recovery_step_terminal": {
                 "intent_id": "intent-1", "exit_code": 1,
                 "error": {"message": "requested head does not match the checked-out branch"},
             },
         });
-        let failed = recovery_step_projection(&store, &record).unwrap();
+        use crate::agent_task_lifecycle::{DaemonJobOwner, RunOwnerRole, StoredRunOwner};
+        record.set_run_owner_for_test(StoredRunOwner::job(
+            RunOwnerRole::RecoveryStep,
+            DaemonJobOwner {
+                scope: Some("intent-1".into()),
+                ..DaemonJobOwner::new("test-job")
+            },
+        ));
+        let failed = homeboy_core::test_support::with_isolated_home(|_| {
+            recovery_step_projection(&store, &record).unwrap()
+        });
         assert_eq!(failed["state"], "failed");
         assert!(failed["failure"]["message"]
             .as_str()

@@ -13,6 +13,7 @@ use homeboy_engine_primitives::local_files::write_json_file as write_json_atomic
 use serde::{Deserialize, Serialize};
 
 use super::*;
+use crate::agent_task_lifecycle::{run_owner::OwnerLiveness, ProcessOwner};
 
 pub(super) fn run_postprocess_steps(
     plan: &AgentTaskPlan,
@@ -922,7 +923,7 @@ struct PostprocessCheckpoint {
 struct PostprocessClaim {
     schema: String,
     owner_id: String,
-    owner_pid: u32,
+    owner: ProcessOwner,
     heartbeat_unix_secs: u64,
 }
 
@@ -967,7 +968,7 @@ struct PostprocessWorkerSpawn {
 }
 
 const CHECKPOINT_SCHEMA: &str = "homeboy/agent-task-postprocess-checkpoint/v2";
-const CLAIM_SCHEMA: &str = "homeboy/agent-task-postprocess-claim/v2";
+const CLAIM_SCHEMA: &str = "homeboy/agent-task-postprocess-claim/v3";
 const COMPLETION_SCHEMA: &str = "homeboy/agent-task-postprocess-completion/v1";
 const WORKER_REQUEST_SCHEMA: &str = "homeboy/agent-task-postprocess-worker-request/v1";
 const WORKER_SPAWN_SCHEMA: &str = "homeboy/agent-task-postprocess-worker-spawn/v1";
@@ -1006,7 +1007,7 @@ fn acquire_claim(path: &Path) -> std::result::Result<PostprocessClaimGuard, Stri
     let claim = PostprocessClaim {
         schema: CLAIM_SCHEMA.to_string(),
         owner_id: uuid::Uuid::new_v4().to_string(),
-        owner_pid: std::process::id(),
+        owner: ProcessOwner::current(),
         heartbeat_unix_secs: now_secs(),
     };
     let bytes = serde_json::to_vec(&claim).map_err(|error| error.to_string())?;
@@ -1067,8 +1068,25 @@ fn claim_is_recoverable(path: &Path) -> bool {
     std::fs::read(path)
         .ok()
         .and_then(|raw| serde_json::from_slice::<PostprocessClaim>(&raw).ok())
-        .map(|claim| claim.schema == CLAIM_SCHEMA && !claim_owner_is_alive(claim.owner_pid))
+        .map(|claim| claim.schema == CLAIM_SCHEMA && claim.owner.liveness() == OwnerLiveness::Dead)
         .unwrap_or(true)
+}
+
+#[cfg(test)]
+pub(crate) fn persisted_claim_is_recoverable_for_test(owner: ProcessOwner) -> bool {
+    let temp = tempfile::tempdir().expect("claim directory");
+    let path = temp.path().join("claim.json");
+    write_json_atomically(
+        &path,
+        &PostprocessClaim {
+            schema: CLAIM_SCHEMA.to_string(),
+            owner_id: "previous-owner".to_string(),
+            owner,
+            heartbeat_unix_secs: 0,
+        },
+    )
+    .expect("persist claim");
+    claim_is_recoverable(&path)
 }
 
 fn worker_is_alive(worker: &PostprocessWorkerSpawn) -> bool {
@@ -1124,22 +1142,6 @@ fn claim_owned_by(path: &Path, owner_id: &str) -> bool {
         .ok()
         .and_then(|raw| serde_json::from_slice::<PostprocessClaim>(&raw).ok())
         .is_some_and(|claim| claim.schema == CLAIM_SCHEMA && claim.owner_id == owner_id)
-}
-
-#[cfg(unix)]
-fn claim_owner_is_alive(pid: u32) -> bool {
-    if pid == 0 || pid > i32::MAX as u32 {
-        return false;
-    }
-    unsafe {
-        libc::kill(pid as libc::pid_t, 0) == 0
-            || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-    }
-}
-
-#[cfg(not(unix))]
-fn claim_owner_is_alive(pid: u32) -> bool {
-    pid == std::process::id()
 }
 
 use homeboy_engine_primitives::now_secs;
@@ -1707,7 +1709,10 @@ mod tests {
                 serde_json::to_vec(&PostprocessClaim {
                     schema: CLAIM_SCHEMA.to_string(),
                     owner_id: "dead-owner".to_string(),
-                    owner_pid: u32::MAX,
+                    owner: ProcessOwner {
+                        pid: i32::MAX as u32,
+                        start_identity: None,
+                    },
                     heartbeat_unix_secs: 0,
                 })
                 .expect("claim"),
@@ -1785,43 +1790,40 @@ mod tests {
             "same-process schedulers receive unique owners"
         );
         drop(replacement);
-        std::fs::write(
-            &path,
-            serde_json::to_vec(&PostprocessClaim {
-                schema: CLAIM_SCHEMA.to_string(),
-                owner_id: "active-owner".to_string(),
-                owner_pid: std::process::id(),
-                heartbeat_unix_secs: 0,
-            })
-            .expect("claim json"),
-        )
-        .expect("old live claim");
-        assert!(
-            acquire_claim(&path).is_err(),
-            "a live owner retains an old lease"
-        );
-        std::fs::write(
-            &path,
-            serde_json::to_vec(&PostprocessClaim {
-                schema: CLAIM_SCHEMA.to_string(),
-                owner_id: "dead-owner".to_string(),
-                owner_pid: u32::MAX,
-                heartbeat_unix_secs: 0,
-            })
-            .expect("claim json"),
-        )
-        .expect("dead stale claim");
-        std::fs::write(claim_mutation_path(&path), "takeover in progress")
-            .expect("interleaving lock");
-        assert!(
-            acquire_claim(&path).is_err(),
-            "a contender cannot delete a claim while another contender owns takeover"
-        );
-        std::fs::remove_file(claim_mutation_path(&path)).expect("release interleaving lock");
-        assert!(
-            acquire_claim(&path).is_ok(),
-            "dead stale claim is recoverable"
-        );
+        for (label, owner, recoverable) in [
+            (
+                "live owner retains an old lease",
+                ProcessOwner::current(),
+                false,
+            ),
+            #[cfg(unix)]
+            (
+                "dead stale claim is recoverable",
+                ProcessOwner {
+                    pid: i32::MAX as u32,
+                    start_identity: None,
+                },
+                true,
+            ),
+        ] {
+            write_json_atomically(
+                &path,
+                &PostprocessClaim {
+                    schema: CLAIM_SCHEMA.to_string(),
+                    owner_id: "previous-owner".to_string(),
+                    owner,
+                    heartbeat_unix_secs: 0,
+                },
+            )
+            .expect("old claim");
+            let mutation = acquire_claim_mutation(&path).expect("takeover in progress");
+            assert!(
+                acquire_claim(&path).is_err(),
+                "{label}: takeover requires the mutation lock"
+            );
+            drop(mutation);
+            assert_eq!(acquire_claim(&path).is_ok(), recoverable, "{label}");
+        }
         std::fs::write(&path, []).expect("empty crashed claim");
         assert!(
             acquire_claim(&path).is_ok(),

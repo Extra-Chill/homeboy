@@ -263,7 +263,7 @@ fn path_in_roots(
     target: &str,
     version: &str,
 ) -> PathBuf {
-    let mut hash = homeboy_engine_primitives::content_hash::sha256_hasher();
+    let mut hash = homeboy_engine_primitives::content_hash::Sha256::default();
     for value in [&project.id, component_id, target, version] {
         hash.update(value.as_bytes());
         hash.update([0]);

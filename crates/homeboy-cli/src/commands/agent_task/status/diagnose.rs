@@ -73,8 +73,15 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
     let run_id = &target.run_id;
     // Classify from recorded evidence. The bounded placement probe below only
     // informs recovery guidance; it cannot rewrite the recorded failure.
-    let durable_read = agent_task_lifecycle::durable_local_read(run_id)?;
+    let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
+    let durable_read = agent_task_lifecycle::exact_durable_local_read_in_store(&store, run_id)?;
     let record = durable_read.record;
+    let cook_state = agent_task_lifecycle::CookRunState::of(&record);
+    if cook_state.phase == agent_task_lifecycle::CookRunPhase::Continuing
+        || cook_state.live_gate.is_some()
+    {
+        return diagnose_live_cook(&record);
+    }
     let aggregate = durable_read.aggregate;
     let runner_diagnostic_probe = agent_task_lifecycle::runner_diagnostic_probe_recorded(&record);
     let admission = agent_task_service::queued_admission(&record);
@@ -358,9 +365,7 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
     });
     crate::commands::agent_task::cook_summary::attach(
         &mut value,
-        Some(crate::commands::agent_task::cook_summary::of_record(
-            &record,
-        )),
+        Some(homeboy::agents::agent_task_service::cook_summary(&record)),
     );
     attach_gate_cleanup_warnings(&mut value, &record);
     attach_recorded_gate_and_hydration_evidence(&mut value, &record);
@@ -390,7 +395,11 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
         value["lab_transport_failure"] = projection;
     }
     attach_durable_read_availability(&mut value, &durable_read.unavailable_sources);
-    attach_cook_completion(&mut value, &record);
+    if cook_state.is_provisional() {
+        attach_live_cook_observation(&mut value, &record);
+    } else {
+        attach_cook_completion(&mut value, &record);
+    }
     attach_lab_admission_wait(&mut value, admission.as_ref());
     attach_local_dispatch_wait(&mut value, &record);
     attach_pre_provider_wait(&mut value, &record);
@@ -517,6 +526,38 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
     ) {
         value["summary"] = json!(format!("{summary} (slowest gate phase: {slowest})"));
     }
+    Ok((value, 0))
+}
+
+fn diagnose_live_cook(record: &AgentTaskRunRecord) -> CmdResult<Value> {
+    let run = homeboy::agents::orchestration::run_exact_from_current_environment(&record.run_id)?;
+    let id = posix_quote_arg(&record.run_id);
+    let watch = format!("homeboy agent-task status {id} --watch");
+    let mut commands = vec![watch.clone()];
+    if run
+        .owner
+        .as_ref()
+        .is_some_and(|owner| owner.kind == "cook_continuation" && owner.id != "null")
+    {
+        commands.push(format!("homeboy agent-task recover {id} --cancel-step"));
+    }
+    let mut value = json!({
+        "schema": "homeboy/agent-task-diagnose/v1",
+        "run_id": record.run_id,
+        "state": run.state,
+        "phase": run.phase,
+        "owner": run.owner,
+        "summary": run.progress.as_deref().unwrap_or("Cook is still in flight"),
+        "diagnosis_outcome": "cook_in_flight",
+        "next_action": {"command": watch, "description": "Watch the current Cook attempt"},
+        "next_commands": commands,
+    });
+    attach_live_cook_observation(&mut value, record);
+    super::super::candidate_location::attach_candidate_location(&mut value, record);
+    super::super::cook_summary::attach(
+        &mut value,
+        Some(homeboy::agents::agent_task_service::cook_summary(record)),
+    );
     Ok((value, 0))
 }
 
@@ -719,7 +760,7 @@ pub(super) fn attach_gate_failure(value: &mut Value, record: &AgentTaskRunRecord
 /// What the run recorded about its red gates and its dependency installs
 /// (#19838): each failed or inherited-failure gate's exit code, bounded output
 /// tail and artifact handle, and the Lab dependency hydration steps from the
-/// run's hydration stage receipt.
+/// run's hydration stage receipt and visible Lab gate setup evidence.
 pub(super) fn attach_recorded_gate_and_hydration_evidence(
     value: &mut Value,
     record: &AgentTaskRunRecord,
@@ -732,13 +773,16 @@ pub(super) fn attach_recorded_gate_and_hydration_evidence(
         .unwrap_or_default()
         .into_iter()
         .map(|step| {
-            json!({
+            let mut value = json!({
                 "provider": step.provider_id,
                 "command": step.command.join(" "),
                 "package_root": step.package_root,
                 "exit_code": step.exit_code,
-                "cache": step.cache,
-            })
+            });
+            if let Some(cache) = step.cache {
+                value["cache"] = json!(cache);
+            }
+            value
         })
         .collect::<Vec<_>>();
     if let Ok(Some(report)) = agent_task_service::recorded_promotion_report_typed(&record.metadata)
@@ -751,14 +795,17 @@ pub(super) fn attach_recorded_gate_and_hydration_evidence(
                 continue;
             }
             steps.extend(gate.setup.into_iter().map(|step| {
-                json!({
+                let mut value = json!({
                     "gate": gate.id,
                     "provider": step.provider_id,
                     "command": step.command.join(" "),
                     "package_root": step.package_root,
                     "exit_code": step.exit_code,
-                    "cache": step.output_cache,
-                })
+                });
+                if let Some(cache) = step.output_cache {
+                    value["cache"] = json!(cache);
+                }
+                value
             }));
         }
     }
@@ -792,7 +839,18 @@ fn recorded_gate_failure(record: &AgentTaskRunRecord) -> Option<Value> {
     let fence = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()
         .ok()
         .and_then(|store| agent_task_lifecycle::cook_cancellation_fence(&store, record));
-    agent_task_service::gate_failure_projection(&report, fence.as_ref())
+    let mut failure = agent_task_service::gate_failure_projection(&report, fence.as_ref())?;
+    if failure["termination"] != "cancelled" {
+        let (_, gate) = agent_task_service::first_rejecting_gate(&report)?;
+        if let Some(setup) = super::dependency_failure::project(gate) {
+            failure["error_code"] = json!("dependency_step_failed");
+            failure["message"] = setup["message"].clone();
+            failure["exit_code"] = setup["exit_code"].clone();
+            failure["output_tail"] = setup["stderr_tail"].clone();
+            failure["dependency_setup"] = setup;
+        }
+    }
+    Some(failure)
 }
 
 pub(super) fn project_gate_failure(value: &mut Value, failure: Option<Value>) {
@@ -812,8 +870,14 @@ pub(super) fn project_gate_failure(value: &mut Value, failure: Option<Value>) {
             .filter(|ids| !ids.is_empty())
             .map(|ids| format!("; failed tests: {}", ids.join(", ")))
             .unwrap_or_default();
+        let stderr = failure
+            .pointer("/dependency_setup/stderr_tail")
+            .and_then(Value::as_str)
+            .filter(|tail| !tail.is_empty())
+            .map(|tail| format!("\nStderr tail:\n{tail}"))
+            .unwrap_or_default();
         value["summary"] = json!(format!(
-            "gate {}: {}{failed_tests}; artifact: {}",
+            "gate {}: {}{failed_tests}; artifact: {}{stderr}",
             failure["gate"].as_str().unwrap_or("unknown"),
             failure["error_code"]
                 .as_str()
@@ -823,18 +887,23 @@ pub(super) fn project_gate_failure(value: &mut Value, failure: Option<Value>) {
                 ))
                 .unwrap_or_else(|| {
                     let termination = failure["termination"].as_str().unwrap_or("unavailable");
-                    match failure["message"].as_str() {
-                        Some(message) => format!(
-                            "{}: {message} (exit {})",
-                            if termination == "completed" {
-                                "failed"
-                            } else {
-                                termination
-                            },
-                            failure["exit_code"]
-                        ),
-                        None => format!("{termination} (exit {})", failure["exit_code"]),
+                    let mut reason = failure["message"].as_str().map_or_else(
+                        || termination.to_string(),
+                        |message| {
+                            format!(
+                                "{}: {message}",
+                                if termination == "completed" {
+                                    "failed"
+                                } else {
+                                    termination
+                                }
+                            )
+                        },
+                    );
+                    if let Some(code) = failure["exit_code"].as_i64() {
+                        reason.push_str(&format!(" (exit {code})"));
                     }
+                    reason
                 }),
             failure["artifact"].as_str().unwrap_or("unavailable")
         ));

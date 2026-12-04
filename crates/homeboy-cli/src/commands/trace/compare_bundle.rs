@@ -6,8 +6,8 @@ use serde::Serialize;
 
 use super::compare_targets::run_compare_targets;
 use super::TraceArgs;
-use crate::commands::trace::compare_artifacts::write_json_artifact;
 use crate::commands::CmdResult;
+use homeboy::core::engine::local_files::write_json_file;
 
 pub(super) fn run_compare_bundle(args: TraceArgs) -> CmdResult<TraceCommandOutput> {
     if args.baseline_target.is_none() || args.candidate.is_none() {
@@ -53,7 +53,7 @@ pub(super) fn run_compare_bundle(args: TraceArgs) -> CmdResult<TraceCommandOutpu
         )?;
         let (passed, status, exit_code, failure) = match run_compare_targets(compare_args) {
             Ok((TraceCommandOutput::Compare(compare), exit_code)) => {
-                write_json_artifact(&scenario_dir.join("scenario.compare.json"), &compare)?;
+                write_json_file(&scenario_dir.join("scenario.compare.json"), &compare)?;
                 crate::commands::trace::compare_artifacts::write_compare_bundle_text(
                     &scenario_dir.join("scenario.compare.md"),
                     &super::output::render_trace_compare_evidence_markdown(&compare),
@@ -154,7 +154,7 @@ pub(super) fn run_compare_bundle(args: TraceArgs) -> CmdResult<TraceCommandOutpu
         exit_code,
         scenarios: scenario_entries,
     };
-    write_json_artifact(&manifest_path, &manifest)?;
+    write_json_file(&manifest_path, &manifest)?;
     crate::commands::trace::compare_artifacts::write_compare_bundle_text(
         &readme_path,
         &render_compare_bundle_readme(&manifest),
@@ -178,7 +178,7 @@ pub(super) fn run_compare_bundle(args: TraceArgs) -> CmdResult<TraceCommandOutpu
         exit_code,
         cells,
     };
-    write_json_artifact(&bundle_json_path, &output)?;
+    write_json_file(&bundle_json_path, &output)?;
     crate::commands::trace::compare_artifacts::write_compare_bundle_text(
         &summary_path,
         &super::output::render_scenario_matrix_markdown(&output),

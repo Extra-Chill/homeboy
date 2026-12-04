@@ -106,10 +106,10 @@ mod tests {
             restarted.reconcile_controller_completions().unwrap();
             assert_eq!(restarted.get(id).unwrap().status, status);
             assert!(!restarted.controller_completion_pending(id).unwrap());
-            let before = JobStore::store_generation_at_path(&path).unwrap();
+            let before = crate::api_jobs::sql_store::store_generation_at_path(&path).unwrap();
             restarted.reconcile_controller_completions().unwrap();
             assert_eq!(
-                JobStore::store_generation_at_path(&path).unwrap(),
+                crate::api_jobs::sql_store::store_generation_at_path(&path).unwrap(),
                 before,
                 "a repeated observation commits nothing"
             );

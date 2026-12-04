@@ -27,13 +27,10 @@ use homeboy_engine_primitives::workload_compare::compare;
 pub use args::WorkloadArgs;
 pub(crate) use args::{
     WorkloadCaseArgs, WorkloadCommand, WorkloadCompareArgs, WorkloadInspectArgs, WorkloadListArgs,
-    WorkloadRunArgs, WorkloadTargetArgs,
+    WorkloadRunArgs, WorkloadTargetArgs, WorkloadValidateArgs,
 };
-pub use output::WorkloadOutput;
-use output::{
-    WorkloadCaseOutput, WorkloadCompareOutput, WorkloadInspectOutput, WorkloadListOutput,
-    WorkloadRunOutput,
-};
+use output::{WorkloadCaseOutput, WorkloadInspectOutput, WorkloadListOutput, WorkloadRunOutput};
+pub use output::{WorkloadCompareOutput, WorkloadOutput};
 
 use super::CmdResult;
 
@@ -60,6 +57,9 @@ pub fn run(args: WorkloadArgs) -> CmdResult<WorkloadOutput> {
             Ok((WorkloadOutput::Minimize(output), exit))
         }
         WorkloadCommand::Inspect(args) => Ok((WorkloadOutput::Inspect(run_inspect(args)?), 0)),
+        WorkloadCommand::Validate(args) => {
+            Ok((WorkloadOutput::Validate(validate_result(args)?), 0))
+        }
     }
 }
 
@@ -128,7 +128,7 @@ fn resolve_target(
 }
 
 /// The rig's out-of-tree workload files for this kind and its owning
-/// extension: id = file stem, the rule the legacy fuzz command uses.
+/// extension: id = file stem.
 ///
 /// Resolved here, in the CLI, because `homeboy-rig` depends on
 /// `homeboy-core` and the engine must stay rig-agnostic.
@@ -285,10 +285,26 @@ fn run_run(args: WorkloadRunArgs) -> homeboy::core::Result<(WorkloadRunOutput, i
 }
 
 fn run_compare(args: WorkloadCompareArgs) -> homeboy::core::Result<WorkloadCompareOutput> {
-    validate_kind(&args.kind)?;
     let store = ObservationStore::open_initialized()?;
-    let from = stored::load(&store, &args.from_run, Some(&args.kind))?;
-    let to = stored::load(&store, &args.to_run, Some(&args.kind))?;
+    compare_runs(
+        &store,
+        &args.kind,
+        &args.from_run,
+        &args.to_run,
+        "workload.compare",
+    )
+}
+
+pub(crate) fn compare_runs(
+    store: &ObservationStore,
+    kind: &str,
+    from_run: &str,
+    to_run: &str,
+    command: &str,
+) -> homeboy::core::Result<WorkloadCompareOutput> {
+    validate_kind(kind)?;
+    let from = stored::load(store, from_run, Some(kind))?;
+    let to = stored::load(store, to_run, Some(kind))?;
     let config = to.compare_config();
     let compared = compare::<WorkloadAdapter>(&from.result, &to.result, &config)?;
     let comparison = WorkloadComparison::new(compared.delta);
@@ -296,15 +312,15 @@ fn run_compare(args: WorkloadCompareArgs) -> homeboy::core::Result<WorkloadCompa
         code: "workload.compare_regressed",
         message: format!(
             "`{}` run {} regressed against {}: {}",
-            args.kind,
+            kind,
             to.run.id,
             from.run.id,
             comparison.regressions.join("; ")
         ),
     });
     Ok(WorkloadCompareOutput {
-        command: "workload.compare".to_string(),
-        kind: args.kind,
+        command: command.to_string(),
+        kind: kind.to_string(),
         from_run: from.run.id,
         to_run: to.run.id,
         compare: config,
@@ -389,6 +405,34 @@ fn run_case(args: WorkloadCaseArgs, mode: CaseMode) -> homeboy::core::Result<Wor
         extension_id: resolved.kind.extension_id().to_string(),
         outcome,
         failure,
+    })
+}
+
+fn validate_result(
+    args: WorkloadValidateArgs,
+) -> homeboy::core::Result<output::WorkloadValidateOutput> {
+    validate_kind(&args.kind)?;
+    let path = args.result_file.display().to_string();
+    let bytes = std::fs::read(&args.result_file).map_err(|error| {
+        homeboy::core::Error::internal_io(error.to_string(), Some(path.clone()))
+    })?;
+    let result = homeboy_extension_contract::WorkloadResult::parse(
+        &bytes,
+        &args.kind,
+        args.result_schema.as_deref(),
+    )
+    .map_err(|problem| {
+        homeboy::core::Error::validation_invalid_argument(
+            "result_file",
+            problem,
+            Some(path.clone()),
+            None,
+        )
+    })?;
+    Ok(output::WorkloadValidateOutput {
+        command: "workload.validate",
+        result_file: path,
+        result,
     })
 }
 

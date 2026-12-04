@@ -46,6 +46,7 @@
 //! case by name only; it is not a general solution, and a directory it does not
 //! name will still hide staleness.
 
+use homeboy_engine_primitives::text::short_sha;
 use std::path::Path;
 use std::time::SystemTime;
 
@@ -315,12 +316,12 @@ pub(super) fn stale_runtime_overlay_warning(
         .source_sha
         .as_deref()
         .map(short_sha)
-        .unwrap_or_else(|| "<unknown>".to_string());
+        .unwrap_or("<unknown>");
     let built = provenance
         .built_from_sha
         .as_deref()
         .map(short_sha)
-        .unwrap_or_else(|| "<unknown>".to_string());
+        .unwrap_or("<unknown>");
     Some(format!(
         "Lab offload: runtime overlay `{role}` build at `{local_path}` is STALE ({behind}): \
          built dist reflects source `{built}` but the source checkout is at `{head}`. \
@@ -328,10 +329,6 @@ pub(super) fn stale_runtime_overlay_warning(
          before retrying. Set runner setting `{REQUIRE_FRESH_RUNTIME_OVERLAY_SETTING}` or export \
          `{REQUIRE_FRESH_RUNTIME_OVERLAY_ENV}=1` to fail instead of warn."
     ))
-}
-
-fn short_sha(sha: &str) -> String {
-    sha.chars().take(12).collect()
 }
 
 /// Walk the artifact directory and return the newest file mtime, skipping the

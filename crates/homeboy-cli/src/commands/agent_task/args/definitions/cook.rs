@@ -242,6 +242,19 @@ impl CookOptions {
         &self,
     ) -> homeboy::core::Result<serde_json::Map<String, serde_json::Value>> {
         let mut flags = self.explicit.clone();
+        if !self.gates.gate_extension_inputs.is_empty() {
+            let values = self
+                .gates
+                .gate_extension_inputs
+                .iter()
+                .map(|input| serde_json::to_string(input).map(serde_json::Value::String))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|error| homeboy::core::Error::internal_json(error.to_string(), None))?;
+            flags.insert(
+                "gate-extension-input".into(),
+                serde_json::Value::Array(values),
+            );
+        }
         if flags.contains_key("gate-input") {
             let mut policy = AgentTaskGateEnvironmentPolicy {
                 data_inputs: self.gates.gate_inputs.clone(),
@@ -1318,6 +1331,7 @@ mod tests {
                 id: "wordpress".to_string(),
                 source: "/opt/extensions/wordpress".to_string(),
                 identity: Some("sha256:content".to_string()),
+                sealed_manifest: None,
             }]
         );
 

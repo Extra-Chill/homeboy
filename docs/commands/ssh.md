@@ -3,25 +3,11 @@
 ## Synopsis
 
 ```sh
-# Non-interactive discovery (JSON output):
-homeboy ssh list
-
-# Complete redacted records, including aliases and runner configuration:
-homeboy ssh list --full
-
 # Connect (interactive when no COMMAND is provided):
 homeboy ssh [OPTIONS] [ID] [-- <COMMAND...>]
 ```
 
-## Subcommands
-
-### `list`
-
-Lists configured SSH server targets. This is safe for CI/headless usage.
-
-```sh
-homeboy ssh list
-```
+List configured targets with `homeboy server list`.
 
 ## Arguments and flags
 
@@ -36,38 +22,6 @@ homeboy ssh list
 
 
 ## JSON output
-
-### `ssh list`
-
-> Note: output is wrapped in the global JSON envelope described in the [JSON output contract](../architecture/output-system.md). The object below is `data`.
-
-```json
-{
-  "action": "List",
-  "schema": "homeboy/ssh-list/v1",
-  "operator_summary": {
-    "identity": "ssh list",
-    "state": "configured",
-    "next_action": "homeboy ssh <server-id> -- <command>"
-  },
-  "servers": [
-    {
-      "id": "...",
-      "host": "...",
-      "user": "...",
-      "port": 22,
-      "kind": null,
-      "runner_configured": false
-    }
-  ],
-  "truncation": { "servers": { "shown": 1, "omitted": 0 } }
-}
-```
-
-The default is a bounded operational projection. It limits target count and
-field sizes, validates the final JSON response envelope, redacts sensitive
-values, and includes `truncation` replay metadata. Use `homeboy ssh list --full`
-for complete redacted server records; `--full` is intentionally unbounded.
 
 ### Connect (`homeboy ssh [OPTIONS] [ID] [-- <COMMAND...>]`)
 

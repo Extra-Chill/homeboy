@@ -65,6 +65,8 @@ use harvest::{
     harvest_candidate_commit_in_store,
 };
 use outcome::event;
+#[cfg(test)]
+pub(crate) use postprocess::persisted_claim_is_recoverable_for_test;
 pub use postprocess::run_postprocess_worker;
 use resources::{
     active_resource_units, adaptive_concurrency_decision, executor_key, model_key,

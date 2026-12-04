@@ -38,8 +38,6 @@ mod output_errors;
 mod product_identity_test;
 #[path = "cli_binary/recover_preflight.rs"]
 mod recover_preflight;
-#[path = "cli_binary/refactor_rename_test.rs"]
-mod refactor_rename_test;
 #[path = "cli_binary/repository_cleanliness.rs"]
 mod repository_cleanliness;
 #[path = "cli_binary/review_dirty_preflight.rs"]

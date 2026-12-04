@@ -707,7 +707,7 @@ struct ProjectMutationOutput: Decodable {
 
 // MARK: - Workspace Status Output Models
 
-/// Output from `homeboy status --full --json` command
+/// Output from `homeboy project status --full --json` command
 /// Provides full context including extensions, components, and config gaps
 struct InitOutput: Decodable {
     let command: String

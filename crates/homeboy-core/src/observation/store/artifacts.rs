@@ -49,7 +49,7 @@ const PUBLICATION_LEASE_MS: i64 = 5 * 60 * 1000;
 const PUBLICATION_ARTIFACT_FILENAME_LIMIT: usize = 240;
 
 fn artifact_handle(run_id: &str, artifact_id: &str) -> String {
-    let mut hasher = homeboy_engine_primitives::content_hash::sha256_hasher();
+    let mut hasher = homeboy_engine_primitives::content_hash::Sha256::default();
     hasher.update(b"homeboy/artifact-handle/v1\0");
     hasher.update(run_id.as_bytes());
     hasher.update([0]);
@@ -2053,7 +2053,7 @@ pub fn directory_tree_sha256(path: &Path) -> Result<String> {
     let mut entries = Vec::new();
     collect_directory_tree_entries(path, Path::new(""), &mut entries)?;
     entries.sort_by(|left, right| left.0.cmp(&right.0));
-    let mut digest = homeboy_engine_primitives::content_hash::sha256_hasher();
+    let mut digest = homeboy_engine_primitives::content_hash::Sha256::default();
     for (relative, kind, content) in entries {
         digest.update(relative.as_os_str().as_encoded_bytes());
         digest.update([0]);
@@ -2202,7 +2202,7 @@ fn remove_publication_path(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::observation::{ArtifactViewerLink, NewRunRecord};
+    use crate::observation::ArtifactViewerLink;
     use crate::test_support::with_isolated_home;
     use std::collections::BTreeSet;
     use std::sync::mpsc;
@@ -2231,7 +2231,11 @@ mod tests {
         with_isolated_home(|home| {
             let store = ObservationStore::open_initialized().expect("store");
             let run = store
-                .start_run(NewRunRecord::builder("test").cwd_path(home.path()).build())
+                .start_run(
+                    crate::observation::NewRunRecordBuilder::new("test")
+                        .cwd_path(home.path())
+                        .build(),
+                )
                 .expect("run");
             let source = home.path().join("source.patch");
             fs::write(&source, b"first bytes").expect("write source");
@@ -2296,7 +2300,11 @@ mod tests {
         with_isolated_home(|home| {
             let store = ObservationStore::open_initialized().expect("store");
             let run = store
-                .start_run(NewRunRecord::builder("test").cwd_path(home.path()).build())
+                .start_run(
+                    crate::observation::NewRunRecordBuilder::new("test")
+                        .cwd_path(home.path())
+                        .build(),
+                )
                 .expect("run");
             let source = home.path().join("test-results.json");
             let replacement = home.path().join("replacement.json");
@@ -2330,7 +2338,11 @@ mod tests {
         with_isolated_home(|home| {
             let store = ObservationStore::open_initialized().expect("store");
             let run = store
-                .start_run(NewRunRecord::builder("test").cwd_path(home.path()).build())
+                .start_run(
+                    crate::observation::NewRunRecordBuilder::new("test")
+                        .cwd_path(home.path())
+                        .build(),
+                )
                 .expect("run");
             let source = home.path().join("source.patch");
             fs::write(&source, b"trusted bytes").expect("write source");
@@ -2360,7 +2372,11 @@ mod tests {
         with_isolated_home(|home| {
             let store = ObservationStore::open_initialized().expect("store");
             let run = store
-                .start_run(NewRunRecord::builder("test").cwd_path(home.path()).build())
+                .start_run(
+                    crate::observation::NewRunRecordBuilder::new("test")
+                        .cwd_path(home.path())
+                        .build(),
+                )
                 .expect("run");
             let source = home.path().join("source.patch");
             let replacement = home.path().join("replacement.patch");
@@ -2395,7 +2411,11 @@ mod tests {
         with_isolated_home(|home| {
             let store = ObservationStore::open_initialized().expect("store");
             let run = store
-                .start_run(NewRunRecord::builder("test").cwd_path(home.path()).build())
+                .start_run(
+                    crate::observation::NewRunRecordBuilder::new("test")
+                        .cwd_path(home.path())
+                        .build(),
+                )
                 .expect("run");
             let first = home.path().join("first.json");
             let second = home.path().join("second.json");
@@ -2442,7 +2462,11 @@ mod tests {
         with_isolated_home(|home| {
             let store = ObservationStore::open_initialized().expect("store");
             let seed = store
-                .start_run(NewRunRecord::builder("test").cwd_path(home.path()).build())
+                .start_run(
+                    crate::observation::NewRunRecordBuilder::new("test")
+                        .cwd_path(home.path())
+                        .build(),
+                )
                 .expect("seed run");
             let mut run = seed.clone();
             run.id = "mixed-atomic-run".to_string();
@@ -2541,7 +2565,11 @@ mod tests {
         with_isolated_home(|home| {
             let store = ObservationStore::open_initialized().expect("store");
             let run = store
-                .start_run(NewRunRecord::builder("test").cwd_path(home.path()).build())
+                .start_run(
+                    crate::observation::NewRunRecordBuilder::new("test")
+                        .cwd_path(home.path())
+                        .build(),
+                )
                 .expect("run");
             let source = home.path().join(format!(
                 "private-sha256-{}-agent-task-plan.json",
@@ -2835,7 +2863,11 @@ mod tests {
         with_isolated_home(|home| {
             let store = ObservationStore::open_initialized().expect("store");
             let run = store
-                .start_run(NewRunRecord::builder("test").cwd_path(home.path()).build())
+                .start_run(
+                    crate::observation::NewRunRecordBuilder::new("test")
+                        .cwd_path(home.path())
+                        .build(),
+                )
                 .expect("run");
             let source = home.path().join("directory-source");
             fs::create_dir_all(&source).expect("create source");
@@ -2982,7 +3014,11 @@ mod tests {
         with_isolated_home(|home| {
             let store = ObservationStore::open_initialized().expect("store");
             let run = store
-                .start_run(NewRunRecord::builder("test").cwd_path(home.path()).build())
+                .start_run(
+                    crate::observation::NewRunRecordBuilder::new("test")
+                        .cwd_path(home.path())
+                        .build(),
+                )
                 .expect("run");
 
             for (index, name) in ["a".repeat(200), "é".repeat(100)].into_iter().enumerate() {
@@ -3012,7 +3048,11 @@ mod tests {
         with_isolated_home(|home| {
             let store = ObservationStore::open_initialized().expect("store");
             let run = store
-                .start_run(NewRunRecord::builder("fuzz").cwd_path(home.path()).build())
+                .start_run(
+                    crate::observation::NewRunRecordBuilder::new("fuzz")
+                        .cwd_path(home.path())
+                        .build(),
+                )
                 .expect("run");
             let source = home.path().join("fuzz-results.json");
             fs::write(&source, b"durable fuzz bytes").expect("write source");
@@ -3060,7 +3100,11 @@ mod tests {
         with_isolated_home(|home| {
             let store = ObservationStore::open_initialized().expect("store");
             let run = store
-                .start_run(NewRunRecord::builder("fuzz").cwd_path(home.path()).build())
+                .start_run(
+                    crate::observation::NewRunRecordBuilder::new("fuzz")
+                        .cwd_path(home.path())
+                        .build(),
+                )
                 .expect("run");
             let run_dir = crate::engine::run_dir::RunDir::create().expect("transient run dir");
             let fixtures = [
@@ -3121,8 +3165,8 @@ mod tests {
             let store = ObservationStore::open_initialized().expect("store");
             let run = store
                 .start_run(
-                    NewRunRecord::builder("fuzz")
-                        .command("homeboy fuzz run component-a")
+                    crate::observation::NewRunRecordBuilder::new("fuzz")
+                        .command("homeboy workload run --kind fuzz component-a")
                         .cwd_path(home.path())
                         .build(),
                 )
@@ -3182,7 +3226,11 @@ mod tests {
         with_isolated_home(|home| {
             let store = ObservationStore::open_initialized().expect("store");
             let run = store
-                .start_run(NewRunRecord::builder("test").cwd_path(home.path()).build())
+                .start_run(
+                    crate::observation::NewRunRecordBuilder::new("test")
+                        .cwd_path(home.path())
+                        .build(),
+                )
                 .expect("run");
             let log = home.path().join("diagnostic.log");
             fs::write(&log, b"failure").expect("write log");
@@ -3300,7 +3348,11 @@ mod tests {
         with_isolated_home(|home| {
             let store = ObservationStore::open_initialized().expect("store");
             let run = store
-                .start_run(NewRunRecord::builder("test").cwd_path(home.path()).build())
+                .start_run(
+                    crate::observation::NewRunRecordBuilder::new("test")
+                        .cwd_path(home.path())
+                        .build(),
+                )
                 .expect("run");
             let mut artifact = ArtifactRecord {
                 id: "remote-projection".to_string(),

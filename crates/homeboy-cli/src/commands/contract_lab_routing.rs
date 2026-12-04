@@ -89,7 +89,6 @@ impl Commands {
         let portability = self.portability_contract();
         let workload = match self {
             Commands::Bench(args) => args.lab_rig_workload_arguments(),
-            Commands::Fuzz(args) => args.lab_rig_workload_arguments(),
             _ => None,
         };
         let mut route = LabCommandRoute::new(portability, Vec::new(), workload);
@@ -159,7 +158,7 @@ impl Commands {
                         command: agent_task::AgentTaskFanoutCommand::CookBatch(_),
                     })
                     | agent_task::AgentTaskCommand::BatchPrepare(_),
-            }) => agent_task_fanout_local_only_contract(
+            }) => LabCommandContract::local_only(
                 AGENT_TASK_FANOUT_COOK_BATCH_LAB_LABEL,
                 AGENT_TASK_FANOUT_COORDINATOR_CONTROLLER_REASON,
             ),
@@ -194,9 +193,6 @@ impl Commands {
                 LabCommandContract::runner_resident_read_polling(AGENT_TASK_STATUS_LAB_LABEL)
             }
             Commands::Bench(args) => return args.portability_contract(),
-            Commands::Fuzz(args) => {
-                return CommandPortabilityContract::lab_optional(args.lab_contract())
-            }
             Commands::Workload(args) => {
                 return CommandPortabilityContract::lab_optional(args.lab_contract())
             }
@@ -254,7 +250,6 @@ impl Commands {
 
         let mut extension_ids = BTreeSet::new();
         match self {
-            Commands::Fuzz(args) => extension_ids.extend(args.lab_route_required_extension_ids()),
             Commands::Workload(args) => {
                 extension_ids.extend(args.lab_route_required_extension_ids())
             }
@@ -267,13 +262,6 @@ impl Commands {
 
         extension_ids.into_iter().collect()
     }
-}
-
-fn agent_task_fanout_local_only_contract(
-    label: &'static str,
-    reason: &'static str,
-) -> LabCommandContract {
-    LabCommandContract::local_only(label, reason)
 }
 
 pub(crate) fn agent_task_provider_requires_cwd_git_checkout(

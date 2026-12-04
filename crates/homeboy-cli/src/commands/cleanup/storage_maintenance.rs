@@ -247,7 +247,7 @@ mod tests {
         homeboy::test_support::with_isolated_home(|root| {
             let store = homeboy::core::observation::ObservationStore::open_initialized().unwrap();
             let running = store
-                .start_run(homeboy::core::observation::NewRunRecord::builder("test").build())
+                .start_run(homeboy::core::observation::NewRunRecordBuilder::new("test").build())
                 .unwrap();
 
             // controller-scratch: a released lease whose owner exited, and one

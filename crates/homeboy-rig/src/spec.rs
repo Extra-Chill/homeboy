@@ -106,8 +106,7 @@ pub struct RigSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bench: Option<BenchSpec>,
 
-    /// Fuzz composition settings (`homeboy fuzz --rig <id>`). Optional — only
-    /// populated when the rig is meant to drive fuzz workloads.
+    /// Fuzz composition metadata for rig packages.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fuzz: Option<FuzzSpec>,
 
@@ -139,7 +138,7 @@ pub struct RigSpec {
     /// Out-of-tree fuzz workloads keyed by extension id.
     ///
     /// These are private, rig-owned workloads that should run alongside the
-    /// component's in-tree fuzz discovery when `homeboy fuzz --rig <id>` is
+    /// component's in-tree fuzz discovery when `homeboy workload run --kind fuzz --rig <id>` is
     /// invoked. Values support the same expansion rules as bench/trace
     /// workloads, including `${package.root}` for package-installed rigs.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
@@ -192,10 +191,7 @@ pub struct RigSpec {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub bench_setting_presets: BTreeMap<String, BTreeMap<String, String>>,
 
-    /// Named fuzz workload suites keyed by profile name.
-    ///
-    /// `homeboy fuzz --rig <id> --profile <name>` resolves the profile to
-    /// workload ids, then uses the normal fuzz workload selection path.
+    /// Named fuzz workload suites keyed by profile name for rig validation.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub fuzz_profiles: HashMap<String, Vec<String>>,
 
@@ -679,12 +675,10 @@ pub struct BenchSpec {
     pub result_gates: BTreeMap<String, BenchMetricGateCondition>,
 }
 
-/// Fuzz composition for a rig. Pins which component `homeboy fuzz --rig <id>`
-/// targets when no explicit component is passed.
+/// Fuzz composition metadata for a rig.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FuzzSpec {
-    /// Component ID to fuzz when `homeboy fuzz --rig <id>` is invoked without a
-    /// positional component.
+    /// Default fuzz component ID declared by the rig.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_component: Option<String>,
 

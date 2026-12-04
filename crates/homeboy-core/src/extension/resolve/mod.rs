@@ -799,18 +799,7 @@ fn execution_context_for_extension(
 mod tests {
     use super::*;
     use crate::component::ScopedExtensionConfig;
-
-    fn write_extension_manifest(home: &Path, extension_id: &str, capability: &str) {
-        let extension_dir = home.join(".config/homeboy/extensions").join(extension_id);
-        std::fs::create_dir_all(&extension_dir).expect("extension dir");
-        std::fs::write(
-            extension_dir.join(format!("{extension_id}.json")),
-            format!(
-                r#"{{"name":"{extension_id}","version":"1.0.0","{capability}":{{"extension_script":"{capability}.sh"}}}}"#
-            ),
-        )
-        .expect("extension manifest");
-    }
+    use crate::test_support::write_extension_manifest;
 
     fn component_with_extensions(extension_ids: &[&str]) -> Component {
         let extensions = extension_ids

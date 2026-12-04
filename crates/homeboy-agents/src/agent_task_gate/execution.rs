@@ -484,6 +484,9 @@ pub(super) fn run_gate_argv(
             visibility,
             reveal_policy,
             environment: with_controller_extension_sources(gate_environment, cwd),
+            required_environment_features: placement::required_environment_features(
+                gate_environment,
+            )?,
             package_artifacts: package_artifacts.to_vec(),
             declared_plan: declared_plan.cloned(),
             timeout_seconds,
@@ -764,6 +767,7 @@ pub(super) fn run_gate_argv_local(
                         visibility,
                         reveal_policy,
                         elapsed_ms: heartbeat.elapsed.as_millis(),
+                        runner_job_id: None,
                         last_progress_ms_ago: heartbeat
                             .last_progress_elapsed
                             .map(|elapsed| elapsed.as_millis()),

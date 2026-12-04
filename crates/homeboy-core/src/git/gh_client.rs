@@ -1,6 +1,6 @@
 //! Shared GitHub CLI client helpers.
 
-use std::io::{self, Read};
+use homeboy_engine_primitives::bounded_io::{read_bounded, CaptureMode};
 use std::process::{Command, Output, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -208,7 +208,7 @@ impl GhClient {
     pub fn for_checkout(path: &std::path::Path) -> Self {
         super::remote_origin_url(path)
             .as_deref()
-            .and_then(super::remote_host)
+            .and_then(super::transport::remote_host)
             .map(Self::for_host)
             .unwrap_or_else(Self::for_default_host)
     }
@@ -298,11 +298,19 @@ impl GhClient {
         let stderr = owner.take_stderr().expect("piped stderr");
         let (stdout_tx, stdout_rx) = mpsc::channel();
         let stdout_reader = std::thread::spawn(move || {
-            let _ = stdout_tx.send(read_bounded(stdout, capture_limit));
+            let _ = stdout_tx.send(read_bounded(
+                stdout,
+                capture_limit,
+                CaptureMode::DrainPrefix,
+            ));
         });
         let (stderr_tx, stderr_rx) = mpsc::channel();
         let stderr_reader = std::thread::spawn(move || {
-            let _ = stderr_tx.send(read_bounded(stderr, capture_limit));
+            let _ = stderr_tx.send(read_bounded(
+                stderr,
+                capture_limit,
+                CaptureMode::DrainPrefix,
+            ));
         });
         let status = loop {
             match owner.try_wait() {
@@ -447,27 +455,6 @@ fn join_gh_readers(stdout: std::thread::JoinHandle<()>, stderr: std::thread::Joi
     let _ = stderr.join();
 }
 
-struct BoundedRead {
-    bytes: Vec<u8>,
-    truncated: bool,
-}
-
-fn read_bounded(mut reader: impl Read, limit: usize) -> io::Result<BoundedRead> {
-    let mut bytes = Vec::with_capacity(limit.min(8192));
-    let mut buffer = [0_u8; 8192];
-    let mut truncated = false;
-    loop {
-        let count = reader.read(&mut buffer)?;
-        if count == 0 {
-            return Ok(BoundedRead { bytes, truncated });
-        }
-        let remaining = limit.saturating_sub(bytes.len());
-        let retained = remaining.min(count);
-        bytes.extend_from_slice(&buffer[..retained]);
-        truncated |= retained != count;
-    }
-}
-
 pub(crate) fn pr_merge_api_args(repo: &str, number: u64, method: &str) -> Vec<String> {
     vec![
         "api".to_string(),
@@ -589,7 +576,6 @@ fn inherited_enterprise_https_proxy(
 
 #[cfg(test)]
 mod tests {
-    use std::io::Cursor;
 
     use std::collections::HashMap;
 
@@ -934,14 +920,6 @@ mod tests {
         assert_eq!(count(), 1);
     }
 
-    #[test]
-    fn bounded_api_capture_drains_without_retaining_unbounded_stdout() {
-        let captured = super::read_bounded(Cursor::new(b"abcdef"), 4).unwrap();
-
-        assert_eq!(captured.bytes, b"abcd");
-        assert!(captured.truncated);
-    }
-
     #[cfg(target_os = "linux")]
     #[test]
     fn bounded_gh_capture_reaps_setsid_descendant_after_leader_exit() {
@@ -978,7 +956,7 @@ mod tests {
             .parse::<u32>()
             .unwrap();
         assert!(
-            !crate::process::pid_is_running(descendant_pid),
+            !homeboy_engine_primitives::command::process_is_running(descendant_pid),
             "setsid gh descendant {descendant_pid} survived capture cleanup"
         );
     }

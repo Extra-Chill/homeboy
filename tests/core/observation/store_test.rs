@@ -371,7 +371,7 @@ fn sample_finding(run_id: &str, rule: &str, file: &str) -> NewFindingRecord {
 }
 
 fn sample_run(kind: &str, component_id: &str) -> NewRunRecord {
-    NewRunRecord::builder(kind)
+    crate::observation::NewRunRecordBuilder::new(kind)
         .component_id(component_id)
         .command(format!("homeboy {kind} {component_id}"))
         .cwd_path(std::path::Path::new("/tmp/homeboy-fixture"))

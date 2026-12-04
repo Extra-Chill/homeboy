@@ -103,7 +103,7 @@ jobs:
       - name: Preview dependency refresh
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
-        run: homeboy deps stack refresh --dry-run > "$RUNNER_TEMP/deps-refresh.json"
+        run: homeboy component deps stack refresh --dry-run > "$RUNNER_TEMP/deps-refresh.json"
 
       - name: Classify and render dependency refresh
         id: classify
@@ -115,7 +115,7 @@ jobs:
           GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
         run: |
           set -euo pipefail
-          homeboy deps stack refresh > "$RUNNER_TEMP/deps-refresh-applied.json"
+          homeboy component deps stack refresh > "$RUNNER_TEMP/deps-refresh-applied.json"
           python3 .homeboy-action/scripts/deps/classify-refresh.py "$RUNNER_TEMP/deps-refresh-applied.json" homeboy.json "$RUNNER_TEMP/deps-refresh.md"
 
       - name: Run consumer gates

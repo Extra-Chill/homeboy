@@ -286,7 +286,7 @@ fn source_package_limit_error(
     let measured = source_package_partial(payloads);
     let limits = source_package_limits();
     let check_command = format!(
-        "homeboy source package check --path {}",
+        "homeboy runner source-package --path {}",
         homeboy_core::error::posix_quote_arg(&root.display().to_string())
     );
     let retry = "Retry the original Lab command after reducing the source package or selecting a Git-capable Lab route.";
@@ -2408,7 +2408,7 @@ pub(crate) mod tests_support {
             error.details["source_package"]["continuation"]["preflight_command"]
                 .as_str()
                 .expect("preflight command")
-                .contains("homeboy source package check --path")
+                .contains("homeboy runner source-package --path")
         );
         let verdict = scan_source_package(source.path()).verdict;
         assert_eq!(verdict.limits.entry_limit, MAX_SOURCE_PACKAGE_ENTRIES);

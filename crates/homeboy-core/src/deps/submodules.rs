@@ -171,16 +171,12 @@ pub(crate) fn local_source_overrides(
 /// it is a normal working tree. Linked worktrees, including detached Cook
 /// checkouts, share its object store and usually its initialized submodules.
 fn primary_checkout(checkout: &Path) -> Option<PathBuf> {
-    let common_dir = crate::git::output_optional(
-        checkout,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    )?;
-    let common_dir = PathBuf::from(common_dir);
+    let common_dir = crate::git::git_common_dir(checkout, None).ok()?;
     if common_dir.file_name()? != ".git" {
         return None;
     }
     let primary = common_dir.parent()?.to_path_buf();
-    (primary != checkout).then_some(primary)
+    (primary != checkout.canonicalize().ok()?).then_some(primary)
 }
 
 fn list_command() -> Vec<String> {

@@ -313,7 +313,7 @@ fn lease_age_seconds(started_at: &str) -> Option<i64> {
 /// TTL is configured — when it has been held longer than that TTL. A live holder
 /// within its TTL window is never reclaimable: we never steal an active lock.
 fn lease_is_reclaimable(lease: &RigRunLease) -> bool {
-    if !homeboy_core::process::pid_is_running(lease.pid) {
+    if !homeboy_engine_primitives::command::process_is_running(lease.pid) {
         return true;
     }
     if let Some(ttl) = lease_ttl() {
@@ -446,7 +446,7 @@ pub fn run_lease_diagnostics(config_root: &Path) -> Result<Vec<RigRunLeaseDiagno
 }
 
 fn run_lease_diagnostic(lease: RigRunLease) -> RigRunLeaseDiagnostic {
-    let process_running = homeboy_core::process::pid_is_running(lease.pid);
+    let process_running = homeboy_engine_primitives::command::process_is_running(lease.pid);
     let reclaimable_without_force = lease_is_reclaimable(&lease);
     let run_id = lease.run_id.clone();
     RigRunLeaseDiagnostic {

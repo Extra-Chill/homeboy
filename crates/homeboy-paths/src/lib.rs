@@ -97,7 +97,10 @@ impl PathRoots {
 }
 
 mod locations;
+mod repo_relative;
 mod rigs;
+
+pub use repo_relative::{normalize_repo_path, RepoPathPolicy};
 mod runtime;
 
 pub use locations::*;

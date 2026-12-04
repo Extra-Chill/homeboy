@@ -3,22 +3,6 @@
 use super::*;
 
 #[test]
-fn bound_captured_stream_keeps_the_trailing_tail_within_its_limit() {
-    for (source, limit, text, seen, retained, truncated) in [
-        (&b"boom"[..], 1024, "boom", 4, 4, false),
-        (&b"head-noise-TAIL"[..], 4, "TAIL", 15, 4, true),
-    ] {
-        let (captured, capture) = bound_captured_stream(source, limit);
-
-        assert_eq!(captured, text);
-        assert_eq!(capture.limit_bytes, limit);
-        assert_eq!(capture.seen_bytes, seen);
-        assert_eq!(capture.retained_bytes, retained);
-        assert_eq!(capture.truncated, truncated);
-    }
-}
-
-#[test]
 fn annotate_truncation_notes_dropped_bytes_only_when_truncated() {
     let (text, capture) = bound_captured_stream(b"boom", 1024);
     assert_eq!(annotate_truncation(&text, &capture), "boom");
@@ -329,7 +313,7 @@ fn source_upgrade_timeout_terminates_the_entire_child_process_group() {
     // The shell is the process-group leader and timeout termination must stop
     // its background child as well as reap the direct child.
     for _ in 0..40 {
-        if !homeboy_core::process::pid_is_running(child_pid as u32) {
+        if !homeboy_engine_primitives::command::process_is_running(child_pid as u32) {
             return;
         }
         std::thread::sleep(Duration::from_millis(25));
@@ -384,7 +368,7 @@ fn installer_completion_reaps_background_process_group() {
         .parse::<u32>()
         .expect("numeric pid");
     assert!(
-        !homeboy_core::process::pid_is_running(child_pid),
+        !homeboy_engine_primitives::command::process_is_running(child_pid),
         "successful installer left a runnable descendant"
     );
 }
@@ -417,7 +401,7 @@ fn installer_timeout_terminates_and_reaps_the_process_tree() {
         .parse::<u32>()
         .expect("numeric pid");
     assert!(
-        !homeboy_core::process::pid_is_running(child_pid),
+        !homeboy_engine_primitives::command::process_is_running(child_pid),
         "timed-out installer left a runnable descendant"
     );
 }
@@ -593,7 +577,7 @@ fn installer_completion_contains_fast_double_fork_after_inherited_descriptors_cl
         .parse::<u32>()
         .expect("numeric daemon pid");
     assert!(
-        !homeboy_core::process::pid_is_running(daemon_pid),
+        !homeboy_engine_primitives::command::process_is_running(daemon_pid),
         "successor could start while descriptor-closing daemon remained runnable"
     );
 }
@@ -637,7 +621,7 @@ fn installer_timeout_kills_setsid_descendant_before_delayed_mutation() {
             "setsid descendant mutated after installer cleanup on attempt {attempt}"
         );
         assert!(
-            !homeboy_core::process::pid_is_running(descendant_pid),
+            !homeboy_engine_primitives::command::process_is_running(descendant_pid),
             "setsid descendant {descendant_pid} remained runnable on attempt {attempt}"
         );
     }
@@ -723,7 +707,7 @@ fn controller_death_cannot_leave_an_installer_to_mutate_after_successor_handoff(
         )
         .expect("successor acquires only after installer cleanup");
         assert!(
-            !homeboy_core::process::pid_is_running(installer_pid),
+            !homeboy_engine_primitives::command::process_is_running(installer_pid),
             "successor acquired while the old installer remained runnable"
         );
         std::fs::write(&target, b"successor").expect("successor mutation");
@@ -778,7 +762,7 @@ fn controller_death_before_guard_attachment_cannot_start_installer_mutation() {
     controller.wait().expect("reap controller fixture");
 
     let deadline = Instant::now() + Duration::from_secs(5);
-    while homeboy_core::process::pid_is_running(installer_pid) {
+    while homeboy_engine_primitives::command::process_is_running(installer_pid) {
         assert!(
             Instant::now() < deadline,
             "start-gated installer survived its controller"

@@ -169,7 +169,7 @@ fn converge(
             )?;
             return Ok(record);
         }
-        agent_task_lifecycle::reconcile_runner_job_state_in_store(store, &mut record)?;
+        agent_task_lifecycle::reconcile_runner_job_state_in_store(store, &mut record, false)?;
         if record.state().is_terminal() {
             return Ok(record);
         }
@@ -189,13 +189,13 @@ fn converge(
                 "actor": RECONCILER_ACTOR,
                 "liveness": liveness.as_str(),
                 "reason": reason,
-                "owner_pid": owner_pid,
+                (crate::agent_task_lifecycle::run_owner::OWNER_PID_DETAIL): owner_pid,
             }),
         );
         true
     })?;
     let mut record = agent_task_lifecycle::exact_record_in_store(store, run_id)?;
-    agent_task_lifecycle::reconcile_runner_job_state_in_store(store, &mut record)?;
+    agent_task_lifecycle::reconcile_runner_job_state_in_store(store, &mut record, false)?;
     converge_local()
 }
 
@@ -443,7 +443,7 @@ fn reconciler_cancellation_provenance(
         "liveness": liveness.as_str(),
         "record_updated_at": record.updated_at,
         "stale_running_reason": record.stale_running_reason(),
-        "owner_pid": record.owner_pid(),
+        (crate::agent_task_lifecycle::run_owner::OWNER_PID_DETAIL): record.owner_pid(),
     });
     if let Some(runner_evidence) = runner_evidence {
         evidence["runner_job"] = runner_evidence.to_value();
@@ -523,6 +523,7 @@ pub fn reconcile_stale_active_runs(dry_run: bool) -> Result<AgentTaskReconcileRe
                     agent_task_lifecycle::reconcile_runner_job_state_in_store(
                         &lifecycle_store,
                         &mut refreshed,
+                        false,
                     )?;
                     if refreshed.state().is_terminal() {
                         agent_task_lifecycle::reconcile_terminal_cook_provider_result(&run.run_id)
@@ -1577,7 +1578,7 @@ mod tests {
                 assert_eq!(
                     record
                         .run_owner(agent_task_lifecycle::RunOwnerRole::Runner)
-                        .map(|owner| owner.process.pid),
+                        .and_then(|owner| owner.pid()),
                     Some(std::process::id())
                 );
                 assert!(record.owner_process_is_running());

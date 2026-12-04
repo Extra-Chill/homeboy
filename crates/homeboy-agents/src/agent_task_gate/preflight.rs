@@ -69,18 +69,7 @@ pub(crate) fn preflight_verify_gate_options(cwd: &Path, gates: &VerifyGateOption
     {
         return Ok(());
     }
-    let mut placements = std::collections::BTreeSet::new();
-    if gates.gate_environment.lab_runner.is_some() {
-        placements.insert(gates.gate_environment.lab_runner.clone());
-    } else {
-        for command in gates.verify.iter().chain(&gates.private_verify) {
-            placements.insert(placement::declared_runner(command)?);
-        }
-        if gates.test_execution_plan.is_some() || placements.is_empty() {
-            placements.insert(None);
-        }
-    }
-    for runner in placements {
+    for runner in gate_preflight_placements(gates)? {
         let mut environment = gates.gate_environment.clone();
         environment.lab_runner = runner;
         environment.hydrate_rust_cache &= gates.hydrate_dependencies;
@@ -120,6 +109,28 @@ pub(crate) fn preflight_verify_gate_options(cwd: &Path, gates: &VerifyGateOption
         policy.preflight(cwd, gates)?;
     }
     Ok(())
+}
+
+pub(super) fn gate_preflight_placements(
+    gates: &VerifyGateOptions,
+) -> Result<std::collections::BTreeSet<Option<String>>> {
+    let mut placements = std::collections::BTreeSet::new();
+    if gates.gate_environment.lab_runner.is_some() {
+        placements.insert(gates.gate_environment.lab_runner.clone());
+    } else {
+        for command in gates
+            .verify
+            .iter()
+            .chain(&gates.private_verify)
+            .chain(&gates.repro)
+        {
+            placements.insert(placement::declared_runner(command)?);
+        }
+        if gates.test_execution_plan.is_some() || placements.is_empty() {
+            placements.insert(None);
+        }
+    }
+    Ok(placements)
 }
 
 /// A declared gate whose target does not resolve in the gate environment is a

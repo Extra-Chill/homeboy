@@ -201,7 +201,7 @@ where
             Instant::now(),
             grace_deadline,
             drain_deadline,
-            pid_is_running,
+            process_is_running,
         ) {
             std::thread::sleep(wait);
         }

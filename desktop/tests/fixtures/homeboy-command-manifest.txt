@@ -5,7 +5,6 @@ activity watch
 agent-task
 agent-task accept
 agent-task active-scope
-agent-task recover
 agent-task auth
 agent-task auth map-env
 agent-task auth map-keychain-bundle
@@ -40,6 +39,7 @@ agent-task prompts show
 agent-task providers
 agent-task reconcile
 agent-task record-replacement-gate-proof
+agent-task recover
 agent-task retained-artifacts
 agent-task retained-artifacts attach
 agent-task retained-artifacts discover
@@ -69,6 +69,16 @@ component
 component artifacts
 component create
 component delete
+component deps
+component deps install
+component deps stack
+component deps stack apply
+component deps stack outdated
+component deps stack plan
+component deps stack refresh
+component deps stack status
+component deps status
+component deps update
 component env
 component list
 component projects
@@ -84,18 +94,6 @@ config remove
 config reset
 config set
 config show
-contract
-contract constants
-contract export
-contract list
-contract manifest
-contract materialize
-contract normalize
-contract show
-contract validate
-control-plane
-control-plane provider-effects
-control-plane provider-effects reconcile
 daemon
 daemon artifact-get
 daemon broker-config
@@ -112,17 +110,18 @@ daemon status
 daemon stop
 daemon supervise
 deploy
-deps
-deps install
-deps stack
-deps stack apply
-deps stack outdated
-deps stack plan
-deps stack status
-deps status
-deps update
+deploy recover-effects
 extension
 extension action
+extension contract
+extension contract constants
+extension contract export
+extension contract list
+extension contract manifest
+extension contract materialize
+extension contract normalize
+extension contract show
+extension contract validate
 extension converge
 extension dev-run
 extension diff-installed
@@ -151,22 +150,6 @@ file read
 file rename
 file sync
 file write
-fuzz
-fuzz compare
-fuzz contract
-fuzz discover
-fuzz doctor
-fuzz inspect
-fuzz list
-fuzz minimize
-fuzz plan
-fuzz replay
-fuzz report
-fuzz run
-fuzz run-campaign
-fuzz stable
-fuzz stable plan
-fuzz validate
 git
 git baseline
 git cherry-pick
@@ -225,8 +208,6 @@ project resolve-path
 project set
 project show
 project status
-refactor
-refactor rename
 release
 release artifact-source-authority
 release candidate
@@ -317,6 +298,7 @@ runner service install
 runner service status
 runner set
 runner show
+runner source-package
 runner status
 runner trust
 runner work
@@ -390,12 +372,7 @@ server list
 server set
 server show
 server status
-source
-source package
-source package check
 ssh
-ssh list
-status
 trace
 trace observe
 tunnel
@@ -428,8 +405,6 @@ tunnel service status
 tunnel service stop
 tunnel service url
 upgrade
-upgrade continue
-upgrade status
 workflow
 workflow approve
 workflow cancel
@@ -443,6 +418,7 @@ workload list
 workload minimize
 workload replay
 workload run
+workload validate
 worktree
 worktree adopt
 worktree cleanup

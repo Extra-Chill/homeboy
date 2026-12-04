@@ -131,7 +131,7 @@ pub(super) fn read_store_generation(connection: &Connection) -> rusqlite::Result
 }
 
 /// Commit counter of the SQL store, `None` before its first open.
-pub(super) fn store_generation_at_path(path: &Path) -> Result<Option<i64>> {
+pub(crate) fn store_generation_at_path(path: &Path) -> Result<Option<i64>> {
     let Some(connection) = open_sql_store_readonly(path)? else {
         return Ok(None);
     };

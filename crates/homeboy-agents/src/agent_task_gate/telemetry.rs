@@ -220,7 +220,7 @@ mod tests {
         )
         .unwrap();
         let run = store
-            .start_run(homeboy_core::observation::NewRunRecord::builder("agent-task").build())
+            .start_run(homeboy_core::observation::NewRunRecordBuilder::new("agent-task").build())
             .unwrap();
         let _scope = homeboy_core::observation::phase_context::for_run(&store, &run.id);
         // Simulate the deserialized environment of a Lab receipt on a controller

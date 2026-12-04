@@ -1,4 +1,5 @@
 use clap::Args;
+use homeboy_engine_primitives::text::truncate_chars;
 use serde_json::Value;
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -1447,33 +1448,33 @@ fn compact_provider(
     let compact_check = |ready: bool, reason: Option<&str>| {
         serde_json::json!({
             "ready": ready,
-            "reason": reason.map(|value| bounded_text(value, 128)),
+            "reason": reason.map(|value| truncate_chars(value, 128, "...")),
         })
     };
     serde_json::json!({
-        "id": bounded_text(&provider.id, 160),
-        "label": provider.label.as_deref().map(|value| bounded_text(value, 160)),
-        "backend": bounded_text(&provider.backend, 160),
+        "id": truncate_chars(&provider.id, 160, "..."),
+        "label": provider.label.as_deref().map(|value| truncate_chars(value, 160, "...")),
+        "backend": truncate_chars(&provider.backend, 160, "..."),
         "status": provider_status(provider, dispatchability),
         // Keep the row's state in the same vocabulary as the top-level
         // dispatchability verdict; `status` remains the filterable availability tier.
         "state": dispatchability.state,
-        "reason": dispatchability.checks.credentials.reason.as_deref().map(|value| bounded_text(value, 128))
-            .or_else(|| (!dispatchability.ready).then(|| bounded_text(&dispatchability.reason, 128))),
+        "reason": dispatchability.checks.credentials.reason.as_deref().map(|value| truncate_chars(value, 128, "..."))
+            .or_else(|| (!dispatchability.ready).then(|| truncate_chars(&dispatchability.reason, 128, "..."))),
         "dispatchability": {
             "state": dispatchability.state,
             "ready": dispatchability.ready,
-            "reason": bounded_text(&dispatchability.reason, 128),
+            "reason": truncate_chars(&dispatchability.reason, 128, "..."),
             "checks": {
                 "route": compact_check(dispatchability.checks.route.ready, dispatchability.checks.route.reason.as_deref()),
                 "model": compact_check(dispatchability.checks.model.ready, dispatchability.checks.model.reason.as_deref()),
                 "credentials": {
                     "status": dispatchability.checks.credentials.status,
                     "ready": dispatchability.checks.credentials.ready,
-                    "missing": dispatchability.checks.credentials.missing.iter().take(8).map(|value| bounded_text(value, 96)).collect::<Vec<_>>(),
+                    "missing": dispatchability.checks.credentials.missing.iter().take(8).map(|value| truncate_chars(value, 96, "...")).collect::<Vec<_>>(),
                     "verified": dispatchability.checks.credentials.verified,
-                    "reason": dispatchability.checks.credentials.reason.as_deref().map(|value| bounded_text(value, 128)),
-                    "remediation": dispatchability.checks.credentials.remediation.iter().take(4).map(|value| bounded_text(value, 256)).collect::<Vec<_>>(),
+                    "reason": dispatchability.checks.credentials.reason.as_deref().map(|value| truncate_chars(value, 128, "...")),
+                    "remediation": dispatchability.checks.credentials.remediation.iter().take(4).map(|value| truncate_chars(value, 256, "...")).collect::<Vec<_>>(),
                 },
                 "runtime": compact_check(dispatchability.checks.runtime.ready, dispatchability.checks.runtime.reason.as_deref()),
             },
@@ -1491,7 +1492,7 @@ fn compact_provider(
                 .map(|evidence| serde_json::to_value(&evidence.capacity).unwrap_or(Value::Null)),
         },
         "default_backend": provider.default_backend,
-        "capabilities": provider.capabilities.iter().take(8).map(|value| bounded_text(value, 64)).collect::<Vec<_>>(),
+        "capabilities": provider.capabilities.iter().take(8).map(|value| truncate_chars(value, 64, "...")).collect::<Vec<_>>(),
     })
 }
 
@@ -1966,7 +1967,7 @@ fn declared_backend_readiness(
                 if let Some(failure) = failure {
                     object.insert(
                         "reason".to_string(),
-                        Value::String(bounded_text(&failure, DEFAULT_TEXT_LIMIT)),
+                        Value::String(truncate_chars(&failure, DEFAULT_TEXT_LIMIT, "...")),
                     );
                 }
             }
@@ -2045,10 +2046,6 @@ fn readiness_validation_projection(
         "backends": declared_backends,
         "ready_backends": ready_backends,
     })
-}
-
-fn bounded_text(value: &str, limit: usize) -> String {
-    homeboy_engine_primitives::text::truncate_chars(value, limit, "...")
 }
 
 fn provider_full_command(args: &ProvidersArgs) -> String {
@@ -3182,9 +3179,12 @@ mod tests {
                 "--verify",
                 &race_gate,
             ]);
-            assert!(mutation
-                .message
-                .contains("candidate tree changed after verification"));
+            assert!(
+                mutation
+                    .message
+                    .contains("candidate tree changed after verification"),
+                "unexpected error: {mutation:?}"
+            );
             std::fs::write(checkout.join("feature.txt"), "feature\n")
                 .expect("restore fixture candidate");
             run_git(&checkout, &["add", "-A"]);

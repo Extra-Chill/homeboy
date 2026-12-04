@@ -1,8 +1,7 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use homeboy::core::ci_profile::{self, CiResolvedJob};
-use homeboy::core::component::{Component, ScopedExtensionConfig};
 use homeboy::core::engine::execution_context::{self, ResolveOptions};
 use homeboy::core::engine::invocation::InvocationRequirements;
 use homeboy::core::engine::run_dir::RunDir;
@@ -178,7 +177,7 @@ pub(super) fn validate_profile_available_for_rigs(
 
     for rig_id in &args.rig {
         let spec = rig::RigSourceContext::load_for_invocation_at(
-            &super::bench_config_root()?,
+            &homeboy::core::paths::homeboy()?,
             rig_id,
             args.comp.path.as_deref(),
         )?
@@ -263,47 +262,6 @@ pub(super) fn selected_scenario_ids(
 
 pub(super) fn rig_component_path(spec: &RigSpec, component_id: &str) -> Option<String> {
     rig::resolve_component_path(spec, component_id).ok()
-}
-
-pub(super) fn rig_component_for_bench(spec: &RigSpec, component_id: &str) -> Option<Component> {
-    let rig_component = spec.components.get(component_id)?;
-    let mut extensions = rig_component.extensions.clone()?;
-    expand_rig_extension_settings(spec, &mut extensions);
-    let mut component = rig::resolve_component(spec, component_id).ok()?;
-    component.remote_url = rig_component.remote_url.clone().or(component.remote_url);
-    component.extensions = Some(extensions);
-    homeboy::core::component::resolve_remote_path(&mut component);
-    Some(component)
-}
-
-fn expand_rig_extension_settings(
-    spec: &RigSpec,
-    extensions: &mut HashMap<String, ScopedExtensionConfig>,
-) {
-    for extension in extensions.values_mut() {
-        for value in extension.settings.values_mut() {
-            expand_rig_setting_value(spec, value);
-        }
-    }
-}
-
-fn expand_rig_setting_value(spec: &RigSpec, value: &mut serde_json::Value) {
-    match value {
-        serde_json::Value::String(raw) => {
-            *raw = rig::expand::expand_vars(spec, raw);
-        }
-        serde_json::Value::Array(values) => {
-            for value in values {
-                expand_rig_setting_value(spec, value);
-            }
-        }
-        serde_json::Value::Object(values) => {
-            for value in values.values_mut() {
-                expand_rig_setting_value(spec, value);
-            }
-        }
-        _ => {}
-    }
 }
 
 fn component_shared_state(
@@ -677,7 +635,8 @@ pub(super) fn resolve_bench_execution_context(
         .clone()
         .or_else(|| rig_spec.and_then(|spec| rig_component_path(spec, &effective_id)));
 
-    let component_override = rig_spec.and_then(|spec| rig_component_for_bench(spec, &effective_id));
+    let component_override =
+        rig_spec.and_then(|spec| rig::resolve_workload_component(spec, &effective_id));
 
     let mut resolve_options = ResolveOptions::with_capability_and_json(
         &effective_id,
@@ -967,6 +926,7 @@ mod tests {
         BaselineArgs, ExtensionOverrideArgs, PositionalComponentArgs, SettingArgs,
     };
     use crate::test_support::with_isolated_home;
+    use homeboy::core::component::Component;
     use std::fs;
 
     fn write_bench_extension(home: &tempfile::TempDir, extension_id: &str) {
@@ -1366,7 +1326,7 @@ mod tests {
         ))
         .expect("parse rig spec");
 
-        let component = rig_component_for_bench(&rig_spec, "studio")
+        let component = rig::resolve_workload_component(&rig_spec, "studio")
             .expect("rig component with extensions should synthesize component");
 
         assert_eq!(component.id, "studio");
@@ -1391,8 +1351,8 @@ mod tests {
             .get_mut("studio")
             .expect("studio component")
             .extensions = None;
-        assert!(rig_component_for_bench(&without_extensions, "studio").is_none());
-        assert!(rig_component_for_bench(&rig_spec, "missing").is_none());
+        assert!(rig::resolve_workload_component(&without_extensions, "studio").is_none());
+        assert!(rig::resolve_workload_component(&rig_spec, "missing").is_none());
     }
 
     #[test]
@@ -1416,7 +1376,7 @@ mod tests {
                 temp.path().display()
             ))
             .expect("parse rig spec");
-            let component_override = rig_component_for_bench(&rig_spec, "studio");
+            let component_override = rig::resolve_workload_component(&rig_spec, "studio");
 
             let ctx = execution_context::resolve_with_component(
                 &ResolveOptions::with_capability_and_json(

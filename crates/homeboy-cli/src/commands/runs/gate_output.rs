@@ -24,10 +24,6 @@ pub(crate) fn report(store: &ObservationStore, run_id: &str) -> Option<Value> {
     })
 }
 
-pub(crate) fn excerpt(report: &Value) -> Option<String> {
-    homeboy::agents::agent_task_service::gate_failure_excerpt_from_value(report)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -39,7 +35,9 @@ mod tests {
             let _xdg = homeboy_core::test_support::EnvVarGuard::unset("XDG_DATA_HOME");
             let store = ObservationStore::open_initialized().unwrap();
             let run = store
-                .start_run(homeboy::core::observation::NewRunRecord::builder("runner-exec").build())
+                .start_run(
+                    homeboy::core::observation::NewRunRecordBuilder::new("runner-exec").build(),
+                )
                 .unwrap();
             let output = std::process::Command::new("sh").args([
                 "-c", "printf 'FAIL missing fixture\\n'; printf 'Error: ENOENT fixture\\n' >&2; exit 7"

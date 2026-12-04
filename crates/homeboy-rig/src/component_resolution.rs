@@ -1,9 +1,53 @@
 //! Rig component resolution helpers.
 
-use homeboy_core::component::{self, Component};
+use std::collections::HashMap;
+
+use homeboy_core::component::{self, Component, ScopedExtensionConfig};
 use homeboy_core::error::{Error, Result};
 
 use super::spec::{ComponentSpec, RigSpec};
+
+/// Resolve a rig workload override only when the component declares extensions.
+pub fn resolve_workload_component(spec: &RigSpec, component_id: &str) -> Option<Component> {
+    let rig_component = spec.components.get(component_id)?;
+    let mut extensions = rig_component.extensions.clone()?;
+    expand_rig_extension_settings(spec, &mut extensions);
+    let mut component = resolve_component(spec, component_id).ok()?;
+    component.remote_url = rig_component.remote_url.clone().or(component.remote_url);
+    component.extensions = Some(extensions);
+    component::resolve_remote_path(&mut component);
+    Some(component)
+}
+
+pub fn expand_rig_extension_settings(
+    spec: &RigSpec,
+    extensions: &mut HashMap<String, ScopedExtensionConfig>,
+) {
+    for extension in extensions.values_mut() {
+        for value in extension.settings.values_mut() {
+            expand_rig_setting_value(spec, value);
+        }
+    }
+}
+
+fn expand_rig_setting_value(spec: &RigSpec, value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::String(raw) => {
+            *raw = super::expand::expand_vars(spec, raw);
+        }
+        serde_json::Value::Array(values) => {
+            for value in values {
+                expand_rig_setting_value(spec, value);
+            }
+        }
+        serde_json::Value::Object(values) => {
+            for value in values.values_mut() {
+                expand_rig_setting_value(spec, value);
+            }
+        }
+        _ => {}
+    }
+}
 
 pub fn resolve_component_path(rig: &RigSpec, component_id: &str) -> Result<String> {
     resolve_component(rig, component_id).map(|component| component.local_path)

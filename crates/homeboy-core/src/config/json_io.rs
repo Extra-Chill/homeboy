@@ -98,7 +98,7 @@ pub fn read_json_spec_to_string(spec: &str) -> Result<String> {
             ));
         }
 
-        return local_files::local().read(Path::new(path));
+        return local_files::LocalFs::new().read(Path::new(path));
     }
 
     // The remaining form is inline JSON. If the operator passed a bare path to
