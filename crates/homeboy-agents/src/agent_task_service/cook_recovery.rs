@@ -74,6 +74,14 @@ pub enum CookRecoveryStep {
     FeedbackHandoff { command: String },
     /// Nothing `recover` can perform; `reason` names what is required.
     None { reason: String },
+    /// The Cook failed on an input error (unresolvable base, merged or closed
+    /// PR, duplicate Cook) that `recover` would replay unchanged. `reason`
+    /// says why; `operator_step` is the command that changes the input
+    /// (#20075).
+    NotRecoverable {
+        reason: String,
+        operator_step: String,
+    },
 }
 
 /// A rendered next command; `show` marks a read-only status action.
@@ -97,6 +105,10 @@ impl CookRecoveryStep {
                 command(&["recover", run_id, "--publish-partial"]),
             ),
             Self::None { reason } => (reason.clone(), command(&["status", run_id])),
+            Self::NotRecoverable {
+                reason,
+                operator_step,
+            } => (reason.clone(), operator_step.clone()),
             Self::FeedbackHandoff { command } => (
                 "the feedback attempt budget is spent; apply the feedback in a new Cook".to_string(),
                 command.clone(),
@@ -131,7 +143,10 @@ impl CookRecoveryStep {
         CookRecoveryNextAction {
             label,
             command,
-            show: matches!(self, Self::None { .. }),
+            show: matches!(self, Self::None { .. })
+                || matches!(self, Self::NotRecoverable { operator_step, .. }
+                    if operator_step.starts_with("gh pr view ")
+                        || operator_step.starts_with("homeboy agent-task status ")),
         }
     }
 
@@ -148,18 +163,29 @@ impl CookRecoveryStep {
             Self::Adopt { .. } => "adopt",
             Self::Relaunch => "relaunch",
             Self::FeedbackHandoff { .. } => "feedback_handoff",
-            Self::Blocked { .. } | Self::None { .. } => return None,
+            Self::Blocked { .. } | Self::None { .. } | Self::NotRecoverable { .. } => return None,
         })
     }
 
     /// No mutating step: nothing is legal, or the only one is blocked.
     pub fn is_none(&self) -> bool {
-        matches!(self, Self::None { .. } | Self::Blocked { .. })
+        matches!(
+            self,
+            Self::None { .. } | Self::Blocked { .. } | Self::NotRecoverable { .. }
+        )
     }
 
     pub(crate) fn none(reason: impl Into<String>) -> Self {
         Self::None {
             reason: reason.into(),
+        }
+    }
+
+    /// The step for a Cook whose recorded failure is an input error.
+    pub(crate) fn not_recoverable(error: &super::cook_input_error::CookInputError) -> Self {
+        Self::NotRecoverable {
+            reason: error.reason(),
+            operator_step: error.operator_step(),
         }
     }
 
@@ -190,6 +216,7 @@ pub(crate) struct CookRecoveryInputs<'a> {
     pub run_state: Option<agent_task_lifecycle::CookRunState>,
     /// A durable lifecycle record exists for the attempt.
     pub recovery_legal: bool,
+    pub input_error: Option<super::cook_input_error::CookInputError>,
     pub disconnected_runner: bool,
     /// Another controller holds the Cook's kernel driver lock right now.
     pub live_driver: bool,
@@ -331,6 +358,11 @@ format!(
     }
     if inputs.blocking_claim {
         return CookRecoveryStep::Reconcile;
+    }
+    // An input error fails identically on every replay; no feedback, retry
+    // or continuation changes the input (#20075).
+    if let Some(error) = &inputs.input_error {
+        return CookRecoveryStep::not_recoverable(error);
     }
     if inputs.pending_operator_feedback
         && !matches!(
@@ -1215,6 +1247,22 @@ fn finish_without_step(mut report: CookRecoveryReport) -> (CookRecoveryReport, i
         }));
         return (report, 1);
     }
+    if let CookRecoveryStep::NotRecoverable {
+        reason,
+        operator_step,
+    } = &report.step
+    {
+        report.failure = Some(serde_json::json!({
+            "code": "agent_task.recover_not_recoverable",
+            "message": reason,
+            "next_command": operator_step,
+            "details": {
+                "status": report.status,
+                "run_id": report.run_id,
+            },
+        }));
+        return (report, 1);
+    }
     let exit_code = i32::from(
         !CookStatus::from_status(&report.status).is_some_and(|status| status.is_success_exit()),
     );
@@ -1452,6 +1500,18 @@ fn unmaterialized_cook_recovery_plan(
     {
         return None;
     }
+    // Relaunching replays the same admission inputs, so an input error would
+    // fail the relaunch the same way (#20075).
+    if let Some(error) = super::cook_input_error::recorded_cook_input_error(record) {
+        return Some(CookRecoveryPlan {
+            cook_id: record.run_id.clone(),
+            run_id: record.run_id.clone(),
+            status: agent_task_lifecycle::CookRunState::of(record)
+                .status
+                .to_string(),
+            step: CookRecoveryStep::not_recoverable(&error),
+        });
+    }
     if agent_task_lifecycle::unmaterialized_cook_admission_inputs(record).is_none() {
         return Some(CookRecoveryPlan {
             cook_id: record.run_id.clone(),
@@ -1558,8 +1618,7 @@ fn plan_cook_recovery_for_cook(id: &str, live_probes: bool) -> Result<CookRecove
                     .map(|command| CookRecoveryStep::FeedbackHandoff { command })
                     .unwrap_or_else(|| CookRecoveryStep::none(error.message))
             }
-            Err(error) if live_probes => return Err(error),
-            Err(error) => CookRecoveryStep::none(error.message),
+            Err(error) => refused_recovery_step(error, live_probes)?,
         }
     } else if agent_task_lifecycle::cook_continuation_stall(&record).is_some() {
         CookRecoveryStep::Continue { rearm: false }
@@ -1616,8 +1675,7 @@ fn plan_cook_recovery_for_cook(id: &str, live_probes: bool) -> Result<CookRecove
             }) {
         match published_feedback_decision(&store, &recipe, live_probes) {
             Ok(_) => step,
-            Err(error) if live_probes => return Err(error),
-            Err(error) => CookRecoveryStep::none(error.message),
+            Err(error) => refused_recovery_step(error, live_probes)?,
         }
     } else {
         step
@@ -1628,6 +1686,16 @@ fn plan_cook_recovery_for_cook(id: &str, live_probes: bool) -> Result<CookRecove
         status,
         step,
     })
+}
+
+fn refused_recovery_step(error: Error, live_probes: bool) -> Result<CookRecoveryStep> {
+    if let Some(input) = super::cook_input_error::classify(error.code.as_str(), &error.details) {
+        Ok(CookRecoveryStep::not_recoverable(&input))
+    } else if live_probes {
+        Err(error)
+    } else {
+        Ok(CookRecoveryStep::none(error.message))
+    }
 }
 
 fn live_gate_reason(gate: &agent_task_lifecycle::LiveGateOwner, cook_id: &str) -> String {
@@ -1781,12 +1849,15 @@ pub fn owned_pr_rework_admission(task_url: &str) -> Result<()> {
     published_feedback_admission(&cook_id)?;
     let cook = homeboy_core::error::posix_quote_arg(&cook_id);
     let command = format!("homeboy agent-task cook-feedback {cook} --file feedback.md");
-    Err(Error::validation_invalid_argument(
+    let mut error = Error::validation_invalid_argument(
         "task-url",
         format!("This PR belongs to Cook {cook_id}. Save your rework instructions to feedback.md, then continue the owning Cook with `{command}`."),
         Some(task_url.to_string()),
         Some(vec![command]),
-    ))
+    );
+    error.details[super::cook_admission_key::ADMITTED_COOK_DETAIL] =
+        serde_json::json!({ "cook_id": cook_id });
+    Err(error)
 }
 
 /// The legal command that runs a Cook's unconsumed feedback: `recover` while
@@ -2023,14 +2094,23 @@ fn check_published_pr_open(pr: &str) -> Result<()> {
     }
     let state: Value = serde_json::from_slice(&output.stdout)
         .map_err(|error| refuse(format!("Invalid published PR response: {error}")))?;
-    published_feedback_pr_state(&state).map_err(refuse)
+    published_feedback_pr_state(pr, &state)
 }
 
-fn published_feedback_pr_state(state: &Value) -> std::result::Result<(), String> {
-    if state["state"] == "OPEN" {
-        Ok(())
-    } else {
-        Err(format!("Published PR is {}", state["state"]))
+fn published_feedback_pr_state(pr: &str, state: &Value) -> Result<()> {
+    match state["state"].as_str() {
+        Some("OPEN") => Ok(()),
+        observed => Err(
+            super::closed_cook_pull_request(pr, observed.unwrap_or_default()).unwrap_or_else(
+                || {
+                    Error::invalid_argument_for(
+                        "cook_feedback",
+                        format!("Published PR has unrecognized state {}", state["state"]),
+                        pr,
+                    )
+                },
+            ),
+        ),
     }
 }
 
@@ -2040,13 +2120,12 @@ mod published_feedback_tests {
 
     #[test]
     fn only_open_prs_admit_review_revisions() {
-        assert!(published_feedback_pr_state(&serde_json::json!({"state": "OPEN"})).is_ok());
+        let pr = "https://github.com/example/repo/pull/7";
+        assert!(published_feedback_pr_state(pr, &serde_json::json!({"state": "OPEN"})).is_ok());
         for state in ["MERGED", "CLOSED", "UNKNOWN"] {
-            let error =
-                published_feedback_pr_state(&serde_json::json!({"state": state})).unwrap_err();
-            assert!(error.contains(state));
+            assert!(published_feedback_pr_state(pr, &serde_json::json!({"state": state})).is_err());
         }
-        assert!(published_feedback_pr_state(&Value::Null).is_err());
+        assert!(published_feedback_pr_state(pr, &Value::Null).is_err());
     }
 }
 
@@ -2222,6 +2301,7 @@ fn recover_cook_once(
             CookRecoveryStep::Publish => performer.publish(run_id, &publish, false)?,
             CookRecoveryStep::Blocked { .. }
             | CookRecoveryStep::None { .. }
+            | CookRecoveryStep::NotRecoverable { .. }
             | CookRecoveryStep::FeedbackHandoff { .. } => {
                 unreachable!("no-step handled before performing")
             }
@@ -2344,6 +2424,24 @@ fn plan_recovery_step(
         }
     }
     let mut plan = plan_cook_recovery(id)?;
+    if matches!(plan.step, CookRecoveryStep::NotRecoverable { .. }) {
+        return Ok(ControlFlow::Break(finish_without_step(
+            CookRecoveryReport {
+                schema: COOK_RECOVERY_SCHEMA,
+                cook_id: plan.cook_id,
+                run_id: plan.run_id,
+                status: plan.status,
+                step: plan.step,
+                preflight,
+                overrides: None,
+                regate: None,
+                gate_placement: None,
+                admission: None,
+                result: None,
+                failure: None,
+            },
+        )));
+    }
     // A handoff parent cancelled after its child already harvested a candidate
     // fences every finalization boundary of that candidate. Hand custody to the
     // child first, or every step below re-enters the same refusal (#19561).
