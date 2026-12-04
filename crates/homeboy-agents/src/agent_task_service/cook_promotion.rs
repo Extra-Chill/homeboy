@@ -613,7 +613,16 @@ fn cook_gate_supervision(
         on_heartbeat: Arc::new({
             let run_id = run_id.clone();
             let gate_store = gate_store.clone();
+            let throttle =
+                std::sync::Mutex::new(agent_task_lifecycle::PromotionHeartbeatThrottle::default());
             move |status| {
+                let due = throttle
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .due(status.runner_job_id.as_deref(), std::time::Instant::now());
+                if !due {
+                    return Ok(());
+                }
                 agent_task_lifecycle::record_promotion_gate_heartbeat_in_store(
                     &gate_store,
                     &run_id,
@@ -969,7 +978,10 @@ pub(crate) fn promote_or_load_attempt_in_store(
             promotion.status,
             AgentTaskPromotionStatus::VerificationPending
                 | AgentTaskPromotionStatus::Gate(GateVerdict::GateEnvironmentUnavailable)
-        ) {
+        ) || promotion
+            .finalization_blocking_gates()
+            .any(|gate| gate.non_retryable_lab_failure())
+        {
             if promotion.provenance.get("replacement_gate_proof").is_some() {
                 validate_replacement_promotion_in_store(lifecycle_store, &promotion)?;
             }
@@ -1801,7 +1813,7 @@ fn regate_candidate_gates_owned(
     // scope: they reach the gate runner without explicit supervision and rely
     // on the active scope for the declared budgets on a Lab runner (#15856).
     let supervision = replacement_gate_supervision(&gates);
-    let repro = gates.repro.clone();
+    let declared_gates = gates.clone();
     let job_submission: std::rc::Rc<dyn Fn(&str, &str, &Value) -> Result<()>> = {
         let lifecycle_store = lifecycle_store.clone();
         let run_id = run_id.to_string();
@@ -1885,7 +1897,7 @@ fn regate_candidate_gates_owned(
         super::cook_baseline::compare_gate_failures_to_verified_base(
             &observation_store,
             &mut replacement,
-            &repro,
+            &declared_gates,
             &target_path,
             &verified_base.sha,
             gate_timeout,
@@ -5525,7 +5537,7 @@ pub(crate) fn cook_failure_context_with_probe_policy(
                 .flatten();
             cook_recovery_actions_with_prefix(
                 status,
-                record.as_ref().map(agent_task_lifecycle::CookRunState::of),
+                record.as_ref(),
                 &chronological_latest_run_id,
                 lifecycle_store
                     .read_record(&chronological_latest_run_id)
@@ -6320,7 +6332,7 @@ fn cook_recovery_actions(
     let record = agent_task_lifecycle::exact_record(run_id).ok();
     cook_recovery_actions_with_prefix(
         status,
-        record.as_ref().map(agent_task_lifecycle::CookRunState::of),
+        record.as_ref(),
         run_id,
         record
             .as_ref()
@@ -6350,7 +6362,7 @@ fn cook_recovery_actions(
 
 fn cook_recovery_actions_with_prefix(
     status: &str,
-    run_state: Option<agent_task_lifecycle::CookRunState>,
+    record: Option<&agent_task_lifecycle::AgentTaskRunRecord>,
     run_id: &str,
     disconnected_runner: bool,
     live_driver: bool,
@@ -6379,7 +6391,8 @@ fn cook_recovery_actions_with_prefix(
     let step =
         super::cook_recovery::cook_recovery_step(&super::cook_recovery::CookRecoveryInputs {
             status,
-            run_state,
+            run_state: record.map(agent_task_lifecycle::CookRunState::of),
+            input_error: record.and_then(super::cook_input_error::recorded_cook_input_error),
             recovery_legal,
             disconnected_runner,
             live_driver,

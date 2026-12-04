@@ -7,7 +7,7 @@
   "author": "Extra Chill",
   "wp_codebox": {
     "minimum_version": "0.21.0",
-    "ref": "v0.35.3"
+    "ref": "v0.36.0"
   },
   "env_provider": {
     "script": "scripts/env-provider.js"
@@ -461,21 +461,19 @@
       { "id": "runtime-settings" }
     ]
   },
-  "bench": {
-    "extension_script": "scripts/bench/bench-runner.sh"
-  },
-  "trace": {
-    "extension_script": "scripts/trace/trace-runner.sh",
-    "toolchain_provenance": [
-      {
-        "id": "wp-codebox",
-        "label": "WP Codebox",
-        "legacy_field": "wp_codebox",
-        "env_keys": ["HOMEBOY_WP_CODEBOX_BIN", "HOMEBOY_SETTINGS_WP_CODEBOX_BIN"]
-      }
-    ]
-  },
   "workloads": {
+    "bench": {
+      "script": "scripts/workload/bench-workload.sh",
+      "runtime_helpers": [
+        { "id": "runtime-settings" }
+      ],
+      "list_probes": [{ "type": "script" }],
+      "compare": {
+        "metrics": [
+          { "name": "p95_ms", "per_case": true, "direction": "lower_is_better", "regression_threshold": 5.0 }
+        ]
+      }
+    },
     "fuzz": {
       "script": "scripts/workload/fuzz-workload.sh",
       "env": [
@@ -497,6 +495,17 @@
         "findings_key": "fingerprint"
       },
       "safety_class": "read_only"
+    },
+    "trace": {
+      "script": "scripts/workload/trace-workload.sh",
+      "env": [
+        "HOMEBOY_SETTINGS_JSON",
+        "HOMEBOY_SETTINGS_WP_CODEBOX_BIN",
+        "HOMEBOY_WP_CODEBOX_BIN"
+      ],
+      "list_probes": [
+        { "type": "script" }
+      ]
     }
   },
   "ci": {
@@ -525,7 +534,7 @@
           "homeboy review build <component>",
           "homeboy review test <component> --ci-job wp-codebox-phpunit",
           "homeboy config set /bench/local_execution '\"denied\"'",
-          "homeboy bench <component> --ci-profile wp-codebox-validation-bench --runner <runner-id>"
+          "homeboy workload run --kind bench <component> --ci-profile wp-codebox-validation-bench --runner <runner-id>"
         ],
         "artifact_contract": "Use Homeboy run artifacts from the build/test invocation plus the offloaded bench run artifact bundle; do not cite machine-local paths in PR evidence."
       },
@@ -586,7 +595,7 @@
           "HOMEBOY_BENCH_ITERATIONS": "3"
         },
         "provider": "homeboy-lab",
-        "workflow": "homeboy bench --ci-profile wp-codebox-validation-bench --runner <runner-id>",
+        "workflow": "homeboy workload run --kind bench --ci-profile wp-codebox-validation-bench --runner <runner-id>",
         "fidelity": "remote-only",
         "limitations": ["Benchmark validation is remote-only. Set /bench/local_execution to denied and pass a connected Lab/runner id so fallback cannot execute benchmarks on the controller."]
       }

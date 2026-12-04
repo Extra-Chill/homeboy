@@ -25,6 +25,7 @@ pub(super) struct OutputCache {
     entry: PathBuf,
     root: PathBuf,
     outputs: Vec<PathBuf>,
+    optional: Vec<PathBuf>,
 }
 
 impl OutputCache {
@@ -36,9 +37,15 @@ impl OutputCache {
     ) -> Option<Self> {
         let outputs = output_paths(plan)?;
         let key_files = key_file_digests(plan)?;
+        let runtime = match plan.provider_id.as_str() {
+            "npm" | "pnpm" | "yarn" => Some(version("node", &plan.install.cwd, environment)?),
+            "composer" | "wordpress" => Some(version("php", &plan.install.cwd, environment)?),
+            _ => None,
+        };
         let identity = serde_json::to_vec(&(
             CACHE_SCHEMA,
             &plan.provider_id,
+            &plan.adapter_id,
             plan.install.argv(),
             plan.outputs
                 .iter()
@@ -47,11 +54,7 @@ impl OutputCache {
             std::env::consts::OS,
             std::env::consts::ARCH,
             tool_version(plan, environment)?,
-            match plan.provider_id.as_str() {
-                "npm" | "pnpm" | "yarn" => version("node", &plan.install.cwd, environment),
-                "composer" => version("php", &plan.install.cwd, environment),
-                _ => None,
-            },
+            runtime,
             key_files,
         ))
         .ok()?;
@@ -64,6 +67,7 @@ impl OutputCache {
             )),
             root,
             outputs,
+            optional: optional_paths(plan),
         })
     }
 
@@ -109,7 +113,9 @@ impl OutputCache {
         if is_expired(last_used(&self.entry)) {
             let _ = remove_path(&self.entry);
         }
-        if !self.entry.is_dir() || !copy_outputs(&self.entry, install_root, &self.outputs) {
+        if !self.entry.is_dir()
+            || !copy_outputs(&self.entry, install_root, &self.outputs, &self.optional)
+        {
             return false;
         }
         let _ = std::fs::write(self.entry.join(LAST_USED), b"");
@@ -133,7 +139,16 @@ impl OutputCache {
         let _ = remove_path(&staging);
         let saved = std::fs::create_dir_all(&staging).is_ok()
             && self.outputs.iter().all(|output| {
+                if output
+                    .ancestors()
+                    .any(|part| install_root.join(part).is_symlink())
+                {
+                    return false;
+                }
                 let source = install_root.join(output);
+                if self.optional.contains(output) && !source.is_dir() {
+                    return !source.exists() && !source.is_symlink();
+                }
                 let target = staging.join(output);
                 target
                     .parent()
@@ -197,7 +212,11 @@ pub(super) fn key_file_digests(
     plan.cache_key_files
         .iter()
         .map(|path| {
-            let name = path.file_name()?.to_string_lossy().into_owned();
+            let name = path
+                .strip_prefix(&plan.install.cwd)
+                .ok()?
+                .to_string_lossy()
+                .into_owned();
             let digest = homeboy_engine_primitives::content_hash::sha256_file(path).ok()?;
             Some((name, digest))
         })
@@ -205,7 +224,12 @@ pub(super) fn key_file_digests(
 }
 
 /// Do not merge with existing outputs or write through a symlinked parent.
-pub(super) fn copy_outputs(source: &Path, target: &Path, outputs: &[PathBuf]) -> bool {
+pub(super) fn copy_outputs(
+    source: &Path,
+    target: &Path,
+    outputs: &[PathBuf],
+    optional: &[PathBuf],
+) -> bool {
     if outputs.iter().any(|output| {
         target.join(output).symlink_metadata().is_ok()
             || output.ancestors().skip(1).any(|parent| {
@@ -218,6 +242,9 @@ pub(super) fn copy_outputs(source: &Path, target: &Path, outputs: &[PathBuf]) ->
         return false;
     }
     for output in outputs {
+        if optional.contains(output) && !source.join(output).exists() {
+            continue;
+        }
         let destination = target.join(output);
         let copied = destination
             .parent()
@@ -231,6 +258,14 @@ pub(super) fn copy_outputs(source: &Path, target: &Path, outputs: &[PathBuf]) ->
         }
     }
     true
+}
+
+pub(super) fn optional_paths(plan: &DependencyProviderHydrationPlan) -> Vec<PathBuf> {
+    plan.outputs
+        .iter()
+        .filter(|output| output.kind == DependencyInstallOutputKind::OptionalDirectory)
+        .map(|output| PathBuf::from(&output.path))
+        .collect()
 }
 
 fn last_used(path: &Path) -> Option<std::time::SystemTime> {
@@ -250,6 +285,7 @@ fn output_kind(kind: DependencyInstallOutputKind) -> &'static str {
         DependencyInstallOutputKind::Path => "path",
         DependencyInstallOutputKind::File => "file",
         DependencyInstallOutputKind::Directory => "directory",
+        DependencyInstallOutputKind::OptionalDirectory => "optional_directory",
     }
 }
 
@@ -265,7 +301,12 @@ fn tool_version(
         [flag, script, ..] if flag == "-c" => script.split_whitespace().next()?.to_string(),
         _ => install.program.clone(),
     };
-    version(&tool, &install.cwd, environment)
+    let tool = match plan.provider_id.as_str() {
+        "npm" | "pnpm" | "yarn" | "composer" => plan.provider_id.as_str(),
+        "wordpress" => "composer",
+        _ => &tool,
+    };
+    version(tool, &install.cwd, environment)
 }
 
 fn version(tool: &str, cwd: &Path, environment: &[(String, String)]) -> Option<String> {

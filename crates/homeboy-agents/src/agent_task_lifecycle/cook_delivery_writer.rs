@@ -104,8 +104,7 @@ fn delivery_run_state(
         return None;
     }
     let state = next.lifecycle().run_state?;
-    // Only a durable latch can be lifted here, not a read-time classification
-    // that may consult the Cook recipe outside this lifecycle store.
+    // Only a durable latch can be lifted here, not a read-time classification.
     (state != RunExecutionState::Succeeded
         || next.published()
         || (run.state() == RunExecutionState::CandidateRecoverable

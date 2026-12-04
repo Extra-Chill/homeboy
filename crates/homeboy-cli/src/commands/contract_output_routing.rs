@@ -8,7 +8,7 @@
 use crate::cli_surface::Commands;
 use crate::command_contract::CommandSpec;
 use crate::commands::raw_output::RawHandler;
-use crate::commands::{component, review, runner, self_cmd, ssh, trace};
+use crate::commands::{component, review, runner, self_cmd, ssh};
 
 use crate::command_contract::{
     CommandDescriptor, CommandJsonFamily, CommandOutputContractKind, CommandOutputDescriptor,
@@ -65,9 +65,6 @@ impl Commands {
                 Commands::Review(args) if args.command.is_none() => {
                     CommandOutputFileMode::ReviewStableArtifact
                 }
-                Commands::Trace(args) if args.json_summary => {
-                    CommandOutputFileMode::TraceJsonSummaryArtifact
-                }
                 _ => CommandOutputFileMode::GenericEnvelope,
             }
         };
@@ -111,8 +108,6 @@ impl Commands {
                 raw(RawHandler::Review(args))
             }
             Commands::Review(args) => quality_json(Commands::Review(args)),
-            Commands::Trace(args) if trace::is_markdown_mode(&args) => raw(RawHandler::Trace(args)),
-            Commands::Trace(args) => quality_json(Commands::Trace(args)),
             Commands::Runs(args) => {
                 let args = match args.into_artifact_show() {
                     Ok(show) => return raw(RawHandler::RunsArtifactShow(show)),
@@ -133,10 +128,6 @@ impl Commands {
                         ),
                     ),
                 }
-            }
-            Commands::Bench(args) => {
-                let descriptor = args.output_descriptor(output_file_mode);
-                CommandRoute::json(Commands::Bench(args), descriptor)
             }
             Commands::Workload(args) => {
                 let descriptor = args.output_descriptor(output_file_mode);

@@ -1,4 +1,3 @@
-pub mod bench;
 pub mod build;
 pub mod catalog;
 pub mod component_script;
@@ -22,8 +21,6 @@ pub mod trace;
 pub mod workload;
 
 pub(crate) use homeboy_core::extension::resolve::{extension_guidance_hints, stderr_tail};
-
-pub(crate) use invoke::build_settings_json;
 
 #[cfg(test)]
 mod tests;

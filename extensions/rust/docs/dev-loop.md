@@ -40,7 +40,7 @@ Enable sccache through extension settings or the environment:
 ```bash
 HOMEBOY_RUST_SCCACHE=1 homeboy review test my-rust-component
 HOMEBOY_RUST_SCCACHE=1 homeboy review lint my-rust-component
-HOMEBOY_RUST_SCCACHE=1 homeboy bench my-rust-component
+HOMEBOY_RUST_SCCACHE=1 homeboy workload run --kind bench my-rust-component
 ```
 
 Equivalent component setting:
@@ -65,7 +65,7 @@ vary by host:
 
 ```bash
 HOMEBOY_RUST_LINKER=mold homeboy review test my-rust-component
-HOMEBOY_RUST_LINKER=lld homeboy bench my-rust-component
+HOMEBOY_RUST_LINKER=lld homeboy workload run --kind bench my-rust-component
 ```
 
 Equivalent component setting:
@@ -144,14 +144,14 @@ For local iteration, use the narrowest command that proves the change:
 # From the component checkout, check formatting without running the full lint gate.
 cargo fmt --all -- --check
 HOMEBOY_RUST_SCCACHE=1 homeboy review test my-rust-component --skip-lint -- --lib
-HOMEBOY_RUST_SCCACHE=1 HOMEBOY_RUST_LINKER=mold homeboy bench my-rust-component --scenario rust-warm-build --iterations 5
+HOMEBOY_BENCH_ITERATIONS=5 HOMEBOY_RUST_SCCACHE=1 HOMEBOY_RUST_LINKER=mold homeboy workload run --kind bench my-rust-component --workload rust-warm-build
 ```
 
 Use `HOMEBOY_RUST_BENCH_PROFILES=1` to measure the loop itself:
 
 ```bash
 HOMEBOY_RUST_SCCACHE=1 HOMEBOY_RUST_BENCH_PROFILES=1 \
-  homeboy bench my-rust-component --iterations 5
+  homeboy workload run --kind bench my-rust-component --iterations 5
 ```
 
 The profile scenarios are documented in `rust/docs/bench.md` and include clean
@@ -159,7 +159,7 @@ build, warm build, changed-file check, and test build timings.
 
 ## Reporting Contract
 
-`homeboy bench` already supports generic scenario metadata, so the Rust bench
+`homeboy workload run --kind bench` already supports generic scenario metadata, so the Rust bench
 runner records active toolchain state under `metadata.rust_toolchain` and each
 Rust profile scenario records the same data under `scenario.metadata.rust_toolchain`.
 

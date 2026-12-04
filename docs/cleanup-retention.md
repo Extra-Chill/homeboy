@@ -124,12 +124,11 @@ artifact endpoint), and `runs artifact get` reports that path back as the
 location of the operator's file. So this is not scratch; it is the operator's
 copy.
 
-Before #10564 the implementation was an unconditional `fs::remove_dir_all` of
-the whole root. Its only checks were path-containment ones — `--run-id` requires
-`--runner`, each filter must be a single normal path component, the root must be
-a real directory — which prove the deletion stays *inside* the cache and prove
-nothing about whether the bytes are dead. A bare sweep therefore deleted
-artifacts pulled seconds earlier.
+Path-containment checks alone cannot protect this cache. Checks such as
+`--run-id` requiring `--runner`, each filter being a single normal path
+component, and the root being a real directory prove a deletion stays *inside*
+the cache and prove nothing about whether the bytes are dead; on their own they
+would let a bare sweep delete artifacts pulled seconds earlier.
 
 The predicate now requires all of:
 
@@ -167,7 +166,7 @@ name. Making them distinguishable requires the writer to tag its output.
 
 ## Lab Failure Retention
 
-Lab offloads retain failed or cancelled run-scoped workspaces by default (#14680):
+Lab offloads retain failed or cancelled run-scoped workspaces by default:
 a failed cook is the evidence for its own failure, so it survives through the
 bounded `lab.runner_workspace_ttl` (default `P7D`) runner workspace lifecycle
 instead of being deleted the moment the run ends. `--delete-workspace-on-failure`
@@ -215,13 +214,10 @@ and process ownership immediately before removal.
 
 The runtime temp root is what Homeboy exports as `TMPDIR`, `TMP`, and `TEMP` to
 every child process it launches, so it absorbs build intermediates from
-workloads such as `cargo build`. Through #11125 it defaulted to
-`<config root>/runtime/tmp` while the remote-shell protocol in the same module
-resolved `$HOMEBOY_DATA_DIR/runtime/tmp`. The two resolvers disagreeing meant an
-operator who moved storage to a large volume moved everything except the bytes
-that actually grow. It now defaults to `<data root>/runtime/tmp`, matching the
-remote protocol. `HOMEBOY_RUNTIME_TMPDIR` remains the highest-precedence
-override; see [Configuration Reference](reference/configuration.md#storage-locations).
+workloads such as `cargo build`. It defaults to `<data root>/runtime/tmp`,
+matching the remote-shell protocol's `$HOMEBOY_DATA_DIR/runtime/tmp`, so an
+operator who moves storage to a large volume also moves the bytes that grow.
+`HOMEBOY_RUNTIME_TMPDIR` is the highest-precedence override; see [Configuration Reference](reference/configuration.md#storage-locations).
 
 Entries an older binary left under the config root are not orphaned. They are
 tracked by owner metadata and are only ever reclaimed by the runtime-temp sweep,
@@ -251,9 +247,8 @@ is scoped to the one it owns. Homeboy's own test isolation allocates through
 `TMPDIR` at a dedicated volume — the exact move the relocation above encourages
 — the two are different directories, and a `TempDir` that never got to run
 `Drop` because its process was killed leaks into the one `runtime-tmp` does not
-scan. `homeboy cleanup` reported `0` reclaimable runtime-temp bytes on a host
-holding 9.2 GB of exactly that residue (#11073). The report was accurate and
-useless.
+scan, so `runtime-tmp` alone can report zero reclaimable bytes on a host full
+of that residue.
 
 `leaked-test-homes` closes it. It scans `$TMPDIR` first, then `/tmp`,
 `/var/tmp`, and `/dev/shm`, and reports every root it considered — an
@@ -281,10 +276,8 @@ the same shape for the same reason.
 `homeboy cleanup retained-storage` explains where disk went without deleting
 anything. It accumulates read-only plans from the controller-runtime,
 shared-Cargo-target, controller-scratch, and runtime-temp categories, from the
-SQLite observation index, and — since #10316 — from the artifact root itself
-through `persisted-run-artifacts`, `runner-downloads`, and
-`orphaned-artifact-bytes`. Before that the one command whose purpose is "where
-did my disk go" never called `artifacts::root()` at all.
+SQLite observation index, and from the artifact root itself through
+`persisted-run-artifacts`, `runner-downloads`, and `orphaned-artifact-bytes`.
 
 Records carry a `liveness`, and `reclaimable` is reported separately from the
 retained totals. "Cleanup cannot free this" and "cleanup has not freed this yet"
@@ -315,14 +308,12 @@ report states the direction and byte difference rather than hiding it. The
 reconciliation sums all inspected stores, even when `top_level` only displays
 the largest ones.
 
-Since #11126 the **config root** (`~/.config/homeboy`) is probed as a fourth
+The **config root** (`~/.config/homeboy`) is probed as a fourth
 root, exposed as `filesystem.config_root` and eligible for a `config_root`
 entry in `top_level`. It is usually a different volume from the data root and holds
 `rigs/{id}.state/logs/` (unbounded append), `rig-packages/`, `backups/`,
 `agent-runtimes/`, `runner-sessions/`, `runner-lease-evidence/`,
-`runner-job-execution-context/`, and `preview-ingress/routes/`. It was never
-probed before, so during the 2026-07-29 outage this report described a healthy
-system while the volume it omitted was full. Like the artifact and Cargo roots,
+`runner-job-execution-context/`, and `preview-ingress/routes/`. Like the artifact and Cargo roots,
 it is classified `managed/external` and excluded from the data-root
 reconciliation totals, because it is not part of the walk those totals balance
 against. Double-counting is prevented by the same `starts_with` containment test
@@ -331,15 +322,14 @@ share a filesystem occupy disjoint inodes and are not double-counted, but a
 config root nested in the data root (or a data root nested in the config root)
 is listed once.
 
-`runtime/tmp` used to live on the config root and no longer does (#11125), so
-after that change the config root should be small. It is still probed: an
-unprobed volume is an invisible one, and everything else in the list above
-still lives there.
+The config root does not hold `runtime/tmp`, so it should be small. It is
+still probed: an unprobed volume is an invisible one, and everything in the
+list above lives there.
 
 ## Remaining Scope
 
-The following Issue #8648 portions remain independently owned and are not
-implemented by terminal-run retention:
+Terminal-run retention does not cover the following; each remains independently
+owned:
 
 - Crash-orphaned `/tmp/hb-<uid>` invocation-root inventory and age-pruning.
 - Reverse reconciliation for the subsystem-owned artifact-root subtrees listed
@@ -348,7 +338,7 @@ implemented by terminal-run retention:
 - Controller-scratch index compaction for missing or deleted terminal tombstones.
 - Aging removed task-worktree records out of workspace registries.
 - Re-evaluating whether `runner-downloads` can rejoin the bare sweep now that
-  the writer tags its output (#10585). The tag exists and cleanup reads it, but
-  every cache directory predating the tag is untagged and therefore retained, so
+  the writer tags its output. The tag exists and cleanup reads it, but
+  every untagged cache directory and therefore retained, so
   the default-sweep decision needs its own evidence after a backfill window.
 - Detecting collisions between task-worktree and adopted-workspace registry handles.

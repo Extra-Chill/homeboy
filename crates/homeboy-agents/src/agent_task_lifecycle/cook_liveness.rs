@@ -64,6 +64,8 @@ pub struct CookLivePhase {
     pub owner_pid: Option<u32>,
     pub owner_live: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub admission_wait: Option<crate::agent_task_gate::GateAdmissionWait>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub runner_job_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub continuation_retry: Option<u32>,
@@ -103,7 +105,9 @@ pub fn cook_live_phase_at(
     record: &AgentTaskRunRecord,
     now: DateTime<Utc>,
 ) -> Option<CookLivePhase> {
-    let continuation_owner = continuation_owner_pid(record);
+    let claim_owner = continuation_owner_pid(record);
+    let driver = pending_driver_pid(record);
+    let continuation_owner = claim_owner.or(driver);
     let promotion = record
         .metadata
         .get("promotion_progress")
@@ -129,6 +133,7 @@ pub fn cook_live_phase_at(
     };
     let raw_phase = text(source, "phase").unwrap_or_else(|| "continuing".into());
     let phase = match (promotion.is_some(), raw_phase.as_str()) {
+        (false, _) if driver.is_some() => "waiting_for_cook_driver".to_string(),
         (true, "gate") => "gating".to_string(),
         (true, "hydration" | "gate_materialization") => "preparing_gates".to_string(),
         (true, "apply") => "applying".to_string(),
@@ -142,12 +147,17 @@ pub fn cook_live_phase_at(
     let gate_total = position.and_then(|position| position["total"].as_u64());
     let base_replay = position.is_some_and(|position| position["base_replay"] == true);
     let phase_started_at = text(source, "phase_started_at");
-    let continuation_started_at = promotion.and_then(|progress| text(progress, "started_at"));
-    // The freshest progress either record carries.
+    // Claiming advances the record timestamp before promotion can report
+    // progress, including while reconstructing the attempt request.
+    let claim_progress = claim_owner.and(record.updated_at.as_ref());
+    let continuation_started_at = promotion
+        .and_then(|progress| text(progress, "started_at"))
+        .or_else(|| claim_progress.cloned());
     let last_progress_at = [promotion, cook]
         .into_iter()
         .flatten()
         .filter_map(|progress| text(progress, "updated_at"))
+        .chain(claim_progress.filter(|_| promotion.is_none()).cloned())
         .max_by_key(|at| parse(at));
     let last_progress = text(source, "detail");
     let owner = record
@@ -157,13 +167,21 @@ pub fn cook_live_phase_at(
     let owner_live = continuation_owner.is_some()
         || owner.is_some_and(|owner| owner.liveness() == super::run_owner::OwnerLiveness::Live);
     let phase_elapsed_seconds = seconds_since(phase_started_at.as_deref(), now);
-    let summary = live_phase_summary(
+    let admission_wait: Option<crate::agent_task_gate::GateAdmissionWait> = promotion
+        .and_then(|progress| serde_json::from_value(progress["admission_wait"].clone()).ok());
+    let mut summary = live_phase_summary(
         &phase,
         gate.as_deref(),
         gate_ordinal.zip(gate_total),
         base_replay,
         phase_elapsed_seconds,
     );
+    if let Some(wait) = &admission_wait {
+        summary.push_str(&format!(
+            "; waiting for {} (check by {})",
+            wait.waiting_for, wait.next_check_at
+        ));
+    }
     Some(CookLivePhase {
         schema: COOK_LIVE_PHASE_SCHEMA,
         phase,
@@ -181,6 +199,7 @@ pub fn cook_live_phase_at(
         last_progress_at,
         owner_pid,
         owner_live,
+        admission_wait,
         runner_job_id: if let Some(progress) = promotion {
             text(progress, "runner_job_id")
         } else if continuation_owner.is_none() {
@@ -209,13 +228,10 @@ pub fn cook_continuation_stall_at(
     record: &AgentTaskRunRecord,
     now: DateTime<Utc>,
 ) -> Option<CookContinuationStall> {
-    let continuing = continuation_owner_pid(record).is_some()
-        || record.metadata["promotion_progress"]["active"] == true;
-    if !continuing {
-        return None;
-    }
     let live = cook_live_phase_at(record, now)?;
-    if !live.owner_live {
+    if !live.owner_live
+        || (live.continuation_started_at.is_none() && live.phase != "waiting_for_cook_driver")
+    {
         return None;
     }
     let (reason, threshold_seconds) = if live
@@ -265,7 +281,7 @@ pub fn cook_continuation_stall_at(
         message.push_str(&format!(", runner job {job}"));
     }
     message.push_str(&format!(
-        ". Next: `{next_action}` fences the stale owner and resumes from the gated candidate."
+        ". Next: `{next_action}` fences the stale owner and resumes delivery of the retained candidate."
     ));
     Some(CookContinuationStall {
         schema: COOK_CONTINUATION_STALL_SCHEMA,
@@ -275,6 +291,19 @@ pub fn cook_continuation_stall_at(
         next_action,
         live_phase: live,
     })
+}
+
+/// Lockfile contents alone are diagnostic. Only identify a driver that also
+/// matches this attempt's live, identity-checked runner process.
+fn pending_driver_pid(record: &AgentTaskRunRecord) -> Option<u32> {
+    let work = record.cook_continuation_work()?;
+    if !matches!(work.stage, super::CookContinuationStage::Pending { .. }) {
+        return None;
+    }
+    let pid = live_run_owner_pid(record, RunOwnerRole::Runner)?;
+    let store = crate::agent_task_service::CookRecipeStore::from_current_data_root().ok()?;
+    let holder = store.foreign_cook_driver(&work.cook_id).ok()??;
+    (holder.trim().parse::<u32>().ok() == Some(pid)).then_some(pid)
 }
 
 fn continuation_owner_pid(record: &AgentTaskRunRecord) -> Option<u32> {

@@ -2,6 +2,12 @@
 
 All notable changes to Homeboy Action will be documented in this file.
 
+## [2.28.9] - 2026-12-04
+
+### Changed
+- move benchmarks onto the generic workload engine
+- consolidate Homeboy commands under their owners
+
 ## [2.28.8] - 2026-12-03
 
 ### Fixed

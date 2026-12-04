@@ -113,6 +113,32 @@ pub enum RunnerIntent {
     CommandLocal,
 }
 
+/// Resolve an explicit `--runner` pin against the runner hosting this process.
+///
+/// Inside a runner-hosted exec, a pin naming the hosting runner is already
+/// satisfied: it resolves to `None`, which executes in place exactly as the
+/// resident offload rewrite does after stripping `--runner`. A pin naming any
+/// other runner cannot be honored from inside a runner and fails before any
+/// nested admission attempt. Outside a runner-hosted exec the pin is returned
+/// unchanged.
+pub fn resolve_hosted_runner_pin(
+    explicit_runner: Option<String>,
+    hosted_runner: Option<&str>,
+) -> crate::Result<Option<String>> {
+    match (explicit_runner, hosted_runner) {
+        (Some(explicit), Some(hosted)) if explicit == hosted => Ok(None),
+        (Some(explicit), Some(hosted)) => Err(crate::Error::validation_invalid_argument(
+            "runner",
+            format!(
+                "--runner {explicit} names a different runner than the runner hosting this execution ({hosted}); a runner-hosted command can only run in place on {hosted}"
+            ),
+            Some(explicit),
+            Some(vec![format!("--runner {hosted}"), "omit --runner".to_string()]),
+        )),
+        (explicit, _) => Ok(explicit),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RunnerNormalization {

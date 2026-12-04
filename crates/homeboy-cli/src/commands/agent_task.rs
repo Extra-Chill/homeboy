@@ -17,6 +17,7 @@ pub(crate) mod candidate_location;
 pub mod capacity;
 pub mod contract;
 pub mod cook_batch;
+mod cook_batch_manifest;
 pub(crate) mod cook_summary;
 pub(crate) mod default_branch;
 pub mod doctor;
@@ -362,7 +363,7 @@ pub(crate) fn run_with_cook_progress_and_provenance(
             .map(|(value, exit_code)| (with_top_level_cook_run_id(value), exit_code))
         }
         AgentTaskCommand::CookFeedback(args) => feedback::feedback(args),
-        AgentTaskCommand::BatchLand(args) => landing::land(args),
+        AgentTaskCommand::Ship(args) => landing::land(args),
         AgentTaskCommand::RunPlan(run_args) => run::run_plan(run_args),
         AgentTaskCommand::ExecutionStep { intent_id } => {
             let (report, exit_code) =

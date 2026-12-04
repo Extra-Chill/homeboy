@@ -168,10 +168,10 @@ fn bench_gate_links_its_artifact_and_aggregate_summary() {
         "promotion": promotion("gate_failed", json!([{
             "id": "bench",
             "status": "failed",
-            "command": ["sh", "-c", "homeboy bench compare --cook-gate --base base-sha --head WORKTREE --path ."],
+            "command": ["sh", "-c", "homeboy workload compare --kind bench --cook-gate --base base-sha --head WORKTREE --path ."],
             "exit_code": 1,
             "bench_compare": {
-                "schema": homeboy_core::bench_compare::GATE_EVIDENCE_SCHEMA,
+                "schema": homeboy_core::extension::workload::corpus::GATE_EVIDENCE_SCHEMA,
                 "compare_id": "bench-compare-1",
                 "passed": false,
                 "fail_on": "new-blockers",
@@ -308,39 +308,14 @@ fn summary_carries_the_cooks_terminal_notification_outcome() {
     }
 }
 
-/// Persist a Cook recipe declaring `verify` gates and asking for publication.
-fn persist_declaring_recipe(cook_id: &str, verify: &[&str]) {
-    let request = serde_json::from_value(json!({
-        "schema": "homeboy/agent-task-request/v1",
-        "task_id": "task",
-        "executor": { "backend": "test" },
-        "instructions": "test"
-    }))
-    .expect("task request");
-    let plan = crate::agent_task_service::AgentTaskPlan::new("plan", vec![request]);
-    crate::agent_task_service::CookRecipeStore::from_current_data_root()
-        .unwrap()
-        .persist_recipe(&crate::agent_task_service::AgentTaskCookRecipe {
-            schema: "homeboy/agent-task-cook-recipe/v1".to_string(),
-            cook_id: cook_id.to_string(),
-            attempts: vec![crate::agent_task_service::AgentTaskCookRecipeAttempt {
-                attempt: 1,
-                run_id: "run".to_string(),
-                plan,
-                lineage: None,
-            }],
-            promotion_transport: json!({}),
-            gate_policy: json!({ "verify": verify, "private_verify": [] }),
-            retry_budget: json!({ "max_attempts": 1 }),
-            finalization: json!({ "no_finalize": false }),
-            source_refs: Vec::new(),
-            runtime_generation: homeboy_core::build_identity::current().display,
-            sensitive_mappings: Vec::new(),
-            harvest_context: Default::default(),
-            defaulted_gate_runner: false,
-            preacceptance_fallback: None,
-        })
-        .expect("persist recipe");
+/// `record` registered with a Cook that declared one gate and requested
+/// publication.
+fn declaring(mut record: AgentTaskRunRecord) -> AgentTaskRunRecord {
+    record.set_cook_declaration(Some(crate::agent_task_lifecycle::CookDeclaration {
+        gates: 1,
+        publication_requested: true,
+    }));
+    record
 }
 
 /// #20062: a Cook that declared a gate and requested publication, whose
@@ -348,60 +323,57 @@ fn persist_declaring_recipe(cook_id: &str, verify: &[&str]) {
 /// not a success and never reads as "candidate verified".
 #[test]
 fn declared_gate_without_evidence_never_reads_succeeded_or_verified() {
-    homeboy_core::test_support::with_isolated_home(|_| {
-        persist_declaring_recipe("cook-gated", &["cargo test"]);
-        let mut lost_promotion = promotion("applied", json!([]));
-        lost_promotion["provenance"]["resume_contract"] =
-            json!({ "gates": { "verify": [], "private_verify": [] } });
-        let mut no_promotion = record(
-            RunExecutionState::Succeeded,
-            json!({ "cook_id": "cook-gated" }),
-        );
-        no_promotion.candidate = Some(crate::agent_task::AgentTaskCandidate {
-            base_sha: "base".to_string(),
-            candidate_sha: "432244a4bfd3".to_string(),
-            tree_sha: "tree".to_string(),
-        });
-        let mut lost = delivery(json!({ "promotion": lost_promotion }));
-        lost["cook_id"] = json!("cook-gated");
-        for (record, class, names) in [
-            (
-                no_promotion,
-                "agent_task.gate_evidence_missing",
-                "missing gate evidence",
-            ),
-            (
-                record(RunExecutionState::Succeeded, lost),
-                "agent_task.gate_declaration_lost",
-                "gate declaration lost",
-            ),
-        ] {
-            let state = CookRunState::of(&record);
-            assert_eq!(state.phase.as_str(), "candidate_recoverable", "{class}");
-            assert_eq!(state.unsettled_success.map(|u| u.class()), Some(class));
-            let summary = cook_summary(&record);
-            summary.validate().expect("valid summary");
-            assert_eq!(summary.status, "candidate_recoverable", "{class}");
-            assert!(summary.gates.is_empty(), "{class}");
-            let why = summary.why_no_pr.expect("why_no_pr");
-            assert!(!why.contains("verified;"), "{why}");
-            assert!(why.contains(names), "{why}");
-            assert!(why.contains("declared 1 gate"), "{why}");
-        }
-
-        // Every declared gate passed: the candidate is verified, but the
-        // requested publication never happened, so it is still not a success.
-        let mut verified = delivery(json!({
-            "promotion": promotion("applied", json!([{
-                "id": "cargo-test", "status": "succeeded", "command": ["cargo", "test"], "exit_code": 0
-            }])),
-        }));
-        verified["cook_id"] = json!("cook-gated");
-        let summary = cook_summary(&record(RunExecutionState::Succeeded, verified));
-        assert_eq!(summary.status, "candidate_recoverable");
-        assert!(summary
-            .why_no_pr
-            .expect("why_no_pr")
-            .contains("requested publication was never attempted"));
+    let mut lost_promotion = promotion("applied", json!([]));
+    lost_promotion["provenance"]["resume_contract"] =
+        json!({ "gates": { "verify": [], "private_verify": [] } });
+    let mut no_promotion = record(
+        RunExecutionState::Succeeded,
+        json!({ "cook_id": "cook-gated" }),
+    );
+    no_promotion.candidate = Some(crate::agent_task::AgentTaskCandidate {
+        base_sha: "base".to_string(),
+        candidate_sha: "432244a4bfd3".to_string(),
+        tree_sha: "tree".to_string(),
     });
+    let mut lost = delivery(json!({ "promotion": lost_promotion }));
+    lost["cook_id"] = json!("cook-gated");
+    for (record, class, names) in [
+        (
+            declaring(no_promotion),
+            "agent_task.gate_evidence_missing",
+            "missing gate evidence",
+        ),
+        (
+            declaring(record(RunExecutionState::Succeeded, lost)),
+            "agent_task.gate_declaration_lost",
+            "gate declaration lost",
+        ),
+    ] {
+        let state = CookRunState::of(&record);
+        assert_eq!(state.phase.as_str(), "candidate_recoverable", "{class}");
+        assert_eq!(state.unsettled_success.map(|u| u.class()), Some(class));
+        let summary = cook_summary(&record);
+        summary.validate().expect("valid summary");
+        assert_eq!(summary.status, "candidate_recoverable", "{class}");
+        assert!(summary.gates.is_empty(), "{class}");
+        let why = summary.why_no_pr.expect("why_no_pr");
+        assert!(!why.contains("verified;"), "{why}");
+        assert!(why.contains(names), "{why}");
+        assert!(why.contains("declared 1 gate"), "{why}");
+    }
+
+    // Every declared gate passed: the candidate is verified, but the
+    // requested publication never happened, so it is still not a success.
+    let mut verified = delivery(json!({
+        "promotion": promotion("applied", json!([{
+            "id": "cargo-test", "status": "succeeded", "command": ["cargo", "test"], "exit_code": 0
+        }])),
+    }));
+    verified["cook_id"] = json!("cook-gated");
+    let summary = cook_summary(&declaring(record(RunExecutionState::Succeeded, verified)));
+    assert_eq!(summary.status, "candidate_recoverable");
+    assert!(summary
+        .why_no_pr
+        .expect("why_no_pr")
+        .contains("requested publication was never attempted"));
 }

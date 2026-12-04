@@ -83,6 +83,8 @@ mod cook_repro;
 mod cook_self_review;
 pub use cook_repro::{CookReproBaseEvidence, CookReproBaseResult};
 /// One row per in-flight Cook for `agent-task list --active`.
+mod cook_input_error;
+pub use cook_input_error::closed_cook_pull_request;
 mod cook_list;
 /// The one Cook recovery decision and its `agent-task recover` executor.
 mod cook_recovery;

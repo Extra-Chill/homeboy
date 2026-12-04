@@ -16,7 +16,8 @@
 //!   bench-artifact-ref <path> [kind] [label]
 //!   bench-now-ms
 //!   bench-responsiveness-ping <file> <started-ms> [label]
-//!   bench-results [--inventory] [--results-file F] [--component ID] [--iterations N]
+//!   bench-results (measurement producer protocol, not a persisted run)
+//!                 [--inventory] [--results-file F] [--component ID] [--iterations N]
 //!                 [--metadata-json J] [--metric-groups-json J] [--span-definitions-json J]
 //!                 [--artifacts-json J] [--timeline-json J] [--extras-file F] [--] [record...]
 

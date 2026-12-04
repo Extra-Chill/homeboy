@@ -507,8 +507,9 @@ impl std::fmt::Display for CookRunStatus {
 }
 
 /// What a Cook declared before it ran (#20062). Its recipe owns these facts;
-/// [`crate::agent_task_service::cook_declaration`] is the one reader.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// [`crate::agent_task_service::cook_declaration_in_store`] is the one reader,
+/// and an attempt carries the answer from its registration onward.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CookDeclaration {
     /// Deterministic gates the Cook declared for its candidate.
     pub gates: usize,
@@ -612,7 +613,7 @@ fn unsettled_success(record: &AgentTaskRunRecord) -> Option<UnsettledSuccess> {
     ) {
         return None;
     }
-    let declaration = crate::agent_task_service::cook_declaration(record)?;
+    let declaration = record.cook_declaration()?;
     if declaration.gates > 0 && !candidate_gates_passed(delivery.as_ref()) {
         if crate::agent_task_service::recorded_gate_contract_is_empty(&record.metadata) {
             return Some(UnsettledSuccess::GateDeclarationLost {
@@ -669,10 +670,6 @@ pub struct CookRunState {
     /// (#20062).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unsettled_success: Option<UnsettledSuccess>,
-    /// The candidate carries passing gate evidence; only then does a
-    /// `succeeded` run read as verified.
-    #[serde(skip)]
-    pub(crate) gates_passed: bool,
     /// The Cook status label this state reports. A label that reads as in
     /// flight never survives on a terminal record: the record's execution
     /// state outranks a stale label from an earlier exit.
@@ -720,7 +717,13 @@ impl CookRunState {
         .flatten();
         let phase = if terminal && live_continuation {
             CookRunPhase::Continuing
-        } else if unsettled_success.is_some() {
+        } else if unsettled_success.is_some()
+            || (execution_phase == CookRunPhase::Succeeded
+                && record.cook_continuation_work().is_some_and(|work| {
+                    matches!(work.stage, super::CookContinuationStage::Pending { .. })
+                        || work.claim_abandoned()
+                }))
+        {
             CookRunPhase::CandidateRecoverable
         } else {
             execution_phase
@@ -732,9 +735,6 @@ impl CookRunState {
             _ if unsettled_success.is_some() => CookRunStatus::of_phase(phase),
             _ => settled_status(record, phase),
         };
-        let gates_passed = candidate_gates_passed(
-            crate::agent_task_service::CookDelivery::from_run_metadata(&record.metadata).as_ref(),
-        );
         let live_gate = live_gate_owner_at(record, now);
         Self {
             liveness,
@@ -751,7 +751,6 @@ impl CookRunState {
                 || live_gate.is_some(),
             live_gate,
             unsettled_success,
-            gates_passed,
             status,
         }
     }
@@ -847,12 +846,7 @@ impl CookRunState {
                     "mission cancelled; candidate preserved, publication not attempted"
                 }
                 CookRunPhase::CandidateRecoverable => "publication not attempted",
-                CookRunPhase::Succeeded if self.gates_passed => {
-                    "candidate verified; publication not requested"
-                }
-                CookRunPhase::Succeeded => {
-                    "no gate evidence recorded for the candidate; publication not requested"
-                }
+                CookRunPhase::Succeeded => "execution succeeded; no publication recorded",
                 CookRunPhase::PartialFailure | CookRunPhase::Failed => {
                     "run ended before a candidate was published"
                 }
@@ -1050,7 +1044,6 @@ mod tests {
             live_owner,
             live_gate: None,
             unsettled_success: None,
-            gates_passed: true,
             status: CookRunStatus::of_phase(phase),
         }
     }
@@ -1145,30 +1138,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    /// A provider-succeeded attempt whose controller is still alive has not
-    /// been gated, so it must not read as verified (#20030).
-    #[test]
-    fn succeeded_attempt_reads_verified_only_after_its_controller_exits() {
-        assert_eq!(
-            state(P::Succeeded, false, true).no_pull_request_reason(),
-            None
-        );
-        assert_eq!(
-            state(P::Succeeded, false, false)
-                .no_pull_request_reason()
-                .as_deref(),
-            Some("candidate verified; publication not requested")
-        );
-        // Without passing gate evidence a success never reads as verified
-        // (#20062).
-        let mut ungated = state(P::Succeeded, false, false);
-        ungated.gates_passed = false;
-        assert_eq!(
-            ungated.no_pull_request_reason().as_deref(),
-            Some("no gate evidence recorded for the candidate; publication not requested")
-        );
     }
 
     /// The exhaustive transition table. Every (phase, event) pair is listed,

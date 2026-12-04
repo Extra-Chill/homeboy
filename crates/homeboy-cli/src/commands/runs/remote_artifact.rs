@@ -1605,7 +1605,7 @@ mod tests {
                 .start_run(
                     homeboy::core::observation::NewRunRecordBuilder::new("bench")
                         .component_id("homeboy")
-                        .command("homeboy bench")
+                        .command("homeboy workload run --kind bench")
                         .metadata(serde_json::json!({ "test": true }))
                         .build(),
                 )

@@ -2430,6 +2430,7 @@ where
                 record.metadata[key] = value.clone();
             }
         }
+        record.set_cook_declaration(existing.cook_declaration());
         if !replaces_control_plane_submission {
             if let Some(value) = existing.metadata.get("control_plane_submission") {
                 record.metadata["control_plane_submission"] = value.clone();
@@ -6516,10 +6517,16 @@ pub(crate) fn record_cook_attempt_locked_in_store(
             None,
         ));
     }
+    // The attempt carries what its Cook declared, read from the recipe this
+    // lifecycle store owns (#20062).
+    let declaration =
+        crate::agent_task_service::cook_declaration_in_store(lifecycle_store, &cook_id)
+            .or_else(|| record.cook_declaration());
     let annotate = |record: &mut AgentTaskRunRecord| {
         let metadata = record.ensure_metadata_object();
         metadata.insert("cook_id".to_string(), json!(&cook_id));
         metadata.insert("cook_attempt".to_string(), json!(attempt));
+        record.set_cook_declaration(declaration);
         true
     };
     let inherited_job = if record.execution_supervisor().is_none() {
