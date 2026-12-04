@@ -592,6 +592,7 @@ fn public_candidate_adoption_gate_progress_is_durable() {
             visibility: crate::agent_task_gate::AgentTaskGateVisibility::Visible,
             reveal_policy: crate::agent_task_gate::AgentTaskGateRevealPolicy::FullEvidence,
             runner_job_id: None,
+            admission_wait: None,
             elapsed_ms: 42,
             last_progress_ms_ago: Some(7),
             progress: Some(homeboy_engine_primitives::command::CommandProgress {
@@ -666,6 +667,7 @@ fn private_candidate_adoption_gate_progress_is_redacted_before_persistence() {
             visibility: crate::agent_task_gate::AgentTaskGateVisibility::Private,
             reveal_policy: crate::agent_task_gate::AgentTaskGateRevealPolicy::SummaryOnly,
             runner_job_id: None,
+            admission_wait: None,
             elapsed_ms: 42,
             last_progress_ms_ago: Some(7),
             progress: Some(homeboy_engine_primitives::command::CommandProgress {

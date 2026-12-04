@@ -405,7 +405,7 @@ fn compare_operator_gate_failures(
     crate::agent_task_service::compare_gate_failures_to_verified_base(
         store,
         report,
-        &options.gates.repro,
+        &options.gates,
         &root,
         &base_sha,
         options.gates.gate_timeout(),
@@ -2074,16 +2074,16 @@ pub(super) fn retain_committed_changes_artifact(
 fn recorded_base_failure(
     observation_store: &homeboy_core::observation::ObservationStore,
     base_sha: &str,
-    repro: &[String],
+    declared: &crate::agent_task_gate::VerifyGateOptions,
 ) -> crate::agent_task_gate::RecordedBaseFailure {
     let database = observation_store.database_path().to_path_buf();
     let base_sha = base_sha.to_string();
-    let repro = repro.to_vec();
+    let declared = declared.clone();
     Box::new(move |gate| {
         homeboy_core::observation::ObservationStore::open_initialized_at(&database).is_ok_and(
             |store| {
                 crate::agent_task_service::recorded_base_explains_failure(
-                    &store, gate, &base_sha, &repro,
+                    &store, gate, &base_sha, &declared,
                 )
             },
         )
@@ -2126,7 +2126,7 @@ fn run_promotion_gates(
         };
         let result = match comparison_base_sha {
             Some(base_sha) => crate::agent_task_gate::with_recorded_base_failure(
-                recorded_base_failure(observation_store, base_sha, &options.gates.repro),
+                recorded_base_failure(observation_store, base_sha, &options.gates),
                 run_inner,
             ),
             None => run_inner(),
@@ -2607,7 +2607,7 @@ fn run_promotion_gates_inner(
             // A cancelled gate says nothing about the candidate; never replay it
             // on base, and let it block the round as before.
             if gate.termination != crate::agent_task_gate::AgentTaskGateTermination::Cancelled
-                && crate::agent_task_service::awaits_base_comparison(gate, &options.gates.repro)
+                && crate::agent_task_service::awaits_base_comparison(gate, &options.gates)
             {
                 // As with post-round replay, probe the candidate without gate-written
                 // changes. Do not carry writes from the failed gate or its probes
@@ -2625,7 +2625,7 @@ fn run_promotion_gates_inner(
                             observation_store,
                             std::slice::from_mut(gate),
                             index,
-                            &options.gates.repro,
+                            &options.gates,
                             worktree_path,
                             base_sha,
                             options.gates.gate_timeout(),
@@ -3730,6 +3730,13 @@ pub(crate) fn gate_setup_outcome_failure(
     // 'pnpm'"), which reads like a missing Homeboy component rather than a
     // missing tool or failed install (#15338). Say what actually happened.
     error.message = format!("{}: {}", error.message, gate_setup_outcome_summary(outcome));
+    if classification == "lab_gate_setup" {
+        error.retryable = Some(outcome.stopped_by_watchdog());
+        if error.retryable == Some(false) {
+            error.details["cause"]["retry_action"] =
+                serde_json::json!(GATE_SETUP_FIX_CONFIGURATION);
+        }
+    }
     error
 }
 
@@ -5176,6 +5183,7 @@ mod gate_setup_message_tests {
             download_cache: Default::default(),
             download_auth: Default::default(),
             install_attempts: 1,
+            output_cache: None,
             termination,
             status: DependencyHydrationStatus::Failed,
             exit_code,

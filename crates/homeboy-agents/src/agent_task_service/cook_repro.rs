@@ -149,6 +149,9 @@ pub(crate) fn run_repro_on_base(
 /// (unavailable runner, deferred placement, skipped) is an infrastructure
 /// failure that names its cause, never a pass on base.
 fn repro_base_result(command: &str, gate: AgentTaskGateReport) -> Result<CookReproBaseResult> {
+    if let Some(error) = gate.lab_dependency_hydration_error() {
+        return Err(error);
+    }
     let failed_on_base = match gate.status {
         AgentTaskGateStatus::Failed => true,
         AgentTaskGateStatus::Succeeded => false,

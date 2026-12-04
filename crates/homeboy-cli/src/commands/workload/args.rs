@@ -46,7 +46,9 @@ pub(crate) enum WorkloadCommand {
     List(WorkloadListArgs),
     /// Run one workload of a kind, persist it as a run and gate it against the kind's baseline
     Run(WorkloadRunArgs),
-    /// Compare two persisted runs of a kind by its declared metrics and findings
+    /// Run a settings matrix and report the measurements and run id of each cell
+    Matrix(super::matrix::WorkloadMatrixArgs),
+    /// Compare stored runs or evaluate a corpus against two revisions
     Compare(WorkloadCompareArgs),
     /// Replay one case of a persisted run through the kind's declared replay_command
     Replay(WorkloadCaseArgs),
@@ -138,12 +140,15 @@ pub(crate) struct WorkloadCompareArgs {
     pub(crate) kind: String,
 
     /// Baseline run id.
-    #[arg(long = "from-run", value_name = "RUN_ID")]
-    pub(crate) from_run: String,
+    #[arg(long = "from-run", value_name = "RUN_ID", requires = "to_run", conflicts_with_all = ["base", "spec", "cook_gate", "head", "corpus_path", "workload_command", "required_tools", "fail_on", "timeout_seconds", "output_dir", "component", "path"], required_unless_present_any = ["base", "spec"])]
+    pub(crate) from_run: Option<String>,
 
     /// Candidate run id.
-    #[arg(long = "to-run", value_name = "RUN_ID")]
-    pub(crate) to_run: String,
+    #[arg(long = "to-run", value_name = "RUN_ID", requires = "from_run")]
+    pub(crate) to_run: Option<String>,
+
+    #[command(flatten)]
+    pub(crate) corpus: super::corpus::CorpusCompareArgs,
 }
 
 #[derive(Args, Clone)]

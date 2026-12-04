@@ -770,7 +770,7 @@ pub(super) fn cook_pull_request_refs(
     let client = cwd
         .map(homeboy_core::git::GhClient::for_checkout)
         .unwrap_or_else(|| homeboy_core::git::GhClient::for_host("github.com"));
-    use homeboy::agents::agent_task_service::{require_cook_task_pr_open, COOK_TASK_PR_FIELDS};
+    use homeboy::agents::agent_task_service::{closed_cook_pull_request, COOK_TASK_PR_FIELDS};
     let fields = ["pr", "view", url, "--json", COOK_TASK_PR_FIELDS];
     let output = task_url_github_lookup(
         match cwd {
@@ -781,7 +781,9 @@ pub(super) fn cook_pull_request_refs(
         url,
     )?;
     let pr = homeboy::core::git::parse_pr_view(&String::from_utf8_lossy(&output.stdout))?;
-    require_cook_task_pr_open(url, &pr)?;
+    if let Some(error) = closed_cook_pull_request(url, &pr.state, pr.merged_at.as_deref()) {
+        return Err(error);
+    }
     if pr.base_ref_name.trim().is_empty() || pr.head_ref_name.trim().is_empty() {
         return Err(homeboy::core::Error::validation_invalid_argument(
             "task_url",
@@ -831,8 +833,17 @@ pub(super) fn validate_cook_base_before_provisioning(
     {
         return Ok(());
     }
-    let replay_argv = homeboy::core::git::default_branch_name(&path)
-        .map(|corrected| corrected_cook_base_replay_argv(args, &corrected));
+    let pull_request = args
+        .dispatch
+        .task_url
+        .as_deref()
+        .filter(|url| homeboy::agents::agent_task_service::is_github_pull_request_url(url));
+    let replay_argv = if pull_request.is_none() {
+        homeboy::core::git::default_branch_name(&path)
+            .map(|corrected| corrected_cook_base_replay_argv(args, &corrected))
+    } else {
+        None
+    };
     let mut error = homeboy::core::Error::validation_invalid_argument(
         "base",
         format!("resolved Cook base `{base}` is unavailable before worktree provisioning"),
@@ -844,6 +855,9 @@ pub(super) fn validate_cook_base_before_provisioning(
             )]
         }),
     );
+    if let Some(pr) = pull_request {
+        error.details["pull_request"] = serde_json::json!(pr);
+    }
     if let Some(argv) = replay_argv {
         error.details["correction_argv"] = serde_json::json!(argv);
     }

@@ -84,6 +84,8 @@ mod cook_self_review;
 mod cook_task_pr;
 pub use cook_repro::{CookReproBaseEvidence, CookReproBaseResult};
 /// One row per in-flight Cook for `agent-task list --active`.
+mod cook_input_error;
+pub use cook_input_error::closed_cook_pull_request;
 mod cook_list;
 /// The one Cook recovery decision and its `agent-task recover` executor.
 mod cook_recovery;
@@ -155,7 +157,7 @@ pub use cook_recovery::{
     STORE_BUSY_CODE,
 };
 pub(crate) use cook_recovery::{incomplete_review_recovery_command, regate_recovery_command};
-pub use cook_task_pr::{require_cook_task_pr_open, COOK_TASK_PR_FIELDS};
+pub use cook_task_pr::COOK_TASK_PR_FIELDS;
 
 /// Observe the local controller daemon with the one freshness report
 /// `homeboy daemon status` renders (#16181). Queued work is scheduled by that

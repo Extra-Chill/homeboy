@@ -24,7 +24,6 @@ fn test_run_self_check_lint_workflow() {
         lint: vec!["sh lint.sh".to_string()],
         test: Vec::new(),
         build: Vec::new(),
-        bench: Vec::new(),
         bench_compare: Vec::new(),
         trace: Vec::new(),
         deps: Vec::new(),

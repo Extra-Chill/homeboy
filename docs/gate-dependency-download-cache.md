@@ -46,6 +46,28 @@ installs it can safely reuse. When the baseline and candidate plans match and
 the candidate has the declared outputs, hydration copies them before attempting
 an install.
 
+## Installed dependency outputs
+
+Lab workspaces can restore declared dependency outputs on the same runner instead
+of reinstalling. The cache matches the provider and install command, the contents
+of its lockfiles and manifests, the runner's toolchain, and its OS and architecture.
+Restores copy into the workspace; the job does not run against a shared install
+tree. Installs without a complete cache key or output layout run normally.
+`agent-task status` and `diagnose` report recorded Lab setup steps with `cache`
+set to `hit`, `miss`, or `bypassed` where available.
+
+The Node.js adapter uses `yarn install --immutable` for Yarn Berry (a `.yarnrc.yml`
+or a `packageManager` version of Yarn 2 or later), and `--frozen-lockfile` for
+Classic. With the `node-modules` linker, Berry restores its install state and
+any unhoisted member `node_modules` trees alongside the root tree. Member
+manifests participate in the key. The declared root `postinstall` runs again on
+an online restore so build outputs outside the dependency trees are regenerated
+from the current checkout. Plug'n'Play does not use the `node_modules` cache.
+
+The Node.js extension's `install-command` opts into the matching adapter's inputs
+and outputs using `use_adapter_layout`, without replacing its install entrypoint.
+It does not opt in when local workspace overrides may add inputs outside the key.
+
 The separately maintained `homeboy-extensions` repository needs a follow-up:
 add `"download_cache": { "env": "COMPOSER_CACHE_DIR" }` to the composer
 `package_managers` entry, and `"download_cache": { "env": "npm_config_cache" }`

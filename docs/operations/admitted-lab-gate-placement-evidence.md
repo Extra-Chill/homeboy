@@ -29,6 +29,12 @@ remain preserved as historical evidence below and in Homeboy's native records.
   as unavailable (never executed, #16932) at `controller_closure_revalidation`,
   with a custodied diagnostic.
   Fixture shared data is restored before subsequent checks.
+- **Superseded by #20098:** the end-of-run controller re-materialization and
+  its `controller_closure_revalidation` stage are removed. Settlement and
+  adoption verify the runner receipt only against the provenance sealed at
+  submission (recorded with the submitted job as `sealed_provenance`), so a
+  controller extension rewritten while the gate waits no longer fails a gate
+  that ran the sealed package; the shared-mutation check above now settles.
 - Promotion candidate binding distinguishes `admitted-lab-gate-receipt/v1` from
   `lab-gate-disposition/v1`. Admitted receipts must match the canonical checkout
   tree. Recognized `executed=false` dispositions are always `Unavailable`

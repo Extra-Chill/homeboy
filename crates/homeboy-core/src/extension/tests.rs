@@ -27,7 +27,6 @@ fn extension_capability_owns_labels_and_scripts() {
             }
         },
         "build": { "extension_script": "build.sh" },
-        "bench": { "extension_script": "bench.sh" },
         "trace": { "extension_script": "trace.sh" },
         "deps": { "extension_script": "deps.sh" }
     }))
@@ -62,7 +61,6 @@ fn extension_capability_owns_labels_and_scripts() {
         (ExtensionCapability::Lint, "lint", "lint.sh", true),
         (ExtensionCapability::Test, "test", "test.sh", true),
         (ExtensionCapability::Build, "build", "build.sh", false),
-        (ExtensionCapability::Bench, "bench", "bench.sh", true),
         (ExtensionCapability::Trace, "trace", "trace.sh", true),
         (ExtensionCapability::Deps, "deps", "deps.sh", true),
     ] {

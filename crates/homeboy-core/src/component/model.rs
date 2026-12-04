@@ -431,7 +431,6 @@ impl Component {
                 homeboy_extension_contract::ExtensionCapability::Lint => &scripts.lint,
                 homeboy_extension_contract::ExtensionCapability::Test => &scripts.test,
                 homeboy_extension_contract::ExtensionCapability::Build => &scripts.build,
-                homeboy_extension_contract::ExtensionCapability::Bench => &scripts.bench,
                 homeboy_extension_contract::ExtensionCapability::Trace => &scripts.trace,
                 homeboy_extension_contract::ExtensionCapability::Deps => &scripts.deps,
                 // Workload kinds are extension-declared; components have no

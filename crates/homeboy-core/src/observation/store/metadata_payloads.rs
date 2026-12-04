@@ -321,7 +321,9 @@ impl ObservationStore {
         }
         Ok(file)
     }
-    pub(crate) fn serialize_run_metadata(&self, value: &Value) -> Result<String> {
+    /// Serialize a stored JSON document with its large values externalized:
+    /// run metadata and control-plane effect terminal facts.
+    pub(crate) fn serialize_with_payloads(&self, value: &Value) -> Result<String> {
         let mut value = value.clone();
         let root = || self.artifact_root();
         prepare(&mut value, &root)?;
@@ -364,7 +366,7 @@ impl ObservationStore {
             after.clone_from(&id);
             let value = serde_json::from_str(&raw)
                 .map_err(|e| Error::internal_json(e.to_string(), None))?;
-            let serialized = self.serialize_run_metadata(&value)?;
+            let serialized = self.serialize_with_payloads(&value)?;
             let transaction =
                 super::begin_control_plane_write(&self.connection, "compact legacy run metadata")?;
             transaction.execute(
@@ -430,6 +432,20 @@ impl ObservationStore {
             .map_err(sqlite_error("scan metadata payload references"))?;
         for row in rows {
             let raw = row.map_err(sqlite_error("read metadata payload references"))?;
+            let value = serde_json::from_str(&raw)
+                .map_err(|e| Error::internal_json(e.to_string(), None))?;
+            mark(&value, &root, &mut live)?;
+        }
+        drop(statement);
+        let mut statement = self
+            .connection
+            .prepare("SELECT terminal_json FROM control_plane_action_claims WHERE terminal_json IS NOT NULL")
+            .map_err(sqlite_error("mark effect terminal payloads"))?;
+        let rows = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(sqlite_error("scan effect terminal payload references"))?;
+        for row in rows {
+            let raw = row.map_err(sqlite_error("read effect terminal payload references"))?;
             let value = serde_json::from_str(&raw)
                 .map_err(|e| Error::internal_json(e.to_string(), None))?;
             mark(&value, &root, &mut live)?;

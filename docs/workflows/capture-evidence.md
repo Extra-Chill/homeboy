@@ -41,9 +41,9 @@ Use `show` for the run summary, `artifacts` for generated files, and `evidence` 
 Use benchmarks when performance is part of the acceptance criteria:
 
 ```bash
-homeboy bench my-component --baseline
-homeboy bench my-component --ratchet
-homeboy bench my-component --output /tmp/homeboy-results/bench.json
+homeboy workload run --kind bench my-component --baseline
+homeboy workload run --kind bench my-component --ratchet
+homeboy workload run --kind bench my-component --output /tmp/homeboy-results/bench.json
 ```
 
 For comparisons across rigs or histories, keep the run id and inspect it through `homeboy runs` instead of copying stdout.
@@ -93,7 +93,7 @@ For repeatable PR evidence, prefer committing the fixture or declaring the path 
 
 ## Reference
 
-- [bench command](../commands/bench.md)
+- [bench command](../commands/workload.md)
 - [trace command](../commands/trace.md)
 - [workload command](../commands/workload.md)
 - [runs command](../commands/runs.md)

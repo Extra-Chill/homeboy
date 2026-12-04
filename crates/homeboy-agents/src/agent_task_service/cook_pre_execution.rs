@@ -733,6 +733,8 @@ pub(crate) fn pre_execution_failure_report(
         cook_id,
         status: if post_provider {
             homeboy_core::cook_status::CookStatus::Failed
+        } else if error.code == homeboy_core::ErrorCode::DependencyHydrationFailed {
+            homeboy_core::cook_status::CookStatus::DependencyHydrationFailed
         } else {
             homeboy_core::cook_status::CookStatus::PreExecutionFailure
         },

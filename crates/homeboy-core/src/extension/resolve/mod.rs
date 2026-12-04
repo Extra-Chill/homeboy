@@ -1054,8 +1054,8 @@ mod tests {
             write_extension_manifest(home.path(), "nodejs", "deps");
 
             let component = component_with_extensions(&["nodejs"]);
-            let err = resolve_extension_for_capability(&component, ExtensionCapability::Bench)
-                .expect_err("nodejs provides deps, not bench");
+            let err = resolve_extension_for_capability(&component, ExtensionCapability::Trace)
+                .expect_err("nodejs provides deps, not trace");
 
             assert!(
                 err.message.contains("no linked extensions that provide"),
@@ -1106,7 +1106,7 @@ mod tests {
     fn explicit_capability_extension_must_be_linked_and_supported() {
         crate::test_support::with_isolated_home(|home| {
             write_extension_manifest(home.path(), "nodejs", "deps");
-            write_extension_manifest(home.path(), "wordpress", "bench");
+            write_extension_manifest(home.path(), "wordpress", "trace");
 
             let mut component = component_with_extensions(&["nodejs"]);
             component

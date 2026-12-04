@@ -46,7 +46,8 @@ pub(crate) fn render_agent_task_summary(
             AgentTaskSummaryKind::Cook
                 | AgentTaskSummaryKind::Status
                 | AgentTaskSummaryKind::Recover
-        ) && !summary.starts_with("Cook preview")
+        ) && payload["schema"] != homeboy::agents::agent_task_service::COOK_STATUS_BATCH_SCHEMA
+            && !summary.starts_with("Cook preview")
             && !summary.contains("Placement:")
         {
             summary.truncate(summary.trim_end().len());
@@ -1227,8 +1228,43 @@ fn pressure_evidence_lines(lines: &mut Vec<String>, blocker: &Value, details: &V
     }
 }
 
+fn render_batch_status_summary(payload: &Value) -> Option<String> {
+    use std::fmt::Write;
+
+    let rows = payload["rows"].as_array()?;
+    let mut summary =
+        String::from("COOK ID\tSTATE\tPR URL\tGATES (passed/failed/pending)\tELAPSED");
+    for row in rows {
+        let gates = &row["gates"];
+        let gates = if gates.is_null() {
+            "-".to_string()
+        } else {
+            format!(
+                "{}/{}/{}",
+                gates["passed"], gates["failed"], gates["pending"]
+            )
+        };
+        let elapsed = row["elapsed_ms"]
+            .as_u64()
+            .map(|ms| format!("{:.3}s", ms as f64 / 1000.0))
+            .unwrap_or_else(|| "-".to_string());
+        let _ = write!(
+            summary,
+            "\n{}\t{}\t{}\t{gates}\t{elapsed}",
+            row["cook_id"].as_str().unwrap_or("-"),
+            row["state"].as_str().unwrap_or("unknown"),
+            row["pr_url"].as_str().unwrap_or("-"),
+        );
+    }
+    Some(summary)
+}
+
 fn render_status_summary(payload: &Value) -> Option<String> {
-    if string_value(payload, &["schema"])? != "homeboy/control-plane-run/v1" {
+    let schema = string_value(payload, &["schema"])?;
+    if schema == homeboy::agents::agent_task_service::COOK_STATUS_BATCH_SCHEMA {
+        return render_batch_status_summary(payload);
+    }
+    if schema != "homeboy/control-plane-run/v1" {
         return None;
     }
     let run_id = string_value(payload, &["run"])?;
@@ -1492,8 +1528,11 @@ fn recorded_gate_and_hydration_lines(payload: &Value) -> Vec<String> {
         let root = string_value(step, &["package_root"])
             .map(|root| format!(" in {root}"))
             .unwrap_or_default();
+        let cache = string_value(step, &["cache"])
+            .map(|cache| format!(", cache {cache}"))
+            .unwrap_or_default();
         lines.push(format!(
-            "Dependency hydration: {} `{}`{root} (exit {})",
+            "Dependency hydration: {} `{}`{root} (exit {}{cache})",
             string_value(step, &["provider"]).unwrap_or("unknown"),
             string_value(step, &["command"]).unwrap_or_default(),
             step["exit_code"].as_i64().unwrap_or_default(),

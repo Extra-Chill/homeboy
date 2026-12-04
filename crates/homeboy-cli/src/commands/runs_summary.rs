@@ -17,6 +17,8 @@ use serde_json::{json, Value};
 
 use super::summary_json::{string_value, value_at};
 
+mod coverage;
+
 const PRIMARY_ARTIFACT_LIMIT: usize = 8;
 const RECOVERY_COMMAND_LIMIT: usize = 4;
 const RUN_SHOW_OUTPUT_BYTES: usize = 16 * 1024;
@@ -543,12 +545,8 @@ fn render_run_detail(run: &Value) -> String {
     }
     lines.extend(execution_provenance_lines(run));
     lines.extend(resource_lines(run));
+    lines.extend(coverage::coverage_lines(run));
 
-    if kind == "bench" {
-        lines.extend(super::bench_summary::bench_hotspot_lines(run));
-        lines.extend(super::bench_summary::bench_regression_threshold_lines(run));
-    }
-    lines.extend(super::bench_summary::bench_coverage_lines(run));
     lines.extend(key_artifact_lines(run, run_id));
     lines.extend(artifact_lines(run, run_id));
     lines.extend(report_followup_lines(run, run_id, kind));
@@ -750,10 +748,10 @@ fn report_followup_lines(run: &Value, run_id: &str, kind: &str) -> Vec<String> {
 }
 
 fn first_bench_scenario(run: &Value) -> Option<&str> {
-    value_at(run, &["metadata", "scenario_metrics"])
+    value_at(run, &["metadata", "case_ids"])
         .and_then(Value::as_array)
-        .and_then(|scenarios| scenarios.first())
-        .and_then(|scenario| string_value(scenario, &["scenario_id"]))
+        .and_then(|cases| cases.first())
+        .and_then(Value::as_str)
 }
 
 /// Surface every recorded artifact with its best on-disk / network locator
@@ -1172,140 +1170,6 @@ mod tests {
     }
 
     #[test]
-    fn bench_show_summary_surfaces_hotspots_from_metadata() {
-        let payload = json!({
-            "variant": "show",
-            "payload": {
-                "command": "runs.show",
-                "run": {
-                    "id": "bench-run-42",
-                    "kind": "bench",
-                    "status": "pass",
-                    "metadata": {
-                        "scenario_metrics": [
-                            {
-                                "scenario_id": "scenario-a",
-                                "metrics": {
-                                    "work_ms_per_item": 80.0,
-                                    "work_queries_per_item": 11.0
-                                }
-                            },
-                            {
-                                "scenario_id": "scenario-b",
-                                "metrics": {
-                                    "work_ms_per_item": 240.0,
-                                    "work_queries_per_item": 23.0
-                                }
-                            }
-                        ]
-                    },
-                    "artifacts": []
-                }
-            }
-        });
-
-        let summary = render_runs_show_summary(&payload).expect("summary");
-
-        assert!(summary.contains("Hotspots:\n"));
-        assert!(summary.contains("  Slowest timing metrics:\n"));
-        assert!(summary.contains("    scenario-b work_ms_per_item=240\n"));
-        assert!(summary.contains("  Hottest metric families:\n"));
-        assert!(summary.contains("    work total=34 metrics=2\n"));
-        assert!(summary.contains("Artifacts: none recorded\n"));
-    }
-
-    #[test]
-    fn bench_show_summary_marks_failed_hotspots_from_run_metadata() {
-        let payload = json!({
-            "variant": "show",
-            "payload": {
-                "command": "runs.show",
-                "run": {
-                    "id": "bench-run-42",
-                    "kind": "bench",
-                    "status": "pass",
-                    "metadata": {
-                        "scenario_metrics": [
-                            {
-                                "scenario_id": "admin-page-coverage",
-                                "metrics": {
-                                    "duration_ms": 42000.0,
-                                    "success_rate": 0.0,
-                                    "http_error_count": 62.0,
-                                    "status_counts": {
-                                        "500": 47,
-                                        "403": 15
-                                    }
-                                }
-                            }
-                        ]
-                    },
-                    "artifacts": [
-                        {
-                            "id": "fatal-log",
-                            "run_id": "bench-run-42",
-                            "scenario_id": "admin-page-coverage",
-                            "kind": "log",
-                            "type": "file",
-                            "path": "/tmp/fatal.log",
-                            "fatal_signatures": ["PHP Fatal error: sample"]
-                        }
-                    ]
-                }
-            }
-        });
-
-        let summary = render_runs_show_summary(&payload).expect("summary");
-
-        assert!(summary.contains(
-            "admin-page-coverage duration_ms=42000 [failed: success_rate=0 http_errors=62 statuses=403:15,500:47 fatal=PHP Fatal error: sample]\n"
-        ));
-        assert!(summary.contains("  Failure context:\n"));
-        assert!(summary.contains(
-            "    admin-page-coverage: success_rate=0 http_errors=62 statuses=403:15,500:47 fatal=PHP Fatal error: sample\n"
-        ));
-    }
-
-    #[test]
-    fn bench_show_summary_surfaces_coverage_from_metadata() {
-        let payload = json!({
-            "variant": "show",
-            "payload": {
-                "command": "runs.show",
-                "run": {
-                    "id": "bench-run-42",
-                    "kind": "bench",
-                    "status": "pass",
-                    "metadata": {
-                        "coverage_summary": {
-                            "surface_count": 44,
-                            "exercised_count": 30,
-                            "skipped_count": 8,
-                            "failed_count": 1,
-                            "coverage_gaps": [
-                                "api::create",
-                                "api::delete",
-                                "cli::delete"
-                            ]
-                        }
-                    },
-                    "artifacts": []
-                }
-            }
-        });
-
-        let summary = render_runs_show_summary(&payload).expect("summary");
-
-        assert!(summary.contains("Coverage:\n"));
-        assert!(
-            summary.contains("  Surfaces: discovered=44 exercised=30 skipped_unsafe=8 failed=1\n")
-        );
-        assert!(summary.contains("  Coverage gaps: 3\n"));
-        assert!(summary.contains("    api: 2\n"));
-        assert!(summary.contains("    cli: 1\n"));
-    }
-
-    #[test]
     fn fuzz_show_summary_surfaces_generic_coverage_and_case_artifacts() {
         let payload = json!({
             "variant": "show",
@@ -1397,7 +1261,7 @@ mod tests {
                     "status": "pass",
                     "component_id": "homeboy",
                     "metadata": {
-                        "scenario_metrics": [{"scenario_id": "cold", "metrics": {"p95_ms": 42.0}}]
+                        "case_ids": ["cold"], "metrics": {"cold/p95_ms": 42.0}
                     },
                     "artifacts": []
                 }
@@ -1412,41 +1276,6 @@ mod tests {
         assert!(summary.contains(
             "  distribution: homeboy runs distribution --kind bench --component homeboy --scenario cold --field <metadata.path>\n"
         ));
-    }
-
-    #[test]
-    fn bench_show_summary_surfaces_regression_threshold_metadata() {
-        let payload = json!({
-            "variant": "show",
-            "payload": {
-                "command": "runs.show",
-                "run": {
-                    "id": "bench-run-42",
-                    "kind": "bench",
-                    "status": "fail",
-                    "metadata": {
-                        "baseline_thresholds": [
-                            {
-                                "scenario_id": "generic-case",
-                                "metric": "work_units",
-                                "current_value": 60.0,
-                                "baseline_value": 50.0,
-                                "threshold_value": 5.0,
-                                "passed": false
-                            }
-                        ]
-                    },
-                    "artifacts": []
-                }
-            }
-        });
-
-        let summary = render_runs_show_summary(&payload).expect("summary");
-
-        assert!(summary.contains("Regression thresholds:\n"));
-        assert!(
-            summary.contains("  generic-case work_units current=60 baseline=50 threshold=5 FAIL\n")
-        );
     }
 
     #[test]

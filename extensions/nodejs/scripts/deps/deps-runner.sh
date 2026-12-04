@@ -6,6 +6,8 @@ DEPS_RUNNER_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=../lib/node-helpers.sh
 source "${DEPS_RUNNER_DIR}/../lib/node-helpers.sh"
 
+SHARED_LIB_DIR="$(cd "${DEPS_RUNNER_DIR}/../../.." && pwd)/scripts/lib"
+
 PROJECT_PATH="${HOMEBOY_COMPONENT_PATH:-${PROJECT_PATH:-$(pwd)}}"
 ACTION="${1:-status}"
 PACKAGE_FILTER="${2:-}"
@@ -45,7 +47,13 @@ dependency_command() {
             printf '%s\n' "pnpm install --frozen-lockfile"
             ;;
         yarn)
-            printf '%s\n' "yarn install --frozen-lockfile"
+            # shellcheck source=../../../scripts/lib/yarn-install.sh
+            source "$SHARED_LIB_DIR/yarn-install.sh"
+            if homeboy_yarn_is_berry "$HOMEBOY_PROJECT_DEPENDENCY_ROOT"; then
+                printf '%s\n' "yarn install --immutable"
+            else
+                printf '%s\n' "yarn install --frozen-lockfile"
+            fi
             ;;
         npm|*)
             if [ -f "${HOMEBOY_PROJECT_DEPENDENCY_ROOT}/npm-shrinkwrap.json" ] || [ -f "${HOMEBOY_PROJECT_DEPENDENCY_ROOT}/package-lock.json" ]; then
@@ -113,8 +121,11 @@ NODE
     # Hydration (review/test) must use the same post-install hook as deps install.
     HOMEBOY_NODE_DEPS_RUNNER="${DEPS_RUNNER_DIR}/deps-runner.sh" node <<'NODE'
 const command = ['bash', process.env.HOMEBOY_NODE_DEPS_RUNNER, 'install'];
+const settings = JSON.parse(process.env.HOMEBOY_SETTINGS_JSON || '{}');
 process.stdout.write(JSON.stringify({
   command,
+  use_adapter_layout: !settings.local_workspace_dependencies?.length &&
+    !process.env.HOMEBOY_RUNTIME_LOCAL_WORKSPACE_DEPS,
   outputs: [{ kind: 'directory', path: 'node_modules' }],
   reusable: { command: ['bash', process.env.HOMEBOY_NODE_DEPS_RUNNER, 'reusable'] },
 }) + '\n');
@@ -125,7 +136,7 @@ NODE
 # ships scripts/lib next to the installed extensions). An install source that
 # predates it, or overwrote the shared assets, leaves it missing; name the path
 # and the remedy instead of dying on a bare `source` error mid-install.
-SHARED_INSTALL_HELPER="$(cd "${DEPS_RUNNER_DIR}/../../.." && pwd)/scripts/lib/local-workspace-install.sh"
+SHARED_INSTALL_HELPER="$SHARED_LIB_DIR/local-workspace-install.sh"
 
 require_shared_install_helper() {
     [ -f "$SHARED_INSTALL_HELPER" ] && return 0

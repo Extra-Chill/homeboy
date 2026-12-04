@@ -134,7 +134,7 @@ mod tests {
             cpu_percent: 25.0,
             rss_mb: 512,
             command: "homeboy".to_string(),
-            args: "homeboy bench".to_string(),
+            args: "homeboy workload run --kind bench".to_string(),
         }];
         assert_eq!(
             classify_processes(&rows, 4, Some(8 * 1024)),

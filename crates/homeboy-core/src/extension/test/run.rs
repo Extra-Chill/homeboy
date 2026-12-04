@@ -6028,7 +6028,6 @@ printf '{"total":%s,"passed":%s,"failed":%s,"skipped":%s}\n' "$total" "$passed" 
             lint: Vec::new(),
             test: vec!["sh test.sh".to_string()],
             build: Vec::new(),
-            bench: Vec::new(),
             bench_compare: Vec::new(),
             trace: Vec::new(),
             deps: Vec::new(),

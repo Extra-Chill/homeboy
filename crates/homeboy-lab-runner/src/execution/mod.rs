@@ -65,6 +65,26 @@ mod job_flow;
 mod paths;
 mod policy;
 mod process;
+
+// Only controller-owned lifecycle operations call this directly. General
+// runner exec still enforces the diagnostic SSH transport admission rule.
+pub(crate) fn exec_runner_maintenance(
+    runner: &Runner,
+    options: RunnerExecOptions,
+    timeout: Duration,
+) -> Result<(RunnerExecOutput, i32)> {
+    process::exec_diagnostic_ssh(
+        runner,
+        paths::resolve_cwd(runner, options.cwd.as_deref())?,
+        None,
+        options.command,
+        options.env,
+        &options.secret_env_names,
+        options.require_paths,
+        None,
+        Some(timeout),
+    )
+}
 mod recovery;
 pub(crate) mod redaction;
 mod secrets;
@@ -116,7 +136,7 @@ pub(crate) use daemon::{
     daemon_observation_was_lost, observe_daemon_job_until_terminal,
     observe_daemon_job_until_terminal_with, read_daemon_job, reserve_daemon_admission,
     reserve_daemon_admission_with_recovery, result_event_data, DaemonAdmissionReservation,
-    DaemonTerminalObservation,
+    DaemonTerminalObservation, DAEMON_TERMINAL_WAIT_MAX_BACKOFF,
 };
 pub use daemon_api::{canonical_daemon_body, daemon_api_get};
 pub(crate) use failure::{
@@ -296,22 +316,6 @@ impl RunnerExecOptions {
             raw_exec: true,
             ..Self::command(command)
         }
-    }
-
-    pub(crate) fn diagnostic_raw_command(command: Vec<String>) -> Self {
-        Self {
-            allow_diagnostic_ssh: true,
-            ..Self::raw_command(command)
-        }
-    }
-
-    pub(crate) fn diagnostic_raw_shell(script: String) -> Self {
-        Self::diagnostic_raw_command(vec!["bash".to_string(), "-lc".to_string(), script])
-    }
-
-    pub(crate) fn with_diagnostic_ssh_timeout(mut self, timeout: Duration) -> Self {
-        self.diagnostic_ssh_timeout = Some(timeout);
-        self
     }
 
     pub(crate) fn with_cwd(mut self, cwd: impl Into<String>) -> Self {
