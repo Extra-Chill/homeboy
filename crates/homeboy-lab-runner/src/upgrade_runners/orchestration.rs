@@ -113,11 +113,10 @@ fn exec_upgrade_command(
 ) -> Result<(runner::RunnerExecOutput, i32)> {
     let runner = runner::load(runner_id)?;
     if runner.kind == RunnerKind::Ssh {
-        crate::execution::exec_runner_maintenance(
-            &runner,
-            options,
-            crate::homeboy_refresh::SSH_REFRESH_TIMEOUT,
-        )
+        let timeout = options
+            .diagnostic_ssh_timeout
+            .unwrap_or(crate::homeboy_refresh::SSH_REFRESH_TIMEOUT);
+        crate::execution::exec_runner_maintenance(&runner, options, timeout)
     } else {
         runner::exec(runner_id, options)
     }
@@ -440,6 +439,8 @@ pub(crate) fn upgrade_runners(
     let target = runner_upgrade_target(expected_controller_identity);
     let mut updated = Vec::new();
     let mut skipped = Vec::new();
+    let deadline = std::time::Instant::now() + RUNNER_EXTENSION_SYNC_BUDGET;
+    let mut exec = within_deadline(deadline, &mut exec);
 
     for runner in runners {
         let entry = upgrade_runner_with_executor(
