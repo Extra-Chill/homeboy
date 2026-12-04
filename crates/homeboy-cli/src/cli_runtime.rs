@@ -1617,8 +1617,36 @@ impl CliRuntime {
             return std::process::ExitCode::from(2);
         }
 
+        // A resolved-but-route-less transport (evidence.transport is set) was
+        // an explicit caller choice, even though it carries no route; ambient
+        // discovery must not override that choice with an unrelated
+        // installed transport. Only truly empty context falls through here.
+        let cook_notification_commands = Self::cook_notification_commands(&cli.command);
+        if cook_notification_commands.is_some()
+            && notification_route.is_none()
+            && notification_resolution.evidence.transport.is_none()
+        {
+            notification_resolution =
+                match crate::core::notification_route_resolver::resolve_installed_with_evidence() {
+                    Ok(resolution) => resolution,
+                    Err(err) => {
+                        output_runtime::emit_json_result_for_identity(
+                            Err(err),
+                            output_file.as_deref(),
+                            2,
+                            &command_identity,
+                        );
+                        return std::process::ExitCode::from(2);
+                    }
+                };
+            notification_route = notification_resolution.route.clone();
+            if let Some(route) = &notification_route {
+                cli.notification_transport = Some(route.transport.clone());
+                cli.notification_route = Some(route.route.clone());
+            }
+        }
         // Startup creates the handoff parent before routing or supervision.
-        // Bind the explicit route now so a daemon settling that parent can
+        // Bind the resolved route now so a daemon settling that parent can
         // still notify even if no attempt was ever materialized.
         let mut cook_startup_admission =
             match crate::core::notification_route::with_current_resolution(
@@ -1642,50 +1670,17 @@ impl CliRuntime {
                 }
             };
 
-        // A resolved-but-route-less transport (evidence.transport is set) was
-        // an explicit caller choice, even though it carries no route; ambient
-        // discovery must not override that choice with an unrelated
-        // installed transport. Only truly empty context falls through here.
-        if Self::admits_ambient_notification_route(&cli.command)
-            && notification_route.is_none()
-            && notification_resolution.evidence.transport.is_none()
-        {
-            notification_resolution =
-                match crate::core::notification_route_resolver::resolve_installed_with_evidence() {
-                    Ok(resolution) => resolution,
-                    Err(err) => {
-                        output_runtime::emit_json_result_for_identity(
-                            Err(err),
-                            output_file.as_deref(),
-                            2,
-                            &command_identity,
-                        );
-                        return std::process::ExitCode::from(2);
-                    }
-                };
-            notification_route = notification_resolution.route.clone();
-            if let Some(route) = &notification_route {
-                cli.notification_transport = Some(route.transport.clone());
-                cli.notification_route = Some(route.route.clone());
-            }
-        }
-        if cli.detach_after_handoff()
-            && notification_route.is_none()
-            && matches!(
-                &cli.command,
-                Commands::AgentTask(agent_task)
-                    if matches!(
-                        &agent_task.command,
-                        crate::commands::agent_task::AgentTaskCommand::Cook(_)
+        if cli.detach_after_handoff() && notification_route.is_none() {
+            if let Some((command, status_command)) = cook_notification_commands {
+                if let Some(warning) =
+                    crate::commands::agent_task::run::detached_cook_route_less_warning(
+                        &notification_resolution.evidence,
+                        command,
+                        status_command,
                     )
-            )
-        {
-            if let Some(warning) =
-                crate::commands::agent_task::run::detached_cook_route_less_warning(
-                    &notification_resolution.evidence,
-                )
-            {
-                eprintln!("{warning}");
+                {
+                    eprintln!("{warning}");
+                }
             }
         }
 
@@ -1875,13 +1870,22 @@ impl CliRuntime {
         std::process::ExitCode::from(exit_code_to_u8(exit_code))
     }
 
-    /// Commands that create a Cook-owned durable route may ask installed extensions
-    /// to resolve an ambient destination. Previews remain entirely side-effect-free.
-    fn admits_ambient_notification_route(command: &Commands) -> bool {
+    /// Cook and cook-batch resolve caller context before placement, including
+    /// previews. Looking up a route does not admit any durable work.
+    fn cook_notification_commands(command: &Commands) -> Option<(&'static str, &'static str)> {
+        use crate::commands::agent_task::{AgentTaskCommand, AgentTaskFanoutCommand};
         let Commands::AgentTask(agent_task) = command else {
-            return false;
+            return None;
         };
-        agent_task.command.admits_durable_cook_work()
+        match &agent_task.command {
+            AgentTaskCommand::Cook(_) => Some(("cook", "homeboy agent-task status <cook-id>")),
+            AgentTaskCommand::Fanout(fanout)
+                if matches!(&fanout.command, AgentTaskFanoutCommand::CookBatch(_)) =>
+            {
+                Some(("cook-batch", "homeboy runs show <instance>"))
+            }
+            _ => None,
+        }
     }
 
     fn build_augmented_command(&self) -> Command {
@@ -5821,69 +5825,6 @@ mod tests {
         assert_eq!(err.code.as_str(), "validation.invalid_argument");
         assert!(err.message.contains("--output json"));
         assert!(output_runtime::validate_output_file_path("./homeboy-output.json").is_none());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn ambient_notification_discovery_admission_is_shared_by_cook_and_cook_batch() {
-        let cook =
-            Cli::try_parse_from(["homeboy", "agent-task", "cook", "--to-worktree", "fixture"])
-                .expect("parse Cook invocation");
-        let cook_preview = Cli::try_parse_from([
-            "homeboy",
-            "agent-task",
-            "cook",
-            "--to-worktree",
-            "fixture",
-            "--preview",
-        ])
-        .expect("parse Cook preview");
-        let cook_batch = Cli::try_parse_from([
-            "homeboy",
-            "agent-task",
-            "fanout",
-            "cook-batch",
-            "--repo",
-            "fixture",
-            "https://github.com/Extra-Chill/homeboy/issues/14195",
-        ])
-        .expect("parse cook-batch invocation");
-        let cook_batch_preview = Cli::try_parse_from([
-            "homeboy",
-            "agent-task",
-            "fanout",
-            "cook-batch",
-            "--repo",
-            "fixture",
-            "--preview",
-            "https://github.com/Extra-Chill/homeboy/issues/14195",
-        ])
-        .expect("parse cook-batch preview");
-
-        assert!(CliRuntime::admits_ambient_notification_route(&cook.command));
-        assert!(!CliRuntime::admits_ambient_notification_route(
-            &cook_batch.command
-        ));
-        let cook_batch_run = Cli::try_parse_from([
-            "homeboy",
-            "agent-task",
-            "fanout",
-            "cook-batch",
-            "--repo",
-            "fixture",
-            "--run-plan",
-            "https://github.com/Extra-Chill/homeboy/issues/14195",
-        ])
-        .expect("parse admitted batch");
-        assert!(CliRuntime::admits_ambient_notification_route(
-            &cook_batch_run.command
-        ));
-        assert!(!CliRuntime::admits_ambient_notification_route(
-            &cook_preview.command
-        ));
-        assert!(!CliRuntime::admits_ambient_notification_route(
-            &cook_batch_preview.command
-        ));
     }
 
     #[cfg(unix)]
