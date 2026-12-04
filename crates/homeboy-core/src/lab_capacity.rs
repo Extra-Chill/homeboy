@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+pub mod gate_weight;
+
 /// Configured slot capacity, defaulting to one slot per logical CPU.
 /// Load is diagnostic only: jobs already occupy slots, and host overload is
 /// handled separately by the runner's PSI pressure verdict.
@@ -128,16 +130,18 @@ pub fn readiness_admission_reason(
 }
 
 /// Environment a Lab gate job declares its CPU demand in, as a count of
-/// logical CPUs. The controller sets it on every Lab gate submission; direct
-/// runner jobs without it reserve no CPU weight (they hold only a child slot).
+/// logical CPUs. The controller sets it on every Lab gate submission from the
+/// gate's [`gate_weight::GateWeight`]; direct runner jobs without it reserve no
+/// CPU weight (they hold only a child slot). An operator may also set it in
+/// the controller's environment as the default for gates never measured.
 pub const LAB_GATE_CPU_WEIGHT_ENV: &str = "HOMEBOY_LAB_GATE_CPU_WEIGHT";
 
-/// CPUs a Lab gate reserves when nothing declares its demand: a conservative
-/// multi-core test suite, so a 32-CPU runner runs four undeclared gates at once.
+/// CPUs a gate reserves when it was never measured and nothing declares its
+/// demand: a conservative multi-core test suite.
 pub const DEFAULT_GATE_CPU_WEIGHT: usize = 8;
 
-/// The CPU demand a controller declares for the Lab gates it submits: the
-/// operator's [`LAB_GATE_CPU_WEIGHT_ENV`], else [`DEFAULT_GATE_CPU_WEIGHT`].
+/// The weight of a gate with no measurement or declaration: the operator's
+/// [`LAB_GATE_CPU_WEIGHT_ENV`], else [`DEFAULT_GATE_CPU_WEIGHT`].
 pub fn declared_gate_cpu_weight() -> usize {
     parse_gate_cpu_weight(std::env::var(LAB_GATE_CPU_WEIGHT_ENV).ok().as_deref())
         .unwrap_or(DEFAULT_GATE_CPU_WEIGHT)
@@ -234,7 +238,10 @@ pub const GATE_LOAD_REASON: &str = "gate_load";
 pub fn is_weighted_gate_reason(reason: &str) -> bool {
     matches!(
         reason,
-        GATE_QUEUE_REASON | GATE_CPU_WEIGHT_REASON | GATE_LOAD_REASON
+        GATE_QUEUE_REASON
+            | GATE_CPU_WEIGHT_REASON
+            | GATE_LOAD_REASON
+            | gate_weight::GATE_LIGHT_LANE_REASON
     )
 }
 

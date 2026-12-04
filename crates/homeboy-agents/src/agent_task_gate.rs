@@ -3,6 +3,7 @@ pub use admission::{lab_admission_owner, lab_parent_job_id};
 pub mod data_inputs;
 pub mod execution_start;
 pub mod failure_excerpt;
+pub mod gate_weight;
 pub mod phases;
 pub mod placement;
 pub mod telemetry;
@@ -394,6 +395,11 @@ pub struct AgentTaskGateEnvironmentPolicy {
     pub data_inputs: Vec<data_inputs::GateInput>,
     #[serde(default)]
     pub requirements: AgentTaskGateRequirements,
+    /// Declared CPU weight per gate, keyed by the gate command as declared
+    /// (`--verify-weight N=COMMAND`). Overrides the gate's measured demand in
+    /// local and Lab admission (#20171).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cpu_weights: BTreeMap<String, usize>,
 }
 
 impl AgentTaskGateEnvironmentPolicy {
@@ -531,6 +537,7 @@ impl Default for AgentTaskGateEnvironmentPolicy {
             named_extensions: Vec::new(),
             data_inputs: Vec::new(),
             requirements: AgentTaskGateRequirements::default(),
+            cpu_weights: BTreeMap::new(),
         }
     }
 }
@@ -1331,6 +1338,7 @@ impl AgentTaskGateEnvironment {
             shared_cargo_target: self.cargo_target.as_ref().map(|_| true),
             admitted_component_id: None,
             component_cwd: self.component_cwd.clone(),
+            cpu_weights: BTreeMap::new(),
             data_inputs: self.data_inputs.clone(),
             extension_inputs: self
                 .extension_inputs
@@ -1474,6 +1482,11 @@ pub struct AgentTaskGateCapture {
 pub struct GateAdmissionWait {
     pub waiting_for: String,
     pub next_check_at: chrono::DateTime<chrono::Utc>,
+    /// CPUs the waiting gate reserves and where that came from (#20171).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_weight: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weight_source: Option<homeboy_core::lab_capacity::gate_weight::GateWeightSource>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]

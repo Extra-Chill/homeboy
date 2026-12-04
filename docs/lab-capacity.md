@@ -125,20 +125,44 @@ shared with other jobs, not attributed to this job alone.
 ## Weighted gate admission
 
 Without a reserved gate lane, a Lab gate reserves CPU weight on its runner, not
-just one child slot. The controller declares the gate's demand in
-`HOMEBOY_LAB_GATE_CPU_WEIGHT` (logical CPUs; set it in the controller's
-environment to override). Undeclared gates reserve a conservative 8 CPUs, the
-cost of a multi-core test suite, clamped to the runner's CPU count. Direct jobs
-that declare no weight hold only their child slot.
+just one child slot. The controller declares the gate's weight in
+`HOMEBOY_LAB_GATE_CPU_WEIGHT` on each submission, with its source in
+`HOMEBOY_LAB_GATE_WEIGHT_SOURCE` and, for light gates, `HOMEBOY_LAB_GATE_LIGHT=1`.
+The weight comes from one model that local admission also uses:
+
+- **Declared**: `--verify-weight CPUS=COMMAND` on the Cook names the CPUs one
+  gate reserves. It overrides any measurement.
+- **Measured**: each gate run records its CPU time (user + system) over its wall
+  time. The record key is the gate's invocation identity and its component, the
+  same identity the gate baseline uses, without the base. A gate's weight is
+  the p90 of its last 20 runs, rounded up and clamped to `[1, cpus]`.
+- **Default**: a gate never measured reserves `HOMEBOY_LAB_GATE_CPU_WEIGHT` from
+  the controller's environment, or a conservative 8 CPUs (a multi-core test
+  suite) when that is unset.
+
+The runner clamps every weight to its CPU count. Direct jobs that declare no
+weight hold only their child slot.
 
 The daemon holds a new gate while gates already running would reserve more than
 the runner's CPUs with it (`pending_admission_reason: gate_cpu_weight`), or while
 the measured one-minute load exceeds the CPU count (`gate_load`). An idle gate
 lane always admits one gate. Held gates start in arrival order; a gate behind an
 earlier waiting gate reports `gate_queue`. The check runs again inside the child
-reservation transaction, so admitted weight never exceeds the CPU count. The
-daemon `/capacity` response reports `gate_reserve.cpu_weight` with `cpus`,
-`load_average_1m`, and the `reserved` weight.
+reservation transaction, so admitted weight never exceeds the CPU count.
+
+A light gate is one with a measured weight of 1 and a p90 wall time under 60
+seconds, such as a JSON check or a lint of a few files. Light gates ride their
+own lane. They skip the heavy queue, the weight pool, and load holds, and they
+are bounded only by `HOMEBOY_GATE_LIGHT_SLOTS` concurrent light gates (default
+2). A light gate held by that cap reports `gate_light_lane`. Light gates never
+hold heavy gates.
+
+The daemon `/capacity` response reports `gate_reserve.cpu_weight` with `cpus`,
+`load_average_1m`, the `reserved` heavy weight, `light_lane` (`active`, `slots`),
+and each gate's `cpu_weight`, `weight_source`, and `light`. A held job's
+admission report carries the same fields under `gate_weight`. A Cook waiting on
+admission records `cpu_weight` and `weight_source` in its gate's
+`admission_wait`.
 
 ## Readiness lane
 

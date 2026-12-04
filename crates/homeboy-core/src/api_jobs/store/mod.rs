@@ -3411,7 +3411,17 @@ impl JobStore {
         let reserve = crate::lab_capacity::gate_reserve(&crate::lab_capacity::allowed_cpus());
         let gate_host = crate::lab_capacity::GateHost::observe();
         let live_waiters = self.live_admission_waiters();
-        let (thresholds, class, previous, gate, active, weighted_wait, orchestration_slot, host) = {
+        let (
+            thresholds,
+            class,
+            previous,
+            gate,
+            active,
+            weighted_wait,
+            orchestration_slot,
+            host,
+            light,
+        ) = {
             let inner = self.inner.lock().expect("job store mutex poisoned");
             let stored = self.read_stored_job(&inner, job_id, false)?;
             if stored.job.status != JobStatus::Queued {
@@ -3450,6 +3460,7 @@ impl JobStore {
                 admission_host::is_orchestration(&stored)
                     && self.orchestration_slot_free(&inner, job_id),
                 admission_host::AdmissionHost::of(&stored),
+                Self::is_light_gate(&inner, job_id, &gate_host),
             )
         };
         let mut pressure = crate::runner_pressure::sample(&thresholds);
@@ -3489,8 +3500,10 @@ impl JobStore {
                 active,
                 crate::lab_capacity::gate_slots(&reserve),
             );
-        } else if pressure.admission_reason.is_none() {
+        } else if light || pressure.admission_reason.is_none() {
             // Shared-lane gates reserve their CPU demand, not one slot (#19800).
+            // Light gates are bounded by their own lane only, never by load
+            // the heavy gates make (#20171).
             pressure.admission_reason = weighted_wait.map(str::to_string);
         }
         let admitted = pressure.admission_reason.is_none();
@@ -3571,11 +3584,7 @@ impl JobStore {
             "reserved_cpus": reserve,
             "active": active,
             "queued_slots": gates.iter().filter(|stored| stored.local_child.is_none()).count(),
-            "cpu_weight": {
-                "cpus": host.cpus,
-                "load_average_1m": host.load_average_1m,
-                "reserved": Self::reserved_gate_weight(&inner, &host),
-            },
+            "cpu_weight": Self::gate_weight_capacity(&inner, &host),
         })
     }
 
@@ -3680,6 +3689,7 @@ impl JobStore {
             "pressure_summary": recorded("pressure_summary"),
             "load": recorded("load"),
             "budget": recorded("budget"),
+            "gate_weight": Self::gate_weight_evidence(&stored, &crate::lab_capacity::GateHost::observe()),
         }))
     }
 

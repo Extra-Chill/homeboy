@@ -889,6 +889,7 @@ fn replacing_gate_environment_preserves_declared_variables_and_reports_policy() 
     let policy = AgentTaskGateEnvironmentPolicy {
         timeout_source: None,
         lab_runner: None,
+        cpu_weights: BTreeMap::new(),
         mode: AgentTaskGateEnvironmentMode::Replace,
         variables: BTreeMap::from([("DECLARED_INPUT".to_string(), "kept".to_string())]),
         preserve: BTreeMap::new(),
