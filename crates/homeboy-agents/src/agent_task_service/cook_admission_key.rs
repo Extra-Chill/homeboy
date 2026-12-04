@@ -154,7 +154,7 @@ fn check_owner(
         .and_then(|claim| claim["cook_id"].as_str().map(str::to_string));
     if let Some(admitted) = owner
         .filter(|owner| owner != cook_id)
-        .and_then(|owner| in_flight_cook(store, lifecycle, &owner))
+        .and_then(|owner| in_flight_cook(lifecycle, &owner))
     {
         let mut error = Error::validation_invalid_argument(
             "admission_key",
@@ -172,22 +172,12 @@ fn check_owner(
 }
 
 /// The identity and status of `cook_id` while it is in flight. A Cook whose
-/// admission never became durable, that is terminal, or whose mission is
-/// fenced frees the key: one cancel is terminal for the Cook (#19738).
-pub(super) fn in_flight_cook(
-    store: &CookRecipeStore,
-    lifecycle: &AgentTaskLifecycleStore,
-    cook_id: &str,
-) -> Option<Value> {
-    let record = super::cook_observation_in_store(lifecycle, cook_id).ok()?;
-    if crate::agent_task_lifecycle::cook_cancellation_fence(lifecycle, &record).is_some() {
-        return None;
-    }
+/// admission never became durable, that is fenced (one cancel is terminal for
+/// the Cook, #19738), whose run is terminal, or whose owner process is gone
+/// frees the key: [`super::cook_live_run_in_store`] decides (#19810).
+pub(super) fn in_flight_cook(lifecycle: &AgentTaskLifecycleStore, cook_id: &str) -> Option<Value> {
+    let record = super::cook_live_run_in_store(lifecycle, cook_id)?;
     let state = CookRunState::of(&record);
-    let driven = store.cook_driver_held(cook_id).unwrap_or(false);
-    if !driven && !state.phase.is_in_flight() {
-        return None;
-    }
     let status = if state.phase.is_in_flight() {
         state.status
     } else {

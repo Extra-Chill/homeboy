@@ -7342,6 +7342,7 @@ fn recover_takes_over_abandoned_continuation_claims() {
                         agent_task_lifecycle::CookContinuationStage::Claimed {
                             claim_identity: "abandoned".into(),
                             owner_pid: owner,
+                            owner_start_identity: None,
                             cancel_requested: false,
                         };
                     record.set_cook_continuation_for_test(Some(continuation));
@@ -16458,7 +16459,7 @@ fn a_destination_whose_cook_is_still_driving_supersedes_another_cook_before_disp
             prior_cook,
         )
         .unwrap();
-        let prior_run = materialize_prior_cook_attempt(prior_cook, RunExecutionState::Failed);
+        let prior_run = materialize_prior_cook_attempt(prior_cook, RunExecutionState::Running);
         // The registry provisioner is unrelated and terminal. Only the marker
         // identifies the live owner of this existing workspace (#18247).
         let provisioner =
@@ -16483,7 +16484,13 @@ fn a_destination_whose_cook_is_still_driving_supersedes_another_cook_before_disp
         let lifecycle_store = AgentTaskLifecycleStore::from_environment().expect("lifecycle store");
         lifecycle_store
             .mutate_record(prior_cook, |record| {
-                record.set_state_for_test(RunExecutionState::Failed);
+                record.set_state_for_test(RunExecutionState::Running);
+                true
+            })
+            .unwrap();
+        lifecycle_store
+            .mutate_record(&prior_run, |record| {
+                record.set_runner_pid_for_test(std::process::id());
                 true
             })
             .unwrap();
@@ -16544,8 +16551,19 @@ fn a_destination_whose_cook_is_still_driving_supersedes_another_cook_before_disp
         );
         assert_eq!(porcelain(&target), dirty);
 
-        // Once the owner's driver exits, its failed candidate is the #15775
-        // re-cook case again.
+        // A terminal run must never supersede a new Cook, even while its old
+        // driver lock remains held. Use a clean checkout for the fresh Cook.
+        for id in [prior_run.as_str(), prior_cook] {
+            lifecycle_store
+                .mutate_record(id, |record| {
+                    record.set_state_for_test(RunExecutionState::Failed);
+                    true
+                })
+                .unwrap();
+        }
+        let fresh = recook_options("cook-15884-fresh", handle, &target);
+        let result = run_cook(CookContext::new(fresh, Arc::new(UnusedExecutor))).unwrap();
+        assert_ne!(result.value.status.as_str(), "superseded_by_active_cook");
         drop(driver);
         homeboy_core::worktree::record_active_for_run_at_for_test(handle, &target, &prior_run);
         options.workspace.to_worktree = handle.to_string();
