@@ -1287,6 +1287,15 @@ step, a blocked step, or a stale interrupted adoption and then
 performs the requested recovery. If a stopped step has not finished,
 it admits nothing and exits nonzero.
 
+A live owner that has only waited for Lab admission for 15 minutes or
+more does not block `recover`. Eligibility reports the owner pid and
+what it waits on. `recover` sends SIGTERM to the owner, waits up to the
+process-tree grace period, records `admission_wait_takeover`, and then
+performs the recovery. `diagnose` reports a queued run's admission
+queue as root cause `agent_task.admission_wait`, with the queue
+position, capacity or pressure against budget, holders, and an ETA
+when one can be estimated.
+
 `--wait[=DURATION]` follows status/watch progress on stderr for up to
 30m by default; timing out exits nonzero without cancelling
 daemon-owned work.

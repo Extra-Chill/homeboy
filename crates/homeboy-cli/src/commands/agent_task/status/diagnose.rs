@@ -201,6 +201,23 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
             },
         );
     }
+    // A queued run's current blocker is the admission queue it waits in;
+    // it leads older failure history (#20094).
+    if let Some(wait) = agent_task_service::admission_queue_blocker(&record) {
+        ranked_reasons.insert(
+            0,
+            CollectedDiagnostic {
+                task_id: record.run_id.clone(),
+                class: "agent_task.admission_wait".into(),
+                message: wait["message"]
+                    .as_str()
+                    .unwrap_or("waiting for admission")
+                    .to_string(),
+                source: "admission".into(),
+                data: wait,
+            },
+        );
+    }
     // The canonical Cook verdict, read exactly as `agent-task status --exact`
     // reads it (#15885). The raw lifecycle record can still say `succeeded`
     // for a Cook whose candidate was never verified or published; diagnose

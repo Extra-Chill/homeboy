@@ -8469,6 +8469,11 @@ fn cook_dispatch_capacity_waits_without_terminalizing_the_attempt() {
                 record.metadata["lab_admission_wait"]["status"],
                 "pending_resource_admission"
             );
+            // The waiting driver is named so `recover` can take it over (#20094).
+            assert_eq!(
+                record.metadata["lab_admission_wait"]["owner"]["pid"],
+                std::process::id()
+            );
             assert!(record.metadata["pre_execution_failure"].is_null());
             Ok(())
         }

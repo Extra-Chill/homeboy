@@ -5543,7 +5543,14 @@ pub(crate) fn cook_failure_context_with_probe_policy(
                             !wait.live_driver && wait.liveness.is_reconcilable()
                         }) || agent_task_lifecycle::disconnected_runner_recovery_available(&record)
                     }),
-                live_driver && stranded_job.is_none(),
+                // A driver only waiting for admission past the takeover
+                // threshold does not own the Cook (#20094).
+                live_driver
+                    && stranded_job.is_none()
+                    && record
+                        .as_ref()
+                        .and_then(agent_task_lifecycle::admission_waiting_owner)
+                        .is_none(),
                 recovery_legal,
                 blocking_claim.is_some(),
                 pending_operator_feedback,
