@@ -4,6 +4,12 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.529.3] - 2026-12-04
+
+### Fixed
+- re-verify candidates when the publication target moves
+- batch children derive their worktree from --head; a disagreeing --to-worktree names the flag to drop
+
 ## [0.529.2] - 2026-12-04
 
 ### Fixed
