@@ -1403,11 +1403,42 @@ pub fn recovers_as_run(id: &str) -> Result<bool> {
     let Ok(record) = store.read_record(id) else {
         return Ok(false);
     };
+    if owning_cook_mission(&record)?.is_some() {
+        return Ok(false);
+    }
     let terminal_admission = record.state().is_terminal()
         && agent_task_lifecycle::is_unmaterialized_cook_admission(&record);
     Ok(!terminal_admission
         && !capacity_stopped_cook(&record)
         && cook_recovery_delegation(id).is_none())
+}
+
+/// The ID `recover <id>` plans from. A Cook attempt its recipe does not
+/// declare (a relaunched attempt whose owner died before it was recorded)
+/// recovers through its owning mission, the same as `recover <cook-id>`;
+/// every other ID is its own target (#20081).
+pub fn resolve_recovery_target(id: &str) -> Result<String> {
+    if super::recipe_exists(id)? || super::load_recipe_for_attempt(id)?.is_some() {
+        return Ok(id.to_string());
+    }
+    let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
+    let Ok(record) = store.read_record(id) else {
+        return Ok(id.to_string());
+    };
+    Ok(owning_cook_mission(&record)?.unwrap_or_else(|| id.to_string()))
+}
+
+/// The durable Cook mission `record` was minted for, when its recipe exists.
+fn owning_cook_mission(
+    record: &agent_task_lifecycle::AgentTaskRunRecord,
+) -> Result<Option<String>> {
+    let Some(cook_id) = record.metadata["cook_id"]
+        .as_str()
+        .filter(|cook_id| *cook_id != record.run_id)
+    else {
+        return Ok(None);
+    };
+    Ok(super::recipe_exists(cook_id)?.then(|| cook_id.to_string()))
 }
 
 pub fn plan_cook_recovery(id: &str) -> Result<CookRecoveryPlan> {

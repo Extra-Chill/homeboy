@@ -548,6 +548,7 @@ pub(crate) fn exit_code_for_error(code: ErrorCode) -> i32 {
         | ErrorCode::RunnerLabUnavailable
         | ErrorCode::RunnerVersionSkew
         | ErrorCode::DaemonStaleCapability
+        | ErrorCode::DaemonUnavailable
         | ErrorCode::RunnerMachineAlreadyRegistered
         | ErrorCode::RuntimePromotionContended
         | ErrorCode::RuntimePromotionWaitTimeout

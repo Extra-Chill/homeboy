@@ -8039,6 +8039,17 @@ fn daemon_admission_fence_timeout_error(wait: Duration) -> Error {
 }
 
 fn daemon_admission_fence_timeout_error_at(path: &Path, wait: Duration) -> Error {
+    let status = read_status().ok();
+    // Fence contention behind a daemon that is gone is not an argument error:
+    // the caller cannot reach a daemon at all. Name the recorded stop and the
+    // repair instead of the lock (#20081).
+    if let Some(termination) = status
+        .as_ref()
+        .filter(|status| !status.running)
+        .and_then(|status| status.termination_evidence.as_ref())
+    {
+        return daemon_unavailable_error(termination, path, wait);
+    }
     let mut error = Error::validation_invalid_argument(
         "daemon_admission_fence",
         "timed out waiting for daemon admission; no daemon recovery or lease cleanup was performed",
@@ -8059,7 +8070,7 @@ fn daemon_admission_fence_timeout_error_at(path: &Path, wait: Duration) -> Error
     });
     // A held admission fence is not itself proof of deferred replacement.
     // Require a resident daemon with protected work before classifying it so.
-    if let Ok(status) = read_status() {
+    if let Some(status) = status {
         if status.running && !status.fresh && status.freshness.active_jobs > 0 {
             error.details["restart_required"] = serde_json::json!(true);
             error.details["protected_job_count"] = serde_json::json!(status.freshness.active_jobs);
@@ -8068,6 +8079,46 @@ fn daemon_admission_fence_timeout_error_at(path: &Path, wait: Duration) -> Error
     }
     error
 }
+
+fn daemon_unavailable_error(
+    termination: &DaemonTerminationEvidence,
+    path: &Path,
+    wait: Duration,
+) -> Error {
+    let classification = match termination.classification {
+        DaemonTerminationClassification::CleanStop if termination.stop_requested => {
+            "clean stop (stop requested)"
+        }
+        DaemonTerminationClassification::CleanStop => "clean stop",
+        DaemonTerminationClassification::UnexpectedExit => "unexpected exit",
+    };
+    let pid = termination
+        .pid
+        .map(|pid| format!(", pid {pid}"))
+        .unwrap_or_default();
+    let message = format!(
+        "the local daemon is not running: it stopped at {} ({classification}{pid}, {} active jobs; {}); start it with `{DAEMON_REPAIR_COMMAND}`",
+        termination.observed_at, termination.active_jobs, termination.os_evidence
+    );
+    Error::new(
+        crate::error::ErrorCode::DaemonUnavailable,
+        message,
+        serde_json::json!({
+            "classification": "daemon_unavailable",
+            "termination": termination,
+            "recovery_command": DAEMON_REPAIR_COMMAND,
+            "lock_path": path,
+            "wait_ms": wait.as_millis(),
+            "lifecycle_mutation": "not_started",
+        }),
+    )
+    .with_retryable(true)
+    .with_hint(format!(
+        "Run `{DAEMON_REPAIR_COMMAND}` to start the daemon, then retry."
+    ))
+}
+
+const DAEMON_REPAIR_COMMAND: &str = "homeboy daemon ensure-running";
 
 /// One ownership rule for automatic replacement and manual drain. Only a
 /// controller continuation linked to an active run of this lease may enter.

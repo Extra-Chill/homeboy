@@ -2728,6 +2728,48 @@ fn destructive_recovery_bounds_admission_contention_before_mutating() {
         .expect("idle recovery acquires the released admission fence");
 }
 
+/// A Cook that cannot reach a stopped daemon names the recorded stop and the
+/// repair, not the admission fence its dead-lease cleanup waited on (#20081).
+#[test]
+fn cook_client_reports_stopped_daemon_as_unavailable_with_repair_command() {
+    let _home = HomeGuard::new();
+    let mut state = daemon_state_for_test(u32::MAX, "127.0.0.1:49152");
+    state.lease_id = "stopped-lease".to_string();
+    let _owner = write_daemon_state_for_test(&state);
+    write_termination_evidence(&DaemonTerminationEvidence {
+        classification: DaemonTerminationClassification::CleanStop,
+        observed_at: "2026-12-04T00:48:29Z".to_string(),
+        lease_id: Some(state.lease_id.clone()),
+        pid: Some(u32::MAX),
+        binary_identity: None,
+        active_jobs: 81,
+        resource_evidence: "not collected".to_string(),
+        os_evidence: "SIGTERM".to_string(),
+        stop_requested: true,
+    })
+    .expect("record termination");
+    // Sibling Cooks still hold their admission guards for the dead daemon.
+    let sibling =
+        super::acquire_daemon_admission_lock().expect("sibling Cook holds shared admission");
+
+    let error = match LocalControllerJobClient::connect_current_build() {
+        Ok(_) => panic!("a stopped daemon behind held admission cannot be reached"),
+        Err(error) => error,
+    };
+    drop(sibling);
+
+    assert_eq!(error.code.as_str(), "daemon.unavailable", "{error:?}");
+    assert_eq!(error.details["classification"], "daemon_unavailable");
+    assert_eq!(
+        error.details["recovery_command"],
+        "homeboy daemon ensure-running"
+    );
+    assert_eq!(error.details["termination"]["classification"], "clean_stop");
+    assert_eq!(error.details["termination"]["active_jobs"], 81);
+    assert!(error.message.contains("2026-12-04T00:48:29Z"));
+    assert!(error.message.contains("homeboy daemon ensure-running"));
+}
+
 #[cfg(unix)]
 #[test]
 fn parallel_build_recovery_cannot_replace_daemon_between_cook_preflight_and_admission() {

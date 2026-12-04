@@ -144,6 +144,9 @@ pub enum ErrorCode {
     /// The serving local daemon runs a different build than the submitter and
     /// cannot read a request shape the submitter's build produces.
     DaemonStaleCapability,
+    /// No local daemon is running to serve the request; the details carry the
+    /// recorded termination state and the repair command.
+    DaemonUnavailable,
     RunnerMachineAlreadyRegistered,
     RuntimePromotionContended,
     RuntimePromotionWaitTimeout,
@@ -247,6 +250,7 @@ impl ErrorCode {
             ErrorCode::RunnerLabUnavailable => "runner.lab_unavailable",
             ErrorCode::RunnerVersionSkew => "runner.version_skew",
             ErrorCode::DaemonStaleCapability => "daemon.stale_capability",
+            ErrorCode::DaemonUnavailable => "daemon.unavailable",
             ErrorCode::RunnerMachineAlreadyRegistered => "runner.machine_already_registered",
             ErrorCode::RuntimePromotionContended => "runtime_promotion.contended",
             ErrorCode::RuntimePromotionWaitTimeout => "runtime_promotion.wait_timeout",
@@ -327,6 +331,7 @@ impl ErrorCode {
             "runner.lab_unavailable" => Self::RunnerLabUnavailable,
             "runner.version_skew" => Self::RunnerVersionSkew,
             "daemon.stale_capability" => Self::DaemonStaleCapability,
+            "daemon.unavailable" => Self::DaemonUnavailable,
             "runner.machine_already_registered" => Self::RunnerMachineAlreadyRegistered,
             "runtime_promotion.contended" => Self::RuntimePromotionContended,
             "runtime_promotion.wait_timeout" => Self::RuntimePromotionWaitTimeout,

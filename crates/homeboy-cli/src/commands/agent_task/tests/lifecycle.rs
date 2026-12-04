@@ -8830,3 +8830,64 @@ fn succeeded_attempt_without_declared_gate_evidence_names_it_in_status_and_diagn
             .contains("missing gate evidence"));
     });
 }
+
+/// A relaunched attempt whose owner died before its recipe recorded it is a
+/// Cook attempt, not a plain run: `recover <attempt-id>` performs its
+/// mission's next step instead of re-running the attempt's plan (#20081).
+#[test]
+#[cfg(unix)]
+fn recover_stale_undeclared_attempt_performs_its_missions_next_step() {
+    use homeboy::agents::agent_task_service as service;
+    with_temp_home(|| {
+        let cook_id = "cook-stale-relaunch";
+        let declared = "cook-stale-relaunch-attempt-1";
+        let stale = "cook-stale-relaunch-attempt-2-abcd1234";
+        persist_recipe_only_cook(cook_id, declared);
+        agent_task_lifecycle::submit_plan(&test_plan(), Some(stale)).expect("relaunched attempt");
+        agent_task_lifecycle::mark_running(stale).expect("running");
+        let mut owner = Command::new("true").spawn().expect("owner process");
+        let dead_pid = owner.id();
+        owner.wait().expect("reap owner");
+        agent_task_lifecycle::rewrite_record_for_test(stale, |record| {
+            record.metadata["cook_id"] = json!(cook_id);
+            record.set_runner_pid_for_test(dead_pid);
+        })
+        .expect("stale attempt fixture");
+
+        let submitted = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&submitted);
+        let (report, exit_code) = service::with_scheduling_daemon_start(
+            || Ok(()),
+            || {
+                service::with_recovery_step_submit_for_test(
+                    move |intent| {
+                        captured.lock().unwrap().push(intent.run_id.clone());
+                        Ok("recovery-step-job".to_string())
+                    },
+                    || {
+                        super::super::recover::recover(RecoverArgs {
+                            id: stale.to_string(),
+                            idempotency_key: Some("recover-stale-attempt".to_string()),
+                            ..Default::default()
+                        })
+                    },
+                )
+            },
+        )
+        .expect("recover answers");
+
+        assert_eq!(exit_code, 0, "{report:#}");
+        assert_eq!(report["cook_id"], cook_id, "{report:#}");
+        assert_eq!(report["run_id"], declared, "{report:#}");
+        assert_eq!(report["step"]["kind"], "continue", "{report:#}");
+        assert!(report["admission"].is_object(), "{report:#}");
+        assert_eq!(*submitted.lock().unwrap(), vec![declared.to_string()]);
+        assert_eq!(
+            agent_task_lifecycle::exact_record(stale)
+                .expect("stale attempt record")
+                .provider_executions_consumed(),
+            0,
+            "the attempt's plan must not run as a plain durable run"
+        );
+    });
+}
