@@ -5,12 +5,22 @@ use super::*;
 /// separators are arguments, while pipelines, lists and newlines start another
 /// simple command. Path-style commands (`./scripts/check.sh`) are left to the
 /// gate itself: the candidate may create them. Heredoc bodies are stdin data
-/// for their command, never commands of this shell (#18515).
+/// for their command, never commands of this shell (#18515). Names the
+/// program defines as shell functions are not PATH lookups (#19833).
 pub(super) fn executables(program: &str) -> Vec<String> {
+    let mut functions = Vec::new();
+    for_each_command_argv(program, |argv| {
+        if argv[0] == "function" {
+            if let Some(name) = argv.get(1) {
+                functions.push(name.clone());
+            }
+        }
+    });
     let mut commands = Vec::new();
     for_each_command_argv(program, |argv| {
         let command = &argv[0];
         if !builtin(command)
+            && !functions.contains(command)
             && !command.contains(['$', '`', '*', '?', '/', '('])
             && !commands.contains(command)
         {
@@ -21,6 +31,8 @@ pub(super) fn executables(program: &str) -> Vec<String> {
 }
 
 /// Inspect literal simple-command tokens without executing the shell program.
+/// A `name()` function definition is reported in its equivalent
+/// `function name` form.
 pub(super) fn for_each_command_argv(program: &str, mut visit: impl FnMut(&[String])) {
     let (program, _) = crate::shell_heredoc::split_heredocs(program);
     let mut word = String::new();
@@ -75,6 +87,31 @@ pub(super) fn for_each_command_argv(program: &str, mut visit: impl FnMut(&[Strin
             consume_parenthesized(&mut chars, &mut arithmetic);
             words.push(arithmetic);
             continue;
+        }
+        // `name()` and `function name()` define a function: normalise to the
+        // `function name` form and keep reading its body in the same command.
+        if ch == '(' && quote.is_none() {
+            let mut name_words = words.clone();
+            if !word.is_empty() {
+                name_words.push(word.clone());
+            }
+            let definition = match name_words.as_slice() {
+                [name] => Some(name.clone()),
+                [keyword, name] if keyword == "function" => Some(name.clone()),
+                _ => None,
+            };
+            let mut ahead = chars.clone();
+            while ahead
+                .next_if(|next| *next == ' ' || *next == '\t')
+                .is_some()
+            {}
+            if let (Some(name), Some(')')) = (definition, ahead.peek()) {
+                ahead.next();
+                chars = ahead;
+                word.clear();
+                words = vec!["function".to_string(), name];
+                continue;
+            }
         }
         // `2>&1`, `>&2` and `<&0` duplicate a descriptor, and `&>`/`&>>`
         // redirect both streams: those `&`s are redirect syntax, not lists.
@@ -292,6 +329,14 @@ mod tests {
             ("echo $(( (1+2) * 3 )) && composer -V", vec!["composer"]),
             ("(cd src && make)", vec!["make"]),
             ("php <<'PHP'\n<?php\nrequire $f;\nPHP\nnode x", vec!["php", "node"]),
+            // #19833: functions the gate defines are not PATH lookups.
+            (
+                "dead(){ if git grep -n -E \"$1\" -- plugins; then exit 1; fi; }\ndead \"SomeSymbol\"",
+                vec![],
+            ),
+            ("check () { :; }; check && php -v", vec!["php"]),
+            ("function check { :; }\ncheck; node x", vec!["node"]),
+            ("function check() { :; }\ncheck", vec![]),
         ] {
             assert_eq!(executables(program), expected, "{program}");
         }
