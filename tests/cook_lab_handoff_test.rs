@@ -1465,8 +1465,15 @@ fn duplicate_cook_admission_key_reuses_pending_cook() {
         output
     };
     let first = submit();
-    let pending: serde_json::Value = serde_json::from_slice(&first.stdout).expect("admission JSON");
+    // stdout opens with the submission receipt (#20069), then the admission result.
+    let first_stdout = std::str::from_utf8(&first.stdout).expect("Cook stdout");
+    let mut first_lines = first_stdout.lines();
+    let receipt: serde_json::Value =
+        serde_json::from_str(first_lines.next().expect("receipt line")).expect("receipt JSON");
+    let pending: serde_json::Value =
+        serde_json::from_str(&first_lines.collect::<Vec<_>>().join("\n")).expect("admission JSON");
     let cook_id = pending["cook_id"].as_str().expect("pending Cook id");
+    assert_eq!(receipt["task_id"], cook_id);
     assert_eq!(pending["status"], "pending_resource_admission");
 
     let duplicate = submit();

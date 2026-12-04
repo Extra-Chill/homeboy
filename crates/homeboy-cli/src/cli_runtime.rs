@@ -1496,16 +1496,19 @@ impl CliRuntime {
             return std::process::ExitCode::from(2);
         }
 
-        if let Err(error) = crate::commands::route::allocate_cli_cook_id(&mut cli, &mut normalized)
-        {
-            output_runtime::emit_json_result_for_identity(
-                Err(error),
-                output_file.as_deref(),
-                2,
-                &command_identity,
-            );
-            return std::process::ExitCode::from(2);
-        }
+        let pending_cook_receipt =
+            match crate::commands::route::allocate_cli_cook_id(&mut cli, &mut normalized) {
+                Ok(receipt) => receipt,
+                Err(error) => {
+                    output_runtime::emit_json_result_for_identity(
+                        Err(error),
+                        output_file.as_deref(),
+                        2,
+                        &command_identity,
+                    );
+                    return std::process::ExitCode::from(2);
+                }
+            };
         let early_detach = matches!(&cli.command, Commands::AgentTask(agent_task)
             if matches!(&agent_task.command, commands::agent_task::AgentTaskCommand::Cook(cook) if cook.detach));
         if !early_detach {
@@ -1693,6 +1696,20 @@ impl CliRuntime {
                         }
                     }
                 }
+            }
+        }
+
+        // The duplicate precheck has passed: announce this submission's ID
+        // before any handoff or runner admission can block.
+        if let Some(cook_id) = pending_cook_receipt.as_deref() {
+            if let Err(error) = crate::commands::route::emit_cli_cook_receipt(cook_id) {
+                output_runtime::emit_json_result_for_identity(
+                    Err(error),
+                    output_file.as_deref(),
+                    2,
+                    &command_identity,
+                );
+                return std::process::ExitCode::from(2);
             }
         }
 

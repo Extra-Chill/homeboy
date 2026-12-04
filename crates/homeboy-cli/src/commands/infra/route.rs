@@ -28,20 +28,22 @@ use crate::core::io::output_file::write_output_file;
 
 /// Pin the public Cook ID before any admission probes. Daemon and runner
 /// children already have an owner and must not announce a second receipt.
+/// Returns the receipt ID to announce once duplicate submission checks pass,
+/// so a refused duplicate's first stdout line names the existing Cook.
 pub(crate) fn allocate_cli_cook_id(
     cli: &mut Cli,
     argv: &mut Vec<String>,
-) -> homeboy::core::Result<()> {
+) -> homeboy::core::Result<Option<String>> {
     let has_owner = runs_on_runner(cli) || local_detach::is_cook_step_child(cli);
     let waits = !cli.detach_after_handoff();
     let Commands::AgentTask(crate::commands::agent_task::AgentTaskArgs {
         command: crate::commands::agent_task::AgentTaskCommand::Cook(cook),
     }) = &mut cli.command
     else {
-        return Ok(());
+        return Ok(None);
     };
     if cook.preview {
-        return Ok(());
+        return Ok(None);
     }
     // Validate the global observation flag regardless of where it was passed.
     if cook.detach && waits {
@@ -61,7 +63,7 @@ pub(crate) fn allocate_cli_cook_id(
                 None,
             ));
         }
-        return Ok(());
+        return Ok(None);
     }
     if cook.dispatch.run_id.is_none() {
         let id = new_cook_id();
@@ -78,13 +80,12 @@ pub(crate) fn allocate_cli_cook_id(
             None,
         ));
     }
-    if !cook.detach {
-        local_detach::emit_cook_receipt(
-            &homeboy::core::paths::sanitize_path_segment(cook_id),
-            None,
-        )?;
-    }
-    Ok(())
+    Ok((!cook.detach).then(|| homeboy::core::paths::sanitize_path_segment(cook_id)))
+}
+
+/// Announce a submitted Cook's ID before admission.
+pub(crate) fn emit_cli_cook_receipt(cook_id: &str) -> homeboy::core::Result<()> {
+    local_detach::emit_cook_receipt(cook_id, None)
 }
 
 pub(crate) fn new_cook_id() -> String {
@@ -1108,11 +1109,6 @@ fn admit_unmaterialized_cook(
         &mut replay_args,
         &resolved,
     );
-    if let Some(head) = slice_head {
-        // The replay runs on the slice head this submission was admitted for.
-        let owned = crate::command_capability::homeboy_owned_args(&replay_args).len();
-        replay_args.splice(owned..owned, ["--head".to_string(), head]);
-    }
     let cook_id = resolved.dispatch.run_id.clone().unwrap_or_else(new_cook_id);
     let readiness_state = cook_runner_readiness_label(preflight.lab_readiness.as_ref());
     let (state, reason) = unmaterialized_admission_state(preflight.lab_readiness.as_ref());
