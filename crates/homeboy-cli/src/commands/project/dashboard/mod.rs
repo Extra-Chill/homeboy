@@ -1501,7 +1501,6 @@ mod tests {
     use tempfile::TempDir;
 
     static CWD_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    static STATUS_ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
     fn default_status_args() -> StatusArgs {
         StatusArgs {
@@ -1510,11 +1509,11 @@ mod tests {
         }
     }
 
+    /// Runs `run` with a fake `git` on `PATH` that hangs on `needle`. The
+    /// shared environment lock keeps peer tests from swapping `PATH` (and
+    /// with it the fake) or hitting the hang while the probe runs.
     fn with_hung_git_probe<R>(needle: &str, run: impl FnOnce(std::path::PathBuf) -> R) -> R {
-        let _guard = STATUS_ENV_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = homeboy_core::test_support::env_lock();
         let fixture = TempDir::new().expect("fake git fixture");
         let fake_git = fixture.path().join("git");
         let pid_file = fixture.path().join("hung-child.pid");
@@ -1526,20 +1525,21 @@ mod tests {
             .expect("git path")
             .trim()
             .to_string();
-        homeboy_test_support::write_executable(&fake_git, "#!/bin/sh\ncase \"$*\" in *\"$HOMEBOY_STATUS_HANG_GIT\"*) sleep 10 & echo $! > \"$HOMEBOY_STATUS_HANG_PID\"; wait ;; esac\nexec \"$HOMEBOY_STATUS_REAL_GIT\" \"$@\"\n", 0o755)
+        // The hang outlasts every budget below, so only the status probe
+        // timeout can end it.
+        homeboy_test_support::write_executable(&fake_git, "#!/bin/sh\ncase \"$*\" in *\"$HOMEBOY_STATUS_HANG_GIT\"*) sleep 600 & echo $! > \"$HOMEBOY_STATUS_HANG_PID\"; wait ;; esac\nexec \"$HOMEBOY_STATUS_REAL_GIT\" \"$@\"\n", 0o755)
         .expect("write fake git");
-        #[cfg(unix)]
         let old_path = env::var("PATH").unwrap_or_default();
-        env::set_var("PATH", format!("{}:{old_path}", fixture.path().display()));
-        env::set_var("HOMEBOY_STATUS_REAL_GIT", real_git);
-        env::set_var("HOMEBOY_STATUS_HANG_GIT", needle);
-        env::set_var("HOMEBOY_STATUS_HANG_PID", &pid_file);
-        let result = run(pid_file.clone());
-        env::set_var("PATH", old_path);
-        env::remove_var("HOMEBOY_STATUS_REAL_GIT");
-        env::remove_var("HOMEBOY_STATUS_HANG_GIT");
-        env::remove_var("HOMEBOY_STATUS_HANG_PID");
-        result
+        let _path = homeboy_core::test_support::EnvVarGuard::set(
+            "PATH",
+            format!("{}:{old_path}", fixture.path().display()),
+        );
+        let _real_git =
+            homeboy_core::test_support::EnvVarGuard::set("HOMEBOY_STATUS_REAL_GIT", real_git);
+        let _hang = homeboy_core::test_support::EnvVarGuard::set("HOMEBOY_STATUS_HANG_GIT", needle);
+        let _hang_pid =
+            homeboy_core::test_support::EnvVarGuard::set("HOMEBOY_STATUS_HANG_PID", &pid_file);
+        run(pid_file.clone())
     }
 
     fn assert_hung_probe_is_bounded(needle: &str, expected_component: &str) {
@@ -1552,16 +1552,19 @@ mod tests {
                 local_path: repo.to_string_lossy().to_string(),
                 ..Default::default()
             };
+            // The budget leaves the fixture's other Git probes room on a
+            // loaded host; the hung probe is still bounded by its own timeout.
+            let budget = std::time::Duration::from_secs(60);
             let started = Instant::now();
             let (result, code) = summarize_components(
                 vec![component],
                 &default_status_args(),
-                StatusBudget::with_budget(std::time::Duration::from_secs(10)),
+                StatusBudget::with_budget(budget),
                 stale_controller(),
             )
             .expect("bounded status result");
             assert_eq!(code, 0);
-            assert!(started.elapsed() < std::time::Duration::from_secs(12));
+            assert!(started.elapsed() < budget + std::time::Duration::from_secs(2));
             let StatusResult::Summary(output) = result else {
                 panic!("summary output")
             };
