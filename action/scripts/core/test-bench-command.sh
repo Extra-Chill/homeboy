@@ -20,6 +20,7 @@ mkdir -p "${TMP_DIR}/bin" "${TMP_DIR}/workspace"
 cat > "${TMP_DIR}/bin/homeboy" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
+printf '%s\n' "$*" >> "${HOMEBOY_FAKE_ARGS_LOG}"
 output=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -37,7 +38,7 @@ if [ -z "${output}" ]; then
   exit 2
 fi
 mkdir -p "$(dirname "${output}")"
-  printf '%s\n' '{"schema":"homeboy/command-result/v3","command":"bench","success":true,"status":"succeeded","exit_code":0,"data":{"scenarios":[{"scenario":"noop","metrics":{"elapsed_ms":{"p50":1,"p95":2}}}]}}' > "${output}"
+printf '%s\n' '{"schema":"homeboy/command-result/v3","command":"bench","success":true,"status":"succeeded","exit_code":0,"data":{"scenarios":[{"scenario":"noop","metrics":{"elapsed_ms":{"p50":1,"p95":2}}}]}}' > "${output}"
 SH
 chmod +x "${TMP_DIR}/bin/homeboy"
 
@@ -52,12 +53,22 @@ export RESOLVED_COMMANDS="bench"
 export COMPONENT_NAME="homeboy-action"
 export BENCH_RIG="main,pr"
 export BENCH_SCENARIO="noop"
-export BENCH_RUNS="1"
 export BENCH_ITERATIONS="2"
+export HOMEBOY_FAKE_ARGS_LOG="${TMP_DIR}/homeboy-args.log"
 
 (cd "${TMP_DIR}/workspace" && bash "${ROOT_DIR}/scripts/core/run-homeboy-commands.sh")
 
 assert_file "${TMP_DIR}/runner-temp/homeboy-ci-results/bench.json" "stable bench artifact"
+
+# Each bench input reaches the workload command as its workload flag.
+bench_invocation="$(grep 'workload run --kind bench' "${HOMEBOY_FAKE_ARGS_LOG}" || true)"
+for forwarded in "--rig main,pr" "--workload noop" "--setting iterations=2"; do
+  if [[ " ${bench_invocation} " != *" ${forwarded} "* ]]; then
+    printf 'FAIL: bench input not forwarded as %s: %s\n' "${forwarded}" "${bench_invocation}"
+    exit 1
+  fi
+  printf 'PASS: forwarded %s\n' "${forwarded}"
+done
 
 # The comment summary now reads the same durable results path as every other
 # consumer instead of a duplicate copy in HOMEBOY_OUTPUT_DIR, so assert the

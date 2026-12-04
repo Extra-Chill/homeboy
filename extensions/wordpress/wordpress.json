@@ -579,8 +579,7 @@
         "check_names": ["WP Codebox bench", "WordPress bench"],
         "command": "bench",
         "env": {
-          "CI": "1",
-          "HOMEBOY_BENCH_ITERATIONS": "3"
+          "CI": "1"
         },
         "provider": "github-actions",
         "workflow": "homeboy.yml",
@@ -591,8 +590,7 @@
         "check_names": ["WP Codebox bench", "WordPress bench", "Homeboy Lab bench offload"],
         "command": "bench",
         "env": {
-          "CI": "1",
-          "HOMEBOY_BENCH_ITERATIONS": "3"
+          "CI": "1"
         },
         "provider": "homeboy-lab",
         "workflow": "homeboy workload run --kind bench --ci-profile wp-codebox-validation-bench --runner <runner-id>",

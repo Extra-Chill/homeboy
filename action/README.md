@@ -539,7 +539,7 @@ After the tag push, downstream build jobs can produce artifacts and then call Ho
 
 ### Benchmarks
 
-Run `homeboy bench` in CI and preserve the raw structured output for downstream review agents:
+Run `homeboy workload run --kind bench` in CI and preserve the raw structured output for downstream review agents:
 
 ```yaml
 - uses: Extra-Chill/homeboy-action@v2
@@ -549,11 +549,10 @@ Run `homeboy bench` in CI and preserve the raw structured output for downstream 
     commands: bench
     rig: main,pr
     scenario: cli-startup
-    runs: 3
     iterations: 10
 ```
 
-Bench runs write the exact `homeboy bench --output` payload to `$RUNNER_TEMP/homeboy-ci-results/bench.json` (outside the checkout; Homeboy adds only `homeboy.json` to a repository), upload it as a `homeboy-ci-results-<component>-<commands>-<job>-<os>-<runtime>` artifact, and render a compact PR-summary section when PR comments are enabled.
+Bench runs write the exact `homeboy workload run --kind bench --output` payload to `$RUNNER_TEMP/homeboy-ci-results/bench.json` (outside the checkout; Homeboy adds only `homeboy.json` to a repository), upload it as a `homeboy-ci-results-<component>-<commands>-<job>-<os>-<runtime>` artifact, and render a compact PR-summary section when PR comments are enabled.
 
 Homeboy Action also runs `homeboy runs export --since 24h --output homeboy-observations` after command execution and uploads the result as a separate `homeboy-observations-<component>-<commands>-<job>-<os>-<runtime>` artifact. This export is best-effort: if the current Homeboy version does not support observation export or no observations exist, the CI result is unchanged.
 
@@ -611,11 +610,9 @@ Use these outputs to gate downstream jobs:
 | `ssh-known-hosts` | No | | Extra `known_hosts` entries for the servers those commands reach. |
 | `ssh-require-known-hosts` | No | `false` | Require pinned `ssh-known-hosts` and strict host verification; used by the reusable publisher credential handoff. |
 | `config-dir` | No | | Repo-relative Homeboy config root (`projects/`, `servers/`, `components/`), exported as `HOMEBOY_CONFIG_ROOT` so operations commands can resolve checked-in targets. See [Deploy from CI](#deploy-from-ci). |
-| `rig` | No | | Bench rig pair/list passed to `homeboy bench --rig` |
-| `scenario` | No | | Bench scenario ID passed to `homeboy bench --scenario` |
-| `runs` | No | | Bench run count passed to `homeboy bench --runs` |
-| `iterations` | No | | Bench iteration count passed to `homeboy bench --iterations` |
-| `regression-threshold` | No | | Bench regression threshold passed to `homeboy bench --regression-threshold` |
+| `rig` | No | | Bench rig pair/list passed to `homeboy workload run --kind bench --rig` |
+| `scenario` | No | | Bench workload ID passed to `homeboy workload run --kind bench --workload` |
+| `iterations` | No | | Bench iteration count passed to `homeboy workload run --kind bench --setting iterations=N` |
 | `differential-gating` | No | `false` | On PRs, compare `review test` counts against the base SHA and fail only when the PR is worse. Opt-in; `review lint` still gates on exit code. |
 | `baseline-commands` | No | `auto` | Commands to rerun at the PR base when `differential-gating` is true. `auto` reruns requested `review lint`/`review test` commands; use a comma-separated subset such as `review test` or `none` to skip baseline reruns. |
 | `retry-introduced-test-failures` | No | `true` | Before blaming the PR for a candidate-only test failure, retry it in isolation on the candidate to rule out flakiness. Requires `differential-gating`. Currently supported for the `cargo-nextest` and `cargo test` runners only. |

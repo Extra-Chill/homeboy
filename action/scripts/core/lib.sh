@@ -527,6 +527,9 @@ build_run_command() {
     if [ -n "${BENCH_SCENARIO:-}" ]; then
       full_cmd="${full_cmd} --workload ${BENCH_SCENARIO}"
     fi
+    if [ -n "${BENCH_ITERATIONS:-}" ]; then
+      full_cmd="${full_cmd} --setting iterations=${BENCH_ITERATIONS}"
+    fi
     full_cmd="${full_cmd}$(settings_json_flags)"
   fi
 

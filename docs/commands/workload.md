@@ -204,6 +204,22 @@ to record measurements, and `workload inspect --kind bench` to inspect a run.
 shared baseline engine. The bundled manifests gate p95 latency per case at a
 five percent regression threshold. A `compare.metrics` entry with `per_case`
 matches `<case-id>/<name>` without aggregating unrelated cases together.
+The manifest threshold is the only regression threshold; there is no
+per-invocation override.
+
+Bench controls are workload settings, read by the shared bench adapter
+(`extensions/scripts/lib/bench-workload.sh`):
+
+| Setting | Effect |
+|---------|--------|
+| `iterations` | Measured iterations per case (`--setting iterations=5`). Defaults to the producer's own count. |
+| `warmup` | Discarded warmup iterations per case, where the producer supports warmups. |
+| `shared_state` | Directory workloads may use to persist state across runs. |
+| `progress` | `true` streams per-case progress lines to stderr. |
+
+Script arguments after `--` reach workloads as their `args`. Repeated runs
+and parallel instances are not bench controls: run the command again and
+compare the recorded runs with `--baseline` or `workload compare`.
 
 ## Traces
 

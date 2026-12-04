@@ -72,8 +72,8 @@ that are sensitive to disk and dependency cache noise.
 Examples:
 
 ```bash
-HOMEBOY_BENCH_ITERATIONS=5 HOMEBOY_RUST_BENCH_PROFILES=1 homeboy workload run --kind bench my-rust-component
-HOMEBOY_BENCH_ITERATIONS=10 HOMEBOY_RUST_BENCH_PROFILES=1 homeboy workload run --kind bench my-rust-component --workload rust-warm-build
+HOMEBOY_RUST_BENCH_PROFILES=1 homeboy workload run --kind bench my-rust-component --setting iterations=5
+HOMEBOY_RUST_BENCH_PROFILES=1 homeboy workload run --kind bench my-rust-component --workload rust-warm-build --setting iterations=10
 HOMEBOY_RUST_BENCH_CRITERION=1 homeboy workload run --kind bench my-rust-component --workload criterion-my-bench
 ```
 
