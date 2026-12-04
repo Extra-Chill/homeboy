@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.529.8] - 2026-12-04
+
+### Fixed
+- give Lab orchestration steps a light admission lane and name the pressured host
+
 ## [0.529.7] - 2026-12-04
 
 ### Changed
