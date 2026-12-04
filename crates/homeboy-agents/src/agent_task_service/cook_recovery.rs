@@ -2843,6 +2843,7 @@ fn finish_performed_step(
                 "code": code,
                 "message": error.message,
                 "details": error.details,
+                "retryable": error.retryable,
             }));
             (report, 1)
         }
@@ -3291,6 +3292,20 @@ fn clear_no_progress_for(id: &str) {
     }
 }
 
+/// Contention is transient, not evidence that the step cannot progress; nor
+/// is a client that was signalled or outlived its admission bound before its
+/// gates ran (#18042); nor is an action that lost its own control-plane
+/// effect lease before recording its result (#19556); nor is a failure its
+/// producer declared retryable, such as gates whose runner never ran them.
+fn is_transient_recovery_failure(failure: &Value) -> bool {
+    failure["code"] == STORE_BUSY_CODE
+        || failure["retryable"] == true
+        || failure["details"]["foreground_wait"].is_object()
+        || failure["message"]
+            .as_str()
+            .is_some_and(homeboy_core::observation::is_control_plane_lease_conflict_message)
+}
+
 /// Compare the Cook's plan after a performed step with the plan it was
 /// performed from. An unchanged attempt, status and step is no progress, and
 /// is recorded so the planner blocks the repeat; anything else clears it.
@@ -3299,17 +3314,11 @@ fn record_recovery_progress(
     (run_id, status, step): (String, String, CookRecoveryStep),
     report: &CookRecoveryReport,
 ) {
-    // Contention is transient, not evidence that the step cannot progress;
-    // nor is a client that was signalled or outlived its admission bound
-    // before its gates ran (#18042); nor is an action that lost its own
-    // control-plane effect lease before recording its result (#19556).
-    if report.failure.as_ref().is_some_and(|failure| {
-        failure["code"] == STORE_BUSY_CODE
-            || failure["details"]["foreground_wait"].is_object()
-            || failure["message"]
-                .as_str()
-                .is_some_and(homeboy_core::observation::is_control_plane_lease_conflict_message)
-    }) {
+    if report
+        .failure
+        .as_ref()
+        .is_some_and(is_transient_recovery_failure)
+    {
         return;
     }
     let Some(path) = no_progress_path(id) else {
@@ -3446,6 +3455,36 @@ fn resolve_cook_key(id: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gates_a_runner_never_executed_leave_recovery_free_to_retry() {
+        use homeboy_core::gate::{HomeboyGateKind, HomeboyGateResult, HomeboyGateStatus};
+        let gates = |status| {
+            vec![
+                HomeboyGateResult::new("gate-1", "gate-1", HomeboyGateKind::Command, status),
+                HomeboyGateResult::new(
+                    "gate-2",
+                    "gate-2",
+                    HomeboyGateKind::Command,
+                    HomeboyGateStatus::Passed,
+                ),
+            ]
+        };
+        for (status, transient) in [
+            (HomeboyGateStatus::Blocked, true),
+            (HomeboyGateStatus::Failed, false),
+        ] {
+            let error = crate::agent_task_finalization::validate_finalization_gates(&gates(status))
+                .expect_err("a red gate refuses finalization");
+            let (report, _) =
+                finish_performed_step(no_step_report("durable_failure", "publish"), Err(error));
+            assert_eq!(
+                is_transient_recovery_failure(report.failure.as_ref().unwrap()),
+                transient,
+                "{status:?}"
+            );
+        }
+    }
 
     fn step<'a>(
         status: &'a str,

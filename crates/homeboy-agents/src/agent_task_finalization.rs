@@ -1136,6 +1136,16 @@ pub(crate) fn validate_finalization_gates(gates: &[HomeboyGateResult]) -> Result
         .map(|gate| format!("{}={:?}", gate.name, gate.status))
         .collect();
     if !red.is_empty() {
+        // A gate that never executed (its runner was unavailable) did not
+        // judge the candidate; running it again can make progress.
+        let unexecuted = gates.iter().all(|gate| {
+            matches!(
+                gate.status,
+                HomeboyGateStatus::Passed
+                    | HomeboyGateStatus::AcceptedInheritedFailure
+                    | HomeboyGateStatus::Blocked
+            )
+        });
         return Err(Error::validation_invalid_argument(
             "gate_results",
             format!(
@@ -1144,7 +1154,8 @@ pub(crate) fn validate_finalization_gates(gates: &[HomeboyGateResult]) -> Result
             ),
             None,
             None,
-        ));
+        )
+        .with_retryable(unexecuted));
     }
     Ok(())
 }
