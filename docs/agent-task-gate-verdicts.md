@@ -39,15 +39,18 @@ published in these views.
 
 ## Cook base admission
 
-Before provider dispatch, Cook observes declared verification gates on its pinned
-base in the candidate gate placement. It records `cook_gate_baseline` on the
-initial run, including exit status, parsed failing identities and an output tail.
-Identical admissions reuse durable baseline observations for the same base and
-gate inputs; placements do not share observations.
+Under the default `--baseline-policy=new-failures-only`, Cook does not run
+declared gates on its pinned base up front. The candidate gates run first, and a
+base gate runs only to classify a candidate gate that failed. A gate that passes
+on the candidate records `baseline_status: "skipped: candidate passed"`.
 
-The default `--baseline-policy=new-failures-only` accepts candidate failures that
-are a subset of the base failures. When a required gate fails, Cook replays it
-on the immutable base automatically (cached per base SHA and gate inputs), so no
+Base results are cached durably per base SHA, gate invocation and declared gate
+environment (placement-resolved values excluded), under a per-gate lock, so
+sibling Cooks on one base share a single base run. A gate classified from an
+existing observation records `baseline_status: "reused: <baseline run id>"`.
+Placements never share verdicts across differing gate inputs.
+
+Cook accepts candidate failures that are a subset of the base failures, so no
 flag is needed to recover from a gate that is already red on trunk.
 
 Each conclusive comparison records `baseline_comparison.failure_attribution` in
@@ -73,7 +76,9 @@ neither run names its failures, a red base and red candidate are reported as
 `baseline_red`; their normalized failure fingerprints are retained in the
 base/head lists as evidence. If only one side names failures, the runs are not comparable
 and the candidate failure blocks as `candidate_broke_gate`.
-`--baseline-policy=strict` stops before provider dispatch when a base gate is red.
+`--baseline-policy=strict` still observes every declared gate on the base before
+provider dispatch, records `cook_gate_baseline` on the initial run, and stops
+when a base gate is red.
 `--baseline-policy=require-pass` still observes and compares the base, and keeps
 the comparison and its `failure_attribution` on the gate as evidence, but never
 accepts a candidate failure as inherited: a gate the base also fails stays
