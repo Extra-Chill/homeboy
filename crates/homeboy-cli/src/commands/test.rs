@@ -52,6 +52,10 @@ pub struct TestArgs {
     #[arg(long, hide = true)]
     pub release_readiness_source: Option<String>,
 
+    /// Internal exact Rust test comparison request, carried in portable argv.
+    #[arg(long, hide = true, requires = "skip_lint")]
+    pub review_exact_test_ids: Option<String>,
+
     #[command(flatten)]
     pub extension_override: ExtensionOverrideArgs,
 
@@ -134,6 +138,7 @@ impl TestArgs {
                 path: Some(path.as_ref().to_string_lossy().into_owned()),
             },
             release_readiness_source: None,
+            review_exact_test_ids: None,
             extension_override: ExtensionOverrideArgs::default(),
             skip_lint: false,
             coverage: false,
@@ -169,9 +174,14 @@ impl TestArgs {
         // Declare the component's extension-declared test secret env names so
         // an offloaded Lab child resolves them from the runner's own
         // `secret_env` refs; no controller value crosses (#15938).
-        LabCommandContract::portable(TEST_LAB_LABEL, None, true, &[])
+        let mut contract = LabCommandContract::portable(TEST_LAB_LABEL, None, true, &[])
             .release_gate()
-            .with_secret_env_sources(LAB_COMPONENT_TEST_SECRET_ENV_SOURCES)
+            .with_secret_env_sources(LAB_COMPONENT_TEST_SECRET_ENV_SOURCES);
+        if self.review_exact_test_ids.is_some() {
+            contract.workspace_mode_policy =
+                homeboy_core::lab_contract::LabWorkspaceModePolicy::GitCheckoutRequired;
+        }
+        contract
     }
 
     pub(crate) fn should_use_self_check_dispatch(&self, cli_passthrough_args: &[String]) -> bool {
@@ -306,6 +316,14 @@ pub fn run(args: TestArgs) -> CmdResult<TestCommandOutput> {
         &args.extension_override,
         Some(ExtensionCapability::Test),
     )?;
+    if args.review_exact_test_ids.is_some() && ctx.extension_id.as_deref() != Some("rust") {
+        return Err(homeboy::core::Error::validation_invalid_argument(
+            "review_exact_test_ids",
+            "exact review comparison requires the Rust test adapter",
+            None,
+            None,
+        ));
+    }
     let effective_id = ctx.component_id.clone();
     let ci_job = resolve_ci_job_for_command(args.ci_job.as_deref(), &ctx.component, "test")?;
 
@@ -326,6 +344,9 @@ pub fn run(args: TestArgs) -> CmdResult<TestCommandOutput> {
     }
     let mut passthrough_args = ci_job_passthrough_args(ci_job.as_ref());
     passthrough_args.extend(cli_passthrough_args);
+    if args.review_exact_test_ids.is_some() {
+        passthrough_args.insert(0, "--homeboy-review-exact-replay".to_string());
+    }
     let settings = ctx.resolved_settings().string_lossy_overrides();
     let settings_json = ctx.resolved_settings().json_overrides();
     let workflow = extension_test::run_main_test_workflow(
@@ -354,6 +375,11 @@ pub fn run(args: TestArgs) -> CmdResult<TestCommandOutput> {
             restore_checkout: args.restore_checkout,
             ci_env: test_runner_ci_env(ci_job.as_ref())
                 .into_iter()
+                .chain(
+                    args.review_exact_test_ids
+                        .as_ref()
+                        .map(|ids| ("HOMEBOY_REVIEW_EXACT_TEST_IDS".to_string(), ids.clone())),
+                )
                 .chain(extension_test::portable_env(&ctx.component)?.public_env)
                 .collect(),
             passthrough_args: passthrough_args.clone(),
