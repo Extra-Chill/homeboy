@@ -819,6 +819,26 @@ fn latest_release_tag_cache_key(github: &GitHubRepo) -> LatestReleaseTagCacheKey
     )
 }
 
+type ComponentReleaseTagCacheKey = (String, String, String, String);
+
+fn component_release_tag_cache(
+) -> &'static Mutex<HashMap<ComponentReleaseTagCacheKey, Option<String>>> {
+    static CACHE: OnceLock<Mutex<HashMap<ComponentReleaseTagCacheKey, Option<String>>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// The inputs `gh auth token` answers from: the host, the gh invocation
+/// environment, and the ambient variables that select the binary, its config
+/// directory, or an explicit token.
+type GithubAuthTokenCacheKey = (String, Vec<(String, String)>, Vec<Option<String>>);
+
+fn github_auth_token_cache() -> &'static Mutex<HashMap<GithubAuthTokenCacheKey, Option<String>>> {
+    static CACHE: OnceLock<Mutex<HashMap<GithubAuthTokenCacheKey, Option<String>>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 /// Resolve a component's portable config (`homeboy.json`) at a tag directly
 /// from its GitHub repository, without requiring a local checkout.
 ///
@@ -944,7 +964,37 @@ pub fn latest_release_tag_for_repo(
 /// List matching refs rather than scanning the repository's releases, then
 /// check publication in descending version order. If none are published,
 /// retain the legacy bare-tag fallback to GitHub's repository-level latest release.
+///
+/// Cached per (host, owner, repo, component id) for the process; failures are
+/// not cached.
 pub fn latest_release_tag_for_component(
+    github: &GitHubRepo,
+    github_config: &GithubConfig,
+    component_id: &str,
+) -> Result<Option<String>> {
+    let key = (
+        github.host.clone(),
+        github.owner.clone(),
+        github.repo.clone(),
+        component_id.to_string(),
+    );
+    if let Some(cached) = component_release_tag_cache()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .get(&key)
+    {
+        return Ok(cached.clone());
+    }
+
+    let tag = latest_release_tag_for_component_uncached(github, github_config, component_id)?;
+    component_release_tag_cache()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .insert(key, tag.clone());
+    Ok(tag)
+}
+
+fn latest_release_tag_for_component_uncached(
     github: &GitHubRepo,
     github_config: &GithubConfig,
     component_id: &str,
@@ -1424,7 +1474,41 @@ fn release_asset_name_matches(asset_name: &str, artifact_name: &str) -> bool {
     !ordinal.is_empty() && ordinal.chars().all(|c| c.is_ascii_digit()) && rest == artifact_name
 }
 
+/// Resolve the gh token for a host once per process and invocation context.
 fn github_auth_token(github: &GitHubRepo, github_config: &GithubConfig) -> Option<String> {
+    let key = (
+        github.host.clone(),
+        github_command_env(github, github_config),
+        [
+            "PATH",
+            "HOME",
+            "GH_CONFIG_DIR",
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "GH_ENTERPRISE_TOKEN",
+            "GITHUB_ENTERPRISE_TOKEN",
+        ]
+        .iter()
+        .map(|name| std::env::var(name).ok())
+        .collect(),
+    );
+    if let Some(cached) = github_auth_token_cache()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .get(&key)
+    {
+        return cached.clone();
+    }
+
+    let token = github_auth_token_uncached(github, github_config);
+    github_auth_token_cache()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .insert(key, token.clone());
+    token
+}
+
+fn github_auth_token_uncached(github: &GitHubRepo, github_config: &GithubConfig) -> Option<String> {
     let output = super::GhClient::for_repo_with_config(github, github_config)
         .output(&["auth", "token", "--hostname", &github.host])
         .ok()?;
@@ -2589,12 +2673,72 @@ mod tests {
             matchers.extend(releases);
             write_fake_curl_body_status(bin.path(), &matchers);
             assert_eq!(
-                latest_release_tag_for_component(&github, &GithubConfig::default(), "events")
-                    .unwrap()
-                    .as_deref(),
+                latest_release_tag_for_component_uncached(
+                    &github,
+                    &GithubConfig::default(),
+                    "events"
+                )
+                .unwrap()
+                .as_deref(),
                 Some("events-v0.103.1")
             );
         }
+    }
+
+    /// Deploy planning asks for a component's latest release several times
+    /// per run; only the first ask may reach GitHub or spawn `gh`.
+    #[cfg(unix)]
+    #[test]
+    fn latest_component_release_is_resolved_once_per_component() {
+        let _lock = crate::test_support::env_lock();
+        let bin = tempfile::tempdir().unwrap();
+        let log = bin.path().join("calls.log");
+        write_executable(
+            &bin.path().join("gh"),
+            &format!(
+                "#!/bin/sh\necho gh >> '{}'\necho fake-test-token\n",
+                log.display()
+            ),
+        );
+        write_executable(
+            &bin.path().join("curl"),
+            &format!(
+                "#!/bin/sh\ncat > /dev/null 2>&1\nfor arg in \"$@\"; do last=\"$arg\"; done\n\
+                 echo \"$last\" >> '{}'\ncase \"$last\" in\n\
+                 *git/matching-refs/tags/*) printf '%s' '[{{\"ref\":\"refs/tags/once-v1.2.0\"}}]'; printf '\\n200' ;;\n\
+                 *releases/tags/once-v1.2.0*) printf '%s' '{{\"draft\":false,\"prerelease\":false}}'; printf '\\n200' ;;\n\
+                 *) printf '\\n404' ;;\nesac\n",
+                log.display()
+            ),
+        );
+        let _path = crate::test_support::EnvVarGuard::set("PATH", prefixed_path(bin.path()));
+        let github = parse_github_url("https://github.com/Extra-Chill-Test/resolve-once").unwrap();
+
+        for _ in 0..3 {
+            assert_eq!(
+                latest_release_tag_for_component(&github, &GithubConfig::default(), "once")
+                    .unwrap()
+                    .as_deref(),
+                Some("once-v1.2.0")
+            );
+        }
+
+        let calls = std::fs::read_to_string(&log).unwrap();
+        let lines: Vec<&str> = calls.lines().collect();
+        assert_eq!(
+            lines.iter().filter(|line| **line == "gh").count(),
+            1,
+            "{calls}"
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.contains("git/matching-refs/tags/once-v"))
+                .count(),
+            1,
+            "{calls}"
+        );
+        assert_eq!(lines.len(), 3, "{calls}");
     }
 
     #[cfg(unix)]
