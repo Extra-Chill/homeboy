@@ -509,11 +509,37 @@ pub(super) fn run_gate_argv(
     let (permit, wait) = match homeboy_engine_primitives::phase_timing::PhaseTimer::current().time(
         "stage.local_gate_admission",
         || {
-            admission::acquire(cwd, index, || {
-                execution
-                    .supervision
-                    .is_some_and(|policy| (policy.is_cancelled)())
-            })
+            let started = std::time::Instant::now();
+            let mut last = None::<(String, std::time::Instant)>;
+            admission::acquire(
+                cwd,
+                index,
+                || {
+                    execution
+                        .supervision
+                        .is_some_and(|policy| (policy.is_cancelled)())
+                },
+                |reason, poll| {
+                    if let Some(policy) = execution.supervision {
+                        if last.as_ref().is_none_or(|(prior, at)| {
+                            prior != reason || at.elapsed() >= policy.heartbeat_interval
+                        }) {
+                            (policy.on_heartbeat)(&AgentTaskGateLiveStatus {
+                                visibility,
+                                reveal_policy,
+                                elapsed_ms: started.elapsed().as_millis(),
+                                admission_wait: Some(super::GateAdmissionWait {
+                                    waiting_for: reason.to_owned(),
+                                    next_check_at: chrono::Utc::now() + poll,
+                                }),
+                                ..Default::default()
+                            })?;
+                            last = Some((reason.to_owned(), std::time::Instant::now()));
+                        }
+                    }
+                    Ok(())
+                },
+            )
         },
     )? {
         admission::Admission::Admitted(permit, wait) => (permit, wait),
@@ -766,6 +792,7 @@ pub(super) fn run_gate_argv_local(
                     let live_status = AgentTaskGateLiveStatus {
                         visibility,
                         reveal_policy,
+                        admission_wait: None,
                         elapsed_ms: heartbeat.elapsed.as_millis(),
                         runner_job_id: None,
                         last_progress_ms_ago: heartbeat
@@ -897,10 +924,10 @@ pub(super) fn run_gate_argv_local(
         telemetry::delta(resources_before, telemetry::children());
     selected_environment.report.host_pressure_end = Some(host_pressure_end);
     selected_environment.finish_cargo_target(exit_code == 0)?;
-    let bench_compare = homeboy_core::bench_compare::is_cook_gate_command(command)
+    let bench_compare = homeboy_core::extension::workload::corpus::is_cook_gate_command(command)
         .then(|| {
-            homeboy_core::bench_compare::parse_gate_evidence(&stderr)
-                .or_else(|| homeboy_core::bench_compare::parse_gate_evidence(&stdout))
+            homeboy_core::extension::workload::corpus::parse_gate_evidence(&stderr)
+                .or_else(|| homeboy_core::extension::workload::corpus::parse_gate_evidence(&stdout))
         })
         .flatten();
     let mut report = AgentTaskGateReport::new(

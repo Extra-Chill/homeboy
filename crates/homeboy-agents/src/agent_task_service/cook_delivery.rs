@@ -114,10 +114,17 @@ impl CookOutcome {
     /// Record the `pre_execution_failure` status of a run that failed before
     /// any provider work, beside the failure the same commit records.
     pub(crate) fn record_pre_execution_failure(metadata: &mut Value) {
+        let status = if metadata["pre_execution_failure"]["error_code"]
+            == homeboy_core::ErrorCode::DependencyHydrationFailed.as_str()
+        {
+            CookStatus::DependencyHydrationFailed
+        } else {
+            CookStatus::PreExecutionFailure
+        };
         Self::write(
             metadata,
             Some(Self {
-                status: Some(CookStatus::PreExecutionFailure),
+                status: Some(status),
                 exit_code: None,
             }),
         );
@@ -127,9 +134,12 @@ impl CookOutcome {
     /// describes the run: the run was rearmed, or runner evidence superseded
     /// the controller's failure.
     pub(crate) fn retire_pre_execution_failure(metadata: &mut Value) {
-        if Self::from_run_metadata(metadata)
-            .is_some_and(|outcome| outcome.status == Some(CookStatus::PreExecutionFailure))
-        {
+        if Self::from_run_metadata(metadata).is_some_and(|outcome| {
+            matches!(
+                outcome.status,
+                Some(CookStatus::PreExecutionFailure | CookStatus::DependencyHydrationFailed)
+            )
+        }) {
             Self::write(metadata, None);
         }
     }
@@ -1303,7 +1313,7 @@ fn compare_failed_gates_to_verified_base(
             compare_gate_failures_to_verified_base(
                 &lifecycle_store.open_observation_initialized()?,
                 promotion,
-                &options.gates.repro,
+                &options.gates,
                 std::path::Path::new(&repository_root),
                 &base_sha,
                 options.gates.gate_timeout(),

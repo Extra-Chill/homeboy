@@ -4,6 +4,75 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.526.0] - 2026-12-04
+
+### Added
+- status --batch shows one compact row per cook-batch child
+- prefer Lab for full-suite review runs and classify host-only test failures
+
+### Changed
+- move benchmarks onto the generic workload engine
+
+### Fixed
+- settle gates against the sealed extension provenance, not the live install
+- run the runner phase with the newly installed controller
+- bound runner extension sync by one phase deadline
+- stop deterministic Lab dependency failures before provider dispatch
+
+## [0.525.1] - 2026-12-04
+
+### Fixed
+- run the changed-crate gate under cargo-nextest
+
+## [0.525.0] - 2026-12-04
+
+### Added
+- cook-batch --manifest for tasks outside GitHub
+
+### Changed
+- run Cook base gates lazily, only to classify failing candidate gates
+
+## [0.524.4] - 2026-12-04
+
+### Fixed
+- converge connected runners without cancelling in-flight jobs
+
+## [0.524.3] - 2026-12-04
+
+### Fixed
+- fail a stalled release download fast and resume it
+
+## [0.524.2] - 2026-12-04
+
+### Fixed
+- name the holder of every timed-out bounded lock
+- expose stalled Cook continuations and skip already-published candidates
+
+## [0.524.1] - 2026-12-04
+
+### Fixed
+- read the Cook cancellation fence without the store lock
+- keep control-plane effect terminal rows bounded
+- persist gate heartbeats once a minute instead of every tick
+
+## [0.524.0] - 2026-12-04
+
+### Added
+- add require-pass baseline policy so a red base never excuses a gate
+
+### Fixed
+- reuse hydrated dependencies across Cook attempts
+
+## [0.523.1] - 2026-12-04
+
+### Fixed
+- regate the harvested candidate after a PR rebase
+- announce cleanup runs only when they do not pass
+- name gate-failed outcome in the status headline
+- keep each child's observed state when the deadline passes
+- cancel attached execs on interrupt only from the runner exec CLI
+- bound each transport attempt below the outbox in-flight lease
+
 ## [0.523.0] - 2026-12-04
 
 ### Changed

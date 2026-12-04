@@ -343,7 +343,7 @@ pub struct LocalGatePermit {
 impl LocalGatePermit {
     /// Admit when this waiter heads the ranked queue and
     /// [`admission_hold`] names no constraint.
-    pub fn try_admit(&self, load: Option<f64>) -> Result<bool> {
+    fn try_admit(&self, load: Option<f64>) -> Result<std::result::Result<(), &'static str>> {
         let max_load = self.registry.max_load;
         let limit = self.registry.limit;
         self.registry
@@ -367,16 +367,15 @@ impl LocalGatePermit {
                         entries[index].started_at_ms =
                             Some(homeboy_engine_primitives::clock::now_ms());
                         entries[index].slot = Some(slot);
-                        Some(slot)
+                        Ok(slot)
                     }
-                    _ => None,
+                    _ => Err(held.unwrap_or("queue_order")),
                 }
             })
-            .map(|slot| {
-                if let Some(slot) = slot {
+            .map(|decision| {
+                decision.map(|slot| {
                     let _ = self.slot.set(slot);
-                }
-                slot.is_some()
+                })
             })
     }
 
@@ -399,16 +398,21 @@ impl LocalGatePermit {
 
     /// Wait for admission, polling `cancelled`. Returns the time spent queued,
     /// or `None` when cancelled first (the queue entry is released on drop).
-    pub fn wait(&self, cancelled: impl Fn() -> bool) -> Result<Option<Duration>> {
+    pub fn wait(
+        &self,
+        cancelled: impl Fn() -> bool,
+        mut on_wait: impl FnMut(&str, Duration) -> Result<()>,
+    ) -> Result<Option<Duration>> {
         let started = Instant::now();
         loop {
             if cancelled() {
                 return Ok(None);
             }
-            if self.try_admit(
+            match self.try_admit(
                 homeboy_engine_primitives::host_telemetry::load_average().map(|load| load.one),
             )? {
-                return Ok(Some(started.elapsed()));
+                Ok(()) => return Ok(Some(started.elapsed())),
+                Err(reason) => on_wait(reason, ADMISSION_POLL)?,
             }
             std::thread::sleep(ADMISSION_POLL);
         }
@@ -566,12 +570,12 @@ mod tests {
         let first = registry(root.path(), 1)
             .enqueue(claim("cook-a", "cook-a", "gate-1"))
             .unwrap();
-        assert!(first.try_admit(None).unwrap());
+        assert!(first.try_admit(None).unwrap().is_ok());
         assert_eq!(first.slot(), Some(0));
         let second = registry(root.path(), 1)
             .enqueue(claim("cook-b", "cook-b", "gate-2"))
             .unwrap();
-        assert!(!second.try_admit(None).unwrap());
+        assert!(second.try_admit(None).unwrap().is_err());
         assert_eq!(second.slot(), None);
         let snapshot = snapshot_for(&registry(root.path(), 1), None).unwrap();
         assert_eq!(snapshot["active_slots"], 1);
@@ -580,7 +584,7 @@ mod tests {
         assert_eq!(snapshot["waiting"][0]["queue_position"], 1);
         assert_eq!(snapshot["holders"][0]["cook_id"], "cook-a");
         drop(first);
-        assert!(second.try_admit(None).unwrap());
+        assert!(second.try_admit(None).unwrap().is_ok());
         assert_eq!(
             snapshot_for(&registry(root.path(), 1), None).unwrap()["holders"][0]["cook_id"],
             "cook-b"
@@ -594,17 +598,17 @@ mod tests {
             .enqueue(claim("a", "a", "gate-1"))
             .unwrap();
         assert!(
-            first.try_admit(Some(100.0)).unwrap(),
+            first.try_admit(Some(100.0)).unwrap().is_ok(),
             "an idle host always admits one gate"
         );
         let second = registry(root.path(), 2)
             .enqueue(claim("b", "b", "gate-1"))
             .unwrap();
         assert!(
-            !second.try_admit(Some(100.0)).unwrap(),
+            second.try_admit(Some(100.0)).unwrap().is_err(),
             "pressure holds a free slot"
         );
-        assert!(second.try_admit(Some(1.0)).unwrap());
+        assert!(second.try_admit(Some(1.0)).unwrap().is_ok());
     }
 
     /// #19790: a pressure hold publishes zero effective free slots and names
@@ -616,7 +620,7 @@ mod tests {
         let mut busy = claim("a", "a", "gate-1");
         busy.budget = Some(Duration::from_secs(120));
         let first = registry(root.path(), 4).enqueue(busy).unwrap();
-        assert!(first.try_admit(None).unwrap());
+        assert!(first.try_admit(None).unwrap().is_ok());
 
         let snapshot = snapshot_for(&registry(root.path(), 4), Some(26.77)).unwrap();
         assert_eq!(snapshot["active_slots"], 1);
@@ -650,7 +654,7 @@ mod tests {
         let held = registry(root.path(), 2)
             .enqueue(claim("workflow", "cook-1", "gate-1"))
             .unwrap();
-        assert!(held.try_admit(None).unwrap());
+        assert!(held.try_admit(None).unwrap().is_ok());
         let same_owner = registry(root.path(), 2)
             .enqueue(claim("workflow", "cook-2", "gate-1"))
             .unwrap();
@@ -658,10 +662,10 @@ mod tests {
             .enqueue(claim("remote", "cook-3", "gate-1"))
             .unwrap();
         assert!(
-            !same_owner.try_admit(None).unwrap(),
+            same_owner.try_admit(None).unwrap().is_err(),
             "an owner at its share cap yields to another waiting owner"
         );
-        assert!(other.try_admit(None).unwrap());
+        assert!(other.try_admit(None).unwrap().is_ok());
     }
 
     #[test]
@@ -670,17 +674,17 @@ mod tests {
         let first = registry(root.path(), 2)
             .enqueue(claim("a", "a", "gate-1"))
             .unwrap();
-        assert!(first.try_admit(None).unwrap());
+        assert!(first.try_admit(None).unwrap().is_ok());
         let second = registry(root.path(), 2)
             .enqueue(claim("b", "b", "gate-1"))
             .unwrap();
-        assert!(second.try_admit(None).unwrap());
+        assert!(second.try_admit(None).unwrap().is_ok());
         assert_eq!((first.slot(), second.slot()), (Some(0), Some(1)));
         drop(first);
         let third = registry(root.path(), 2)
             .enqueue(claim("c", "c", "gate-1"))
             .unwrap();
-        assert!(third.try_admit(None).unwrap());
+        assert!(third.try_admit(None).unwrap().is_ok());
         assert_eq!(third.slot(), Some(0), "a released slot is reused");
     }
 
@@ -690,13 +694,13 @@ mod tests {
         let first = registry(root.path(), 1)
             .enqueue(claim("dead", "dead", "gate-1"))
             .unwrap();
-        assert!(first.try_admit(None).unwrap());
+        assert!(first.try_admit(None).unwrap().is_ok());
         // Simulate process exit without the permit's drop.
         FileExt::unlock(&first._lease).unwrap();
         let next = registry(root.path(), 1)
             .enqueue(claim("live", "live", "gate-2"))
             .unwrap();
-        assert!(next.try_admit(None).unwrap());
+        assert!(next.try_admit(None).unwrap().is_ok());
     }
 
     #[test]
@@ -705,11 +709,11 @@ mod tests {
         let bare = registry(root.path(), 4)
             .enqueue(claim("bare", "bare", "gate-1"))
             .unwrap();
-        assert!(bare.try_admit(None).unwrap());
+        assert!(bare.try_admit(None).unwrap().is_ok());
         let mut stepped = claim("wf", "stepped", "gate-1");
         stepped.daemon_job = Some("job-1".into());
         let stepped = registry(root.path(), 4).enqueue(stepped).unwrap();
-        assert!(stepped.try_admit(None).unwrap());
+        assert!(stepped.try_admit(None).unwrap().is_ok());
         let snapshot = snapshot_for(&registry(root.path(), 4), None).unwrap();
         assert_eq!(snapshot["active_slots"], 2);
         assert_eq!(snapshot["lab_charged_holders"], 1);

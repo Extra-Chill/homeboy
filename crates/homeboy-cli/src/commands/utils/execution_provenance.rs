@@ -475,7 +475,9 @@ mod tests {
     fn bench_provenance_preserves_passthrough_and_caller_run_id_with_redaction() {
         let value = provenance(&[
             "homeboy",
-            "bench",
+            "workload",
+            "run",
+            "--kind=bench",
             "--rig=static-site-importer-fixture-matrix",
             "--run-id",
             "fixture87-forms-frontend-proof-retry",
@@ -492,11 +494,11 @@ mod tests {
             .as_str()
             .expect("shell-safe rerun command");
 
-        assert_eq!(argv[4], "fixture87-forms-frontend-proof-retry");
-        assert_eq!(argv[6], "--fixture-root");
-        assert_eq!(argv[7], "/tmp/fixture root");
-        assert_eq!(argv[8], "--fixture-id=87");
-        assert_eq!(argv[9], "--api-token=[REDACTED]");
+        assert_eq!(argv[6], "fixture87-forms-frontend-proof-retry");
+        assert_eq!(argv[8], "--fixture-root");
+        assert_eq!(argv[9], "/tmp/fixture root");
+        assert_eq!(argv[10], "--fixture-id=87");
+        assert_eq!(argv[11], "--api-token=[REDACTED]");
         assert!(command.contains("--run-id fixture87-forms-frontend-proof-retry"));
         assert!(command.contains("--fixture-root '/tmp/fixture root'"));
         assert!(!command.contains("secret-value"));

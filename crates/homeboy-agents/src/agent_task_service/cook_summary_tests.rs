@@ -168,10 +168,10 @@ fn bench_gate_links_its_artifact_and_aggregate_summary() {
         "promotion": promotion("gate_failed", json!([{
             "id": "bench",
             "status": "failed",
-            "command": ["sh", "-c", "homeboy bench compare --cook-gate --base base-sha --head WORKTREE --path ."],
+            "command": ["sh", "-c", "homeboy workload compare --kind bench --cook-gate --base base-sha --head WORKTREE --path ."],
             "exit_code": 1,
             "bench_compare": {
-                "schema": homeboy_core::bench_compare::GATE_EVIDENCE_SCHEMA,
+                "schema": homeboy_core::extension::workload::corpus::GATE_EVIDENCE_SCHEMA,
                 "compare_id": "bench-compare-1",
                 "passed": false,
                 "fail_on": "new-blockers",

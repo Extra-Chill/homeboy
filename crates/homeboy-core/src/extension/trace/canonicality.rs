@@ -585,11 +585,13 @@ fn parse_ahead_behind(value: &str) -> Option<(Option<u32>, Option<u32>)> {
 mod tests {
     use super::*;
     use crate::extension::trace::run::run_trace_workflow;
+    use crate::test_support::HomeGuard;
     use homeboy_core::engine::run_dir::RunDir;
     use homeboy_extension_contract::ExtensionCapability;
 
     #[test]
     fn canonical_trace_refuses_dirty_checkout_before_workload_execution() {
+        let _home = HomeGuard::new();
         let temp = tempfile::tempdir().unwrap();
         init_git_repo(temp.path());
         std::fs::write(temp.path().join("dirty.txt"), "dirty\n").unwrap();
@@ -616,6 +618,7 @@ mod tests {
 
     #[test]
     fn canonical_trace_refuses_checkout_diverged_from_upstream() {
+        let _home = HomeGuard::new();
         let local = tempfile::tempdir().unwrap();
         let remote = tempfile::tempdir().unwrap();
         let writer = tempfile::tempdir().unwrap();
@@ -967,6 +970,7 @@ mod tests {
 
     #[test]
     fn allow_local_toolchain_marks_result_non_canonical_without_refusing() {
+        let _home = HomeGuard::new();
         let temp = tempfile::tempdir().unwrap();
         init_git_repo(temp.path());
         std::fs::write(temp.path().join("dirty.txt"), "dirty\n").unwrap();

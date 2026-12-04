@@ -11,7 +11,6 @@ fn test_store() -> homeboy::core::observation::ObservationStore {
 mod export_import;
 mod interventions;
 
-use super::bench::bench_compare;
 use super::dossier::runs_dossier_in_store;
 use super::handlers::{artifact_get, artifacts, env, show_run_in_store};
 use super::reconcile::{reconcile_runs, RunsReconcileArgs};
@@ -209,7 +208,7 @@ fn run_list_applies_kind_component_rig_status_command_and_id_filters() {
                 homeboy::core::observation::NewRunRecordBuilder::new("bench")
                     .component_id("homeboy")
                     .rig_id("studio")
-                    .command("homeboy bench gutenberg --run-id cook-79020")
+                    .command("homeboy workload run --kind bench gutenberg --run-id cook-79020")
                     .build(),
             )
             .expect("keep");
@@ -227,7 +226,7 @@ fn run_list_applies_kind_component_rig_status_command_and_id_filters() {
                 homeboy::core::observation::NewRunRecordBuilder::new("bench")
                     .component_id("homeboy")
                     .rig_id("other-rig")
-                    .command("homeboy bench unrelated --run-id cook-00001")
+                    .command("homeboy workload run --kind bench unrelated --run-id cook-00001")
                     .build(),
             )
             .expect("other");
@@ -989,7 +988,7 @@ fn runner_job_artifact_listing_includes_related_sibling_lab_run_artifacts() {
             started_at: "2026-06-12T00:00:00Z".to_string(),
             finished_at: None,
             status: "running".to_string(),
-            command: Some("homeboy bench".to_string()),
+            command: Some("homeboy workload run --kind bench".to_string()),
             cwd: Some("/srv/homeboy/project".to_string()),
             homeboy_version: None,
             git_sha: None,
@@ -1009,7 +1008,7 @@ fn runner_job_artifact_listing_includes_related_sibling_lab_run_artifacts() {
             started_at: "2026-06-12T00:00:01Z".to_string(),
             finished_at: Some("2026-06-12T00:10:00Z".to_string()),
             status: "pass".to_string(),
-            command: Some("homeboy bench".to_string()),
+            command: Some("homeboy workload run --kind bench".to_string()),
             cwd: Some("/srv/homeboy/project".to_string()),
             homeboy_version: None,
             git_sha: None,
@@ -1047,7 +1046,7 @@ fn runner_job_artifact_listing_includes_related_lab_run_artifacts() {
             started_at: "2026-06-12T00:00:00Z".to_string(),
             finished_at: None,
             status: "running".to_string(),
-            command: Some("homeboy bench".to_string()),
+            command: Some("homeboy workload run --kind bench".to_string()),
             cwd: Some("/srv/homeboy/project".to_string()),
             homeboy_version: None,
             git_sha: None,
@@ -1131,7 +1130,7 @@ fn bench_artifact_listing_does_not_include_sibling_lab_run_artifacts() {
             started_at: "2026-06-12T00:00:00Z".to_string(),
             finished_at: Some("2026-06-12T00:10:00Z".to_string()),
             status: "fail".to_string(),
-            command: Some("homeboy bench".to_string()),
+            command: Some("homeboy workload run --kind bench".to_string()),
             cwd: Some("/srv/homeboy/project".to_string()),
             homeboy_version: None,
             git_sha: None,
@@ -1153,7 +1152,7 @@ fn bench_artifact_listing_does_not_include_sibling_lab_run_artifacts() {
             started_at: "2026-06-12T00:00:01Z".to_string(),
             finished_at: Some("2026-06-12T00:10:00Z".to_string()),
             status: "pass".to_string(),
-            command: Some("homeboy bench".to_string()),
+            command: Some("homeboy workload run --kind bench".to_string()),
             cwd: Some("/srv/homeboy/project".to_string()),
             homeboy_version: None,
             git_sha: None,
@@ -1197,7 +1196,7 @@ fn runner_job_show_and_artifacts_keep_local_evidence_when_refresh_runner_is_unav
             started_at: "2026-06-12T00:00:00Z".to_string(),
             finished_at: None,
             status: "running".to_string(),
-            command: Some("homeboy bench".to_string()),
+            command: Some("homeboy workload run --kind bench".to_string()),
             cwd: Some("/srv/homeboy/project".to_string()),
             homeboy_version: None,
             git_sha: None,
@@ -2083,10 +2082,7 @@ fn bench_history_orders_and_filters_by_scenario() {
                 "homeboy",
                 "studio",
                 serde_json::json!({
-                    "scenario_metrics": [{
-                        "scenario_id": "cold",
-                        "metrics": { "p95_ms": 10.0 }
-                    }]
+                    "case_ids": ["cold"], "metrics": { "cold/p95_ms": 10.0 }
                 }),
             ))
             .expect("old");
@@ -2099,10 +2095,7 @@ fn bench_history_orders_and_filters_by_scenario() {
                 "homeboy",
                 "studio",
                 serde_json::json!({
-                    "scenario_metrics": [{
-                        "scenario_id": "cold",
-                        "metrics": { "p95_ms": 12.0 }
-                    }]
+                    "case_ids": ["cold"], "metrics": { "cold/p95_ms": 12.0 }
                 }),
             ))
             .expect("new");
@@ -2348,10 +2341,16 @@ fn missing_and_mismatched_run_ids_return_clear_errors() {
         assert_eq!(missing.code.as_str(), "validation.invalid_argument");
         assert!(missing.message.contains("run record not found"));
 
-        let mismatch = bench_compare(&store, &trace.id, &trace.id, &[])
-            .err()
-            .expect("kind mismatch should fail");
+        let mismatch = crate::commands::workload::compare_runs(
+            &store,
+            "bench",
+            &trace.id,
+            &trace.id,
+            "runs.compare",
+        )
+        .err()
+        .expect("kind mismatch should fail");
         assert_eq!(mismatch.code.as_str(), "validation.invalid_argument");
-        assert!(mismatch.message.contains("expected 'bench'"));
+        assert!(mismatch.message.contains("not `bench`"));
     });
 }

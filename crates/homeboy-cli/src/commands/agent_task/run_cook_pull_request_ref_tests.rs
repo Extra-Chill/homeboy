@@ -69,6 +69,18 @@ fn cook_pr_refs_resolve_for_linked_worktree_and_repo_preview_with_fake_gh() {
                 .expect("canonical PR refs"),
             ("release".to_string(), "feature".to_string())
         );
+        // REST reports a merged PR as closed with `merged: true`.
+        let merged = r#"{"state":"closed","merged":true,"base":{"ref":"release","repo":{"default_branch":"release"}},"head":{"ref":"feature"}}"#;
+        homeboy_test_support::write_executable(
+            &gh,
+            &format!("#!/bin/sh\nprintf '%s' '{merged}'\n"),
+            0o755,
+        )
+        .expect("fake gh");
+        let error = cook_pull_request_refs("https://github.com/example/repo/pull/1895")
+            .expect_err("merged PR is refused");
+        assert_eq!(error.details["pull_request_state"], "MERGED", "{error:?}");
+        homeboy_test_support::write_executable(&gh, &pr_script, 0o755).expect("fake gh");
         let parse = |extra: &[&str]| {
             let mut argv = vec![
                 "homeboy",

@@ -388,7 +388,7 @@ pub struct VerifyGateArgs {
     /// controller's invocation directory.
     #[arg(long = "private-verify-file", value_name = "PATH", value_hint = clap::ValueHint::FilePath)]
     pub private_verify_file: Vec<String>,
-    /// Attach `homeboy bench compare` as a visible gate. The file is a bench
+    /// Attach `homeboy workload compare --kind bench` as a visible gate. The file is a bench
     /// compare spec (JSON: component, path, corpus, runner, fail_on,
     /// timeout_seconds). The gate compares the Cook's immutable base with the
     /// candidate checkout and passes or fails by the spec's `fail_on`
@@ -421,8 +421,10 @@ pub struct VerifyGateArgs {
     )]
     #[arg(value_parser = ["ordered-fail-fast", "continue-all"])]
     pub gate_execution_policy: String,
-    /// How Cook handles gates already failing on the base commit.
-    #[arg(long, default_value = "new-failures-only", value_parser = ["strict", "new-failures-only"])]
+    /// How Cook handles gates already failing on the base commit: `strict`
+    /// stops before dispatch, `new-failures-only` excuses failures the base
+    /// shares, `require-pass` records the base but requires every gate to pass.
+    #[arg(long, default_value = "new-failures-only", value_parser = ["strict", "new-failures-only", "require-pass"])]
     pub baseline_policy: String,
     /// Wall-clock timeout, in seconds, for each verification gate command
     /// (default 1800 = 30 min). A gate exceeding this fails. `None` when not
@@ -701,8 +703,8 @@ fn bench_gate_program(path: &str) -> homeboy::core::Result<String> {
             None,
         )
     })?;
-    let spec = homeboy::core::bench_compare::BenchCompareSpec::parse(&json)?;
-    homeboy::core::bench_compare::cook_gate_program(&spec)
+    let spec = homeboy::core::extension::workload::corpus::BenchCompareSpec::parse(&json)?;
+    homeboy::core::extension::workload::corpus::cook_gate_program(&spec)
 }
 
 fn inline_gate_source(
@@ -854,10 +856,10 @@ impl From<VerifyGateArgs> for VerifyGateOptions {
                 "continue-all" => AgentTaskGateExecutionPolicy::ContinueAll,
                 _ => AgentTaskGateExecutionPolicy::OrderedFailFast,
             },
-            baseline_policy: if args.baseline_policy == "strict" {
-                homeboy::agents::agent_task_gate::BaselinePolicy::Strict
-            } else {
-                homeboy::agents::agent_task_gate::BaselinePolicy::NewFailuresOnly
+            baseline_policy: match args.baseline_policy.as_str() {
+                "strict" => homeboy::agents::agent_task_gate::BaselinePolicy::Strict,
+                "require-pass" => homeboy::agents::agent_task_gate::BaselinePolicy::RequirePass,
+                _ => homeboy::agents::agent_task_gate::BaselinePolicy::NewFailuresOnly,
             },
             gate_timeout_seconds,
             gate_heartbeat_interval_seconds: args.gate_heartbeat_interval_seconds,
@@ -1366,7 +1368,7 @@ mod tests {
         assert!(gates.verify_bench.is_empty());
         assert_eq!(
             gates.verify,
-            vec!["homeboy bench compare --cook-gate --base __HOMEBOY_COOK_BASE_SHA__ --head WORKTREE --path . --corpus '$CAPTURE' --fail-on regressions".to_string()]
+            vec!["homeboy workload compare --kind bench --cook-gate --base __HOMEBOY_COOK_BASE_SHA__ --head WORKTREE --path . --corpus '$CAPTURE' --fail-on regressions".to_string()]
         );
         assert_eq!(gates.input_sources.len(), 1);
         assert_eq!(gates.input_sources[0].source_kind, "inline");

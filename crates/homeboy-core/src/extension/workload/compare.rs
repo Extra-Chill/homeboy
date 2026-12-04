@@ -92,22 +92,26 @@ fn metric_deltas(
     candidate: &WorkloadSnapshot,
     config: &WorkloadCompareConfig,
 ) -> Vec<MetricDelta> {
-    let declared = config
-        .metrics
-        .iter()
-        .map(|metric| (metric.name.as_str(), metric))
-        .collect::<BTreeMap<_, _>>();
     let names = baseline
         .metrics
         .keys()
         .chain(candidate.metrics.keys())
         .map(String::as_str)
-        .chain(declared.keys().copied())
         .collect::<BTreeSet<_>>();
     names
         .into_iter()
         .filter_map(|name| {
-            let policy = declared.get(name).copied();
+            let policy = config.metrics.iter().find(|policy| {
+                if policy.per_case {
+                    name.rsplit_once('/').is_some_and(|(case, metric)| {
+                        metric == policy.name
+                            && (baseline.cases.contains_key(case)
+                                || candidate.cases.contains_key(case))
+                    })
+                } else {
+                    name == policy.name
+                }
+            });
             let before = baseline.metrics.get(name).copied();
             let after = candidate.metrics.get(name).copied();
             if before.is_none() && after.is_none() {

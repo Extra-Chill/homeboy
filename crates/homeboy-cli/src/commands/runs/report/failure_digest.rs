@@ -4,11 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-mod bench;
-pub(super) mod budget_values;
 mod trace;
 
-use bench::render_bench_section;
 use trace::render_trace_section;
 
 const LINT_FINDING_DIGEST_LIMIT: usize = 10;
@@ -99,9 +96,6 @@ fn render_failure_digest(context: &FailureDigestContext) -> String {
     }
     if command_reported(&context.results, "trace") {
         render_trace_section(&mut out, &context.output_dir, &context.run_url);
-    }
-    if command_reported(&context.results, "bench") {
-        render_bench_section(&mut out, &context.output_dir, &context.run_url);
     }
 
     render_failure_origin_section(&mut out, context);
@@ -319,10 +313,6 @@ mod detail {
 
         render_full_log(out, "test", run_url);
         out.push('\n');
-    }
-
-    pub(crate) fn number_value(map: &Map<String, Value>, key: &str) -> Option<f64> {
-        map.get(key).and_then(Value::as_f64)
     }
 
     pub(crate) fn render_error_details(out: &mut String, error: &Map<String, Value>) {
@@ -955,21 +945,6 @@ pub use detail::*;
 mod tests {
     use super::*;
 
-    #[test]
-    fn missing_result_artifact_renders_unknown_status() {
-        let context = FailureDigestContext {
-            output_dir: PathBuf::from("/tmp/missing-homeboy-report-tests"),
-            results: Map::from_iter([("bench".to_string(), Value::String("pass".to_string()))]),
-            run_url: String::new(),
-            tooling: Map::new(),
-            commands_csv: String::new(),
-            autofix_enabled: false,
-            autofix_attempted: false,
-            autofix_commands_csv: String::new(),
-        };
-        assert!(render_failure_digest(&context).contains("### Bench: unknown"));
-    }
-
     /// The digest reads a command's result artifact by rendering the command
     /// name as a filename. That rendering is a cross-repository contract with
     /// the writers in homeboy-action (`output_stem` in
@@ -982,7 +957,6 @@ mod tests {
         for (command, stem) in [
             ("review test", "review-test"),
             ("review/test", "review-test"),
-            ("bench", "bench"),
             ("a.b_c-d", "a.b_c-d"),
             ("  spaced  ", "spaced"),
             ("   ", "homeboy-output"),

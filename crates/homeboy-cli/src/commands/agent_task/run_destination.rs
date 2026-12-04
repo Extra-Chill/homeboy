@@ -786,6 +786,15 @@ pub(super) fn cook_pull_request_refs(url: &str) -> homeboy::core::Result<(String
     )?;
     let pr: Value = serde_json::from_slice(&output.stdout)
         .map_err(|error| homeboy::core::Error::internal_json(error.to_string(), None))?;
+    // REST reports a merged PR as `closed` with `merged: true`.
+    let state = match (pr["merged"].as_bool(), pr["state"].as_str()) {
+        (Some(true), _) => "MERGED",
+        (_, Some("closed")) => "CLOSED",
+        _ => "OPEN",
+    };
+    if let Some(error) = homeboy::agents::agent_task_service::closed_cook_pull_request(url, state) {
+        return Err(error);
+    }
     let branch = |value: &'_ Value| {
         value
             .as_str()
@@ -856,8 +865,17 @@ pub(super) fn validate_cook_base_before_provisioning(
     {
         return Ok(());
     }
-    let replay_argv = homeboy::core::git::default_branch_name(&path)
-        .map(|corrected| corrected_cook_base_replay_argv(args, &corrected));
+    let pull_request = args
+        .dispatch
+        .task_url
+        .as_deref()
+        .filter(|url| homeboy::agents::agent_task_service::is_github_pull_request_url(url));
+    let replay_argv = if pull_request.is_none() {
+        homeboy::core::git::default_branch_name(&path)
+            .map(|corrected| corrected_cook_base_replay_argv(args, &corrected))
+    } else {
+        None
+    };
     let mut error = homeboy::core::Error::validation_invalid_argument(
         "base",
         format!("resolved Cook base `{base}` is unavailable before worktree provisioning"),
@@ -869,6 +887,9 @@ pub(super) fn validate_cook_base_before_provisioning(
             )]
         }),
     );
+    if let Some(pr) = pull_request {
+        error.details["pull_request"] = serde_json::json!(pr);
+    }
     if let Some(argv) = replay_argv {
         error.details["correction_argv"] = serde_json::json!(argv);
     }

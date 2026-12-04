@@ -20,7 +20,6 @@ use homeboy::core::resource_lifecycle_index::ResourceLifecycleIndex;
 use homeboy::runner::readonly_probe::ReadOnlyProbeDegradation;
 use homeboy::runner::runners::RunnerArtifactRef;
 
-use super::bench::BenchCompareOutput;
 use super::bundle::{RunsExportArgs, RunsExportOutput, RunsImportArgs, RunsImportOutput};
 use super::common::RunSummary;
 use super::compare::{RunsCompareArgs, RunsCompareOutput};
@@ -292,7 +291,6 @@ pub enum RunsOutput {
     ArtifactCleanupPersisted(RunsArtifactCleanupPersistedOutput),
     ArtifactPostprocess(artifact_postprocess::ArtifactPostprocessCommandOutput),
     Findings(RunsFindingsOutput),
-    BenchCompare(BenchCompareOutput),
     WorkloadCompare(crate::commands::workload::WorkloadCompareOutput),
     Hotspots(RunsHotspotsOutput),
     Profile(super::profile::RunsProfileOutput),

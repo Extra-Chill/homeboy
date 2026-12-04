@@ -497,7 +497,8 @@ pub use evidence::{
 };
 pub(crate) use execution::exec_with_status_snapshot;
 pub use execution::{
-    daemon_api_get, daemon_api_post, ensure_runner_extension_parity, exec, exec_request,
+    cancel_attached_execs_on_interrupt, daemon_api_get, daemon_api_post,
+    ensure_runner_extension_parity, exec, exec_request,
     finish_scheduled_terminal_runner_exec_recovery, probe_extension_parity_from_show,
     promote_runner_exec_artifact_dirs_in_store, promote_runner_exec_artifacts_in_store,
     promote_runner_exec_summaries_in_store, promoted_output,
