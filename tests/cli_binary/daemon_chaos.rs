@@ -20,6 +20,7 @@
 //! | 12 | Cook execution-step child SIGKILL before publication; one recovery | `execution_step_chaos::killed_execution_step_child_recovers_once` |
 //! | 13 | Daemon process-group SIGKILL with Cook step held; adopt once | `execution_step_chaos::execution_step_survives_daemon_process_group_sigkill` |
 //! | 14 | Daemon stop/start with Cook step held; resume once | `execution_step_chaos::execution_step_survives_daemon_stop_start` |
+//! | 15 | Host reboot kills the daemon; `workflow status` reads without starting one (#20091) | `workflow_status_after_a_killed_daemon_reads_without_starting_one` |
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -344,6 +345,84 @@ fn whole_daemon_process_group_killed_recovers_without_edits() {
     let _ = homeboy_at(&bin, home.path())
         .args(["daemon", "stop"])
         .status();
+}
+
+/// Case 15 (#20091): the host reboots, so the daemon dies without a stop and
+/// leaves its lease behind. `workflow status` answers from the instance's
+/// durable projection within a bound, and reading it never starts or restarts
+/// a daemon.
+#[cfg(unix)]
+#[test]
+fn workflow_status_after_a_killed_daemon_reads_without_starting_one() {
+    let home = tempfile::tempdir().expect("home");
+    let bin = homeboy_bin();
+    let mut reaper = Reaper::default();
+    let current = start_on_demand(&bin, home.path(), &mut reaper);
+
+    let definition = home.path().join("reboot-proof.json");
+    std::fs::write(
+        &definition,
+        serde_json::to_vec(&serde_json::json!({
+            "schema": "homeboy/workflow/v1",
+            "id": "reboot-proof",
+            "steps": [{"id": "a", "exec": {"program": "true"}}]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let run = json_output(
+        &bin,
+        home.path(),
+        &["workflow", "run", definition.to_str().unwrap()],
+    );
+    let instance = run["data"]["instance"]
+        .as_str()
+        .unwrap_or_else(|| panic!("workflow admitted: {run}"))
+        .to_string();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let shown = json_output(&bin, home.path(), &["runs", "show", &instance]);
+        if shown["data"]["status"] == "succeeded" {
+            break;
+        }
+        assert!(Instant::now() < deadline, "workflow settles: {shown}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let pid = daemon_pid(&current["data"]);
+    // SAFETY: kill the daemon process group this test started.
+    let pgid = unsafe { libc::getpgid(pid as libc::pid_t) };
+    assert!(
+        pgid > 1 && pgid != unsafe { libc::getpgrp() },
+        "pgid {pgid}"
+    );
+    assert_eq!(unsafe { libc::kill(-pgid, libc::SIGKILL) }, 0);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while pid_alive(pid) {
+        reap_exact(&[pid]);
+        assert!(
+            Instant::now() < deadline,
+            "daemon {pid} exits after SIGKILL"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let started = Instant::now();
+    let viewed = json_output(&bin, home.path(), &["workflow", "status", &instance]);
+    let elapsed = started.elapsed();
+    let after = status(&bin, home.path());
+    reaper.track(daemon_pid(&after["data"]));
+    assert_eq!(viewed["success"], true, "workflow status: {viewed}");
+    assert_eq!(viewed["data"]["instance"], instance, "{viewed}");
+    assert_eq!(viewed["data"]["status"], "succeeded", "{viewed}");
+    assert!(
+        elapsed < Duration::from_secs(15),
+        "workflow status is bounded: {elapsed:?}"
+    );
+    assert_ne!(
+        after["data"]["running"], true,
+        "reading workflow status must not start a daemon: {after}"
+    );
 }
 
 /// Case 10 (#15936): stopping a daemon with work in flight interrupts it

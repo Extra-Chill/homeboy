@@ -1,7 +1,8 @@
 //! Controller-local workflow instance readers.
 use std::time::{Duration, Instant};
 
-use homeboy::core::daemon::{workflow_job::chain_successor, LocalControllerJobClient};
+use homeboy::core::daemon::workflow_job::{chain_successor, read_workflow_status};
+use homeboy::core::daemon::LocalControllerJobClient;
 use homeboy::core::{Error, Result};
 use serde_json::Value;
 
@@ -72,19 +73,18 @@ pub(crate) fn run(args: RunsArgs) -> CmdResult<RunsOutput> {
             None,
         ));
     }
-    let client = LocalControllerJobClient::connect()?;
     let (view, code) = match args.command {
-        RunsCommand::List(_) => (client.workflow_list()?, 0),
+        RunsCommand::List(_) => (LocalControllerJobClient::connect()?.workflow_list()?, 0),
         RunsCommand::Show { run_id, .. } => {
             if run_id.contains("-cook-i") {
                 let (view, code) =
-                    crate::commands::agent_task::cook_batch::batch_rollup_from_daemon(
+                    crate::commands::agent_task::cook_batch::batch_rollup_from_store(
                         &run_id, "show",
                     )?;
                 return Ok((RunsOutput::Cook(view), code));
             }
             let mut view = crate::commands::agent_task::cook_batch::batch_status_view(
-                &client.workflow(&run_id)?,
+                &read_workflow_status(&run_id)?,
             );
             let code = exit_code(&view);
             // Step usage lives on the instance's durable run (#18461).
@@ -108,21 +108,21 @@ pub(crate) fn run(args: RunsArgs) -> CmdResult<RunsOutput> {
             let timeout = (!args.forever)
                 .then(|| super::common::parse_duration(&args.timeout))
                 .transpose()?;
-            watch_instance(&client, &args.run_id, interval, timeout)?
+            watch_instance(&args.run_id, interval, timeout)?
         }
         _ => unreachable!("workflow reader dispatch"),
     };
     Ok((RunsOutput::Cook(view), code))
 }
 
-/// Shared by `runs watch` and `workflow run --wait`. A chain shares one deadline.
+/// Shared by `runs watch` and `workflow run --wait`. A chain shares one
+/// deadline. Each poll reads the durable projection, never the daemon.
 pub(crate) fn watch_instance(
-    client: &LocalControllerJobClient,
     instance: &str,
     interval: Duration,
     timeout: Option<Duration>,
 ) -> Result<(Value, i32)> {
-    poll_instance(instance, interval, timeout, |id| client.workflow(id))
+    poll_instance(instance, interval, timeout, read_workflow_status)
 }
 
 fn poll_instance(

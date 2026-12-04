@@ -164,7 +164,7 @@ fn batch_status(args: &StatusArgs) -> CmdResult<Value> {
 
 fn status_by_id(args: StatusArgs) -> CmdResult<Value> {
     if super::cook_batch::is_workflow_instance(&args.run_id) {
-        return super::cook_batch::batch_rollup_from_daemon(&args.run_id, "status");
+        return super::cook_batch::batch_rollup_from_store(&args.run_id, "status");
     }
     if args.watch {
         return watch_status(args);

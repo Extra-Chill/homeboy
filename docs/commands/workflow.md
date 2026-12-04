@@ -224,7 +224,7 @@ So a long-lived service a later step needs (a `php -S` site, a database, a brows
 
 ### Daemon restarts
 
-An instance's checkpoint is the daemon's job store. `runs show`, `runs watch`, `runs list --kind workflow`, and `workflow approve` go to the serving daemon.
+An instance's checkpoint is the daemon's job store. `workflow status`, `runs show`, `runs watch`, and `agent-task status|diagnose <wf-id>` read the instance's last durable projection from that store without the daemon: they never start, restart, or wait on it, so they answer while it is down or wedged. `runs list --kind workflow` and `workflow approve` go to the serving daemon.
 
 When the daemon that owns an instance dies or is stopped, the instance resumes on its own. The next Homeboy command restarts the daemon in the same state directory, and the replacement resumes the instance from its checkpoint. That directory's owner lock admits one daemon, so the instance has one driver, and submission keys keep every step to one job. A step whose child was still running when the daemon died is protected until the child exits; its result is then read from the job ledger (and, for a `cook` step, from the Cook's run record), so no step runs twice. `homeboy daemon recover --yes` applies the same restart immediately.
 
