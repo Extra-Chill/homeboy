@@ -154,12 +154,17 @@ fn validate_cook_request(
             cook_provision_repository(args),
             args.head.as_deref(),
         ) {
+            // `--head` alone names the destination; a disagreeing explicit
+            // handle is refused here, before admission, naming the flag to
+            // drop (#20064).
             if !Path::new(handle).is_dir() {
-                homeboy::core::worktree_provider::validate_native_handle(
-                    handle,
-                    &repository,
-                    head,
-                )?;
+                homeboy::core::worktree_provider::validate_native_handle(handle, &repository, head)
+                    .map_err(|mut error| {
+                        error.message.push_str(
+                            "; drop --to-worktree and Cook derives the worktree handle from --head",
+                        );
+                        error
+                    })?;
             }
         }
     }
