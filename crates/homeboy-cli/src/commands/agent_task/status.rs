@@ -498,6 +498,11 @@ fn attach_recovery_step(value: &mut Value, record: &AgentTaskRunRecord) {
         if step["state"] == "failed" {
             value["blocker"] = step["failure"].clone();
             value["failure"] = step["failure"].clone();
+        } else if step["blocker"].is_object() {
+            // A step queued in daemon admission outranks the pre-step state.
+            value["blocker"] = step["blocker"].clone();
+            value["blocker_summary"] = step["blocker"]["message"].clone();
+            value["waiting_for"] = json!("step_admission");
         }
         value["recovery_step"] = step;
     }
