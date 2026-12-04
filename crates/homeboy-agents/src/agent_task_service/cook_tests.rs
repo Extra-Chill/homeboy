@@ -3225,6 +3225,85 @@ fn behind_explicit_cwd_destination() -> (
     (remote, source, root, destination)
 }
 
+/// #20169: an explicit `--cwd` checkout one commit behind its origin tip is
+/// the operator's chosen base. Cook pins its HEAD, admission takes no
+/// origin-tip snapshot, and promotion accepts the unmoved destination.
+#[test]
+fn explicit_cwd_behind_origin_pins_its_head_and_passes_destination_validation() {
+    homeboy_core::test_support::with_isolated_home(|_| {
+        let (_remote, _source, _root, destination) = behind_explicit_cwd_destination();
+        let git = |args: &[&str]| homeboy_test_support::git::output(&destination, args);
+        let head = git(&["rev-parse", "HEAD"]);
+        let origin_tip = git(&["ls-remote", "origin", "refs/heads/main"])
+            .split_whitespace()
+            .next()
+            .expect("origin tip")
+            .to_string();
+        assert_ne!(head, origin_tip, "fixture destination is behind origin");
+
+        let roots = homeboy_core::paths::PathRoots::from_environment().expect("isolated roots");
+        let store = CookRecipeStore::new(roots.clone());
+        let lifecycle_store = AgentTaskLifecycleStore::new(roots);
+        let mut options = batch_cook_options(
+            "cook-explicit-cwd-behind-origin",
+            Arc::new(AcceptedDetachedAttemptDispatcher),
+        );
+        options.workspace.to_worktree = destination.display().to_string();
+        options.workspace.source_worktree_path = Some(destination.clone());
+        options.identity.initial_plan.tasks[0].workspace.root =
+            Some(destination.display().to_string());
+        options.identity.initial_plan.tasks[0].metadata =
+            serde_json::json!({ "worktree_provision": { "kind": "explicit_cwd" } });
+        store
+            .persist_initial_recipe(&options)
+            .expect("persist Cook recipe");
+        materialize_initial_cook_attempt_with_stores(&store, &lifecycle_store, &options)
+            .expect("materialize initial attempt");
+
+        pin_and_persist_initial_cook_workspace_base(&store, &lifecycle_store, &mut options)
+            .expect("pin explicit Cook base");
+        assert_eq!(
+            options.workspace.task_base_sha.as_deref(),
+            Some(head.as_str())
+        );
+        assert_eq!(
+            options.identity.initial_plan.metadata["cook_workspace_base"]["sha"],
+            head.as_str()
+        );
+        assert_eq!(
+            store
+                .load_recipe(&options.identity.cook_id)
+                .unwrap()
+                .finalization["task_base_sha"],
+            head.as_str()
+        );
+        assert!(
+            validate_cook_workspace_with_adopted_candidate(&lifecycle_store, &options, false)
+                .expect("admit explicit destination")
+                .is_none(),
+            "the caller's checkout is the base; no origin-tip snapshot"
+        );
+
+        // The provider's candidate is built on the pinned base while the
+        // destination stays on its own HEAD.
+        std::fs::write(destination.join("candidate"), "candidate\n").unwrap();
+        git(&["add", "candidate"]);
+        git(&["commit", "-m", "candidate"]);
+        let candidate = crate::agent_task::AgentTaskCandidate {
+            base_sha: options.workspace.task_base_sha.clone().unwrap(),
+            candidate_sha: git(&["rev-parse", "HEAD"]),
+            tree_sha: git(&["rev-parse", "HEAD^{tree}"]),
+        };
+        git(&["reset", "--hard", &head]);
+        crate::agent_task_promotion::candidate_bundle::validate_destination(
+            &destination,
+            &candidate,
+            None,
+        )
+        .expect("destination on the pinned base accepts the candidate");
+    });
+}
+
 /// A Lab transport whose readiness preflight on `runner_id` fails with
 /// `fail()` before any receipt exists.
 struct PreflightTransportFailure {
@@ -17849,6 +17928,8 @@ fn workspace_snapshot_fence_invalidation_is_retryable_without_provider_execution
         git(source.path(), &["add", "newer"]);
         git(source.path(), &["commit", "-m", "advance"]);
         git(source.path(), &["push"]);
+        let prepared_base =
+            homeboy_test_support::git::output(source.path(), &["rev-parse", "HEAD"]);
 
         let mut options = batch_cook_options(
             "cook-snapshot-fence",
@@ -17862,6 +17943,10 @@ fn workspace_snapshot_fence_invalidation_is_retryable_without_provider_execution
             Some(destination.display().to_string());
         options.identity.initial_plan.tasks[0].metadata =
             serde_json::json!({ "worktree_provision": { "kind": "explicit_cwd" } });
+        // A preview-prepared base ahead of the caller's checkout is what
+        // projects an isolated attempt snapshot for an explicit workspace.
+        options.identity.initial_plan.metadata["cook_prepared_base_sha"] =
+            serde_json::Value::String(prepared_base);
         options.provider_transport.attempt_dispatcher = None;
         let drift = destination.clone();
         crate::agent_task_scheduler::set_snapshot_fence_test_hook(move || {

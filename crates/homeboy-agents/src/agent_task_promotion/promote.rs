@@ -479,24 +479,27 @@ pub(crate) fn validate_candidate_commit(
     Ok(())
 }
 
+/// The destination HEAD is neither the candidate's base nor the candidate
+/// commit. It names both commits rather than asserting the destination moved:
+/// the base may equally have been pinned somewhere the destination never was.
 #[derive(Debug)]
-pub struct CandidateDestinationMoved {
+pub struct CandidateDestinationBaseMismatch {
     pub expected: String,
     pub actual: String,
 }
 
-impl std::fmt::Display for CandidateDestinationMoved {
+impl std::fmt::Display for CandidateDestinationBaseMismatch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "candidate destination HEAD moved: expected {}, found {}",
-            self.expected, self.actual
+            "candidate destination HEAD {} differs from the candidate base {}: the destination is checked out at neither the expected base nor the candidate commit",
+            self.actual, self.expected
         )
     }
 }
-impl std::error::Error for CandidateDestinationMoved {}
-impl From<CandidateDestinationMoved> for Error {
-    fn from(error: CandidateDestinationMoved) -> Self {
+impl std::error::Error for CandidateDestinationBaseMismatch {}
+impl From<CandidateDestinationBaseMismatch> for Error {
+    fn from(error: CandidateDestinationBaseMismatch) -> Self {
         Error::new(homeboy_core::ErrorCode::ValidationInvalidArgument, error.to_string(),
             json!({"field": "promotion.candidate.base_sha", "expected": error.expected, "actual": error.actual}))
             .with_source(error)

@@ -2395,7 +2395,7 @@ mod committed_harvest_tests {
             assert!(promote(options(&outcome, &second.run_id, false))
                 .unwrap_err()
                 .message
-                .contains("HEAD moved"));
+                .contains("differs from the candidate base"));
             git(&workspace, &["reset", "--soft", &base]);
             let promoted = promote(options(&outcome, &second.run_id, false)).unwrap();
             assert_eq!(promoted.status, AgentTaskPromotionStatus::Applied);
