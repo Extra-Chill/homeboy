@@ -1,6 +1,6 @@
 //! `homeboy runs watch <run-id>` — block until a run reaches a terminal state.
 //!
-//! An offloaded `homeboy bench` / `runner exec` either buffers remote output
+//! An offloaded `homeboy workload run --kind bench` / `runner exec` either buffers remote output
 //! with no progress visibility or, when returning after durable handoff,
 //! becomes a ghost: nothing tells the operator it finished. `runs watch` closes
 //! that gap. It polls the persisted observation store — the same mirrored record
@@ -291,7 +291,7 @@ mod tests {
             started_at: "2026-05-02T16:46:46Z".to_string(),
             finished_at: (status != "running").then(|| "2026-05-02T16:50:00Z".to_string()),
             status: status.to_string(),
-            command: Some("homeboy bench".to_string()),
+            command: Some("homeboy workload run --kind bench".to_string()),
             cwd: Some("/tmp/homeboy-fixture".to_string()),
             homeboy_version: Some("test-version".to_string()),
             git_sha: Some("abc123".to_string()),

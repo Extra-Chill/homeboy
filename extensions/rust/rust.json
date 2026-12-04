@@ -1,6 +1,6 @@
 {
   "name": "Rust",
-  "version": "1.37.16",
+  "version": "1.38.0",
   "source_url": "https://github.com/Extra-Chill/homeboy",
   "icon": "gearshape.2.fill",
   "description": "Cargo CLI integration for Rust components",
@@ -124,11 +124,19 @@
       "inline_tests": true
     }
   },
-  "bench": {
-    "extension_script": "scripts/bench/bench-runner.sh",
-    "runtime_helpers": [
-      { "id": "runtime-settings" }
-    ]
+  "workloads": {
+    "bench": {
+      "script": "scripts/workload/bench-workload.sh",
+      "runtime_helpers": [
+        { "id": "runtime-settings" }
+      ],
+      "list_probes": [{ "type": "script" }],
+      "compare": {
+        "metrics": [
+          { "name": "p95_ms", "per_case": true, "direction": "lower_is_better", "regression_threshold": 5.0 }
+        ]
+      }
+    }
   },
   "settings": [
     {

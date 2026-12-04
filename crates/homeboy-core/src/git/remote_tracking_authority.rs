@@ -159,7 +159,15 @@ fn authority_error(
     let owner = owner
         .filter(|owner| !owner.is_empty())
         .unwrap_or_else(|| "unknown owner".to_string());
-    Error::git_command_failed(format!("{operation} exhausted its caller deadline waiting for remote-tracking authority at {} (owner: {}; lock: {}): {error}", common_dir.display(), owner, lock_path.display()))
+    // An exhausted wait means a live owner still holds the lock (the OS drops
+    // a dead owner's lock): contention, which a later attempt can clear.
+    let contended = error.kind() == std::io::ErrorKind::TimedOut;
+    let error = Error::git_command_failed(format!("{operation} exhausted its caller deadline waiting for remote-tracking authority at {} (owner: {}; lock: {}): {error}", common_dir.display(), owner, lock_path.display()));
+    if contended {
+        error.with_retryable(true)
+    } else {
+        error
+    }
 }
 
 fn report_authority_attempt() {
@@ -200,6 +208,7 @@ mod tests {
         )
         .expect_err("held authority must time out");
         assert!(error.message.contains("pid=foreign operation=holder"));
+        assert_eq!(error.retryable, Some(true), "contention is transient");
     }
 
     fn repository(path: &Path) {

@@ -48,8 +48,10 @@ use crate::core::io::output_file::{write_output_file_atomically, OutputWriteOpti
 #[cfg(all(test, unix))]
 mod ai_tests;
 mod batch;
+mod host_only;
 mod observation;
 pub(super) mod raw_output;
+pub(crate) mod workflow_test;
 
 const DETACHED_REVIEW_RUN_ID_ENV: &str = "HOMEBOY_DETACHED_REVIEW_RUN_ID";
 const DETACHED_OWNERSHIP_TRANSFER_DEADLINE: Duration = Duration::from_secs(5);
@@ -703,11 +705,14 @@ pub fn run(mut args: ReviewArgs) -> CmdResult<Value> {
                 requested_source.as_deref(),
                 "lint",
             )
+            .map(host_only::with_placement)
         }
         Some(ReviewCommand::Test(test_args)) => {
             let deadline = ReviewPreflightDeadline::start();
             let requested_source = test_args.release_readiness_source.clone();
             let component = load_component_with_deadline(&test_args.comp, deadline)?;
+            let comparison = host_only::Comparison::prepare(&test_args, &component);
+            let exact_comparison = test_args.review_exact_test_ids.is_some();
             let result = prepare_local_review_dependencies(
                 &component,
                 &None,
@@ -715,12 +720,19 @@ pub fn run(mut args: ReviewArgs) -> CmdResult<Value> {
                 test_args.comp.path.is_some(),
             )
             .and_then(|()| test::run(test_args));
-            to_value_with_readiness_provenance(
+            let (mut value, mut code) = to_value_with_readiness_provenance(
                 result,
                 &component,
                 requested_source.as_deref(),
                 "test",
             )
+            .map(host_only::with_placement)?;
+            if exact_comparison {
+                host_only::attach_comparison_identity(&mut value, &component.local_path);
+            } else if let Some(comparison) = comparison.filter(|_| code != 0) {
+                comparison.diagnose(&mut value, &mut code);
+            }
+            Ok((value, code))
         }
         Some(ReviewCommand::Batch(child)) => to_value(batch::run(child, args)),
         Some(ReviewCommand::Build(build_args)) => to_value(build::run(build_args)),
@@ -1346,16 +1358,39 @@ pub(crate) fn detach_changed_only_summary(
                 )
             });
     }
-    println!(
-        "{}",
-        serde_json::json!({
-            "schema": "homeboy/review-local-handoff/v1",
-            "run_id": run_id,
-            "status": "running",
-            "watch_command": format!("homeboy runs watch {run_id}"),
-        })
-    );
+    let mut handoff = serde_json::json!({
+        "schema": "homeboy/review-local-handoff/v1",
+        "run_id": run_id,
+        "status": "running",
+    });
+    add_handoff_commands(&mut handoff, normalized_args, Some(&run_id));
+    println!("{handoff}");
     Ok(Some(0))
+}
+
+/// Add copyable controller-side commands to a review handoff. Watching or
+/// reading logs inspects the existing run; retrying with `--wait` starts work.
+pub(crate) fn add_handoff_commands(
+    handoff: &mut serde_json::Value,
+    argv: &[String],
+    run_id: Option<&str>,
+) {
+    let mut wait_argv = argv.to_vec();
+    let owned_len = crate::command_capability::homeboy_owned_args(argv).len();
+    if let Some(index) = wait_argv[..owned_len]
+        .iter()
+        .position(|arg| arg == "--no-wait")
+    {
+        wait_argv.remove(index);
+    }
+    wait_argv.splice(..1, ["homeboy".to_string(), "--wait".to_string()]);
+    let wait_argv = super::utils::execution_provenance::redact_execution_argv(&wait_argv);
+    handoff["wait_command"] = homeboy_engine_primitives::shell::quote_args(&wait_argv).into();
+    if let Some(run_id) = run_id {
+        let run_id = homeboy_engine_primitives::shell::shell_arg(run_id);
+        handoff["watch_command"] = format!("homeboy runs watch {run_id}").into();
+        handoff["logs_command"] = format!("homeboy runs logs {run_id}").into();
+    }
 }
 
 fn prepare_local_review_dependencies(
@@ -1906,6 +1941,7 @@ fn scope_flag_suffix(args: &ReviewArgs, include_changed_only: bool) -> String {
 
 fn build_lint_args(args: &ReviewArgs, review_context: &ReviewExecutionContext) -> lint::LintArgs {
     lint::LintArgs {
+        no_wait: false,
         comp: args.effective_component_args().clone(),
         release_readiness_source: None,
         // Capture extension chatter for markdown without dropping lint findings.
@@ -1939,8 +1975,10 @@ fn build_lint_args(args: &ReviewArgs, review_context: &ReviewExecutionContext) -
 
 fn build_test_args(args: &ReviewArgs, review_context: &ReviewExecutionContext) -> test::TestArgs {
     test::TestArgs {
+        no_wait: false,
         comp: args.effective_component_args().clone(),
         release_readiness_source: None,
+        review_exact_test_ids: None,
         extension_override: args.extension_override.clone(),
         skip_lint: true,
         coverage: false,
@@ -1965,6 +2003,7 @@ fn build_test_args(args: &ReviewArgs, review_context: &ReviewExecutionContext) -
         // The markdown renderer owns stdout; retain child output in run evidence.
         json_summary: args.summary || args.report.as_deref() == Some("pr-comment"),
         preflight_only: false,
+        preview: false,
         restore_checkout: true,
     }
 }

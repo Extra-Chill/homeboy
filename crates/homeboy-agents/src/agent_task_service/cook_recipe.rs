@@ -3399,15 +3399,15 @@ fn consume_claimed_with_dispatcher_policy(
     // Validate once, then feed every pre-pass failure to the same settlement
     // owner. Recipe identity/transport failures remain permanent; request and
     // reconciliation failures retain their declared retryability.
-    let preparation = (|| -> std::result::Result<(), (Error, bool)> {
+    let preparation = (|| -> std::result::Result<bool, (Error, bool)> {
         let recipe = store
             .load_recipe(&cook_id)
             .map_err(|error| (error, false))?;
-        if !recipe
+        let Some(attempt) = recipe
             .attempts
             .iter()
-            .any(|attempt| attempt.run_id == run_id)
-        {
+            .find(|attempt| attempt.run_id == run_id)
+        else {
             return Err((
                 Error::validation_invalid_argument(
                     "cook_continuation.run_id",
@@ -3417,6 +3417,18 @@ fn consume_claimed_with_dispatcher_policy(
                 ),
                 false,
             ));
+        };
+        if let Some(publication) = lifecycle_store
+            .read_record(&run_id)
+            .ok()
+            .and_then(|record| {
+                super::cook_continuation::external_candidate_publication(&recipe, attempt, &record)
+            })
+        {
+            lifecycle_store
+                .record_cook_finalization(&run_id, publication)
+                .map_err(|error| (error, true))?;
+            return Ok(true);
         }
         let transport = cook_attempt_transport(&recipe, &run_id, None, dispatcher)
             .map_err(|error| (error, false))?;
@@ -3438,16 +3450,23 @@ fn consume_claimed_with_dispatcher_policy(
                 (error, retry)
             })?;
         }
-        Ok(())
+        Ok(false)
     })();
-    if let Err((error, retry)) = preparation {
-        let decision = if retry {
-            ContinuationDecision::Retry
-        } else {
-            ContinuationDecision::Fail(error.message.clone())
-        };
-        settle_continuation(claim, decision)?;
-        return Err(error);
+    match preparation {
+        Ok(true) => {
+            claim.complete()?;
+            return Ok(0);
+        }
+        Ok(false) => {}
+        Err((error, retry)) => {
+            let decision = if retry {
+                ContinuationDecision::Retry
+            } else {
+                ContinuationDecision::Fail(error.message.clone())
+            };
+            settle_continuation(claim, decision)?;
+            return Err(error);
+        }
     }
     lifecycle_store.mutate_record(&run_id, |record| {
         let progress = record

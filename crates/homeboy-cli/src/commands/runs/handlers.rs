@@ -20,11 +20,11 @@ use homeboy::runner::readonly_probe;
 use homeboy::runner::runners as runner;
 use homeboy_engine_primitives::shell::shell_arg;
 
-use super::bench::run_contains_scenario;
 use super::common::{
     active_runner_job_run_summary_if_durable, directory_publication_guidance_for_artifacts,
 };
 use super::common::{run_summaries_with_artifact_indexes, RunSummary};
+use super::run_contains_scenario;
 use super::types::{
     actionable_for_run_detail, actionable_for_run_list, RunDetail, RunsArtifactArgs,
     RunsArtifactCommand, RunsArtifactCommandHint, RunsArtifactGetArgs, RunsArtifactGetHandleArgs,
@@ -666,7 +666,7 @@ mod runner_enrichment_tests {
             component_id: Some("homeboy".to_string()),
             started_at: "2026-01-01T00:00:00Z".to_string(),
             status: RunStatus::Running.as_str().to_string(),
-            command: Some("homeboy bench".to_string()),
+            command: Some("homeboy workload run --kind bench".to_string()),
             metadata_json: metadata,
             ..Default::default()
         }

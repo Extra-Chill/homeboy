@@ -31,7 +31,7 @@ the higher-level system model and core/extension boundary, see
 - `bench` — Benchmark execution policy.
 - `lab` — Preferred runner and runner workspace retention policy.
 - `agent_task` — Default backend, secret sources, provider rotation policy, and optional independently signed acceptance verification for agent-task dispatch. `acceptance_verifier` uses controller-owned `trust: { kind: hmac_sha256, key_id, key_env }`; Homeboy removes `key_env` from the verifier subprocess, verifies its base64 HMAC-SHA-256 over the canonical verdict binding, and stores the signature plus key ID with the durable run record. `prompt_templates` holds the operator's per-purpose agent prompt templates; see [Agent-task prompt templates](prompt-templates.md).
-- `notifications` — Notification delivery policy for route-less completed operations.
+- `notifications` — Default notification transport for Cook route resolution and route-less completed operations.
 - `github_hosts` — Host-scoped environment for `gh` and remote-capable Git subprocesses, keyed by hostname. Component-level `github.hosts` entries override these global defaults. Git applies matching host proxy/env only to the child process so stored remotes and persistent Git config stay unchanged.
 - `settings` — Generic extension and executor settings, addressed through `/settings/...`.
 - `release_gate` — Routing safety policy for release-gate hot commands.
@@ -118,7 +118,7 @@ own arguments.
 - `limit` — Maximum records inspected per cleanup invocation (default: 1000).
 - `controller_scratch_recovery_days` — Age after which a terminal run's controller scratch recovery directory (`<artifact_root>/controller-scratch-recovery/<run>`) is reclaimed by the `controller-scratch` cleanup category (default: 14). A run that is still active, or that still has a scratch lease on disk, keeps its recovery.
 - `release_artifact_max_count` — Maximum published versions retained per repository in the durable release artifact store (default: 5). The newest release of every repository is always retained regardless of this value.
-- `release_artifact_max_bytes` — Byte budget for retained release artifacts, per repository (default: 2 GiB). Applies alongside `release_artifact_max_count`; the stricter bound wins. A count alone cannot bound this store because per-release payloads span two orders of magnitude across repositories (#14223).
+- `release_artifact_max_bytes` — Byte budget for retained release artifacts, per repository (default: 2 GiB). Applies alongside `release_artifact_max_count`; the stricter bound wins. A count alone cannot bound this store because per-release payloads span two orders of magnitude across repositories.
 - `shared_store_days` — Age threshold for shared Cargo target stores.
 - `shared_store_max_bytes` — Byte budget for shared Cargo target stores.
 - `shared_store_lease_seconds` — Lease TTL that keeps an in-use shared Cargo target store alive.
@@ -153,7 +153,7 @@ persisted default that would silently apply to every future sweep.
 
 ### `NotificationConfig`
 
-- `default_transport` — Optional installed extension transport used only when a completed operation has no persisted route.
+- `default_transport` — Optional installed extension transport used when a completed operation has no persisted route. Cook and cook-batch also consult its resolver at launch when no explicit or propagated notification context is present.
 - `transport_env` — Non-secret environment every notification transport on this host runs with, whichever process delivers (CLI, local daemon, or runner service daemon). A variable the delivering process sets itself wins. Secret-looking keys are refused; pass secrets as `*_FILE` paths.
 
 ### `ResidentServiceConfig`

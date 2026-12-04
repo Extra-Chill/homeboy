@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 
 use homeboy_extension_contract::{WorkloadCompareConfig, WorkloadResult, WorkloadSafetyClass};
+use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 use crate::observation::{runs_service, ArtifactRecord, ObservationStore, RunRecord};
@@ -12,6 +13,43 @@ use super::{
     WORKLOAD_ARTIFACT_KIND, WORKLOAD_COMPARE_METADATA_KEY, WORKLOAD_PATH_METADATA_KEY,
     WORKLOAD_RESULT_ARTIFACT_KIND,
 };
+
+/// The workload and case ids a finished workload run recorded on its run row,
+/// so scenario filters answer from the row without reading the envelope.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkloadRunCases {
+    pub workload_id: Option<String>,
+    pub case_ids: Option<Vec<String>>,
+}
+
+impl WorkloadRunCases {
+    /// The ids `result` reports, falling back to the requested workload id.
+    pub fn from_result(result: Option<&WorkloadResult>, requested: Option<&str>) -> Self {
+        Self {
+            workload_id: result
+                .and_then(|result| result.workload_id.clone())
+                .or(requested.map(str::to_string)),
+            case_ids: result.map(|result| {
+                result
+                    .cases
+                    .iter()
+                    .map(|case| case.case_id.clone())
+                    .collect()
+            }),
+        }
+    }
+
+    /// The ids recorded on `run`; empty when the run is not a workload run.
+    pub fn of_run(run: &RunRecord) -> Self {
+        Self::deserialize(&run.metadata_json).unwrap_or_default()
+    }
+
+    /// Whether the run is workload `id` or ran a case named `id`.
+    pub fn contains(&self, id: &str) -> bool {
+        self.workload_id.as_deref() == Some(id)
+            || self.case_ids.iter().flatten().any(|case_id| case_id == id)
+    }
+}
 
 /// A persisted workload run with its parsed envelope.
 #[derive(Debug, Clone)]

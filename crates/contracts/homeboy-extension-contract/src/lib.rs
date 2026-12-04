@@ -121,13 +121,7 @@ pub use test_results::{MainTestWorkflowResult, TestCommandOutput, TestRunWorkflo
 pub use test_workflow::{
     ChangeType, DriftReport, DriftedTest, ProductionChange, RawTestOutput, TestBaselineComparison,
 };
-pub use trace_parsing::{
-    TraceArtifact, TraceAssertion, TraceAssertionStatus, TraceCanonicalCheck,
-    TraceComponentsProvenance, TraceDependencyProvenance, TraceEvent, TraceEvidenceMetadata,
-    TraceGitProvenance, TraceList, TraceRuntimeAssetProvenance, TraceScenario, TraceSpanDefinition,
-    TraceSpanResult, TraceSpanStatus, TraceStatus, TraceTemporalAssertionDefinition,
-    TraceToolchainProvenance,
-};
+pub use trace_parsing::{TraceAssertion, TraceAssertionStatus};
 pub mod ci_config;
 pub mod ci_context;
 pub mod lint_result;
@@ -208,8 +202,6 @@ pub mod source_metadata_repair;
 pub mod test_drift;
 pub mod test_inventory_config;
 pub mod trace_config;
-pub mod trace_preview;
-pub mod trace_results;
 pub mod trace_spec;
 pub mod update_output;
 pub mod version;

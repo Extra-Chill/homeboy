@@ -7,8 +7,8 @@ Run scoped lint + test in a single invocation against PR-style changes.
 Before lint or test starts, review persists its observation and writes a
 newline-delimited `homeboy/review-lifecycle/v1` JSON event to stderr. The event
 contains the canonical `run_id` and exact `runs show`, `runs watch`, and `runs
-cancel` commands. Stdout remains the existing final result envelope. If the
-foreground client is interrupted, attach without starting duplicate work:
+cancel` commands. If the foreground client is interrupted, attach without
+starting duplicate work:
 
 ```bash
 homeboy review --run-id <run-id>
@@ -75,11 +75,22 @@ does not pass, even if the report recommends a PR to drop.
 
 ## Individual Quality Gates
 
+`review lint` and `review test` wait for the final result when stdout is a
+terminal. Use `--no-wait` to opt out. With piped or redirected stdout, eligible
+runs hand off durably by default; pass `--wait` to get the terminal result and
+exit status. Placement and eligibility for durable handoff are unchanged.
+
+A run handoff includes `watch_command` and `logs_command` for the existing run,
+and `wait_command` to repeat the invocation in waiting mode. Use watch or logs
+to inspect the original run without starting another one. For a detached local
+review, `runs logs` shows the latest persisted progress and any stage results or
+terminal error, not a stream of the worker's output.
+
 Review lint rejects manual changes to configured version fields unless authorized
 by release provenance or `release.manual_version_targets`. Dependency and lockfile
 changes are allowed when configured versions remain unchanged, including derived
-and extension-declared lockfiles. `release.manual_release_lockfiles` remains
-accepted for compatibility but is no longer needed to exempt lockfile edits.
+and extension-declared lockfiles. `release.manual_release_lockfiles` is
+accepted but has no effect; lockfile edits need no exemption.
 
 ### Independent AI review
 
@@ -161,11 +172,13 @@ Use `homeboy review lint`, `homeboy review test`, `homeboy review build`, and
 Under the default `--placement auto`, `review lint` and `review test` with a
 `--changed-since` scope of at most 25 changed files run locally: a quick check
 on a small diff finishes faster than a Lab round-trip. Only a `hot` controller
-still promotes them to Lab. Larger changed sets and full-component runs keep
-the default Lab offload. `--placement lab` (or `--runner <id>`) always
-offloads, and `--placement local` always stays local. When Homeboy auto-selects
-a Lab runner, it prints the offload and its reason (`--placement lab`,
-controller pressure, or the command's default Lab routing for that scope).
+still promotes them to Lab. Larger changed sets and portable full-component
+runs prefer a ready Lab runner even when the controller is cool. With no ready
+runner, local execution is still subject to controller admission.
+`--placement lab` (or `--runner <id>`) requires Lab; `--placement local` keeps
+the primary run local. Terminal results identify the execution location and
+reason in `placement`. Automatic offloads also explain the routing decision on
+stderr.
 
 ### `review lint`
 
@@ -201,6 +214,40 @@ Runs the test workflow. Common flags: `--skip-lint`, `--coverage`,
 `--coverage-min`, `--analyze`, `--changed-since`, `--ci-job`, `--differential`, `--json-summary`, and trailing
 test-runner args after `--`.
 
+For an unmodified Rust suite run on a clean Git checkout, a local failure
+with exact test IDs can trigger a comparison on a ready remote Lab runner.
+Homeboy reruns only those IDs at the same commit. Tests confirmed to pass
+there are listed under `host_only`; `environment_diagnosis` records observed
+OS, architecture, and toolchain differences, not a proven root cause.
+Reproduced failures remain blocking in `candidate_failed_tests`. If all
+failures are classified `host_only`, the command exits successfully and keeps
+the original local evidence for inspection. Without a comparable terminal
+result (for example, if the runner is unavailable or skips a test), the
+original failure remains unchanged.
+
+Use `homeboy review test <component> --preview` to inspect the test plan
+without running it. If the component has no test script or test extension,
+Homeboy derives local gates from `.github/workflows/*.yml` and `*.yaml` that
+trigger on `pull_request`. It matches `paths` and `paths-ignore` against the
+checkout's changes since `--changed-since` or the default branch. Without a
+known default branch it compares against the parent commit, if available.
+Use `--path .` for an unregistered checkout.
+
+The JSON plan shows each command's workflow, job, step, working directory,
+and any skipped items with reasons. Supported shell steps run in job order
+on the local machine, using its installed tools; this does not provision a
+GitHub runner or reproduce matrices, services, expression contexts, or
+third-party actions. A plan with no selected commands runs no tests. Only
+run workflow-derived gates from a checkout whose scripts you trust.
+
+For supported `Extra-Chill/homeboy-action` steps and its reusable `ci.yml`,
+Homeboy uses the workflow's literal test command options, shared `args`,
+component directory, and scope even if the component already has test
+configuration. This reproduces the test invocation, not CI provisioning,
+sharding, or differential orchestration. Passing explicit test-runner options
+such as `--ci-job` or trailing runner arguments keeps the native component
+invocation instead.
+
 With `--path` pointing to a package inside a repository, dependency setup
 hydrates that package rather than installing dependencies at ancestor workspace
 roots. Lab still stages the whole repository so package-relative references to
@@ -225,8 +272,8 @@ accepts jobs, then runs the same command with `--runner <id> --wait` from the
 source workspace. It prints `homeboy/runner-wait-step/v1` with `status:
 "deferred"` and the `job_id`; inspect it with `homeboy daemon jobs show <id>
 --full`. An identical deferral of unchanged workspace content converges on the
-same step. With `--wait` the command fails instead, because a queued step is
-not a test result.
+same step. When waiting (by default on a terminal, or with `--wait`), the
+command fails instead, because a queued step is not a test result.
 
 ### `review build`
 
@@ -456,4 +503,3 @@ homeboy review my-plugin --changed-since=main --report=pr-comment
 ## Related
 
 - `homeboy review lint <component> --fix` — apply the extension's lint fixers after review identifies fixable findings
-- Issue [#1500](https://github.com/Extra-Chill/homeboy/issues/1500) — design and motivation

@@ -46,7 +46,8 @@ pub(crate) fn render_agent_task_summary(
             AgentTaskSummaryKind::Cook
                 | AgentTaskSummaryKind::Status
                 | AgentTaskSummaryKind::Recover
-        ) && !summary.starts_with("Cook preview")
+        ) && payload["schema"] != homeboy::agents::agent_task_service::COOK_STATUS_BATCH_SCHEMA
+            && !summary.starts_with("Cook preview")
             && !summary.contains("Placement:")
         {
             summary.truncate(summary.trim_end().len());
@@ -807,11 +808,24 @@ fn render_cook_preview_summary(payload: &Value) -> Option<String> {
         format!("Model: {model}"),
         format!("Destination: {destination}"),
         format!("Gates: {public_gates} public, {private_gates} private"),
-        format!(
-            "Replay: {}",
-            homeboy::core::engine::shell::quote_args(&replay)
-        ),
     ];
+    if let Some(entries) = resolved.pointer("/gates/entries").and_then(Value::as_array) {
+        for gate in entries {
+            let Some(source) = gate["source"].as_str() else {
+                continue;
+            };
+            let program = if let Some(path) = gate["path"].as_str() {
+                let first_line = gate["first_line"].as_str().unwrap_or_default();
+                format!("{path}: {first_line}")
+            } else {
+                gate["command"].as_str().unwrap_or("<redacted>").to_string()
+            };
+            lines.push(format!(
+                "  {source}: {}",
+                program.replace('\r', "\\r").replace('\n', "\\n")
+            ));
+        }
+    }
     if let Some(limit) = resolved
         .pointer("/gates/timeout_seconds")
         .and_then(Value::as_u64)
@@ -821,13 +835,14 @@ fn render_cook_preview_summary(payload: &Value) -> Option<String> {
             .and_then(Value::as_u64)
             .map(|seconds| format!(", no-progress limit {seconds}s"))
             .unwrap_or_default();
-        lines.insert(
-            6,
-            format!(
-                "Gate limits: {limit}s per gate{no_progress} (on Lab, dependency setup counts toward the gate limit)"
-            ),
-        );
+        lines.push(format!(
+            "Gate limits: {limit}s per gate{no_progress} (on Lab, dependency setup counts toward the gate limit)"
+        ));
     }
+    lines.push(format!(
+        "Replay: {}",
+        homeboy::core::engine::shell::quote_args(&replay)
+    ));
     if let Some(deferred) = resolved
         .pointer("/gate_contract_validation/deferred_public")
         .and_then(Value::as_array)
@@ -1227,8 +1242,43 @@ fn pressure_evidence_lines(lines: &mut Vec<String>, blocker: &Value, details: &V
     }
 }
 
+fn render_batch_status_summary(payload: &Value) -> Option<String> {
+    use std::fmt::Write;
+
+    let rows = payload["rows"].as_array()?;
+    let mut summary =
+        String::from("COOK ID\tSTATE\tPR URL\tGATES (passed/failed/pending)\tELAPSED");
+    for row in rows {
+        let gates = &row["gates"];
+        let gates = if gates.is_null() {
+            "-".to_string()
+        } else {
+            format!(
+                "{}/{}/{}",
+                gates["passed"], gates["failed"], gates["pending"]
+            )
+        };
+        let elapsed = row["elapsed_ms"]
+            .as_u64()
+            .map(|ms| format!("{:.3}s", ms as f64 / 1000.0))
+            .unwrap_or_else(|| "-".to_string());
+        let _ = write!(
+            summary,
+            "\n{}\t{}\t{}\t{gates}\t{elapsed}",
+            row["cook_id"].as_str().unwrap_or("-"),
+            row["state"].as_str().unwrap_or("unknown"),
+            row["pr_url"].as_str().unwrap_or("-"),
+        );
+    }
+    Some(summary)
+}
+
 fn render_status_summary(payload: &Value) -> Option<String> {
-    if string_value(payload, &["schema"])? != "homeboy/control-plane-run/v1" {
+    let schema = string_value(payload, &["schema"])?;
+    if schema == homeboy::agents::agent_task_service::COOK_STATUS_BATCH_SCHEMA {
+        return render_batch_status_summary(payload);
+    }
+    if schema != "homeboy/control-plane-run/v1" {
         return None;
     }
     let run_id = string_value(payload, &["run"])?;

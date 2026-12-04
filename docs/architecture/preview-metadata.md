@@ -84,10 +84,9 @@ the client during cleanup on success or failure.
 
 Native trace metadata uses `schema: "homeboy/preview/v1"`,
 `provider: "homeboy-native"`, and includes `session_id`, `public_host`,
-`ingress_url`, `client_command`, and `log_paths` when available. The concrete
-ingress daemon and reverse client implementations are tracked by #4090 and
-#4092; this trace contract is intentionally limited to the lifecycle seam they
-must satisfy.
+`ingress_url`, `client_command`, and `log_paths` when available. This trace
+contract is intentionally limited to the lifecycle seam that ingress daemon and
+reverse client implementations must satisfy.
 
 ## Trace Public Preview Assets
 
@@ -139,8 +138,7 @@ fields in the same report so reviewer artifacts can distinguish browser/client
 errors from tunnel ingress or origin delivery gaps.
 
 Use this core gate for generic HTTP asset fanout proof. Product-specific proofs,
-such as Sample Runtime or WooCommerce asset lists for Extra-Chill/homeboy#4062,
-should live in the owning rig or extension and consume this generic
+such as Sample Runtime or WooCommerce asset lists, should live in the owning rig or extension and consume this generic
 `asset_fanout` contract.
 
 ## Persistence

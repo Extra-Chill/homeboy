@@ -106,11 +106,30 @@ impl LabGateTransport for NativeLabGateTransport {
 /// Read the receipt of a finished gate job a controller submitted but did not
 /// live to see finish, through the same terminal projection that controller
 /// would have applied (#18727). The submission record names the request the
-/// job ran and where it wrote its receipt; a job without one, or submitted for
+/// job ran, the closure it sealed and where it wrote its receipt; a job
+/// without one, or submitted for
 /// another request, has nothing to adopt. Never waits on a running gate.
 fn finished_gate_job_receipt(
     request: &LabGateRequest,
     job: &LabGateSubmittedJob,
+) -> Result<Option<LabGateReceipt>> {
+    adopt_finished_gate_job(request, job, || {
+        crate::execution::observe_daemon_job_until_terminal(
+            &job.runner_id,
+            &job.job_id,
+            std::time::Duration::from_secs(30),
+            &|| false,
+        )
+    })
+}
+
+/// Settle an adopted job against the extension closure its submitting
+/// controller sealed and recorded with the submission, never against the
+/// controller's current extension directories (#20098).
+fn adopt_finished_gate_job(
+    request: &LabGateRequest,
+    job: &LabGateSubmittedJob,
+    observe_terminal: impl FnOnce() -> Result<crate::execution::DaemonTerminalObservation>,
 ) -> Result<Option<LabGateReceipt>> {
     let text = |key: &str| job.submission.get(key).and_then(serde_json::Value::as_str);
     if text("schema")
@@ -119,23 +138,28 @@ fn finished_gate_job_receipt(
     {
         return Ok(None);
     }
-    let (Some(controller_run_id), Some(receipt_file)) =
-        (text("controller_run_id"), text("receipt_file"))
-    else {
+    let (Some(controller_run_id), Some(receipt_file), Some(sealed_provenance)) = (
+        text("controller_run_id"),
+        text("receipt_file"),
+        job.submission.get("sealed_provenance"),
+    ) else {
         return Ok(None);
     };
+    let sealed_provenance: Vec<
+        homeboy_agents::agent_task_gate::AgentTaskGateExtensionInputProvenance,
+    > = serde_json::from_value(sealed_provenance.clone()).map_err(|error| {
+        Error::invalid_argument(
+            "gate.resources",
+            format!("submitted Lab gate job has an unreadable sealed closure: {error}"),
+        )
+    })?;
     if text("request_sha256") != Some(request.identity()?.as_str()) {
         return Err(Error::invalid_argument(
             "gate.receipt",
             "finished Lab gate job ran another request than this gate",
         ));
     }
-    let terminal = crate::execution::observe_daemon_job_until_terminal(
-        &job.runner_id,
-        &job.job_id,
-        std::time::Duration::from_secs(30),
-        &|| false,
-    )?;
+    let terminal = observe_terminal()?;
     let resource_run = homeboy_core::engine::run_dir::RunDir::create()?;
     let invocation = homeboy_core::engine::invocation::InvocationGuard::acquire(
         &resource_run,
@@ -144,13 +168,6 @@ fn finished_gate_job_receipt(
     let tmp_dir = invocation.context().tmp_dir.clone();
     std::fs::create_dir_all(&tmp_dir)
         .map_err(|error| Error::internal_io(error.to_string(), None))?;
-    // Sealing the declared closure is deterministic: it reproduces the
-    // provenance the submitting controller sealed before submission.
-    let (_, sealed_provenance) =
-        homeboy_agents::agent_task_gate::placement::seal_extension_resources(
-            &tmp_dir.join("adopted-resources"),
-            &request.environment.extension_inputs,
-        )?;
     let receipt = settle_terminal_gate_job(
         TerminalGateJob {
             request,
@@ -1011,19 +1028,15 @@ fn execute_owned(
         "resource_snapshot": snapshot.snapshot_identity,
         "private_input_sha256": at_files.iter().map(|spec| &spec.content_sha256).collect::<Vec<_>>(),
     });
-    // What a later controller needs to read this job's receipt back and bind
-    // it to the request it ran, recorded with the submitted job (#18727).
-    let submission = |evidence_run_id: Option<&str>| -> Result<serde_json::Value> {
-        Ok(serde_json::json!({
-            "schema": homeboy_agents::agent_task_gate::placement::LAB_GATE_JOB_SUBMISSION_SCHEMA,
-            "request_sha256": request.identity()?,
-            "candidate": request.candidate,
-            "gate_index": request.index,
-            "controller_run_id": run_id,
-            "evidence_run_id": evidence_run_id,
-            "receipt_file": receipt_file,
-            "materialization": materialization,
-        }))
+    let submission = |evidence_run_id: Option<&str>| {
+        gate_job_submission(
+            request,
+            run_id,
+            evidence_run_id,
+            &receipt_file,
+            &materialization,
+            &sealed_provenance,
+        )
     };
     let mut execution = crate::RunnerExecRequest::new(&request.runner_id, options);
     execution.workspace_ref = Some(candidate.workspace_ref);
@@ -1092,12 +1105,16 @@ fn execute_owned(
     let last_heartbeat = std::cell::Cell::new(None::<std::time::Instant>);
     let heartbeat_error = std::cell::RefCell::new(None);
     let stop_requested = std::cell::Cell::new(false);
-    let cancelled = || {
+    let job_start = GateJobStart::new(&request.runner_id, job_id);
+    let previous_wait = std::cell::RefCell::new(None::<String>);
+    let on_status = |job: &homeboy_core::api_jobs::Job, waiting_for: Option<&str>| -> Result<()> {
         if let Some(policy) = supervision {
-            if last_heartbeat
-                .get()
-                .is_none_or(|last| last.elapsed() >= policy.heartbeat_interval)
+            if previous_wait.borrow().as_deref() != waiting_for
+                || last_heartbeat
+                    .get()
+                    .is_none_or(|last| last.elapsed() >= policy.heartbeat_interval)
             {
+                previous_wait.replace(waiting_for.map(str::to_owned));
                 last_heartbeat.set(Some(std::time::Instant::now()));
                 let status = homeboy_agents::agent_task_gate::AgentTaskGateLiveStatus {
                     visibility: request.visibility,
@@ -1106,26 +1123,22 @@ fn execute_owned(
                     runner_job_id: Some(job_id.to_string()),
                     last_progress_ms_ago: None,
                     progress: None,
-                    output_tail: format!(
-                        "waiting for admitted runner gate on {} (job {job_id})",
-                        request.runner_id
-                    ),
+                    admission_wait: waiting_for.map(|reason| {
+                        homeboy_agents::agent_task_gate::GateAdmissionWait {
+                            waiting_for: reason.to_owned(),
+                            next_check_at: chrono::Utc::now()
+                                + crate::execution::DAEMON_TERMINAL_WAIT_MAX_BACKOFF,
+                        }
+                    }),
+                    output_tail: String::new(),
                 };
                 if let Err(error) = (policy.on_heartbeat)(&status) {
-                    *heartbeat_error.borrow_mut() = Some(error);
+                    *heartbeat_error.borrow_mut() = Some(error.clone());
                     stop_requested.set(true);
-                    return true;
+                    return Err(error);
                 }
             }
         }
-        let cancelled = gate_stop_requested(supervision);
-        if cancelled {
-            stop_requested.set(true);
-        }
-        cancelled
-    };
-    let job_start = GateJobStart::new(&request.runner_id, job_id);
-    let on_status = |job: &homeboy_core::api_jobs::Job| -> Result<()> {
         job_start.observe(job.status, || {
             if request.preflight_only {
                 return Ok(());
@@ -1135,6 +1148,13 @@ fn execute_owned(
             homeboy_agents::agent_task_gate::execution_start::before_command_start()
                 .inspect_err(|_| stop_requested.set(true))
         })
+    };
+    let cancelled = || {
+        let cancelled = gate_stop_requested(supervision);
+        if cancelled {
+            stop_requested.set(true);
+        }
+        cancelled
     };
     let terminal = crate::execution::observe_daemon_job_until_terminal_with(
         &request.runner_id,
@@ -1166,8 +1186,8 @@ fn execute_owned(
                 request.runner_id
             )));
         }
-        Err(error) => {
-            let cancelled_terminal = settle_gate_observation_failure(
+        Err(error) => 'settled: {
+            let settlement = settle_gate_observation_failure(
                 error.clone(),
                 job_id,
                 stop_requested.get(),
@@ -1188,6 +1208,12 @@ fn execute_owned(
                     )
                 },
             )?;
+            let cancelled_terminal = match settlement {
+                // The job finished before the cancel landed: its own
+                // terminal record is the gate's verdict.
+                GateObservationSettlement::Finished(terminal) => break 'settled terminal,
+                GateObservationSettlement::Cancelled(terminal) => terminal,
+            };
             for workspace in [&mut snapshot_workspace, &mut candidate_workspace] {
                 workspace.terminal(crate::WorkspaceTerminalOutcome::Cancelled);
             }
@@ -1239,6 +1265,31 @@ fn execute_owned(
     )?;
     resource_run.finish(true);
     Ok(receipt)
+}
+
+/// What a later controller needs to read a submitted job's receipt back and
+/// bind it to the request it ran, recorded with the submitted job (#18727).
+/// It carries the closure the job runs, so adoption settles against the
+/// sealed package rather than the controller's live extensions (#20098).
+fn gate_job_submission(
+    request: &LabGateRequest,
+    controller_run_id: &str,
+    evidence_run_id: Option<&str>,
+    receipt_file: &str,
+    materialization: &serde_json::Value,
+    sealed_provenance: &[homeboy_agents::agent_task_gate::AgentTaskGateExtensionInputProvenance],
+) -> Result<serde_json::Value> {
+    Ok(serde_json::json!({
+        "schema": homeboy_agents::agent_task_gate::placement::LAB_GATE_JOB_SUBMISSION_SCHEMA,
+        "request_sha256": request.identity()?,
+        "candidate": request.candidate,
+        "gate_index": request.index,
+        "controller_run_id": controller_run_id,
+        "evidence_run_id": evidence_run_id,
+        "receipt_file": receipt_file,
+        "materialization": materialization,
+        "sealed_provenance": sealed_provenance,
+    }))
 }
 
 /// What a controller needs to turn a gate job's terminal daemon record into
@@ -1396,19 +1447,6 @@ fn settle_terminal_gate_job(
     }
     let actual_sources = serde_json::to_value(&receipt.report.environment.extension_inputs)
         .map_err(|error| Error::internal_json(error.to_string(), None))?;
-    let (_, revalidated_provenance) =
-        homeboy_agents::agent_task_gate::placement::seal_extension_resources(
-            &job.tmp_dir.join("revalidated-resources"),
-            &request.environment.extension_inputs,
-        )?;
-    homeboy_agents::agent_task_gate::placement::verify_extension_resource_closure(
-        job.sealed_provenance,
-        &revalidated_provenance,
-    )
-    .map_err(|mut error| {
-        error.details["stage"] = serde_json::json!("controller_closure_revalidation");
-        error
-    })?;
     for (actual, original) in receipt
         .report
         .environment
@@ -1582,23 +1620,48 @@ fn receipt_download_recovers_the_real_receipt_after_a_retryable_failure() {
     );
 }
 
+/// How a gate job settled after the controller asked to stop it.
+enum GateObservationSettlement {
+    /// The job is cancelled on the runner and has no verdict.
+    Cancelled(crate::execution::DaemonTerminalObservation),
+    /// The job reached `Succeeded` or `Failed` on its own before the cancel
+    /// landed; its terminal record is the gate's verdict (#16830).
+    Finished(crate::execution::DaemonTerminalObservation),
+}
+
 /// Observation alone never authorizes stopping a remote job. Only an explicit
 /// supervision stop (including a heartbeat failure) or the gate deadline does.
 /// Until cancellation and terminal observation both succeed, workspace handles
 /// remain admitted and are retained for reconciliation on drop.
-fn settle_gate_observation_failure<T>(
+///
+/// The job's observed terminal status decides the settlement, not the cancel
+/// response: a cancel the daemon refuses because the job already finished
+/// still yields that job's verdict.
+fn settle_gate_observation_failure(
     error: Error,
     job_id: &str,
     stop_requested: bool,
     cancel: impl FnOnce() -> Result<()>,
-    observe_terminal: impl FnOnce() -> Result<T>,
-) -> Result<T> {
+    observe_terminal: impl FnOnce() -> Result<crate::execution::DaemonTerminalObservation>,
+) -> Result<GateObservationSettlement> {
     let deadline = error.details.get("daemon_terminal_wait_timeout").is_some();
     if !stop_requested && !deadline {
         return Err(gate_observation_error(error, job_id));
     }
-    cancel().map_err(|error| gate_observation_error(error, job_id))?;
-    observe_terminal().map_err(|error| gate_observation_error(error, job_id))
+    let cancelled = cancel();
+    let terminal = match (cancelled, observe_terminal()) {
+        (_, Ok(terminal)) => terminal,
+        (Err(error), Err(_)) | (Ok(()), Err(error)) => {
+            return Err(gate_observation_error(error, job_id))
+        }
+    };
+    Ok(match terminal.job.status {
+        homeboy_core::api_jobs::JobStatus::Succeeded
+        | homeboy_core::api_jobs::JobStatus::Failed => {
+            GateObservationSettlement::Finished(terminal)
+        }
+        _ => GateObservationSettlement::Cancelled(terminal),
+    })
 }
 
 /// Gate payloads keep the `gate.receipt` contract; private gates withhold the
@@ -1695,6 +1758,9 @@ mod workspace_tests;
 
 #[cfg(test)]
 mod observation_tests;
+
+#[cfg(test)]
+mod settlement_tests;
 
 #[cfg(test)]
 mod secret_env_tests {

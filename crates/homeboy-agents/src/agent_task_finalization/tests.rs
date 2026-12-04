@@ -74,8 +74,8 @@ pub(super) struct MockBackend {
     identity_error: bool,
     hydrate_error: bool,
     hydrate_run_id: Option<String>,
-    lifecycle: Option<AgentTaskPrDurableRun>,
-    gate_proof: Option<AgentTaskPrDurableGateProof>,
+    pub(super) lifecycle: Option<AgentTaskPrDurableRun>,
+    pub(super) gate_proof: Option<AgentTaskPrDurableGateProof>,
     committed: bool,
     pushed: bool,
     pub(super) created: bool,
@@ -220,6 +220,9 @@ impl AgentTaskPrFinalizationBackend for MockBackend {
 
     fn publication_base_sha(&mut self, _path: &str, _base: &str) -> Result<Option<String>> {
         self.publication_observed_after_pr_lookup = self.pr_lookup_complete;
+        if self.real_git {
+            return RealAgentTaskPrFinalizationBackend.publication_base_sha(_path, _base);
+        }
         Ok(self.publication_base_sha.clone())
     }
 
@@ -231,6 +234,23 @@ impl AgentTaskPrFinalizationBackend for MockBackend {
         _live_base_sha: &str,
     ) -> Option<u64> {
         self.publication_base_behind_by
+    }
+
+    fn reverify_on_publication_base(
+        &mut self,
+        options: &AgentTaskPrFinalizationOptions,
+        promotion: &crate::agent_task_promotion::AgentTaskPromotionReport,
+        live_base: &str,
+        original_commit: &str,
+        lifecycle_store: &crate::agent_task_lifecycle::AgentTaskLifecycleStore,
+    ) -> Result<AgentTaskReverifiedPublication> {
+        RealAgentTaskPrFinalizationBackend.reverify_on_publication_base(
+            options,
+            promotion,
+            live_base,
+            original_commit,
+            lifecycle_store,
+        )
     }
 
     fn validate_publication_identity(
@@ -2231,7 +2251,7 @@ fn terminal_run(
     }
 }
 
-fn successful_lifecycle(model: &str) -> AgentTaskPrDurableRun {
+pub(super) fn successful_lifecycle(model: &str) -> AgentTaskPrDurableRun {
     terminal_run(
         RunExecutionState::Succeeded,
         vec![ProviderRuntimeLifecycle {
@@ -2325,7 +2345,7 @@ fn durable_succeeded_outcome(task_id: &str, metadata: serde_json::Value) -> Agen
     }
 }
 
-fn successful_gate_proof() -> AgentTaskPrDurableGateProof {
+pub(super) fn successful_gate_proof() -> AgentTaskPrDurableGateProof {
     AgentTaskPrDurableGateProof {
         run_id: "cook-3678".to_string(),
         promotion: serde_json::from_value(json!({

@@ -78,5 +78,5 @@ Runbooks for operators and agents:
 
 ## Historical Reference
 
-- [Changelog](changelog.md)
+- [Changelog](../CHANGELOG.md)
 - [Cross-compilation](cross-compilation.md)

@@ -172,7 +172,7 @@ Options:
 
 Notes:
 
-- `set` no longer supports individual field flags; use `--json` and provide the fields you want to update.
+- `set` takes no individual field flags; use `--json` and provide the fields you want to update.
 - Use `null` in JSON to clear a field (for example, `{"server_id": null}`).
 
 JSON output:
@@ -419,7 +419,7 @@ backlog). When `ready_to_deploy` is non-empty, the JSON output includes a
 
 For the question *"what actually needs deploying right now?"*, run
 `homeboy project status <project>` and look at the components reported as `outdated`
-(installed version != latest release tag). See issue #4588.
+(installed version != latest release tag).
 
 #### `unreleased_merges` — merged-but-not-live detection (read this)
 
@@ -438,7 +438,7 @@ A merged PR has three states and only the last is live:
 3. **live**.
 
 Reading a merged-PR list alone produces a false "✅ shipped" for
-merged-not-released code. The plain `homeboy project status` summary now surfaces this as
+merged-not-released code. The plain `homeboy project status` summary surfaces this as
 `unreleased_merges`: per component, the count of commits on
 `origin/<default-branch>` that are **past the latest release tag** (merge commits
 excluded). Because it measures `origin/<default-branch>` (refreshed by the same
@@ -450,16 +450,15 @@ When `unreleased_merges` is non-empty the JSON output includes an
 deployed** axis (installed version vs latest tag), run `homeboy project status <project>`
 and look at `outdated`. Together, `unreleased_merges` (tag-vs-merged),
 `ready_to_deploy` (local-vs-tag), and the project dashboard's `outdated`
-(installed-vs-tag) close the merged → released → deployed chain. See issue #4996.
+(installed-vs-tag) close the merged → released → deployed chain.
 
 #### `controller` — is the binary reporting this actually current?
 
 Every freshness signal above is measured *against the `homeboy` binary running
-the command*. Nothing was measuring that binary. A controller can sit two minor
-releases behind while it reports on everything else, and the report gives no
-hint (issue #11483).
+the command*. A controller can sit two minor releases behind while it reports
+on everything else, so the binary itself is measured too.
 
-Both the summary and the project dashboard now carry a `controller` object:
+Both the summary and the project dashboard carry a `controller` object:
 
 ```json
 {

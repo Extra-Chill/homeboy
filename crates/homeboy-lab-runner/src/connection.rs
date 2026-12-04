@@ -57,7 +57,9 @@ use connection_daemon::{
 
 #[path = "connection_stop_transport_recovery.rs"]
 mod stop_transport_recovery;
-pub(crate) use stop_transport_recovery::{disconnect_with_session, recorded_session};
+#[cfg(test)]
+use stop_transport_recovery::disconnect_with_session;
+pub(crate) use stop_transport_recovery::recorded_session;
 
 #[path = "connection_dead_lease_attestation.rs"]
 mod dead_lease_attestation;

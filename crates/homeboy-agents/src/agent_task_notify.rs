@@ -255,6 +255,24 @@ fn safe_transport_result(result: Option<&Value>) -> Option<Value> {
             .collect();
         safe.insert("receipt".to_string(), Value::Object(receipt));
     }
+    // A failed attempt's classification and HTTP status say why it failed;
+    // the transport's free-text message stays out.
+    if let Some(error) = object.get("error").and_then(Value::as_object) {
+        let mut failure = Map::new();
+        if let Some(kind) = error
+            .get("kind")
+            .and_then(Value::as_str)
+            .filter(|kind| kind.len() <= 64)
+        {
+            failure.insert("kind".to_string(), json!(kind));
+        }
+        if let Some(status) = error.get("http_status").filter(|value| value.is_u64()) {
+            failure.insert("http_status".to_string(), status.clone());
+        }
+        if !failure.is_empty() {
+            safe.insert("error".to_string(), Value::Object(failure));
+        }
+    }
     (!safe.is_empty()).then_some(Value::Object(safe))
 }
 
@@ -475,7 +493,24 @@ fn terminal_payload(
             payload = payload.with_fact(label, value);
         }
     }
-    let inherited_failures = report.inherited_failure_count();
+    let reverified_gates = report.finalization.as_ref().and_then(|value| {
+        if value.pointer("/publication_intent/target/publication_base_reverified")
+            == Some(&Value::Bool(true))
+        {
+            value["normalized_gate_results"].as_array()
+        } else {
+            None
+        }
+    });
+    let inherited_failures = reverified_gates.map_or_else(
+        || report.inherited_failure_count(),
+        |gates| {
+            gates
+                .iter()
+                .filter(|gate| gate["status"] == "accepted_inherited_failure")
+                .count()
+        },
+    );
     if inherited_failures > 0 {
         payload = payload.with_fact(
             "Inherited failures",
@@ -493,7 +528,7 @@ fn terminal_payload(
         .iter()
         .rev()
         .find_map(|attempt| attempt.promotion.as_ref())
-        .filter(|_| !cancelled)
+        .filter(|_| !cancelled && reverified_gates.is_none())
     {
         let gates = promotion
             .deterministic_gates
@@ -535,11 +570,12 @@ fn terminal_payload(
             payload = payload.with_fact("Bench compare", bench_compare_fact(evidence));
         }
     } else if !cancelled {
-        if let Some(gates) = report
-            .finalization
-            .as_ref()
-            .and_then(|value| value["gate_results"].as_array())
-        {
+        if let Some(gates) = reverified_gates.or_else(|| {
+            report
+                .finalization
+                .as_ref()
+                .and_then(|value| value["gate_results"].as_array())
+        }) {
             let gates = gates
                 .iter()
                 .filter_map(|gate| {
@@ -635,14 +671,21 @@ fn terminal_payload(
     }
 }
 
-/// `base_behind_by: N (gated <sha>, <base> tip <sha>)` when the candidate was
-/// published on a base the remote has since moved past (#17610).
+/// Report the target tip observed during publication and whether gates ran on it.
 pub(crate) fn base_drift_fact(finalization: &Value) -> Option<String> {
     let target = finalization.pointer("/publication_intent/target")?;
+    let short = |key: &str| target[key].as_str().map(short_sha).unwrap_or("unknown");
+    if let Some(reverified) = target["publication_base_reverified"].as_bool() {
+        return Some(format!(
+            "gated on {}, target now {}, re-verified: {}",
+            short("verified_base_sha"),
+            short("publication_base_sha"),
+            if reverified { "yes" } else { "no" },
+        ));
+    }
     let behind_by = target["publication_base_behind_by"]
         .as_u64()
         .filter(|count| *count > 0)?;
-    let short = |key: &str| target[key].as_str().map(short_sha).unwrap_or("unknown");
     let base = target["base"].as_str().unwrap_or("base");
     Some(format!(
         "base_behind_by: {behind_by} (gated {}, {base} tip {})",
@@ -652,7 +695,9 @@ pub(crate) fn base_drift_fact(finalization: &Value) -> Option<String> {
 }
 
 /// One bounded line per bench gate: verdict, policy, deltas, artifact (#18869).
-fn bench_compare_fact(evidence: &homeboy_core::bench_compare::BenchCompareGateEvidence) -> String {
+fn bench_compare_fact(
+    evidence: &homeboy_core::extension::workload::corpus::BenchCompareGateEvidence,
+) -> String {
     format!(
         "{}; artifact {}",
         evidence.headline(),

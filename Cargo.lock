@@ -718,7 +718,7 @@ dependencies = [
 
 [[package]]
 name = "homeboy"
-version = "0.524.1"
+version = "0.529.3"
 dependencies = [
  "base64",
  "chrono",
@@ -1091,12 +1091,15 @@ name = "homeboy-review"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "glob-match",
  "homeboy-core",
  "homeboy-engine-primitives",
  "homeboy-extension-contract",
  "homeboy-finding",
  "serde",
  "serde_json",
+ "serde_yml",
+ "shlex",
  "tempfile",
 ]
 

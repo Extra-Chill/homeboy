@@ -2602,6 +2602,42 @@ pub(super) fn remove_with_store(
     remove_with_store_until(options, store_dir, None)
 }
 
+pub(super) fn remove_finalized(
+    finalized: &TaskWorktreeRecord,
+    reason: &str,
+    reaper: &str,
+    store_dir: &Path,
+) -> Result<()> {
+    with_task_worktree_registry_write_lock(|| {
+        let current = read_record(store_dir, &finalized.id)?;
+        if &current != finalized
+            || !current.state.holds_checkout()
+            || current.terminal_disposition.as_deref() != Some("succeeded")
+        {
+            return Err(Error::validation_invalid_argument(
+                "worktree",
+                "worktree no longer matches the successful finalization",
+                Some(finalized.id.clone()),
+                None,
+            ));
+        }
+        remove_with_store_unlocked_until(
+            WorktreeRemoveOptions {
+                id: current.id.clone(),
+                force: false,
+                cleanup_branch: false,
+                allow_unmerged_branch: false,
+                reason: Some(reason.to_string()),
+                reaper: Some(reaper.to_string()),
+            },
+            store_dir,
+            None,
+            Some(current),
+        )?;
+        Ok(())
+    })
+}
+
 pub(super) fn remove_with_store_until(
     options: WorktreeRemoveOptions,
     store_dir: &Path,
@@ -2609,10 +2645,10 @@ pub(super) fn remove_with_store_until(
 ) -> Result<WorktreeRemoveOutput> {
     match deadline {
         Some(deadline) => with_task_worktree_registry_write_lock_until(deadline, || {
-            remove_with_store_unlocked_until(options, store_dir, Some(deadline))
+            remove_with_store_unlocked_until(options, store_dir, Some(deadline), None)
         }),
         None => with_task_worktree_registry_write_lock(|| {
-            remove_with_store_unlocked_until(options, store_dir, None)
+            remove_with_store_unlocked_until(options, store_dir, None, None)
         }),
     }
 }
@@ -2621,19 +2657,24 @@ fn remove_with_store_unlocked_until(
     options: WorktreeRemoveOptions,
     store_dir: &Path,
     deadline: Option<std::time::Instant>,
+    finalized: Option<TaskWorktreeRecord>,
 ) -> Result<WorktreeRemoveOutput> {
-    // The registry lease fences the complete decision and Git mutation. Always
-    // re-read under it so finalization that won the lease first is preserved.
+    // The registry lease fences the complete decision and Git mutation.
     let mut options = options;
-    match unrecorded::resolve_record_handle(store_dir, &options.id)? {
-        Some(handle) => options.id = handle,
-        None => {
-            if let Some(output) = unrecorded::remove(&options, store_dir, deadline)? {
-                return Ok(output);
+    let require_pushed = finalized.is_some();
+    let mut record = if let Some(record) = finalized {
+        record
+    } else {
+        match unrecorded::resolve_record_handle(store_dir, &options.id)? {
+            Some(handle) => options.id = handle,
+            None => {
+                if let Some(output) = unrecorded::remove(&options, store_dir, deadline)? {
+                    return Ok(output);
+                }
             }
         }
-    }
-    let mut record = read_record(store_dir, &options.id)?;
+        read_record(store_dir, &options.id)?
+    };
     if is_orphan_record(&record) {
         return retire_orphan_record(options, store_dir, record);
     }
@@ -2684,6 +2725,22 @@ fn remove_with_store_unlocked_until(
         .map(Path::to_path_buf);
     let git_common_dir = git::git_common_dir(Path::new(&record.source_checkout), deadline)?;
     let result = claims.with_reconciliation_fence(&claim, || {
+        if require_pushed && !safety.worktree_missing {
+            let worktree = Path::new(&record.worktree_path);
+            verify_linked_worktree_identity(
+                Path::new(&record.source_checkout),
+                worktree,
+                &record.branch,
+            )?;
+            if unrecorded::commits_outside_remote_refs(worktree, deadline)? != 0 {
+                return Err(Error::validation_invalid_argument(
+                    "worktree",
+                    "finalized worktree HEAD is not fully pushed",
+                    Some(record.id.clone()),
+                    None,
+                ));
+            }
+        }
         if !safety.worktree_missing {
             let mut args = vec!["worktree", "remove"];
             if options.force {

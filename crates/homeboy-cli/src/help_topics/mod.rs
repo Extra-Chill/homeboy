@@ -222,6 +222,12 @@ mod tests {
     }
 
     #[test]
+    fn changelog_is_not_a_docs_topic() {
+        assert!(!available_topics().iter().any(|topic| topic == "changelog"));
+        assert!(resolve(&["changelog".to_string()]).is_err());
+    }
+
+    #[test]
     fn command_topics_are_derived_from_the_current_cli() {
         let index = resolve(&["commands/commands-index".to_string()]).expect("command index");
         assert!(index.content.contains("- [agent-task](agent-task.md)"));

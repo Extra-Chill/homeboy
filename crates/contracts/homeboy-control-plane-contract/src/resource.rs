@@ -957,6 +957,7 @@ impl From<&homeboy_lifecycle_contract::CookStatus> for ControlPlaneState {
             | ProviderFailure
             | DurableFailure
             | PreExecutionFailure
+            | DependencyHydrationFailed
             | PreArtifactInterruption
             | Failed
             | FinalizationFailed => Self::Failed,

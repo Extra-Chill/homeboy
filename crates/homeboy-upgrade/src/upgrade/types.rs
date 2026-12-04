@@ -430,13 +430,13 @@ pub struct RunnerUpgradeEntry {
     pub bare_homeboy_version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path_drift: Option<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recovery_commands: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extensions_synced: Vec<RunnerExtensionSyncEntry>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extensions_skipped: Vec<RunnerExtensionSyncEntry>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extensions_failed: Vec<RunnerExtensionSyncEntry>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stale_daemon: Option<RunnerDaemonDriftEntry>,
@@ -450,6 +450,8 @@ pub struct RunnerUpgradeEntry {
     /// Login-shell `PATH` binaries the runner refresh converged (#18725).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub path_binaries: Vec<HomeboyPathBinarySync>,
+    #[serde(default)]
+    pub readopted_jobs: usize,
     pub exit_code: i32,
     pub detail: String,
 }
@@ -461,7 +463,7 @@ pub struct RunnerExtensionSyncEntry {
     pub synced: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recovery_commands: Vec<String>,
 }
 
