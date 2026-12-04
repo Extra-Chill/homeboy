@@ -88,6 +88,66 @@ fn agent_task_execution_wait_blockers_and_budget() {
     });
 }
 
+/// #20178: a step held by the controller daemon's own host pressure is the
+/// Cook's current blocker, naming the controller host with its load and
+/// threshold, even when the source attempt is already settled (a recovery
+/// step targets a terminal attempt).
+#[test]
+fn controller_pressure_deferred_step_is_the_cook_blocker_naming_the_controller() {
+    use homeboy_core::test_support::EnvVarGuard;
+    with_isolated_home(|home| {
+        let _sample = EnvVarGuard::set(
+            homeboy_core::runner_pressure::SAMPLE_ENV,
+            r#"{"cpu":30000,"load_fallback":true,"observed_load_per_cpu":30000,"logical_cpus":18}"#,
+        );
+        let store = test_lifecycle_store();
+        let subject = "cook-controller-pressure";
+        let binding = admission_binding(&home.path().join("inputs"), subject, None);
+        agent_task_lifecycle::record_unmaterialized_cook_admission_in_store(
+            &store, subject, binding, "queued", "test",
+        )
+        .unwrap();
+        let mut request = current_intent(&store, subject).step;
+        request.wait = Default::default();
+        let harness = ControllerJobHarness::durable_queued(
+            Arc::new(StepJobDriver),
+            serde_json::to_value(&request).unwrap(),
+            &homeboy_core::paths::observation_db().unwrap(),
+            "controller-pressure",
+        )
+        .unwrap();
+        harness.start_via_controller_boundary().unwrap();
+        assert_eq!(
+            harness.job().unwrap().status,
+            homeboy_core::api_jobs::JobStatus::Queued
+        );
+
+        let mut record = store.read_record(subject).unwrap();
+        record.set_state_for_test(RunExecutionState::Succeeded);
+        let wait = execution_step_wait(&record).expect("admission wait is the blocker");
+        assert_eq!(wait["reason"], "pressure");
+        assert_eq!(wait["host"], "controller");
+        assert_eq!(wait["observed_load_per_cpu"], 3.0);
+        assert_eq!(wait["load_per_cpu_threshold"], 1.0);
+        let resource = crate::orchestration::project_record(&record, None, None).unwrap();
+        let blocker = resource
+            .blocker
+            .expect("settled Cook still shows the step blocker");
+        assert_eq!(blocker.reason.as_deref(), Some("pressure"));
+        assert!(
+            blocker
+                .message
+                .starts_with("waiting on controller host capacity: load 3.0000/CPU > 1.00/CPU"),
+            "{}",
+            blocker.message
+        );
+        assert_eq!(resource.phase.as_deref(), Some("admission"));
+        harness
+            .cancel_keyed(harness.job().unwrap().id, "test cleanup")
+            .unwrap();
+    });
+}
+
 #[test]
 fn pressured_runner_admission_reports_wait_and_terminalizes_without_spawning() {
     use homeboy_core::runner_pressure::{self, PressureThresholds};

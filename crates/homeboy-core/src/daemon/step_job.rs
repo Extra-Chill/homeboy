@@ -199,6 +199,11 @@ pub struct StepJobRequest {
     /// child steps (which need that capacity), or a declared light step.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub waits_for_children: bool,
+    /// Controller orchestration for Lab-placed work: its heavy work runs on a
+    /// Lab runner, so daemon admission gives it a bounded reserved slot
+    /// instead of waiting on controller-host load (#20178).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub orchestration: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
     /// Absolute working directory of the child.
@@ -241,6 +246,7 @@ impl StepJobRequest {
             key: key.into(),
             program: launchable_step_program(&program.into()),
             waits_for_children: false,
+            orchestration: false,
             args,
             cwd: cwd.into(),
             env,
@@ -1872,6 +1878,7 @@ const STEP_JOB_REQUEST_FIELDS: &[&str] = &[
     "key",
     "program",
     "waits_for_children",
+    "orchestration",
     "args",
     "cwd",
     "env",
@@ -2008,6 +2015,7 @@ mod forward_compat_tests {
         let mut full = request().with_linked_durable_run_id("linked");
         full.root_durable_run_id = Some("root".to_string());
         full.waits_for_children = true;
+        full.orchestration = true;
         full.allows_terminal_linked_run = true;
         full.wait = StepWait {
             not_before: Some("2026-01-01T00:00:00Z".to_string()),
@@ -3047,7 +3055,9 @@ mod tests {
             assert_eq!(
                 events
                     .iter()
-                    .filter(|event| event.message.as_deref() == Some("waiting on Lab capacity"))
+                    .filter(|event| event.message.as_deref().is_some_and(
+                        |message| message.starts_with("waiting on controller host capacity")
+                    ))
                     .count(),
                 1
             );
@@ -3060,6 +3070,120 @@ mod tests {
                 crate::api_jobs::JobStatus::Succeeded
             );
             assert!(marker.exists());
+        });
+    }
+
+    /// Controller-host load the issue observed: 3.0 load per CPU on the
+    /// load-average fallback, against the default 1.0/CPU budget.
+    const CONTROLLER_LOAD_SAMPLE: &str =
+        r#"{"cpu":30000,"load_fallback":true,"observed_load_per_cpu":30000,"logical_cpus":18}"#;
+
+    fn execution_step(script: &str, orchestration: bool) -> StepJobRequest {
+        let mut step = request(script, EnvMaterializationPlan::default());
+        step.terminal_consumer = "agent-task.execution-step".into();
+        step.orchestration = orchestration;
+        step
+    }
+
+    /// #20178: controller-host load admits a Lab-placed orchestration step on
+    /// a reserved slot, while heavy local work still waits. Its wait event and
+    /// the Cook status projection name the controller host, its observed load
+    /// and the threshold, not Lab capacity.
+    #[test]
+    fn controller_load_admits_lab_orchestration_and_defers_local_work() {
+        with_isolated_home(|home| {
+            let _pressure = crate::test_support::EnvVarGuard::set(
+                crate::runner_pressure::SAMPLE_ENV,
+                CONTROLLER_LOAD_SAMPLE,
+            );
+            let orchestrated = home.path().join("orchestrated");
+            let harness = step_harness(
+                &execution_step(&format!("touch {}", orchestrated.display()), true),
+                home.path(),
+            );
+            harness.start_via_controller_boundary().unwrap();
+            assert_eq!(
+                harness.wait_until_terminal().unwrap().status,
+                crate::api_jobs::JobStatus::Succeeded
+            );
+            assert!(orchestrated.exists(), "orchestration step ran under load");
+
+            let local_marker = home.path().join("local");
+            let local = execution_step(&format!("touch {}", local_marker.display()), false);
+            let job = harness.admit_keyed(local.submission().unwrap()).unwrap();
+            crate::daemon::start_controller_job(job.id, harness.store()).unwrap();
+            assert_eq!(
+                harness.store().get(job.id).unwrap().status,
+                crate::api_jobs::JobStatus::Queued
+            );
+            assert!(!local_marker.exists(), "heavy local work stays deferred");
+
+            let events = harness.store().events(job.id).unwrap();
+            let wait = events
+                .iter()
+                .find(|event| {
+                    event
+                        .data
+                        .as_ref()
+                        .is_some_and(|data| data["status"] == "pending_resource_admission")
+                })
+                .expect("pressure wait event");
+            let message = wait.message.as_deref().unwrap();
+            assert!(message.contains("controller host"), "{message}");
+            assert!(!message.contains("Lab"), "{message}");
+            let projection = harness
+                .store()
+                .step_admission_wait(&local.key)
+                .unwrap()
+                .expect("status projection names the step's admission wait");
+            for data in [wait.data.as_ref().unwrap(), &projection] {
+                assert_eq!(data["pending_admission_reason"], "pressure", "{data}");
+                assert_eq!(data["host"], "controller", "{data}");
+                assert_eq!(data["host_role"], "controller", "{data}");
+                assert_eq!(data["observed_load_per_cpu"], 3.0, "{data}");
+                assert_eq!(data["load_per_cpu_threshold"], 1.0, "{data}");
+                assert_eq!(data["message"], message, "{data}");
+            }
+            assert_eq!(projection["reason"], "pressure");
+            assert_eq!(projection["job_id"], json!(job.id));
+            harness.cancel_keyed(job.id, "test cleanup").unwrap();
+        });
+    }
+
+    /// The orchestration lane is bounded: once its reserved slots are busy, a
+    /// further orchestration step waits on controller-host load like any other.
+    #[test]
+    fn orchestration_lane_is_bounded_by_its_reserved_slots() {
+        with_isolated_home(|home| {
+            let _pressure = crate::test_support::EnvVarGuard::set(
+                crate::runner_pressure::SAMPLE_ENV,
+                CONTROLLER_LOAD_SAMPLE,
+            );
+            let first = execution_step("sleep 30", true);
+            let harness = step_harness(&first, home.path());
+            let mut jobs = vec![harness.job().unwrap().id];
+            for _ in 1..=crate::api_jobs::ORCHESTRATION_ADMISSION_SLOTS {
+                let step = execution_step("sleep 30", true);
+                jobs.push(harness.admit_keyed(step.submission().unwrap()).unwrap().id);
+            }
+            for id in &jobs {
+                crate::daemon::start_controller_job(*id, harness.store()).unwrap();
+            }
+            let statuses = jobs
+                .iter()
+                .map(|id| harness.store().get(*id).unwrap().status)
+                .collect::<Vec<_>>();
+            let (overflow, admitted) = statuses.split_last().unwrap();
+            assert!(
+                admitted
+                    .iter()
+                    .all(|status| *status == crate::api_jobs::JobStatus::Running),
+                "{statuses:?}"
+            );
+            assert_eq!(*overflow, crate::api_jobs::JobStatus::Queued);
+            for id in jobs {
+                harness.cancel_keyed(id, "test cleanup").unwrap();
+            }
         });
     }
 

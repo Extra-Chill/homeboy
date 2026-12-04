@@ -179,6 +179,23 @@ The daemon `/capacity` response includes `gate_reserve.reserved_cpus`,
 `slots`, `active` (entries with `slot`, `cpus`, and `job_id`), and `queued_slots`
 (accepted gates not yet holding a child reservation).
 
+## Controller execution steps
+
+A Cook's execution step (`agent-task execution-step`) is admitted by the
+controller daemon against its own host's pressure, not a Lab runner's. Its
+`pending_resource_admission` event names that host: `host: controller`,
+`host_role: controller`, `observed_load_per_cpu`, `load_per_cpu_threshold`, and
+a message such as `waiting on controller host capacity: load 1.1944/CPU >
+1.00/CPU`. Direct runner jobs name their runner (`host_role: runner`) and keep
+the message `waiting on Lab capacity`. `agent-task status`, `diagnose` and
+`recover` report a queued step's wait as the Cook's current blocker.
+
+A recovery step for a Lab-placed Cook is orchestration: its heavy work runs on
+the runner. Up to two such steps run at once while the controller is over its
+load budget; only the memory guard still applies. Further orchestration steps,
+and recovery steps whose gates run on the controller, keep ordinary pressure
+admission.
+
 A client that waits on a queued job heartbeats it with `POST /jobs/:id/observe`
 about once a minute, or opts in at submission with the envelope metadata flag
 `queued_owner_heartbeat: true`. If an opted-in job is still queued after
