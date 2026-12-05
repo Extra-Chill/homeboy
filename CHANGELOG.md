@@ -4,6 +4,12 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.530.2] - 2026-12-05
+
+### Changed
+- slim homeboy rig to its lifecycle commands
+- delete the orphaned bench responsiveness sidecar chain
+
 ## [0.530.1] - 2026-12-05
 
 ### Fixed
