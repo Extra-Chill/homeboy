@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.531.6] - 2026-12-05
+
+### Fixed
+- exit 2 on lint infrastructure failures so Cook gates stay retryable
+
 ## [0.531.5] - 2026-12-05
 
 ### Fixed
