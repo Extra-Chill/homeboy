@@ -1594,7 +1594,7 @@ mod remote_base_tests {
         let origin_dir = origin.path().display().to_string();
         let moving_gate = format!(
             "{gate} && git --git-dir={origin_dir} update-ref refs/heads/main \
-             $(git --git-dir={origin_dir} commit-tree {tip}^{{tree}} -p {tip} -m 'trunk moves again')"
+             $(git -c user.name=trunk -c user.email=trunk@example.invalid --git-dir={origin_dir} commit-tree {tip}^{{tree}} -p {tip} -m 'trunk moves again')"
         );
         backend.gate_proof.as_mut().unwrap().promotion.provenance["resume_contract"]["gates"]
             ["verify"] = serde_json::json!([moving_gate]);
