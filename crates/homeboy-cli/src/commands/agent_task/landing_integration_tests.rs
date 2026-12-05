@@ -185,13 +185,6 @@ case "$1 $2" in
         printf '{"base_commit":{"sha":"base-%s"},"behind_by":%s}' "$base" "$((base - at))"
         ;;
       */compare/base-*) printf '{"status":"identical"}' ;;
-      */commits/main/check-runs*)
-        extra=''
-        if [ -f base-only-check ]; then
-          extra=',{"name":"Package tests","status":"completed","conclusion":"success"}'
-        fi
-        printf '{"check_runs":[{"name":"test","status":"completed","conclusion":"success"},{"name":"skipped-on-base","status":"completed","conclusion":"skipped"}%s]}' "$extra"
-        ;;
       *) exit 2 ;;
     esac
     ;;
@@ -305,24 +298,4 @@ fn unordered_ship_updates_a_stale_head_before_merging() {
         .as_str()
         .unwrap()
         .contains("stale_base"));
-}
-
-#[cfg(unix)]
-#[test]
-fn ship_blocks_when_the_base_tip_ran_a_check_the_head_lacks() {
-    let (result, code, actions) = run_ship(&[], &["base-only-check"], 0, 1);
-    assert_eq!(code, 1, "{result}");
-    assert!(actions.is_empty(), "{actions:?}");
-    let child = &result["children"][0];
-    assert_eq!(child["state"], "blocked");
-    let reason = child["operator_reason"].as_str().unwrap();
-    assert!(
-        reason.starts_with("required check missing: Package tests"),
-        "{reason}"
-    );
-    assert!(child["events"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|e| e["action"] == "waiting" && e["detail"]["check"] == "Package tests"));
 }

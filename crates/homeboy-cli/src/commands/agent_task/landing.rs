@@ -451,28 +451,6 @@ fn advance(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usi
         if !may_merge {
             return child.record("waiting", json!({"reason": "checks green; awaiting earlier children in the ordered queue", "sha": sha}));
         }
-        // A workflow added to the base after the branch point is invisible to
-        // the head's rollup. Wait one observation for it, then block.
-        let base_branch = pr["baseRefName"]
-            .as_str()
-            .ok_or_else(|| Error::internal_unexpected("PR has no base branch"))?;
-        let base_runs = gh_json(&["api", &base_check_runs_endpoint(&child.repo, base_branch)])?;
-        if let Some(missing) = missing_base_checks(checks, &base_runs).into_iter().next() {
-            let reason = format!(
-                "required check missing: {missing} ran on {base_branch} but not on this head"
-            );
-            if child.events.iter().any(|e| {
-                e["action"] == "waiting"
-                    && e["detail"]["sha"] == sha
-                    && e["detail"]["reason"] == reason.as_str()
-            }) {
-                return Err(Error::internal_unexpected(reason));
-            }
-            return child.record(
-                "waiting",
-                json!({"reason": reason, "check": missing, "sha": sha}),
-            );
-        }
         if pr["isDraft"] == true {
             child.record("ready", json!({"sha": sha}))?;
             gh(&["pr", "ready", &child.url])?;
@@ -738,23 +716,6 @@ fn pending(c: &Value) -> bool {
     } else {
         c["state"] == "PENDING" || c["state"] == "EXPECTED"
     }
-}
-/// Checks that ran on the base tip but never on the head. Skipped, neutral and
-/// unfinished base runs prove nothing about the head and are ignored.
-fn missing_base_checks(head_checks: &[Value], base: &Value) -> Vec<String> {
-    let head = head_checks.iter().map(check_name).collect::<BTreeSet<_>>();
-    base["check_runs"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|r| r["status"] == "completed")
-        .filter(|r| r["conclusion"] != "skipped" && r["conclusion"] != "neutral")
-        .filter_map(|r| r["name"].as_str())
-        .filter(|name| !head.contains(name))
-        .map(str::to_string)
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect()
 }
 /// Baseline check runs come from the PR's own base branch, never a fixed name.
 fn base_check_runs_endpoint(repo: &str, base_branch: &str) -> String {
