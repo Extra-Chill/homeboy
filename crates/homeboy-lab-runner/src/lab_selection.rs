@@ -1634,25 +1634,24 @@ fn daemon_repair_action(runner_id: &str, status: &RunnerStatusReport) -> Option<
     )
 }
 
-/// Build the fail-closed error for a release-gate routing-policy violation.
-///
-/// `message` is the already-formatted diagnostic. The remediation always
-/// points the operator at the config/env override (the explicit operator-only
-/// escape hatch) rather than a convenience CLI flag, so the bypass cannot
-/// become a habit.
+/// Build the fail-closed error for a release gate whose default runner cannot
+/// take it. Release gates never fall back to local execution silently. When
+/// the host placement policy denies local execution the refusal is the host
+/// policy's, which offers no flag; otherwise `--placement local` is the
+/// operator's explicit local route.
 pub(super) fn release_gate_local_hot_denied_error(message: String, field: &str) -> Error {
-    let config_path = homeboy_core::defaults::config_path()
-        .unwrap_or_else(|_| "the global Homeboy config".to_string());
-    let env_var = homeboy_core::defaults::RELEASE_GATE_LOCAL_HOT_ENV;
+    if let Some(denial) = homeboy_core::placement_policy::local_denial() {
+        return homeboy_core::placement_policy::local_denied_by_host_error(
+            &denial, &message, None, None,
+        );
+    }
     Error::validation_invalid_argument(
         field,
         message,
         Some("fail_closed".to_string()),
         Some(vec![
-            "Run the gate with --placement auto or --placement lab so the configured Lab runner routing applies.".to_string(),
-            format!("Reconnect or upgrade a stale runner with `homeboy runner doctor <runner-id>` before retrying the gate."),
-            format!("To intentionally run a release gate locally, set `/release_gate/local_hot` to `allowed` in {config_path} (the override is recorded in offload metadata)."),
-            format!("For a single invocation, export {env_var}=allowed instead of editing config."),
+            "Reconnect or upgrade a stale runner with `homeboy runner doctor <runner-id> --repair` before retrying the gate.".to_string(),
+            "To run the gate locally on purpose, pass `--placement local` (recorded in the run's placement metadata).".to_string(),
         ]),
     )
 }

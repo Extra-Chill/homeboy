@@ -47,8 +47,8 @@ pub struct LabRoutingPolicy {
     pub infer_source_path_tools: bool,
     /// Whether this command is a release gate whose routing fidelity matters
     /// for validating a release (lint/test/audit). When true, force-local
-    /// bypass and stale-runner local fallback fail closed under the
-    /// `/release_gate/local_hot` policy if a default Lab runner is configured.
+    /// stale-runner local fallback fails closed if a default Lab runner is
+    /// configured; only an explicit `--placement local` runs it locally.
     /// See issues #4603 / #4605.
     pub release_gate: bool,
     /// Whether the command requires extension parity between controller and

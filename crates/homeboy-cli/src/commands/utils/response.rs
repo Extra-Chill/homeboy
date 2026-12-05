@@ -546,6 +546,7 @@ pub(crate) fn exit_code_for_error(code: ErrorCode) -> i32 {
         | ErrorCode::RunnerJobLost
         | ErrorCode::RunnerJobCancelled
         | ErrorCode::RunnerLabUnavailable
+        | ErrorCode::PlacementLocalDeniedByHost
         | ErrorCode::RunnerVersionSkew
         | ErrorCode::DaemonStaleCapability
         | ErrorCode::DaemonUnavailable
