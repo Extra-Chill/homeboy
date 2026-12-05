@@ -146,6 +146,7 @@ pub(crate) mod ownership;
 pub use homeboy_lab_contract::path_materialization;
 pub mod parsed_command_preflight;
 pub mod performance_hotspots;
+pub mod placement_policy;
 pub mod plan;
 pub mod process;
 pub mod process_io;

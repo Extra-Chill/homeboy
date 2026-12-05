@@ -28,13 +28,12 @@ the higher-level system model and core/extension boundary, see
 ### `HomeboyConfig`
 
 - `defaults` — Built-in install, version-discovery, deploy, and permission defaults.
-- `bench` — Benchmark execution policy.
+- `placement` — Whether workloads may run on this host. See [`PlacementConfig`](#placementconfig).
 - `lab` — Preferred runner and runner workspace retention policy.
 - `agent_task` — Default backend, secret sources, provider rotation policy, and optional independently signed acceptance verification for agent-task dispatch. `acceptance_verifier` uses controller-owned `trust: { kind: hmac_sha256, key_id, key_env }`; Homeboy removes `key_env` from the verifier subprocess, verifies its base64 HMAC-SHA-256 over the canonical verdict binding, and stores the signature plus key ID with the durable run record. `prompt_templates` holds the operator's per-purpose agent prompt templates; see [Agent-task prompt templates](prompt-templates.md).
 - `notifications` — Default notification transport for Cook route resolution and route-less completed operations.
 - `github_hosts` — Host-scoped environment for `gh` and remote-capable Git subprocesses, keyed by hostname. Component-level `github.hosts` entries override these global defaults. Git applies matching host proxy/env only to the child process so stored remotes and persistent Git config stay unchanged.
 - `settings` — Generic extension and executor settings, addressed through `/settings/...`.
-- `release_gate` — Routing safety policy for release-gate hot commands.
 - `artifact_root` — Optional directory where persisted run artifacts are copied. Override per command with `homeboy --artifact-root <dir>` or per process with `HOMEBOY_ARTIFACT_ROOT`.
 - `cargo_target_root` — Optional dedicated directory for reconstructable shared Cargo targets. `HOMEBOY_CARGO_TARGET_ROOT` overrides it for one process; the compatibility default is `<HOMEBOY_DATA_DIR>/cargo-targets`.
 - `retention` — Bounded cleanup policy shared by terminal-run evidence and runtime resources.
@@ -91,9 +90,24 @@ to default resolution: if `HOMEBOY_RUNTIME_TMPDIR` is set, that root is the only
 one swept, and any residue under the config root is reported by
 `homeboy cleanup retained-storage`.
 
-### `BenchConfig`
+### `PlacementConfig`
 
-- `local_execution` — Local benchmark execution policy: `allowed` (default) or `denied`.
+- `local` — Whether workloads may run on this host: `allowed` (default) or `denied`.
+
+`/placement/local` is the single owner of local placement. When it is `denied`:
+
+- every workload (lint, test, build, bench, fuzz, trace, workload, review in every shape, agent-task Cook and its gates) resolves to Lab.
+- `--placement local` and `--placement lab-or-local` are refused.
+- Lab-provenance environment markers do not exempt a process running on this host.
+- if no Lab runner is ready, the command fails before spawning anything with `placement.local_denied_by_host`. The error names the policy source and points to `homeboy runner doctor <runner> --repair` / `homeboy runner connect <runner>`.
+
+Resolution order:
+
+1. The root-owned host policy file `/etc/homeboy/policy.json`, e.g. `{"placement": {"local": "denied"}}`. A file that exists but cannot be read or parsed fails closed to `denied`. `HOMEBOY_HOST_POLICY_PATH` names an additional policy file for tests; it cannot relax `/etc/homeboy/policy.json`.
+2. `homeboy.json` (`homeboy config set /placement/local '"denied"'`).
+3. The built-in default, `allowed`.
+
+`homeboy config set` and `config remove` refuse keys the host policy manages, and name the file in the error. `homeboy config show` and `homeboy self status` report the effective policy under `placement_policy` with its `source`. Observed runs record `placement: {requested, resolved, policy, policy_source}` in run metadata.
 
 ### `LabConfig`
 
@@ -139,7 +153,6 @@ persisted default that would silently apply to every future sweep.
 - `default_backend` — Optional default agent-task backend.
 - `secrets` — Secret sources keyed by secret name.
 - `rotation` — Global provider rotation policy. Per-plan `options.rotation` and per-task `metadata.provider_rotation` take precedence.
-- `local_execution` — Whether agent tasks may execute locally on this controller: `allowed` (default) or `denied`. When `denied`, any agent-task admission whose placement selects local execution (`--placement local`, or `lab-or-local` / `auto` falling back to local) is rejected before admission; `auto` never falls back to local. Runner-resident execution on a Lab runner is unaffected. Set with `homeboy config set /agent_task/local_execution denied`.
 
 ### `AgentTaskSecretSource`
 
@@ -161,10 +174,6 @@ persisted default that would silently apply to every future sweep.
 - `id` — Stable service identifier used in upgrade result reporting.
 - `systemd_unit` — Unit restarted with `systemctl restart <unit>` when no explicit command is set.
 - `restart_command` — Explicit restart command, overriding the systemd default.
-
-### `ReleaseGateConfig`
-
-- `local_hot` — Policy for force-local or stale-runner fallback of release-gate hot commands: `fail_closed` (default) or `allowed`. `HOMEBOY_RELEASE_GATE_LOCAL_HOT` overrides this value for one process.
 
 ### `InstallMethodsConfig`
 

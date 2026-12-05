@@ -679,6 +679,7 @@ impl HermeticTestContext {
             // never to fixture subprocesses unless a test explicitly injects it.
             .env_remove(crate::observation::SOURCE_SNAPSHOT_METADATA_ENV)
             .env_remove(crate::observation::LAB_OFFLOAD_METADATA_ENV)
+            .env_remove(crate::placement_policy::HOST_POLICY_PATH_ENV)
             .env_remove(crate::lab_contract::LAB_EXECUTION_RUNNER_ID_ENV)
             .env_remove(crate::runner_job_execution_context::RUNNER_JOB_ID_ENV)
             .env_remove(crate::runner_job_execution_context::RUNNER_CHILD_RESERVATION_ENV)

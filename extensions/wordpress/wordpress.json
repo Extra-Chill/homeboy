@@ -532,8 +532,7 @@
         "rerun_commands": [
           "homeboy review build <component>",
           "homeboy review test <component> --ci-job wp-codebox-phpunit",
-          "homeboy config set /bench/local_execution '\"denied\"'",
-          "homeboy workload run --kind bench <component> --ci-profile wp-codebox-validation-bench --runner <runner-id>"
+          "homeboy --placement lab workload run --kind bench <component> --ci-profile wp-codebox-validation-bench --runner <runner-id>"
         ],
         "artifact_contract": "Use Homeboy run artifacts from the build/test invocation plus the offloaded bench run artifact bundle; do not cite machine-local paths in PR evidence."
       },
@@ -594,7 +593,7 @@
         "provider": "homeboy-lab",
         "workflow": "homeboy workload run --kind bench --ci-profile wp-codebox-validation-bench --runner <runner-id>",
         "fidelity": "remote-only",
-        "limitations": ["Benchmark validation is remote-only. Set /bench/local_execution to denied and pass a connected Lab/runner id so fallback cannot execute benchmarks on the controller."]
+        "limitations": ["Benchmark validation is remote-only. Pass --placement lab and a connected Lab/runner id so fallback cannot execute benchmarks on the controller."]
       }
     }
   },
