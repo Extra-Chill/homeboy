@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.531.2] - 2026-12-05
+
+### Fixed
+- settle transport-retried attempts as superseded instead of alerting
+
 ## [0.531.1] - 2026-12-05
 
 ### Fixed
