@@ -4080,6 +4080,15 @@ pub fn project_record(
     // interruption; the reconcile action remains the mutating path.
     let record = &project_dead_candidate_adoption(record);
     let mut resource = project_summary_fields(record, plan, fence)?;
+    // A replaced attempt's own failure is history; the Cook continues through
+    // the successor its recipe names (#20238).
+    if record.state().is_terminal() {
+        if let Some(successor) =
+            crate::agent_task_service::superseding_attempt_of_run(&record.run_id)
+        {
+            resource.blocker = Some(superseded_blocker(&successor));
+        }
+    }
     // Both the recovery step and the eligibility report project the one
     // `CookRunState` and its `legal_actions()`: the step is the
     // `CookRecoveryPlan` that `recover` executes, gated on `Recover` being
@@ -5157,6 +5166,20 @@ fn blocker(
 /// projected Lab offload, or the cancellation provenance for a cancelled run.
 /// Without it these terminal states read as "no failure diagnostic was
 /// recorded" although the evidence is on the record.
+fn superseded_blocker(successor: &str) -> ControlPlaneBlocker {
+    let message = redacted_bounded(&format!("superseded by {successor}"), MESSAGE_BOUND);
+    ControlPlaneBlocker {
+        details: Some(serde_json::json!({ "superseded_by": successor })),
+        code: Some("superseded".to_string()),
+        message,
+        state: None,
+        reason: None,
+        retry: None,
+        daemon: None,
+        output: None,
+    }
+}
+
 fn recorded_terminal_cause_blocker(record: &AgentTaskRunRecord) -> Option<ControlPlaneBlocker> {
     match record.state() {
         RunExecutionState::Failed | RunExecutionState::PartialFailure => {

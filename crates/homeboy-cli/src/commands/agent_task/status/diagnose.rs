@@ -218,6 +218,20 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
             },
         );
     }
+    // An attempt replaced by a successor run (a transport retry) is not where
+    // the Cook stopped; name the run that carries it on (#20238).
+    if let Some(successor) = agent_task_service::superseding_attempt_of_run(&record.run_id) {
+        ranked_reasons.insert(
+            0,
+            CollectedDiagnostic {
+                task_id: record.run_id.clone(),
+                class: "agent_task.attempt_superseded".into(),
+                message: format!("superseded by {successor}"),
+                source: "cook_recipe".into(),
+                data: json!({ "superseded_by": successor }),
+            },
+        );
+    }
     // The canonical Cook verdict, read exactly as `agent-task status --exact`
     // reads it (#15885). The raw lifecycle record can still say `succeeded`
     // for a Cook whose candidate was never verified or published; diagnose
