@@ -4,6 +4,18 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.531.5] - 2026-12-05
+
+### Fixed
+- never cost in-flight work when replacing a runner daemon
+- replace unmaintained serde_yml/libyml with serde_yaml_ng
+- report a stopped daemon as daemon_unavailable and recover stale attempts through their mission
+- accept dead-owner attempt recovery under its bound submission identity
+- reap provider descendants that leave the process group on attempt teardown
+- restore the destination after every gate round
+- stop publication when a command gate fails on base
+- restore build after concurrent superseded-continuation changes
+
 ## [0.531.4] - 2026-12-05
 
 ### Fixed
