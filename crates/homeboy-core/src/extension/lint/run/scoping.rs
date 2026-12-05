@@ -41,7 +41,7 @@ pub(super) fn resolve_scoped_lint_runs(
             files
         };
 
-        let changed_files = component_relative_changed_files(component, changed_files);
+        let changed_files = component_scoped_changed_files(component, changed_files);
         if changed_files.is_empty() {
             println!("No files in working tree changes");
             return Ok(Some(ScopedLintPlan {
@@ -65,7 +65,7 @@ pub(super) fn resolve_scoped_lint_runs(
             None => git::get_files_changed_since(&component.local_path, git_ref)?,
         };
 
-        let changed_files = component_relative_changed_files(component, changed_files);
+        let changed_files = component_scoped_changed_files(component, changed_files);
         if changed_files.is_empty() {
             println!("No files changed since {}", git_ref);
             return Ok(Some(ScopedLintPlan {
@@ -83,18 +83,32 @@ pub(super) fn resolve_scoped_lint_runs(
     }
 }
 
-fn component_relative_changed_files(
+/// The changed files this component's lint owns: component-relative, minus
+/// its lint scope excludes. Files under a nested component belong to that
+/// component; handing them to this one's runners asks a tool to analyse paths
+/// its configuration excludes (#20250).
+fn component_scoped_changed_files(
     component: &Component,
     changed_files: Vec<String>,
 ) -> Vec<String> {
-    let Some(prefix) = git::get_component_path_prefix(&component.local_path) else {
-        return changed_files;
+    let changed_files = match git::get_component_path_prefix(&component.local_path) {
+        Some(prefix) => {
+            let prefix = format!("{}/", prefix.trim_end_matches('/'));
+            changed_files
+                .into_iter()
+                .filter_map(|file| file.strip_prefix(&prefix).map(str::to_string))
+                .collect()
+        }
+        None => changed_files,
     };
-    let prefix = format!("{}/", prefix.trim_end_matches('/'));
-
+    let scope = homeboy_core::component::resolve_component_scope(
+        component,
+        homeboy_core::component::ScopeCommand::Lint,
+    );
+    let root = Path::new(&component.local_path);
     changed_files
         .into_iter()
-        .filter_map(|file| file.strip_prefix(&prefix).map(str::to_string))
+        .filter(|file| !scope.excludes_path(root, file))
         .collect()
 }
 

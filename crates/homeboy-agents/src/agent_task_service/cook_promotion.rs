@@ -2533,16 +2533,7 @@ pub(super) fn draft_publication_gap(
             failed.join(", ")
         )));
     }
-    // Eligible gates that include no pass are proven inherited failures: the
-    // candidate is publishable, but only as a draft without verified commands.
-    let unverified = crate::agent_task_review_dossier::verified_commands_from_promotion(promotion)
-        .is_empty()
-        && promotion.deterministic_gates.iter().any(|gate| {
-            gate.status == crate::agent_task_gate::AgentTaskGateStatus::AcceptedInheritedFailure
-        });
-    if crate::agent_task_review_dossier::verified_commands_from_promotion(promotion).is_empty()
-        && !unverified
-    {
+    if crate::agent_task_review_dossier::verified_commands_from_promotion(promotion).is_empty() {
         return Err(Error::validation_invalid_argument(
             "verification",
             "Cook cannot publish a test command without matching successful visible durable gate evidence bound to the promoted candidate",
@@ -2559,7 +2550,7 @@ pub(super) fn draft_publication_gap(
             review.findings.len()
         )));
     }
-    let review_failure = if unverified || supplied_form {
+    let review_failure = if supplied_form {
         None
     } else {
         let aggregate = lifecycle_store.read_aggregate(run_id)?;
@@ -2580,16 +2571,12 @@ pub(super) fn draft_publication_gap(
             Err(error) => Some(error.to_string()),
         }
     };
-    Ok(if unverified {
-        Some("No deterministic gate passed on this candidate; every gate failure is inherited from the base".to_string())
-    } else {
-        review_failure.map(|reason| {
-            format!(
-                "Review form unavailable: {}; completion not assessed; deterministic gates passed",
-                reason.replace(['\n', '\r'], " ")
-            )
-        })
-    })
+    Ok(review_failure.map(|reason| {
+        format!(
+            "Review form unavailable: {}; completion not assessed; deterministic gates passed",
+            reason.replace(['\n', '\r'], " ")
+        )
+    }))
 }
 
 /// The run's self-review of exactly this promotion's candidate.

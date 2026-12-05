@@ -4,6 +4,14 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.531.4] - 2026-12-05
+
+### Fixed
+- keep nested-component files out of changed-file lint scope
+- settle a resumed or workspace-less Cook as superseded when its task was resolved outside Homeboy
+- gate preflight skips bash assignments; --preview runs the executable check
+- accept portable /dev paths in gates and check gates before detached handoff
+
 ## [0.531.3] - 2026-12-05
 
 ### Fixed

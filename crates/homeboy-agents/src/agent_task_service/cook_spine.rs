@@ -3177,11 +3177,7 @@ fn decide_cook_attempt(
             return Ok(ControlFlow::Break(report));
         }
         AgentTaskCookLoopStatus::BaselineRed => {
-            if promotion.finalization_eligible() {
-                return super::cook_delivery::ensure_published(&mut delivery, promotion)
-                    .map(ControlFlow::Break);
-            }
-            let stop_reason = super::cook_recovery::baseline_red_refusal(&cook_id);
+            let stop_reason = super::cook_recovery::baseline_red_refusal(&cook_id, &promotion);
             return Ok(ControlFlow::Break(stores.report(CookReportInput {
                 cook_id,
                 status: CookStatus::BaselineRed,
