@@ -1,9 +1,10 @@
 # Ship
 
 `homeboy agent-task ship` is an opt-in, workflow-callable landing step
-for one or more already-published child Cooks. Existing `fanout cook-batch` behavior is
-unchanged. Supply each child's published PR URL. A bare URL binds to the newest
-Cook that published to that PR; `COOK_ID=PR_URL` pins a specific Cook:
+for one or more already-published child Cooks. Shipping is separate from running
+`fanout cook-batch`; publishing does not automatically merge a PR. Supply each
+child's published PR URL. A bare URL binds to the newest Cook that published to
+that PR; `COOK_ID=PR_URL` pins a specific Cook:
 
 ```sh
 homeboy agent-task ship \
@@ -11,6 +12,30 @@ homeboy agent-task ship \
   --child cook-two=https://github.com/OWNER/REPO/pull/2 \
   --required-check test --method squash --max-reruns 1 --max-updates 1
 ```
+
+Or use a `fanout cook-batch` workflow instance instead of explicit children:
+
+```sh
+homeboy agent-task ship --batch wf-cook-batch-EXAMPLE --ordered
+```
+
+`--batch` resolves each Cook ID and published PR URL in instance child order.
+It cannot be combined with `--child`. If any child has not published, Ship
+refuses the batch rather than silently dropping that child; use `--child` to
+ship a subset. The `cook-batch --run-plan` result includes a `ship_command` for
+when publication is complete. `workflow status <instance>` includes the same
+command once every child has a published PR.
+
+By default, whichever child goes green first can merge. With `--ordered`, only
+the first unmerged child in input order can merge. Later children still get
+stale-base updates and repair feedback while waiting their turn. Ordered Ship
+compares each PR head to the current base and updates stale branches even if
+their checks are green. The lifetime `--max-updates` budget defaults to the
+number of children in ordered
+mode (one otherwise); set it explicitly to override that limit. A blocked child
+stops the ordered queue with its reason. With `--skip-blocked`, the queue can
+continue past blocked children, but the command still exits nonzero if any
+child did not merge.
 
 The same argument vector can be used as a workflow `homeboy` step after
 publication. `--admin` explicitly permits administrator merges; it is off by
@@ -54,7 +79,7 @@ reports `state` and an `operator_reason` naming why it is not merged:
 | `state` | Meaning |
 |---|---|
 | `merged` | The PR merged. |
-| `waiting` | Waiting on GitHub: pending or missing checks, a rerun, a base update or a merge. |
+| `waiting` | Waiting on GitHub (checks, a rerun, a base update or a merge) or on an earlier child in the ordered queue. |
 | `repair_requested` | Repair feedback is queued on the child's Cook. |
 | `blocked` | A real block: exhausted budget, head mismatch, missing Cook publication, closed PR or a failed remote command. |
 
@@ -69,13 +94,3 @@ test identity, occurrence count and PR URLs, reconstructed from durable events.
 Actions are recorded before their remote effects. A crash in that window consumes
 a budget rather than risking unbounded repeated mutations; inspect the recorded
 intent and GitHub state before retrying a blocked child.
-
-## Acceptance evidence
-
-The operator-requested live run landing 2–3 real PRs, including an untouched-file
-flake, has **not** been performed in this checkout. The regression fixture is
-reduced from exported observations in run `46074521986`; it is not a landing run
-and does not demonstrate reruns or merges. Local classifier tests do not substitute
-for live acceptance. Provisioned, merge-approved child PRs and their runnable Cook
-records are needed before quoting reruns, merges and `flake_ledger` as acceptance
-evidence.

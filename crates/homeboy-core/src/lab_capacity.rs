@@ -219,12 +219,21 @@ pub fn weighted_gate_admission_reason(
         Some(GATE_CPU_WEIGHT_REASON)
     } else if host
         .load_average_1m
-        .is_some_and(|load| load > host.cpus as f64)
+        .is_some_and(|load| load_exceeds_cpus(load, host.cpus))
     {
         Some(GATE_LOAD_REASON)
     } else {
         None
     }
+}
+
+/// Load per logical CPU above which a Lab holds new gate work.
+pub const LOAD_PER_CPU_LIMIT: f64 = 1.0;
+
+/// Whether a measured one-minute `load` exceeds [`LOAD_PER_CPU_LIMIT`] on a
+/// `cpus`-CPU host: the load gate admission and admission waits both read.
+pub fn load_exceeds_cpus(load: f64, cpus: usize) -> bool {
+    load > cpus as f64 * LOAD_PER_CPU_LIMIT
 }
 
 /// A gate waits behind an earlier queued gate (FIFO).
@@ -856,6 +865,7 @@ pub fn heartbeat_remote_waiter(beat: &RemoteWaiterHeartbeat) -> serde_json::Valu
         "active_slots": active,
         "effective_budget": budget,
         "owner_slot_cap": cap,
+        "cpus": observation.cpus,
         "load_average_1m": observation.load_average_1m,
         "holders": holders_json(&holders, homeboy_engine_primitives::clock::now_ms()),
         "ttl_seconds": REMOTE_WAITER_TTL.as_secs(),

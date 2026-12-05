@@ -4,6 +4,39 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.531.3] - 2026-12-05
+
+### Fixed
+- publish on the verified tip instead of chasing a moving target
+
+## [0.531.2] - 2026-12-05
+
+### Fixed
+- settle transport-retried attempts as superseded instead of alerting
+
+## [0.531.1] - 2026-12-05
+
+### Fixed
+- keep attached exec alive through transport outages and report daemon cancellation
+- end a Cook as superseded when its task was resolved outside Homeboy
+- requeue Cooks when Lab capacity is exhausted
+
+## [0.531.0] - 2026-12-05
+
+### Added
+- land Cook batches in rank order
+
+## [0.530.3] - 2026-12-05
+
+### Changed
+- one owner for the pinned Cook base SHA, plus a pinned-candidate gate regression test
+
+### Fixed
+- skip shell-defined functions in gate executable preflight
+- name the binding admission gate and project the base_gates phase
+- stall watchdog names the recorded wait and stops paging capacity queues
+- reclaim a finished branch claimant at another path, preserving its residue
+
 ## [0.530.2] - 2026-12-05
 
 ### Changed

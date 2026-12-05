@@ -634,7 +634,7 @@ Test reconciliation consumes Homeboy's `homeboy/test-outcomes/v1` and `homeboy/t
 | `node-version` | No | | Node.js version (sets up via `actions/setup-node`) |
 | `auto-setup` | No | `true` | Install component dependencies with `homeboy component setup`. The package manager comes from the component and its extensions, not the action. Recognized transient registry failures get up to three attempts within the same setup timeout; lockfile and dependency resolution errors fail immediately. Turning this off does not skip extension setup; see `extension-setup`. |
 | `extension-setup` | No | `auto` | When to run `homeboy extension setup`. `auto` runs it when quality or release commands are present and skips it for operations-only invocations (`deploy`, `git`), which still install and pin the extension. `always` runs it on every invocation. |
-| `scope` | No | `auto` | Execution scope: `auto` uses changed scope on PRs and full scope elsewhere; `changed` forces `--changed-since` when a base SHA is available; `full` scans the full workspace. |
+| `scope` | No | `auto` | Execution scope: `auto` uses changed scope on PRs and full scope elsewhere; `changed` forces `--changed-since` when a base SHA is available; `full` scans the full workspace. Operations-only invocations (`deploy`, `git`) skip changed-scope resolution and report full scope. |
 | `comment-key` | No | *(auto)* | Shared PR comment key so multiple jobs aggregate into one sticky comment |
 | `comment-section-key` | No | *(auto)* | Section key within the shared PR comment |
 | `comment-section-title` | No | *(auto)* | Visible heading for this section in the shared PR comment |

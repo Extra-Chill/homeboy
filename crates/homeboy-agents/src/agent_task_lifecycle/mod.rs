@@ -38,6 +38,7 @@ pub(crate) mod artifact_materialization;
 mod cancellation;
 mod control_plane_identities;
 mod conversion;
+mod cook_base_gate;
 mod cook_baselines;
 mod cook_continuation;
 mod cook_delivery_writer;
@@ -89,6 +90,7 @@ pub use control_plane_identities::{
     canonical_fanout_mission, canonical_mission, split_transport_retry_suffix,
     CanonicalControlPlaneIdentities,
 };
+pub use cook_base_gate::*;
 pub use cook_continuation::*;
 pub use cook_effects::*;
 pub use cook_liveness::*;

@@ -686,6 +686,15 @@ impl VerifyGateOptions {
         preflight::preflight_verify_gate_options(root.as_deref().unwrap_or(workspace), self)
     }
 
+    /// Check that every executable the declared gates invoke resolves on the
+    /// gate PATH, without running anything. Part of [`Self::preflight`]; Cook
+    /// preview runs it separately because it defers executing gate probes.
+    pub fn preflight_executables(&self, workspace: &Path) -> Result<()> {
+        let root = homeboy_core::git::repo_root(workspace);
+        preflight::preflight_gate_executables(root.as_deref().unwrap_or(workspace), self)
+            .map(|_| ())
+    }
+
     /// Check that the declared self-review reviewer runs at the gates'
     /// placement (#19613). Part of [`Self::preflight`]; Cook preview runs it
     /// separately from its read-only gate environment compatibility check.
@@ -1498,6 +1507,9 @@ pub struct AgentTaskGateLiveStatus {
     pub elapsed_ms: u128,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runner_job_id: Option<String>,
+    /// The `lab-gate-…` run that owns a Lab gate job, as `runs show` names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lab_run_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_progress_ms_ago: Option<u128>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

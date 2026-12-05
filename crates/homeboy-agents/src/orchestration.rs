@@ -4080,6 +4080,15 @@ pub fn project_record(
     // interruption; the reconcile action remains the mutating path.
     let record = &project_dead_candidate_adoption(record);
     let mut resource = project_summary_fields(record, plan, fence)?;
+    // A replaced attempt's own failure is history; the Cook continues through
+    // the successor its recipe names (#20238).
+    if record.state().is_terminal() {
+        if let Some(successor) =
+            crate::agent_task_service::superseding_attempt_of_run(&record.run_id)
+        {
+            resource.blocker = Some(superseded_blocker(&successor));
+        }
+    }
     // Both the recovery step and the eligibility report project the one
     // `CookRunState` and its `legal_actions()`: the step is the
     // `CookRecoveryPlan` that `recover` executes, gated on `Recover` being
@@ -4221,7 +4230,10 @@ fn project_summary_fields(
     resource.provider_route_notes =
         crate::agent_task_route_notes::provider_route_notes(record, plan);
     resource.heartbeat_at = heartbeat_at(record);
-    resource.progress = live_promotion_progress(record, Utc::now());
+    resource.progress = live_promotion_progress(record, Utc::now()).or_else(|| {
+        crate::agent_task_lifecycle::cook_base_gate(record)
+            .map(|base_gate| redacted_bounded(&base_gate.summary(Utc::now()), MESSAGE_BOUND))
+    });
     resource.created_at = record.submitted_at.clone();
     resource.updated_at = record.updated_at.clone();
     resource.liveness = live_provider_liveness(record, plan, Utc::now());
@@ -4839,6 +4851,11 @@ fn phase(record: &AgentTaskRunRecord) -> Option<String> {
     {
         return Some(ADMISSION_PHASE.to_string());
     }
+    // Pre-agent base gates run under the Cook's step owner but are not its
+    // promotion gates (#20225).
+    if crate::agent_task_lifecycle::cook_base_gate(record).is_some() {
+        return Some(crate::agent_task_lifecycle::BASE_GATES_PHASE.to_string());
+    }
     if record.has_live_execution_step_owner() {
         if record.state() == RunExecutionState::Queued {
             return Some(ADMISSION_PHASE.to_string());
@@ -5149,6 +5166,20 @@ fn blocker(
 /// projected Lab offload, or the cancellation provenance for a cancelled run.
 /// Without it these terminal states read as "no failure diagnostic was
 /// recorded" although the evidence is on the record.
+fn superseded_blocker(successor: &str) -> ControlPlaneBlocker {
+    let message = redacted_bounded(&format!("superseded by {successor}"), MESSAGE_BOUND);
+    ControlPlaneBlocker {
+        details: Some(serde_json::json!({ "superseded_by": successor })),
+        code: Some("superseded".to_string()),
+        message,
+        state: None,
+        reason: None,
+        retry: None,
+        daemon: None,
+        output: None,
+    }
+}
+
 fn recorded_terminal_cause_blocker(record: &AgentTaskRunRecord) -> Option<ControlPlaneBlocker> {
     match record.state() {
         RunExecutionState::Failed | RunExecutionState::PartialFailure => {
@@ -9217,6 +9248,11 @@ mod tests {
                     cancelled.result.data["preserved_candidates"][0]["recover_command"],
                     format!("homeboy agent-task recover {attempt_id} --regate")
                 );
+                // Retiring the preserved candidate is one exact cancel away.
+                assert_eq!(
+                    cancelled.result.data["preserved_candidates"][0]["retire_command"],
+                    format!("homeboy agent-task cancel {attempt_id}")
+                );
                 assert_eq!(
                     store.read_record(&attempt_id).unwrap().state(),
                     RunExecutionState::CandidateRecoverable
@@ -9231,6 +9267,28 @@ mod tests {
                     crate::agent_task_service::ensure_cook_attempt_admitted(&store, &cook_id)
                         .is_err(),
                     "{case}: a fenced mission must refuse the next attempt"
+                );
+                if verifying {
+                    return;
+                }
+                // The named retire command marks the preserved candidate
+                // cancelled even after the mission fence (#20209).
+                let retire = ControlPlaneActionRequest {
+                    effect_id: EffectId(format!("test:retire-{case}")),
+                    idempotency_key: format!("retire-{case}"),
+                    ..request.clone()
+                };
+                let retired = service
+                    .execute_action(&RunId::new(&attempt_id).expect("attempt"), &retire)
+                    .expect("retire");
+                assert_eq!(
+                    retired.outcome,
+                    ControlPlaneActionOutcome::Succeeded,
+                    "{case}"
+                );
+                assert_eq!(
+                    store.read_record(&attempt_id).unwrap().state(),
+                    RunExecutionState::Cancelled
                 );
             });
         }
@@ -10314,6 +10372,44 @@ mod tests {
         let running = project_record(&record, None, None).expect("project running step");
         assert_eq!(running.phase.as_deref(), Some("promotion_gates"));
         assert!(running.blocker.is_none(), "{:?}", running.blocker);
+    }
+
+    #[test]
+    fn queued_base_gate_run_projects_base_gates_phase_with_its_run_id() {
+        let mut record = record(AGENT_TASK_RUN);
+        record
+            .metadata
+            .as_object_mut()
+            .unwrap()
+            .remove("cook_controller_failure");
+        crate::agent_task_lifecycle::record_execution_step_fixture(&mut record, "cook");
+        record.set_state_for_test(RunExecutionState::Running);
+        assert!(record.has_live_execution_step_owner());
+        let started = (chrono::Utc::now() - chrono::Duration::minutes(5)).to_rfc3339();
+        record.metadata["cook_progress"] = json!({
+            "phase": "baseline_gate_admission",
+            "phase_started_at": started,
+            "activity_observed_at": chrono::Utc::now().to_rfc3339(),
+            "activity": {"baseline_gate_admission": {
+                "scope": "gate", "state": "queued", "gate_index": 1, "gate_count": 2,
+                "command": "cargo test --workspace", "runner_id": "homeboy-lab",
+                "lab_run_id": "lab-gate-5670b5b2", "runner_job_id": "job-7",
+                "waiting_for": "gate_load",
+            }},
+        });
+
+        let projected = project_record(&record, None, None).expect("project base gating");
+        let live = crate::agent_task_lifecycle::cook_live_phase(&record).expect("live phase");
+
+        assert_eq!(projected.phase.as_deref(), Some("base_gates"));
+        assert_eq!(live.phase, "base_gates");
+        let line = projected.progress.expect("base gate progress line");
+        assert!(
+            line.starts_with("base_gates: baseline gate 1/2 `cargo test --workspace` on homeboy-lab, Lab run lab-gate-5670b5b2 queued (gate_load)"),
+            "{line}"
+        );
+        assert_eq!(live.summary, line);
+        assert_eq!(live.runner_job_id.as_deref(), Some("job-7"));
     }
 
     #[test]

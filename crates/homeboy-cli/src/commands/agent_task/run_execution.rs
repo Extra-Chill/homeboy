@@ -134,6 +134,23 @@ pub(crate) fn validate_cook_request_with_provenance(
     validate_cook_request(args, provenance, cook_title_policy(args))
 }
 
+/// The static reviewer-safe gate rule (#15672). It is pure and local, so every
+/// submission applies it before any handoff, including `cook --detach`, whose
+/// detached child would otherwise fail after the handoff (#20235). The Cook
+/// spine enforces it too.
+pub(crate) fn validate_cook_reviewer_visible_gates(
+    args: &AgentTaskCookArgs,
+) -> homeboy::core::Result<()> {
+    homeboy::agents::agent_task_service::validate_reviewer_visible_gates(
+        &args.gates.visible_programs()?,
+        None,
+    )?;
+    homeboy::agents::agent_task_service::validate_reviewer_visible_gates(
+        &args.repro.programs()?,
+        None,
+    )
+}
+
 fn validate_cook_request(
     args: &AgentTaskCookArgs,
     provenance: Option<&crate::cli_surface::CommandArgumentProvenance>,
@@ -239,10 +256,7 @@ fn validate_cook_request(
             ]),
         ));
     }
-    // The Cook spine enforces this too; preview and admission apply the same
-    // static rule before any destination or provider work (#15672).
-    homeboy::agents::agent_task_service::validate_reviewer_visible_gates(&args.gates.verify, None)?;
-    homeboy::agents::agent_task_service::validate_reviewer_visible_gates(&args.repro.repro, None)?;
+    validate_cook_reviewer_visible_gates(args)?;
     // Resolve against the same filtered rotation policy that compilation uses,
     // while Cook is still in its no-side-effect validation phase.
     let configured_rotations =

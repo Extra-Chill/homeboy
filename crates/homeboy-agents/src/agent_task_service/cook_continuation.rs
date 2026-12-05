@@ -236,11 +236,16 @@ fn terminal_continuation_failure_step(
     }
 }
 
+/// Announce a failed terminal continuation. The alert describes the Cook, so
+/// an attempt a successor run already replaced stays silent (#20238).
 pub fn announce_failed_terminal_continuation(
     store: &super::CookRecipeStore,
     cook_id: &str,
     run_id: &str,
 ) {
+    if store.superseding_attempt(cook_id, run_id).is_some() {
+        return;
+    }
     let diagnostic = super::failed_continuation_diagnostic_in_store(store, run_id)
         .ok()
         .flatten()

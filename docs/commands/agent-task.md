@@ -529,6 +529,11 @@ homeboy agent-task cook --prompt @task.md \
   --verify 'bash "$ACCEPT_GATE"'
 ```
 
+The standard device paths `/dev/null`, `/dev/stdin`, `/dev/stdout`,
+`/dev/stderr` and `/dev/fd/<n>` exist on every runner, so they are accepted,
+standalone or as a redirect target (`cargo test > /dev/null`). Every
+submission applies this check before any handoff, including `cook --detach`.
+
 Every admission path accepts this form, including detached unmaterialized
 admission: it snapshots the `--gate-env` value into the recorded admission
 inputs the way it snapshots `--verify`, after the same redaction check. Values
@@ -771,9 +776,11 @@ are not flagged, and untracked worktree files are not candidate evidence.
 
 Before Cook pushes a PR branch, it checks the target tip. If the tip has moved
 since the original gates ran, Cook merges the candidate onto that tip and reruns
-its recorded gates in an isolated checkout. A merge conflict, a non-passing gate,
-or further target movement before push stops publication. The completion reports
-the original gated base, the observed target tip, and whether Cook re-verified.
+its recorded gates in an isolated checkout. A merge conflict or a non-passing gate
+stops publication. Cook pushes the commit on the tip it verified; later target
+movement is ordinary PR drift that the PR's own checks cover, so an active
+target cannot starve publication. The completion reports the original gated
+base, the observed target tip, and whether Cook re-verified.
 
 ### Gate execution and reports
 
@@ -1548,10 +1555,11 @@ output tail even when the runner is unavailable. Replay admission has an
 independent 500 ms budget; a timeout does not suppress the rest of the diagnosis.
 
 When the recorded failure is an unresolvable base, a merged or closed pull
-request, or another Cook already owning the work, `recovery_step.kind` is
-`not_recoverable`. Its `reason` explains what blocked the Cook, and its
-`operator_step` points to correcting the base, handling the pull request, or
-following the owning Cook instead of replaying the same inputs with `recover`.
+request, a visible gate that cannot produce a reviewer-safe command, or another
+Cook already owning the work, `recovery_step.kind` is `not_recoverable`. Its
+`reason` explains what blocked the Cook, and its `operator_step` points to
+correcting the base, handling the pull request, changing the gate, or following
+the owning Cook instead of replaying the same inputs with `recover`.
 
 After a failed Lab Cook handoff, `recovery_placement` shows the recorded
 placement decision and runner, plus bounded observations of runner readiness
