@@ -1130,7 +1130,7 @@ fn operator_gates_compare_candidate_failures_to_the_immutable_base() {
         (
             "echo inherited >&2; exit 1",
             "accepted_inherited_failure",
-            AgentTaskPromotionStatus::Applied,
+            AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed),
         ),
         (
             "test \"$(cat src/lib.rs)\" = old",
@@ -1195,7 +1195,7 @@ fn operator_gates_compare_candidate_failures_to_the_immutable_base() {
             expected_gate,
             "{command}"
         );
-        assert_eq!(report.finalization_eligible(), expected_gate != "failed");
+        assert_eq!(report.finalization_eligible(), expected_gate == "succeeded");
         assert_eq!(
             report.deterministic_gates[0].baseline_comparison.is_some(),
             expected_gate != "succeeded"

@@ -5016,10 +5016,14 @@ fn status_for_report(
 ) -> AgentTaskPromotionStatus {
     // A gate whose environment failed before reaching a verdict (a missing
     // tool, failed setup) is unavailable verification, not a candidate
-    // rejection (#20167).
-    let has_gate_failure = gates
-        .iter()
-        .any(|gate| gate.status == AgentTaskGateStatus::Failed && !gate.environment_unavailable());
+    // rejection (#20167). A gate the base also fails does not verify the
+    // candidate (#19943).
+    let has_gate_failure = gates.iter().any(|gate| {
+        matches!(
+            gate.status,
+            AgentTaskGateStatus::Failed | AgentTaskGateStatus::AcceptedInheritedFailure
+        ) && !gate.environment_unavailable()
+    });
     let has_gate_deferral = gates.iter().any(|gate| {
         gate.environment_unavailable()
             || matches!(
