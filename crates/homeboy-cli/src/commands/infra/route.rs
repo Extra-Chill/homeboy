@@ -1164,7 +1164,7 @@ fn admit_unmaterialized_cook(
             "resource_policy": preflight.resource_policy,
         },
         "source": {
-            "repository": resolved.dispatch.repo,
+            "repository": resolved.dispatch.repo.primary(),
             "repository_identity": resolved.repository_identity,
             "task_refs": resolved.dispatch.task_url.iter().collect::<Vec<_>>(),
         },

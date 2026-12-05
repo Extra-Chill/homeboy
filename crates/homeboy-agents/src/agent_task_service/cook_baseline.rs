@@ -812,11 +812,16 @@ pub(crate) fn admit_base_gates_observed(
                 .iter()
                 .filter(|command| crate::agent_task_gate::base_explainable(command, &gates.repro))
                 .collect();
+            // Linked worktrees still sit at their base before dispatch, so
+            // their candidate paths are the base paths too (#20274).
             let commands: Vec<_> = verify
                 .iter()
                 .copied()
                 .chain(&gates.private_verify)
-                .cloned()
+                .map(|command| match gates.linked_components.as_ref() {
+                    Some(linked) => linked.bind_placeholders(command, base),
+                    None => command.clone(),
+                })
                 .collect();
             hydrate_base_gate_workspace(
                 base,

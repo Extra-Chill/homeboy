@@ -182,6 +182,11 @@ pub struct VerifyGateOptions {
     /// Opt-in reviewer run on a green candidate before publication (#19588).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub self_review: Option<crate::agent_task_self_review::AgentTaskSelfReviewPolicy>,
+    /// Linked components of a multi-component Cook (#20274). Gates reach each
+    /// candidate through `{workspace:<component>}`; finalization publishes
+    /// their linked pull requests in this declared order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_components: Option<crate::agent_task_linked_components::AgentTaskLinkedComponents>,
 }
 
 /// Admission policy for known failures on the immutable Cook base.
@@ -901,6 +906,7 @@ impl Default for VerifyGateOptions {
             gate_diagnostic_sidecars: Vec::new(),
             hydrate_dependencies: default_hydrate_dependencies(),
             self_review: None,
+            linked_components: None,
         }
     }
 }

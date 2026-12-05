@@ -63,6 +63,10 @@ pub(crate) fn prepare_cook_request(
     // default gates are added afterwards and never satisfy the publication
     // gate requirement.
     validate_cook_request(args, provenance, PrTitlePolicy::for_component(component))?;
+    super::run_linked_components::validate_cook_workspace_placeholders(
+        args,
+        component.map(|component| component.id.as_str()),
+    )?;
     apply_component_default_verify_gates(args, component)?;
     // Queued Lab admission also prepares here, before it persists a replay.
     let mut gates: homeboy::agents::agent_task_gate::VerifyGateOptions = args.gates.clone().into();
@@ -415,7 +419,18 @@ pub(crate) fn run_cook(
             )?;
         }
     }
-    let provision = provision_cook_destination(&args, repository.as_ref(), false)?;
+    let mut provision = provision_cook_destination(&args, repository.as_ref(), false)?;
+    if let Some(linked) = super::run_linked_components::provision_linked_components(
+        &args,
+        repository
+            .as_ref()
+            .map(|repository| repository.component.id.as_str()),
+        provision.get("path").and_then(Value::as_str).map(Path::new),
+    )? {
+        // Recorded with the primary destination in `cook_provision`.
+        provision["linked_components"] = serde_json::to_value(linked)
+            .map_err(|error| homeboy::core::Error::internal_json(error.to_string(), None))?;
+    }
 
     run_preflight_cook_execution(
         args,
@@ -558,6 +573,16 @@ pub(super) fn run_preflight_cook_execution(
     no_progress: bool,
     provenance: Option<&crate::cli_surface::CommandArgumentProvenance>,
 ) -> CmdResult<Value> {
+    let linked_components = provision
+        .get("linked_components")
+        .cloned()
+        .map(
+            serde_json::from_value::<
+                homeboy::agents::agent_task_linked_components::AgentTaskLinkedComponents,
+            >,
+        )
+        .transpose()
+        .map_err(|error| homeboy::core::Error::internal_json(error.to_string(), None))?;
     let mut dispatch_args = resolved_dispatch_args_for_cook(&args)?;
     let requested_cook_id = dispatch_args.run_id.clone();
     if let Some(cook_id) = requested_cook_id.as_deref() {
@@ -599,6 +624,15 @@ pub(super) fn run_preflight_cook_execution(
     if args.attempt_plan.is_some() {
         record_cook_provision(&mut initial_plan, provision);
         record_cook_goal(&mut initial_plan, args.goal.as_deref());
+    }
+    if let Some(linked) = &linked_components {
+        // The provider edits linked components in their own worktrees.
+        let section = linked.provider_prompt_section();
+        for task in &mut initial_plan.tasks {
+            if !task.instructions.contains(section.trim_start()) {
+                task.instructions.push_str(&section);
+            }
+        }
     }
     initial_plan.metadata["gate_contract_validation"] =
         serde_json::to_value(gate_contract_validation)
@@ -753,6 +787,7 @@ pub(super) fn run_preflight_cook_execution(
             let mut gates = args.dispatch.cook.values.gates.into();
             args.dispatch.cook.values.repro.apply_to(&mut gates);
             args.dispatch.cook.values.self_review.apply_to(&mut gates);
+            gates.linked_components = linked_components;
             gates
         },
         retry_policy: homeboy::agents::agent_task_service::CookRetryPolicy {

@@ -967,6 +967,8 @@ impl From<VerifyGateArgs> for VerifyGateOptions {
             hydrate_dependencies: !crate::commands::skip_deps_hydration(),
             // `--self-review` is Cook-only; see `SelfReviewArgs::apply_to`.
             self_review: None,
+            // Linked worktrees exist only after Cook provisions them.
+            linked_components: None,
         }
     }
 }

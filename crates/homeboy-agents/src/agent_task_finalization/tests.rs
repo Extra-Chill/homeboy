@@ -2726,3 +2726,100 @@ fn executed_model_is_stored_once_and_named_by_status_and_finalization() {
         });
     }
 }
+
+/// A multi-component Cook commits and publishes each changed linked worktree,
+/// then links every PR, the primary included, in the declared merge order
+/// (#20274).
+#[test]
+fn linked_components_publish_in_declared_merge_order() {
+    use crate::agent_task_linked_components::{
+        publish_linked_pull_requests, AgentTaskLinkedComponent, AgentTaskLinkedComponents,
+        AgentTaskLinkedPrimary,
+    };
+    let (_guard, producer) =
+        homeboy_core::test_support::shared_committed_git_repo_fixture("linked-producer");
+    let base_sha = homeboy_core::git::rev_parse(&producer, "HEAD").expect("base sha");
+    homeboy_core::test_support::run_git_fixture_command(
+        &producer,
+        &["config", "user.name", "Homeboy Bot"],
+    );
+    homeboy_core::test_support::run_git_fixture_command(
+        &producer,
+        &["config", "user.email", "bot@example.test"],
+    );
+    std::fs::write(producer.join("contract.txt"), "v2\n").expect("change producer");
+    let (_unchanged_guard, unchanged) =
+        homeboy_core::test_support::shared_committed_git_repo_fixture("linked-unchanged");
+    let linked =
+        |component: &str, path: &std::path::Path, base_sha: String| AgentTaskLinkedComponent {
+            component: component.into(),
+            handle: format!("{component}@fix-1"),
+            path: path.display().to_string(),
+            branch: "fix/1".into(),
+            base: "main".into(),
+            base_sha,
+        };
+    let unchanged_sha = homeboy_core::git::rev_parse(&unchanged, "HEAD").expect("unchanged sha");
+    let components = AgentTaskLinkedComponents::new(
+        "consumer",
+        vec![
+            linked("producer", &producer, base_sha.clone()),
+            linked("docs", &unchanged, unchanged_sha),
+        ],
+    );
+    let mut backend = MockBackend {
+        existing_body: Some("Primary body".into()),
+        ..Default::default()
+    };
+
+    let publication = publish_linked_pull_requests(
+        &mut backend,
+        &components,
+        AgentTaskLinkedPrimary {
+            path: "/work/consumer",
+            pr: AgentTaskPrRef {
+                number: 7,
+                url: "https://github.com/Extra-Chill/consumer/pull/7".into(),
+                is_draft: false,
+            },
+            title: "fix: change the contract",
+        },
+    )
+    .expect("linked publication");
+
+    let order: Vec<_> = publication
+        .merge_order
+        .iter()
+        .map(|entry| {
+            (
+                entry.position,
+                entry.component.as_str(),
+                entry.status.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        order,
+        [
+            (1, "consumer", "primary"),
+            (2, "producer", "created"),
+            (3, "docs", "unchanged")
+        ]
+    );
+    let head = homeboy_core::git::rev_parse(&producer, "HEAD").expect("head sha");
+    assert_ne!(head, base_sha, "linked change committed");
+    assert_eq!(backend.pushed_commit_sha.as_deref(), Some(head.as_str()));
+    assert_eq!(
+        backend.create_calls, 1,
+        "unchanged component publishes nothing"
+    );
+    // The primary PR is rewritten last and names the linked PR in order.
+    assert!(backend.last_body.starts_with("Primary body"));
+    assert!(backend
+        .last_body
+        .contains("1. `consumer`: this pull request"));
+    assert!(backend
+        .last_body
+        .contains("2. `producer`: https://github.com/Extra-Chill/homeboy/pull/123"));
+    assert!(backend.last_body.contains("3. `docs`: no change"));
+}
