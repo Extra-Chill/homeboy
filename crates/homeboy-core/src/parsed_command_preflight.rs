@@ -728,9 +728,14 @@ fn attach_readiness_evidence(
 }
 
 /// A busy runner is temporarily unable to admit a workload, not invalid input.
+/// Queued work refused this way waits on the named runner without spending
+/// its recovery budget.
 pub fn runner_capacity_error(readiness: &LabReadinessSnapshot) -> Option<crate::Error> {
     let details = serde_json::json!({
         "runner_id": readiness.selected_runner_id,
+        "runner_eligible": readiness.selected_runner_id,
+        "admission_reason": "capacity_reached",
+        "execution_step_disposition": "runner_ineligible",
         "readiness_state": readiness.state,
         "readiness_reasons": readiness.reasons,
         "lab_readiness": readiness,

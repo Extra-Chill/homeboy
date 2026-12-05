@@ -284,13 +284,20 @@ fn admit_cook_spine(
         )
     {
         super::cook_task_pr::recheck_cook_task_pr(&options.identity.initial_plan)?;
-        super::cook_preacceptance::resolve_before_provisioning(
+        if super::cook_preacceptance::resolve_before_provisioning(
             store,
             lifecycle_store,
             &mut recipe,
             &mut options,
             durable_observer,
-        )?;
+            homeboy_core::substrate_wait::SUBSTRATE_WAIT_DEADLINE,
+        )?
+        .is_break()
+        {
+            return Ok(ControlFlow::Break(queued_for_runner_capacity(
+                stores, &options,
+            )));
+        }
     }
     // Canonicalization and native-worktree discovery can block on provider
     // runtime state. The recipe and lifecycle attempt above must therefore own
@@ -1094,20 +1101,29 @@ fn admit_cook_spine(
             .as_ref()
             .filter(|dispatcher| dispatcher.placement_decision().is_none())
         {
-            if let Err(error) = super::cook_preacceptance::prepare_through_admission(
+            match super::cook_preacceptance::prepare_through_admission(
                 lifecycle_store,
                 durable_observer,
                 &options.identity.cook_id,
                 &options.identity.initial_run_id,
                 dispatcher.as_ref(),
+                homeboy_core::substrate_wait::SUBSTRATE_WAIT_DEADLINE,
             ) {
-                lifecycle_store.record_pre_execution_failure(
-                    &options.identity.initial_run_id,
-                    &options.identity.initial_plan,
-                    dispatcher.pre_execution_failure_phase(),
-                    &error,
-                )?;
-                return Err(error);
+                Ok(ControlFlow::Continue(())) => {}
+                Ok(ControlFlow::Break(())) => {
+                    return Ok(ControlFlow::Break(queued_for_runner_capacity(
+                        stores, &options,
+                    )));
+                }
+                Err(error) => {
+                    lifecycle_store.record_pre_execution_failure(
+                        &options.identity.initial_run_id,
+                        &options.identity.initial_plan,
+                        dispatcher.pre_execution_failure_phase(),
+                        &error,
+                    )?;
+                    return Err(error);
+                }
             }
         }
     }
@@ -1129,6 +1145,24 @@ fn admit_cook_spine(
         _materialization_capacity,
         _runtime_generation,
     }))
+}
+
+/// The report for an attempt that returned to resource admission because its
+/// Lab runner is out of capacity.
+fn queued_for_runner_capacity(
+    stores: CookStores<'_>,
+    options: &CookRequest,
+) -> AgentTaskRunResult<AgentTaskCookReport> {
+    stores.report(CookReportInput {
+        cook_id: options.identity.cook_id.clone(),
+        status: CookStatus::Queued,
+        disposition: CookDisposition::InFlight,
+        attempts: Vec::new(),
+        finalization: None,
+        stop_reason: Some("queued for Lab runner capacity".into()),
+        exit_code: 75,
+        invocation_latest_run_id: Some(&options.identity.initial_run_id),
+    })
 }
 
 /// The Cook spine, bound to explicit recipe and lifecycle roots. Every durable
