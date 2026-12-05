@@ -4794,35 +4794,48 @@ fn candidate_failure_resolves_from_the_admission_baseline_without_retry_or_repla
     });
 }
 
+/// A command gate that fails on the immutable base does not verify the
+/// candidate (#19943): base-red + candidate-red stops the Cook unpublished at
+/// `baseline_red`, naming the gate and its base failure, under the default
+/// `new-failures-only` policy.
 #[test]
-fn adoption_compares_immutable_baseline_failures() {
+fn adoption_stops_unpublished_when_a_command_gate_also_fails_on_base() {
     use crate::agent_task_gate::AgentTaskGateDifferentialResult::BaselineRed;
-    for (case, command, status, exit_code, comparison) in [
-        (
-            "inherited",
-            "printf inherited >&2; exit 1",
-            "green_no_finalize",
-            0,
-            BaselineRed,
-        ),
-        (
-            "opaque_red",
-            "cat lib.rs >&2; exit 1",
-            "green_no_finalize",
-            0,
-            BaselineRed,
-        ),
+    for (case, command, base_output) in [
+        ("inherited", "printf inherited >&2; exit 1", "inherited"),
+        ("opaque_red", "cat lib.rs >&2; exit 1", "base"),
     ] {
         homeboy_core::test_support::with_isolated_home(|_| {
-            let mut fixture = CandidateAdoptionFixture::new(case, 1, 0, true, None);
+            let mut fixture = CandidateAdoptionFixture::new(case, 1, 0, false, None);
             fixture.options.gates.verify = vec![command.to_string()];
+            assert_eq!(
+                fixture.options.gates.baseline_policy,
+                crate::agent_task_gate::BaselinePolicy::NewFailuresOnly
+            );
             persist_initial_recipe(&fixture.options).unwrap();
             let mut backend = CaptureBackend::default();
             let result = fixture
                 .adopt(|_| Ok(None), Arc::new(UnusedExecutor), &mut backend)
                 .unwrap();
-            assert_eq!(result.exit_code, exit_code, "{case}: {:#?}", result.value);
-            assert_eq!(result.value.status.as_str(), status, "{case}");
+            assert_eq!(result.exit_code, 1, "{case}: {:#?}", result.value);
+            assert_eq!(result.value.status.as_str(), "baseline_red", "{case}");
+            assert!(
+                !backend.committed && !backend.pushed && !backend.created,
+                "{case}"
+            );
+            assert!(result.value.finalization.is_none(), "{case}");
+            let reason = result.value.stop_reason.as_deref().unwrap_or_default();
+            assert!(
+                reason.starts_with("gate_baseline_red: gate `"),
+                "{case}: {reason}"
+            );
+            assert!(reason.contains(command), "{case}: {reason}");
+            assert!(
+                reason.contains("(exit 1, base output: `"),
+                "{case}: {reason}"
+            );
+            assert!(reason.contains(base_output), "{case}: {reason}");
+            assert!(reason.contains("--regate"), "{case}: {reason}");
             let gate = &result.value.attempts[0]
                 .promotion
                 .as_ref()
@@ -4830,7 +4843,7 @@ fn adoption_compares_immutable_baseline_failures() {
                 .deterministic_gates[0];
             assert_eq!(
                 gate.baseline_comparison.as_ref().unwrap().result,
-                comparison,
+                BaselineRed,
                 "{case}"
             );
             let replay = fixture
@@ -4838,9 +4851,10 @@ fn adoption_compares_immutable_baseline_failures() {
                 .unwrap();
             assert_eq!(
                 replay.value.status.as_str(),
-                status,
+                "baseline_red",
                 "{case}: durable replay"
             );
+            assert!(!backend.created, "{case}: durable replay");
         });
     }
 }
@@ -10687,7 +10701,7 @@ fn verified_empty_attempt_dispatches_the_next_rotation_route() {
 }
 
 #[test]
-fn canonical_completion_accepts_green_and_proven_inherited_gate_evidence() {
+fn canonical_completion_accepts_green_but_not_baseline_red_gate_evidence() {
     let mut green = promotion("canonical-green");
     green.candidate.as_mut().unwrap().tree_sha = "canonical-sha".to_string();
     assert!(canonical_finalization_eligible(&green, true));
@@ -10720,7 +10734,7 @@ fn canonical_completion_accepts_green_and_proven_inherited_gate_evidence() {
             diagnostic: None,
             failure_attribution: None,
         });
-    // Accepted baseline evidence must not turn back into a rejection.
+    // A gate the base also fails does not verify the candidate (#19943).
     use crate::agent_task_gate::{AgentTaskGateFailureClassification, AgentTaskGateStatus};
     for (name, status, classification, baseline_matches, publishable) in [
         (
@@ -10728,7 +10742,7 @@ fn canonical_completion_accepts_green_and_proven_inherited_gate_evidence() {
             AgentTaskGateStatus::AcceptedInheritedFailure,
             AgentTaskGateFailureClassification::CandidateCode,
             true,
-            true,
+            false,
         ),
         (
             "candidate-only",
@@ -10791,19 +10805,7 @@ fn canonical_completion_accepts_green_and_proven_inherited_gate_evidence() {
             );
             assert_eq!(outcome.gate_results[0].id, report.deterministic_gates[0].id);
             report.normalize_gate_outcome();
-            assert!(report.finalization_eligible());
-            assert!(report
-                .operator_notification
-                .message
-                .contains("baseline-red"));
-            assert!(report
-                .operator_notification
-                .message
-                .contains(&report.deterministic_gates[0].id));
-            assert!(report
-                .operator_notification
-                .message
-                .contains("cargo test --locked agent_task_promotion --lib"));
+            assert!(!report.finalization_eligible());
             assert_eq!(
                 report.deterministic_gates[0].command,
                 inherited.deterministic_gates[0].command
@@ -14968,8 +14970,8 @@ fn green_incomplete_cook_publishes_partial_and_tracks_remaining_scope() {
 }
 
 /// #19807: every publish entry asks the one derived candidate proof, so a
-/// baseline-red candidate passes all four and a failed candidate is refused
-/// by all four with the same regate refusal.
+/// failed or baseline-red candidate (#19943) is refused by all four with the
+/// same regate refusal.
 #[test]
 fn every_publish_entry_makes_the_same_candidate_proof_decision() {
     homeboy_core::test_support::with_isolated_home(|_| {
@@ -15026,7 +15028,7 @@ fn every_publish_entry_makes_the_same_candidate_proof_decision() {
             failure_attribution: None,
         });
         inherited.normalize_gate_outcome();
-        assert!(inherited.finalization_eligible());
+        assert!(!inherited.finalization_eligible());
         let mut failed = green.clone();
         failed.status = AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed);
         failed.deterministic_gates[0].status = crate::agent_task_gate::AgentTaskGateStatus::Failed;
@@ -15039,7 +15041,6 @@ fn every_publish_entry_makes_the_same_candidate_proof_decision() {
             Err(error) if error.message.contains(REFUSAL) => Some(error.message),
             Err(error) => panic!("unexpected non-proof refusal: {error:?}"),
         };
-        // The refused candidate runs first: the passing one publishes.
         for (name, candidate) in [("failed", &failed), ("inherited", &inherited)] {
             agent_task_lifecycle::record_promotion(
                 run_id,
@@ -15116,16 +15117,13 @@ fn every_publish_entry_makes_the_same_candidate_proof_decision() {
                     "{name}: {entry} disagrees with cook finalize"
                 );
             }
-            match name {
-                "inherited" => assert_eq!(decisions[0].1, None, "{decisions:?}"),
-                _ => assert!(
-                    decisions[0]
-                        .1
-                        .as_deref()
-                        .is_some_and(|message| message.contains("--regate [--verify '<COMMAND>']")),
-                    "{decisions:?}"
-                ),
-            }
+            assert!(
+                decisions[0]
+                    .1
+                    .as_deref()
+                    .is_some_and(|message| message.contains("--regate [--verify '<COMMAND>']")),
+                "{name}: {decisions:?}"
+            );
         }
     });
 }

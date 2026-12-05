@@ -615,12 +615,48 @@ fn continuation_step(inputs: &CookRecoveryInputs<'_>) -> CookRecoveryStep {
 }
 
 /// Stop reason for a Cook whose candidate and immutable baseline failed the
-/// same required gate without proof that would let it publish. It names the
-/// commands that make progress: re-run the gates once the shared environment
-/// is repaired, or re-verify the candidate with corrected gates.
-pub(crate) fn baseline_red_refusal(cook_id: &str) -> String {
+/// same required gate. A gate that fails on base does not verify the
+/// candidate (#19943), so the Cook stops unpublished. The reason names each
+/// baseline-red gate with its base exit code and last base output line
+/// (visible gates only), and the commands that make progress.
+pub(crate) fn baseline_red_refusal(
+    cook_id: &str,
+    promotion: &crate::agent_task_promotion::AgentTaskPromotionReport,
+) -> String {
+    let gates = promotion
+        .deterministic_gates
+        .iter()
+        .filter(|gate| {
+            gate.status == crate::agent_task_gate::AgentTaskGateStatus::AcceptedInheritedFailure
+        })
+        .filter_map(|gate| {
+            let comparison = gate.baseline_comparison.as_ref()?;
+            let visible = gate.visibility == homeboy_core::gate::HomeboyGateVisibility::Visible;
+            let command = visible
+                .then(|| gate.invocation().ok())
+                .flatten()
+                .map(|invocation| format!(" (`{}`)", invocation.reviewer_command()))
+                .unwrap_or_default();
+            let tail = visible
+                .then(|| comparison.diagnostic.as_deref())
+                .flatten()
+                .and_then(|diagnostic| diagnostic.split("base output tail: ").nth(1))
+                .and_then(|tail| tail.lines().rev().find(|line| !line.trim().is_empty()))
+                .map(|line| format!(", base output: `{}`", line.trim()))
+                .unwrap_or_default();
+            Some(format!(
+                "gate `{}`{command} also fails on base `{}` (exit {}{tail})",
+                gate.id, comparison.base_ref, comparison.exit_code
+            ))
+        })
+        .collect::<Vec<_>>();
     format!(
-        "candidate and immutable baseline failed the same required gate; repair the inherited infrastructure or gate environment, then run `homeboy agent-task recover {cook_id} --regate`, or re-verify the candidate with corrected gates via `homeboy agent-task recover {cook_id} --regate --verify '<COMMAND>'`"
+        "gate_baseline_red: {}; a gate that fails on the base does not verify the candidate, so it was not published. Repair the runner/setup or declare a gate that passes on base, then run `homeboy agent-task recover {cook_id} --regate`, or re-verify the candidate with corrected gates via `homeboy agent-task recover {cook_id} --regate --verify '<COMMAND>'`",
+        if gates.is_empty() {
+            "candidate and immutable baseline failed the same required gate".to_string()
+        } else {
+            gates.join("; ")
+        }
     )
 }
 

@@ -155,6 +155,47 @@ fn extension_and_self_check_lint_run_together_and_report_failure() {
     });
 }
 
+/// Changed files under a nested component belong to it: the outer
+/// component's runners never receive them, even when they are its only
+/// changes.
+#[test]
+fn changed_files_in_nested_components_stay_out_of_scope() {
+    homeboy_core::test_support::with_isolated_home(|home| {
+        let source = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(source.path().join("nested/src")).unwrap();
+        std::fs::write(source.path().join("nested/homeboy.json"), "{}").unwrap();
+        let marker = source.path().join("linted");
+        let component = routed_lint_component(
+            home.path(),
+            source.path(),
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$HOMEBOY_LINT_GLOB\" >> '{}'\nprintf '[]' > \"$HOMEBOY_LINT_FINDINGS_FILE\"\n",
+                marker.display()
+            ),
+        );
+        for (changed, expected) in [
+            (vec!["nested/src/Foo.php"], None),
+            (vec!["nested/src/Foo.php", "owned.php"], Some("owned.php")),
+        ] {
+            let _ = std::fs::remove_file(&marker);
+            let mut args = routed_lint_args();
+            args.precomputed_changed_files =
+                Some(changed.iter().map(|file| file.to_string()).collect());
+            let result =
+                run_main_lint_workflow(&component, source.path(), args, &RunDir::create().unwrap())
+                    .unwrap();
+            assert_eq!(result.exit_code, 0, "{changed:?}");
+            let linted = std::fs::read_to_string(&marker).unwrap_or_default();
+            assert!(!linted.contains("nested"), "{changed:?}: {linted}");
+            assert_eq!(
+                linted.contains("owned.php"),
+                expected.is_some(),
+                "{changed:?}: {linted}"
+            );
+        }
+    });
+}
+
 #[test]
 fn scoped_empty_extension_still_runs_component_self_check() {
     homeboy_core::test_support::with_isolated_home(|home| {
