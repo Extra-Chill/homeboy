@@ -112,7 +112,7 @@ fn same_process(before: &Process, now: &Process) -> bool {
     before.pid == now.pid && before.start == now.start && before.uid == now.uid
 }
 
-fn daemon_pids() -> HashSet<u32> {
+pub(super) fn daemon_pids() -> HashSet<u32> {
     let mut pids = HashSet::new();
     if let Ok(path) = homeboy_core::paths::daemon_state_file() {
         if let Ok(bytes) = std::fs::read(path) {

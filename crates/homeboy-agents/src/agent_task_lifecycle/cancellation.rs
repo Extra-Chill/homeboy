@@ -213,39 +213,124 @@ pub(crate) fn fence_cook_mission_as_in_store(
         })?;
         Ok(fenced)
     })?;
-    cancel_cook_continuations_in_store(lifecycle_store, &cook_id)?;
+    stop_cook_processes_in_store(lifecycle_store, &cook_id)?;
     Ok(fenced)
 }
 
-/// Request cancellation without releasing a live owner's claim. It still
-/// owns cleanup of its gate and must settle before recovery can replace it.
-fn cancel_cook_continuations_in_store(
+/// A cancelled Cook stops running (#19810, #19829). Every continuation worker
+/// is terminated and its claim settled, and every settled run that still
+/// names a live runner or execution-step process has that process tree
+/// terminated (SIGTERM, then SIGKILL after the bounded grace). Non-terminal
+/// runs are left to the cancellation pipeline, which records their own
+/// termination evidence.
+fn stop_cook_processes_in_store(
     lifecycle_store: &AgentTaskLifecycleStore,
     cook_id: &str,
 ) -> Result<()> {
     let Ok(index) = lifecycle_store.read_cook_index(cook_id) else {
         return Ok(());
     };
-    for attempt in &index.attempts {
-        if lifecycle_store.read_record(&attempt.run_id).is_err() {
+    let mut run_ids = vec![cook_id.to_string()];
+    run_ids.extend(index.attempts.iter().map(|attempt| attempt.run_id.clone()));
+    run_ids.dedup();
+    for run_id in &run_ids {
+        let Ok(record) = lifecycle_store.read_record(run_id) else {
+            continue;
+        };
+        request_cook_continuation_cancel(lifecycle_store, run_id)?;
+        if !record.state().is_terminal() {
             continue;
         }
-        request_cook_continuation_cancel(lifecycle_store, &attempt.run_id)?;
+        for (pid, _) in super::run_owner::surviving_run_processes(&record) {
+            let termination = homeboy_core::process::terminate_process_tree(
+                pid,
+                homeboy_core::process::PROCESS_TREE_SIGTERM_GRACE,
+            )?;
+            annotate_stored_record(lifecycle_store, run_id, |stored| {
+                stored.ensure_metadata_object().insert(
+                    "live_cancellation".to_string(),
+                    termination_evidence(&termination),
+                );
+            })?;
+        }
+        // Replay the settled run's terminal projection now that nothing it
+        // owned is running, so its workspace lease is released with the stop.
+        lifecycle_store.project_terminal_record_after_unlock(run_id)?;
     }
     Ok(())
 }
 
+fn termination_evidence(termination: &homeboy_core::process::ProcessTreeTermination) -> Value {
+    json!({
+        (crate::agent_task_lifecycle::run_owner::OWNER_PID_DETAIL): termination.owner_pid,
+        "descendant_pids": termination.descendant_pids,
+        "signalled_pids": termination.signalled_pids,
+        "signal": termination.signal,
+        "killed_pids": termination.killed_pids,
+        "surviving_pids": termination.surviving_pids,
+        "recovery_commands": termination.recovery_commands,
+    })
+}
+
 /// Cancel the continuation, not the attempt's retained candidate.
+///
+/// A live claim held by another verifiable process is terminated (SIGTERM,
+/// then SIGKILL after the bounded grace) and its work settles failed in the
+/// same call, releasing the claim (#19829). A claim this process holds, or one
+/// without exact start evidence, is only asked to stop: its owner still owns
+/// cleanup of its gate and must settle before recovery can replace it.
 pub(crate) fn request_cook_continuation_cancel(
     store: &AgentTaskLifecycleStore,
     run_id: &str,
 ) -> Result<bool> {
-    let mut accepted = false;
+    let requested = store.advance_cook_continuation(run_id, |_, continuation, _| {
+        if let Some(CookContinuationStage::Claimed {
+            cancel_requested, ..
+        }) = continuation.work.as_mut().map(|work| &mut work.stage)
+        {
+            return !std::mem::replace(cancel_requested, true);
+        }
+        false
+    })?;
+    let claimant = store
+        .read_record(run_id)?
+        .cook_continuation_work()
+        .and_then(|work| match &work.stage {
+            CookContinuationStage::Claimed {
+                claim_identity,
+                owner_pid,
+                owner_start_identity: Some(identity),
+                ..
+            } => super::run_owner::signallable(super::run_owner::ProcessOwner {
+                pid: *owner_pid,
+                start_identity: Some(identity.clone()),
+            })
+            .map(|(pid, _)| (pid, claim_identity.clone())),
+            _ => None,
+        });
+    let terminated = match claimant {
+        Some((pid, claim_identity)) => {
+            let termination = homeboy_core::process::terminate_process_tree(
+                pid,
+                homeboy_core::process::PROCESS_TREE_SIGTERM_GRACE,
+            )?;
+            Some((claim_identity, termination))
+        }
+        None => None,
+    };
+    let mut accepted = requested.is_some() || terminated.is_some();
     store.advance_cook_continuation(run_id, |_, continuation, _| {
         let Some(work) = continuation.work.as_mut() else {
             return false;
         };
-        let live = work.live_claim();
+        let killed = match (&work.stage, &terminated) {
+            (
+                CookContinuationStage::Claimed { claim_identity, .. },
+                Some((terminated_claim, termination)),
+            ) if claim_identity == terminated_claim => Some(termination),
+            _ => None,
+        };
+        let live = killed.is_none() && work.live_claim();
         match &mut work.stage {
             CookContinuationStage::Claimed {
                 cancel_requested, ..
@@ -256,7 +341,13 @@ pub(crate) fn request_cook_continuation_cancel(
             CookContinuationStage::Claimed { .. } | CookContinuationStage::Pending { .. } => {
                 accepted = true;
                 work.stage = CookContinuationStage::Failed {
-                    diagnostic: "Cook continuation cancelled by operator".into(),
+                    diagnostic: match killed {
+                        Some(termination) => format!(
+                            "Cook continuation cancelled by operator; worker pid {} stopped by {}",
+                            termination.owner_pid, termination.signal
+                        ),
+                        None => "Cook continuation cancelled by operator".into(),
+                    },
                 };
                 true
             }
@@ -1010,15 +1101,7 @@ fn cancel_resolved_run_in_store(
                 LiveCancellationOutcome::Terminated(termination) => {
                     metadata.insert(
                         "live_cancellation".to_string(),
-                        json!({
-                            (crate::agent_task_lifecycle::run_owner::OWNER_PID_DETAIL): termination.owner_pid,
-                            "descendant_pids": termination.descendant_pids,
-                            "signalled_pids": termination.signalled_pids,
-                            "signal": termination.signal,
-                            "killed_pids": termination.killed_pids,
-                            "surviving_pids": termination.surviving_pids,
-                            "recovery_commands": termination.recovery_commands,
-                        }),
+                        termination_evidence(termination),
                     );
                 }
                 LiveCancellationOutcome::RunnerJobCancelled { job, events } => {

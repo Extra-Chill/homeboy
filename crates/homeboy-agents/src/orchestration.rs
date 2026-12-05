@@ -2713,10 +2713,17 @@ fn prepare_targeted_cancellation(
         actor,
         reason,
     )?;
-    if requested_id == record.run_id
-        && !crate::agent_task_lifecycle::request_cook_continuation_cancel(store, &record.run_id)?
-        && store.read_record(&record.run_id)?.state()
-            == homeboy_lifecycle_contract::RunExecutionState::CandidateRecoverable
+    if requested_id != record.run_id {
+        return Ok(());
+    }
+    crate::agent_task_lifecycle::request_cook_continuation_cancel(store, &record.run_id)?;
+    // Retire the candidate once no continuation worker still owns it: a
+    // terminated claimant leaves nothing to finish the cancel later (#19810).
+    let current = store.read_record(&record.run_id)?;
+    if current.state() == homeboy_lifecycle_contract::RunExecutionState::CandidateRecoverable
+        && !current
+            .cook_continuation_work()
+            .is_some_and(|work| work.live_claim())
     {
         crate::agent_task_lifecycle::cancel_run_in_store(store, &record.run_id, reason)?;
     }
@@ -9290,6 +9297,116 @@ mod tests {
                     store.read_record(&attempt_id).unwrap().state(),
                     RunExecutionState::Cancelled
                 );
+            });
+        }
+    }
+
+    /// #19810/#19829: cancelling a Cook whose terminal continuation worker
+    /// ignores SIGTERM kills that worker (and the execution-step process its
+    /// settled attempt still names) instead of leaving them running.
+    #[cfg(unix)]
+    #[test]
+    fn cancel_terminates_a_foreign_continuation_worker_and_execution_step() {
+        for target_attempt in [false, true] {
+            with_isolated_home(|_| {
+                let spawn_stubborn = || {
+                    std::process::Command::new("sh")
+                        .args(["-c", "trap '' TERM; while :; do sleep 1; done"])
+                        .spawn()
+                        .expect("spawn stubborn worker")
+                };
+                let mut worker = spawn_stubborn();
+                let mut step = spawn_stubborn();
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                let identity = |pid| {
+                    homeboy_core::process::process_start_identity(pid)
+                        .unwrap()
+                        .expect("start identity")
+                };
+                let store = AgentTaskLifecycleStore::from_environment().expect("store");
+                let cook_id = format!("cook-cancel-worker-{target_attempt}");
+                let attempt_id = crate::agent_task_lifecycle::cook_attempt_run_id(&cook_id, 1);
+                crate::agent_task_lifecycle::submit_plan_in_store(
+                    &store,
+                    &AgentTaskPlan::new("cancel-worker", Vec::new()),
+                    Some(&attempt_id),
+                )
+                .expect("attempt");
+                let (worker_pid, step_pid) = (worker.id(), step.id());
+                let (worker_identity, step_identity) = (identity(worker_pid), identity(step_pid));
+                store
+                    .mutate_record(&attempt_id, |record| {
+                        record.set_state_for_test(RunExecutionState::CandidateRecoverable);
+                        record.metadata["cook_id"] = json!(cook_id);
+                        record.set_cook_continuation_for_test(Some(
+                            crate::agent_task_lifecycle::CookContinuation::claimed_by_for_test(
+                                &cook_id,
+                                worker_pid,
+                                Some(worker_identity.clone()),
+                            ),
+                        ));
+                        record
+                            .execution_custody_mut(
+                                &crate::agent_task_lifecycle::SealedWrite::for_test(),
+                            )
+                            .step = Some(crate::agent_task_lifecycle::ExecutionStepProcess {
+                            intent_id: "orphaned-step".into(),
+                            job_id: None,
+                            pid: step_pid,
+                            process_start_identity: Some(step_identity.clone()),
+                        });
+                        true
+                    })
+                    .expect("claimed candidate");
+                store
+                    .record_cook_attempt(&cook_id, 1, &attempt_id)
+                    .expect("index");
+                let service = OrchestrationService::new(LifecycleStoreLookup::new(store.clone()));
+                let request = ControlPlaneActionRequest {
+                    schema: CONTROL_PLANE_ACTION_REQUEST_SCHEMA.to_string(),
+                    effect_id: EffectId(format!("test:cancel-worker-{target_attempt}")),
+                    action: ControlPlaneAction::Cancel,
+                    idempotency_key: format!("cancel-worker-{target_attempt}"),
+                    actor: "test".to_string(),
+                    expected_updated_at: None,
+                    parameters: ControlPlaneActionPayload {
+                        schema: CONTROL_PLANE_CANCEL_PARAMETERS_SCHEMA.to_string(),
+                        data: json!({ "reason": "operator stop" }),
+                    },
+                    confirmed: true,
+                };
+                let target = if target_attempt {
+                    &attempt_id
+                } else {
+                    &cook_id
+                };
+
+                let cancelled = service
+                    .execute_action(&RunId::new(target).expect("target"), &request)
+                    .expect("cancel");
+
+                assert_eq!(cancelled.outcome, ControlPlaneActionOutcome::Succeeded);
+                assert_eq!(cancelled.result.data["terminal"], true, "{target_attempt}");
+                assert_eq!(cancelled.result.data["disposition"], "cancelled");
+                // Termination reaps direct children itself, so ECHILD means exited.
+                let exited = |child: &mut std::process::Child| match child.try_wait() {
+                    Ok(status) => status.is_some(),
+                    Err(error) if error.raw_os_error() == Some(libc::ECHILD) => true,
+                    Err(error) => panic!("reap child: {error}"),
+                };
+                assert!(exited(&mut worker), "continuation worker survived cancel");
+                let record = store.read_record(&attempt_id).unwrap();
+                assert!(!record.cook_continuation_work().unwrap().live_claim());
+                if target_attempt {
+                    assert_eq!(record.state(), RunExecutionState::Cancelled);
+                } else {
+                    assert!(
+                        exited(&mut step),
+                        "execution-step process survived Cook cancel"
+                    );
+                }
+                let _ = step.kill();
+                let _ = step.wait();
             });
         }
     }
