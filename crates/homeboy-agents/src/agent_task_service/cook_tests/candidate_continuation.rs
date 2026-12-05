@@ -438,7 +438,7 @@ fn replacement_gates_recover_attaches_proof_to_candidate_sha_without_artifacts()
 /// The candidate's own continuation gates, green and bound to its
 /// fingerprint, with no operator replacement proof. The provider runtime
 /// failed but recorded its concrete model.
-fn with_own_green_gates(test: impl FnOnce(CookRequest, std::path::PathBuf)) {
+pub(super) fn with_own_green_gates(test: impl FnOnce(CookRequest, std::path::PathBuf)) {
     with_corrected_gate_candidate(|options, target, replacement| {
         let mut own = replacement;
         own.provenance
@@ -463,7 +463,7 @@ fn with_own_green_gates(test: impl FnOnce(CookRequest, std::path::PathBuf)) {
     });
 }
 
-fn continue_terminal(
+pub(super) fn continue_terminal(
     cook_id: &str,
     run_id: &str,
     backend: &mut CaptureBackend,
@@ -495,7 +495,7 @@ fn continue_terminal(
     )
 }
 
-fn accepted_detached_dispatcher(
+pub(super) fn accepted_detached_dispatcher(
     _: &Value,
 ) -> Result<Option<Arc<dyn AgentTaskCookAttemptDispatcher>>> {
     Ok(Some(Arc::new(AcceptedDetachedAttemptDispatcher)))

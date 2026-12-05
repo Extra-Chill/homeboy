@@ -116,7 +116,7 @@ fn task_resolved_outside_homeboy_completes_without_an_alert() {
     homeboy_core::test_support::with_isolated_home(|_| {
         let mut report = report("superseded", None);
         report.stop_reason = Some(
-            "task resolved outside Homeboy: https://github.com/o/r/issues/1 is closed as completed or merged"
+            "task resolved outside Homeboy: https://github.com/o/r/issues/1 is closed as completed, merged, or closed without merging"
                 .to_string(),
         );
         let payload = terminal_payload(&report, Some("homeboy"), 0);

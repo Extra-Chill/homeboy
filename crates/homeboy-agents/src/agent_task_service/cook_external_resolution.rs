@@ -4,10 +4,12 @@
 //! iterating: push its candidate, open and merge the pull request. Another
 //! attempt, or a "needs attention" page about the red gate, is then wasted
 //! work. Before the attempt loop admits a follow-up attempt or reports a final
-//! gate failure, it asks, cheapest signal first:
+//! gate failure, and before a terminal continuation resumes the Cook (whose
+//! workspace may already be gone, #20239), it asks, cheapest signal first:
 //!
 //! 1. the task tracker: every tracked issue closed as completed, every tracked
-//!    pull request merged ([`crate::agent_task_notify::tracker::resolved_tracker`]);
+//!    pull request merged or closed
+//!    ([`crate::agent_task_notify::tracker::resolved_tracker`]);
 //! 2. the base branch: merging the candidate into the base tip changes nothing,
 //!    so its changes already landed.
 //!
@@ -20,7 +22,7 @@ use std::path::Path;
 /// Evidence that a Cook's task was resolved outside it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ExternalResolution {
-    /// The tracker at `url` is closed as completed or merged.
+    /// The tracker at `url` is closed as completed, merged, or closed.
     TrackerResolved { url: String },
     /// The candidate's changes are already in `base` at `base_sha`.
     CandidateOnBase {
@@ -34,7 +36,9 @@ impl ExternalResolution {
     fn reason(&self) -> String {
         match self {
             Self::TrackerResolved { url } => {
-                format!("task resolved outside Homeboy: {url} is closed as completed or merged")
+                format!(
+                    "task resolved outside Homeboy: {url} is closed as completed, merged, or closed without merging"
+                )
             }
             Self::CandidateOnBase {
                 base,
@@ -51,15 +55,15 @@ impl ExternalResolution {
 /// and the candidate's base second.
 pub(super) fn external_resolution(
     lifecycle_store: &AgentTaskLifecycleStore,
-    options: &CookRequest,
     cook_id: &str,
-    promotion: &AgentTaskPromotionReport,
+    base: &str,
+    promotion: Option<&AgentTaskPromotionReport>,
 ) -> Option<ExternalResolution> {
     if let Some(url) = crate::agent_task_notify::tracker::resolved_tracker(lifecycle_store, cook_id)
     {
         return Some(ExternalResolution::TrackerResolved { url });
     }
-    candidate_on_base(promotion, &options.finalization.base)
+    candidate_on_base(promotion?, base)
 }
 
 /// The candidate's changes are contained in the live tip of `base`: a merge
@@ -119,6 +123,28 @@ fn candidate_on_base(
     })
 }
 
+/// Whether a terminal continuation of `run_id` resumes a Cook whose task was
+/// already resolved outside it. A resolved task is recorded as superseded,
+/// before the pass touches its (possibly removed) workspace (#20239).
+pub(super) fn supersede_resolved_continuation(
+    lifecycle_store: &AgentTaskLifecycleStore,
+    recipe: &super::AgentTaskCookRecipe,
+    run_id: &str,
+) -> Result<bool> {
+    let promotion =
+        super::cook_promotion::persisted_promotion_for_attempt_in_store(lifecycle_store, run_id)
+            .ok()
+            .flatten();
+    let base = recipe.finalization["base"].as_str().unwrap_or_default();
+    let Some(resolution) =
+        external_resolution(lifecycle_store, &recipe.cook_id, base, promotion.as_ref())
+    else {
+        return Ok(false);
+    };
+    record_resolution(lifecycle_store, run_id, &resolution)?;
+    Ok(true)
+}
+
 /// End the Cook as [`CookStatus::Superseded`]: the delivery record names the
 /// evidence, so no attempt is admitted and no failure is announced.
 pub(super) fn supersede(
@@ -128,8 +154,28 @@ pub(super) fn supersede(
     attempts: Vec<AgentTaskCookAttemptReport>,
     resolution: &ExternalResolution,
 ) -> Result<AgentTaskRunResult<AgentTaskCookReport>> {
+    let reason = record_resolution(stores.lifecycle, run_id, resolution)?;
+    Ok(stores.report(CookReportInput {
+        cook_id,
+        status: CookStatus::Superseded,
+        disposition: CookDisposition::Terminal,
+        attempts,
+        finalization: None,
+        stop_reason: Some(reason),
+        exit_code: 0,
+        invocation_latest_run_id: Some(run_id),
+    }))
+}
+
+/// Record the `resolved_externally` blocker that projects the run as
+/// superseded, returning its reason.
+fn record_resolution(
+    lifecycle_store: &AgentTaskLifecycleStore,
+    run_id: &str,
+    resolution: &ExternalResolution,
+) -> Result<String> {
     let reason = resolution.reason();
-    stores.lifecycle.record_cook_delivery_blocker(
+    lifecycle_store.record_cook_delivery_blocker(
         run_id,
         super::cook_delivery::CookDeliveryBlocker {
             code: super::cook_delivery::CookDeliveryBlockerCode::ResolvedExternally,
@@ -141,14 +187,5 @@ pub(super) fn supersede(
             output: None,
         },
     )?;
-    Ok(stores.report(CookReportInput {
-        cook_id,
-        status: CookStatus::Superseded,
-        disposition: CookDisposition::Terminal,
-        attempts,
-        finalization: None,
-        stop_reason: Some(reason),
-        exit_code: 0,
-        invocation_latest_run_id: Some(run_id),
-    }))
+    Ok(reason)
 }

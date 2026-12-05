@@ -3452,8 +3452,10 @@ fn consume_claimed_with_dispatcher_policy(
     let run_id = claim.continuation().run_id.clone();
     // Validate once, then feed every pre-pass failure to the same settlement
     // owner. Recipe identity/transport failures remain permanent; request and
-    // reconciliation failures retain their declared retryability.
-    let preparation = (|| -> std::result::Result<bool, (Error, bool)> {
+    // reconciliation failures retain their declared retryability. `Some`
+    // settles the continuation without a pass: `true` when the task was
+    // resolved outside the Cook, which then announces its terminal.
+    let preparation = (|| -> std::result::Result<Option<bool>, (Error, bool)> {
         let recipe = store
             .load_recipe(&cook_id)
             .map_err(|error| (error, false))?;
@@ -3486,7 +3488,18 @@ fn consume_claimed_with_dispatcher_policy(
             lifecycle_store
                 .record_cook_finalization(&run_id, publication)
                 .map_err(|error| (error, true))?;
-            return Ok(true);
+            return Ok(Some(false));
+        }
+        // A task resolved outside the Cook settles it as superseded before
+        // the pass resolves its possibly removed workspace (#20239).
+        if super::cook_external_resolution::supersede_resolved_continuation(
+            &lifecycle_store,
+            &recipe,
+            &run_id,
+        )
+        .map_err(|error| (error, true))?
+        {
+            return Ok(Some(true));
         }
         let transport = cook_attempt_transport(&recipe, &run_id, None, dispatcher)
             .map_err(|error| (error, false))?;
@@ -3508,14 +3521,24 @@ fn consume_claimed_with_dispatcher_policy(
                 (error, retry)
             })?;
         }
-        Ok(false)
+        Ok(None)
     })();
     match preparation {
-        Ok(true) => {
+        Ok(Some(superseded)) => {
             claim.complete()?;
+            if superseded {
+                if let Err(error) = super::finish_cook_terminal(&lifecycle_store, &cook_id) {
+                    homeboy_core::log_status!(
+                        "agent-task",
+                        "Cook {} terminal announcement after it was superseded failed: {}",
+                        cook_id,
+                        error
+                    );
+                }
+            }
             return Ok(0);
         }
-        Ok(false) => {}
+        Ok(None) => {}
         Err((error, retry)) => {
             let decision = if retry {
                 ContinuationDecision::Retry
