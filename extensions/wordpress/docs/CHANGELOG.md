@@ -2,6 +2,11 @@
 
 All notable changes to the **wordpress** extension will be documented in this file.
 
+## [4.1.0] - 2026-12-05
+
+### Added
+- enable WP Codebox host shell for PHPUnit runs
+
 ## [4.0.2] - 2026-12-05
 
 ### Changed
