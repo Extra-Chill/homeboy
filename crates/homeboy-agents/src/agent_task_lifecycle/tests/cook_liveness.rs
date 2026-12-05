@@ -152,3 +152,105 @@ fn finished_promotion_has_no_live_gate_and_no_stall() {
     assert!(cook_live_phase_at(&record, later)
         .is_none_or(|live| live.gate.is_none() && live.phase != "gating"));
 }
+
+/// A process outside this test's process tree, so termination reaps it.
+#[cfg(target_os = "linux")]
+fn detached_sleep() -> u32 {
+    let output = std::process::Command::new("sh")
+        .args(["-c", "sleep 600 >/dev/null 2>&1 & echo $!"])
+        .output()
+        .expect("spawn detached sleep");
+    String::from_utf8(output.stdout)
+        .expect("pid")
+        .trim()
+        .parse()
+        .expect("pid")
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn recover_takes_over_a_live_owner_that_only_waits_for_admission() {
+    use homeboy_control_plane_contract::{ControlPlaneAction, ControlPlaneActionAvailability};
+    let context = homeboy_core::test_support::HermeticTestContext::new();
+    let store = AgentTaskLifecycleStore::new(context.path_roots());
+    let run_id = "admission-waiter";
+    store
+        .submit_plan_with_runtime_admission(&test_plan(), run_id, |_| Ok(json!({})))
+        .expect("submitted");
+    let owner = detached_sleep();
+    let identity = homeboy_core::process::process_start_identity(owner)
+        .unwrap()
+        .expect("owner start identity");
+    let mut record = store.read_record(run_id).expect("record");
+    assert_eq!(
+        record.state(),
+        homeboy_lifecycle_contract::RunExecutionState::Queued
+    );
+    let waiting_for = |minutes: i64| {
+        let started = (chrono::Utc::now() - chrono::Duration::minutes(minutes)).to_rfc3339();
+        let mut wait = pending_admission_wait(
+            &started,
+            "runner homeboy-lab cannot accept jobs (capacity_reached)",
+        );
+        // The waiting Cook driver, not this test process.
+        wait["owner"] = json!({"pid": owner, "start_identity": identity});
+        wait
+    };
+    let recover = |record: &AgentTaskRunRecord| {
+        lifecycle_action_eligibility(record, None)
+            .actions
+            .into_iter()
+            .find(|entry| entry.action == ControlPlaneAction::Recover)
+            .expect("recover entry")
+    };
+
+    // A fresh wait still owns its run: admission holds every transition.
+    record.metadata["lab_admission_wait"] = waiting_for(1);
+    assert!(admission_waiting_owner(&record).is_none());
+    assert!(!CookRunState::of(&record).allows(ControlPlaneAction::Recover));
+
+    // Past the threshold the waiting owner no longer blocks recovery.
+    record.metadata["lab_admission_wait"] = waiting_for(75);
+    let entry = recover(&record);
+    assert_eq!(
+        entry.availability,
+        ControlPlaneActionAvailability::Available,
+        "{}",
+        entry.reason
+    );
+    assert!(
+        entry.reason.contains(&format!("owner pid {owner}"))
+            && entry.reason.contains("capacity_reached"),
+        "{}",
+        entry.reason
+    );
+    assert!(CookRunState::of(&record).allows(ControlPlaneAction::Recover));
+    store.write_record(&record).expect("persist waiting owner");
+
+    let taken = take_over_admission_waiting_owner_in_store(&store, run_id)
+        .expect("take over")
+        .expect("waiting owner taken over");
+    assert_eq!(taken.owner_pid, owner);
+    let record = store.read_record(run_id).expect("record");
+    assert_ne!(
+        homeboy_core::process::process_identity_state_with_start_identity(
+            owner,
+            None,
+            Some(&identity)
+        ),
+        homeboy_core::process::ProcessIdentityState::Live,
+        "the waiting owner is gone"
+    );
+    assert!(record.metadata.get("lab_admission_wait").is_none());
+    assert_eq!(
+        record
+            .admission_wait_takeover()
+            .expect("typed takeover receipt")
+            .owner
+            .owner_pid,
+        owner
+    );
+    assert!(take_over_admission_waiting_owner_in_store(&store, run_id)
+        .expect("idempotent")
+        .is_none());
+}

@@ -384,6 +384,53 @@ fn diagnose_projects_causal_pre_execution_provider_evidence() {
     });
 }
 
+/// #20094: a run queued behind Lab admission names that queue as its root
+/// cause, with its standing and the live owner `recover` can take over.
+#[test]
+fn diagnose_names_the_admission_queue_a_queued_run_waits_in() {
+    with_temp_home(|| {
+        let run_id = "run-cli-diagnose-lab-admission-wait";
+        agent_task_lifecycle::submit_plan(&test_plan(), Some(run_id)).expect("submit plan");
+        let owner = std::process::id();
+        let identity = homeboy::core::process::process_start_identity(owner)
+            .unwrap()
+            .expect("start identity");
+        agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
+            record.metadata["lab_admission_wait"] = json!({
+                "status": "pending_resource_admission",
+                "started_at": (chrono::Utc::now() - chrono::Duration::minutes(75)).to_rfc3339(),
+                "blocker": "runner homeboy-lab cannot accept jobs (capacity_reached)",
+                "owner": {"pid": owner, "start_identity": identity},
+            });
+        })
+        .expect("record admission wait");
+
+        let (diagnosis, exit_code) = diagnose(DiagnoseArgs {
+            run_id: run_id.to_string(),
+            full: false,
+        })
+        .expect("diagnose queued run");
+
+        assert_eq!(exit_code, 0);
+        assert_eq!(diagnosis["diagnosis_outcome"], "root_cause_identified");
+        assert_eq!(
+            diagnosis["root_cause"]["class"],
+            "agent_task.admission_wait"
+        );
+        let message = diagnosis["root_cause"]["message"].as_str().unwrap();
+        for expected in [
+            "Lab admission",
+            "capacity_reached",
+            "not in the Lab queue",
+            "ETA unknown",
+            &format!("owner pid {owner}"),
+            &format!("homeboy agent-task recover {run_id}"),
+        ] {
+            assert!(message.contains(expected), "{expected}: {message}");
+        }
+    });
+}
+
 /// #17758: a finished workflow's cook item run id is the Cook id it launched,
 /// so it diagnoses that Cook from its durable record instead of asking the
 /// daemon for a workflow instance of that name.

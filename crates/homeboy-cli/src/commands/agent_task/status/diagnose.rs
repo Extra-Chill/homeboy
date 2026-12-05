@@ -218,6 +218,23 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
             },
         );
     }
+    // A queued run's current blocker is the admission queue it waits in;
+    // it leads older failure history (#20094).
+    if let Some(wait) = agent_task_service::admission_queue_blocker(&record) {
+        ranked_reasons.insert(
+            0,
+            CollectedDiagnostic {
+                task_id: record.run_id.clone(),
+                class: "agent_task.admission_wait".into(),
+                message: wait["message"]
+                    .as_str()
+                    .unwrap_or("waiting for admission")
+                    .to_string(),
+                source: "admission".into(),
+                data: wait,
+            },
+        );
+    }
     // An attempt replaced by a successor run (a transport retry) is not where
     // the Cook stopped; name the run that carries it on (#20238).
     if let Some(successor) = agent_task_service::superseding_attempt_of_run(&record.run_id) {

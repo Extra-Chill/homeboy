@@ -2453,6 +2453,17 @@ fn plan_recovery_step(
     {
         plan = plan_cook_recovery(id)?;
     }
+    // A driver that has only waited for admission past the takeover
+    // threshold no longer owns the Cook: take it over, then re-plan (#20094).
+    if !preflight
+        && agent_task_lifecycle::take_over_admission_waiting_owner_in_store(
+            &agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?,
+            &plan.run_id,
+        )?
+        .is_some()
+    {
+        plan = plan_cook_recovery(id)?;
+    }
     if !preflight
         && plan.step == CookRecoveryStep::Reconcile
         && removed_runner_attempt(&plan.run_id)

@@ -177,6 +177,127 @@ fn runner_wait_queue_summary(wait: &Value, slot_bound: bool) -> String {
     summary
 }
 
+/// What a non-terminal run is queued behind, for `diagnose` (#20094): the
+/// queue it waits in, its standing, the pressure or capacity numbers against
+/// the threshold or budget, the holders consuming that capacity, an ETA when
+/// one can be estimated, and a one-line `message`. A run waiting on nothing
+/// answers `None`.
+pub fn admission_queue_blocker(record: &agent_task_lifecycle::AgentTaskRunRecord) -> Option<Value> {
+    if record.state().is_terminal() {
+        return None;
+    }
+    if let Some(mut wait) = execution_step_wait(record) {
+        wait["queue"] = json!(match wait["reason"].as_str() {
+            Some("pressure") => "runner_pressure",
+            Some("capacity_reached" | "capacity_unknown") => "lab_capacity",
+            _ => "runner_eligibility",
+        });
+        if let Some(holders) = holders_summary(&wait["pressure_holders"]) {
+            let message = format!(
+                "{}; holders: {holders}",
+                wait["message"].as_str().unwrap_or("")
+            );
+            wait["message"] = json!(message);
+        }
+        return Some(wait);
+    }
+    if let Some(lab) = record
+        .metadata
+        .get("lab_admission_wait")
+        .filter(|wait| wait["status"] == "pending_resource_admission")
+    {
+        let runner = record.runner_id();
+        let context = runner
+            .map(homeboy_core::daemon::step_job::step_runner_wait_context)
+            .unwrap_or(Value::Null);
+        let blocker = lab["blocker"].as_str().unwrap_or("no admission slot");
+        let since = &lab["started_at"];
+        let headline = runner_wait_headline(runner.unwrap_or("the Lab runner"), blocker, since);
+        // The driver retries admission in-process: it holds no Lab queue
+        // position, so no ETA can be estimated.
+        let mut message = format!(
+            "Lab admission: {headline}; not in the Lab queue (the driver retries admission itself); ETA unknown"
+        );
+        if let Some(active) = context["active_jobs"].as_u64() {
+            message.push_str(&format!("; runner capacity {active}"));
+            match context["concurrency_limit"].as_u64() {
+                Some(limit) => message.push_str(&format!(
+                    "/{limit} active jobs{}",
+                    if active >= limit {
+                        " (at or over budget)"
+                    } else {
+                        ""
+                    }
+                )),
+                None => message.push_str(" active jobs"),
+            }
+        }
+        if let Some(holders) = holders_summary(&context["pressure_holders"]) {
+            message.push_str(&format!("; holders: {holders}"));
+        }
+        let waiting_owner = agent_task_lifecycle::admission_waiting_owner(record);
+        if let Some(waiting) = &waiting_owner {
+            message.push_str(&format!(
+                "; {}; `homeboy agent-task recover {}` takes it over",
+                waiting.describe(),
+                &record.run_id
+            ));
+        }
+        return Some(json!({
+            "queue": "lab_admission",
+            "runner_id": runner,
+            "reason": blocker,
+            "waiting_since": since,
+            "queue_position": Value::Null,
+            "eta_seconds": Value::Null,
+            "active_jobs": context["active_jobs"],
+            "concurrency_limit": context["concurrency_limit"],
+            "pressure": context["pressure"],
+            "pressure_thresholds": context["pressure_thresholds"],
+            "pressure_holders": context["pressure_holders"],
+            "waiting_owner": waiting_owner,
+            "message": message,
+        }));
+    }
+    let admission = record.unmaterialized_admission().filter(|admission| {
+        admission.state == agent_task_lifecycle::UnmaterializedAdmissionState::Queued
+    })?;
+    let mut wait = cook_admission_wait(record);
+    let position = wait["queue_position"]
+        .as_u64()
+        .map(|position| format!("; queue position {position} among this controller's admissions"))
+        .unwrap_or_default();
+    wait["queue"] = json!("controller_admission");
+    wait["reason"] = json!(admission.reason);
+    wait["message"] = json!(format!(
+        "controller admission: {}{position}",
+        admission.reason
+    ));
+    Some(wait)
+}
+
+/// `2 local cook (run-a, run-b), 1 foreign gate` from projected holders.
+fn holders_summary(holders: &Value) -> Option<String> {
+    let groups = holders
+        .as_array()?
+        .iter()
+        .map(|group| {
+            let mut line = format!(
+                "{} {} {}",
+                group["count"].as_u64().unwrap_or(1),
+                group["origin"].as_str().unwrap_or("unknown"),
+                group["kind"].as_str().unwrap_or("unknown")
+            );
+            if let Some(ids) = group["holder_run_ids"].as_array() {
+                let ids = ids.iter().filter_map(Value::as_str).collect::<Vec<_>>();
+                line.push_str(&format!(" ({})", ids.join(", ")));
+            }
+            line
+        })
+        .collect::<Vec<_>>();
+    (!groups.is_empty()).then(|| groups.join(", "))
+}
+
 /// Admission evidence shared by detached submission and status. Missing
 /// observations remain null rather than implying an idle runner or a deadline.
 pub fn cook_admission_wait(record: &agent_task_lifecycle::AgentTaskRunRecord) -> Value {

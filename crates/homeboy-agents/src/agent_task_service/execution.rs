@@ -1286,6 +1286,15 @@ pub fn resume(
         return Err(transport_proxy_recovery_error(recovery));
     }
     let lifecycle_store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
+    if let Some(owner) =
+        agent_task_lifecycle::take_over_admission_waiting_owner_in_store(&lifecycle_store, &run_id)?
+    {
+        homeboy_core::log_status!(
+            "recover",
+            "took {run_id} over from its {}",
+            owner.describe()
+        );
+    }
     agent_task_lifecycle::mark_resuming_in_store(&lifecycle_store, &run_id)?;
     run_claimed(run_id, executor)
 }
