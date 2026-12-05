@@ -360,6 +360,17 @@ pub struct WorktreeCreateEvidence {
     pub git_registration: String,
 }
 
+/// A finished task worktree removed at create because it held the declared
+/// branch at another path.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct WorktreeReclaimedClaimant {
+    #[serde(flatten)]
+    pub claimant: WorktreeCreateEvidence,
+    /// Snapshot of the claimant's residue when it was not clean and pushed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preserved_ref: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct WorktreeCreateReconciliation {
     pub action: WorktreeCreateAction,
@@ -396,7 +407,7 @@ pub struct WorktreeCreateOutput {
     /// Finalized task worktrees removed because they held the declared branch
     /// at another path.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub reclaimed_claimants: Vec<WorktreeCreateEvidence>,
+    pub reclaimed_claimants: Vec<WorktreeReclaimedClaimant>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reconciliation: Option<WorktreeCreateReconciliation>,
     #[serde(skip_serializing_if = "Option::is_none")]

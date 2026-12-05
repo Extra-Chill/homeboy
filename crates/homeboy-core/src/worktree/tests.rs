@@ -2111,11 +2111,18 @@ fn create_prunes_only_a_proven_prunable_registration_before_restoring() {
 }
 
 /// A component rename leaves the rework branch checked out at the old-id path
-/// (#20224). The next create reclaims that claimant only when it is a pushed,
-/// succeeded finalization; an unfinalized claimant keeps refusing.
+/// (#20224). The next create reclaims a finished claimant (terminal
+/// disposition, no live owner): a clean pushed one is removed outright, one
+/// holding attempt residue is first snapshotted to a preserved ref. A claimant
+/// whose owner never recorded a terminal disposition keeps refusing.
 #[test]
-fn create_reclaims_only_a_pushed_finalized_branch_claimant_at_another_path() {
-    for (finalized, reclaimed) in [(true, true), (false, false)] {
+fn create_reclaims_only_a_finished_branch_claimant_at_another_path() {
+    // (disposition, leave staged residue, reclaimed)
+    for (disposition, residue, reclaimed) in [
+        (Some("succeeded"), false, true),
+        (Some("failed"), true, true),
+        (None, false, false),
+    ] {
         crate::test_support::with_isolated_home(|home| {
             let (source, options) = registered_create_fixture(home.path(), "claimant-fixture");
             let remote = home.path().join("claimant-remote.git");
@@ -2134,11 +2141,13 @@ fn create_reclaims_only_a_pushed_finalized_branch_claimant_at_another_path() {
                 &["push", "-q", "origin", "HEAD:refs/heads/fix/restore"],
             );
             run_git(&source, &["fetch", "-q", "origin"]);
-            if finalized {
-                let mut record = old.record.clone();
-                record.terminal_disposition = Some("succeeded".to_string());
-                write_record(&metadata_dir().unwrap(), &record).unwrap();
+            if residue {
+                fs::write(old_path.join("README.md"), "gate residue\n").unwrap();
+                run_git(&old_path, &["add", "README.md"]);
             }
+            let mut record = old.record.clone();
+            record.terminal_disposition = disposition.map(str::to_string);
+            write_record(&metadata_dir().unwrap(), &record).unwrap();
             // The component is re-registered under a new id for the same checkout.
             write_component_registration(home.path(), "claimant-renamed", &source);
             let renamed = source.with_file_name("claimant-renamed@fix-restore");
@@ -2151,11 +2160,19 @@ fn create_reclaims_only_a_pushed_finalized_branch_claimant_at_another_path() {
             assert_eq!(result.is_ok(), reclaimed, "{result:?}");
             assert_eq!(old_path.exists(), !reclaimed);
             if let Ok(output) = result {
-                assert_eq!(
-                    output.reclaimed_claimants[0].task_worktree_id,
-                    old.record.id
-                );
+                let claimant = &output.reclaimed_claimants[0];
+                assert_eq!(claimant.claimant.task_worktree_id, old.record.id);
                 assert!(renamed.exists());
+                assert_eq!(claimant.preserved_ref.is_some(), residue);
+                if let Some(preserved) = &claimant.preserved_ref {
+                    let readme = git::run_git(
+                        &source,
+                        &["show", &format!("{preserved}:README.md")],
+                        "read preserved residue",
+                    )
+                    .unwrap();
+                    assert_eq!(readme.trim(), "gate residue");
+                }
             }
         });
     }
