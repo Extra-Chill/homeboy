@@ -410,11 +410,12 @@ impl StoredJob {
 
     /// A daemon restarted in place on the same state directory continues this
     /// job: a running runner exec job is re-adopted by its recorded child
-    /// identity, and a step job resumes from its checkpoint.
+    /// identity, and a controller job (a workflow instance or its step jobs)
+    /// is resumed by startup recovery from its checkpoint.
     pub(super) fn re_adoptable_across_daemon_restart(&self) -> bool {
         self.controller_job
             .as_ref()
-            .is_some_and(|controller| controller.job_type == crate::daemon::step_job::STEP_JOB_TYPE)
+            .is_some_and(crate::daemon::controller_job_resumes_after_restart)
             || (self.job.status == JobStatus::Running && self.recorded_child_start().is_some())
     }
 }

@@ -1128,6 +1128,48 @@ fn a_dead_daemons_workflow_is_adopted_once_and_resumes_in_place() {
     });
 }
 
+/// A runner binary convergence restarts a busy daemon only when every active
+/// job is re-adopted (#20244). A running workflow instance and its exec step
+/// both resume from checkpoints on a daemon restarted in place, so neither
+/// may defer the restart.
+#[test]
+fn a_running_workflow_and_its_exec_step_are_re_adoptable_across_a_daemon_restart() {
+    with_isolated_home(|home| {
+        let definition = json!({
+            "schema": "homeboy/workflow/v1",
+            "id": "replay",
+            "steps": [{"id": "import", "exec": sh("sleep 60")}]
+        });
+        let request = request(definition, home.path());
+        let store = JobStore::open_without_reconciliation(
+            home.path().join(crate::paths::OBSERVATION_DB_FILENAME),
+        )
+        .unwrap()
+        .with_daemon_lease("LAB".to_string());
+        let job_id = admit(&store, &request);
+        store.claim_controller_execution(job_id, false).unwrap();
+        let (state, commands) = advance(
+            &request.definition,
+            &request.initial_state(),
+            &Event::Start,
+            now_ms(),
+        );
+        commit_without_start(&request, job_id, &state, &commands, &store);
+        let step = store
+            .controller_job_for_key(&format!("{}/import/1/1", request.instance))
+            .expect("exec step submitted");
+
+        let active = store.active_runner_jobs();
+        for id in [job_id, step.id] {
+            let job = active
+                .iter()
+                .find(|job| job.job_id == id.to_string())
+                .unwrap_or_else(|| panic!("{id} is active: {active:?}"));
+            assert!(job.re_adoptable, "{job:?}");
+        }
+    });
+}
+
 fn commit_without_start(
     request: &WorkflowJobRequest,
     job_id: Uuid,
