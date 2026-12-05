@@ -66,7 +66,10 @@ controller's exact tag `v<version>` (never `latest`, never a source build) into
 with `refresh-homeboy`'s mechanism: an in-place restart, or the
 service unit repoint and restart. The restart happens only when every active
 job is re-adopted by the restarted daemon (a service daemon the controller is
-not connected to must be idle); otherwise convergence defers rather than
+not connected to must be idle). A job is re-adoptable when it is a running
+exec job with a recorded child identity, or a controller job that daemon
+startup recovery resumes from its checkpoint, such as a workflow instance and
+its step jobs; otherwise convergence defers rather than
 stopping a busy daemon. A stopping daemon never signals the step, exec, or
 provider process trees it supervises, and the repoint records its initiator
 (controller host, id, version, operation id) in the runner daemon's state

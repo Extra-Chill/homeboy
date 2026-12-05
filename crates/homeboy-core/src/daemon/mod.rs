@@ -4336,6 +4336,34 @@ pub(crate) fn recover_controller_jobs(job_store: &JobStore) {
     }
 }
 
+/// Whether daemon startup recovery resumes this controller job: its driver is
+/// registered, its execution ownership is provable (not unavailable), and it
+/// has a checkpoint or its driver derives one from the admitted request.
+///
+/// This is the one answer to "does a daemon restarted in place on the same
+/// state directory continue this job?", shared by startup recovery and the
+/// active-job view that gates daemon replacement (#20244). A workflow
+/// instance and its step jobs both resume from checkpoints, so neither holds
+/// back a runner binary convergence.
+pub(crate) fn controller_job_resumes_after_restart(
+    state: &crate::api_jobs::ControllerJobState,
+) -> bool {
+    let Ok(driver) = controller_job_driver::driver(&state.job_type, state.version) else {
+        // A missing driver cannot prove that its work stopped.
+        return false;
+    };
+    if matches!(
+        driver.execution_owner(&state.request, state.checkpoint.as_ref()),
+        Err(_)
+            | Ok(Some(
+                controller_job_driver::ControllerJobExecutionOwner::Unavailable
+            ))
+    ) {
+        return false;
+    }
+    state.checkpoint.is_some() || matches!(driver.recovery_checkpoint(&state.request), Ok(Some(_)))
+}
+
 fn recover_controller_job(
     job_store: &JobStore,
     job_id: Uuid,
@@ -4364,23 +4392,15 @@ fn recover_controller_job(
     {
         return;
     }
-    let Ok(driver) = controller_job_driver::driver(&state.job_type, state.version) else {
-        // A missing driver cannot prove that its work stopped.
-        return;
-    };
-    if matches!(
-        driver.execution_owner(&state.request, state.checkpoint.as_ref()),
-        Err(_)
-            | Ok(Some(
-                controller_job_driver::ControllerJobExecutionOwner::Unavailable
-            ))
-    ) {
+    if !controller_job_resumes_after_restart(&state) {
+        // Preserve the pre-checkpoint handoff when its domain cannot
+        // establish a safe resume. Status reports the owner ambiguity.
         return;
     }
     if state.checkpoint.is_none() {
-        let Ok(Some(checkpoint)) = driver.recovery_checkpoint(&state.request) else {
-            // Preserve the pre-checkpoint handoff when its domain cannot
-            // establish a safe resume. Status reports the owner ambiguity.
+        let Ok(Some(checkpoint)) = controller_job_driver::driver(&state.job_type, state.version)
+            .and_then(|driver| driver.recovery_checkpoint(&state.request))
+        else {
             return;
         };
         if job_store
