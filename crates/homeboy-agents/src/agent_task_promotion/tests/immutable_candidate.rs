@@ -713,6 +713,44 @@ fn gate_feedback_applies_after_a_failed_gate_restores_its_workspace() {
     }
 }
 
+/// #20217: a passing gate that rewrites and stages tracked files must not
+/// leave those writes in the destination a later Cook will reuse.
+#[test]
+fn passing_gate_writes_do_not_persist_in_the_destination() {
+    fixture(|repo, candidate, store| {
+        let mut provider = FakePromotionWorkspaceProvider {
+            run_verify_command: true,
+            workspace_path: Some(repo.into()),
+            ..Default::default()
+        };
+        let mut options = request(repo, Some(candidate.clone()));
+        options.gates.verify = vec![
+            "printf 'pin downgrade\\n' > base; printf 'lock\\n' > gate-created; git add base gate-created".into(),
+        ];
+        let report = promote_with_provider_and_checkpoint_in_observation_store(
+            options,
+            &mut provider,
+            &mut |_| Ok(()),
+            store,
+        )
+        .unwrap();
+        assert_eq!(
+            report.status,
+            super::super::AgentTaskPromotionStatus::Applied
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("base")).unwrap(),
+            "base\n"
+        );
+        assert!(!repo.join("gate-created").exists());
+        let index = homeboy_core::git::run_git(repo, &["write-tree"], "destination index")
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(index, candidate.tree_sha);
+    });
+}
+
 #[test]
 fn recorded_tree_mismatch_is_a_typed_error_before_destination_mutation() {
     fixture(|repo, mut candidate, store| {
