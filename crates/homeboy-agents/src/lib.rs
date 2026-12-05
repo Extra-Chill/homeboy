@@ -33,6 +33,7 @@ pub mod agent_task_builtin_backend;
 pub(crate) mod agent_task_evidence_discovery;
 pub mod agent_task_notify;
 mod agent_task_process_containment;
+mod agent_task_process_sweep;
 pub mod agent_task_promotion;
 pub(crate) mod agent_task_prompt_template;
 pub mod agent_task_prompts;
