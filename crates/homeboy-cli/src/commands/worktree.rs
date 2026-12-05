@@ -790,6 +790,7 @@ mod tests {
     fn create(reconciliation: Option<WorktreeCreateReconciliation>) -> WorktreeOutput {
         WorktreeOutput::Create(WorktreeCreateOutput {
             record: record(),
+            reclaimed_claimants: Vec::new(),
             reconciliation,
             orphan: None,
             handoff_freshness: None,
