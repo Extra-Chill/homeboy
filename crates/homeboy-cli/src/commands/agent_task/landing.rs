@@ -393,21 +393,14 @@ fn advance(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usi
             "head mismatch: PR head {sha}; Cook has no verified pushed publication SHA"
         ))
     })?;
-    let ordered_base = if args.ordered {
-        if pr["mergeStateStatus"] == "UNKNOWN" {
-            return child.record(
-                "waiting",
-                json!({"reason": "awaiting mergeability", "sha": sha}),
-            );
-        }
-        Some(compare_base(&child.repo, &pr, sha)?)
-    } else {
-        None
-    };
-    let base = ordered_base.as_ref().map_or_else(
-        || pr["baseRefOid"].as_str().unwrap_or_default(),
-        |(base, _)| base.as_str(),
-    );
+    if pr["mergeStateStatus"] == "UNKNOWN" {
+        return child.record(
+            "waiting",
+            json!({"reason": "awaiting mergeability", "sha": sha}),
+        );
+    }
+    let (base, behind) = compare_base(&child.repo, &pr, sha)?;
+    let base = base.as_str();
     validate_head(
         &child.repo,
         publication,
@@ -418,9 +411,9 @@ fn advance(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usi
     if pr["mergeStateStatus"] == "DIRTY" {
         return repair(child, args, sha, "Landing found merge conflicts. Rebase onto the PR base, repair conflicts, rerun gates and update this same PR.");
     }
-    // Ordered landing refreshes stale children even when they are still
-    // waiting for their turn or for CI. Never merge on checks for a stale base.
-    if ordered_base.as_ref().is_some_and(|(_, behind)| *behind) {
+    // Refresh stale children even when they are still waiting for their turn
+    // or for CI. Never merge on checks earned against a stale base.
+    if behind {
         if child.events.iter().any(|event| {
             event["action"] == "update"
                 && event["detail"]["sha"] == sha
@@ -432,7 +425,9 @@ fn advance(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usi
             );
         }
         if child.count("update") >= max_updates {
-            return Err(Error::internal_unexpected("base update budget exhausted"));
+            return Err(Error::internal_unexpected(format!(
+                "stale_base: head {sha} is behind base {base} and the base update budget is exhausted"
+            )));
         }
         child.record("update", json!({"sha": sha, "base": base}))?;
         gh(&["pr", "update-branch", &child.url])?;
@@ -567,10 +562,7 @@ fn advance(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usi
             json!({"test": test, "sha": sha, "fingerprint": fingerprint}),
         )?;
     }
-    if pr["mergeStateStatus"] == "BEHIND" && child.count("update") < max_updates {
-        child.record("update", json!({"sha": sha, "fingerprint": fingerprint}))?;
-        gh(&["pr", "update-branch", &child.url])?;
-    } else if child.count("rerun") < args.max_reruns {
+    if child.count("rerun") < args.max_reruns {
         child.record("rerun", json!({"sha": sha, "fingerprint": fingerprint}))?;
         for run in failures
             .into_iter()
