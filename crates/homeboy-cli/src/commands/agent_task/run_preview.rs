@@ -161,6 +161,8 @@ pub(crate) fn preview_cook(
                 .cloned(),
             gate_workspace,
         )?);
+    record_preview_phase(&mut progress, "gate_executable_preflight");
+    preview_gate_executable_preflight(&args, &placement)?;
     if args.self_review.self_review.is_some() {
         record_preview_phase(&mut progress, "self_review_preflight");
         with_preview_heartbeat(&mut progress, "self_review_preflight", || {
@@ -296,6 +298,17 @@ fn cook_requested_gates(
     args.repro.apply_to(&mut gates);
     args.self_review.apply_to(&mut gates);
     gates
+}
+
+/// Preview resolves the executables gates invoke exactly as submission does,
+/// without running them (#20236).
+fn preview_gate_executable_preflight(
+    args: &AgentTaskCookArgs,
+    placement: &Value,
+) -> homeboy::core::Result<()> {
+    let (mut gates, workspace) = cook_preflight_gates(args)?;
+    apply_preview_gate_runner(&mut gates, placement);
+    gates.preflight_executables(&workspace)
 }
 
 /// Preview defers executing gate probes, except for the self-review reviewer (#19613).
@@ -686,7 +699,7 @@ pub(super) fn cook_preview_resolved_request(args: &AgentTaskCookArgs, placement:
             "private": private_gates,
             "entries": gate_entries,
             "extension_inputs": args.gates.gate_extension_inputs,
-            "toolchain_check": "The gate toolchain check runs when the Cook is submitted",
+            "toolchain_check": "Gate executables are resolved at preview; declared toolchain probes run when the Cook is submitted",
             // The effective per-gate limits a Lab runner enforces (#15792).
             // On Lab, dependency setup and the gate command share this one
             // time limit (#16938).
