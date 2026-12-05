@@ -1065,6 +1065,7 @@ starting the sandbox.
 | `wordpress_runtime_blueprint` | object | `{}` | Runtime blueprint merged into the generated recipe |
 | `wp_codebox_extra_plugins` | array | `[]` | Additional plugin entries that are not Homeboy validation dependencies |
 | `wordpress_runtime_workloads` | array | `[]` | Workloads passed to `wordpress.bench` through the generated recipe after deps and component load |
+| `wp_codebox_host_process` | string | `shell` | WP Codebox PHPUnit `hostProcess`: `shell` lets PHP `exec()`/`proc_open()` reach the host shell, as review and gate runs already execute repository code on the runner; `none` keeps them sandboxed. Discovery-only runs always omit it |
 | `wp_codebox_file_mounts` | array | `[]` | Files from the component or validation dependencies mounted into explicit WordPress runtime paths |
 | `fixture_profile` | object | `{}` | Product-agnostic fixture profile mapped to WP Codebox `inputs.siteSeeds` for sandbox setup before fuzz/coverage workloads run |
 | `bench_browser_target` | object | `{}` | Browser bench target descriptor (see Bench runner above) |

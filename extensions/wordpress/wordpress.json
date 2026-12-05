@@ -768,6 +768,13 @@
       "description": "Explicitly enable multisite for plugin PHPUnit, including plugins that are not network-only. False forces single-site; HOMEBOY_WORDPRESS_MULTISITE remains the higher-precedence runtime override."
     },
     {
+      "id": "wp_codebox_host_process",
+      "label": "WP Codebox PHPUnit host process",
+      "type": "string",
+      "default": "shell",
+      "description": "Host process execution for WP Codebox PHPUnit runs: shell (default) lets PHP exec()/proc_open() run through the host shell; none keeps them sandboxed. Discovery-only runs are always sandboxed."
+    },
+    {
       "id": "wp_codebox_database_service",
       "label": "WP Codebox database service provider",
       "type": "object",
