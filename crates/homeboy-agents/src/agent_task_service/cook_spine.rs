@@ -889,13 +889,18 @@ fn admit_cook_spine(
                 || {
                     // Which gate runs where, or whose base-gate lock this
                     // Cook waits on, for `agent-task status` (#19554).
-                    let progress = |evidence: serde_json::Value| {
-                        let detail = baseline_gate_admission_detail(&evidence);
+                    let progress_store = lifecycle_store.clone();
+                    let cook_id = options.identity.cook_id.clone();
+                    let run_id = options.identity.initial_run_id.clone();
+                    let progress = move |evidence: serde_json::Value| {
+                        let detail =
+                            agent_task_lifecycle::CookBaseGate::from_evidence(&evidence, None)
+                                .detail();
                         let _ = report_cook_progress_with_evidence(
-                            lifecycle_store,
+                            &progress_store,
                             None,
-                            &options.identity.cook_id,
-                            &options.identity.initial_run_id,
+                            &cook_id,
+                            &run_id,
                             "baseline_gate_admission",
                             1,
                             Some(&detail),
@@ -906,7 +911,7 @@ fn admit_cook_spine(
                         &options,
                         &lifecycle_store.open_observation_initialized()?,
                         &base,
-                        &progress,
+                        std::sync::Arc::new(progress),
                     )
                 },
             );
@@ -3542,22 +3547,5 @@ mod provider_lookup_wait_tests {
         .expect_err("cancelled lookup surfaces its last refusal");
         assert_eq!(attempts.get(), 1);
         assert_eq!(error.details["substrate_wait"], "runner_connect");
-    }
-}
-
-/// One-line progress detail for a baseline gate admission observation.
-fn baseline_gate_admission_detail(evidence: &serde_json::Value) -> String {
-    let command = evidence["command"].as_str().unwrap_or("base gates");
-    if evidence["state"] == "waiting_for_lock" {
-        let holder = evidence
-            .pointer("/holder/cook_id")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("another Cook");
-        format!("waiting for base-gate lock on `{command}` held by {holder}")
-    } else {
-        match evidence["runner_id"].as_str() {
-            Some(runner) => format!("running base gate `{command}` on {runner}"),
-            None => format!("running base gate `{command}`"),
-        }
     }
 }

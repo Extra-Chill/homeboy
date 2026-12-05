@@ -1175,6 +1175,7 @@ fn execute_owned(
                     reveal_policy: request.reveal_policy,
                     elapsed_ms: started.elapsed().as_millis(),
                     runner_job_id: Some(job_id.to_string()),
+                    lab_run_id: Some(run_id.to_string()),
                     last_progress_ms_ago: None,
                     progress: None,
                     admission_wait: waiting_for.map(|reason| {
