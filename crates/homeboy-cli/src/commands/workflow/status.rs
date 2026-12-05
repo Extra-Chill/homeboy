@@ -1,11 +1,11 @@
 //! `homeboy workflow status <instance>`: a compact view of one instance.
 //!
-//! This reads the same daemon snapshot and cook-batch rollup `homeboy runs
+//! This reads the same durable snapshot and cook-batch rollup `homeboy runs
 //! show <instance>` reads; it only selects the fields an operator needs to
 //! find each child Cook: the instance state, every Cook id with its state and
 //! phase, its candidate or pull request, and the next action.
 
-use homeboy::core::daemon::LocalControllerJobClient;
+use homeboy::core::daemon::workflow_job::read_workflow_status;
 use serde_json::{json, Value};
 
 use super::super::runs::workflow::exit_code;
@@ -15,8 +15,7 @@ use crate::commands::agent_task::cook_batch::{batch_status_view, child_run};
 pub const WORKFLOW_STATUS_SCHEMA: &str = "homeboy/workflow-status/v1";
 
 pub(super) fn run(instance: &str) -> CmdResult<Value> {
-    let client = LocalControllerJobClient::connect()?;
-    let view = status_view(&batch_status_view(&client.workflow(instance)?));
+    let view = status_view(&batch_status_view(&read_workflow_status(instance)?));
     let code = exit_code(&view);
     Ok((view, code))
 }

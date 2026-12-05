@@ -720,11 +720,15 @@ fn names_durable_cook(id: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// `agent-task status|diagnose <wf-id>`: read the instance from the daemon
-/// and roll its children up.
-pub(crate) fn batch_rollup_from_daemon(instance: &str, operation: &str) -> CmdResult<Value> {
-    let client = homeboy::core::daemon::LocalControllerJobClient::connect()?;
-    batch_or_child_rollup(instance, operation, |id| client.workflow(id))
+/// `agent-task status|diagnose <wf-id>`: read the instance's durable
+/// projection, without starting or waiting on the daemon, and roll its
+/// children up.
+pub(crate) fn batch_rollup_from_store(instance: &str, operation: &str) -> CmdResult<Value> {
+    batch_or_child_rollup(
+        instance,
+        operation,
+        homeboy::core::daemon::workflow_job::read_workflow_status,
+    )
 }
 
 fn batch_or_child_rollup(

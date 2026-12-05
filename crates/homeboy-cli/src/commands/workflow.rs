@@ -436,7 +436,7 @@ fn admit_with_resume(
         }
     };
     let mut view = if wait {
-        watch_instance(&client, &instance, std::time::Duration::from_secs(2), None)?.0
+        watch_instance(&instance, std::time::Duration::from_secs(2), None)?.0
     } else {
         client.workflow(&instance)?
     };
