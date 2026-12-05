@@ -88,7 +88,6 @@ impl Commands {
     pub(crate) fn lab_route(&self) -> crate::core::Result<LabCommandRoute> {
         let portability = self.portability_contract();
         let workload = match self {
-            Commands::Bench(args) => args.lab_rig_workload_arguments(),
             _ => None,
         };
         let mut route = LabCommandRoute::new(portability, Vec::new(), workload);
@@ -192,7 +191,6 @@ impl Commands {
             Commands::Runs(args) if args.logs_run_id().is_some() => {
                 LabCommandContract::runner_resident_read_polling(AGENT_TASK_STATUS_LAB_LABEL)
             }
-            Commands::Bench(args) => return args.portability_contract(),
             Commands::Workload(args) => {
                 return CommandPortabilityContract::lab_optional(args.lab_contract())
             }
@@ -217,7 +215,6 @@ impl Commands {
                 return CommandPortabilityContract::lab_optional(args.lab_contract())
             }
             Commands::Rig(args) => return args.portability_contract(),
-            Commands::Trace(args) => return args.portability_contract(),
             _ => return CommandPortabilityContract::none(),
         };
         CommandPortabilityContract::lab(contract)

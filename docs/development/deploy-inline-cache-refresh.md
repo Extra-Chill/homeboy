@@ -1,4 +1,4 @@
-# Archive deploy release isolation and inline cache refresh (#18365)
+# Archive deploy release isolation and inline cache refresh
 
 Archive installs (`deploy.archive_install`) publish a component in one of two
 ways:
@@ -166,26 +166,3 @@ precondition failure in `warnings`.
 - Turning the layout off again (or a later precondition failure) makes the
   in-place flow replace the managed symlink with a real directory. Retained
   releases under `.homeboy-releases` are left for an operator to remove.
-
-## Verification
-
-- `cargo test -p homeboy-deploy --lib`, including `release_layout::tests`:
-  - concurrent readers across v1→v5, with no mixed main/class pair and no
-    missing target, plus a deterministic negative showing in-place mixing;
-  - migration (atomic, old tree retained, never missing), migration without
-    an atomic exchange, precondition fallback with evidence, flip-failure
-    preservation, unmanaged symlinks, GC count/age/active rules, GC failure
-    being non-fatal, and the shipped WordPress policies failing closed;
-  - the content manifest of a symlinked release equals that of a real
-    directory (`content_manifest::tests`).
-- `cargo test -p homeboy-extension-contract`: `release_layout` defaults and
-  validation.
-- `TMPDIR=/tmp node extensions/wordpress/tests/opcache-invalidation-hook-smoke.js`:
-  - the fake FPM covers refresh, precondition On / Off / disabled / mixed /
-    unrecognized / unreachable / no socket / no php, and manifest drift;
-  - real `php-fpm` pools with `revalidate_path` 1 and 0 are also checked
-    when a php-fpm binary is installed.
-  - A short TMPDIR is needed because Unix socket paths are length-limited.
-- `node extensions/wordpress/tests/wordpress-manifest-settings-smoke.js`
-
-Refs Extra-Chill/homeboy#18365, #17922, #18153, #6867, #13569.

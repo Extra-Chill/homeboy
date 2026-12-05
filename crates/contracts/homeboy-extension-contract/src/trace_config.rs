@@ -1,19 +1,6 @@
+//! Browser-evidence adapter declarations (`workloads.<kind>.browser_evidence`).
+
 use serde::{Deserialize, Serialize};
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TraceConfig {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub extension_script: Option<String>,
-
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub runner_capabilities: Vec<String>,
-
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub toolchain_provenance: Vec<TraceToolchainProvenanceConfig>,
-
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub browser_evidence: Vec<TraceBrowserEvidenceAdapterConfig>,
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TraceBrowserEvidenceAdapterConfig {
@@ -49,13 +36,4 @@ pub struct TraceBrowserMetricAliasConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TraceBrowserArtifactMapConfig {
     pub field: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct TraceToolchainProvenanceConfig {
-    pub id: String,
-    pub label: String,
-
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub env_keys: Vec<String>,
 }

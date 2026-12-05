@@ -57,6 +57,7 @@ homeboy runs evidence <run-id> [--proof|--dossier] [--full] [--kind <kind>] [--t
 homeboy runs artifacts <run-id> [--runner <runner-id>] [--pull] [--pull-dir <dir>] [--limit <count>] [--offset <count>] [--full]
 homeboy runs refs [--kind bench] [--component <id>] [--rig <id>] [--status <status>] [--since 24h] [--artifact-kind <kind>] [--aggregate-artifact-kind <kind>]
 homeboy runs artifact attach <run-id> --runner <runner-id> --path <runner-path> --name <artifact-name>
+homeboy runs artifact register --kind <kind> --path <file-or-directory> [--schema <format-id>]
 homeboy runs artifact get <run-id> <artifact-id-or-name> [--runner <runner-id>] [--to <path>]
 homeboy runs artifact show <run-id> <artifact-id-or-name> [--tail N | --grep PATTERN]
 homeboy runs artifact get-handle <opaque-handle> [--to <path>]
@@ -68,6 +69,8 @@ homeboy runs findings <run-id> [--tool <tool>] [--file <path>] [--fingerprint <f
 homeboy runs export --run <run-id> --output <dir>
 homeboy runs export --since <duration> --output <dir>
 homeboy runs import <dir>
+homeboy runs resources [--actionable] [--cleanup-plan] [--apply --cleanup-root <dir>]
+homeboy runs resources --release-lock <rig-id> [--force]
 homeboy runs import --from-gh-actions --component <id> --repo <owner/repo> --workflow <workflow.yml> --artifact-glob <glob>
 homeboy runs import --from-gh-actions --component <id> --repo <owner/repo> --run-id <gh-run-id> --artifact-glob <glob>
 homeboy runs report failure-digest --output-dir <dir> --results <json>
@@ -339,7 +342,7 @@ events and reports wall time (`wall_ms`), union-covered time (`covered_ms`),
 following span ids. Intervals are clipped to the run window and overlaps count
 only once. For active runs the window ends now; completed runs use `finished_at`.
 Spans carry absolute RFC 3339 millisecond `started_at` timestamps, including
-across processes; timer-relative offsets are no longer supported. Coverage
+across processes. Coverage
 requires newly recorded spans, not event creation times. Cook traces distinguish
 `controller.queue.wait` from `admit.runner.wait` and `admit.runtime.wait`.
 Wait spans can carry a `blocking_reason` such as `capacity`, `pressure:io`,
@@ -388,6 +391,8 @@ delete files, or update the local observation store:
 
 - `artifact get`: copies a recorded or selected runner-side file artifact to a local destination.
 - `artifact attach`: copies an existing runner-side file into the persisted local artifact store and inserts an artifact record.
+- `artifact register`: from inside an observed rig command step, records an existing local file or directory in the enclosing run's artifact manifest; Homeboy retains it when the run completes, including failed runs.
+- `resources --release-lock <rig-id>`: releases a rig's active-run lease when its holder is provably gone or past its TTL; `--force` reclaims a live holder's guardrail without stopping the holder.
 - `artifact cleanup-downloads --apply`: deletes locally cached runner artifact download directories that are past the fixed 24h floor and unclaimed by a non-terminal run.
 - `artifact cleanup-persisted --apply`: deletes persisted local artifact files/directories and their database records.
 - `export`: writes an observation bundle directory.
@@ -404,10 +409,10 @@ homeboy runs import --from-gh-actions \
 
 ### Durable Cook discovery
 
-`homeboy runs list --kind agent-task` returns the lifecycle discovery payload unchanged (not observation run records). `--active` adds liveness triage buckets, record health, and per-record reconciliation guidance. Record health counts readable and invalid lifecycle snapshots and samples why invalid rows were excluded. It does not repair those rows; inspect them with `homeboy runs show <run-id>`.
+`homeboy runs list --kind agent-task` returns the lifecycle discovery payload unchanged (not observation run records). `--kind cook` is an alias. `--active` adds liveness triage buckets, record health, and per-record reconciliation guidance. Record health counts readable and invalid lifecycle snapshots and samples why invalid rows were excluded. It does not repair those rows; inspect them with `homeboy runs show <run-id>`.
 
 Both modes default to 20 newest rows; `--limit 1` selects the newest match. Bounded pages inspect at most 100 physical rows and return at most 100 matches. `requested_limit` preserves a supplied limit above 100; `limit` reports the effective ceiling. Continue incomplete searches using `--cursor <next_cursor>` and the same filters. `--full` opts out of bounded pagination and conflicts with `--limit` and `--cursor`.
 
-Cook list filters: `--repo`, `--task-url`, `--run-placement`, `--parent-id`, `--branch`, `--workspace`, `--status` (queued/running/succeeded/failed/cancelled), and `--since` (RFC3339 or relative age). Active mode accepts only `--limit`, `--cursor`, `--branch`, and `--full`. Cook-only flags are rejected without `--kind agent-task`. Observation-only filters are rejected for Cook discovery.
+Cook list filters: `--repo`, `--task-url`, `--run-placement`, `--parent-id`, `--branch`, `--workspace`, `--status` (queued/running/succeeded/failed/cancelled), and `--since` (RFC3339 or relative age). `--repo`, `--task-url`, `--run-placement`, `--parent-id`, `--branch`, `--cursor`, and `--full` imply `--kind agent-task` when `--kind` is omitted and cannot be combined with other kinds. For example, `homeboy runs list --repo example-org/my-repo` lists durable Cook records for that repository. Active mode accepts only `--limit`, `--cursor`, `--branch`, and `--full`; with `--active` alone, specify `--kind agent-task` or `--kind cook`. Observation-only filters are rejected for Cook discovery.
 
 Fleet repair is `homeboy agent-task reconcile --all`: preview by default, mutation only with `--apply`. Use `agent-task reconcile <run-id>` for one run/group.

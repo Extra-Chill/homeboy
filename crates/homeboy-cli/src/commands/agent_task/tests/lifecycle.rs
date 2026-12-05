@@ -210,7 +210,9 @@ fn admission_failure_is_visible_in_status_and_diagnose_without_provider_evidence
             "controller_target_preparation"
         );
         let (report, exit) = status(StatusArgs {
+            summary: false,
             run_id: run_id.to_string(),
+            batch: None,
             more_run_ids: Vec::new(),
             all: false,
             full: false,
@@ -226,6 +228,108 @@ fn admission_failure_is_visible_in_status_and_diagnose_without_provider_evidence
         assert!(rendered.contains(message));
         assert!(!rendered.contains("fixture-private-key"));
         assert!(!rendered.contains("agent-task recover"));
+    });
+}
+
+/// #20075: a Cook that failed on an input error (unresolvable base, merged or
+/// closed PR, duplicate Cook) is `not_recoverable`; diagnose names why and the
+/// operator step instead of a `recover` that would fail the same way.
+#[test]
+fn diagnose_classifies_input_errors_as_not_recoverable_with_the_operator_step() {
+    with_isolated_home(|_| {
+        let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment().unwrap();
+        let pr = "https://github.com/example/repo/pull/7";
+        let mut base = Error::invalid_argument_for(
+            "base",
+            "resolved Cook base `trunk` is unavailable before worktree provisioning",
+            "trunk",
+        );
+        base.details["pull_request"] = json!(pr);
+        let mut merged = Error::validation_invalid_argument(
+            "cook_feedback",
+            "Published PR is \"MERGED\"",
+            Some(pr.into()),
+            None,
+        );
+        merged.details["pull_request_state"] = json!("MERGED");
+        let mut closed = merged.clone();
+        closed.message = "Pull request is closed".into();
+        closed.details["pull_request_state"] = json!("CLOSED");
+        let mut duplicate = Error::validation_invalid_argument(
+            "admission_key",
+            "admission key is held by in-flight Cook `cook-owner`",
+            Some("key".into()),
+            None,
+        );
+        duplicate.details["admission_key_admitted_cook"] = json!({"cook_id": "cook-owner"});
+        for (run_id, error, why, operator_step) in [
+            (
+                "cook-20075-base",
+                base,
+                "base cannot be resolved",
+                "gh pr edit https://github.com/example/repo/pull/7 --base <BRANCH>",
+            ),
+            (
+                "cook-20075-merged",
+                merged,
+                "is merged",
+                "gh pr view https://github.com/example/repo/pull/7",
+            ),
+            (
+                "cook-20075-closed",
+                closed,
+                "is closed",
+                "gh pr reopen https://github.com/example/repo/pull/7",
+            ),
+            (
+                "cook-20075-duplicate",
+                duplicate,
+                "Cook `cook-owner` already owns this work",
+                "homeboy agent-task status cook-owner --watch",
+            ),
+        ] {
+            agent_task_lifecycle::record_unmaterialized_cook_admission_in_store(
+                &store,
+                run_id,
+                json!({ "admission_inputs": { "argv": ["homeboy", "agent-task", "cook"] } }),
+                "queued",
+                "eligible",
+            )
+            .unwrap();
+            store
+                .transition(
+                    run_id,
+                    store.read_record(run_id).unwrap().revision,
+                    homeboy::agents::agent_task_lifecycle::AgentTaskTransition::Terminate {
+                        outcome: RunExecutionState::Failed,
+                        metadata: serde_json::Map::from_iter([(
+                            "execution_step_failure".to_string(),
+                            json!({
+                                "message": error.message,
+                                "diagnostic": {"code": error.code.as_str(), "message": error.message, "details": error.details},
+                                "classification": "failed",
+                            }),
+                        )]),
+                    },
+                )
+                .unwrap();
+
+            let (diagnosis, _) = diagnose(DiagnoseArgs {
+                run_id: run_id.to_string(),
+                full: false,
+            })
+            .unwrap();
+            let step = &diagnosis["recovery_step"];
+            assert_eq!(step["kind"], "not_recoverable", "{run_id}: {diagnosis:#}");
+            assert!(
+                step["reason"].as_str().unwrap().contains(why),
+                "{run_id}: {step:#}"
+            );
+            assert_eq!(step["operator_step"], operator_step, "{run_id}");
+            let next = diagnosis["_homeboy_actionable"]["next_actions"].to_string();
+            assert!(next.contains(operator_step), "{run_id}: {next}");
+            assert!(!next.contains("agent-task recover"), "{run_id}: {next}");
+        }
     });
 }
 
@@ -379,7 +483,9 @@ fn cancelled_lab_json_failure_is_compactly_visible_in_status_and_diagnose() {
         assert!(!compact_diagnosis.contains("/private/lab-staging-recipe.json"));
 
         let (status_value, status_exit) = status(StatusArgs {
+            summary: false,
             run_id: run_id.to_string(),
+            batch: None,
             more_run_ids: Vec::new(),
             all: false,
             full: false,
@@ -864,7 +970,10 @@ fn status_and_diagnose_project_lab_dependency_hydration_failure_output() {
         .expect("diagnose hydration failure");
 
         let cause = "ERR_PNPM_OUTDATED_LOCKFILE Cannot install with frozen-lockfile";
-        assert_eq!(status_value["blocker"]["code"], "dependency_step_failed");
+        assert_eq!(
+            status_value["blocker"]["code"],
+            "dependency_hydration_failed"
+        );
         assert!(
             status_value["blocker"]["message"]
                 .as_str()
@@ -873,7 +982,7 @@ fn status_and_diagnose_project_lab_dependency_hydration_failure_output() {
         );
         assert_eq!(
             diagnosis["root_cause"]["details"]["error_code"],
-            "dependency_step_failed"
+            "dependency_hydration_failed"
         );
         assert!(
             diagnosis["root_cause"]["message"]
@@ -1518,7 +1627,9 @@ fn status_returns_control_plane_run_for_a_cancelled_retry() {
         .expect("cancel retry");
 
         let status_args = || StatusArgs {
+            summary: false,
             run_id: retry_run_id.to_string(),
+            batch: None,
             more_run_ids: Vec::new(),
             all: false,
             full: false,
@@ -7901,8 +8012,10 @@ fn every_cook_read_surface_reports_the_same_canonical_verdict() {
 
             // agent-task status: the canonical control-plane projection.
             let (status_value, _) = status(StatusArgs {
+                summary: false,
                 run_id: run_id.to_string(),
                 more_run_ids: Vec::new(),
+                batch: None,
                 all: false,
                 full: false,
                 exact: true,
@@ -8638,4 +8751,69 @@ fn failed_admission_step_publishes_the_cook_reports_declared_cause() {
         !summary.contains("without reporting a failure cause"),
         "{summary}"
     );
+}
+
+/// #20062: a Cook that declared a gate and requested publication, whose
+/// attempt settled `succeeded` with no gate result and no pull request, is
+/// neither succeeded nor "candidate verified"; status and diagnose name the
+/// missing gate evidence.
+#[test]
+fn succeeded_attempt_without_declared_gate_evidence_names_it_in_status_and_diagnose() {
+    with_temp_home(|| {
+        let cook = "gate-evidence-cook";
+        let run = "gate-evidence-attempt-1";
+        persist_recipe_only_cook(cook, run);
+        let recipes =
+            homeboy::agents::agent_task_service::CookRecipeStore::from_current_data_root().unwrap();
+        let mut recipe = recipes.load_recipe(cook).unwrap();
+        recipe.gate_policy["verify"] = json!(["cargo test"]);
+        recipe.finalization["no_finalize"] = json!(false);
+        recipes.persist_recipe(&recipe).unwrap();
+        agent_task_lifecycle::submit_plan(&recipe.attempts[0].plan, Some(run)).unwrap();
+        agent_task_lifecycle::record_cook_attempt_in_store(&test_lifecycle_store(), cook, 1, run)
+            .unwrap();
+        agent_task_lifecycle::rewrite_record_for_test(run, |record| {
+            record.set_state_for_test(RunExecutionState::Succeeded);
+            record.candidate = Some(homeboy::agents::agent_task::AgentTaskCandidate {
+                base_sha: "c".repeat(40),
+                candidate_sha: "a".repeat(40),
+                tree_sha: "d".repeat(40),
+            });
+        })
+        .unwrap();
+
+        let (status_value, _) = status(StatusArgs {
+            run_id: run.into(),
+            exact: true,
+            interval: "5s".into(),
+            timeout: "30m".into(),
+            ..Default::default()
+        })
+        .expect("status");
+        assert_eq!(status_value["state"], "candidate_recoverable");
+        assert_eq!(
+            status_value["cook_summary"]["status"],
+            "candidate_recoverable"
+        );
+        let why = status_value["cook_summary"]["why_no_pr"]
+            .as_str()
+            .expect("why_no_pr");
+        assert!(why.contains("missing gate evidence"), "{why}");
+        assert!(!why.contains("candidate verified"), "{why}");
+
+        let (diagnosis, _) = diagnose(DiagnoseArgs {
+            run_id: run.into(),
+            full: false,
+        })
+        .expect("diagnose");
+        assert_eq!(diagnosis["diagnosis_outcome"], "root_cause_identified");
+        assert_eq!(
+            diagnosis["root_cause"]["class"],
+            "agent_task.gate_evidence_missing"
+        );
+        assert!(diagnosis["summary"]
+            .as_str()
+            .unwrap()
+            .contains("missing gate evidence"));
+    });
 }

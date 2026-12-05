@@ -106,11 +106,30 @@ impl LabGateTransport for NativeLabGateTransport {
 /// Read the receipt of a finished gate job a controller submitted but did not
 /// live to see finish, through the same terminal projection that controller
 /// would have applied (#18727). The submission record names the request the
-/// job ran and where it wrote its receipt; a job without one, or submitted for
+/// job ran, the closure it sealed and where it wrote its receipt; a job
+/// without one, or submitted for
 /// another request, has nothing to adopt. Never waits on a running gate.
 fn finished_gate_job_receipt(
     request: &LabGateRequest,
     job: &LabGateSubmittedJob,
+) -> Result<Option<LabGateReceipt>> {
+    adopt_finished_gate_job(request, job, || {
+        crate::execution::observe_daemon_job_until_terminal(
+            &job.runner_id,
+            &job.job_id,
+            std::time::Duration::from_secs(30),
+            &|| false,
+        )
+    })
+}
+
+/// Settle an adopted job against the extension closure its submitting
+/// controller sealed and recorded with the submission, never against the
+/// controller's current extension directories (#20098).
+fn adopt_finished_gate_job(
+    request: &LabGateRequest,
+    job: &LabGateSubmittedJob,
+    observe_terminal: impl FnOnce() -> Result<crate::execution::DaemonTerminalObservation>,
 ) -> Result<Option<LabGateReceipt>> {
     let text = |key: &str| job.submission.get(key).and_then(serde_json::Value::as_str);
     if text("schema")
@@ -119,23 +138,28 @@ fn finished_gate_job_receipt(
     {
         return Ok(None);
     }
-    let (Some(controller_run_id), Some(receipt_file)) =
-        (text("controller_run_id"), text("receipt_file"))
-    else {
+    let (Some(controller_run_id), Some(receipt_file), Some(sealed_provenance)) = (
+        text("controller_run_id"),
+        text("receipt_file"),
+        job.submission.get("sealed_provenance"),
+    ) else {
         return Ok(None);
     };
+    let sealed_provenance: Vec<
+        homeboy_agents::agent_task_gate::AgentTaskGateExtensionInputProvenance,
+    > = serde_json::from_value(sealed_provenance.clone()).map_err(|error| {
+        Error::invalid_argument(
+            "gate.resources",
+            format!("submitted Lab gate job has an unreadable sealed closure: {error}"),
+        )
+    })?;
     if text("request_sha256") != Some(request.identity()?.as_str()) {
         return Err(Error::invalid_argument(
             "gate.receipt",
             "finished Lab gate job ran another request than this gate",
         ));
     }
-    let terminal = crate::execution::observe_daemon_job_until_terminal(
-        &job.runner_id,
-        &job.job_id,
-        std::time::Duration::from_secs(30),
-        &|| false,
-    )?;
+    let terminal = observe_terminal()?;
     let resource_run = homeboy_core::engine::run_dir::RunDir::create()?;
     let invocation = homeboy_core::engine::invocation::InvocationGuard::acquire(
         &resource_run,
@@ -144,13 +168,6 @@ fn finished_gate_job_receipt(
     let tmp_dir = invocation.context().tmp_dir.clone();
     std::fs::create_dir_all(&tmp_dir)
         .map_err(|error| Error::internal_io(error.to_string(), None))?;
-    // Sealing the declared closure is deterministic: it reproduces the
-    // provenance the submitting controller sealed before submission.
-    let (_, sealed_provenance) =
-        homeboy_agents::agent_task_gate::placement::seal_extension_resources(
-            &tmp_dir.join("adopted-resources"),
-            &request.environment.extension_inputs,
-        )?;
     let receipt = settle_terminal_gate_job(
         TerminalGateJob {
             request,
@@ -358,17 +375,42 @@ fn missing_terminal_artifact_evidence(
     stderr: &str,
     private: bool,
 ) -> Error {
-    if let Some(code) = terminal_envelope_error_code(envelope)
-        .and_then(serde_json::Value::as_str)
-        .filter(|code| code.starts_with("validation."))
-    {
-        let message = envelope
+    let code = terminal_envelope_error_code(envelope).and_then(serde_json::Value::as_str);
+    let envelope_message = || {
+        envelope
             .pointer("/diagnostics/message")
             .or_else(|| envelope.pointer("/error/message"))
             .or_else(|| envelope.get("message"))
             .or_else(|| envelope.get("summary"))
             .and_then(serde_json::Value::as_str)
-            .unwrap_or("runner rejected the Lab gate request");
+    };
+    // The runner reported that it never judged the candidate (for example a
+    // workspace that is not the admitted candidate): keep its named cause and
+    // stage, retryable, so the same candidate is re-gated (#20079).
+    if code == Some(homeboy_core::ErrorCode::RunnerLabTransportFailure.as_str()) {
+        let details = envelope
+            .pointer("/diagnostics/details")
+            .or_else(|| envelope.pointer("/error/details"));
+        let stage = details
+            .and_then(|details| details.get("stage"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("terminal_projection");
+        return Error::new(
+            homeboy_core::ErrorCode::RunnerLabTransportFailure,
+            homeboy_core::redaction::redact_string(
+                envelope_message().unwrap_or("runner did not judge the Lab gate candidate"),
+            ),
+            serde_json::json!({
+                "stage": stage,
+                "job_id": job_id,
+                "gate_disposition": "unavailable",
+                "runner_details": details.map(homeboy_core::redaction::redact_json),
+            }),
+        )
+        .with_retryable(true);
+    }
+    if let Some(code) = code.filter(|code| code.starts_with("validation.")) {
+        let message = envelope_message().unwrap_or("runner rejected the Lab gate request");
         return Error::new(
             homeboy_core::ErrorCode::from_str(code)
                 .unwrap_or(homeboy_core::ErrorCode::ValidationInvalidArgument),
@@ -602,6 +644,33 @@ fn materialize_gate_workspace(
         crate::WorkspaceCleanupPolicy::DeleteAlways,
     );
     Ok(GateWorkspace { sync, handle })
+}
+
+/// Materialize the gate's candidate workspace from a private checkout of
+/// exactly the admitted candidate, never the controller checkout's current
+/// state, so a branch or base that advances after the candidate was
+/// fingerprinted cannot change what the gate sees (#20079). The checkout is
+/// the repository root the fingerprint names; a subdirectory candidate gates
+/// from its subpath inside it (#17235).
+fn materialize_gate_candidate(
+    request: &LabGateRequest,
+    cwd: &Path,
+    run_id: &str,
+) -> Result<GateWorkspace> {
+    let checkout = request.pinned_candidate_checkout(cwd)?;
+    materialize_gate_workspace(
+        &request.runner_id,
+        checkout.root(),
+        run_id,
+        crate::RunnerWorkspaceSyncOptions {
+            mode: crate::RunnerWorkspaceSyncMode::SnapshotGit,
+            changed_since_base: homeboy_agents::agent_task_gate::component_lint_base(
+                &request.label,
+            )
+            .map(str::to_owned),
+            ..Default::default()
+        },
+    )
 }
 
 fn materialize_gate_resources(runner_id: &str, path: &Path, run_id: &str) -> Result<GateWorkspace> {
@@ -906,22 +975,7 @@ fn execute_owned(
             .display()
             .to_string();
     }
-    // A subdirectory candidate materializes its repository root, the tree
-    // its fingerprint names; the gate runs from the subpath inside it (#17235).
-    let candidate_root = request.materialization_root(cwd)?;
-    let mut candidate_workspace = materialize_gate_workspace(
-        &request.runner_id,
-        &candidate_root,
-        run_id,
-        crate::RunnerWorkspaceSyncOptions {
-            mode: crate::RunnerWorkspaceSyncMode::SnapshotGit,
-            changed_since_base: homeboy_agents::agent_task_gate::component_lint_base(
-                &request.label,
-            )
-            .map(str::to_owned),
-            ..Default::default()
-        },
-    )?;
+    let mut candidate_workspace = materialize_gate_candidate(request, cwd, run_id)?;
     let candidate = candidate_workspace.sync.clone();
     let binary = runner.settings.homeboy_path.as_deref().ok_or_else(|| {
         Error::invalid_argument(
@@ -995,11 +1049,28 @@ fn execute_owned(
             Some(request.timeout_seconds),
             homeboy_agents::agent_task_gate::lab_parent_job_id().as_deref(),
         ));
-    // The Lab reserves this CPU demand for the gate, not one slot (#19800).
-    options.env.insert(
-        homeboy_core::lab_capacity::LAB_GATE_CPU_WEIGHT_ENV.to_string(),
-        homeboy_core::lab_capacity::declared_gate_cpu_weight().to_string(),
-    );
+    // A readiness probe never runs the gate command: the Lab admits it through
+    // its bounded readiness lane, not full gate capacity (#20123). A real gate
+    // reserves its measured or declared CPU demand, not one slot (#19800,
+    // #20171); the runner clamps it to its own CPUs.
+    let weight = (!request.preflight_only).then(|| {
+        homeboy_agents::agent_task_gate::gate_weight::resolve(
+            &request.argv,
+            request.declared_plan.as_ref(),
+            &request.label,
+            &request.environment,
+            usize::MAX,
+        )
+    });
+    match &weight {
+        Some(weight) => options.env.extend(weight.lab_env()),
+        None => {
+            options.env.insert(
+                homeboy_core::runner_pressure::ADMISSION_CLASS_ENV.to_string(),
+                homeboy_core::runner_pressure::READINESS_ADMISSION_CLASS.to_string(),
+            );
+        }
+    }
     // Materialization evidence for the receipt, known before the job exists,
     // so a later controller adopting the finished job records the same (#18727).
     let materialization = serde_json::json!({
@@ -1011,19 +1082,15 @@ fn execute_owned(
         "resource_snapshot": snapshot.snapshot_identity,
         "private_input_sha256": at_files.iter().map(|spec| &spec.content_sha256).collect::<Vec<_>>(),
     });
-    // What a later controller needs to read this job's receipt back and bind
-    // it to the request it ran, recorded with the submitted job (#18727).
-    let submission = |evidence_run_id: Option<&str>| -> Result<serde_json::Value> {
-        Ok(serde_json::json!({
-            "schema": homeboy_agents::agent_task_gate::placement::LAB_GATE_JOB_SUBMISSION_SCHEMA,
-            "request_sha256": request.identity()?,
-            "candidate": request.candidate,
-            "gate_index": request.index,
-            "controller_run_id": run_id,
-            "evidence_run_id": evidence_run_id,
-            "receipt_file": receipt_file,
-            "materialization": materialization,
-        }))
+    let submission = |evidence_run_id: Option<&str>| {
+        gate_job_submission(
+            request,
+            run_id,
+            evidence_run_id,
+            &receipt_file,
+            &materialization,
+            &sealed_provenance,
+        )
     };
     let mut execution = crate::RunnerExecRequest::new(&request.runner_id, options);
     execution.workspace_ref = Some(candidate.workspace_ref);
@@ -1115,6 +1182,8 @@ fn execute_owned(
                             waiting_for: reason.to_owned(),
                             next_check_at: chrono::Utc::now()
                                 + crate::execution::DAEMON_TERMINAL_WAIT_MAX_BACKOFF,
+                            cpu_weight: weight.as_ref().map(|weight| weight.cpus),
+                            weight_source: weight.as_ref().map(|weight| weight.source.clone()),
                         }
                     }),
                     output_tail: String::new(),
@@ -1173,8 +1242,8 @@ fn execute_owned(
                 request.runner_id
             )));
         }
-        Err(error) => {
-            let cancelled_terminal = settle_gate_observation_failure(
+        Err(error) => 'settled: {
+            let settlement = settle_gate_observation_failure(
                 error.clone(),
                 job_id,
                 stop_requested.get(),
@@ -1195,6 +1264,12 @@ fn execute_owned(
                     )
                 },
             )?;
+            let cancelled_terminal = match settlement {
+                // The job finished before the cancel landed: its own
+                // terminal record is the gate's verdict.
+                GateObservationSettlement::Finished(terminal) => break 'settled terminal,
+                GateObservationSettlement::Cancelled(terminal) => terminal,
+            };
             for workspace in [&mut snapshot_workspace, &mut candidate_workspace] {
                 workspace.terminal(crate::WorkspaceTerminalOutcome::Cancelled);
             }
@@ -1246,6 +1321,31 @@ fn execute_owned(
     )?;
     resource_run.finish(true);
     Ok(receipt)
+}
+
+/// What a later controller needs to read a submitted job's receipt back and
+/// bind it to the request it ran, recorded with the submitted job (#18727).
+/// It carries the closure the job runs, so adoption settles against the
+/// sealed package rather than the controller's live extensions (#20098).
+fn gate_job_submission(
+    request: &LabGateRequest,
+    controller_run_id: &str,
+    evidence_run_id: Option<&str>,
+    receipt_file: &str,
+    materialization: &serde_json::Value,
+    sealed_provenance: &[homeboy_agents::agent_task_gate::AgentTaskGateExtensionInputProvenance],
+) -> Result<serde_json::Value> {
+    Ok(serde_json::json!({
+        "schema": homeboy_agents::agent_task_gate::placement::LAB_GATE_JOB_SUBMISSION_SCHEMA,
+        "request_sha256": request.identity()?,
+        "candidate": request.candidate,
+        "gate_index": request.index,
+        "controller_run_id": controller_run_id,
+        "evidence_run_id": evidence_run_id,
+        "receipt_file": receipt_file,
+        "materialization": materialization,
+        "sealed_provenance": sealed_provenance,
+    }))
 }
 
 /// What a controller needs to turn a gate job's terminal daemon record into
@@ -1403,19 +1503,6 @@ fn settle_terminal_gate_job(
     }
     let actual_sources = serde_json::to_value(&receipt.report.environment.extension_inputs)
         .map_err(|error| Error::internal_json(error.to_string(), None))?;
-    let (_, revalidated_provenance) =
-        homeboy_agents::agent_task_gate::placement::seal_extension_resources(
-            &job.tmp_dir.join("revalidated-resources"),
-            &request.environment.extension_inputs,
-        )?;
-    homeboy_agents::agent_task_gate::placement::verify_extension_resource_closure(
-        job.sealed_provenance,
-        &revalidated_provenance,
-    )
-    .map_err(|mut error| {
-        error.details["stage"] = serde_json::json!("controller_closure_revalidation");
-        error
-    })?;
     for (actual, original) in receipt
         .report
         .environment
@@ -1589,23 +1676,48 @@ fn receipt_download_recovers_the_real_receipt_after_a_retryable_failure() {
     );
 }
 
+/// How a gate job settled after the controller asked to stop it.
+enum GateObservationSettlement {
+    /// The job is cancelled on the runner and has no verdict.
+    Cancelled(crate::execution::DaemonTerminalObservation),
+    /// The job reached `Succeeded` or `Failed` on its own before the cancel
+    /// landed; its terminal record is the gate's verdict (#16830).
+    Finished(crate::execution::DaemonTerminalObservation),
+}
+
 /// Observation alone never authorizes stopping a remote job. Only an explicit
 /// supervision stop (including a heartbeat failure) or the gate deadline does.
 /// Until cancellation and terminal observation both succeed, workspace handles
 /// remain admitted and are retained for reconciliation on drop.
-fn settle_gate_observation_failure<T>(
+///
+/// The job's observed terminal status decides the settlement, not the cancel
+/// response: a cancel the daemon refuses because the job already finished
+/// still yields that job's verdict.
+fn settle_gate_observation_failure(
     error: Error,
     job_id: &str,
     stop_requested: bool,
     cancel: impl FnOnce() -> Result<()>,
-    observe_terminal: impl FnOnce() -> Result<T>,
-) -> Result<T> {
+    observe_terminal: impl FnOnce() -> Result<crate::execution::DaemonTerminalObservation>,
+) -> Result<GateObservationSettlement> {
     let deadline = error.details.get("daemon_terminal_wait_timeout").is_some();
     if !stop_requested && !deadline {
         return Err(gate_observation_error(error, job_id));
     }
-    cancel().map_err(|error| gate_observation_error(error, job_id))?;
-    observe_terminal().map_err(|error| gate_observation_error(error, job_id))
+    let cancelled = cancel();
+    let terminal = match (cancelled, observe_terminal()) {
+        (_, Ok(terminal)) => terminal,
+        (Err(error), Err(_)) | (Ok(()), Err(error)) => {
+            return Err(gate_observation_error(error, job_id))
+        }
+    };
+    Ok(match terminal.job.status {
+        homeboy_core::api_jobs::JobStatus::Succeeded
+        | homeboy_core::api_jobs::JobStatus::Failed => {
+            GateObservationSettlement::Finished(terminal)
+        }
+        _ => GateObservationSettlement::Cancelled(terminal),
+    })
 }
 
 /// Gate payloads keep the `gate.receipt` contract; private gates withhold the
@@ -1702,6 +1814,9 @@ mod workspace_tests;
 
 #[cfg(test)]
 mod observation_tests;
+
+#[cfg(test)]
+mod settlement_tests;
 
 #[cfg(test)]
 mod secret_env_tests {
@@ -2184,6 +2299,31 @@ mod public_error_tests {
                 !homeboy_agents::agent_task_gate::placement::is_lab_gate_transport_failure(&public)
             );
         }
+    }
+
+    /// #20079: a runner that found its workspace is not the candidate never
+    /// judged it. The cause stays named and the gate is re-gated, not refused.
+    #[test]
+    fn runner_candidate_materialization_fault_is_a_retryable_transport_failure() {
+        let message = "Lab gate workspace differs from the controller candidate (candidate HEAD a, workspace HEAD b): Cargo.toml";
+        let envelope = serde_json::json!({"success": false, "diagnostics": {
+            "code": "runner.lab_transport_failure", "message": message,
+            "details": {"stage": "candidate_materialization", "expected_head": "a", "actual_head": "b"}
+        }});
+        let error = missing_terminal_artifact_evidence(
+            "job-materialization",
+            "gate-receipt.json",
+            &envelope,
+            42,
+            "",
+            false,
+        );
+        let public = lab_gate_public_error(&error, "homeboy://run/x/artifact/y".into());
+        assert_eq!(public.code.as_str(), "runner.lab_transport_failure");
+        assert_eq!(public.retryable, Some(true));
+        assert_eq!(public.details["stage"], "candidate_materialization");
+        assert!(public.message.contains(message));
+        assert!(homeboy_agents::agent_task_gate::placement::is_lab_gate_transport_failure(&public));
     }
 
     /// A gate the runner stopped before it printed anything reports the

@@ -124,7 +124,33 @@ pub(super) fn resolve_cook_reader_target(
     resolve_cook_reader_target_in_store(&lifecycle_store, run_or_cook_id)
 }
 
-pub(super) fn status(mut args: StatusArgs) -> CmdResult<Value> {
+pub(super) fn status(args: StatusArgs) -> CmdResult<Value> {
+    status_with_workflow_reader(args, |instance| {
+        homeboy::core::daemon::LocalControllerJobClient::connect()?.workflow(instance)
+    })
+}
+
+pub(super) fn status_with_workflow_reader(
+    mut args: StatusArgs,
+    read_workflow: impl FnOnce(&str) -> homeboy::core::Result<Value>,
+) -> CmdResult<Value> {
+    if let Some(instance) = &args.batch {
+        return super::cook_batch::compact_batch_status(instance, read_workflow);
+    }
+    if args.summary {
+        let report = agent_task_service::cook_status_summary(&args.run_id)?;
+        let line = format!(
+            "state={} phase={} stop_reason={} pr_url={} published_sha={}",
+            report.state,
+            report.phase,
+            report.stop_reason.as_deref().unwrap_or("-"),
+            report.pr_url.as_deref().unwrap_or("-"),
+            report.published_sha.as_deref().unwrap_or("-"),
+        );
+        let mut value = json!(report);
+        value["summary"] = json!(line);
+        return Ok((value, 0));
+    }
     if args.all || !args.more_run_ids.is_empty() {
         return batch_status(&args);
     }
@@ -296,6 +322,12 @@ fn status_without_ci(args: StatusArgs) -> CmdResult<Value> {
             attach_live_cook_observation(&mut value, &record);
         } else {
             value["terminal_outcome"] = json!(outcome.terminal_outcome());
+            if let Some(revision) =
+                agent_task_service::recorded_finalization_receipt(&outcome.metadata)
+                    .and_then(|receipt| agent_task_service::publication_receipt(receipt).revision)
+            {
+                value["published_revision"] = json!(revision);
+            }
         }
         value["recoverable"] = json!(recoverable);
         if agent_task_lifecycle::is_unmaterialized_cook_admission(&record)
@@ -340,27 +372,10 @@ fn status_without_ci(args: StatusArgs) -> CmdResult<Value> {
                     .cloned()
                     .unwrap_or(Value::Null);
             }
-            value["publication_sha"] = promotion
-                .get("publication_sha")
-                .cloned()
-                .unwrap_or(Value::Null);
             value["tree"] = promotion
                 .pointer("/candidate/tree_sha")
                 .cloned()
                 .unwrap_or(Value::Null);
-            if value["publication_sha"].is_null() {
-                if let (Some(path), Some(reference)) = (
-                    promotion.pointer("/target/path").and_then(Value::as_str),
-                    promotion.get("candidate_ref").and_then(Value::as_str),
-                ) {
-                    value["publication_sha"] = json!(homeboy::core::git::rev_parse(
-                        std::path::Path::new(path),
-                        reference
-                    ));
-                }
-            }
-            value["identity_note"] =
-                json!("The publication commit carries the gated tree unchanged.");
             value["candidate_sha"] = promotion
                 .pointer("/candidate/candidate_sha")
                 .cloned()
@@ -483,6 +498,11 @@ fn attach_recovery_step(value: &mut Value, record: &AgentTaskRunRecord) {
         if step["state"] == "failed" {
             value["blocker"] = step["failure"].clone();
             value["failure"] = step["failure"].clone();
+        } else if step["blocker"].is_object() {
+            // A step queued in daemon admission outranks the pre-step state.
+            value["blocker"] = step["blocker"].clone();
+            value["blocker_summary"] = step["blocker"]["message"].clone();
+            value["waiting_for"] = json!("step_admission");
         }
         value["recovery_step"] = step;
     }

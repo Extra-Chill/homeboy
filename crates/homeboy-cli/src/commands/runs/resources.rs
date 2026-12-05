@@ -64,6 +64,20 @@ pub struct RunsResourcesArgs {
     /// Cleanup operation used by apply. Delete removes files, symlinks, or directories.
     #[arg(long = "cleanup-operation", default_value_t = ResourceCleanupOperation::Delete)]
     pub cleanup_operation: ResourceCleanupOperation,
+
+    /// Release this rig's stuck active-run lease so a new run can proceed.
+    /// Only releases a lease whose holder is provably gone or past its TTL
+    /// unless --force is passed. Frees the guardrail; never stops the holder.
+    #[arg(
+        long = "release-lock",
+        value_name = "RIG_ID",
+        conflicts_with_all = ["file", "sample", "cleanup_plan", "apply"]
+    )]
+    pub release_lock: Option<String>,
+
+    /// With --release-lock, reclaim the lease even if its holder is still alive.
+    #[arg(long, requires = "release_lock")]
+    pub force: bool,
 }
 
 impl Default for RunsResourcesArgs {
@@ -80,6 +94,8 @@ impl Default for RunsResourcesArgs {
             cleanup_root: None,
             limit: 20,
             cleanup_operation: ResourceCleanupOperation::Delete,
+            release_lock: None,
+            force: false,
         }
     }
 }
@@ -188,6 +204,21 @@ pub struct RunsResourcesDiagnosticOutput {
     pub safe_cleanup_command: Option<String>,
     pub reconcile_command: String,
     pub force_release_warning: String,
+}
+
+/// `runs resources --release-lock <rig>`: release one rig's active-run lease.
+pub(crate) fn release_rig_lock(
+    config_root: &Path,
+    rig_id: &str,
+    force: bool,
+) -> CmdResult<RunsOutput> {
+    Ok((
+        RunsOutput::ReleaseLock(crate::commands::CommandReport {
+            command: "runs.resources.release_lock",
+            report: homeboy::rig::release_active_run_lease(config_root, rig_id, force)?,
+        }),
+        0,
+    ))
 }
 
 pub(crate) fn runs_resources_in_store(
@@ -1307,7 +1338,7 @@ mod tests {
             assert!(diagnostics[0].reclaimable_without_force);
             assert_eq!(
                 diagnostics[0].safe_cleanup_command.as_deref(),
-                Some("homeboy rig release-lock studio")
+                Some("homeboy runs resources --release-lock studio")
             );
 
             let resources =
@@ -1321,7 +1352,7 @@ mod tests {
             );
             assert_eq!(
                 resources[0].cleanup_command.as_deref(),
-                Some("homeboy rig release-lock studio")
+                Some("homeboy runs resources --release-lock studio")
             );
         });
     }

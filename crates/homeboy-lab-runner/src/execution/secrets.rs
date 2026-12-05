@@ -114,9 +114,6 @@ pub(crate) fn runner_exec_secret_env_plan(
         names.extend(super::super::lab::secrets::declared_agent_task_secret_env(
             command,
         ));
-        names.extend(super::super::lab::secrets::declared_trace_secret_env(
-            command,
-        ));
         names.extend(super::super::lab::secrets::declared_tunnel_secret_env(
             command,
         ));

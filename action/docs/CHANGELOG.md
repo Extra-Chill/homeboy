@@ -2,6 +2,31 @@
 
 All notable changes to Homeboy Action will be documented in this file.
 
+## [2.29.1] - 2026-12-04
+
+### Changed
+- serve bench controls as workload settings and drop dead HOMEBOY_BENCH_* inputs
+
+## [2.29.0] - 2026-12-04
+
+### Added
+- skip extension setup for operations-only invocations
+
+### Fixed
+- route breaking and non-breaking deps-refresh edges independently
+- release CLI-absorbed breaking commits as minor when the action contract holds
+
+## [2.28.10] - 2026-12-04
+
+### Fixed
+- retry dependency installs on transient registry errors
+
+## [2.28.9] - 2026-12-04
+
+### Changed
+- move benchmarks onto the generic workload engine
+- consolidate Homeboy commands under their owners
+
 ## [2.28.8] - 2026-12-03
 
 ### Fixed

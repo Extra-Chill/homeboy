@@ -732,7 +732,6 @@ pub struct RunnerExecHomeboyBinary {
 const RUNNER_EXEC_RUN_ID_ENV_NAMES: &[&str] = &[
     homeboy_core::observation::ACTIVE_RUN_ID_ENV,
     "HOMEBOY_RUN_ID",
-    "HOMEBOY_BENCH_RUN_ID",
 ];
 
 const RUNNER_EXEC_SCRUBBED_RUN_ID_ENV_NAMES: &[&str] = &["WORKFLOW_BENCH_RUN_ID"];

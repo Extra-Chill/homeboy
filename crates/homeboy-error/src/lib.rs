@@ -105,6 +105,8 @@ pub enum ErrorCode {
     ValidationInvalidArgument,
     ValidationInvalidJson,
     ValidationMultipleErrors,
+    PrAlreadyMerged,
+    PrClosed,
 
     /// The invoked command path was removed from the CLI on purpose.
     CommandRemoved,
@@ -146,6 +148,7 @@ pub enum ErrorCode {
     RuntimePromotionContended,
     RuntimePromotionWaitTimeout,
     DependencyStepFailed,
+    DependencyHydrationFailed,
     DependencyOutputMissing,
 
     SshServerInvalid,
@@ -212,6 +215,8 @@ impl ErrorCode {
             ErrorCode::ValidationInvalidArgument => "validation.invalid_argument",
             ErrorCode::ValidationInvalidJson => "validation.invalid_json",
             ErrorCode::ValidationMultipleErrors => "validation.multiple_errors",
+            ErrorCode::PrAlreadyMerged => "pr_already_merged",
+            ErrorCode::PrClosed => "pr_closed",
             ErrorCode::CommandRemoved => "command.removed",
 
             ErrorCode::ProjectNotFound => "project.not_found",
@@ -246,6 +251,7 @@ impl ErrorCode {
             ErrorCode::RuntimePromotionContended => "runtime_promotion.contended",
             ErrorCode::RuntimePromotionWaitTimeout => "runtime_promotion.wait_timeout",
             ErrorCode::DependencyStepFailed => "dependency_step_failed",
+            ErrorCode::DependencyHydrationFailed => "dependency_hydration_failed",
             ErrorCode::DependencyOutputMissing => "dependency_output_missing",
 
             ErrorCode::SshServerInvalid => "ssh.server_invalid",
@@ -290,6 +296,8 @@ impl ErrorCode {
             "validation.invalid_argument" => Self::ValidationInvalidArgument,
             "validation.invalid_json" => Self::ValidationInvalidJson,
             "validation.multiple_errors" => Self::ValidationMultipleErrors,
+            "pr_already_merged" => Self::PrAlreadyMerged,
+            "pr_closed" => Self::PrClosed,
             "command.removed" => Self::CommandRemoved,
             "project.not_found" => Self::ProjectNotFound,
             "project.no_active" => Self::ProjectNoActive,
@@ -323,6 +331,7 @@ impl ErrorCode {
             "runtime_promotion.contended" => Self::RuntimePromotionContended,
             "runtime_promotion.wait_timeout" => Self::RuntimePromotionWaitTimeout,
             "dependency_step_failed" => Self::DependencyStepFailed,
+            "dependency_hydration_failed" => Self::DependencyHydrationFailed,
             "dependency_output_missing" => Self::DependencyOutputMissing,
             "ssh.server_invalid" => Self::SshServerInvalid,
             "ssh.identity_file_not_found" => Self::SshIdentityFileNotFound,
@@ -1446,7 +1455,7 @@ impl Error {
                 .to_string(),
         )
         .with_hint(format!(
-            "If the holder (pid {}) is dead or wedged and will never finish, reclaim the lock with `homeboy rig release-lock {} --force`; without `--force` the lock is only released when its holder is provably gone or past its TTL.",
+            "If the holder (pid {}) is dead or wedged and will never finish, reclaim the lock with `homeboy runs resources --release-lock {} --force`; without `--force` the lock is only released when its holder is provably gone or past its TTL.",
             info.held_by_pid, held_rig_id
         ));
         if let Some(run_id) = held_by_run_id {

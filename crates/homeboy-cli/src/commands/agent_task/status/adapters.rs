@@ -78,6 +78,8 @@ pub(crate) fn wait_for_terminal_status(run_id: &str) -> CmdResult<Value> {
             run_id: run_id.to_string(),
             more_run_ids: Vec::new(),
             all: false,
+            batch: None,
+            summary: false,
             full: false,
             exact: false,
             // A successful --no-finalize run may still offer follow-up actions. Its
@@ -102,6 +104,8 @@ pub(crate) fn wait_for_recovery_status(
             run_id: run_id.into(),
             more_run_ids: Vec::new(),
             all: false,
+            batch: None,
+            summary: false,
             full,
             exact: false,
             strict_subject_exit: false,

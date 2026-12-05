@@ -1770,24 +1770,55 @@ fn terminal_cook_recovery_settles_rows_and_one_span_in_both_directions() {
 }
 
 /// #18895: the terminal Cook outcome finalizes the native destination it
-/// provisioned. A published Cook's worktree becomes a cleanup candidate; a
-/// failed Cook's worktree stays preserved.
+/// provisioned; a failed Cook's worktree stays preserved. #20074: a published
+/// Cook's clean, fully-pushed worktree is removed at finalize, so its PR
+/// branch is free to check out elsewhere.
 #[test]
 fn terminal_cook_finalizes_its_provisioned_destination_worktree() {
-    for (gate_green, disposition, reclaimable) in
-        [(true, "succeeded", true), (false, "failed", false)]
-    {
+    use homeboy_core::{test_support, worktree};
+
+    for (gate_green, local_change, disposition, removed) in [
+        (true, None, "succeeded", true),
+        (true, Some("dirty"), "succeeded", false),
+        (true, Some("unpushed"), "succeeded", false),
+        (false, None, "failed", false),
+    ] {
         homeboy_core::test_support::with_isolated_home(|home| {
             let handle = "fixture@fix-issue-15775-fixture";
             let run_id = "cook-18895-attempt-1";
             let (mut options, mut promotion) = seed_moving_base_attempt("cook-18895", run_id);
-            let (primary, target) = prior_candidate_destination(home.path(), handle, run_id);
-            homeboy_core::worktree::record_linked_active_for_test(
-                handle,
-                primary.path(),
-                &target,
-                Some(run_id),
+            let (_repo, primary) = test_support::shared_committed_git_repo_fixture("fixture");
+            let git = test_support::run_git_fixture_command;
+            let remote = home.path().join("remote.git");
+            git(&primary, &["init", "--bare", remote.to_str().unwrap()]);
+            git(
+                &primary,
+                &["remote", "add", "origin", remote.to_str().unwrap()],
             );
+            let destination = worktree::create(worktree::WorktreeCreateOptions {
+                component_id: "fixture".into(),
+                branch: "fix/issue-15775-fixture".into(),
+                from: Some("main".into()),
+                task_url: None,
+                run_id: Some(run_id.into()),
+                cleanup_policy: None,
+                require_handoff_freshness: false,
+                source_path: Some(primary.to_str().unwrap().into()),
+            })
+            .unwrap()
+            .record;
+            assert_eq!(destination.id, handle);
+            let target = std::path::Path::new(&destination.worktree_path);
+            std::fs::write(target.join("candidate.txt"), "candidate\n").unwrap();
+            git(target, &["add", "candidate.txt"]);
+            git(target, &["commit", "-m", "candidate"]);
+            git(target, &["push", "-u", "origin", &destination.branch]);
+            if let Some(change) = local_change {
+                std::fs::write(target.join("candidate.txt"), change).unwrap();
+                if change == "unpushed" {
+                    git(target, &["commit", "-am", "local work"]);
+                }
+            }
             options.workspace.to_worktree = handle.to_string();
             if !gate_green {
                 promotion.status = AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed);
@@ -1817,23 +1848,26 @@ fn terminal_cook_finalizes_its_provisioned_destination_worktree() {
                 .unwrap()
                 .expect("destination record");
             assert_eq!(record.terminal_disposition.as_deref(), Some(disposition));
-            let cleanup =
-                homeboy_core::worktree::cleanup(homeboy_core::worktree::WorktreeCleanupOptions {
-                    force: false,
-                    dry_run: true,
-                    cleanup_branches: false,
-                    allow_unmerged_branches: false,
-                    reaper: None,
-                })
-                .unwrap();
-            let candidate = cleanup.candidates.iter().any(|c| c.record.id == handle);
-            assert_eq!(candidate, reclaimable, "{:#?}", cleanup.skipped);
-            assert!(!cleanup.skipped.iter().any(|s| s.record.id == handle));
-            assert_eq!(
-                record.cleanup_policy == homeboy_core::worktree::CleanupPolicy::PreserveOnFailure,
-                !reclaimable
-            );
-            assert!(target.is_dir());
+            if removed {
+                let operator_checkout = home.path().join("operator-checkout");
+                git(
+                    &primary,
+                    &[
+                        "worktree",
+                        "add",
+                        operator_checkout.to_str().unwrap(),
+                        &record.branch,
+                    ],
+                );
+                assert_eq!(record.state, worktree::TaskWorktreeState::Removed);
+                assert!(!target.exists());
+            } else {
+                assert!(target.is_dir());
+                assert_eq!(
+                    record.cleanup_policy == worktree::CleanupPolicy::PreserveOnFailure,
+                    !gate_green
+                );
+            }
         });
     }
 }
@@ -3189,6 +3223,85 @@ fn behind_explicit_cwd_destination() -> (
     git(source.path(), &["commit", "-m", "advance"]);
     git(source.path(), &["push"]);
     (remote, source, root, destination)
+}
+
+/// #20169: an explicit `--cwd` checkout one commit behind its origin tip is
+/// the operator's chosen base. Cook pins its HEAD, admission takes no
+/// origin-tip snapshot, and promotion accepts the unmoved destination.
+#[test]
+fn explicit_cwd_behind_origin_pins_its_head_and_passes_destination_validation() {
+    homeboy_core::test_support::with_isolated_home(|_| {
+        let (_remote, _source, _root, destination) = behind_explicit_cwd_destination();
+        let git = |args: &[&str]| homeboy_test_support::git::output(&destination, args);
+        let head = git(&["rev-parse", "HEAD"]);
+        let origin_tip = git(&["ls-remote", "origin", "refs/heads/main"])
+            .split_whitespace()
+            .next()
+            .expect("origin tip")
+            .to_string();
+        assert_ne!(head, origin_tip, "fixture destination is behind origin");
+
+        let roots = homeboy_core::paths::PathRoots::from_environment().expect("isolated roots");
+        let store = CookRecipeStore::new(roots.clone());
+        let lifecycle_store = AgentTaskLifecycleStore::new(roots);
+        let mut options = batch_cook_options(
+            "cook-explicit-cwd-behind-origin",
+            Arc::new(AcceptedDetachedAttemptDispatcher),
+        );
+        options.workspace.to_worktree = destination.display().to_string();
+        options.workspace.source_worktree_path = Some(destination.clone());
+        options.identity.initial_plan.tasks[0].workspace.root =
+            Some(destination.display().to_string());
+        options.identity.initial_plan.tasks[0].metadata =
+            serde_json::json!({ "worktree_provision": { "kind": "explicit_cwd" } });
+        store
+            .persist_initial_recipe(&options)
+            .expect("persist Cook recipe");
+        materialize_initial_cook_attempt_with_stores(&store, &lifecycle_store, &options)
+            .expect("materialize initial attempt");
+
+        pin_and_persist_initial_cook_workspace_base(&store, &lifecycle_store, &mut options)
+            .expect("pin explicit Cook base");
+        assert_eq!(
+            options.workspace.task_base_sha.as_deref(),
+            Some(head.as_str())
+        );
+        assert_eq!(
+            options.identity.initial_plan.metadata["cook_workspace_base"]["sha"],
+            head.as_str()
+        );
+        assert_eq!(
+            store
+                .load_recipe(&options.identity.cook_id)
+                .unwrap()
+                .finalization["task_base_sha"],
+            head.as_str()
+        );
+        assert!(
+            validate_cook_workspace_with_adopted_candidate(&lifecycle_store, &options, false)
+                .expect("admit explicit destination")
+                .is_none(),
+            "the caller's checkout is the base; no origin-tip snapshot"
+        );
+
+        // The provider's candidate is built on the pinned base while the
+        // destination stays on its own HEAD.
+        std::fs::write(destination.join("candidate"), "candidate\n").unwrap();
+        git(&["add", "candidate"]);
+        git(&["commit", "-m", "candidate"]);
+        let candidate = crate::agent_task::AgentTaskCandidate {
+            base_sha: options.workspace.task_base_sha.clone().unwrap(),
+            candidate_sha: git(&["rev-parse", "HEAD"]),
+            tree_sha: git(&["rev-parse", "HEAD^{tree}"]),
+        };
+        git(&["reset", "--hard", &head]);
+        crate::agent_task_promotion::candidate_bundle::validate_destination(
+            &destination,
+            &candidate,
+            None,
+        )
+        .expect("destination on the pinned base accepts the candidate");
+    });
 }
 
 /// A Lab transport whose readiness preflight on `runner_id` fails with
@@ -5454,14 +5567,9 @@ fn lab_preacceptance_failure_falls_back_before_ensuring_one_worktree() {
             );
             let recipe = super::super::load_recipe(cook_id).expect("durable recipe");
             assert_eq!(recipe.attempts.len(), 1, "no transport retry");
-            let worktrees = homeboy_core::worktree::list()
-                .expect("managed worktrees")
-                .worktrees;
-            assert_eq!(worktrees.len(), usize::from(falls_back));
-            if falls_back {
-                let provisioned = homeboy_core::worktree::resolve_if_present(handle)
-                    .unwrap()
-                    .unwrap();
+            let provisioned = homeboy_core::worktree::resolve_if_present(handle).unwrap();
+            assert_eq!(provisioned.is_some(), falls_back);
+            if let Some(provisioned) = provisioned {
                 let plan = agent_task_lifecycle::load_controller_plan(&run_id).unwrap();
                 assert_eq!(
                     plan.tasks[0].workspace.root.as_deref(),
@@ -8511,6 +8619,97 @@ fn cook_dispatch_capacity_waits_without_terminalizing_the_attempt() {
         .unwrap();
         assert_eq!(result.value.status.as_str(), "in_flight");
         assert_eq!(dispatcher.probes.load(Ordering::SeqCst), 2);
+    });
+}
+
+#[test]
+fn cook_stops_when_task_pr_is_terminal_at_admission_or_dispatch() {
+    homeboy_core::test_support::with_isolated_home(|home| {
+        let bin = home.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let _path = homeboy_core::test_support::EnvVarGuard::set(
+            "PATH",
+            format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+        );
+        let response = home.path().join("task-pr.json");
+        let _response = homeboy_core::test_support::EnvVarGuard::set("TASK_PR_RESPONSE", &response);
+        homeboy_test_support::write_executable(
+            &bin.join("gh"),
+            "#!/bin/sh\n[ \"$1 $2 $3\" = 'pr view https://github.com/example/fixture/pull/42' ] || exit 1\ncat \"$TASK_PR_RESPONSE\"\n",
+            0o755,
+        ).unwrap();
+        let lifecycle = AgentTaskLifecycleStore::from_environment().unwrap();
+        let recipes = CookRecipeStore::from_current_data_root().unwrap();
+        for (id, initial, terminal, code, message) in [
+            (
+                "merged-at-admission",
+                "MERGED",
+                "MERGED",
+                "pr_already_merged",
+                "PR #42 merged at 2026-12-02T05:40:00Z; nothing to cook",
+            ),
+            (
+                "merged-in-queue",
+                "OPEN",
+                "MERGED",
+                "pr_already_merged",
+                "PR #42 merged at 2026-12-02T05:40:00Z; nothing to cook",
+            ),
+            (
+                "closed-in-queue",
+                "OPEN",
+                "CLOSED",
+                "pr_closed",
+                "PR #42 is closed; nothing to cook",
+            ),
+        ] {
+            let set_state = |state| {
+                std::fs::write(
+                    &response,
+                    serde_json::json!({
+                        "number": 42, "state": state,
+                        "mergedAt": (state == "MERGED").then_some("2026-12-02T05:40:00Z"),
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+            };
+            set_state(initial);
+            let observer = |event: &CookProgressEvent<'_>| {
+                if event.phase == "provider_start" {
+                    set_state(terminal);
+                }
+                Ok(())
+            };
+            let dispatcher = Arc::new(RecordingDetachedAttemptDispatcher {
+                dispatches: Arc::new(AtomicUsize::new(0)),
+            });
+            let mut options = batch_cook_options(id, dispatcher.clone());
+            options.identity.initial_plan.tasks[0].workspace.task_url =
+                Some("https://github.com/example/fixture/pull/42".into());
+            let run_id = options.identity.initial_run_id.clone();
+            let result = CookService::run(
+                options,
+                CookRuntime::production_with_observer(
+                    Arc::new(UnusedExecutor),
+                    &recipes,
+                    &lifecycle,
+                    &observer,
+                ),
+            )
+            .unwrap();
+            assert_eq!(
+                result.value.stop_reason.as_deref(),
+                Some(message),
+                "{id}: {:?}",
+                result.value
+            );
+            let record = lifecycle.read_record(&run_id).unwrap();
+            assert_eq!(record.metadata["pre_execution_failure"]["error_code"], code);
+            assert_eq!(dispatcher.dispatches.load(Ordering::SeqCst), 0);
+            assert_eq!(record.provider_executions_consumed(), 0);
+            assert!(record.runner_job_id().is_none());
+        }
     });
 }
 
@@ -15748,6 +15947,40 @@ fn promotion_setup_retry_policy() {
     }
 }
 
+#[test]
+fn deterministic_lab_dependency_failure_does_not_regate() {
+    let context = homeboy_core::test_support::HermeticTestContext::new();
+    let store = AgentTaskLifecycleStore::new(context.path_roots());
+    let options = compile_options("deterministic-lab-setup");
+    let calls = std::cell::Cell::new(0);
+    let mut effects = CookSideEffects::for_test(
+        |_, _, run_id| {
+            calls.set(calls.get() + 1);
+            let mut report = promotion(run_id);
+            report.status = AgentTaskPromotionStatus::Gate(GateVerdict::GateEnvironmentUnavailable);
+            let gate = &mut report.deterministic_gates[0];
+            gate.status = crate::agent_task_gate::AgentTaskGateStatus::Unavailable;
+            gate.lab_receipt = Some(serde_json::json!({
+                "error_code": "dependency_step_failed",
+                "stage": "dependency_setup",
+                "retryable": false,
+            }));
+            Ok(report)
+        },
+        |_, _, _, _| Ok(Value::Null),
+    );
+    let report = super::promote_with_gate_setup_retries(
+        &mut effects,
+        &store,
+        &options,
+        "deterministic-lab-setup-run",
+        |_, _, _, _| panic!("deterministic install must not back off"),
+    )
+    .unwrap();
+    assert_eq!(calls.get(), 1);
+    assert!(report.status.gate_deferred());
+}
+
 /// A cancel that lands while a promotion's gates run ends the promotion: the
 /// gate it stopped does not re-gate the cancelled mission. A regate started on
 /// an already-cancelled mission still runs its declared re-gates.
@@ -16805,10 +17038,10 @@ fn exhausted_gate_failure_publishes_incomplete_draft_but_still_fails() {
             );
             git(path, &["commit", "--allow-empty", "-m", "base"]);
             let base_sha = git(path, &["rev-parse", "HEAD"]);
+            git(path, &["push", "origin", "HEAD:main"]);
             std::fs::write(path.join("candidate.txt"), "partial progress\n").unwrap();
             git(path, &["add", "."]);
             git(path, &["commit", "-m", "candidate"]);
-            git(path, &["push", "origin", "HEAD:main"]);
             git(
                 path,
                 &[
@@ -17804,6 +18037,8 @@ fn workspace_snapshot_fence_invalidation_is_retryable_without_provider_execution
         git(source.path(), &["add", "newer"]);
         git(source.path(), &["commit", "-m", "advance"]);
         git(source.path(), &["push"]);
+        let prepared_base =
+            homeboy_test_support::git::output(source.path(), &["rev-parse", "HEAD"]);
 
         let mut options = batch_cook_options(
             "cook-snapshot-fence",
@@ -17817,6 +18052,10 @@ fn workspace_snapshot_fence_invalidation_is_retryable_without_provider_execution
             Some(destination.display().to_string());
         options.identity.initial_plan.tasks[0].metadata =
             serde_json::json!({ "worktree_provision": { "kind": "explicit_cwd" } });
+        // A preview-prepared base ahead of the caller's checkout is what
+        // projects an isolated attempt snapshot for an explicit workspace.
+        options.identity.initial_plan.metadata["cook_prepared_base_sha"] =
+            serde_json::Value::String(prepared_base);
         options.provider_transport.attempt_dispatcher = None;
         let drift = destination.clone();
         crate::agent_task_scheduler::set_snapshot_fence_test_hook(move || {

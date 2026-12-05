@@ -683,14 +683,17 @@ impl<'a> CookSideEffects<'a> {
 /// `succeeded`, so cleanup can reclaim it once safe; every other outcome keeps
 /// its evidence preserved. Caller-owned `--cwd` workspaces and destinations
 /// another run provisioned stay unfinalized.
+///
+/// A succeeded destination is then removed when the worktree removal safety
+/// gates hold (clean, fully pushed, no stash, no live owner), so the finished
+/// Cook no longer holds its PR branch checked out (#20074). Anything those
+/// gates refuse stays on disk for `cleanup` to reclaim later.
 pub(super) fn finalize_cook_destination_worktree(
     lifecycle_store: &AgentTaskLifecycleStore,
     options: &CookRequest,
     status: CookStatus,
 ) -> Result<()> {
-    use homeboy_core::worktree_provider::{
-        WorktreeCleanupPolicy, WorktreeProvisionLifecycle, WorktreeTerminalDisposition,
-    };
+    use homeboy_core::{worktree, worktree_provider::WorktreeTerminalDisposition};
     if status.is_in_flight() || super::cook_workspace::cook_uses_explicit_cwd_workspace(options) {
         return Ok(());
     }
@@ -720,16 +723,21 @@ pub(super) fn finalize_cook_destination_worktree(
         CookStatus::TimedOut => WorktreeTerminalDisposition::TimedOut,
         _ => WorktreeTerminalDisposition::Failed,
     };
-    let lifecycle = WorktreeProvisionLifecycle {
-        purpose: "agent_task_cook".to_string(),
-        owner_run_ref: owner,
-        cleanup_policy: if disposition == WorktreeTerminalDisposition::Succeeded {
-            WorktreeCleanupPolicy::RemoveOnSuccess
-        } else {
-            WorktreeCleanupPolicy::PreserveOnFailure
-        },
-    };
-    homeboy_core::worktree_provider::finalize_worktree(&record.id, &lifecycle, disposition)?;
+    let finalized = worktree::finalize_provider_lifecycle(&record.id, &owner, disposition)?;
+    if disposition == WorktreeTerminalDisposition::Succeeded {
+        if let Err(error) = worktree::remove_finalized(
+            &finalized,
+            "agent-task cook finalized succeeded",
+            &options.identity.cook_id,
+        ) {
+            homeboy_core::log_status!(
+                "agent-task",
+                "Cook destination worktree {} kept on disk: {}",
+                record.id,
+                error
+            );
+        }
+    }
     Ok(())
 }
 
@@ -1071,6 +1079,8 @@ pub struct AgentTaskCookCompletion {
     pub finalization_requested: bool,
     /// `true` only when durable finalization evidence identifies a PR.
     pub pr_finalized: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub published_revision: Option<super::cook_delivery::CookPublishedRevision>,
     /// Closed end-to-end outcome vocabulary for consumers that must not treat
     /// a provider-only success as Cook completion.
     pub state: &'static str,
@@ -1779,6 +1789,15 @@ pub(super) fn gate_environment_unavailable_stop_reason(
     } else {
         causes.join("; ")
     };
+    if promotion
+        .finalization_blocking_gates()
+        .any(|gate| gate.lab_dependency_hydration_error().is_some())
+    {
+        return format!(
+            "{causes}. The candidate patch is preserved and unverified. To verify on a different environment, run `homeboy agent-task recover {} --regate --placement local`.",
+            homeboy_core::error::posix_quote_arg(cook_id),
+        );
+    }
     format!(
         "{causes}. The candidate patch is promoted and unverified, not rejected. Next: re-run once \
          the required environment (e.g. a ready Lab runner) is available, or re-verify with \

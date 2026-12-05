@@ -1454,6 +1454,21 @@ fn stage_deferred_cook_workspace(
             Some(run_id),
             control,
         )?;
+    if deferred_plan_requires_cook_workspace_stage(plan) && !recipe.skip_deps_hydration {
+        control.checkpoint()?;
+        crate::lab::offload::hydrate_for_lab_workspace_exec_with_lifecycle_for_component(
+            false,
+            runner_id,
+            &stage.synced.local_path,
+            &stage.remote_cwd,
+            crate::lab_plan::base_lab_plan(None),
+            Some(run_id),
+            homeboy_agents::agent_task_service::cook_repository_identity_component_id(plan)
+                .as_deref(),
+            stage.review_subdirectory.as_deref(),
+        )?;
+        control.checkpoint()?;
+    }
     bind_recipe_to_materialized_workspace(recipe, &stage.remote_command);
     Ok(ControllerWorkspaceMaterialization::new(
         stage.remote_cwd.clone(),
@@ -2708,7 +2723,7 @@ fn staging_poll_budget(request: &LabStagingExecutionRequest) -> Duration {
 /// Returns `true` when cancellation was seen. The slicing lives in
 /// [`crate::cancellable_sleep`]; backoff grows the *total* wait between polls,
 /// but cancellation is still observed at a fixed slice granularity, so growing
-/// backoff cannot regress cancellation responsiveness.
+/// backoff cannot regress cancellation latency.
 fn sleep_unless_cancelled(
     interval: Duration,
     cancellation: Option<&LabStagingCancellationToken>,
@@ -4864,7 +4879,7 @@ impl LabStagingDispatchDriver {
             if !job.is_cancelled()
                 && homeboy_agents::agent_task_lifecycle::record_pre_execution_failure_in_store(&lab_lifecycle_store, &request.recipe.run_id,
                     &request.durable_agent_task_plan,
-                    "lab_staging_controller",
+                    error.details["pre_execution_phase"].as_str().unwrap_or("lab_staging_controller"),
                     error,
                 )
                 .is_ok()

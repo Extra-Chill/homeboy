@@ -86,8 +86,7 @@ pub(crate) const AGENT_TASK_AUTH_STATUS_LAB_LABEL: &str = "agent-task auth statu
 // classification matches on; they live in the homeboy-lab-contract crate and are
 // re-exported here so existing `spec::*_LAB_LABEL` call sites are unchanged.
 pub(crate) use homeboy_lab_contract::lab::labels::{
-    BENCH_LAB_LABEL, LINT_LAB_LABEL, REVIEW_LAB_LABEL, RIG_CHECK_LAB_LABEL, RIG_RUN_LAB_LABEL,
-    TEST_LAB_LABEL, TRACE_LAB_LABEL, WORKLOAD_LAB_LABEL,
+    LINT_LAB_LABEL, REVIEW_LAB_LABEL, RIG_CHECK_LAB_LABEL, TEST_LAB_LABEL, WORKLOAD_LAB_LABEL,
 };
 
 pub(crate) const RIG_SOURCE_MANAGEMENT_LAB_LABEL: &str = "rig source management";
@@ -172,18 +171,6 @@ const fn command_spec_with_output_notes(
     }
 }
 
-const fn lab_command_spec_with_output_notes(
-    name: &'static str,
-    json_family: CommandJsonFamily,
-    lab_notes: &'static str,
-    output_notes: &'static str,
-) -> CommandSpec {
-    CommandSpec {
-        output_notes,
-        ..lab_command_spec(name, json_family, lab_notes)
-    }
-}
-
 const fn lab_command_spec(
     name: &'static str,
     json_family: CommandJsonFamily,
@@ -205,19 +192,6 @@ const fn lab_command_spec_with_summary(
     CommandSpec {
         lab_support_summary,
         ..lab_command_spec(name, json_family, lab_notes)
-    }
-}
-
-const fn lab_command_spec_with_output_notes_and_summary(
-    name: &'static str,
-    json_family: CommandJsonFamily,
-    lab_notes: &'static str,
-    output_notes: &'static str,
-    lab_support_summary: &'static [CommandLabSupportSummary],
-) -> CommandSpec {
-    CommandSpec {
-        lab_support_summary,
-        ..lab_command_spec_with_output_notes(name, json_family, lab_notes, output_notes)
     }
 }
 
@@ -265,36 +239,17 @@ const REVIEW_LAB_SUPPORT: &[CommandLabSupportSummary] = &[CommandLabSupportSumma
     hint_label: REVIEW_LAB_LABEL,
 }];
 
-const BENCH_LAB_SUPPORT: &[CommandLabSupportSummary] = &[CommandLabSupportSummary {
-    contract_labels: &[BENCH_LAB_LABEL],
-    message_label: BENCH_LAB_LABEL,
-    hint_label: "bench run",
-}];
-
 const WORKLOAD_LAB_SUPPORT: &[CommandLabSupportSummary] = &[CommandLabSupportSummary {
     contract_labels: &[WORKLOAD_LAB_LABEL],
     message_label: "workload run",
     hint_label: "workload run",
 }];
 
-const TRACE_LAB_SUPPORT: &[CommandLabSupportSummary] = &[CommandLabSupportSummary {
-    contract_labels: &[TRACE_LAB_LABEL],
-    message_label: TRACE_LAB_LABEL,
-    hint_label: TRACE_LAB_LABEL,
+const RIG_LAB_SUPPORT: &[CommandLabSupportSummary] = &[CommandLabSupportSummary {
+    contract_labels: &[RIG_CHECK_LAB_LABEL],
+    message_label: RIG_CHECK_LAB_LABEL,
+    hint_label: RIG_CHECK_LAB_LABEL,
 }];
-
-const RIG_LAB_SUPPORT: &[CommandLabSupportSummary] = &[
-    CommandLabSupportSummary {
-        contract_labels: &[RIG_CHECK_LAB_LABEL],
-        message_label: RIG_CHECK_LAB_LABEL,
-        hint_label: RIG_CHECK_LAB_LABEL,
-    },
-    CommandLabSupportSummary {
-        contract_labels: &[RIG_RUN_LAB_LABEL],
-        message_label: RIG_RUN_LAB_LABEL,
-        hint_label: RIG_RUN_LAB_LABEL,
-    },
-];
 
 const EXTENSION_LAB_SUPPORT: &[CommandLabSupportSummary] = &[
     CommandLabSupportSummary {
@@ -450,9 +405,7 @@ const PROJECT_MUTATING_PATHS: &[&str] = &[
 ];
 const COMPONENT_MUTATING_PATHS: &[&str] = &["create", "set", "delete", "rename", "setup"];
 const COMPONENT_GUARDED_PATHS: &[&str] = &["reconcile", "artifacts"];
-const RIG_STATIC_LINT_PATHS: &[&str] = &["lint", "package lint", "materialize"];
-const RIG_RUNTIME_MUTATING_PATHS: &[&str] = &["down", "repair", "install", "update"];
-const RIG_MANAGED_FILE_PATHS: &[&str] = &["app install", "app update", "app uninstall"];
+const RIG_RUNTIME_MUTATING_PATHS: &[&str] = &["down", "install", "install update"];
 
 const SCRATCH_SUBCOMMAND_SAFETY: &[CommandPathSafetySpec] = &[
     paths_safety(
@@ -504,19 +457,9 @@ const COMPONENT_SUBCOMMAND_SAFETY: &[CommandPathSafetySpec] = &[
 ];
 const RIG_SUBCOMMAND_SAFETY: &[CommandPathSafetySpec] = &[
     paths_safety(
-        RIG_STATIC_LINT_PATHS,
-        CommandSafetySpec::read_only(),
-        "reads rig package files and emits the standard JSON lint report without evaluating the live environment",
-    ),
-    paths_safety(
-        &["release-lock"],
-        operator_safety(None, &["--force"]),
-        "releases a local rig active-run lease; --force can reclaim a live holder's guardrail",
-    ),
-    paths_safety(
         &["up"],
         operator_safety(Some("--dry-run"), &[]),
-        "mutates local rig runtime state unless --dry-run is passed with --runner to emit a runner exec plan",
+        "mutates local rig runtime state, repairing declared drift, unless --dry-run is passed with --runner to emit a runner exec plan",
     ),
     paths_safety(
         RIG_RUNTIME_MUTATING_PATHS,
@@ -524,12 +467,7 @@ const RIG_SUBCOMMAND_SAFETY: &[CommandPathSafetySpec] = &[
         "mutates local rig runtime state or installed rig packages",
     ),
     paths_safety(
-        RIG_MANAGED_FILE_PATHS,
-        operator_safety(Some("--dry-run"), &[]),
-        "mutates rig-managed files unless --dry-run is passed",
-    ),
-    paths_safety(
-        &["sources remove", "sources refresh"],
+        &["install remove"],
         mutating_safety(),
         "mutates installed rig source metadata",
     ),
@@ -537,14 +475,19 @@ const RIG_SUBCOMMAND_SAFETY: &[CommandPathSafetySpec] = &[
 
 const WORKLOAD_SUBCOMMAND_SAFETY: &[CommandPathSafetySpec] = &[
     paths_safety(
-        &["run", "replay", "minimize"],
+        &["run", "matrix", "replay", "minimize"],
         guarded_safety(WORKLOAD_DANGEROUS_FLAGS),
         "executes an extension-declared workload kind and persists run evidence; a kind declared safety_class destructive is refused unless --allow-destructive is passed with an explicit homeboy/isolation-proof/v1",
     ),
     paths_safety(
-        &["list", "compare", "inspect"],
+        &["list", "inspect", "validate"],
         guarded_safety(&[]),
         "reads declared workloads or persisted run evidence",
+    ),
+    paths_safety(
+        &["compare"],
+        guarded_safety(&[]),
+        "compares stored runs or executes corpus evaluators in run-owned checkouts",
     ),
 ];
 
@@ -752,13 +695,18 @@ const RUNS_SUBCOMMAND_SAFETY: &[CommandPathSafetySpec] = &[
     ),
     paths_safety(
         &["resources"],
-        guarded_mutating_safety(&["--apply"]),
-        "default output is non-mutating; pass --cleanup-plan to plan lifecycle resource cleanup or --apply with --cleanup-root to delete bounded apply-intended candidates",
+        guarded_mutating_safety(&["--apply", "--release-lock", "--force"]),
+        "default output is non-mutating; pass --cleanup-plan to plan lifecycle resource cleanup, --apply with --cleanup-root to delete bounded apply-intended candidates, or --release-lock <rig> to release a stuck rig lease (--force reclaims a live holder's guardrail)",
     ),
     paths_safety(
         &["artifact attach"],
         mutating_safety(),
         "copies an existing runner-side file into the persisted local artifact store and records it against a run",
+    ),
+    paths_safety(
+        &["artifact register"],
+        mutating_safety(),
+        "records an existing local file or directory in the enclosing rig run's artifact manifest",
     ),
 ];
 

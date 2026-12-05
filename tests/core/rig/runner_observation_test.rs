@@ -45,7 +45,6 @@ fn observation_spec(id: &str) -> RigSpec {
         bench_profiles: HashMap::new(),
         bench_setting_presets: Default::default(),
         fuzz_profiles: HashMap::new(),
-        app_launcher: None,
     }
 }
 

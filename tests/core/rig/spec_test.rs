@@ -605,7 +605,7 @@ fn test_spec_lifecycle_step_round_trips_the_shipped_contract() {
 
 /// A `lifecycle` step can name a contract a workload already declares instead
 /// of restating it. `lifecycle` and `workload` are mutually exclusive contract
-/// sources; the executor rejects zero or two of them, and `rig lint` catches
+/// sources; the executor rejects zero or two of them, and `rig check --static` catches
 /// it before `rig up`.
 #[test]
 fn test_spec_lifecycle_step_round_trips_a_workload_reference() {

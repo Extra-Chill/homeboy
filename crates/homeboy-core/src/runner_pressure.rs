@@ -305,6 +305,12 @@ pub const ADMISSION_CLASS_ENV: &str = "HOMEBOY_RUNNER_ADMISSION_CLASS";
 /// refresh), rather than running workload on it.
 pub const CONVERGENCE_ADMISSION_CLASS: &str = "convergence";
 
+/// Admission class of a Lab gate readiness (`preflight_only`) job. It probes
+/// toolchains and never runs the gate command, so it is admitted through the
+/// bounded readiness lane ([`crate::lab_capacity::readiness_admission_reason`])
+/// instead of waiting behind full gate executions (#20123).
+pub const READINESS_ADMISSION_CLASS: &str = "readiness";
+
 fn configured_sample(value: Option<&str>) -> Option<RunnerPressure> {
     serde_json::from_str(value?).ok()
 }

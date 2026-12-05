@@ -514,22 +514,49 @@ pub(super) fn pin_cook_workspace_base_at(
     {
         counter.count.fetch_add(1, Ordering::SeqCst);
     }
-    let declared = &options.finalization.base;
-    let pinned = match homeboy_core::worktree::convergence::retry_fetch(|| {
-        crate::agent_task_promotion::capture_declared_base(workspace, Some(declared))
-    }) {
-        Ok(Some(base)) => CookWorkspaceBasePin {
-            base: base.base,
-            sha: base.sha,
-            provenance: "origin_ls_remote",
-            remote_freshness: "checked",
-        },
-        Ok(None) => return Ok(()),
-        Err(error) => return Err(error),
+    // An explicit `--cwd` checkout is the operator's chosen base: the Cook
+    // never converges it, so pinning the fetched origin tip would leave the
+    // base and the promotion destination disagreeing whenever that checkout
+    // is behind origin (#20169). A preview-prepared base remains authority.
+    let explicit_head = cook_uses_explicit_cwd_workspace(options)
+        && options
+            .identity
+            .initial_plan
+            .metadata
+            .get("cook_prepared_base_sha")
+            .is_none();
+    let pinned = if explicit_head {
+        CookWorkspaceBasePin {
+            base: "HEAD".to_string(),
+            sha: homeboy_core::git::run_git(
+                workspace,
+                &["rev-parse", "--verify", "HEAD^{commit}"],
+                "resolve explicit Cook workspace HEAD",
+            )?
+            .trim()
+            .to_string(),
+            provenance: "explicit_cwd_head",
+            remote_freshness: "not_applicable",
+        }
+    } else {
+        let declared = &options.finalization.base;
+        match homeboy_core::worktree::convergence::retry_fetch(|| {
+            crate::agent_task_promotion::capture_declared_base(workspace, Some(declared))
+        }) {
+            Ok(Some(base)) => CookWorkspaceBasePin {
+                base: base.base,
+                sha: base.sha,
+                provenance: "origin_ls_remote",
+                remote_freshness: "checked",
+            },
+            Ok(None) => return Ok(()),
+            Err(error) => return Err(error),
+        }
     };
-    // PR rework retains its candidate diff boundary. New issue work must use
-    // the freshly resolved target, not the destination HEAD observed before
-    // admission (which may belong to a stale runner checkout).
+    // PR rework retains its candidate diff boundary. New issue work in a
+    // managed worktree must use the freshly resolved target, not the
+    // destination HEAD observed before admission (which may belong to a stale
+    // runner checkout).
     let pr_rework = options
         .identity
         .initial_plan
@@ -625,17 +652,13 @@ pub(super) fn preflight_cook_workspace_base_ancestry_with_provider(
             .map(|snapshot| snapshot.map(CookWorkspaceBaseValidation::Snapshot));
         }
     }
-    let base = if cook_uses_explicit_cwd_workspace(options) {
-        &options.finalization.base
-    } else {
-        options
-            .identity
-            .initial_plan
-            .metadata
-            .pointer("/cook_workspace_base/sha")
-            .and_then(Value::as_str)
-            .unwrap_or(&options.finalization.base)
-    };
+    let base = options
+        .identity
+        .initial_plan
+        .metadata
+        .pointer("/cook_workspace_base/sha")
+        .and_then(Value::as_str)
+        .unwrap_or(&options.finalization.base);
     if tracked_candidate {
         // Authentication happened before this call. Neither convergence nor a
         // scheduler snapshot may replace the gate-verified candidate's HEAD.

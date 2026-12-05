@@ -1,29 +1,27 @@
-//! `agent-task list --active`: in-flight Cooks across repos (#19802). The rows
-//! come from [`list_in_flight_cooks`]; this module adds only the `--human`
-//! table, carried as the envelope `summary`.
+//! Render the `--human` table for the durable Cook list.
 
 use serde_json::Value;
 
 use super::ListArgs;
 use crate::commands::CmdResult;
-use homeboy::agents::agent_task_service::{
-    list_in_flight_cooks, InFlightCook, InFlightCookListOptions,
-};
+use homeboy::agents::agent_task_service::{list_cooks, CookListOptions, CookListRow};
 
 pub(crate) fn list(args: ListArgs) -> CmdResult<Value> {
-    let report = list_in_flight_cooks(InFlightCookListOptions {
+    let report = list_cooks(CookListOptions {
+        active: args.active,
         repo: args.repo,
         task_url: args.task_url,
     })?;
-    let summary = render_table(&report.cooks);
+    let summary = render_table(&report.cooks, args.active);
     let mut value = serde_json::to_value(report).unwrap_or(Value::Null);
     value["summary"] = Value::String(summary);
     Ok((value, 0))
 }
 
-fn render_table(cooks: &[InFlightCook]) -> String {
+fn render_table(cooks: &[CookListRow], active: bool) -> String {
+    let scope = if active { "in-flight " } else { "" };
     if cooks.is_empty() {
-        return "No in-flight Cooks.".to_string();
+        return format!("No {scope}Cooks.");
     }
     let rows = cooks
         .iter()
@@ -64,7 +62,7 @@ fn render_table(cooks: &[InFlightCook]) -> String {
         rows.iter()
             .map(|row| line(row.iter().map(String::as_str).collect())),
     );
-    lines.push(format!("{} in-flight Cook(s).", cooks.len()));
+    lines.push(format!("{} {scope}Cook(s).", cooks.len()));
     lines.join("\n")
 }
 

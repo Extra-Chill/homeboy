@@ -7,6 +7,6 @@
  * proves they round-trip with PHP type preservation: a string stays a
  * string, an int stays an int, true stays true.
  *
- * Pair fixture for bench-noop / bench-shared-state — adds the
+ * Pair fixture for bench-noop — adds the
  * wp_config_defines contract to the canonical bench surface.
  */

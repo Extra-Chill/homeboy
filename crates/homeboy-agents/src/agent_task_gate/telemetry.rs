@@ -6,6 +6,10 @@ pub struct GateResources {
     pub cpu_user_ms: u64,
     pub cpu_system_ms: u64,
     pub peak_rss_bytes: u64,
+    /// Wall time of the gate process, the denominator of its CPU demand.
+    /// Zero on receipts from runners that predate it.
+    #[serde(default)]
+    pub wall_ms: u64,
 }
 
 /// On Linux this includes waited-for descendants. Only sample on the dedicated
@@ -106,6 +110,7 @@ pub fn children() -> Option<GateResources> {
             } else {
                 rss.saturating_mul(1024)
             },
+            wall_ms: 0,
         })
     }
     #[cfg(not(unix))]
@@ -121,7 +126,9 @@ pub fn delta(before: Option<GateResources>, after: Option<GateResources>) -> Opt
 
 /// Called on the controller AFTER dispatch, so Lab receipt metrics are retained
 /// in the same observation store as local gates, without private command output.
-pub fn record(report: &super::AgentTaskGateReport) {
+/// `demand_key` names the gate's demand record ([`super::gate_weight`]), which
+/// admission reads to weight the gate's next run.
+pub fn record(report: &super::AgentTaskGateReport, demand_key: Option<&str>) {
     if report
         .verdict
         .as_ref()
@@ -138,6 +145,9 @@ pub fn record(report: &super::AgentTaskGateReport) {
     }
     let result = (|| -> homeboy_core::Result<()> {
         let store = homeboy_core::observation::ObservationStore::open_initialized_at(path)?;
+        if let (Some(key), Some(resources)) = (demand_key, &environment.resources) {
+            super::gate_weight::record_demand(&store, key, resources)?;
+        }
         if let Some(target) = &environment.cargo_target {
             record_seed_span(&store, &run_id, target)?;
         }
@@ -243,7 +253,7 @@ mod tests {
             super::super::AgentTaskGateRevealPolicy::FullEvidence,
             environment,
         );
-        record(&report);
+        record(&report, None);
         let spans = store.phase_spans(&run.id).unwrap();
         let span = spans.span("cargo_target.seed").unwrap();
         assert_eq!(span.duration_ms, Some(2.0));
@@ -265,6 +275,7 @@ mod tests {
                     cpu_user_ms: cpu,
                     cpu_system_ms: cpu,
                     peak_rss_bytes: 4096,
+                    wall_ms: 0,
                 })
             };
             let result = delta(sample(start), sample(end)).unwrap();

@@ -29,6 +29,14 @@ identifies the attempt. `handoff.state: accepted` means work was admitted,
 not that the change passed. Add global `--wait` if the caller needs to wait for
 a terminal result instead of the handoff.
 
+A live submission writes a compact `{"task_id":"<cook-id>"}` line to stdout
+before admission, followed by the usual handoff or terminal output; it names
+the submission, not a successful admission. For automation that needs only the
+durable ID, pass `agent-task cook --detach`: it writes a single
+`{"task_id":"<cook-id>"}` receipt (also to `--output`) once the controller takes
+ownership, without waiting for placement, runner capacity, or an executable
+attempt. `--detach` cannot be combined with `--wait` or `--preview`.
+
 ## 2. Follow the Cook and inspect the attempt
 
 ```sh
@@ -141,11 +149,12 @@ homeboy agent-task fanout cook-batch --repo homeboy \
   --verify 'cargo fmt --all -- --check' --max-concurrency 2 --join all --run-plan \
   https://github.com/Extra-Chill/homeboy/issues/123 \
   https://github.com/Extra-Chill/homeboy/issues/124
-homeboy runs show "$instance" --format json
+homeboy agent-task status --batch "$instance"
 ```
 
-Save `instance` and `status_command` from admission. In `runs show`, read
-`payload.children[]` for each Cook's `state` and `pr_url` when published.
+Save `instance` and `batch_status_command` from admission. `status --batch`
+prints one row per child: Cook ID, state, PR URL, gate counts, and elapsed time.
+`runs show "$instance"` keeps the full per-child record.
 Follow a stopped child by its `child_id` using the same diagnose/recover loop.
 A successful batch join is not proof the pull requests have merged.
 

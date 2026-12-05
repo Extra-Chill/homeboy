@@ -4216,7 +4216,8 @@ fn project_summary_fields(
     if step_wait.is_some() {
         resource.phase = Some(ADMISSION_PHASE.to_string());
     }
-    resource.blocker = if resource.state == ControlPlaneState::Succeeded {
+    // A recovery step queued in daemon admission blocks a settled Cook too.
+    resource.blocker = if resource.state == ControlPlaneState::Succeeded && step_wait.is_none() {
         None
     } else {
         blocker(record, delivery.as_ref(), step_wait)
@@ -9258,7 +9259,7 @@ mod tests {
                 };
                 let mut worker = spawn_stubborn();
                 let mut step = spawn_stubborn();
-                std::thread::sleep(Duration::from_millis(100));
+                std::thread::sleep(std::time::Duration::from_millis(100));
                 let identity = |pid| {
                     homeboy_core::process::process_start_identity(pid)
                         .unwrap()
@@ -9329,18 +9330,20 @@ mod tests {
                 assert_eq!(cancelled.outcome, ControlPlaneActionOutcome::Succeeded);
                 assert_eq!(cancelled.result.data["terminal"], true, "{target_attempt}");
                 assert_eq!(cancelled.result.data["disposition"], "cancelled");
-                let worker_status = worker.try_wait().expect("reap worker");
-                assert!(
-                    worker_status.is_some(),
-                    "continuation worker survived cancel"
-                );
+                // Termination reaps direct children itself, so ECHILD means exited.
+                let exited = |child: &mut std::process::Child| match child.try_wait() {
+                    Ok(status) => status.is_some(),
+                    Err(error) if error.raw_os_error() == Some(libc::ECHILD) => true,
+                    Err(error) => panic!("reap child: {error}"),
+                };
+                assert!(exited(&mut worker), "continuation worker survived cancel");
                 let record = store.read_record(&attempt_id).unwrap();
                 assert!(!record.cook_continuation_work().unwrap().live_claim());
                 if target_attempt {
                     assert_eq!(record.state(), RunExecutionState::Cancelled);
                 } else {
                     assert!(
-                        step.try_wait().expect("reap step").is_some(),
+                        exited(&mut step),
                         "execution-step process survived Cook cancel"
                     );
                 }

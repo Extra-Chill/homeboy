@@ -20,7 +20,6 @@ use homeboy::core::resource_lifecycle_index::ResourceLifecycleIndex;
 use homeboy::runner::readonly_probe::ReadOnlyProbeDegradation;
 use homeboy::runner::runners::RunnerArtifactRef;
 
-use super::bench::BenchCompareOutput;
 use super::bundle::{RunsExportArgs, RunsExportOutput, RunsImportArgs, RunsImportOutput};
 use super::common::RunSummary;
 use super::compare::{RunsCompareArgs, RunsCompareOutput};
@@ -189,34 +188,34 @@ pub(super) enum RunsCommand {
 
 #[derive(Args, Clone, Default)]
 pub struct RunsListArgs {
-    /// Active Cook triage, including liveness buckets.
-    #[arg(long, requires = "kind", conflicts_with_all = ["repo", "task_url", "run_placement", "parent_id", "workspace", "since", "status", "runner", "component_id", "rig", "scenario_id", "running", "until", "id", "command_contains", "correlation", "include_mirrors", "include_active_runner_jobs"])]
+    /// Active Cook triage, including liveness buckets. Requires Cook discovery.
+    #[arg(long, conflicts_with_all = ["repo", "task_url", "run_placement", "parent_id", "workspace", "since", "status", "runner", "component_id", "rig", "scenario_id", "running", "until", "id", "command_contains", "correlation", "include_mirrors", "include_active_runner_jobs"])]
     pub active: bool,
     /// Cook discovery: restrict to this repository identity.
-    #[arg(long, requires = "kind")]
+    #[arg(long)]
     pub repo: Option<String>,
     /// Cook discovery: restrict to this task URL.
-    #[arg(long, requires = "kind")]
+    #[arg(long)]
     pub task_url: Option<String>,
     /// Cook discovery: filter by recorded execution placement, not the global routing policy.
-    #[arg(long, requires = "kind", value_parser = ["local", "remote", "runner"])]
+    #[arg(long, value_parser = ["local", "remote", "runner"])]
     pub run_placement: Option<String>,
     /// Cook discovery: restrict to records owned by this parent run or group.
-    #[arg(long, requires = "kind")]
+    #[arg(long)]
     pub parent_id: Option<String>,
     /// Cook discovery: restrict to the recorded worktree branch.
-    #[arg(long, requires = "kind")]
+    #[arg(long)]
     pub branch: Option<String>,
     /// Cook discovery: opaque continuation from the preceding page. Reuse every filter from the prior page.
-    #[arg(long, requires = "kind", conflicts_with = "full")]
+    #[arg(long, conflicts_with = "full")]
     pub cursor: Option<String>,
     /// Cook discovery: return every matching record instead of a bounded page.
-    #[arg(long, requires = "kind", conflicts_with = "limit")]
+    #[arg(long, conflicts_with = "limit")]
     pub full: bool,
     /// Query runs from a connected execution runner daemon
     #[arg(long)]
     pub runner: Option<String>,
-    /// Run kind: bench, rig, trace, etc.
+    /// Run kind: bench, rig, trace, agent-task (alias: cook), etc. Cook discovery flags imply agent-task.
     #[arg(long)]
     pub kind: Option<String>,
     /// Component ID
@@ -285,6 +284,7 @@ pub enum RunsOutput {
     Env(RunsEnvOutput),
     Artifacts(RunsArtifactsOutput),
     ArtifactAttach(RunsArtifactAttachOutput),
+    ArtifactRegister(RunsArtifactRegisterOutput),
     ArtifactGet(RunsArtifactGetOutput),
     ArtifactPreview(RunsArtifactPreviewOutput),
     ArtifactCapture(RunsArtifactCaptureOutput),
@@ -292,7 +292,6 @@ pub enum RunsOutput {
     ArtifactCleanupPersisted(RunsArtifactCleanupPersistedOutput),
     ArtifactPostprocess(artifact_postprocess::ArtifactPostprocessCommandOutput),
     Findings(RunsFindingsOutput),
-    BenchCompare(BenchCompareOutput),
     WorkloadCompare(crate::commands::workload::WorkloadCompareOutput),
     Hotspots(RunsHotspotsOutput),
     Profile(super::profile::RunsProfileOutput),
@@ -305,6 +304,7 @@ pub enum RunsOutput {
     ImportFromGhActions(GhActionsImportOutput),
     Refs(RunsRefsOutput),
     Resources(RunsResourcesOutput),
+    ReleaseLock(crate::commands::CommandReport<homeboy::rig::ReleaseLeaseOutcome>),
     Report(ReportOutput),
     /// Domain-owned Cook or workflow payload, preserving the reader schema.
     #[serde(untagged)]
@@ -730,6 +730,8 @@ pub struct RunsArtifactArgs {
 pub(super) enum RunsArtifactCommand {
     /// Attach an existing runner-side output file to a persisted run
     Attach(RunsArtifactAttachArgs),
+    /// Register local command-step evidence with the enclosing rig run.
+    Register(RunsArtifactRegisterArgs),
     /// Copy a recorded file artifact to a local path
     Get(RunsArtifactGetArgs),
     /// Print a bounded excerpt of a recorded text artifact without downloading a file
@@ -748,6 +750,26 @@ pub(super) enum RunsArtifactCommand {
     CleanupPersisted(RunsArtifactCleanupPersistedArgs),
     /// Run a generic artifact postprocess plan over persisted artifact roots
     Postprocess(artifact_postprocess::ArtifactPostprocessArgs),
+}
+
+#[derive(Args, Clone)]
+pub struct RunsArtifactRegisterArgs {
+    /// Stable artifact kind used by run artifact readers.
+    #[arg(long)]
+    pub kind: String,
+    /// Existing local file or directory to retain.
+    #[arg(long)]
+    pub path: std::path::PathBuf,
+    /// Versioned format identifier for the retained artifact.
+    #[arg(long)]
+    pub schema: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct RunsArtifactRegisterOutput {
+    pub command: &'static str,
+    #[serde(flatten)]
+    pub registration: homeboy::rig::LocalArtifactRegistration,
 }
 
 #[derive(Args, Clone)]

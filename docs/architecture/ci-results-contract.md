@@ -255,7 +255,7 @@ that command surface lands, CI workflows should not add a production upload step
 for this artifact. The intended workflow shape is:
 
 ```sh
-homeboy bench studio --rig studio-dev --scenario admin-first-load
+homeboy workload run --kind bench studio --rig studio-dev --workload admin-first-load
 # Wave 4A dependency: homeboy runs export --since 1h --output "$RUNNER_TEMP/homeboy-observations"
 ```
 
@@ -297,5 +297,3 @@ PR review agents should:
 - [review](../commands/review.md)
 - [lint](../commands/lint.md)
 - [test](../commands/test.md)
-- Issue [#1825](https://github.com/Extra-Chill/homeboy/issues/1825)
-- Issue [#2022](https://github.com/Extra-Chill/homeboy/issues/2022)

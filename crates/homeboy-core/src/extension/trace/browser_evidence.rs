@@ -19,7 +19,12 @@ pub fn trace_browser_evidence_adapters() -> Vec<TraceBrowserEvidenceAdapterConfi
     load_all_extensions()
         .unwrap_or_default()
         .into_iter()
-        .flat_map(|extension| extension.trace_browser_evidence().to_vec())
+        .flat_map(|extension| {
+            extension
+                .trace_browser_evidence()
+                .cloned()
+                .collect::<Vec<_>>()
+        })
         .collect()
 }
 

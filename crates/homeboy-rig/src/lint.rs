@@ -1,4 +1,4 @@
-//! Generic rig package lint checks used by `homeboy rig check` and `homeboy rig lint`.
+//! Generic rig package lint checks used by `homeboy rig check` and `homeboy rig check --static`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
@@ -125,7 +125,6 @@ pub(crate) fn run_package_lint_at_with_ignores(
 }
 
 const KNOWN_RIG_TOP_LEVEL_FIELDS: &[&str] = &[
-    "app_launcher",
     "bench",
     "bench_profiles",
     "bench_setting_presets",

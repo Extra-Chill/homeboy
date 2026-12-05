@@ -159,7 +159,7 @@ pub(super) fn dead_owned_run(id: &str) -> RunRecord {
         started_at: "2026-05-02T16:46:46Z".to_string(),
         finished_at: None,
         status: "running".to_string(),
-        command: Some("homeboy bench".to_string()),
+        command: Some("homeboy workload run --kind bench".to_string()),
         cwd: Some("/tmp/homeboy-fixture".to_string()),
         homeboy_version: Some("test-version".to_string()),
         git_sha: Some("abc123".to_string()),

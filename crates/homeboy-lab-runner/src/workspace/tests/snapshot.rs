@@ -2578,14 +2578,10 @@ fn snapshot_git_subdirectory_gate_candidate_verifies_at_repository_root() {
             .message
             .contains("differs from the controller candidate"));
 
-        let root = request
-            .materialization_root(&component)
-            .expect("materialization root");
-        assert_eq!(
-            root,
-            fs::canonicalize(source.path()).expect("canonical source")
-        );
-        let synced = sync(&root);
+        let checkout = request
+            .pinned_candidate_checkout(&component)
+            .expect("pinned candidate checkout");
+        let synced = sync(checkout.root());
         let remote = Path::new(&synced.remote_path);
         request
             .verify_materialized_candidate(remote)

@@ -20,6 +20,7 @@
 # check env:
 #   PROVISIONING_INPUTS — newline-separated name=value lines (action inputs)
 #   COMPONENT_DIR       — component directory holding homeboy.json
+#   EXTENSION_SETUP     — true when this invocation needs extension runtime setup
 # check outputs: key, reuse, plus the recorded values below on reuse.
 #
 # record env:
@@ -27,6 +28,7 @@
 #   BINARY_SOURCE, HOMEBOY_VERSION_OUTPUT, TOOLING_IDENTITY,
 #   PORTABLE_PHP_OUTPUT, PORTABLE_NODE_OUTPUT — outputs to republish
 #   INSTALLED_EXTENSION — extension id installed by this invocation, if any
+#   EXTENSION_SETUP     — true when this invocation ran extension runtime setup
 
 set -euo pipefail
 
@@ -108,6 +110,13 @@ live_state_matches() {
     return 1
   fi
 
+  # An operations-only invocation skips extension runtime setup, so its
+  # provisioning cannot serve a later invocation that needs that setup.
+  if [ "${EXTENSION_SETUP:-true}" = "true" ] && [ "$(marker_field extension-setup "${marker}")" != "true" ]; then
+    echo "extension runtime setup was skipped by the earlier invocation"
+    return 1
+  fi
+
   if [ -n "$(marker_field portable-php "${marker}")" ] && ! command -v php >/dev/null 2>&1; then
     echo "php is no longer on PATH"
     return 1
@@ -170,6 +179,7 @@ record() {
     printf 'tooling-identity=%s\n' "${TOOLING_IDENTITY:-}"
     printf 'portable-php=%s\n' "${PORTABLE_PHP_OUTPUT:-}"
     printf 'portable-node=%s\n' "${PORTABLE_NODE_OUTPUT:-}"
+    printf 'extension-setup=%s\n' "${EXTENSION_SETUP:-true}"
   } > "${tmp}"
   mv "${tmp}" "${marker_dir}/${PROVISIONING_KEY}"
   echo "Recorded provisioning for reuse by later invocations in this job."

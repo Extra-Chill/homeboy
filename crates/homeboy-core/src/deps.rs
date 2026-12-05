@@ -175,6 +175,17 @@ pub struct DependencyHydrationOutcome {
     pub missing_outputs: Vec<String>,
 }
 
+impl DependencyHydrationOutcome {
+    /// Whether Homeboy's supervision stopped the install, rather than the
+    /// install exiting on its own. Only watchdog stops are worth retrying.
+    pub fn stopped_by_watchdog(&self) -> bool {
+        matches!(
+            self.termination,
+            DependencyHydrationTermination::NoProgress | DependencyHydrationTermination::TimedOut
+        )
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum HydrationCacheStatus {
@@ -362,11 +373,19 @@ fn resolve_dependency_hydration_component_until(
     let component_id = component_id.map(str::to_string);
     Ok(
         match run_with_hydration_deadline(policy, deadline, move |_| {
+            // The checkout's own homeboy.json is what its gates run against.
+            // An admitted ID it does not declare (a registry name for a
+            // repository that later added a root component) must not leave
+            // the checkout without dependencies (#20167).
             Ok(component::resolve_effective(
                 component_id.as_deref(),
                 Some(&component_path_arg),
                 None,
             )
+            .or_else(|error| match component_id {
+                Some(_) => component::resolve_effective(None, Some(&component_path_arg), None),
+                None => Err(error),
+            })
             .ok())
         })? {
             Some(Some(component)) => DependencyHydrationComponent::Resolved(component),
@@ -2166,6 +2185,34 @@ mod tests {
             }"#,
         )
         .expect("composer adapter");
+    }
+
+    /// A checkout whose homeboy.json declares a different ID than the admitted
+    /// one still resolves its own component for hydration (#20167).
+    #[test]
+    fn hydration_resolves_the_path_owned_component_when_the_admitted_id_differs() {
+        crate::test_support::with_isolated_home(|_| {
+            let checkout = tempfile::tempdir().expect("checkout");
+            std::fs::write(
+                checkout.path().join("homeboy.json"),
+                r#"{"id":"repo-monorepo"}"#,
+            )
+            .expect("homeboy.json");
+            let resolved = resolve_dependency_hydration_component(
+                checkout.path(),
+                "fixture",
+                ".",
+                &DependencyHydrationPolicy::default(),
+                Some("repo"),
+            )
+            .expect("resolution");
+            match resolved {
+                DependencyHydrationComponent::Resolved(component) => {
+                    assert_eq!(component.id, "repo-monorepo")
+                }
+                _ => panic!("the checkout's own component must resolve"),
+            }
+        });
     }
 
     /// The extension provider receives its effective settings and the

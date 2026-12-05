@@ -4,11 +4,15 @@ name: Action release
 # Extra-Chill/homeboy-action, where callers resolve `Extra-Chill/homeboy-action@v2`.
 #
 #   1. action-ci.yml self-tests the candidate.
-#   2. `homeboy release` tags `homeboy-action-vX.Y.Z` here (never GitHub latest).
-#   3. scripts/publish-action-mirror.sh appends one commit whose tree is
+#   2. scripts/release/contract-bump.py releases breaking Homeboy CLI commits
+#      the action absorbs as minor: the action's major tracks its own
+#      consumer contract (action.yml and workflow_call interfaces), so only a
+#      contract break still needs an explicit `bump=major`.
+#   3. `homeboy release` tags `homeboy-action-vX.Y.Z` here (never GitHub latest).
+#   4. scripts/publish-action-mirror.sh appends one commit whose tree is
 #      action/ to homeboy-action main and tags it `vX.Y.Z`. Nothing is
 #      force-pushed, so every existing tag and pinned SHA stays valid.
-#   4. The `vX.Y.Z` tag push runs homeboy-action's consumer contract; the
+#   5. The `vX.Y.Z` tag push runs homeboy-action's consumer contract; the
 #      floating major tag (`v2`) moves only after it passes.
 
 on:
@@ -63,12 +67,17 @@ jobs:
           client-id: ${{ secrets.HOMEBOY_APP_ID }}
           private-key: ${{ secrets.HOMEBOY_APP_PRIVATE_KEY }}
 
+      - name: Bump from the action's consumer contract
+        id: contract
+        if: ${{ !inputs.bump }}
+        run: python3 action/scripts/release/contract-bump.py >> "${GITHUB_OUTPUT}"
+
       - uses: Extra-Chill/homeboy-action@v2
         id: release
         with:
           component: action
           commands: release
-          args: ${{ inputs.bump && format('--bump {0} --force-lower-bump', inputs.bump) || '' }}
+          args: ${{ (inputs.bump || steps.contract.outputs.bump) && format('--bump {0} --force-lower-bump', inputs.bump || steps.contract.outputs.bump) || '' }}
           app-token: ${{ steps.app-token.outputs.token || '' }}
 
   publish:
