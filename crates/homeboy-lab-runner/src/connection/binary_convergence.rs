@@ -5,8 +5,9 @@
 //! the upgrade is still the old controller (#16845).
 //!
 //! Convergence is one decision over two observations: the target controller
-//! build and the configured remote binary's identity. Active jobs are
-//! re-adopted by the restarted daemon, so they never defer convergence.
+//! build and the configured remote binary's identity. Active jobs the
+//! restarted daemon would not re-adopt defer convergence: the install reports
+//! `deferred` with the restart command instead of interrupting them (#20228).
 //! Installation reuses the verified release path of `refresh-homeboy` pinned to the target's exact version tag, so it never
 //! resolves "latest" and never builds from source. That refresh owns its own
 //! runtime-promotion lease and replaces the daemon through its existing
@@ -121,6 +122,16 @@ pub(crate) fn converge_runner_binary_with(
             path_binaries,
             readopted_jobs,
         },
+        ControllerReleaseInstall::Deferred {
+            reason,
+            restart_command,
+        } => report(
+            RunnerBinaryConvergenceStatus::Deferred,
+            from,
+            Some(format!(
+                "daemon restart pending: {reason}; run `{restart_command}` once it is idle"
+            )),
+        ),
         ControllerReleaseInstall::Failed(detail) => {
             report(RunnerBinaryConvergenceStatus::Failed, from, Some(detail))
         }

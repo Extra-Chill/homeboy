@@ -56,15 +56,21 @@ controller's build:
 | Runner identity unreadable | `skipped_unverifiable` |
 | Runner already at the controller's version | `already_current` |
 | Runner newer than the controller | `skipped_remote_newer` (never downgraded) |
-| Runner older, busy or idle, refresh succeeded | `converged` |
+| Runner older, idle or every active job re-adoptable, refresh succeeded | `converged` |
+| Runner older, an active job a restart would lose | `deferred` with `detail` naming the jobs and the restart command; nothing is promoted |
 | Runner older, install failed (network, checksum, target) | `failed` with `detail`; connect proceeds with the existing binary |
 
 Installing reuses `refresh-homeboy`'s verified release path pinned to the
 controller's exact tag `v<version>` (never `latest`, never a source build) into
 `_homeboy_binaries/homeboy-<sha256>/homeboy`, selects it, and replaces the daemon
 with `refresh-homeboy`'s mechanism: an in-place restart, or the
-service unit repoint and restart. Active jobs are re-adopted by the restarted
-daemon rather than deferring convergence. That refresh holds its own runtime promotion
+service unit repoint and restart. The restart happens only when every active
+job is re-adopted by the restarted daemon (a service daemon the controller is
+not connected to must be idle); otherwise convergence defers rather than
+stopping a busy daemon. A stopping daemon never signals the step, exec, or
+provider process trees it supervises, and the repoint records its initiator
+(controller host, id, version, operation id) in the runner daemon's state
+directory as `replacement-initiator.json`. That refresh holds its own runtime promotion
 lease and finishes before connect takes its lease; its reconnect attaches
 through the non-converging connect, so convergence never recurses.
 

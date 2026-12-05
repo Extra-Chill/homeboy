@@ -1258,6 +1258,11 @@ impl JobStore {
         self
     }
 
+    /// The daemon lease this store acts for, when it acts for one.
+    pub(crate) fn daemon_lease_id(&self) -> Option<&str> {
+        self.daemon_lease_id.as_deref()
+    }
+
     /// Act for one daemon scope: jobs this store creates are stamped with it,
     /// and its scoped sweeps see only jobs stamped with it.
     pub fn with_daemon_scope(mut self, daemon_scope: DaemonScope) -> Self {

@@ -552,6 +552,15 @@ pub fn upgrade_runner_with_executor(
             entry.path_drift = Some(BINARY_NOT_CONVERGED.to_string());
             return entry;
         }
+        RunnerBinaryConvergenceStatus::Deferred => {
+            let mut entry = not_converged(
+                1,
+                format!("runner binary convergence to {target_identity} is pending: {reason}"),
+                runner_binary_refresh_recovery_commands(&runner.id, target),
+            );
+            entry.path_drift = Some(BINARY_NOT_CONVERGED.to_string());
+            return entry;
+        }
         RunnerBinaryConvergenceStatus::SkippedUnverifiable => {
             let mut entry = not_converged(
                 1,
