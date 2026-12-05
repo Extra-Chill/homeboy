@@ -2110,6 +2110,57 @@ fn create_prunes_only_a_proven_prunable_registration_before_restoring() {
     });
 }
 
+/// A component rename leaves the rework branch checked out at the old-id path
+/// (#20224). The next create reclaims that claimant only when it is a pushed,
+/// succeeded finalization; an unfinalized claimant keeps refusing.
+#[test]
+fn create_reclaims_only_a_pushed_finalized_branch_claimant_at_another_path() {
+    for (finalized, reclaimed) in [(true, true), (false, false)] {
+        crate::test_support::with_isolated_home(|home| {
+            let (source, options) = registered_create_fixture(home.path(), "claimant-fixture");
+            let remote = home.path().join("claimant-remote.git");
+            run_git(
+                home.path(),
+                &["init", "-q", "--bare", &remote.to_string_lossy()],
+            );
+            run_git(
+                &source,
+                &["remote", "add", "origin", &remote.to_string_lossy()],
+            );
+            let old = create(options.clone()).expect("create old-id task worktree");
+            let old_path = PathBuf::from(&old.record.worktree_path);
+            run_git(
+                &old_path,
+                &["push", "-q", "origin", "HEAD:refs/heads/fix/restore"],
+            );
+            run_git(&source, &["fetch", "-q", "origin"]);
+            if finalized {
+                let mut record = old.record.clone();
+                record.terminal_disposition = Some("succeeded".to_string());
+                write_record(&metadata_dir().unwrap(), &record).unwrap();
+            }
+            // The component is re-registered under a new id for the same checkout.
+            write_component_registration(home.path(), "claimant-renamed", &source);
+            let renamed = source.with_file_name("claimant-renamed@fix-restore");
+
+            let result = create(WorktreeCreateOptions {
+                component_id: "claimant-renamed".to_string(),
+                ..options
+            });
+
+            assert_eq!(result.is_ok(), reclaimed, "{result:?}");
+            assert_eq!(old_path.exists(), !reclaimed);
+            if let Ok(output) = result {
+                assert_eq!(
+                    output.reclaimed_claimants[0].task_worktree_id,
+                    old.record.id
+                );
+                assert!(renamed.exists());
+            }
+        });
+    }
+}
+
 #[test]
 fn create_exact_stale_relative_cleanup_preserves_foreign_registration() {
     crate::test_support::with_isolated_home(|home| {

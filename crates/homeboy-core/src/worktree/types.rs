@@ -393,6 +393,10 @@ pub struct WorktreeOrphanDisposition {
 #[derive(Debug, Clone, Serialize)]
 pub struct WorktreeCreateOutput {
     pub record: TaskWorktreeRecord,
+    /// Finalized task worktrees removed because they held the declared branch
+    /// at another path.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub reclaimed_claimants: Vec<WorktreeCreateEvidence>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reconciliation: Option<WorktreeCreateReconciliation>,
     #[serde(skip_serializing_if = "Option::is_none")]
