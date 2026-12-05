@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.531.10] - 2026-12-05
+
+### Fixed
+- ship lands operator-published PRs against the Cook's gated candidate
+
 ## [0.531.9] - 2026-12-05
 
 ### Fixed
