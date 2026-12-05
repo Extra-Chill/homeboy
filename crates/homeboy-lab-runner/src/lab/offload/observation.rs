@@ -9,6 +9,7 @@ pub(crate) struct OffloadObservation {
     started: std::time::Instant,
     run_id: Option<String>,
     attempted: Option<serde_json::Value>,
+    selection_reason: Option<String>,
     fallback_reason: Option<String>,
 }
 
@@ -25,6 +26,7 @@ impl OffloadObservation {
             timer: PhaseTimer::new(),
             run_id,
             attempted: None,
+            selection_reason: None,
             fallback_reason: None,
         }
     }
@@ -39,6 +41,10 @@ impl OffloadObservation {
         }));
     }
 
+    pub(crate) fn set_selection_reason(&mut self, reason: String) {
+        self.selection_reason = Some(reason);
+    }
+
     pub(crate) fn set_fallback_reason(&mut self, reason: &str) {
         self.fallback_reason = Some(reason.to_string());
     }
@@ -51,6 +57,9 @@ pub(crate) fn attach_offload_selection(
     if let Some(map) = metadata.as_object_mut() {
         if let Some(attempted) = &observation.attempted {
             map.insert("attempted_selection".to_string(), attempted.clone());
+        }
+        if let Some(reason) = &observation.selection_reason {
+            map.insert("selection_reason".to_string(), serde_json::json!(reason));
         }
         if let Some(reason) = &observation.fallback_reason {
             map.insert("fallback_reason".to_string(), serde_json::json!(reason));

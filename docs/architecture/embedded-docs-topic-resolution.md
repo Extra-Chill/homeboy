@@ -19,7 +19,6 @@ Embedded documentation keys are derived from markdown file paths:
 Examples:
 
 - `docs/index.md` → key `index`
-- `docs/changelog.md` → key `changelog`
 - `docs/commands/self.md` → key `commands/self`
 
 ## `homeboy self docs <topic...>` normalization
@@ -36,8 +35,6 @@ If normalization yields no segments (for example: topic args are only whitespace
 
 If the resolved key does not exist in embedded core docs or extension docs, `homeboy self docs` returns an error (`config_missing_key("docs.<topic>")`).
 
-Note: the internal resolver now returns an error directly instead of returning an empty `ResolvedDoc`.
-
 Segment normalization is performed by `homeboy::token::normalize_doc_segment`.
 
 ## Available topics list format
@@ -53,4 +50,4 @@ Topics are sorted lexicographically.
 ## Related
 
 - [Self command](../commands/self.md)
-- [Changelog command](../commands/changelog.md)
+- [Release command](../commands/release.md)

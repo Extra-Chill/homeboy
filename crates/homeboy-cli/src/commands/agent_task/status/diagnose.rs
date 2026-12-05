@@ -166,6 +166,21 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
             .unwrap_or(ranked_reasons.len());
         ranked_reasons.insert(index, inherited);
     }
+    // A `succeeded` execution whose declared gates never ran (or whose
+    // requested publication never happened) is not a Cook success; that gap
+    // is the root cause (#20062).
+    if let Some(unsettled) = cook_state.unsettled_success {
+        ranked_reasons.insert(
+            0,
+            CollectedDiagnostic {
+                task_id: record.run_id.clone(),
+                class: unsettled.class().into(),
+                message: unsettled.describe(),
+                source: "cook_run_state".into(),
+                data: serde_json::to_value(unsettled).unwrap_or(Value::Null),
+            },
+        );
+    }
     let recovery_attempt = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()
         .ok()
         .and_then(|store| agent_task_service::recovery_step_projection(&store, &record));
@@ -504,6 +519,13 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
             ));
             value["blocker"] = step["failure"].clone();
             value["failure"] = step["failure"].clone();
+        } else if let Some(message) = step["blocker"]["message"].as_str() {
+            // Queued in daemon admission: the step has not started (#20178).
+            value["summary"] = json!(format!(
+                "Recovery step {} {message}",
+                step["step"].as_str().unwrap_or("recovery"),
+            ));
+            value["blocker"] = step["blocker"].clone();
         } else if step["state"] == "in_flight" {
             // The live step is newer than the source attempt's verdict.
             value["summary"] = json!(format!(

@@ -20,11 +20,11 @@ Install with:
 homeboy rig install https://github.com/example-org/homeboy-rigs.git//packages/studio --id studio
 homeboy rig install ./packages/studio
 homeboy rig install ./packages --all
-homeboy rig lint ./packages --all
+homeboy rig check ./packages --static --all
 ```
 
-For git sources, `repo.git//subpath` clones the repository root but discovers specs from the selected subpath. Installed source metadata records the package root, discovery path, linked/cloned ownership, and git revision so `rig update` and `rig sources` can refresh or remove the right files later.
-`rig lint --all` is a safe package validation command: it checks JSON, template
+For git sources, `repo.git//subpath` clones the repository root but discovers specs from the selected subpath. Installed source metadata records the package root, discovery path, linked/cloned ownership, and git revision so `rig install update` and `rig install remove` can refresh or remove the right files later.
+`rig check --static --all` is a safe package validation command: it checks JSON, template
 materialization, and materialized rig-spec contracts without installing rigs or
 touching component checkouts.
 
@@ -49,7 +49,6 @@ touching component checkouts.
 | `workloads` | object | No | Rig-owned out-of-tree workloads for any extension-declared workload kind, keyed by kind slug and then by extension ID. See [`workloads`](#workloads). |
 | `bench_profiles` | object | No | Named benchmark scenario profiles keyed by profile name. |
 | `bench_setting_presets` | object | No | Named bundles of benchmark setting overrides. |
-| `app_launcher` | object | No | Optional desktop launcher wrapper config. |
 
 ## Disposable Rigs
 
@@ -132,7 +131,7 @@ of them as `HOMEBOY_WORKLOAD_EXTRA_PATHS`. See
 
 ## Templates And Variants
 
-Rig package specs may declare `extends` to derive a concrete installed rig from one or more JSON templates in the same package source root. Homeboy resolves each parent relative to the declaring file, materializes the merged JSON during `homeboy rig install` / `rig sources update`, and writes the installed rig without the `extends` field. Runtime commands continue to load ordinary rig JSON. Package tools can consume the same canonical result with `homeboy rig materialize <rig.json>`; see [`rig materialize`](rig.md#materialize) for its machine-readable contract and source-root behavior.
+Rig package specs may declare `extends` to derive a concrete installed rig from one or more JSON templates in the same package source root. Homeboy resolves each parent relative to the declaring file, materializes the merged JSON during `homeboy rig install` / `rig install update`, and writes the installed rig without the `extends` field. Runtime commands continue to load ordinary rig JSON. Package tools can consume the same canonical result with `homeboy rig show <rig.json> --resolved`; see [`rig show`](rig.md#show) for its machine-readable contract and source-root behavior.
 
 Merge rules are intentionally generic:
 
@@ -387,7 +386,7 @@ Both fields are optional. A spec that omits them produces exactly the lifecycle
 records it produced before retention was declarable.
 
 `delete_after_ttl` requires a `ttl`. A policy declared without one is reported by
-`homeboy rig lint` and recorded as `manual`, so a misdeclaration never silently
+`homeboy rig check --static` and recorded as `manual`, so a misdeclaration never silently
 deletes anything or drops the run's lifecycle index.
 
 #### The `lifecycle_snapshots` class
@@ -794,129 +793,9 @@ Runs via the shell. `expect_exit` defaults to `0`.
 
 Passes when `left` is newer than `right`. Each side chooses one time source: `file_mtime` or `process_start`. If the left side is `process_start` and no matching process exists, the check passes because there is no stale process to flag. Other missing sources are errors.
 
-## Bench Fields
+## Benchmark Workload Files
 
-Rig specs can pin benchmark dispatch for `homeboy bench --rig <id>`.
-
-| Field | Type | Description |
-|---|---|---|
-| `bench.default_component` | string | Component to benchmark when no component is passed. |
-| `bench.components` | array | Components to benchmark as a rig-pinned matrix. |
-| `bench.default_baseline_rig` | string | Implicit baseline rig for branch-vs-main comparisons. |
-| `bench.warmup_iterations` | integer | Warmup iterations forwarded to bench runners. |
-| `bench.check_groups` | array | Common check-pipeline groups required before scenario-scoped bench runs. |
-| `bench.scenario_check_groups` | object | Additional check-pipeline groups keyed by bench scenario ID. |
-| `bench_workloads` | object | Out-of-tree workloads keyed by extension ID. |
-| `trace_workloads` | object | Out-of-tree trace workloads keyed by extension ID. |
-| `bench_profiles` | object | Named scenario lists used by `homeboy bench --profile <name>`. |
-| `bench_setting_presets` | object | Named string setting maps used by `homeboy bench --preset <name>`. |
-| `bench.accepted_settings` | array | Setting keys owned by the rig, in addition to keys declared by the benchmark extension. |
-
-When `homeboy bench --scenario <id>` selects scenarios and every selected scenario has a `bench.scenario_check_groups` entry, Homeboy runs `bench.check_groups` plus those scenario-specific groups instead of the full `rig check`. Runs without selected scenarios, or with an unmapped selected scenario, preserve the full rig check.
-
-`bench_workloads` and `trace_workloads` entries must use object form with a `path` field. Optional `check_groups` scope workload preflights; when every workload for the selected extension declares `check_groups`, workload commands run only those grouped check-pipeline steps. Workloads that omit `check_groups` run the full rig check. Trace workload objects can also declare `trace_phase_presets` and `trace_default_phase_preset`.
-
-Workload paths support `~`, `${env.NAME}`, `${components.<id>.path}`, and `${package.root}` for package-installed rigs.
-
-```jsonc
-{
-  "bench": {
-    "components": ["studio", "playground"],
-    "default_baseline_rig": "studio-main",
-    "warmup_iterations": 2,
-    "check_groups": ["common"],
-    "scenario_check_groups": {
-      "admin-first-load": ["admin-assets"],
-      "rest-product-batch-import": ["rest-api"]
-    }
-  },
-  "bench_workloads": {
-    "wordpress": [
-      { "path": "${package.root}/bench/workloads/studio-cold-start" }
-    ],
-    "nodejs": [
-      {
-        "path": "${package.root}/bench/workloads/studio-app.bench.mjs",
-        "check_groups": ["desktop-app"]
-      }
-    ]
-  },
-  "trace_workloads": {
-    "nodejs": [
-      {
-        "path": "${package.root}/bench/studio-app-create-site.trace.mjs",
-        "check_groups": ["desktop-app", "nodejs-trace"],
-        "trace_default_phase_preset": "create-site",
-        "trace_phase_presets": {
-          "create-site": [
-            "submit:ui.create_site.submit_clicked",
-            "ready:playground.run_cli.ready"
-          ]
-        }
-      }
-    ]
-  },
-  "bench_profiles": {
-    "cold-start": ["admin-first-load", "site-editor-first-load"]
-  }
-}
-```
-
-### Bench setting presets
-
-```json
-{
-  "bench": {
-    "default_component": "fixture",
-    "accepted_settings": ["bench_env"]
-  },
-  "bench_setting_presets": {
-    "smoke-lane": {
-      "bench_env.FIXTURE_ROOT": "${components.fixture.path}/fixtures",
-      "bench_env.LANE_FILTER": "smoke"
-    }
-  }
-}
-```
-
-Select the bundle with `homeboy bench --rig <id> --preset smoke-lane`. A preset
-supplies settings, not scenario IDs; combine it with `--profile` when needed.
-Values use the standard rig substitutions, including `${components.<id>.path}`,
-`${env.NAME}`, and `${package.root}`. Explicit `--setting` and `--setting-json`
-flags override the preset.
-
-For offline `rig lint`, declare preset keys (or their dotted-key roots) in
-`bench.accepted_settings` unless the keys already appear in the rig's benchmark
-component settings. Lint also reports presets whose values all match the
-rig-declared component defaults.
-
-## `app_launcher`
-
-`app_launcher` config powers `homeboy rig app install|update|uninstall`.
-
-| Field | Type | Description |
-|---|---|---|
-| `platform` | enum | `macos` or `linux`. |
-| `wrapper_display_name` | string | Display name for the generated launcher. |
-| `wrapper_bundle_id` | string | Bundle identifier written to `Info.plist` on macOS. |
-| `target_app` | string | App or executable opened after rig prep succeeds. |
-| `install_dir` | string | Optional install directory; defaults to `/Applications` on macOS and `$HOME/.local/share/applications` on Linux. |
-| `preflight` | array | Preflight actions; defaults to `rig:check`. |
-| `on_preflight_fail` | string | Optional failure behavior for generated launcher scripts. |
-
-```jsonc
-{
-  "app_launcher": {
-    "platform": "macos",
-    "wrapper_display_name": "Studio Dev",
-    "wrapper_bundle_id": "dev.homeboy.studio",
-    "target_app": "${components.studio.path}/dist/mac/Studio.app",
-    "preflight": ["rig:check"]
-  }
-}
-```
-
-Linux launchers use the same block with `"platform": "linux"` and write a `.desktop` file that invokes the target executable after preflight and `rig up` succeed.
+Use `bench_workloads` to declare rig-owned workload files for `workload run --kind bench`.
 
 ## `requirements`
 
@@ -988,5 +867,5 @@ The shipped rig lifecycle is local/package/source/app capable. The remaining des
 ## See Also
 
 - [rig.md](./rig.md) - command lifecycle and examples.
-- [bench.md](./bench.md) - benchmark command behavior for rig-pinned runs.
+- [workload.md](./workload.md) - benchmark command behavior for rig-pinned runs.
 - [rig-matrix-axis-composition.md](../architecture/rig-matrix-axis-composition.md) - future matrix/axis design.

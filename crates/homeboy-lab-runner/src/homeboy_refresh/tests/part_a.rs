@@ -6,8 +6,6 @@ use crate::{
 };
 use crate::{RunnerSession, RunnerSessionRole, RunnerTunnelMode};
 
-// The restart-in-place harness drives Linux process supervision.
-#[cfg(target_os = "linux")]
 fn controller_session(role: RunnerSessionRole, mode: RunnerTunnelMode) -> RunnerSession {
     RunnerSession {
         machine_id: None,

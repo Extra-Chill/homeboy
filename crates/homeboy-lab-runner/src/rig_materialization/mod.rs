@@ -293,7 +293,7 @@ pub(super) fn sync_lab_offload_rigs(
                         Some(rig_id.clone()),
                         Some(vec![
                             format!("Reinstall rig `{rig_id}` from a rig package before using --runner."),
-                            "Run the rig sources command to inspect installed rig sources.".to_string(),
+                            "Run `homeboy rig install list` to inspect installed rig sources.".to_string(),
                         ]),
                     )
                 })?;
@@ -1719,7 +1719,7 @@ mod tests {
                 "spec_sha256": install.installed[0].spec_sha256,
             }]}}});
             homeboy_test_support::write_executable(&command, &format!(
-                "#!/bin/sh\ncase \"$1 $2\" in\n  'rig sources') printf '%s' '{{\"data\":{{\"report\":{{\"sources\":[]}}}}}}' ;;\n  'rig install') printf '%s' \"$3\" > \"$HOMEBOY_TEST_INSTALL_SOURCE\"; printf '%s' '{receipt}' ;;\nesac\n"
+                "#!/bin/sh\ncase \"$1 $2 $3\" in\n  'rig install list'*|'rig install remove'*) printf '%s' '{{\"data\":{{\"report\":{{\"sources\":[]}}}}}}' ;;\n  'rig install '*) printf '%s' \"$3\" > \"$HOMEBOY_TEST_INSTALL_SOURCE\"; printf '%s' '{receipt}' ;;\nesac\n"
             ), 0o755).expect("fake homeboy");
 
             let mut runner = local_runner();
@@ -1862,7 +1862,7 @@ mod tests {
             }]}}});
             let command = root.join("fake-homeboy");
             homeboy_test_support::write_executable(&command, &format!(
-                "#!/bin/sh\nset -eu\ncase \"$1 $2\" in\n  'rig sources') echo '{{}}' ;;\n  'rig install') mkdir -p \"$HOMEBOY_RIG_REGISTRY_ROOT/rigs\"; cp \"$3/{spec}\" \"$HOMEBOY_RIG_REGISTRY_ROOT/rigs/shared-rig.json\"; echo '{receipt}' ;;\n  *) exit 2 ;;\nesac\n"
+                "#!/bin/sh\nset -eu\ncase \"$1 $2 $3\" in\n  'rig install list'*|'rig install remove'*) echo '{{}}' ;;\n  'rig install '*) mkdir -p \"$HOMEBOY_RIG_REGISTRY_ROOT/rigs\"; cp \"$3/{spec}\" \"$HOMEBOY_RIG_REGISTRY_ROOT/rigs/shared-rig.json\"; echo '{receipt}' ;;\n  *) exit 2 ;;\nesac\n"
             ), 0o755).unwrap();
             let mut runner = local_runner();
             let workspaces = root.join("runner-workspaces");

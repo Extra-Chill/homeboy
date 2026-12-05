@@ -83,6 +83,7 @@ pub enum CookStatus {
     ProviderFailure,
     DurableFailure,
     PreExecutionFailure,
+    DependencyHydrationFailed,
     PreArtifactInterruption,
     Failed,
     /// A gate verdict, serialized as the verdict's own label.
@@ -128,6 +129,7 @@ impl CookStatus {
             Self::ProviderFailure => "provider_failure",
             Self::DurableFailure => "durable_failure",
             Self::PreExecutionFailure => "pre_execution_failure",
+            Self::DependencyHydrationFailed => "dependency_hydration_failed",
             Self::PreArtifactInterruption => "pre_artifact_interruption",
             Self::Failed => "failed",
             Self::Gate(verdict) => verdict.as_str(),

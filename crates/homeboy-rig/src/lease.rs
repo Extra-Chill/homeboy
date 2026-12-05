@@ -125,10 +125,7 @@ pub fn acquire_active_run_lease_with_settings(
     })?;
 
     prune_stale_leases(config_root)?;
-    if has_covering_parent_lease(config_root, rig, command)? {
-        return Ok(None);
-    }
-    if let Some(conflict) = find_conflict(config_root, rig, command, &resources)? {
+    if let Some(conflict) = find_conflict(config_root, rig, &resources)? {
         let held_age_seconds = lease_age_seconds(&conflict.lease.started_at);
         return Err(Error::rig_resource_conflict(RigResourceConflictInfo {
             rig_id: rig.id.clone(),
@@ -177,14 +174,10 @@ struct ResourceConflict {
 fn find_conflict(
     config_root: &Path,
     rig: &RigSpec,
-    command: &str,
     resources: &RigResourcesSpec,
 ) -> Result<Option<ResourceConflict>> {
     for lease in live_leases(config_root)? {
         if lease.rig_id == rig.id {
-            if lease_allows_child_command(&lease, command) {
-                continue;
-            }
             return Ok(Some(ResourceConflict {
                 resource_kind: "rig".to_string(),
                 resource_value: rig.id.clone(),
@@ -200,16 +193,6 @@ fn find_conflict(
         }
     }
     Ok(None)
-}
-
-fn has_covering_parent_lease(config_root: &Path, rig: &RigSpec, command: &str) -> Result<bool> {
-    Ok(live_leases(config_root)?
-        .iter()
-        .any(|lease| lease.rig_id == rig.id && lease_allows_child_command(lease, command)))
-}
-
-fn lease_allows_child_command(lease: &RigRunLease, command: &str) -> bool {
-    lease.pid == std::process::id() && lease.command == "trace compare" && command == "trace"
 }
 
 fn active_run_id() -> Option<String> {
@@ -465,11 +448,11 @@ fn run_lease_diagnostic(lease: RigRunLease) -> RigRunLeaseDiagnostic {
         reclaimable_without_force,
         inspect_command: run_id.map(|run_id| format!("homeboy runs show {run_id}")),
         safe_cleanup_command: reclaimable_without_force.then(|| {
-            format!("homeboy rig release-lock {}", posix_quote_arg(&lease.rig_id))
+            format!("homeboy runs resources --release-lock {}", posix_quote_arg(&lease.rig_id))
         }),
         reconcile_command: "homeboy runs resources --actionable".to_string(),
         force_release_warning: format!(
-            "Do not use `homeboy rig release-lock {} --force` while pid {} is still running unless you have independently confirmed the holder is wedged and will never finish; force-release only removes the local guardrail and does not stop the holder process.",
+            "Do not use `homeboy runs resources --release-lock {} --force` while pid {} is still running unless you have independently confirmed the holder is wedged and will never finish; force-release only removes the local guardrail and does not stop the holder process.",
             posix_quote_arg(&lease.rig_id),
             lease.pid
         ),

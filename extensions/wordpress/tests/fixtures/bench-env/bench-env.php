@@ -7,5 +7,5 @@
  * getenv() and writes its value to a shared-state log so the smoke
  * script can grep for it outside Playground.
  *
- * Pair fixture for bench-noop / bench-shared-state / wp-config-defines.
+ * Pair fixture for bench-noop / wp-config-defines.
  */

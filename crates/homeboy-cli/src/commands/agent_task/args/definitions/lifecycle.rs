@@ -47,7 +47,7 @@ pub struct PlacementUpdateArgs {
 #[derive(Args, Debug, Clone)]
 pub struct StatusArgs {
     /// Durable run ID, Cook ID, or published GitHub pull request URL.
-    #[arg(default_value = "", required_unless_present = "all")]
+    #[arg(default_value = "", required_unless_present_any = ["all", "batch"])]
     pub run_id: String,
     /// More Cook or run IDs. With more than one ID, status prints one compact
     /// row per Cook from a single durable store read, with no runner probes.
@@ -63,6 +63,16 @@ pub struct StatusArgs {
         conflicts_with_all = ["run_id", "full", "exact", "watch", "strict_subject_exit"]
     )]
     pub all: bool,
+    /// One compact row per declared child Cook of a cook-batch workflow instance.
+    #[arg(
+        long,
+        value_name = "WORKFLOW_INSTANCE",
+        conflicts_with_all = ["run_id", "more_run_ids", "all", "full", "exact", "watch", "strict_subject_exit"]
+    )]
+    pub batch: Option<String>,
+    /// Print one line from the durable lifecycle record. Use a full Cook or run ID.
+    #[arg(long, conflicts_with_all = ["all", "batch", "more_run_ids", "full", "exact", "watch", "strict_subject_exit"])]
+    pub summary: bool,
     /// Include the complete lifecycle and eligibility report.
     #[arg(long)]
     pub full: bool,
@@ -163,7 +173,20 @@ mod tests {
         assert_eq!(one.run_id, "cook-a");
         assert!(one.more_run_ids.is_empty());
 
-        assert!(parse_status(&[]).is_err(), "an id or --all is required");
+        let batch = parse_status(&["--batch", "wf-cook-batch-example"]).expect("--batch parses");
+        assert_eq!(batch.batch.as_deref(), Some("wf-cook-batch-example"));
+        assert!(batch.run_id.is_empty());
+        for conflict in [
+            "cook-a",
+            "--all",
+            "--full",
+            "--exact",
+            "--watch",
+            "--strict-subject-exit",
+        ] {
+            assert!(parse_status(&["--batch", "wf-cook-batch-example", conflict]).is_err());
+        }
+        assert!(parse_status(&[]).is_err(), "a selector is required");
         assert!(parse_status(&["--all", "cook-a"]).is_err());
         assert!(parse_status(&["--all", "--watch"]).is_err());
         assert!(parse_status(&["cook-a", "cook-b", "--full"]).is_err());

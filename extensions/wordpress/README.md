@@ -43,10 +43,10 @@ homeboy review lint <component-id> --fix
 homeboy review build <component-id>
 
 # Benchmark configured workloads
-homeboy bench <component-id>
+homeboy workload run --kind bench <component-id>
 
 # Run a scenario trace
-homeboy trace <component-id> --scenario <name>
+homeboy workload run --kind trace <component-id> --workload <name>
 ```
 
 ## Deploy hooks
@@ -1016,7 +1016,7 @@ Project-owned scenarios live under one of:
 - `tests/traces/<scenario>.trace.php`
 - `scripts/trace/<scenario>.sh`
 
-Run with `homeboy trace <component-id> --scenario <name>`.
+Run with `homeboy workload run --kind trace <component-id> --workload <name>`.
 
 ## WordPress runtime task planner
 

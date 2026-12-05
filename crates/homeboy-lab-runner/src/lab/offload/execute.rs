@@ -264,8 +264,19 @@ pub fn execute_lab_offload(request: LabOffloadRequest<'_>) -> Result<LabOffloadO
 
     let release_gate_local_hot_allowed =
         homeboy_core::defaults::resolve_release_gate_local_hot_policy().is_allowed();
+    let default_selection = matches!(selection.source, LabRunnerSelectionSource::Default);
+    let offload_reason = if default_selection {
+        auto_offload_reason(
+            placement,
+            pressure_offload_severity.as_deref(),
+            &contract.hot_label,
+        )
+    } else {
+        "operator pinned a Lab runner with `--runner`".to_string()
+    };
+    observation.set_selection_reason(offload_reason.clone());
     let mut messages = Vec::new();
-    if matches!(selection.source, LabRunnerSelectionSource::Default) {
+    if default_selection {
         // Make the auto-offload visible up front (#3815): the operator did not
         // ask for a runner explicitly, so spell out that this command is about
         // to leave the local machine and run remotely, on which runner, and how
@@ -279,11 +290,6 @@ pub fn execute_lab_offload(request: LabOffloadRequest<'_>) -> Result<LabOffloadO
         } else {
             " Pass `--placement local` to run it locally instead."
         };
-        let offload_reason = auto_offload_reason(
-            placement,
-            pressure_offload_severity.as_deref(),
-            &contract.hot_label,
-        );
         let auto_offload_signal = format!(
             "Lab offload: auto-selected default {} runner `{}`; this command will run REMOTELY on that runner, not on this machine. Reason: {offload_reason}.{local_hot_hint}",
             selection.mode.label(),

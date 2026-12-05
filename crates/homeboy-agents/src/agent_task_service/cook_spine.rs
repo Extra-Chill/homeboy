@@ -111,6 +111,7 @@ fn resolve_cook_admission(
                 store,
                 lifecycle_store,
                 key,
+                &options.identity.cook_id,
             )?);
         }
     }
@@ -282,6 +283,7 @@ fn admit_cook_spine(
             &options.identity.initial_run_id,
         )
     {
+        super::cook_task_pr::recheck_cook_task_pr(&options.identity.initial_plan)?;
         super::cook_preacceptance::resolve_before_provisioning(
             store,
             lifecycle_store,
@@ -395,6 +397,21 @@ fn admit_cook_spine(
                 &options.workspace.to_worktree,
             )?;
         }
+    }
+    // Lab preacceptance can wait for capacity. Refresh the task state before
+    // reading destination refs that may have disappeared during that wait.
+    if !persisted_finalization
+        && !verification_pending_continuation
+        && cook_attempt_needs_execution_with_store(
+            lifecycle_store,
+            &options.identity.initial_run_id,
+        )
+        && lifecycle_store
+            .read_record(&options.identity.initial_run_id)?
+            .lab_preacceptance()
+            .is_some()
+    {
+        super::cook_task_pr::recheck_cook_task_pr(&options.identity.initial_plan)?;
     }
     // Base resolution reaches origin. Keep its transport failure behind the
     // recipe/run saga so retry and replay have durable zero-provider evidence.
@@ -761,7 +778,24 @@ fn admit_cook_spine(
             &options.identity.cook_id,
             &options.identity.initial_run_id,
             "gate_toolchain_preflight",
-            || Ok(options.gates.preflight(gate_workspace)),
+            || {
+                // Retries and attempts of this Cook reuse a passing Lab
+                // preflight instead of re-queueing it (#20123).
+                let evidence = lifecycle_store
+                    .open_observation_initialized()
+                    .ok()
+                    .map(|store| {
+                        (
+                            store.database_path().to_path_buf(),
+                            options.identity.initial_run_id.clone(),
+                        )
+                    });
+                let _reuse = crate::agent_task_gate::preflight_reuse::enter_cook_scope(
+                    &options.identity.cook_id,
+                    evidence,
+                );
+                Ok(options.gates.preflight(gate_workspace))
+            },
         )?
     };
     let preflight = defer_gate_preflight_transport_failure(preflight);
@@ -875,7 +909,29 @@ fn admit_cook_spine(
                         &progress,
                     )
                 },
-            )?;
+            );
+            let admission = match admission {
+                Err(error) if error.code == homeboy_core::ErrorCode::DependencyHydrationFailed => {
+                    let run_id = &options.identity.initial_run_id;
+                    record_pre_execution_failure(
+                        lifecycle_store,
+                        &options.identity.initial_plan,
+                        run_id,
+                        &error,
+                        "dependency_hydration",
+                    )?;
+                    let record = lifecycle_store.read_record(run_id)?;
+                    return Ok(ControlFlow::Break(pre_execution_failure_report(
+                        stores,
+                        options.identity.cook_id.clone(),
+                        Vec::new(),
+                        pre_execution_failure_details(Some(&record), &error),
+                        error,
+                        Some(run_id),
+                    )));
+                }
+                result => result?,
+            };
             lifecycle_store.record_metadata_value(
                 &options.identity.initial_run_id,
                 "cook_gate_baseline",
@@ -1243,6 +1299,7 @@ pub(super) fn run_cook_spine(
                 let workspace_base = if options.provider_transport.attempt_dispatcher.is_none()
                     || options.workspace.source_worktree_path.is_some()
                 {
+                    super::cook_task_pr::recheck_cook_task_pr(&plan)?;
                     validate_cook_workspace_with_adopted_candidate(
                         lifecycle_store,
                         &options,
@@ -1427,6 +1484,7 @@ pub(super) fn run_cook_spine(
                     )?;
                     let dispatched = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
                         .time("cook.dispatch_provider", || {
+                            super::cook_task_pr::recheck_cook_task_pr(&dispatch_plan)?;
                             dispatcher.dispatch_attempt(
                                 dispatch_plan,
                                 &run_id,
@@ -1473,6 +1531,7 @@ pub(super) fn run_cook_spine(
                             &run_id,
                             attempt,
                         )?;
+                    super::cook_task_pr::recheck_cook_task_pr(&dispatch_plan)?;
                     let (heartbeat_stop, heartbeat_wait) = mpsc::channel();
                     let heartbeat_run_id = run_id.clone();
                     let heartbeat_cook_id = cook_id.clone();
@@ -2199,6 +2258,34 @@ fn observe_cook_attempt(
                 exit_code,
                 invocation_latest_run_id: Some(&run_id),
             }),
+        )));
+    }
+    let failure = &record.metadata["pre_execution_failure"];
+    if failure["error_code"] == homeboy_core::ErrorCode::DependencyHydrationFailed.as_str() {
+        let error = Error::new(
+            homeboy_core::ErrorCode::DependencyHydrationFailed,
+            failure["message"]
+                .as_str()
+                .unwrap_or("Lab dependency hydration failed"),
+            failure["details"].clone(),
+        )
+        .with_retryable(false);
+        attempts.push(AgentTaskCookAttemptReport {
+            attempt,
+            run_id: run_id.clone(),
+            run_state: format!("{:?}", record.state()),
+            promotion: None,
+            feedback: None,
+        });
+        return Ok(CookAttemptObservation::Settled(ControlFlow::Break(
+            pre_execution_failure_report(
+                stores,
+                cook_id,
+                attempts,
+                pre_execution_failure_details(Some(&record), &error),
+                error,
+                Some(&run_id),
+            ),
         )));
     }
     if durable_transient_pre_execution_failure(&record)

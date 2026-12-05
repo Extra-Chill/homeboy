@@ -17,34 +17,6 @@ pub struct PublicOutputVariantContract {
 
 pub const PUBLIC_OUTPUT_VARIANT_CONTRACTS: &[PublicOutputVariantContract] = &[
     PublicOutputVariantContract {
-        command: "bench",
-        variant: "single",
-        discriminator_field: Some("variant"),
-        discriminator_value: Some("single"),
-        golden_fixture: Some("bench_contract.json"),
-    },
-    PublicOutputVariantContract {
-        command: "bench",
-        variant: "comparison",
-        discriminator_field: Some("variant"),
-        discriminator_value: Some("comparison"),
-        golden_fixture: None,
-    },
-    PublicOutputVariantContract {
-        command: "bench",
-        variant: "comparison_summary",
-        discriminator_field: Some("variant"),
-        discriminator_value: Some("comparison_summary"),
-        golden_fixture: None,
-    },
-    PublicOutputVariantContract {
-        command: "bench",
-        variant: "list",
-        discriminator_field: Some("variant"),
-        discriminator_value: Some("list"),
-        golden_fixture: Some("bench_contract.json"),
-    },
-    PublicOutputVariantContract {
         command: "deploy",
         variant: "single",
         discriminator_field: Some("variant"),
@@ -186,13 +158,6 @@ pub const PUBLIC_OUTPUT_VARIANT_CONTRACTS: &[PublicOutputVariantContract] = &[
     },
     PublicOutputVariantContract {
         command: "rig",
-        variant: "repair",
-        discriminator_field: Some("variant"),
-        discriminator_value: Some("repair"),
-        golden_fixture: None,
-    },
-    PublicOutputVariantContract {
-        command: "rig",
         variant: "status",
         discriminator_field: Some("variant"),
         discriminator_value: Some("status"),
@@ -217,13 +182,6 @@ pub const PUBLIC_OUTPUT_VARIANT_CONTRACTS: &[PublicOutputVariantContract] = &[
         variant: "sources",
         discriminator_field: Some("variant"),
         discriminator_value: Some("sources"),
-        golden_fixture: None,
-    },
-    PublicOutputVariantContract {
-        command: "rig",
-        variant: "app",
-        discriminator_field: Some("variant"),
-        discriminator_value: Some("app"),
         golden_fixture: None,
     },
     PublicOutputVariantContract {

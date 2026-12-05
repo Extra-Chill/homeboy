@@ -4209,7 +4209,8 @@ fn project_summary_fields(
     if step_wait.is_some() {
         resource.phase = Some(ADMISSION_PHASE.to_string());
     }
-    resource.blocker = if resource.state == ControlPlaneState::Succeeded {
+    // A recovery step queued in daemon admission blocks a settled Cook too.
+    resource.blocker = if resource.state == ControlPlaneState::Succeeded && step_wait.is_none() {
         None
     } else {
         blocker(record, delivery.as_ref(), step_wait)

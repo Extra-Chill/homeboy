@@ -49,10 +49,10 @@ pub use types::{
     WorktreeQueueCreateRequest, WorktreeQueueCreateRow, WorktreeQueueCreateStatus,
     WorktreeQueueLockHolder, WorktreeReclaimCandidate, WorktreeReclaimCounts,
     WorktreeReclaimOptions, WorktreeReclaimOutput, WorktreeReclaimRemoved, WorktreeReclaimSkipped,
-    WorktreeReconciliationAction, WorktreeReconciliationAuthority, WorktreeReconciliationResult,
-    WorktreeRemoveOptions, WorktreeRemoveOutput, WorktreeSafetyReport, WorktreeStaleLeaseRelease,
-    WorktreeStatusOutput, TERMINAL_WORKSPACE_AUTHORITY_CAPABILITY,
-    TERMINAL_WORKSPACE_AUTHORITY_SCHEMA,
+    WorktreeReclaimedClaimant, WorktreeReconciliationAction, WorktreeReconciliationAuthority,
+    WorktreeReconciliationResult, WorktreeRemoveOptions, WorktreeRemoveOutput,
+    WorktreeSafetyReport, WorktreeStaleLeaseRelease, WorktreeStatusOutput,
+    TERMINAL_WORKSPACE_AUTHORITY_CAPABILITY, TERMINAL_WORKSPACE_AUTHORITY_SCHEMA,
 };
 pub use unrecorded::{remove_linked_checkout, UNRECORDED_WORKTREE_LIVENESS};
 
@@ -928,6 +928,12 @@ pub fn resolve_workspace_ref_if_present_in_root(
 
 pub fn remove(options: WorktreeRemoveOptions) -> Result<WorktreeRemoveOutput> {
     remove_with_store(options, &metadata_dir()?)
+}
+
+/// Release a successfully finalized checkout without deleting its branch.
+/// The exact finalized record must still be current when removal takes the lock.
+pub fn remove_finalized(finalized: &TaskWorktreeRecord, reason: &str, reaper: &str) -> Result<()> {
+    store_ops::remove_finalized(finalized, reason, reaper, &metadata_dir()?)
 }
 
 pub fn cleanup(options: WorktreeCleanupOptions) -> Result<WorktreeCleanupOutput> {

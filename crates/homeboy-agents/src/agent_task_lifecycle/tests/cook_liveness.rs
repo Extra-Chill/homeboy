@@ -243,7 +243,11 @@ fn recover_takes_over_a_live_owner_that_only_waits_for_admission() {
     );
     assert!(record.metadata.get("lab_admission_wait").is_none());
     assert_eq!(
-        record.metadata["admission_wait_takeover"]["owner"]["owner_pid"],
+        record
+            .admission_wait_takeover()
+            .expect("typed takeover receipt")
+            .owner
+            .owner_pid,
         owner
     );
     assert!(take_over_admission_waiting_owner_in_store(&store, run_id)

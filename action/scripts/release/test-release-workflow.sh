@@ -90,6 +90,7 @@ if [ -f "${MONOREPO_RELEASE}" ]; then
   assert_contains 'needs: tests' "${MONOREPO_RELEASE}" "release job waits for the self-tests"
   assert_contains 'workflow consumer-contract.yml' "${MONOREPO_RELEASE}" "publication waits for the GitHub consumer contract on the published tag"
   assert_contains 'Move the floating major tag' "${MONOREPO_RELEASE}" "the major tag moves only in the publish job"
+  assert_contains 'python3 action/scripts/release/contract-bump.py' "${MONOREPO_RELEASE}" "automatic releases take their bump from the action consumer contract"
   assert_not_contains 'post:release' "${HOMEBOY_CONFIG}" "release does not move v2 from a post-release hook"
 fi
 assert_contains 'bash scripts/run-tests.sh' "${SELF_TEST_WORKFLOW}" "self-test workflow runs every action shell test"

@@ -26,7 +26,6 @@ use homeboy_core::notification_payload::{
 use homeboy_core::notification_route::{self, NotificationRoute};
 use homeboy_core::notify::{terminal_rejection_result, NotifyDelivery, NotifyEvent, NotifyOutcome};
 use homeboy_core::notify_outbox::{self, NotifyOnceMarker, NotifyOutboxDisposition};
-use homeboy_engine_primitives::text::short_sha;
 use serde_json::{json, Map, Value};
 
 use crate::agent_task_service::AgentTaskCookReport;
@@ -255,6 +254,24 @@ fn safe_transport_result(result: Option<&Value>) -> Option<Value> {
             .collect();
         safe.insert("receipt".to_string(), Value::Object(receipt));
     }
+    // A failed attempt's classification and HTTP status say why it failed;
+    // the transport's free-text message stays out.
+    if let Some(error) = object.get("error").and_then(Value::as_object) {
+        let mut failure = Map::new();
+        if let Some(kind) = error
+            .get("kind")
+            .and_then(Value::as_str)
+            .filter(|kind| kind.len() <= 64)
+        {
+            failure.insert("kind".to_string(), json!(kind));
+        }
+        if let Some(status) = error.get("http_status").filter(|value| value.is_u64()) {
+            failure.insert("http_status".to_string(), status.clone());
+        }
+        if !failure.is_empty() {
+            safe.insert("error".to_string(), Value::Object(failure));
+        }
+    }
     (!safe.is_empty()).then_some(Value::Object(safe))
 }
 
@@ -475,7 +492,24 @@ fn terminal_payload(
             payload = payload.with_fact(label, value);
         }
     }
-    let inherited_failures = report.inherited_failure_count();
+    let reverified_gates = report.finalization.as_ref().and_then(|value| {
+        if value.pointer("/publication_intent/target/publication_base_reverified")
+            == Some(&Value::Bool(true))
+        {
+            value["normalized_gate_results"].as_array()
+        } else {
+            None
+        }
+    });
+    let inherited_failures = reverified_gates.map_or_else(
+        || report.inherited_failure_count(),
+        |gates| {
+            gates
+                .iter()
+                .filter(|gate| gate["status"] == "accepted_inherited_failure")
+                .count()
+        },
+    );
     if inherited_failures > 0 {
         payload = payload.with_fact(
             "Inherited failures",
@@ -493,7 +527,7 @@ fn terminal_payload(
         .iter()
         .rev()
         .find_map(|attempt| attempt.promotion.as_ref())
-        .filter(|_| !cancelled)
+        .filter(|_| !cancelled && reverified_gates.is_none())
     {
         let gates = promotion
             .deterministic_gates
@@ -535,11 +569,12 @@ fn terminal_payload(
             payload = payload.with_fact("Bench compare", bench_compare_fact(evidence));
         }
     } else if !cancelled {
-        if let Some(gates) = report
-            .finalization
-            .as_ref()
-            .and_then(|value| value["gate_results"].as_array())
-        {
+        if let Some(gates) = reverified_gates.or_else(|| {
+            report
+                .finalization
+                .as_ref()
+                .and_then(|value| value["gate_results"].as_array())
+        }) {
             let gates = gates
                 .iter()
                 .filter_map(|gate| {
@@ -570,10 +605,10 @@ fn terminal_payload(
     // The pull request link is the single most useful thing a completed cook
     // can hand a reviewer.
     if let Some(finalization) = &report.finalization {
-        if let Some(fact) = base_drift_fact(finalization).filter(|_| !cancelled) {
-            payload = payload.with_fact("Base", fact);
-        }
         let publication = crate::agent_task_service::publication_receipt(finalization);
+        if let Some(revision) = publication.revision.filter(|_| !cancelled) {
+            payload = payload.with_fact("Publication", revision.headline());
+        }
         if publication.published {
             if let Some(url) = publication.pr_url.as_deref() {
                 if kind == NotifyEventKind::Completed {
@@ -635,24 +670,10 @@ fn terminal_payload(
     }
 }
 
-/// `base_behind_by: N (gated <sha>, <base> tip <sha>)` when the candidate was
-/// published on a base the remote has since moved past (#17610).
-pub(crate) fn base_drift_fact(finalization: &Value) -> Option<String> {
-    let target = finalization.pointer("/publication_intent/target")?;
-    let behind_by = target["publication_base_behind_by"]
-        .as_u64()
-        .filter(|count| *count > 0)?;
-    let short = |key: &str| target[key].as_str().map(short_sha).unwrap_or("unknown");
-    let base = target["base"].as_str().unwrap_or("base");
-    Some(format!(
-        "base_behind_by: {behind_by} (gated {}, {base} tip {})",
-        short("verified_base_sha"),
-        short("publication_base_sha"),
-    ))
-}
-
 /// One bounded line per bench gate: verdict, policy, deltas, artifact (#18869).
-fn bench_compare_fact(evidence: &homeboy_core::bench_compare::BenchCompareGateEvidence) -> String {
+fn bench_compare_fact(
+    evidence: &homeboy_core::extension::workload::corpus::BenchCompareGateEvidence,
+) -> String {
     format!(
         "{}; artifact {}",
         evidence.headline(),

@@ -516,6 +516,8 @@ pub(crate) fn exit_code_for_error(code: ErrorCode) -> i32 {
         | ErrorCode::ValidationInvalidJson
         | ErrorCode::RigSchemaUnsupported
         | ErrorCode::ValidationMultipleErrors
+        | ErrorCode::PrAlreadyMerged
+        | ErrorCode::PrClosed
         | ErrorCode::CommandRemoved => 2,
 
         ErrorCode::ProjectNotFound
@@ -550,6 +552,7 @@ pub(crate) fn exit_code_for_error(code: ErrorCode) -> i32 {
         | ErrorCode::RuntimePromotionContended
         | ErrorCode::RuntimePromotionWaitTimeout
         | ErrorCode::DependencyStepFailed
+        | ErrorCode::DependencyHydrationFailed
         | ErrorCode::DependencyOutputMissing => 20,
 
         ErrorCode::SshServerInvalid

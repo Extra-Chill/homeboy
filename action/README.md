@@ -257,11 +257,13 @@ on the consumer with contents and pull-request write access: App-created PRs do
 not require the organization’s “Actions can create PRs” setting. Without App
 credentials, PR creation remains subject to that setting and token permissions.
 
-No outdated edges means no action. If all updates are non-breaking and
-`release.refresh_dependencies` is `true`, the workflow calls `release.yml`
-directly, retaining its failure-marker and release checks. Otherwise (including
-unknown breaking verdicts or consumers not opted into automatic releases), it
-refreshes dependencies and opens/updates `homeboy/deps-refresh`. It runs the same
+No outdated edges means no action. Each updated edge routes on its own. When
+`release.refresh_dependencies` is `true`, non-breaking edges are released
+directly through `release.yml`, retaining its failure-marker and release
+checks. Breaking edges (including unknown breaking verdicts), or every edge for
+consumers not opted into automatic releases, are refreshed on top of the
+post-release default branch and opened/updated as `homeboy/deps-refresh`, so a
+breaking upstream only holds itself back. The PR job runs the same
 `review lint,review test` action entry point as reusable CI, lists versions and
 breaking reasons in the PR, and reports gate failures in both the PR and run.
 Failed/unresolvable edges fail closed rather than triggering a release.
@@ -539,7 +541,7 @@ After the tag push, downstream build jobs can produce artifacts and then call Ho
 
 ### Benchmarks
 
-Run `homeboy bench` in CI and preserve the raw structured output for downstream review agents:
+Run `homeboy workload run --kind bench` in CI and preserve the raw structured output for downstream review agents:
 
 ```yaml
 - uses: Extra-Chill/homeboy-action@v2
@@ -549,11 +551,10 @@ Run `homeboy bench` in CI and preserve the raw structured output for downstream 
     commands: bench
     rig: main,pr
     scenario: cli-startup
-    runs: 3
     iterations: 10
 ```
 
-Bench runs write the exact `homeboy bench --output` payload to `$RUNNER_TEMP/homeboy-ci-results/bench.json` (outside the checkout; Homeboy adds only `homeboy.json` to a repository), upload it as a `homeboy-ci-results-<component>-<commands>-<job>-<os>-<runtime>` artifact, and render a compact PR-summary section when PR comments are enabled.
+Bench runs write the exact `homeboy workload run --kind bench --output` payload to `$RUNNER_TEMP/homeboy-ci-results/bench.json` (outside the checkout; Homeboy adds only `homeboy.json` to a repository), upload it as a `homeboy-ci-results-<component>-<commands>-<job>-<os>-<runtime>` artifact, and render a compact PR-summary section when PR comments are enabled.
 
 Homeboy Action also runs `homeboy runs export --since 24h --output homeboy-observations` after command execution and uploads the result as a separate `homeboy-observations-<component>-<commands>-<job>-<os>-<runtime>` artifact. This export is best-effort: if the current Homeboy version does not support observation export or no observations exist, the CI result is unchanged.
 
@@ -611,11 +612,9 @@ Use these outputs to gate downstream jobs:
 | `ssh-known-hosts` | No | | Extra `known_hosts` entries for the servers those commands reach. |
 | `ssh-require-known-hosts` | No | `false` | Require pinned `ssh-known-hosts` and strict host verification; used by the reusable publisher credential handoff. |
 | `config-dir` | No | | Repo-relative Homeboy config root (`projects/`, `servers/`, `components/`), exported as `HOMEBOY_CONFIG_ROOT` so operations commands can resolve checked-in targets. See [Deploy from CI](#deploy-from-ci). |
-| `rig` | No | | Bench rig pair/list passed to `homeboy bench --rig` |
-| `scenario` | No | | Bench scenario ID passed to `homeboy bench --scenario` |
-| `runs` | No | | Bench run count passed to `homeboy bench --runs` |
-| `iterations` | No | | Bench iteration count passed to `homeboy bench --iterations` |
-| `regression-threshold` | No | | Bench regression threshold passed to `homeboy bench --regression-threshold` |
+| `rig` | No | | Bench rig pair/list passed to `homeboy workload run --kind bench --rig` |
+| `scenario` | No | | Bench workload ID passed to `homeboy workload run --kind bench --workload` |
+| `iterations` | No | | Bench iteration count passed to `homeboy workload run --kind bench --setting iterations=N` |
 | `differential-gating` | No | `false` | On PRs, compare `review test` counts against the base SHA and fail only when the PR is worse. Opt-in; `review lint` still gates on exit code. |
 | `baseline-commands` | No | `auto` | Commands to rerun at the PR base when `differential-gating` is true. `auto` reruns requested `review lint`/`review test` commands; use a comma-separated subset such as `review test` or `none` to skip baseline reruns. |
 | `retry-introduced-test-failures` | No | `true` | Before blaming the PR for a candidate-only test failure, retry it in isolation on the candidate to rule out flakiness. Requires `differential-gating`. Currently supported for the `cargo-nextest` and `cargo test` runners only. |
@@ -633,7 +632,8 @@ Test reconciliation consumes Homeboy's `homeboy/test-outcomes/v1` and `homeboy/t
 | `import-observations` | No | `false` | Download and best-effort import earlier `homeboy-observations-*` artifacts from the same workflow run before command execution. |
 | `php-version` | No | | PHP version (sets up via `shivammathur/setup-php`) |
 | `node-version` | No | | Node.js version (sets up via `actions/setup-node`) |
-| `auto-setup` | No | `true` | Install component dependencies with `homeboy component setup`. The package manager comes from the component and its extensions, not the action. Turning this off does not skip extension setup. |
+| `auto-setup` | No | `true` | Install component dependencies with `homeboy component setup`. The package manager comes from the component and its extensions, not the action. Recognized transient registry failures get up to three attempts within the same setup timeout; lockfile and dependency resolution errors fail immediately. Turning this off does not skip extension setup; see `extension-setup`. |
+| `extension-setup` | No | `auto` | When to run `homeboy extension setup`. `auto` runs it when quality or release commands are present and skips it for operations-only invocations (`deploy`, `git`), which still install and pin the extension. `always` runs it on every invocation. |
 | `scope` | No | `auto` | Execution scope: `auto` uses changed scope on PRs and full scope elsewhere; `changed` forces `--changed-since` when a base SHA is available; `full` scans the full workspace. |
 | `comment-key` | No | *(auto)* | Shared PR comment key so multiple jobs aggregate into one sticky comment |
 | `comment-section-key` | No | *(auto)* | Section key within the shared PR comment |
@@ -1138,7 +1138,7 @@ When multiple jobs invoke Homeboy Action on the same PR, they **merge into one s
 ## How It Works
 
 1. **Installs Homeboy** — Downloads the correct binary for your runner from GitHub Releases (or builds from source with `source: '.'`)
-2. **Installs and sets up extensions** — Materializes the extension trees for runtime detection, then runs extension setup after PHP, Node.js, and the declared package manager are available.
+2. **Installs and sets up extensions** — Materializes the extension trees for runtime detection, then runs extension setup after PHP, Node.js, and the declared package manager are available. Operations-only invocations (`deploy`, `git`) skip extension setup unless `extension-setup: always` is set.
 3. **Validates Portable Config** — Requires `homeboy.json` at repo root
 4. **Runs Commands** — Executes each command with `--path` pointing at your workspace
 5. **Release** — If `commands` includes `release`, checks for releasable commits, bumps version, generates changelog, tags, pushes, and creates a GitHub Release

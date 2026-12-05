@@ -2,6 +2,11 @@
 
 All notable changes to the **rust** extension will be documented in this file.
 
+## [1.38.0] - 2026-12-04
+
+### Added
+- prefer Lab for full-suite review runs and classify host-only test failures
+
 ## [1.37.16] - 2026-11-28
 
 ### Fixed

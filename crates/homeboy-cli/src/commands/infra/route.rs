@@ -5,8 +5,7 @@ use homeboy::core::command_execution_plan::CommandSourceMaterialization;
 use homeboy::core::component::{self, TargetSpec};
 use homeboy::core::git;
 use homeboy::core::lab_routing::{
-    self, ExecutionPlacementOutcomeTarget, LabDispatchObserver, LabRouteOutcome, LabRoutingRequest,
-    NoopLabDispatchObserver,
+    self, ExecutionPlacementOutcomeTarget, LabRouteOutcome, LabRoutingRequest,
 };
 use homeboy::core::parsed_command_preflight::controller_execution_denied_error as lab_policy_unavailable;
 use homeboy::core::redaction::RedactionPolicy;
@@ -26,6 +25,74 @@ use std::time::Duration;
 use crate::agents::agent_task_service::DerivedCookBaselineCapability;
 use crate::commands::utils::resource_policy;
 use crate::core::io::output_file::write_output_file;
+
+/// Pin the public Cook ID before any admission probes. Daemon and runner
+/// children already have an owner and must not announce a second receipt.
+/// Returns the receipt ID to announce once duplicate submission checks pass,
+/// so a refused duplicate's first stdout line names the existing Cook.
+pub(crate) fn allocate_cli_cook_id(
+    cli: &mut Cli,
+    argv: &mut Vec<String>,
+) -> homeboy::core::Result<Option<String>> {
+    let has_owner = runs_on_runner(cli) || local_detach::is_cook_step_child(cli);
+    let waits = !cli.detach_after_handoff();
+    let Commands::AgentTask(crate::commands::agent_task::AgentTaskArgs {
+        command: crate::commands::agent_task::AgentTaskCommand::Cook(cook),
+    }) = &mut cli.command
+    else {
+        return Ok(None);
+    };
+    if cook.preview {
+        return Ok(None);
+    }
+    // Validate the global observation flag regardless of where it was passed.
+    if cook.detach && waits {
+        return Err(Error::validation_invalid_argument(
+            "detach",
+            "--detach cannot be combined with --wait",
+            None,
+            None,
+        ));
+    }
+    if has_owner {
+        if cook.detach {
+            return Err(Error::validation_invalid_argument(
+                "detach",
+                "an already supervised Cook cannot detach",
+                None,
+                None,
+            ));
+        }
+        return Ok(None);
+    }
+    if cook.dispatch.run_id.is_none() {
+        let id = new_cook_id();
+        let owned = crate::command_capability::homeboy_owned_args(argv).len();
+        argv.splice(owned..owned, ["--run-id".to_string(), id.clone()]);
+        cook.dispatch.run_id = Some(id);
+    }
+    let cook_id = cook.dispatch.run_id.as_deref().expect("Cook ID allocated");
+    if cook_id.is_empty() {
+        return Err(Error::validation_invalid_argument(
+            "run_id",
+            "Cook ID must not be empty",
+            None,
+            None,
+        ));
+    }
+    Ok((!cook.detach).then(|| homeboy::core::paths::sanitize_path_segment(cook_id)))
+}
+
+/// Announce a submitted Cook's ID before admission.
+pub(crate) fn emit_cli_cook_receipt(cook_id: &str) -> homeboy::core::Result<()> {
+    local_detach::emit_cook_receipt(cook_id, None)
+}
+
+pub(crate) fn new_cook_id() -> String {
+    format!("agent-task-{}", uuid::Uuid::new_v4())
+}
+
+pub(crate) use local_detach::detach_cook_before_admission;
 
 /// Routes typed commands while retaining their parser-source contract through
 /// controller-side plan materialization and Lab handoff.
@@ -68,15 +135,14 @@ pub(crate) fn route_after_parse_with_provenance(
     // A managed runner executes the controller-selected command once. Its argv
     // retains the controller's explicit placement for provenance, but must not
     // recursively route back through a runner-side controller daemon.
-    let managed_runner_placement =
-        crate::commands::utils::resource_policy::is_managed_runner_placement_context();
-    let runner_side = lab_routing::is_lab_offload_subprocess()
-        || managed_runner_placement
-        || runner_resident_execution(cli);
+    let runner_side = runs_on_runner(cli);
 
     // Local Cook transfers durable ownership regardless of observation policy.
     // Runner-owned children consume their launch context and execute once.
-    if runner_side || cli.placement == homeboy::cli_surface::Placement::Local {
+    if runner_side
+        || cli.placement == homeboy::cli_surface::Placement::Local
+        || local_detach::is_cook_step_child(cli)
+    {
         if let Some(exit_code) = local_detach::intercept_local_detached_cook(
             cli,
             normalized_args,
@@ -383,7 +449,6 @@ fn dispatch_materialized_lab_command(
         && detach_after_handoff
         && run_handoff.is_none()
         && retry_handoff.is_none();
-    let observer = lab_dispatch_observer(cli, &normalized_args, route_runner_id);
 
     let capture_mutation_patch = cli.command.lab_offload_captures_mutation_patch();
     let mutation_flag = cli.command.lab_offload_mutation_flag();
@@ -438,8 +503,7 @@ fn dispatch_materialized_lab_command(
             )
         })
         .transpose()?;
-    // Only durable agent-task handoffs own placement outcomes. Dispatch
-    // observations (trace and detached fanout) persist through their observers.
+    // Only durable agent-task handoffs own placement outcomes.
     let placement_outcome_target = placement_outcome_target(
         retry_handoff
             .as_ref()
@@ -525,7 +589,6 @@ fn dispatch_materialized_lab_command(
             job_overrides,
         },
         route_runner_id,
-        observer,
     )
     .map_err(|error| match retry_handoff.as_ref() {
         Some(handoff) => {
@@ -555,23 +618,53 @@ fn dispatch_materialized_lab_command(
             }
             Ok(None)
         }
-        LabRouteOutcome::InFlight(output) | LabRouteOutcome::Offloaded(output) => {
-            if !output.stderr.is_empty() {
-                eprint!("{}", output.stderr);
+        LabRouteOutcome::InFlight(mut output) => {
+            if cli.review_no_wait().is_some() {
+                add_review_lab_handoff_commands(
+                    &mut output,
+                    &preflight.normalized_args,
+                    durable_run_id,
+                );
             }
-            if let Some(path) = output_file {
-                write_offloaded_stdout(
-                    path,
-                    output
-                        .output_file_content
-                        .as_deref()
-                        .unwrap_or(&output.stdout),
-                )?;
-            }
-            print!("{}", output.stdout);
-            Ok(Some(output.exit_code))
+            emit_lab_route_output(output, output_file)
+        }
+        LabRouteOutcome::Offloaded(output) => emit_lab_route_output(output, output_file),
+    }
+}
+
+fn add_review_lab_handoff_commands(
+    output: &mut homeboy::core::lab_routing::LabRouteOutput,
+    argv: &[String],
+    durable_run_id: Option<&str>,
+) {
+    for content in std::iter::once(&mut output.stdout).chain(output.output_file_content.iter_mut())
+    {
+        if let Ok(serde_json::Value::Object(object)) = serde_json::from_str(content) {
+            let mut handoff = serde_json::Value::Object(object);
+            crate::commands::review::add_handoff_commands(&mut handoff, argv, durable_run_id);
+            *content = format!("{handoff:#}\n");
         }
     }
+}
+
+fn emit_lab_route_output(
+    output: homeboy::core::lab_routing::LabRouteOutput,
+    output_file: Option<&str>,
+) -> homeboy::core::Result<Option<i32>> {
+    if !output.stderr.is_empty() {
+        eprint!("{}", output.stderr);
+    }
+    if let Some(path) = output_file {
+        write_offloaded_stdout(
+            path,
+            output
+                .output_file_content
+                .as_deref()
+                .unwrap_or(&output.stdout),
+        )?;
+    }
+    print!("{}", output.stdout);
+    Ok(Some(output.exit_code))
 }
 
 pub(crate) fn run_runner_provider_query(
@@ -767,6 +860,12 @@ fn authoritative_lab_source_path(args: &[String]) -> homeboy::core::Result<PathB
 /// selected this process, executes in place. The execution-provenance marker
 /// survives the parent handoff, while controller transport markers are
 /// intentionally consumed before provider code runs.
+fn runs_on_runner(cli: &Cli) -> bool {
+    lab_routing::is_lab_offload_subprocess()
+        || resource_policy::is_managed_runner_placement_context()
+        || runner_resident_execution(cli)
+}
+
 fn runner_resident_execution(cli: &Cli) -> bool {
     homeboy::core::resource_policy_context::lab_execution_runner_id().is_some_and(|runner_id| {
         matches!(
@@ -986,14 +1085,11 @@ fn admit_unmaterialized_cook(
             "unmaterialized admission called for a non-Cook command",
         ));
     };
+    let mut args = *cook.clone();
+    let repository = crate::commands::agent_task::run::prepare_cook_request(&mut args, provenance)?;
     if !cook.no_progress {
         eprintln!("Cook: checking runner resource admission; waiting for eligibility");
     }
-    let mut args = *cook.clone();
-    let repository = crate::commands::agent_task::run::prepare_cook_request(&mut args, provenance)?;
-    // A sibling Cook pending admission counts as in flight here, at submit, so
-    // the replay never has to refuse this Cook later (#19799).
-    let slice_head = crate::commands::agent_task::run::admit_task_cook_slice(&mut args)?;
     let resolved =
         crate::commands::agent_task::run::resolve_cook_destination(args, repository.as_ref())?;
     // Run every check the replay worker will run, including model-override
@@ -1013,16 +1109,7 @@ fn admit_unmaterialized_cook(
         &mut replay_args,
         &resolved,
     );
-    if let Some(head) = slice_head {
-        // The replay runs on the slice head this submission was admitted for.
-        let owned = crate::command_capability::homeboy_owned_args(&replay_args).len();
-        replay_args.splice(owned..owned, ["--head".to_string(), head]);
-    }
-    let cook_id = resolved
-        .dispatch
-        .run_id
-        .clone()
-        .unwrap_or_else(|| format!("agent-task-{}", uuid::Uuid::new_v4()));
+    let cook_id = resolved.dispatch.run_id.clone().unwrap_or_else(new_cook_id);
     let readiness_state = cook_runner_readiness_label(preflight.lab_readiness.as_ref());
     let (state, reason) = unmaterialized_admission_state(preflight.lab_readiness.as_ref());
     let digest_json =
@@ -1032,8 +1119,22 @@ fn admit_unmaterialized_cook(
         "argv": &replay_args,
         "notification": current_notification,
     }));
-    let existing =
-        agent_task_lifecycle::precheck_unmaterialized_cook_admission(&cook_id, &request_ref)?;
+    use homeboy::agents::agent_task_service::{acquire_cook_admission_key, CookAdmissionKeyClaim};
+    let key_guard = match resolved.admission_key.as_deref() {
+        Some(key) => match acquire_cook_admission_key(key, &cook_id)? {
+            CookAdmissionKeyClaim::Available(guard) => Some(guard),
+            CookAdmissionKeyClaim::InFlight(report) => {
+                return super::output_runtime::emit_existing_keyed_cook(&report, output_file);
+            }
+        },
+        None => None,
+    };
+    let step_job = local_detach::bound_supervisor_job_id();
+    let existing = agent_task_lifecycle::precheck_unmaterialized_cook_admission(
+        &cook_id,
+        &request_ref,
+        step_job.as_deref(),
+    )?;
     let notification = current_notification.as_ref().map(|route| {
         serde_json::json!({
             "transport": route.transport,
@@ -1131,18 +1232,21 @@ fn admit_unmaterialized_cook(
             .take()
             .expect("new admission snapshot")
             .retain_for_recovery();
-        let record = agent_task_lifecycle::prepare_unmaterialized_cook_admission(
+        agent_task_lifecycle::prepare_unmaterialized_cook_admission_for_supervisor(
             &cook_id,
             binding.expect("new admission binding"),
             state,
             &reason,
+            step_job.as_deref(),
         )?;
-        let _ = record;
         agent_task_lifecycle::recover_unmaterialized_cook_input_publication_in_store(
             &agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?,
             &cook_id,
         )?
     };
+    if let Some(guard) = key_guard {
+        guard.claim(&record.run_id)?;
+    }
     report_unmaterialized_cook_admission(cli, &record, readiness_state, output_file)
 }
 
@@ -1197,14 +1301,12 @@ fn report_unmaterialized_cook_admission(
         output["waiting_for"] = blocker["waiting_for"].clone();
         output["blocker"] = blocker;
     }
-    let stdout = homeboy::agents::agent_task_service::cook_identity_first_json(&output).map_err(
-        |error| {
-            Error::internal_json(
-                error.to_string(),
-                Some("serialize unmaterialized Cook admission".to_string()),
-            )
-        },
-    )?;
+    let stdout = serde_json::to_string_pretty(&output).map_err(|error| {
+        Error::internal_json(
+            error.to_string(),
+            Some("serialize unmaterialized Cook admission".to_string()),
+        )
+    })?;
     if let Some(path) = output_file {
         write_output_file(path, &stdout)?;
     }
@@ -2828,7 +2930,7 @@ fn reject_deferred_terminal_wait(
         .flat_map(|readiness| readiness.remediation_commands.iter().cloned())
         .collect::<Vec<_>>();
     hints.push("Run the same --wait command with an eligible ready runner or in CI, or retry when controller resource admission permits execution.".to_string());
-    hints.push("Omit --wait only to request durable asynchronous deferral; that acknowledgment is not terminal test verification.".to_string());
+    hints.push("Use --no-wait instead of --wait to request durable asynchronous deferral; that acknowledgment is not terminal test verification.".to_string());
     let mut error = Error::validation_invalid_argument(
         "wait",
         format!("review test --wait cannot obtain terminal execution evidence: controller resource admission refused execution and no eligible ready runner was admitted (readiness: {state}); no tests executed and nothing was queued"),
@@ -2906,7 +3008,7 @@ fn defer_until_runner_eligible(
         homeboy::core::daemon::LocalControllerJobClient::connect_current_build_recovering_idle()?;
     let job_id = local_detach::submit_step(&client, &request)?;
     let job = client.status(&job_id)?;
-    Ok(serde_json::json!({
+    let mut handoff = serde_json::json!({
         "schema": RUNNER_WAIT_STEP_SCHEMA,
         "status": "deferred",
         "command": "review test",
@@ -2919,7 +3021,11 @@ fn defer_until_runner_eligible(
             "watch_command": format!("homeboy daemon jobs watch {job_id}"),
             "ci_alternative": "Run the same command in CI or configure a ready Homeboy runner.",
         },
-    }))
+    });
+    // A deferred step has a daemon job ID, not a run ID. Its existing daemon
+    // watch command remains the way to observe that job without resubmitting.
+    crate::commands::review::add_handoff_commands(&mut handoff, &preflight.normalized_args, None);
+    Ok(handoff)
 }
 
 /// The step argv (after the program): the portable command pinned to the
@@ -2944,7 +3050,16 @@ fn runner_wait_step_args(
     for name in &overrides.secret_env_names {
         args.extend(["--runner-secret-env".to_string(), name.clone()]);
     }
-    args.extend(portable_args.iter().skip(1).cloned());
+    let (owned, passthrough) =
+        portable_args.split_at(crate::command_capability::homeboy_owned_args(portable_args).len());
+    args.extend(
+        owned
+            .iter()
+            .skip(1)
+            .filter(|arg| *arg != "--no-wait")
+            .cloned(),
+    );
+    args.extend_from_slice(passthrough);
     args
 }
 
@@ -3073,11 +3188,7 @@ fn run_split_placement_cook_with_runtime(
         return Ok(None);
     };
 
-    let cook_id = cook
-        .dispatch
-        .run_id
-        .clone()
-        .unwrap_or_else(|| format!("agent-task-{}", uuid::Uuid::new_v4()));
+    let cook_id = cook.dispatch.run_id.clone().unwrap_or_else(new_cook_id);
     let attempt_run_id = agent_task_lifecycle::cook_attempt_run_id(&cook_id, 1);
     let source_path = cook.dispatch.cwd.as_ref().map(PathBuf::from);
     let progress_reporter =
@@ -3465,7 +3576,6 @@ impl crate::agents::agent_task_service::AgentTaskCookAttemptDispatcher
                             job_overrides: self.job_overrides.clone(),
                         },
                         Some(&self.runner_id),
-                        Box::new(NoopLabDispatchObserver),
                     );
                     match outcome {
                         Err(error) if agent_task_lifecycle::preacceptance_retry_safe(run_id)? => {
@@ -3502,7 +3612,9 @@ impl crate::agents::agent_task_service::AgentTaskCookAttemptDispatcher
                     match agent_task_lifecycle::record_pre_execution_failure(
                         run_id,
                         &plan,
-                        "lab_handoff_preacceptance",
+                        error.details["pre_execution_phase"]
+                            .as_str()
+                            .unwrap_or("lab_handoff_preacceptance"),
                         &error,
                     ) {
                         Ok(_) => error.with_hint(recovery),
@@ -3759,10 +3871,6 @@ fn inline_portable_settings_profiles(
                 (&test.setting_args, "test")
             }
             _ => return Ok(args.to_vec()),
-        },
-        Commands::Bench(bench) => match bench.portable_settings() {
-            Some(settings) => (settings, "bench"),
-            None => return Ok(args.to_vec()),
         },
         _ => return Ok(args.to_vec()),
     };
@@ -4082,9 +4190,6 @@ fn source_path_for_generic_detached_lab_handoff(args: &[String]) -> homeboy::cor
 }
 
 fn lab_route_dispatch_timeout(command: &Commands) -> Option<std::time::Duration> {
-    if matches!(command, Commands::Trace(_)) {
-        return Some(lab_routing::lab_trace_dispatch_timeout());
-    }
     // An explicitly runner-scoped provider catalog read is still a diagnostic
     // read. Bound its dispatch so `--runner <id>` degrades to a labelled
     // dispatch-timeout error, with durable runner/job identity to follow, well
@@ -4547,6 +4652,9 @@ fn durable_lab_preacceptance_transport_error(
     selected_runner: &str,
     mut error: Error,
 ) -> Error {
+    if error.code == homeboy::core::ErrorCode::DependencyHydrationFailed {
+        return error;
+    }
     error.retryable = Some(true);
     let is_transport = matches!(
         error.code.as_str(),
@@ -4824,25 +4932,6 @@ fn has_lab_changed_files_json(args: &[String]) -> bool {
     })
 }
 
-/// Build the Lab dispatch observer for the parsed command. Only `trace`
-/// participates in dispatch observation; every other command uses the no-op
-/// observer. The core routing service owns the observation lifecycle; this
-/// adapter only supplies the implementation.
-fn lab_dispatch_observer(
-    cli: &Cli,
-    normalized_args: &[String],
-    runner_id: Option<&str>,
-) -> Box<dyn LabDispatchObserver> {
-    match &cli.command {
-        Commands::Trace(args) => {
-            crate::commands::trace::start_lab_dispatch_observation(args, normalized_args, runner_id)
-                .map(|observation| Box::new(observation) as Box<dyn LabDispatchObserver>)
-                .unwrap_or_else(|| Box::new(NoopLabDispatchObserver))
-        }
-        _ => Box::new(NoopLabDispatchObserver),
-    }
-}
-
 fn placement_outcome_target<'a>(
     retry_run_id: Option<&'a str>,
     detached_run_id: Option<&'a str>,
@@ -4940,6 +5029,7 @@ fn controller_owns_agent_task_lifecycle_command(cli: &Cli) -> homeboy::core::Res
             Some(&args.run_id)
         }
         AgentTaskCommand::Recover(args) => Some(&args.id),
+        AgentTaskCommand::Status(args) if args.batch.is_some() => return Ok(true),
         AgentTaskCommand::Status(args)
             if !args.exact
                 && crate::agents::agent_task_service::is_github_pull_request_url(&args.run_id) =>

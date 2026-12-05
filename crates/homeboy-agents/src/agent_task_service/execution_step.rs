@@ -433,6 +433,16 @@ pub fn admit_recovery_execution_step(
                 overrides: overrides.clone(),
                 regate: report.regate.clone().unwrap_or_default(),
             };
+            // A Lab-placed Cook's recovery step orchestrates work that runs on
+            // its runner, so controller-host load does not hold it beyond a
+            // bounded reserved slot (#20178). A regate whose gates run on this
+            // controller is heavy local work and keeps pressure admission.
+            let local_gates = report.step == super::CookRecoveryStep::Regate
+                && matches!(
+                    report.gate_placement,
+                    Some(homeboy_control_plane_contract::ControlPlaneGatePlacement::Local)
+                );
+            intent.step.orchestration = intent.runner.is_some() && !local_gates;
             // Recovery's gate/continuation adapter owns its recorded transport.
             // Waiting on the terminal source's runner would discard this step.
             intent.runner = None;
@@ -531,11 +541,15 @@ fn continuation_step_receipt(record: &AgentTaskRunRecord, status: &str) -> Value
 /// The `step_in_flight` refusal: the live step, how to watch it, and the
 /// verbs that stop or replace it (#19576).
 fn step_in_flight_receipt(run_id: &str, intent_id: &str, job_id: Option<&str>) -> Value {
+    // A step held by daemon admission has not started: name what holds it.
+    let blocker = super::step_admission_wait(intent_id);
     json!({
         "status": "step_in_flight",
         "run_id": run_id,
         "intent_id": intent_id,
         "job_id": job_id,
+        "summary": blocker.as_ref().and_then(|wait| wait["message"].as_str()),
+        "blocker": blocker,
         "status_command": format!("homeboy agent-task status {run_id} --watch"),
         "next_actions": [
             format!("homeboy agent-task status {run_id} --watch"),
@@ -678,6 +692,11 @@ pub fn recovery_step_projection(
     let progress = (state == "in_flight")
         .then(|| recovery_step_progress(job_id))
         .flatten();
+    // An in-flight step still queued in daemon admission is blocked there,
+    // not running (#20178).
+    let blocker = (state == "in_flight")
+        .then(|| super::step_admission_wait(intent_id))
+        .flatten();
     Some(json!({
         "step": step,
         "intent_id": intent_id,
@@ -686,6 +705,7 @@ pub fn recovery_step_projection(
         "exit_code": exit_code,
         "failure": failure,
         "progress": progress,
+        "blocker": blocker,
         "status_command": format!("homeboy agent-task status {} --watch", record.run_id),
     }))
 }

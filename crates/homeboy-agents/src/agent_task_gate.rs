@@ -3,6 +3,7 @@ pub use admission::{lab_admission_owner, lab_parent_job_id};
 pub mod data_inputs;
 pub mod execution_start;
 pub mod failure_excerpt;
+pub mod gate_weight;
 pub mod phases;
 pub mod placement;
 pub mod telemetry;
@@ -394,6 +395,11 @@ pub struct AgentTaskGateEnvironmentPolicy {
     pub data_inputs: Vec<data_inputs::GateInput>,
     #[serde(default)]
     pub requirements: AgentTaskGateRequirements,
+    /// Declared CPU weight per gate, keyed by the gate command as declared
+    /// (`--verify-weight N=COMMAND`). Overrides the gate's measured demand in
+    /// local and Lab admission (#20171).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cpu_weights: BTreeMap<String, usize>,
 }
 
 impl AgentTaskGateEnvironmentPolicy {
@@ -531,6 +537,7 @@ impl Default for AgentTaskGateEnvironmentPolicy {
             named_extensions: Vec::new(),
             data_inputs: Vec::new(),
             requirements: AgentTaskGateRequirements::default(),
+            cpu_weights: BTreeMap::new(),
         }
     }
 }
@@ -556,7 +563,7 @@ fn default_gate_no_progress_timeout_seconds() -> u64 {
 /// #18869).
 pub fn base_explainable(command: &str, repro: &[String]) -> bool {
     !repro.iter().any(|declared| declared == command)
-        && !homeboy_core::bench_compare::is_cook_gate_command(command)
+        && !homeboy_core::extension::workload::corpus::is_cook_gate_command(command)
 }
 
 /// Warning for a Cook that declares no repro gate: nothing shows its gates
@@ -998,10 +1005,10 @@ pub struct AgentTaskGateReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supervision_regate: Option<AgentTaskGateFailureEvidence>,
     /// Verdict, aggregate summary, and artifact path of a `--verify-bench`
-    /// gate, read from the evidence line `homeboy bench compare --cook-gate`
+    /// gate, read from the evidence line `homeboy workload compare --kind bench --cook-gate`
     /// emits (#18869).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bench_compare: Option<homeboy_core::bench_compare::BenchCompareGateEvidence>,
+    pub bench_compare: Option<homeboy_core::extension::workload::corpus::BenchCompareGateEvidence>,
 }
 
 /// Difference between the admitted candidate tree and the gate workspace
@@ -1331,6 +1338,7 @@ impl AgentTaskGateEnvironment {
             shared_cargo_target: self.cargo_target.as_ref().map(|_| true),
             admitted_component_id: None,
             component_cwd: self.component_cwd.clone(),
+            cpu_weights: BTreeMap::new(),
             data_inputs: self.data_inputs.clone(),
             extension_inputs: self
                 .extension_inputs
@@ -1474,6 +1482,11 @@ pub struct AgentTaskGateCapture {
 pub struct GateAdmissionWait {
     pub waiting_for: String,
     pub next_check_at: chrono::DateTime<chrono::Utc>,
+    /// CPUs the waiting gate reserves and where that came from (#20171).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_weight: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weight_source: Option<homeboy_core::lab_capacity::gate_weight::GateWeightSource>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -1892,6 +1905,30 @@ impl AgentTaskGateReport {
                 .is_some_and(telemetry::host_contended)
     }
 
+    /// A typed non-execution that will not improve when retried on this placement.
+    pub(crate) fn non_retryable_lab_failure(&self) -> bool {
+        self.lab_receipt
+            .as_ref()
+            .is_some_and(|receipt| receipt["retryable"] == false)
+    }
+
+    /// Project a deterministic Lab install failure when this gate is running
+    /// as an admission check, rather than judging a provider candidate.
+    pub(crate) fn lab_dependency_hydration_error(&self) -> Option<Error> {
+        let receipt = self.lab_receipt.as_ref()?;
+        if !self.non_retryable_lab_failure()
+            || receipt["error_code"] != homeboy_core::ErrorCode::DependencyStepFailed.as_str()
+            || receipt["stage"] != "dependency_setup"
+        {
+            return None;
+        }
+        Some(Error::new(
+            homeboy_core::ErrorCode::DependencyHydrationFailed,
+            receipt["diagnostic"]["message"].as_str().unwrap_or("Lab dependency hydration failed"),
+            serde_json::json!({"pre_execution_phase": "dependency_hydration", "artifact_ref": receipt["artifact_ref"]}),
+        ).with_retryable(false))
+    }
+
     /// Whether the gate environment failed before the command reached a
     /// verdict (a structured Homeboy setup error, a missing tool, disk or
     /// toolchain exhaustion). Like a supervision stop, this is infrastructure:
@@ -2123,6 +2160,7 @@ use environment_setup::*;
 mod cargo_selection_admission;
 
 mod preflight;
+pub(crate) mod preflight_reuse;
 pub use preflight::preflight_gate_toolchains;
 #[cfg(test)]
 use preflight::preflight_verify_gate_options;

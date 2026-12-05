@@ -7,11 +7,11 @@
 // Driven by env vars set by bench-runner.sh:
 //   HOMEBOY_COMPONENT_PATH       — project root
 //   HOMEBOY_COMPONENT_ID         — component id (goes into envelope)
-//   HOMEBOY_BENCH_ITERATIONS     — iterations per workload
-//   HOMEBOY_BENCH_WARMUP_ITERATIONS — discarded warmups per workload (default 1)
+//   HOMEBOY_BENCH_ITERATIONS     — iterations per workload (`iterations` setting)
+//   HOMEBOY_BENCH_WARMUP_ITERATIONS — discarded warmups per workload (`warmup` setting, default 1)
 //   HOMEBOY_BENCH_RESULTS_FILE   — where to write the envelope
 //   HOMEBOY_BENCH_LIST_ONLY      — when 1, emit scenario inventory only
-//   HOMEBOY_BENCH_ARGS_JSON      — optional JSON array of passthrough args for workloads
+//   HOMEBOY_BENCH_ARGS_JSON      — JSON array of `workload run -- <args>` passthrough args
 //   HOMEBOY_BENCH_PUBLIC_ARTIFACT_BASE_URL — optional public URL base for artifacts
 //
 // Discovers `bench/**/*.bench.{ts,mjs,js}` under the project root.
@@ -35,7 +35,7 @@
 // around the function call. peak_bytes captured via process.memoryUsage().rss
 // max across iterations. One warmup iteration per workload is discarded by
 // default (matches WP runner — JIT/module-cache settle time), but expensive
-// workloads may set HOMEBOY_BENCH_WARMUP_ITERATIONS=0 to disable it.
+// workloads may run with `--setting warmup=0` to disable it.
 //
 // PERCENTILE METHOD
 //
@@ -428,7 +428,10 @@ async function main() {
         .split(delimiter)
         .filter(Boolean)
         .map((file) => ({ file: resolve(PROJECT_PATH, file), source: 'rig' }));
-    const files = [...inTreeFiles, ...extraFiles].sort((a, b) => a.file.localeCompare(b.file));
+    const selected = new Set((process.env.HOMEBOY_BENCH_SCENARIOS ?? '').split(',').filter(Boolean));
+    const files = [...inTreeFiles, ...extraFiles]
+        .filter(({ file }) => !selected.size || selected.has(homeboyBenchScenarioId(file, /\.bench\.(ts|mjs|cjs|js)$/)))
+        .sort((a, b) => a.file.localeCompare(b.file));
 
     if (DEBUG) console.error(`DEBUG: discovered ${files.length} workloads under ${benchDir}`);
 

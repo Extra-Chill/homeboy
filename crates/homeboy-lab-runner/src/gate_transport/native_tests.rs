@@ -344,22 +344,16 @@ fn full_native_transport() {
         shared_before, shared_after,
         "only the separate shared tree changed"
     );
-    let rejected = during_transport.unwrap();
-    save(
-        &evidence,
-        "shared-mutation-during-transport.json",
-        &rejected,
-    );
-    // The controller refused the closure, so the gate has no verdict (#16932).
-    assert_eq!(rejected.status, AgentTaskGateStatus::Unavailable);
-    assert!(rejected.failure_evidence.is_none());
+    let settled = during_transport.unwrap();
+    save(&evidence, "shared-mutation-during-transport.json", &settled);
+    // The runner ran the sealed package, and the gate settles against it, not
+    // the controller's live directories (#20098).
     assert_eq!(
-        rejected.lab_receipt.as_ref().unwrap()["stage"],
-        "controller_closure_revalidation"
+        settled.status,
+        AgentTaskGateStatus::Succeeded,
+        "{settled:?}"
     );
-    assert!(rejected.lab_receipt.as_ref().unwrap()["artifact_ref"]
-        .as_str()
-        .is_some());
+    assert!(settled.stdout.contains("runner-used-sealed-shared"));
     save(
         &evidence,
         "shared-mutation-source-identities.json",
@@ -550,7 +544,7 @@ fn full_native_transport() {
         "verification-summary.json",
         &serde_json::json!({"private_transport":true,
         "baseline_replay":true,"remote_tool_probe":true,"remote_package_readiness":true,"package_digest_rejected":true,"unavailable_tool_rejected":true,
-        "candidate_mutation_rejected":true,"closure_drift_rejected":true,"shared_mutation_during_transport_rejected":true,"cancelled_child_reaped":true,
+        "candidate_mutation_rejected":true,"closure_drift_rejected":true,"shared_mutation_during_transport_settled_sealed":true,"cancelled_child_reaped":true,
         "public_projection_private_text_absent":true,"bounded_result":true,"deferred_not_passed":true,
         "installed_rust_tests_passed":count,"stale_admission_rejected":true,"unavailable_admission_rejected":true,"heartbeats":heartbeats.load(Ordering::SeqCst)}),
     );

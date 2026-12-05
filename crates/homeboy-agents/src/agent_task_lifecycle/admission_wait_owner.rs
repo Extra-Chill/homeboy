@@ -7,10 +7,14 @@
 //! is the one decision that such an owner has waited past
 //! [`ADMISSION_WAIT_TAKEOVER_SECONDS`]: the run classification reads it so
 //! `recover` becomes legal, and [`take_over_admission_waiting_owner_in_store`]
-//! is the one takeover every `recover` path performs before it claims the run.
+//! is the one takeover every `recover` path performs before it claims the run,
+//! committing an [`AdmissionWaitTakeover`] receipt through the typed
+//! [`AgentTaskAdvance::AdmissionWaitTakeover`] transition.
+//!
+//! [`AgentTaskAdvance::AdmissionWaitTakeover`]: super::AgentTaskAdvance::AdmissionWaitTakeover
 
 use chrono::{DateTime, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::run_owner::{OwnerLiveness, ProcessOwner};
@@ -37,9 +41,9 @@ pub(crate) fn pending_admission_wait(started_at: &str, blocker: &str) -> serde_j
 }
 
 /// A live run owner that has only been waiting for admission.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdmissionWaitingOwner {
-    pub schema: &'static str,
+    pub schema: String,
     pub owner_pid: u32,
     /// When the owner started waiting.
     pub waiting_since: String,
@@ -64,6 +68,15 @@ impl AdmissionWaitingOwner {
         }
         line
     }
+}
+
+/// Durable receipt that `recover` took the run over from an owner that was
+/// only waiting for admission. Written only by
+/// [`take_over_admission_waiting_owner_in_store`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdmissionWaitTakeover {
+    pub owner: AdmissionWaitingOwner,
+    pub taken_over_at: String,
 }
 
 /// The run's live waiting process when it has only waited for admission past the
@@ -97,7 +110,7 @@ pub(crate) fn admission_waiting_owner_at(
     }
     let owner_pid = owner.pid;
     Some(AdmissionWaitingOwner {
-        schema: ADMISSION_WAITING_OWNER_SCHEMA,
+        schema: ADMISSION_WAITING_OWNER_SCHEMA.to_string(),
         owner_pid,
         waiting_since: waiting_since.to_string(),
         waited_seconds,
@@ -137,17 +150,21 @@ pub fn take_over_admission_waiting_owner_in_store(
             ));
         }
     }
-    let receipt = json!({
-        "owner": owner,
-        "taken_over_at": Utc::now().to_rfc3339(),
-    });
-    lifecycle_store.mutate_record(run_id, |record| {
-        let Some(metadata) = record.metadata.as_object_mut() else {
-            return false;
-        };
-        metadata.remove("lab_admission_wait");
-        metadata.insert("admission_wait_takeover".to_string(), receipt.clone());
-        true
-    })?;
+    let receipt = AdmissionWaitTakeover {
+        owner: owner.clone(),
+        taken_over_at: Utc::now().to_rfc3339(),
+    };
+    lifecycle_store.advance_when(
+        run_id,
+        super::AgentTaskAdvance::AdmissionWaitTakeover,
+        |record, write| {
+            if let Some(metadata) = record.metadata.as_object_mut() {
+                metadata.remove("lab_admission_wait");
+            }
+            record.set_admission_wait_takeover(write, receipt.clone());
+            record.updated_at = Some(super::now_timestamp());
+            true
+        },
+    )?;
     Ok(Some(owner))
 }

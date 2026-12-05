@@ -5,7 +5,6 @@ pub use super::agent_task_aggregate::{
 };
 
 mod artifacts;
-pub mod bench_matrix_provider;
 mod candidate_commit;
 mod capabilities;
 mod command_policy;
