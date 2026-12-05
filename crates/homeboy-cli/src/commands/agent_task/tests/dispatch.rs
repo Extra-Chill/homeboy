@@ -2428,8 +2428,10 @@ fn cook_rejects_an_inactive_managed_destination_before_provider_execution() {
         )
         .expect_err("inactive managed destination must fail before execution");
 
-        assert_eq!(error.details["field"], "to_worktree");
-        assert!(error.message.contains("is no longer active"));
+        // A retired record is no claim on the handle (#20271); the removed
+        // checkout the operator supplied as --cwd is what refuses the Cook.
+        assert_eq!(error.details["field"], "cwd");
+        assert!(error.message.contains("cannot use --cwd checkout"));
         assert_eq!(executor.0.load(std::sync::atomic::Ordering::SeqCst), 0);
     });
 }

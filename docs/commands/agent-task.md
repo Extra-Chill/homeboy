@@ -40,6 +40,14 @@ the same branch. Cook refuses stacked PRs (PRs targeting a non-default
 branch) during destination preflight. After the parent branch is merged,
 retarget the PR to the repository's default branch on GitHub and rerun Cook.
 
+When the task worktree for the PR head was already retired, a PR-URL Cook
+re-materializes a fresh checkout of the PR's current head on the same handle
+and publishes to the same branch and PR; `--preview` reports the destination
+action `rematerialize` with the handle, branch and head SHA. A PR head that no
+longer exists on the remote, or lives in a deleted repository, is refused with
+`reason: pr_head_missing`; a head in another repository this Cook cannot push
+to is refused with `reason: pr_head_not_pushable`.
+
 `--repo` accepts a registered component slug (`blocks-engine`), a local
 checkout path (`~/Developer/blocks-engine`, or any clone whose remote matches a
 registered component), or a GitHub `owner/repo` (`Extra-Chill/blocks-engine`);

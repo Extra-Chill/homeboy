@@ -2029,6 +2029,10 @@ pub struct AgentTaskCookArgs {
     /// Issue routing decision persisted in output as cook_issue_resolution.
     #[arg(skip)]
     pub issue_resolution: Option<serde_json::Value>,
+    /// PR rework whose task worktree was retired: the handle, branch and PR
+    /// head SHA a fresh checkout is re-materialized from (#20271).
+    #[arg(skip)]
+    pub pull_request_rematerialize: Option<serde_json::Value>,
     /// Captured at CLI ingress when `--prompt -` is used. This survives route
     /// handoff and plan compilation without asking a later phase to reread stdin.
     #[arg(skip)]
