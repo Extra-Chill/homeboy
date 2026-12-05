@@ -212,8 +212,7 @@ pub fn admission_queue_blocker(record: &agent_task_lifecycle::AgentTaskRunRecord
             .unwrap_or(Value::Null);
         let blocker = lab["blocker"].as_str().unwrap_or("no admission slot");
         let since = &lab["started_at"];
-        let headline =
-            runner_wait_headline(runner.unwrap_or("the Lab runner"), blocker, &context, since);
+        let headline = runner_wait_headline(runner.unwrap_or("the Lab runner"), blocker, since);
         // The driver retries admission in-process: it holds no Lab queue
         // position, so no ETA can be estimated.
         let mut message = format!(
