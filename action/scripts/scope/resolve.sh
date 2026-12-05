@@ -13,6 +13,9 @@
 #   PR_HEAD_SHA        — PR head commit used for lint's committed file scope
 #   GITHUB_REPOSITORY  — full_name of the base repo
 #   SCOPE_INPUT        — auto | changed | full (default: auto)
+#   COMMANDS_INPUT     — raw commands input; operations-only invocations skip
+#                        base ancestry and use full scope
+#   HOMEBOY_PREPARE_ONLY — true when no commands run
 #
 # Outputs (GITHUB_ENV + GITHUB_OUTPUT):
 #   SCOPE_CONTEXT      — pr | push | cron | manual
@@ -21,6 +24,9 @@
 #   SCOPE_IS_FORK      — true | false
 
 set -euo pipefail
+
+# shellcheck source=action/scripts/core/command-categories.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../core/command-categories.sh"
 
 # ── Step 1: Determine execution context ──
 
@@ -67,8 +73,17 @@ case "${SCOPE_INPUT}" in
     ;;
 esac
 
+OPERATIONS_ONLY=false
+if [ "${HOMEBOY_PREPARE_ONLY:-false}" != "true" ] && commands_are_operations_only "${COMMANDS_INPUT:-}"; then
+  OPERATIONS_ONLY=true
+fi
+
 # PR base resolution supports differential gating independently of candidate scope.
-if [ "${SCOPE_CONTEXT}" = "pr" ] || [ "${SCOPE_INPUT}" = "changed" ]; then
+if [ "${OPERATIONS_ONLY}" = "true" ]; then
+  # Changed-file scope only feeds quality commands; operations never read it.
+  echo "Operations-only invocation: skipping changed-scope resolution (full scope)."
+  SCOPE_MODE="full"
+elif [ "${SCOPE_CONTEXT}" = "pr" ] || [ "${SCOPE_INPUT}" = "changed" ]; then
   if [ -n "${BASE_SHA:-}" ]; then
     # Fetch enough ancestry for three-dot diff (base...HEAD) to find the merge base.
     # GitHub's default checkout is --depth=1 (shallow), which only has the tip commits.
