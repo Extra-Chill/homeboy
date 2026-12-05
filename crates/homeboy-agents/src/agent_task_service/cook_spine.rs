@@ -3106,9 +3106,9 @@ fn decide_cook_attempt(
     ) {
         if let Some(resolution) = super::cook_external_resolution::external_resolution(
             lifecycle_store,
-            &options,
             &cook_id,
-            &promotion,
+            &options.finalization.base,
+            Some(&promotion),
         ) {
             return super::cook_external_resolution::supersede(
                 stores,

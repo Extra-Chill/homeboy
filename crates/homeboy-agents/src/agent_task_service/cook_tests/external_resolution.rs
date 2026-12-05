@@ -6,16 +6,23 @@ use homeboy_core::test_support::EnvVarGuard;
 
 /// A `gh` on PATH that answers every issue as closed as completed.
 fn install_resolved_tracker(home: &std::path::Path) -> EnvVarGuard {
+    install_tracker(home, r#"{"state":"CLOSED","stateReason":"COMPLETED"}"#)
+}
+
+/// A `gh` on PATH that answers every issue view with `issue`.
+fn install_tracker(home: &std::path::Path, issue: &str) -> EnvVarGuard {
     let bin = home.join("resolved-gh-bin");
     std::fs::create_dir_all(&bin).unwrap();
     homeboy_test_support::write_executable(
         bin.join("gh"),
-        r#"#!/bin/sh
+        &format!(
+            r#"#!/bin/sh
 if [ "$1 $2" = "issue view" ]; then
-  echo '{"state":"CLOSED","stateReason":"COMPLETED"}'; exit 0
+  echo '{issue}'; exit 0
 fi
 exit 1
-"#,
+"#
+        ),
         0o755,
     )
     .unwrap();
@@ -176,7 +183,7 @@ fn closed_tracker_between_attempts_supersedes_instead_of_retrying() {
             cook_id,
             &report,
             dispatches,
-            "https://github.com/example/fixture/issues/7 is closed as completed or merged",
+            "https://github.com/example/fixture/issues/7 is closed as completed, merged, or closed without merging",
         );
     });
 }
@@ -206,4 +213,114 @@ fn candidate_already_on_base_supersedes_instead_of_retrying() {
             &format!("candidate {candidate} is already contained in main"),
         );
     });
+}
+
+/// #20239: how a terminal continuation resumes the Cook.
+#[derive(Debug, Clone, Copy)]
+enum ContinuationEntry {
+    /// The Cook's worktree is still in place.
+    Resume,
+    /// Routine cleanup removed the Cook's worktree after its PR merged.
+    MissingWorkspace,
+}
+
+/// A notification transport that records every event it is handed.
+fn install_recording_transport(home: &std::path::Path) -> std::path::PathBuf {
+    let marker = home.join("notifications");
+    let script = format!(
+        "{{ echo \"$*\"; cat; echo; }} >> '{}'; printf '{{\"status\":\"delivered\"}}'",
+        marker.display()
+    );
+    let mut manifest: homeboy_extension_contract::ExtensionManifest =
+        serde_json::from_value(serde_json::json!({
+            "name": "Test transport",
+            "version": "1.0.0",
+            "notification_transports": [{
+                "schema": homeboy_extension_contract::notification_transport_config::NOTIFICATION_TRANSPORT_SCHEMA,
+                "id": "test.cook",
+                "command": ["sh", "-c", script],
+            }]
+        }))
+        .unwrap();
+    manifest.id = "cook-notify-test".to_string();
+    homeboy_core::config::save(&manifest).unwrap();
+    let mut config = homeboy_core::defaults::load_config();
+    config.notifications.default_transport = Some("test.cook".to_string());
+    homeboy_core::defaults::save_config(&config).unwrap();
+    marker
+}
+
+/// A terminal continuation first asks whether the Cook's task was resolved
+/// outside it. A resolved task settles `superseded` without an alert whether
+/// or not its workspace survived; an unresolved one resumes as before, and a
+/// missing workspace still fails and pages.
+#[test]
+fn terminal_continuation_settles_a_resolved_task_as_superseded_without_an_alert() {
+    use super::candidate_continuation::{
+        accepted_detached_dispatcher, continue_terminal, with_own_green_gates,
+    };
+    use ContinuationEntry::*;
+
+    for (entry, resolved, expected_status, alerts) in [
+        (Resume, true, "superseded", false),
+        (Resume, false, "draft_published", false),
+        (MissingWorkspace, true, "superseded", false),
+        (MissingWorkspace, false, "durable_failure", true),
+    ] {
+        with_own_green_gates(|options, target| {
+            let case = format!("{entry:?} resolved={resolved}");
+            let scratch = tempfile::tempdir().unwrap();
+            let marker = install_recording_transport(scratch.path());
+            let _gh = install_tracker(
+                scratch.path(),
+                if resolved {
+                    r#"{"state":"CLOSED","stateReason":"COMPLETED"}"#
+                } else {
+                    r#"{"state":"OPEN","stateReason":null}"#
+                },
+            );
+            let (cook_id, run_id) = (&options.identity.cook_id, &options.identity.initial_run_id);
+            let recipes = CookRecipeStore::from_current_data_root().unwrap();
+            let mut recipe = recipes.load_recipe(cook_id).unwrap();
+            recipe.source_refs = vec!["https://github.com/example/fixture/issues/7".to_string()];
+            recipes.persist_recipe(&recipe).unwrap();
+            if matches!(entry, MissingWorkspace) {
+                std::fs::remove_dir_all(&target).unwrap();
+            }
+            recipes
+                .enqueue_terminal_continuation(cook_id, run_id)
+                .unwrap();
+            let mut backend = CaptureBackend {
+                hydrate_run_id: Some(run_id.clone()),
+                ..Default::default()
+            };
+            let _ = crate::agent_task_service::run_terminal_cook_continuation(
+                &recipes,
+                cook_id,
+                run_id,
+                &accepted_detached_dispatcher,
+                |cook_id, run_id| {
+                    continue_terminal(cook_id, run_id, &mut backend)
+                        .map(|result| (result.exit_code, result.value.disposition, None))
+                },
+                Value::Null,
+                Value::Null,
+            );
+
+            let record = test_lifecycle_store().read_record(run_id).unwrap();
+            let state = agent_task_lifecycle::CookRunState::of(&record);
+            assert_eq!(state.status.as_str(), expected_status, "{case}: {state:?}");
+            if resolved {
+                assert_eq!(backend.create_count, 0, "{case}: nothing is published");
+                let outcome = serde_json::to_value(record.terminal_outcome()).unwrap();
+                assert_eq!(outcome["kind"], "resolved_externally", "{case}: {outcome}");
+            }
+            let notifications = std::fs::read_to_string(&marker).unwrap_or_default();
+            assert_eq!(
+                notifications.contains("needs attention"),
+                alerts,
+                "{case}: {notifications}"
+            );
+        });
+    }
 }

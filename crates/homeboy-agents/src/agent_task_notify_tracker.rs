@@ -8,7 +8,7 @@
 //! attempt loop before it admits another attempt (#20209).
 //!
 //! The probe fails open. Anything short of a definite "closed as completed"
-//! (issue) or "merged" (pull request) answer — no recipe, no GitHub issue ref, `gh` missing, unauthenticated,
+//! (issue) or "merged or closed" (pull request) answer — no recipe, no GitHub issue ref, `gh` missing, unauthenticated,
 //! slow, or malformed output — leaves the announcement exactly as it was.
 
 use serde_json::Value;
@@ -73,10 +73,11 @@ pub(super) fn closed_as_completed(view: &Value) -> bool {
             .is_some_and(|reason| reason.eq_ignore_ascii_case("completed"))
 }
 
-/// `gh pr view --json state` says the pull request merged. A pull request
-/// closed without merging did not land the work.
-pub(super) fn merged(view: &Value) -> bool {
-    view["state"].as_str() == Some("MERGED")
+/// `gh pr view --json state` says the pull request merged or was closed
+/// without merging. Either way nothing is left for the Cook to deliver to it
+/// (#20239).
+pub(super) fn merged_or_closed(view: &Value) -> bool {
+    matches!(view["state"].as_str(), Some("MERGED" | "CLOSED"))
 }
 
 /// The kind of GitHub thread a tracker names, which decides what resolves it.
@@ -84,12 +85,12 @@ pub(super) fn merged(view: &Value) -> bool {
 pub(crate) enum TrackerKind {
     /// Resolved when closed as completed.
     Issue,
-    /// Resolved when merged.
+    /// Resolved when merged or closed.
     PullRequest,
 }
 
 /// The tracker that resolves `source_refs`, when every GitHub issue among them
-/// is closed as completed and every GitHub pull request is merged. `None` when
+/// is closed as completed and every GitHub pull request is merged or closed. `None` when
 /// there is no GitHub thread to ask or any of them is still open, closed
 /// without resolution, or unknown.
 pub(super) fn resolved_tracker_in(
@@ -130,7 +131,7 @@ pub(crate) fn resolved_tracker(
 fn gh_thread_resolved(thread: &GithubIssueRef, kind: TrackerKind) -> bool {
     let (command, fields, resolved): (&str, &str, fn(&Value) -> bool) = match kind {
         TrackerKind::Issue => ("issue view", "state,stateReason", closed_as_completed),
-        TrackerKind::PullRequest => ("pr view", "state", merged),
+        TrackerKind::PullRequest => ("pr view", "state", merged_or_closed),
     };
     let command = format!(
         "gh {command} {} -R {}/{} --json {fields}",
@@ -217,9 +218,9 @@ mod tests {
     }
 
     #[test]
-    fn only_a_merged_pull_request_counts_as_resolution() {
-        assert!(merged(&json!({"state": "MERGED"})));
-        assert!(!merged(&json!({"state": "CLOSED"})));
-        assert!(!merged(&json!({"state": "OPEN"})));
+    fn a_merged_or_closed_pull_request_counts_as_resolution() {
+        assert!(merged_or_closed(&json!({"state": "MERGED"})));
+        assert!(merged_or_closed(&json!({"state": "CLOSED"})));
+        assert!(!merged_or_closed(&json!({"state": "OPEN"})));
     }
 }
