@@ -3476,7 +3476,7 @@ fn consume_claimed_with_dispatcher_policy(
         };
         // A superseded attempt runs no pass; its successor carries the Cook.
         if super::cook_lineage::replacement_successor(&recipe.attempts, &run_id).is_some() {
-            return Ok(true);
+            return Ok(Some(false));
         }
         if let Some(publication) = lifecycle_store
             .read_record(&run_id)
