@@ -5,7 +5,7 @@ use std::path::{Component, Path, PathBuf};
 
 use homeboy_core::{git, Error, Result};
 use serde::Serialize;
-use serde_yml::Value;
+use serde_yaml_ng::Value;
 
 #[derive(Serialize)]
 pub struct WorkflowPlan {
@@ -84,7 +84,7 @@ pub fn plan(
             step: None,
         };
         let raw = std::fs::read_to_string(&path).map_err(|err| io_error(&path, &err))?;
-        match serde_yml::from_str::<Value>(&raw) {
+        match serde_yaml_ng::from_str::<Value>(&raw) {
             Ok(workflow) if pull_request(&workflow).is_some() => {
                 if include_run_steps || contains_homeboy_action(&workflow) {
                     workflows.push((source, workflow));

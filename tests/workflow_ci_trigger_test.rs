@@ -1,16 +1,16 @@
-use serde_yml::Value;
+use serde_yaml_ng::Value;
 
 fn ci_workflow() -> Value {
     let raw = include_str!("../.github/workflows/ci.yml");
-    serde_yml::from_str(raw).expect("ci.yml is valid YAML")
+    serde_yaml_ng::from_str(raw).expect("ci.yml is valid YAML")
 }
 
 fn release_workflow() -> Value {
     let raw = include_str!("../.github/workflows/release.yml");
-    serde_yml::from_str(raw).expect("release.yml is valid YAML")
+    serde_yaml_ng::from_str(raw).expect("release.yml is valid YAML")
 }
 
-// `on` is a YAML 1.1 boolean, so serde_yml may key the trigger map as `true`;
+// `on` is a YAML 1.1 boolean, so a YAML 1.1 parser may key the trigger map as `true`;
 // handling both keeps the assertions implementable either way.
 fn on_field(workflow: &Value) -> Value {
     workflow
