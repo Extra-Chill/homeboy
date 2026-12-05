@@ -4,6 +4,13 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.531.1] - 2026-12-05
+
+### Fixed
+- keep attached exec alive through transport outages and report daemon cancellation
+- end a Cook as superseded when its task was resolved outside Homeboy
+- requeue Cooks when Lab capacity is exhausted
+
 ## [0.531.0] - 2026-12-05
 
 ### Added
