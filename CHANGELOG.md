@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.531.0] - 2026-12-05
+
+### Added
+- land Cook batches in rank order
+
 ## [0.530.3] - 2026-12-05
 
 ### Changed
