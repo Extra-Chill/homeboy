@@ -296,7 +296,7 @@ fn supervise_adopted(
         .ok()
         .flatten();
     while root_is_live(pid, ticks) {
-        if job.is_cancelled() {
+        if super::replacement_stop::cancellation_actionable(&job) {
             let _ = crate::process::terminate_isolated_process_group(pid, CANCEL_GRACE);
             return;
         }

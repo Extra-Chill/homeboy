@@ -46,7 +46,12 @@ struct RestartedDaemon {
 }
 
 impl RestartedDaemon {
-    fn serve(job: Job, lease_file: PathBuf, gate_holds_reservation: bool) -> Self {
+    fn serve(
+        job: Job,
+        lease_file: PathBuf,
+        gate_holds_reservation: bool,
+        re_adoptable: bool,
+    ) -> Self {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("restarted daemon");
         listener
             .set_nonblocking(true)
@@ -79,7 +84,7 @@ impl RestartedDaemon {
                 if path == cancel_path {
                     cancellations.fetch_add(1, Ordering::SeqCst);
                 }
-                let active = serde_json::json!({"runner_id": RUNNER, "job_id": job.id, "operation": "runner.exec", "source": "runner-daemon", "kind": "gate", "status": "running", "command": "gate", "started_at_ms": 1, "updated_at_ms": 1, "elapsed_ms": 0, "heartbeat_age_ms": 0, "re_adoptable": true});
+                let active = serde_json::json!({"runner_id": RUNNER, "job_id": job.id, "operation": "runner.exec", "source": "runner-daemon", "kind": "gate", "status": "running", "command": "gate", "started_at_ms": 1, "updated_at_ms": 1, "elapsed_ms": 0, "heartbeat_age_ms": 0, "re_adoptable": re_adoptable});
                 let restarted =
                     std::fs::read_to_string(&lease_file).unwrap_or_default() == NEW_LEASE;
                 let (status, body) = match path.as_str() {
@@ -121,7 +126,7 @@ impl RestartedDaemon {
                     ),
                     "/jobs" | "/jobs?jobs=omit" => (
                         "200 OK",
-                        serde_json::json!({"success": true, "data": {"body": {"active_runner_jobs": [{"job_id": job.id, "re_adoptable": true}], "stale_runner_jobs": []}}}),
+                        serde_json::json!({"success": true, "data": {"body": {"active_runner_jobs": [{"job_id": job.id, "re_adoptable": re_adoptable}], "stale_runner_jobs": []}}}),
                     ),
                     "/admissions" if gate_holds_reservation && restarted => (
                         "409 Conflict",
@@ -275,7 +280,7 @@ case "$url" in
     printf '%s\n' '{"version":"__VERSION__","build_identity":{"display":"__IDENTITY__","git_commit":"test","git_dirty":false}}'
     ;;
   */jobs|*/jobs\?jobs=omit)
-    printf '%s\n' '{"success":true,"data":{"body":{"active_runner_jobs":[{"job_id":"__JOB__","re_adoptable":true}],"stale_runner_jobs":[]}}}'
+    printf '%s\n' '{"success":true,"data":{"body":{"active_runner_jobs":[{"job_id":"__JOB__","re_adoptable":__RE_ADOPTABLE__}],"stale_runner_jobs":[]}}}'
     ;;
   *)
     exit 22
@@ -320,6 +325,7 @@ fn render(template: &str, replacements: &[(&str, &str)]) -> String {
 fn connected_runner_with_re_adoptable_job(
     home: &tempfile::TempDir,
     service_managed: bool,
+    re_adoptable: bool,
 ) -> RestartFixture {
     let job_uuid = uuid::Uuid::new_v4();
     let job_id = job_uuid.to_string();
@@ -348,6 +354,7 @@ fn connected_runner_with_re_adoptable_job(
         },
         home.path().join("remote-daemon-lease"),
         !service_managed,
+        re_adoptable,
     );
 
     let homeboy = home.path().join("remote-homeboy");
@@ -371,6 +378,10 @@ fn connected_runner_with_re_adoptable_job(
         ("__IDENTITY__", NEW_IDENTITY),
         ("__OLD_IDENTITY__", OLD_IDENTITY),
         ("__JOB__", job_id.as_str()),
+        (
+            "__RE_ADOPTABLE__",
+            if re_adoptable { "true" } else { "false" },
+        ),
     ];
     homeboy_test_support::write_executable(&homeboy, render(FAKE_HOMEBOY, &replacements), 0o755)
         .expect("write remote homeboy");
@@ -568,49 +579,57 @@ fn assert_observer_follows_job_to_terminal(fixture: &RestartFixture) {
     );
 }
 
+/// Point the controller's session at the live daemon and seed a verified
+/// release slot for `NEW_VERSION`, so convergence runs the production
+/// materializer without a network download. Returns the promoted slot and its
+/// invocation log.
+fn seed_release_upgrade(home: &tempfile::TempDir, fixture: &RestartFixture) -> (PathBuf, PathBuf) {
+    let mut live = fixture.previous.clone();
+    live.local_url = Some(fixture.daemon.url());
+    live.local_port = Some(
+        fixture
+            .daemon
+            .address
+            .rsplit_once(':')
+            .unwrap()
+            .1
+            .parse()
+            .unwrap(),
+    );
+    live.remote_daemon_address = Some(fixture.daemon.address.clone());
+    let roots = homeboy_core::paths::PathRoots::from_environment().unwrap();
+    let path = homeboy_core::paths::runner_controller_session_file_in_root(
+        roots.config(),
+        RUNNER,
+        &crate::connection::controller_id(),
+    );
+    std::fs::write(path, serde_json::to_vec(&live).unwrap()).unwrap();
+    let promoted_log = home.path().join("promoted-homeboy.log");
+    let script = std::fs::read_to_string(&fixture.homeboy).unwrap().replace(
+        fixture.homeboy_log.to_str().unwrap(),
+        promoted_log.to_str().unwrap(),
+    );
+    let old = std::fs::read_to_string(&fixture.homeboy)
+        .unwrap()
+        .replace(NEW_VERSION, "0.283.0")
+        .replace(NEW_IDENTITY, OLD_IDENTITY);
+    homeboy_test_support::write_executable(&fixture.homeboy, old, 0o755).unwrap();
+    // Seed a verified immutable slot: convergence still runs the production
+    // materializer, without downloading a release from the network.
+    let sha = homeboy_engine_primitives::content_hash::sha256_hex(script.as_bytes());
+    let slots = home.path().join("_homeboy_binaries");
+    let promoted = slots.join(format!("homeboy-{sha}/homeboy"));
+    std::fs::create_dir_all(promoted.parent().unwrap()).unwrap();
+    homeboy_test_support::write_executable(&promoted, script, 0o755).unwrap();
+    std::fs::write(slots.join(format!(".release-v{NEW_VERSION}.sha256")), sha).unwrap();
+    (promoted, promoted_log)
+}
+
 #[test]
 fn upgrade_under_gate_load_converges_without_cancelling_the_gate() {
     crate::test_support::with_isolated_home(|home| {
-        let fixture = connected_runner_with_re_adoptable_job(home, false);
-
-        let mut live = fixture.previous.clone();
-        live.local_url = Some(fixture.daemon.url());
-        live.local_port = Some(
-            fixture
-                .daemon
-                .address
-                .rsplit_once(':')
-                .unwrap()
-                .1
-                .parse()
-                .unwrap(),
-        );
-        live.remote_daemon_address = Some(fixture.daemon.address.clone());
-        let roots = homeboy_core::paths::PathRoots::from_environment().unwrap();
-        let path = homeboy_core::paths::runner_controller_session_file_in_root(
-            roots.config(),
-            RUNNER,
-            &crate::connection::controller_id(),
-        );
-        std::fs::write(path, serde_json::to_vec(&live).unwrap()).unwrap();
-        let promoted_log = home.path().join("promoted-homeboy.log");
-        let script = std::fs::read_to_string(&fixture.homeboy).unwrap().replace(
-            fixture.homeboy_log.to_str().unwrap(),
-            promoted_log.to_str().unwrap(),
-        );
-        let old = std::fs::read_to_string(&fixture.homeboy)
-            .unwrap()
-            .replace(NEW_VERSION, "0.283.0")
-            .replace(NEW_IDENTITY, OLD_IDENTITY);
-        homeboy_test_support::write_executable(&fixture.homeboy, old, 0o755).unwrap();
-        // Seed a verified immutable slot: convergence still runs the production
-        // materializer, without downloading a release from the network.
-        let sha = homeboy_engine_primitives::content_hash::sha256_hex(script.as_bytes());
-        let slots = home.path().join("_homeboy_binaries");
-        let promoted = slots.join(format!("homeboy-{sha}/homeboy"));
-        std::fs::create_dir_all(promoted.parent().unwrap()).unwrap();
-        homeboy_test_support::write_executable(&promoted, script, 0o755).unwrap();
-        std::fs::write(slots.join(format!(".release-v{NEW_VERSION}.sha256")), sha).unwrap();
+        let fixture = connected_runner_with_re_adoptable_job(home, false, true);
+        let (promoted, promoted_log) = seed_release_upgrade(home, &fixture);
         let (updated, skipped) =
             crate::upgrade_runners::upgrade_configured_runners(Some(NEW_IDENTITY), &[], &[], None)
                 .expect("default runner convergence");
@@ -675,10 +694,61 @@ fn upgrade_under_gate_load_converges_without_cancelling_the_gate() {
     });
 }
 
+/// #20228: convergence never stops a daemon whose active job a restart would
+/// lose. It reports the restart pending with the command that performs it,
+/// promotes nothing, and leaves the daemon serving its job.
+#[test]
+fn upgrade_defers_the_restart_while_a_job_would_not_be_re_adopted() {
+    crate::test_support::with_isolated_home(|home| {
+        let fixture = connected_runner_with_re_adoptable_job(home, false, false);
+        let (promoted, promoted_log) = seed_release_upgrade(home, &fixture);
+        let (updated, skipped) =
+            crate::upgrade_runners::upgrade_configured_runners(Some(NEW_IDENTITY), &[], &[], None)
+                .expect("default runner convergence");
+        assert!(updated.is_empty(), "{updated:?}");
+        let [pending] = skipped.as_slice() else {
+            panic!("one pending runner expected: {skipped:?}")
+        };
+        let reason = &pending.detail;
+        assert!(
+            reason.contains("pending") && reason.contains(&fixture.job_id),
+            "{pending:?}"
+        );
+        assert!(
+            pending
+                .recovery_commands
+                .iter()
+                .any(|command| command.contains("refresh-homeboy")),
+            "{pending:?}"
+        );
+        assert_eq!(
+            crate::load(RUNNER)
+                .unwrap()
+                .settings
+                .homeboy_path
+                .as_deref(),
+            fixture.homeboy.to_str(),
+            "nothing is promoted while the restart is deferred"
+        );
+        assert!(
+            daemon_invocations(&promoted_log)
+                .iter()
+                .chain(daemon_invocations(&fixture.homeboy_log).iter())
+                .all(|(_, argv)| !argv.starts_with("daemon stop")),
+            "a busy daemon is never stopped"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&fixture.lease_file).unwrap(),
+            OLD_LEASE
+        );
+        let _ = promoted;
+    });
+}
+
 #[test]
 fn service_refresh_repoints_and_restarts_the_unit_in_place_and_keeps_its_re_adoptable_job() {
     crate::test_support::with_isolated_home(|home| {
-        let fixture = connected_runner_with_re_adoptable_job(home, true);
+        let fixture = connected_runner_with_re_adoptable_job(home, true, true);
         let promoted = home.path().join("promoted-homeboy");
         std::fs::copy(&fixture.homeboy, &promoted).expect("promote binary");
 
@@ -715,6 +785,21 @@ fn service_refresh_repoints_and_restarts_the_unit_in_place_and_keeps_its_re_adop
             .map(|(link, _)| home.path().join(link))
             .expect("unit runs the stable binary link");
         assert_eq!(std::fs::read_link(link).expect("binary link"), promoted);
+        // #20228: the runner records who replaced its daemon.
+        let initiator: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(
+                home.path()
+                    .join(crate::connection::daemon_state_dir())
+                    .join("replacement-initiator.json"),
+            )
+            .expect("replacement initiator record"),
+        )
+        .expect("initiator JSON");
+        assert_eq!(initiator["binary"], promoted.to_str().unwrap());
+        assert_eq!(
+            initiator["controller_id"],
+            crate::connection::controller_id()
+        );
         let systemctl = std::fs::read_to_string(&fixture.systemctl_log).expect("systemctl log");
         // The unit's daemon stops and starts around the job adoption;
         // `KillMode=process` and the separate job tree unit keep the job.

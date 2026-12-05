@@ -351,7 +351,8 @@ impl RunnerExecWork {
             &plan,
             &execution_context,
             Box::new(move || {
-                driver_cancellation.load(Ordering::SeqCst) || cancel_job.is_cancelled()
+                driver_cancellation.load(Ordering::SeqCst)
+                    || super::replacement_stop::cancellation_actionable(&cancel_job)
             }),
             Some(progress_sink),
             true,

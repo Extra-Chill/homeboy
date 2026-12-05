@@ -50,6 +50,7 @@ pub mod orchestration;
 mod patch_capture;
 pub mod recovery_actions;
 mod remote_runner;
+mod replacement_stop;
 #[cfg(test)]
 mod restart_safe_jobs_tests;
 mod router;

@@ -1198,7 +1198,7 @@ fn run_step(mut checkpoint: StepJobCheckpoint, job: &ControllerJobHandle) -> Res
 
     let mut child_wait = step_child_wait(&checkpoint.request);
     loop {
-        if job.is_cancelled() {
+        if super::replacement_stop::cancellation_actionable(job.job()) {
             record_cgroup_usage(&job_id, cgroup.as_ref());
             let _ = stop_child(&child, cgroup.as_ref());
             let _ = process.wait();
@@ -1680,7 +1680,7 @@ fn supervise_adopted(
     job: &ControllerJobHandle,
 ) -> Result<()> {
     loop {
-        if job.is_cancelled() {
+        if super::replacement_stop::cancellation_actionable(job.job()) {
             return stop_child(child, cgroup);
         }
         match child_state(child) {
@@ -2708,6 +2708,56 @@ mod tests {
                 );
                 std::thread::sleep(Duration::from_millis(20));
             }
+        });
+    }
+
+    /// #20228: a daemon stopping for replacement never signals a step's tree,
+    /// even when it observes a cancellation; its successor acts on that.
+    #[test]
+    fn a_stopping_daemon_never_signals_its_running_step() {
+        with_isolated_home(|home| {
+            let marker = home.path().join("grandchild.pid");
+            let script = format!("sleep 60 & echo $! > {}; wait", marker.display());
+            let request = request(&script, EnvMaterializationPlan::default());
+            register_step_job_driver();
+            let lease = format!("stopping-lease-{}", uuid::Uuid::new_v4());
+            let harness = ControllerJobHarness::durable_queued(
+                Arc::new(StepJobDriver),
+                to_value(&request).unwrap(),
+                &home.path().join("step-jobs.sqlite"),
+                &lease,
+            )
+            .unwrap();
+            harness.start_via_controller_boundary().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !marker.exists() {
+                assert!(Instant::now() < deadline, "grandchild never started");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            let grandchild: u32 = std::fs::read_to_string(&marker)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+
+            super::super::replacement_stop::mark_lease_stopping(&lease);
+            crate::daemon::cancel_controller_job(
+                harness.job().unwrap().id,
+                "cancelled while the daemon stops",
+                harness.store(),
+            )
+            .unwrap();
+            std::thread::sleep(Duration::from_millis(500));
+            let stopping = homeboy_engine_primitives::command::process_is_running(grandchild);
+            let still_running = !harness.job().unwrap().status.is_terminal();
+
+            // The successor acts on the cancellation once it owns the step.
+            super::super::replacement_stop::clear_lease_stopping(&lease);
+            let job = harness.wait_until_terminal().unwrap();
+            assert!(stopping, "a stopping daemon signalled its step's tree");
+            assert!(still_running, "a stopping daemon settled its step");
+            assert_eq!(job.status, crate::api_jobs::JobStatus::Cancelled);
         });
     }
 
