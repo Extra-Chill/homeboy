@@ -875,11 +875,7 @@ fn admit_cook_spine(
             || !options.gates.private_verify.is_empty()
             || options.gates.test_execution_plan.is_some())
     {
-        if let Some(base) = options.workspace.task_base_sha.clone().or_else(|| {
-            options.identity.initial_plan.metadata["cook_workspace_base"]["sha"]
-                .as_str()
-                .map(str::to_string)
-        }) {
+        if let Some(base) = pinned_cook_base_sha(&options) {
             let admission = run_cook_startup_phase(
                 lifecycle_store,
                 durable_observer,
@@ -980,11 +976,7 @@ fn admit_cook_spine(
         )
         .is_none_or(|evidence| !evidence.reproduces())
     {
-        let base_sha = options.workspace.task_base_sha.clone().or_else(|| {
-            options.identity.initial_plan.metadata["cook_workspace_base"]["sha"]
-                .as_str()
-                .map(str::to_string)
-        });
+        let base_sha = pinned_cook_base_sha(&options);
         let evidence = run_cook_startup_phase(
             lifecycle_store,
             durable_observer,
