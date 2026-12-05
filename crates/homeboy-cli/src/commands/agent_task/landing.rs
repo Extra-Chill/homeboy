@@ -393,21 +393,14 @@ fn advance(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usi
             "head mismatch: PR head {sha}; Cook has no verified pushed publication SHA"
         ))
     })?;
-    let ordered_base = if args.ordered {
-        if pr["mergeStateStatus"] == "UNKNOWN" {
-            return child.record(
-                "waiting",
-                json!({"reason": "awaiting mergeability", "sha": sha}),
-            );
-        }
-        Some(compare_base(&child.repo, &pr, sha)?)
-    } else {
-        None
-    };
-    let base = ordered_base.as_ref().map_or_else(
-        || pr["baseRefOid"].as_str().unwrap_or_default(),
-        |(base, _)| base.as_str(),
-    );
+    if pr["mergeStateStatus"] == "UNKNOWN" {
+        return child.record(
+            "waiting",
+            json!({"reason": "awaiting mergeability", "sha": sha}),
+        );
+    }
+    let (base, behind) = compare_base(&child.repo, &pr, sha)?;
+    let base = base.as_str();
     validate_head(
         &child.repo,
         publication,
@@ -418,9 +411,9 @@ fn advance(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usi
     if pr["mergeStateStatus"] == "DIRTY" {
         return repair(child, args, sha, "Landing found merge conflicts. Rebase onto the PR base, repair conflicts, rerun gates and update this same PR.");
     }
-    // Ordered landing refreshes stale children even when they are still
-    // waiting for their turn or for CI. Never merge on checks for a stale base.
-    if ordered_base.as_ref().is_some_and(|(_, behind)| *behind) {
+    // Refresh stale children even when they are still waiting for their turn
+    // or for CI. Never merge on checks earned against a stale base.
+    if behind {
         if child.events.iter().any(|event| {
             event["action"] == "update"
                 && event["detail"]["sha"] == sha
@@ -432,7 +425,9 @@ fn advance(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usi
             );
         }
         if child.count("update") >= max_updates {
-            return Err(Error::internal_unexpected("base update budget exhausted"));
+            return Err(Error::internal_unexpected(format!(
+                "stale_base: head {sha} is behind base {base} and the base update budget is exhausted"
+            )));
         }
         child.record("update", json!({"sha": sha, "base": base}))?;
         gh(&["pr", "update-branch", &child.url])?;
@@ -455,6 +450,28 @@ fn advance(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usi
     if checks.iter().all(green) {
         if !may_merge {
             return child.record("waiting", json!({"reason": "checks green; awaiting earlier children in the ordered queue", "sha": sha}));
+        }
+        // A workflow added to the base after the branch point is invisible to
+        // the head's rollup. Wait one observation for it, then block.
+        let base_branch = pr["baseRefName"]
+            .as_str()
+            .ok_or_else(|| Error::internal_unexpected("PR has no base branch"))?;
+        let base_runs = gh_json(&["api", &base_check_runs_endpoint(&child.repo, base_branch)])?;
+        if let Some(missing) = missing_base_checks(checks, &base_runs).into_iter().next() {
+            let reason = format!(
+                "required check missing: {missing} ran on {base_branch} but not on this head"
+            );
+            if child.events.iter().any(|e| {
+                e["action"] == "waiting"
+                    && e["detail"]["sha"] == sha
+                    && e["detail"]["reason"] == reason.as_str()
+            }) {
+                return Err(Error::internal_unexpected(reason));
+            }
+            return child.record(
+                "waiting",
+                json!({"reason": reason, "check": missing, "sha": sha}),
+            );
         }
         if pr["isDraft"] == true {
             child.record("ready", json!({"sha": sha}))?;
@@ -567,10 +584,7 @@ fn advance(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usi
             json!({"test": test, "sha": sha, "fingerprint": fingerprint}),
         )?;
     }
-    if pr["mergeStateStatus"] == "BEHIND" && child.count("update") < max_updates {
-        child.record("update", json!({"sha": sha, "fingerprint": fingerprint}))?;
-        gh(&["pr", "update-branch", &child.url])?;
-    } else if child.count("rerun") < args.max_reruns {
+    if child.count("rerun") < args.max_reruns {
         child.record("rerun", json!({"sha": sha, "fingerprint": fingerprint}))?;
         for run in failures
             .into_iter()
@@ -724,6 +738,23 @@ fn pending(c: &Value) -> bool {
     } else {
         c["state"] == "PENDING" || c["state"] == "EXPECTED"
     }
+}
+/// Checks that ran on the base tip but never on the head. Skipped, neutral and
+/// unfinished base runs prove nothing about the head and are ignored.
+fn missing_base_checks(head_checks: &[Value], base: &Value) -> Vec<String> {
+    let head = head_checks.iter().map(check_name).collect::<BTreeSet<_>>();
+    base["check_runs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| r["status"] == "completed")
+        .filter(|r| r["conclusion"] != "skipped" && r["conclusion"] != "neutral")
+        .filter_map(|r| r["name"].as_str())
+        .filter(|name| !head.contains(name))
+        .map(str::to_string)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }
 /// Baseline check runs come from the PR's own base branch, never a fixed name.
 fn base_check_runs_endpoint(repo: &str, base_branch: &str) -> String {

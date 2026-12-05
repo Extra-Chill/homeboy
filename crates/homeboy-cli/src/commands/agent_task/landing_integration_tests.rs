@@ -119,6 +119,23 @@ fn fanout_help_names_ship_batch_input() {
 
 #[cfg(unix)]
 fn run_ordered_ship(closed: bool, skip_blocked: bool) -> (Value, i32, Vec<String>) {
+    let mut flags = vec!["--ordered"];
+    if skip_blocked {
+        flags.push("--skip-blocked");
+    }
+    let files: &[&str] = if closed { &["closed"] } else { &[] };
+    run_ship(&flags, files, 0, 3)
+}
+
+/// Run Ship against a fake forge. `files` toggle forge behavior, `merged_before`
+/// advances the base tip before Ship starts, and `children` are PRs 1..=n.
+#[cfg(unix)]
+fn run_ship(
+    flags: &[&str],
+    files: &[&str],
+    merged_before: usize,
+    children: usize,
+) -> (Value, i32, Vec<String>) {
     use homeboy::core::test_support::EnvVarGuard;
 
     // Model a base that changes with each merge. A branch update creates a
@@ -168,6 +185,13 @@ case "$1 $2" in
         printf '{"base_commit":{"sha":"base-%s"},"behind_by":%s}' "$base" "$((base - at))"
         ;;
       */compare/base-*) printf '{"status":"identical"}' ;;
+      */commits/main/check-runs*)
+        extra=''
+        if [ -f base-only-check ]; then
+          extra=',{"name":"Package tests","status":"completed","conclusion":"success"}'
+        fi
+        printf '{"check_runs":[{"name":"test","status":"completed","conclusion":"success"},{"name":"skipped-on-base","status":"completed","conclusion":"skipped"}%s]}' "$extra"
+        ;;
       *) exit 2 ;;
     esac
     ;;
@@ -178,10 +202,11 @@ esac
     crate::test_support::with_isolated_home(|home| {
         let root = home.path();
         homeboy_test_support::write_executable(&root.join("gh"), FORGE, 0o755).unwrap();
-        std::fs::write(root.join("merges"), "").unwrap();
+        // PR 0 never exists; each line only advances the base tip.
+        std::fs::write(root.join("merges"), "0\n".repeat(merged_before)).unwrap();
         std::fs::write(root.join("actions"), "").unwrap();
-        if closed {
-            std::fs::write(root.join("closed"), "").unwrap();
+        for file in files {
+            std::fs::write(root.join(file), "").unwrap();
         }
         let _forge = EnvVarGuard::set("SHIP_FORGE_DIR", root.display().to_string());
         let _path = EnvVarGuard::set("PATH", format!("{}:/usr/bin:/bin", root.display()));
@@ -189,7 +214,6 @@ esac
             "homeboy",
             "agent-task",
             "ship",
-            "--ordered",
             "--poll-seconds",
             "1",
             "--timeout-seconds",
@@ -197,10 +221,8 @@ esac
         ]
         .map(str::to_string)
         .to_vec();
-        if skip_blocked {
-            argv.push("--skip-blocked".into());
-        }
-        for number in 1..=3 {
+        argv.extend(flags.iter().map(|flag| flag.to_string()));
+        for number in 1..=children {
             let cook = format!("cook-{number}");
             publish(&cook, number);
             argv.extend(["--child".to_string(), format!("{cook}={}", pr(number))]);
@@ -256,4 +278,51 @@ fn ordered_ship_stops_on_a_block_unless_skipping_is_explicit() {
             assert_eq!(result["children"][1]["timed_out"], false);
         }
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn unordered_ship_updates_a_stale_head_before_merging() {
+    // The base moved after publication; CLEAN and green checks are stale.
+    let (result, code, actions) = run_ship(&[], &[], 1, 1);
+    assert_eq!(code, 0, "{result}");
+    assert_eq!(actions, ["update 1 base-1", "merge 1"]);
+    let events = result["children"][0]["events"].as_array().unwrap();
+    let merge = events.iter().find(|e| e["action"] == "merge").unwrap();
+    assert_eq!(merge["detail"]["sha"], "update-1-1");
+
+    // Without an update budget the stale head is blocked, never merged.
+    let (result, code, actions) = run_ship(&["--max-updates", "0"], &[], 1, 1);
+    assert_eq!(code, 1);
+    assert!(actions.is_empty(), "{actions:?}");
+    let child = &result["children"][0];
+    assert_eq!(child["state"], "blocked");
+    assert!(child["operator_reason"]
+        .as_str()
+        .unwrap()
+        .starts_with("stale_base:"));
+    assert!(result["failure"]["summary"]
+        .as_str()
+        .unwrap()
+        .contains("stale_base"));
+}
+
+#[cfg(unix)]
+#[test]
+fn ship_blocks_when_the_base_tip_ran_a_check_the_head_lacks() {
+    let (result, code, actions) = run_ship(&[], &["base-only-check"], 0, 1);
+    assert_eq!(code, 1, "{result}");
+    assert!(actions.is_empty(), "{actions:?}");
+    let child = &result["children"][0];
+    assert_eq!(child["state"], "blocked");
+    let reason = child["operator_reason"].as_str().unwrap();
+    assert!(
+        reason.starts_with("required check missing: Package tests"),
+        "{reason}"
+    );
+    assert!(child["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["action"] == "waiting" && e["detail"]["check"] == "Package tests"));
 }
