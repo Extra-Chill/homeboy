@@ -4,6 +4,17 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.530.3] - 2026-12-05
+
+### Changed
+- one owner for the pinned Cook base SHA, plus a pinned-candidate gate regression test
+
+### Fixed
+- skip shell-defined functions in gate executable preflight
+- name the binding admission gate and project the base_gates phase
+- stall watchdog names the recorded wait and stops paging capacity queues
+- reclaim a finished branch claimant at another path, preserving its residue
+
 ## [0.530.2] - 2026-12-05
 
 ### Changed
