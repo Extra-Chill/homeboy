@@ -771,9 +771,11 @@ are not flagged, and untracked worktree files are not candidate evidence.
 
 Before Cook pushes a PR branch, it checks the target tip. If the tip has moved
 since the original gates ran, Cook merges the candidate onto that tip and reruns
-its recorded gates in an isolated checkout. A merge conflict, a non-passing gate,
-or further target movement before push stops publication. The completion reports
-the original gated base, the observed target tip, and whether Cook re-verified.
+its recorded gates in an isolated checkout. A merge conflict or a non-passing gate
+stops publication. Cook pushes the commit on the tip it verified; later target
+movement is ordinary PR drift that the PR's own checks cover, so an active
+target cannot starve publication. The completion reports the original gated
+base, the observed target tip, and whether Cook re-verified.
 
 ### Gate execution and reports
 
