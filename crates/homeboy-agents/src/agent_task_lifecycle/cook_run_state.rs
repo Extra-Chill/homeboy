@@ -608,6 +608,7 @@ fn unsettled_success(record: &AgentTaskRunRecord) -> Option<UnsettledSuccess> {
         Some(
             CookStatus::IntentionalNoChange
                 | CookStatus::NoCandidate
+                | CookStatus::Superseded
                 | CookStatus::Gate(homeboy_lifecycle_contract::GateVerdict::NoChanges)
         )
     ) {
@@ -838,6 +839,9 @@ impl CookRunState {
         }
         if let Some(unsettled) = self.unsettled_success {
             return Some(unsettled.describe());
+        }
+        if self.status == CookRunStatus::Cook(CookStatus::Superseded) {
+            return Some("task resolved outside Homeboy; nothing left to publish".to_string());
         }
         Some(
             match self.phase {

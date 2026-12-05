@@ -3096,6 +3096,30 @@ fn decide_cook_attempt(
         promotion: Some(promotion.clone()),
         feedback: Some(feedback.clone()),
     });
+    // Before another attempt or a final gate failure, a task already resolved
+    // outside this Cook ends it as superseded instead (#20209).
+    if matches!(
+        feedback_status,
+        AgentTaskCookLoopStatus::RetryRequested
+            | AgentTaskCookLoopStatus::RetriesExhausted
+            | AgentTaskCookLoopStatus::Gate(GateVerdict::GateFailed)
+    ) {
+        if let Some(resolution) = super::cook_external_resolution::external_resolution(
+            lifecycle_store,
+            &options,
+            &cook_id,
+            &promotion,
+        ) {
+            return super::cook_external_resolution::supersede(
+                stores,
+                cook_id,
+                &run_id,
+                attempts,
+                &resolution,
+            )
+            .map(ControlFlow::Break);
+        }
+    }
 
     match feedback_status {
         AgentTaskCookLoopStatus::IntentionalNoChange => {

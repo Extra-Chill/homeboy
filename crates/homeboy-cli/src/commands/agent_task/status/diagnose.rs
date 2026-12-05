@@ -384,6 +384,12 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
         &mut value,
         Some(homeboy::agents::agent_task_service::cook_summary(&record)),
     );
+    // A Cook whose task was resolved outside it names the evidence (#20209).
+    if let Some(outcome @ agent_task_lifecycle::CookTerminalOutcome::ResolvedExternally { .. }) =
+        record.terminal_outcome()
+    {
+        value["terminal_outcome"] = json!(outcome);
+    }
     attach_gate_cleanup_warnings(&mut value, &record);
     attach_recorded_gate_and_hydration_evidence(&mut value, &record);
     super::super::candidate_location::attach_candidate_location(&mut value, &record);

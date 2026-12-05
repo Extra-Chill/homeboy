@@ -8,6 +8,8 @@ use super::*;
 pub(super) struct Work {
     pub component: Option<String>,
     pub cancelled: bool,
+    /// The task was resolved outside the Cook (#20209).
+    superseded: bool,
     pub state: Option<crate::agent_task_lifecycle::CookRunState>,
     task: String,
     pub pr: Option<String>,
@@ -27,6 +29,8 @@ impl Work {
         }
         let outcome = if self.cancelled {
             "cancelled"
+        } else if kind == NotifyEventKind::Completed && self.superseded {
+            "superseded"
         } else if kind == NotifyEventKind::Completed {
             "succeeded"
         } else {
@@ -76,6 +80,10 @@ pub(super) fn metadata(report: &AgentTaskCookReport, component: Option<&str>) ->
 
     let mut facts = Vec::new();
     let mut links = Vec::new();
+    let superseded = report.status == homeboy_core::cook_status::CookStatus::Superseded;
+    if let Some(reason) = report.stop_reason.as_ref().filter(|_| superseded) {
+        facts.push(("Resolved externally".to_string(), reason.clone()));
+    }
     if let Some(relationships) = finalization
         .and_then(|value| value.pointer("/review_dossier/source_relationships"))
         .and_then(Value::as_array)
@@ -151,6 +159,7 @@ pub(super) fn metadata(report: &AgentTaskCookReport, component: Option<&str>) ->
     Work {
         component,
         cancelled,
+        superseded,
         state,
         task: task_title,
         pr,

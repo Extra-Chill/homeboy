@@ -11255,6 +11255,9 @@ mod verify_ci;
 #[path = "cook_tests/lazy_baseline.rs"]
 mod lazy_baseline;
 
+#[path = "cook_tests/external_resolution.rs"]
+mod external_resolution;
+
 /// Run operator gates on the applied candidate through the regate gate path,
 /// placed where a regate of the recorded Cook places them.
 fn regate_with_gates(
