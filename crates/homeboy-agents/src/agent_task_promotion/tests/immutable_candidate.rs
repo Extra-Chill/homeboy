@@ -133,15 +133,25 @@ fn ordered_fail_fast_inherited_then(
     });
 }
 
+/// A gate that also fails on base does not verify the candidate (#19943):
+/// it keeps its baseline-red evidence but still blocks finalization.
 #[test]
-fn ordered_fail_fast_inherited_then_passing_gate_promotes() {
+fn ordered_fail_fast_inherited_then_passing_gate_blocks_on_the_inherited_gate() {
     ordered_fail_fast_inherited_then("test -f provider", |report| {
         assert_eq!(
             report.deterministic_gates[1].status,
             crate::agent_task_gate::AgentTaskGateStatus::Succeeded
         );
-        assert_eq!(report.status, AgentTaskPromotionStatus::Applied);
-        assert!(report.applied_with_passing_verdict());
+        assert_eq!(
+            report.status,
+            AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed)
+        );
+        assert!(!report.applied_with_passing_verdict());
+        let blockers: Vec<_> = report
+            .finalization_blocking_gates()
+            .map(|gate| gate.id.as_str())
+            .collect();
+        assert_eq!(blockers, ["gate-1"]);
         assert!(report
             .operator_notification
             .message
@@ -157,14 +167,14 @@ fn ordered_fail_fast_inherited_then_regression_reports_the_second_gate() {
             AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed)
         );
         let blockers: Vec<_> = report.finalization_blocking_gates().collect();
-        assert_eq!(blockers.len(), 1);
-        assert_eq!(blockers[0].id, "gate-2");
+        assert_eq!(blockers.len(), 2);
+        assert_eq!(blockers[1].id, "gate-2");
         assert_eq!(
-            blockers[0].status,
+            blockers[1].status,
             crate::agent_task_gate::AgentTaskGateStatus::Failed
         );
         assert_eq!(
-            blockers[0].baseline_comparison.as_ref().unwrap().result,
+            blockers[1].baseline_comparison.as_ref().unwrap().result,
             crate::agent_task_gate::AgentTaskGateDifferentialResult::CandidateRegression
         );
         assert!(report

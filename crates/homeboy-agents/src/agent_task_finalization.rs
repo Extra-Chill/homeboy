@@ -1117,12 +1117,8 @@ pub(crate) fn validate_finalization_gates(gates: &[HomeboyGateResult]) -> Result
     }
     let red: Vec<String> = gates
         .iter()
-        .filter(|gate| {
-            !matches!(
-                gate.status,
-                HomeboyGateStatus::Passed | HomeboyGateStatus::AcceptedInheritedFailure
-            )
-        })
+        // A gate that also fails on base does not verify the candidate (#19943).
+        .filter(|gate| gate.status != HomeboyGateStatus::Passed)
         .map(|gate| format!("{}={:?}", gate.name, gate.status))
         .collect();
     if !red.is_empty() {

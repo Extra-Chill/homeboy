@@ -1011,9 +1011,9 @@ fn every_wedged_cook_state_has_one_progressing_recovery_step() {
 }
 
 /// #17508: recovery step selection and the publication guard apply one
-/// passing verdict to an applied candidate's gates. A proven inherited
-/// failure passes, so the step recovery selects for it publishes instead of
-/// deadlocking between a refused publish and refused replacement gates.
+/// passing verdict to an applied candidate's gates. A gate the base also
+/// fails does not verify the candidate (#19943), so like a real failure it
+/// selects a regate, never publication; a green gate set publishes.
 #[test]
 fn applied_candidate_gate_verdicts_select_a_completing_recovery_step() {
     use crate::agent_task_gate::{
@@ -1066,8 +1066,8 @@ fn applied_candidate_gate_verdicts_select_a_completing_recovery_step() {
                 .record_promotion(run, serde_json::to_value(&promotion).unwrap())
                 .unwrap();
             let plan = crate::agent_task_service::plan_cook_recovery(cook).unwrap();
-            if second == AgentTaskGateStatus::Failed {
-                // A real failure never selects publication; a regate with
+            if second != AgentTaskGateStatus::Succeeded {
+                // A failed or baseline-red gate never selects publication; a regate with
                 // operator gates is admitted for it.
                 assert_ne!(plan.step, CookRecoveryStep::Publish, "{second:?}: {plan:?}");
                 let (report, exit) = crate::agent_task_service::recover_cook(

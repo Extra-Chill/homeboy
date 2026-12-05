@@ -2540,15 +2540,13 @@ mod tests {
                         == AgentTaskGateStatus::AcceptedInheritedFailure,
                     accepted
                 );
+                // A gate the base also fails does not verify the candidate
+                // (#19943): the promotion stays gate-failed either way.
                 assert_eq!(
                     promotion.status,
-                    if accepted {
-                        crate::agent_task_promotion::AgentTaskPromotionStatus::Applied
-                    } else {
-                        crate::agent_task_promotion::AgentTaskPromotionStatus::Gate(
-                            GateVerdict::GateFailed,
-                        )
-                    }
+                    crate::agent_task_promotion::AgentTaskPromotionStatus::Gate(
+                        GateVerdict::GateFailed,
+                    )
                 );
             }
         });
