@@ -3474,9 +3474,10 @@ fn consume_claimed_with_dispatcher_policy(
                 false,
             ));
         };
-        // A superseded attempt runs no pass; its successor carries the Cook.
+        // A superseded attempt runs no pass; its successor carries the Cook,
+        // so it announces no terminal.
         if super::cook_lineage::replacement_successor(&recipe.attempts, &run_id).is_some() {
-            return Ok(true);
+            return Ok(Some(false));
         }
         if let Some(publication) = lifecycle_store
             .read_record(&run_id)
