@@ -390,7 +390,7 @@ fn advance(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usi
     let record = homeboy::agents::agent_task_lifecycle::exact_record(&selected.run_id)?;
     let publication = publication_sha(&record.metadata).ok_or_else(|| {
         Error::internal_unexpected(format!(
-            "head mismatch: PR head {sha}; Cook has no verified pushed publication SHA"
+            "head mismatch: PR head {sha}; Cook has no verified pushed publication SHA or gated candidate"
         ))
     })?;
     if pr["mergeStateStatus"] == "UNKNOWN" {
@@ -403,7 +403,7 @@ fn advance(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usi
     let base = base.as_str();
     validate_head(
         &child.repo,
-        publication,
+        &publication,
         sha,
         base,
         &args.allowed_operator_commits,
@@ -606,8 +606,10 @@ fn compare_base(repo: &str, pr: &Value, head: &str) -> Result<(String, bool)> {
     }
 }
 
-// Prefer the explicit post-push identity; older receipts already retain the remote read-back.
-fn publication_sha(metadata: &Value) -> Option<&str> {
+/// The commit the PR head must descend from. Prefer the explicit post-push
+/// identity (older receipts retain the remote read-back). A Cook an operator
+/// published itself has no proof; its gated candidate is the publication.
+fn publication_sha(metadata: &Value) -> Option<String> {
     let proof = &metadata["cook_delivery"]["artifacts"]["finalization"]["publication_proof"];
     [
         "/publication_sha",
@@ -620,6 +622,12 @@ fn publication_sha(metadata: &Value) -> Option<&str> {
             .pointer(path)
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
+    })
+    .map(str::to_string)
+    .or_else(|| {
+        homeboy::agents::agent_task_service::CookDelivery::from_run_metadata(metadata)?
+            .gated_candidate_sha()
+            .map(str::to_string)
     })
 }
 
@@ -838,13 +846,56 @@ mod tests {
         json!({"commit": {"tree": {"sha": tree}}, "parents": ps.iter().map(|sha| json!({"sha": sha})).collect::<Vec<_>>()})
     }
 
+    /// A Cook's delivery record whose gates passed on candidate `cand`.
+    fn gated_cook(proof: Value) -> Value {
+        json!({"cook_delivery": {
+            "schema": homeboy::agents::agent_task_service::COOK_DELIVERY_SCHEMA,
+            "delivery": {
+                "state": "verified",
+                "candidate": {
+                    "promotion": "applied",
+                    "candidate": {"base_sha": "b", "candidate_sha": "cand", "tree_sha": "t"},
+                    "target_applied": true
+                },
+                "gates": [{"state": "succeeded"}]
+            },
+            "artifacts": {"finalization": {"publication_proof": proof}}
+        }})
+    }
+
     #[test]
-    fn published_identity_is_remote_not_candidate() {
-        let metadata = json!({"cook_delivery": {"artifacts": {"finalization": {"publication_proof": {
-            "binding": {"candidate_sha": "pre-push", "remote_sha": "pushed"}
-        }}}}});
-        assert_eq!(publication_sha(&metadata), Some("pushed"));
+    fn pr_head_must_be_the_cook_publication_or_its_gated_candidate() {
+        let pushed =
+            gated_cook(json!({"binding": {"candidate_sha": "cand", "remote_sha": "pushed"}}));
+        let operator_published = gated_cook(Value::Null);
         assert_eq!(publication_sha(&json!({})), None);
+        for (cook, publication) in [(&pushed, "pushed"), (&operator_published, "cand")] {
+            assert_eq!(publication_sha(cook).as_deref(), Some(publication));
+            let merge = format!("{publication}-merged");
+            for (head, lands) in [
+                (publication, true),
+                (merge.as_str(), true),
+                ("unrelated", false),
+            ] {
+                let result = validate_head_with(publication, head, "base", &[], |path| {
+                    Ok(match path.strip_prefix("commits/") {
+                        Some(sha) if sha == publication => commit("published", &["parent"]),
+                        Some(sha) if sha == merge => {
+                            commit("merged", &[publication, "base-parent"])
+                        }
+                        Some("unrelated") => commit("unrelated", &[]),
+                        _ if path == "compare/base-parent...base" => json!({"status": "ahead"}),
+                        _ => panic!("unexpected request {path}"),
+                    })
+                });
+                assert_eq!(result.is_ok(), lands, "{publication} <- {head}: {result:?}");
+                if let Err(error) = result {
+                    assert!(error.message.starts_with(&format!(
+                        "head mismatch: PR head {head}, Cook publication {publication}"
+                    )));
+                }
+            }
+        }
     }
 
     #[test]

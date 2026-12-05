@@ -359,18 +359,12 @@ fn status_without_ci(args: StatusArgs) -> CmdResult<Value> {
                 .get("candidate_ref")
                 .cloned()
                 .unwrap_or(Value::Null);
-            if agent_task_service::CookDelivery::from_run_metadata(&record.metadata).is_some_and(
-                |delivery| {
-                    delivery.gates.iter().any(|gate| {
-                        gate.state
-                            == homeboy::agents::agent_task_gate::AgentTaskGateStatus::Succeeded
-                    })
-                },
-            ) {
-                value["gated_sha"] = promotion
-                    .pointer("/candidate/candidate_sha")
-                    .cloned()
-                    .unwrap_or(Value::Null);
+            if let Some(delivery) =
+                agent_task_service::CookDelivery::from_run_metadata(&record.metadata)
+            {
+                if let Some(sha) = delivery.gated_candidate_sha() {
+                    value["gated_sha"] = json!(sha);
+                }
             }
             value["tree"] = promotion
                 .pointer("/candidate/tree_sha")

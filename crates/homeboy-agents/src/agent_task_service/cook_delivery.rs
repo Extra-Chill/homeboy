@@ -767,6 +767,20 @@ impl CookDelivery {
         self.promotion() == Some(AgentTaskPromotionStatus::VerificationPending)
     }
 
+    /// The candidate commit a recorded gate passed on (`gated_sha`): the
+    /// commit an operator may publish when the Cook did not publish it.
+    pub fn gated_candidate_sha(&self) -> Option<&str> {
+        if !self
+            .gates
+            .iter()
+            .any(|gate| gate.state == AgentTaskGateStatus::Succeeded)
+        {
+            return None;
+        }
+        let candidate = self.candidate.as_ref()?.candidate.as_ref()?;
+        Some(candidate.candidate_sha.as_str())
+    }
+
     /// A publication receipt was recorded, whatever it proves.
     pub fn has_publication_receipt(&self) -> bool {
         self.publication.is_some()

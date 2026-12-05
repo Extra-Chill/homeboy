@@ -49,11 +49,14 @@ skipped conclusions); named required checks must exist. Empty rollups never
 merge. Merges are pinned to the checked head SHA. Landing deletes only the remote
 head branch, so a local worktree holding the branch cannot fail a merge. Landing uses the selected
 Cook's verified remote publication SHA, not its pre-publication candidate.
+When the Cook has no publication proof because an operator published its
+candidate (for example a `candidate_recoverable` Cook stalled after its gates
+passed), landing uses the Cook's gated candidate SHA (`gated_sha`) instead.
 A recreated commit with the same tree and parents is equivalent. Subsequent
 first-parent commits must be merges whose other parents are ancestors of the
 current base, or full SHAs explicitly trusted with repeatable
 `--allow-operator-commit SHA`. Author names and commit messages never grant trust.
-Unapproved commits, missing publication receipts and unrelated heads produce a
+Unapproved commits, a Cook with neither a publication receipt nor a gated candidate, and unrelated heads produce a
 `blocked` event naming the mismatch instead of polling until the deadline.
 
 Every observation that waits records a durable `waiting` event with its reason,
