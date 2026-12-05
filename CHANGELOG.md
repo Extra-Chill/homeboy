@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.531.8] - 2026-12-05
+
+### Fixed
+- never ship a stale head; always check base freshness before merging
+
 ## [0.531.7] - 2026-12-05
 
 ### Fixed
