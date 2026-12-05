@@ -2,6 +2,11 @@
 
 All notable changes to Homeboy Action will be documented in this file.
 
+## [2.29.2] - 2026-12-05
+
+### Changed
+- skip changed-scope resolution for operations-only invocations
+
 ## [2.29.1] - 2026-12-04
 
 ### Changed
