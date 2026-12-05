@@ -106,6 +106,102 @@ fn workflow_job_stall_watchdog_reports_and_only_settles_proven_runs() {
 }
 
 #[test]
+fn workflow_job_stall_watchdog_names_the_recorded_wait() {
+    // (step-child progress, Cook run wait, expected kind/status, expected reason)
+    for (child_progress, run_wait, kind, reason) in [
+        (
+            Some(json!({"waiting_for": "lab_capacity", "queue_position": 17, "active_slots": 25})),
+            None,
+            "\"progress\"",
+            "Lab capacity (queue position 17, 25 live) for 31 min",
+        ),
+        (
+            None,
+            Some(json!({
+                "waiting_for": "gate_readiness_probe",
+                "detail": "gate readiness probe (gate toolchains)",
+            })),
+            "\"needs_attention\"",
+            "gate readiness probe (gate toolchains) for 31 min",
+        ),
+    ] {
+        with_isolated_home(|home| {
+            let mut manifest: homeboy_extension_contract::ExtensionManifest = serde_json::from_value(json!({
+                "name": "Offline transport", "version": "1.0.0",
+                "notification_transports": [{
+                    "schema": homeboy_extension_contract::notification_transport_config::NOTIFICATION_TRANSPORT_SCHEMA,
+                    "id": "offline.test", "command": ["false"]
+                }]
+            })).unwrap();
+            manifest.id = "offline-test".into();
+            crate::config::save(&manifest).unwrap();
+            let store = JobStore::open_without_reconciliation(
+                &home.path().join(crate::paths::OBSERVATION_DB_FILENAME),
+            )
+            .unwrap();
+            let mut request = request(
+                json!({
+                    "schema": "homeboy/workflow/v1", "id": "watchdog",
+                    "steps": [{"id": "cook", "foreach": [1], "cook": {"prompt": "fix {{item}}"}}]
+                }),
+                home.path(),
+            );
+            request.notification_route = Some(
+                crate::notification_route::NotificationRoute::new("offline.test", "thread")
+                    .unwrap(),
+            );
+            register_workflow_run_outcome_resolver(Arc::new(|_| WorkflowRunOutcome::Pending));
+            let started = now_ms();
+            let wait = run_wait.clone().map(|mut wait| {
+                wait["since"] = json!(chrono::DateTime::from_timestamp_millis(started as i64)
+                    .unwrap()
+                    .to_rfc3339());
+                wait
+            });
+            register_workflow_run_progress_resolver(Arc::new(move |_| {
+                wait.clone()
+                    .map(|wait| json!({"state": "running", "wait": wait}))
+            }));
+            let id = admit(&store, &request);
+            let (state, commands) = advance(
+                &request.definition,
+                &request.initial_state(),
+                &Event::Start,
+                started,
+            );
+            commit_without_start(&request, id, &state, &commands, &store);
+            let key = state.steps["cook"].items[0].key.as_ref().unwrap();
+            let child = store.controller_job_for_key(key).unwrap();
+            store.claim_controller_execution(child.id, false).unwrap();
+            if let Some(progress) = &child_progress {
+                store
+                    .append_event(
+                        child.id,
+                        JobEventKind::Progress,
+                        None,
+                        Some(progress.clone()),
+                    )
+                    .unwrap();
+            }
+            let now = now_ms() + 31 * 60_000;
+            stall_watchdog::observe_stalls(&store, now, Duration::from_secs(1800)).unwrap();
+            let pending = crate::notify_outbox::pending_entries();
+            assert_eq!(pending.len(), 1);
+            let entry = serde_json::to_string(&pending[0]).unwrap();
+            assert!(entry.contains(kind), "{entry}");
+            assert!(entry.contains(reason), "{entry}");
+            assert_eq!(
+                entry.contains("\"stalled\""),
+                kind.contains("needs_attention"),
+                "{entry}"
+            );
+            stall_watchdog::observe_stalls(&store, now, Duration::from_secs(1800)).unwrap();
+            assert_eq!(crate::notify_outbox::pending_entries().len(), 1);
+        });
+    }
+}
+
+#[test]
 fn workflow_job_errors_preserve_redacted_io_and_lock_diagnostics() {
     use crate::daemon::step_job::StepJobDriver;
 
