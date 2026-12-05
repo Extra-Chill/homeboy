@@ -79,7 +79,6 @@ pub mod bench_diagnostics;
 pub mod bench_distribution;
 pub mod bench_gate;
 pub mod bench_metric_preset;
-pub mod bench_responsiveness;
 pub mod bench_result;
 pub mod bench_results;
 pub mod bench_stage;
@@ -99,7 +98,6 @@ pub use bench_diagnostics::{
 pub use bench_distribution::BenchRunDistribution;
 pub use bench_gate::{BenchGate, BenchGateOp, BenchGateResult};
 pub use bench_metric_preset::{BenchMetricPolicyPreset, BenchMetricPolicyPresetKind};
-pub use bench_responsiveness::{BenchFailureMemorySample, BenchResponsivenessSummary};
 pub use bench_result::{
     BenchChildCommandFailure, BenchMemory, BenchMetricPhase, BenchMetricPolicy, BenchMetrics,
     BenchNodeRuntime, BenchProvenance, BenchProvenanceLink, BenchRunExecution, BenchRunnerMetadata,

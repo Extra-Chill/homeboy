@@ -12,7 +12,6 @@
     "test.failures": true,
     "test.coverage": false,
     "bench.results": true,
-    "bench.responsiveness": true,
     "trace.results": true,
     "fix.results": true,
     "fuzz.results": true,

@@ -2,7 +2,6 @@
 
 use super::json::Json;
 use std::fs;
-use std::io::Write;
 use std::path::Path;
 
 /// `{"path":..,"kind"?:..,"label"?:..}` artifact reference.
@@ -15,40 +14,6 @@ pub fn artifact_ref(path: &str, kind: &str, label: &str) -> Json {
         entries.push(("label".to_string(), Json::string(label)));
     }
     Json::Object(entries)
-}
-
-pub use homeboy_engine_primitives::now_ms;
-
-/// Append one responsiveness ping line to `file`.
-pub fn responsiveness_ping(file: &str, started_ms: i64, label: &str) -> Result<(), String> {
-    let now = chrono::Utc::now();
-    let mut ping = vec![
-        (
-            "at".to_string(),
-            Json::String(now.format("%Y-%m-%dT%H:%M:%SZ").to_string()),
-        ),
-        (
-            "t_ms".to_string(),
-            Json::int((now.timestamp_millis() - started_ms).max(0)),
-        ),
-    ];
-    if !label.is_empty() {
-        ping.push(("label".to_string(), Json::string(label)));
-    }
-    if let Some(parent) = Path::new(file)
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-    {
-        fs::create_dir_all(parent)
-            .map_err(|error| format!("create {}: {error}", parent.display()))?;
-    }
-    let mut handle = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(file)
-        .map_err(|error| format!("open {file}: {error}"))?;
-    writeln!(handle, "{}", Json::Object(ping).to_compact_ascii())
-        .map_err(|error| format!("write {file}: {error}"))
 }
 
 #[derive(Debug, Default, Clone)]

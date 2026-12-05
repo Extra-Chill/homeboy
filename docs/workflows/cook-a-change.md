@@ -29,6 +29,14 @@ identifies the attempt. `handoff.state: accepted` means work was admitted,
 not that the change passed. Add global `--wait` if the caller needs to wait for
 a terminal result instead of the handoff.
 
+A live submission writes a compact `{"task_id":"<cook-id>"}` line to stdout
+before admission, followed by the usual handoff or terminal output; it names
+the submission, not a successful admission. For automation that needs only the
+durable ID, pass `agent-task cook --detach`: it writes a single
+`{"task_id":"<cook-id>"}` receipt (also to `--output`) once the controller takes
+ownership, without waiting for placement, runner capacity, or an executable
+attempt. `--detach` cannot be combined with `--wait` or `--preview`.
+
 ## 2. Follow the Cook and inspect the attempt
 
 ```sh

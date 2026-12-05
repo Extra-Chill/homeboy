@@ -26,6 +26,74 @@ use crate::agents::agent_task_service::DerivedCookBaselineCapability;
 use crate::commands::utils::resource_policy;
 use crate::core::io::output_file::write_output_file;
 
+/// Pin the public Cook ID before any admission probes. Daemon and runner
+/// children already have an owner and must not announce a second receipt.
+/// Returns the receipt ID to announce once duplicate submission checks pass,
+/// so a refused duplicate's first stdout line names the existing Cook.
+pub(crate) fn allocate_cli_cook_id(
+    cli: &mut Cli,
+    argv: &mut Vec<String>,
+) -> homeboy::core::Result<Option<String>> {
+    let has_owner = runs_on_runner(cli) || local_detach::is_cook_step_child(cli);
+    let waits = !cli.detach_after_handoff();
+    let Commands::AgentTask(crate::commands::agent_task::AgentTaskArgs {
+        command: crate::commands::agent_task::AgentTaskCommand::Cook(cook),
+    }) = &mut cli.command
+    else {
+        return Ok(None);
+    };
+    if cook.preview {
+        return Ok(None);
+    }
+    // Validate the global observation flag regardless of where it was passed.
+    if cook.detach && waits {
+        return Err(Error::validation_invalid_argument(
+            "detach",
+            "--detach cannot be combined with --wait",
+            None,
+            None,
+        ));
+    }
+    if has_owner {
+        if cook.detach {
+            return Err(Error::validation_invalid_argument(
+                "detach",
+                "an already supervised Cook cannot detach",
+                None,
+                None,
+            ));
+        }
+        return Ok(None);
+    }
+    if cook.dispatch.run_id.is_none() {
+        let id = new_cook_id();
+        let owned = crate::command_capability::homeboy_owned_args(argv).len();
+        argv.splice(owned..owned, ["--run-id".to_string(), id.clone()]);
+        cook.dispatch.run_id = Some(id);
+    }
+    let cook_id = cook.dispatch.run_id.as_deref().expect("Cook ID allocated");
+    if cook_id.is_empty() {
+        return Err(Error::validation_invalid_argument(
+            "run_id",
+            "Cook ID must not be empty",
+            None,
+            None,
+        ));
+    }
+    Ok((!cook.detach).then(|| homeboy::core::paths::sanitize_path_segment(cook_id)))
+}
+
+/// Announce a submitted Cook's ID before admission.
+pub(crate) fn emit_cli_cook_receipt(cook_id: &str) -> homeboy::core::Result<()> {
+    local_detach::emit_cook_receipt(cook_id, None)
+}
+
+pub(crate) fn new_cook_id() -> String {
+    format!("agent-task-{}", uuid::Uuid::new_v4())
+}
+
+pub(crate) use local_detach::detach_cook_before_admission;
+
 /// Routes typed commands while retaining their parser-source contract through
 /// controller-side plan materialization and Lab handoff.
 pub(crate) fn route_after_parse_with_provenance(
@@ -67,15 +135,14 @@ pub(crate) fn route_after_parse_with_provenance(
     // A managed runner executes the controller-selected command once. Its argv
     // retains the controller's explicit placement for provenance, but must not
     // recursively route back through a runner-side controller daemon.
-    let managed_runner_placement =
-        crate::commands::utils::resource_policy::is_managed_runner_placement_context();
-    let runner_side = lab_routing::is_lab_offload_subprocess()
-        || managed_runner_placement
-        || runner_resident_execution(cli);
+    let runner_side = runs_on_runner(cli);
 
     // Local Cook transfers durable ownership regardless of observation policy.
     // Runner-owned children consume their launch context and execute once.
-    if runner_side || cli.placement == homeboy::cli_surface::Placement::Local {
+    if runner_side
+        || cli.placement == homeboy::cli_surface::Placement::Local
+        || local_detach::is_cook_step_child(cli)
+    {
         if let Some(exit_code) = local_detach::intercept_local_detached_cook(
             cli,
             normalized_args,
@@ -793,6 +860,12 @@ fn authoritative_lab_source_path(args: &[String]) -> homeboy::core::Result<PathB
 /// selected this process, executes in place. The execution-provenance marker
 /// survives the parent handoff, while controller transport markers are
 /// intentionally consumed before provider code runs.
+fn runs_on_runner(cli: &Cli) -> bool {
+    lab_routing::is_lab_offload_subprocess()
+        || resource_policy::is_managed_runner_placement_context()
+        || runner_resident_execution(cli)
+}
+
 fn runner_resident_execution(cli: &Cli) -> bool {
     homeboy::core::resource_policy_context::lab_execution_runner_id().is_some_and(|runner_id| {
         matches!(
@@ -1036,11 +1109,7 @@ fn admit_unmaterialized_cook(
         &mut replay_args,
         &resolved,
     );
-    let cook_id = resolved
-        .dispatch
-        .run_id
-        .clone()
-        .unwrap_or_else(|| format!("agent-task-{}", uuid::Uuid::new_v4()));
+    let cook_id = resolved.dispatch.run_id.clone().unwrap_or_else(new_cook_id);
     let readiness_state = cook_runner_readiness_label(preflight.lab_readiness.as_ref());
     let (state, reason) = unmaterialized_admission_state(preflight.lab_readiness.as_ref());
     let digest_json =
@@ -1060,8 +1129,12 @@ fn admit_unmaterialized_cook(
         },
         None => None,
     };
-    let existing =
-        agent_task_lifecycle::precheck_unmaterialized_cook_admission(&cook_id, &request_ref)?;
+    let step_job = local_detach::bound_supervisor_job_id();
+    let existing = agent_task_lifecycle::precheck_unmaterialized_cook_admission(
+        &cook_id,
+        &request_ref,
+        step_job.as_deref(),
+    )?;
     let notification = current_notification.as_ref().map(|route| {
         serde_json::json!({
             "transport": route.transport,
@@ -1159,13 +1232,13 @@ fn admit_unmaterialized_cook(
             .take()
             .expect("new admission snapshot")
             .retain_for_recovery();
-        let record = agent_task_lifecycle::prepare_unmaterialized_cook_admission(
+        agent_task_lifecycle::prepare_unmaterialized_cook_admission_for_supervisor(
             &cook_id,
             binding.expect("new admission binding"),
             state,
             &reason,
+            step_job.as_deref(),
         )?;
-        let _ = record;
         agent_task_lifecycle::recover_unmaterialized_cook_input_publication_in_store(
             &agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?,
             &cook_id,
@@ -1228,14 +1301,12 @@ fn report_unmaterialized_cook_admission(
         output["waiting_for"] = blocker["waiting_for"].clone();
         output["blocker"] = blocker;
     }
-    let stdout = homeboy::agents::agent_task_service::cook_identity_first_json(&output).map_err(
-        |error| {
-            Error::internal_json(
-                error.to_string(),
-                Some("serialize unmaterialized Cook admission".to_string()),
-            )
-        },
-    )?;
+    let stdout = serde_json::to_string_pretty(&output).map_err(|error| {
+        Error::internal_json(
+            error.to_string(),
+            Some("serialize unmaterialized Cook admission".to_string()),
+        )
+    })?;
     if let Some(path) = output_file {
         write_output_file(path, &stdout)?;
     }
@@ -3117,11 +3188,7 @@ fn run_split_placement_cook_with_runtime(
         return Ok(None);
     };
 
-    let cook_id = cook
-        .dispatch
-        .run_id
-        .clone()
-        .unwrap_or_else(|| format!("agent-task-{}", uuid::Uuid::new_v4()));
+    let cook_id = cook.dispatch.run_id.clone().unwrap_or_else(new_cook_id);
     let attempt_run_id = agent_task_lifecycle::cook_attempt_run_id(&cook_id, 1);
     let source_path = cook.dispatch.cwd.as_ref().map(PathBuf::from);
     let progress_reporter =

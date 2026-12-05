@@ -22,9 +22,8 @@ homeboy rig status <rig-id>
 If a rig is package-backed, update its source metadata before assuming local specs are current:
 
 ```bash
-homeboy rig sources list
-homeboy rig sources refresh
-homeboy rig update <rig-id>
+homeboy rig install list
+homeboy rig install update <rig-id>
 ```
 
 ## 2. Bring The Environment Up
@@ -46,15 +45,15 @@ homeboy rig down <rig-id>
 
 ## 3. Repair Drift
 
-Use repair only after inspecting status/check output:
+`rig up` is idempotent, so re-running it is the repair. Inspect status/check output first:
 
 ```bash
 homeboy rig status <rig-id>
 homeboy rig check <rig-id>
-homeboy rig repair <rig-id>
+homeboy rig up <rig-id>
 ```
 
-Repair should fix declared rig drift. It is not a substitute for understanding failed checks or uncommitted component changes.
+Re-running `up` fixes declared rig drift. It is not a substitute for understanding failed checks or uncommitted component changes.
 
 ## 4. Create Task Worktrees
 

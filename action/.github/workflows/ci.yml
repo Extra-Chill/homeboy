@@ -46,23 +46,15 @@ on:
         type: string
         default: 'auto'
       rig:
-        description: 'Bench rig pair/list passed to homeboy bench.'
+        description: 'Bench rig pair/list passed to homeboy workload run --kind bench --rig.'
         type: string
         default: ''
       scenario:
-        description: 'Bench scenario ID passed to homeboy bench.'
-        type: string
-        default: ''
-      runs:
-        description: 'Bench run count passed to homeboy bench.'
+        description: 'Bench workload ID passed to homeboy workload run --kind bench --workload.'
         type: string
         default: ''
       iterations:
-        description: 'Bench iteration count passed to homeboy bench.'
-        type: string
-        default: ''
-      regression-threshold:
-        description: 'Bench regression threshold passed to homeboy bench.'
+        description: 'Bench iteration count passed to homeboy workload run --kind bench --setting iterations=N.'
         type: string
         default: ''
       version:
@@ -326,9 +318,7 @@ jobs:
           scope: ${{ inputs.scope }}
           rig: ${{ inputs.rig }}
           scenario: ${{ inputs.scenario }}
-          runs: ${{ inputs.runs }}
           iterations: ${{ inputs.iterations }}
-          regression-threshold: ${{ inputs.regression-threshold }}
           auto-setup: ${{ inputs.auto-setup }}
           php-version: ${{ inputs.php-version }}
           node-version: ${{ inputs.node-version }}
@@ -712,9 +702,7 @@ jobs:
           scope: ${{ inputs.scope }}
           rig: ${{ inputs.rig }}
           scenario: ${{ inputs.scenario }}
-          runs: ${{ inputs.runs }}
           iterations: ${{ inputs.iterations }}
-          regression-threshold: ${{ inputs.regression-threshold }}
           auto-setup: ${{ inputs.auto-setup }}
           php-version: ${{ inputs.php-version }}
           node-version: ${{ inputs.node-version }}

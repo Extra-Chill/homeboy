@@ -2723,7 +2723,7 @@ fn staging_poll_budget(request: &LabStagingExecutionRequest) -> Duration {
 /// Returns `true` when cancellation was seen. The slicing lives in
 /// [`crate::cancellable_sleep`]; backoff grows the *total* wait between polls,
 /// but cancellation is still observed at a fixed slice granularity, so growing
-/// backoff cannot regress cancellation responsiveness.
+/// backoff cannot regress cancellation latency.
 fn sleep_unless_cancelled(
     interval: Duration,
     cancellation: Option<&LabStagingCancellationToken>,

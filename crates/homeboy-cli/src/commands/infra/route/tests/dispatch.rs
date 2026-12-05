@@ -2956,7 +2956,7 @@ fn runner_rig_source_management_remote_preflight_strips_controller_globals() {
     let normalized = vec![
         "homeboy".to_string(),
         "rig".to_string(),
-        "sources".to_string(),
+        "install".to_string(),
         "list".to_string(),
         "--runner".to_string(),
         "homeboy-lab".to_string(),
@@ -2975,7 +2975,7 @@ fn runner_rig_source_management_remote_preflight_strips_controller_globals() {
         vec![
             "/usr/local/bin/homeboy".to_string(),
             "rig".to_string(),
-            "sources".to_string(),
+            "install".to_string(),
             "list".to_string(),
         ]
     );
@@ -3018,7 +3018,7 @@ fn rig_install_source_arg_finds_positional_source_only_for_install() {
             ],
             Some(source),
         ),
-        (vec!["rig", "sources", "list"], None),
+        (vec!["rig", "install", "list"], None),
     ] {
         let command = std::iter::once("/runner/bin/homeboy")
             .chain(args)
@@ -3658,6 +3658,7 @@ fn rejected_admission_rebinding_writes_no_snapshot_bytes() {
         let error = agent_task_lifecycle::precheck_unmaterialized_cook_admission(
             cook_id,
             "sha256:rejected",
+            None,
         )
         .expect_err("rebound request rejected before staging");
         assert!(error.message.contains("different unmaterialized admission"));

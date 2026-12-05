@@ -58,7 +58,7 @@ const EXEMPT_LIST_COMMANDS: &[(&str, &str)] = &[
         "review ci list",
         "CI inventory with three row sets (profiles, jobs, discovered_jobs)",
     ),
-    ("rig sources list", "two row sets (sources, invalid)"),
+    ("rig install list", "two row sets (sources, invalid)"),
     (
         "runner broker list",
         "RunnerBrokerOutput shared with pair/revoke",

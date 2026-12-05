@@ -333,3 +333,85 @@ fn destructive_kind_is_refused_without_authorization_then_runs_compares_and_repl
         assert_eq!(listed["capabilities"]["minimize"], false);
     });
 }
+
+/// A producer standing in for a bench runner: it reports the iteration count
+/// it was driven with, defaulting like the bundled runners do.
+const BENCH_PRODUCER: &str = r#"#!/usr/bin/env bash
+set -euo pipefail
+printf '{"component_id":"site","iterations":%s,"scenarios":[{"id":"noop","metrics":{"iterations":%s}}]}' \
+  "${HOMEBOY_BENCH_ITERATIONS:-10}" "${HOMEBOY_BENCH_ITERATIONS:-10}" > "$HOMEBOY_BENCH_RESULTS_FILE"
+"#;
+
+#[test]
+fn bench_iterations_setting_reaches_the_bench_runner() {
+    homeboy_core::test_support::with_isolated_home(|home| {
+        let extension_dir = homeboy::core::paths::extensions()
+            .unwrap()
+            .join("benchkind");
+        std::fs::create_dir_all(&extension_dir).unwrap();
+        std::fs::write(
+            extension_dir.join("benchkind.json"),
+            json!({
+                "name": "Bench kind",
+                "version": "1.0.0",
+                "workloads": {
+                    "bench": {
+                        "script": "bench-workload.sh",
+                        "runtime_helpers": [{ "id": "runtime-settings" }]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let producer = extension_dir.join("producer.sh");
+        homeboy_test_support::write_executable(&producer, BENCH_PRODUCER, 0o755).unwrap();
+        let adapter = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../extensions/scripts/lib/bench-workload.sh");
+        homeboy_test_support::write_executable(
+            extension_dir.join("bench-workload.sh"),
+            &format!(
+                "#!/bin/sh\nexec bash '{}' '{}' \"$@\"\n",
+                adapter.display(),
+                producer.display()
+            ),
+            0o755,
+        )
+        .unwrap();
+        let component = home.path().join("site");
+        std::fs::create_dir_all(&component).unwrap();
+        std::fs::write(
+            component.join("homeboy.json"),
+            r#"{"id":"site","extensions":{"benchkind":{}}}"#,
+        )
+        .unwrap();
+        let path = component.to_string_lossy().to_string();
+
+        for (setting, expected) in [(None, 10.0), (Some("1"), 1.0), (Some("25"), 25.0)] {
+            let run_id = format!("bench-{expected}");
+            let mut argv = vec![
+                "run",
+                "--kind",
+                "bench",
+                "site",
+                "--path",
+                &path,
+                "--run-id",
+                &run_id,
+                "--ignore-baseline",
+            ];
+            let flag = setting.map(|n| format!("iterations={n}"));
+            if let Some(flag) = flag.as_deref() {
+                argv.extend(["--setting", flag]);
+            }
+            let (output, exit) = run(parse(&argv).unwrap()).unwrap();
+            let output = to_json(output);
+            assert_eq!(exit, 0, "{output}");
+            assert_eq!(
+                output["result"]["metrics"]["noop/iterations"], expected,
+                "--setting {setting:?}"
+            );
+            assert_eq!(output["result"]["payload"]["iterations"], expected);
+        }
+    });
+}

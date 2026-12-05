@@ -16,7 +16,6 @@ pub const RUNNER_JOB_IDENTITY_ENV: (&[&str], &[&str]) = (
         crate::runner_job_execution_context::DAEMON_CHILD_BUILD_IDENTITY_ENV,
         "HOMEBOY_RUN_ID",
         crate::observation::ACTIVE_RUN_ID_ENV,
-        "HOMEBOY_BENCH_RUN_ID",
         "HOMEBOY_COMMAND",
         "HOMEBOY_SETTINGS_JSON",
         crate::observation::context::SOURCE_SNAPSHOT_METADATA_ENV,

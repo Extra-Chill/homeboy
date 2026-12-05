@@ -194,13 +194,6 @@ pub struct RigSpec {
     /// Named fuzz workload suites keyed by profile name for rig validation.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub fuzz_profiles: HashMap<String, Vec<String>>,
-
-    /// Optional desktop launcher wrapper for this rig.
-    ///
-    /// Generates a desktop launcher that runs `homeboy rig check` and
-    /// `homeboy rig up` before opening the target app.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub app_launcher: Option<AppLauncherSpec>,
 }
 
 /// Rig-level resource lifecycle defaults.
@@ -536,62 +529,6 @@ impl FilesystemAssertionKind {
     }
 }
 
-/// Desktop launcher settings for a rig.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AppLauncherSpec {
-    /// Launcher platform. Supports `macos` and `linux`.
-    pub platform: AppLauncherPlatform,
-
-    /// Display name for the generated launcher.
-    pub wrapper_display_name: String,
-
-    /// Bundle identifier written to Info.plist on macOS.
-    pub wrapper_bundle_id: String,
-
-    /// Target app or executable to launch after rig prep succeeds.
-    /// Supports `~`, `${env.NAME}`, and `${components.<id>.path}` expansion.
-    pub target_app: String,
-
-    /// Directory that receives the generated wrapper. Defaults to
-    /// `/Applications` on macOS and `$HOME/.local/share/applications` on Linux;
-    /// tests and non-global installs can point this at a writable directory.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub install_dir: Option<String>,
-
-    /// Preflight commands to run before `rig up`. Defaults to `rig:check`.
-    #[serde(
-        default = "default_app_preflight",
-        skip_serializing_if = "Vec::is_empty"
-    )]
-    pub preflight: Vec<AppLauncherPreflight>,
-
-    /// Failure behaviour for preflight. macOS implements the dialog + terminal
-    /// script path; Linux exits the generated `.desktop` command with the
-    /// failing preflight status.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub on_preflight_fail: Option<String>,
-}
-
-/// Platform strategy for a generated desktop launcher.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum AppLauncherPlatform {
-    Macos,
-    Linux,
-}
-
-/// Preflight command run by a generated launcher before `rig up`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum AppLauncherPreflight {
-    #[serde(rename = "rig:check")]
-    RigCheck,
-}
-
-fn default_app_preflight() -> Vec<AppLauncherPreflight> {
-    vec![AppLauncherPreflight::RigCheck]
-}
-
 /// Bench composition for a rig. Pins which component(s) `homeboy workload run --kind bench
 /// --rig <id>` benchmarks when no explicit component is passed.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -626,12 +563,6 @@ pub struct BenchSpec {
     /// pass `--ignore-default-baseline`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_baseline_rig: Option<String>,
-
-    /// Warmup iterations to forward to bench runners for this rig. CLI
-    /// `homeboy workload run --kind bench --warmup <N>` overrides this value; omitted keeps
-    /// the runner's own default.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub warmup_iterations: Option<u64>,
 
     /// Setting keys accepted by rig-owned bench orchestration, such as
     /// `bench_prepare` pipelines or out-of-tree workloads. These keys are

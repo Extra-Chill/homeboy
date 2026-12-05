@@ -4,6 +4,47 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.530.2] - 2026-12-05
+
+### Changed
+- slim homeboy rig to its lifecycle commands
+- delete the orphaned bench responsiveness sidecar chain
+
+## [0.530.1] - 2026-12-05
+
+### Fixed
+- carry the runner's Playwright host platform override into Lab gates
+
+## [0.530.0] - 2026-12-04
+
+### Added
+- weight gate admission by measured CPU demand with a light lane
+
+### Changed
+- serve bench controls as workload settings and drop dead HOMEBOY_BENCH_* inputs
+
+### Fixed
+- flush the Cook ID before admission
+- cook-batch children resolve auto placement like single Cooks
+- keep unexecuted re-verification gates retryable
+
+## [0.529.8] - 2026-12-04
+
+### Fixed
+- give Lab orchestration steps a light admission lane and name the pressured host
+
+## [0.529.7] - 2026-12-04
+
+### Changed
+- resolve checkout-less release components once, concurrently
+
+### Fixed
+- release CLI-absorbed breaking commits as minor when the action contract holds
+- materialize Lab gate workspaces from the pinned candidate, not the live checkout
+- admit preflight-only gate jobs in a light lane and reuse passing preflights
+- rename adopts the id the checkout manifest declares
+- keep a re-raised controller failure's typed cause
+
 ## [0.529.6] - 2026-12-04
 
 ### Fixed

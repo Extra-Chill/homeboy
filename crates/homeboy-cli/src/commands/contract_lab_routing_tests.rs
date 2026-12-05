@@ -196,8 +196,8 @@ fn cook_and_fanout_coordinators_stay_controller_local() {
 fn rig_source_management_explains_lab_setup_boundary() {
     for args in [
         ["homeboy", "rig", "install", "./rig-package"].as_slice(),
-        ["homeboy", "rig", "update", "demo-rig"].as_slice(),
-        ["homeboy", "rig", "sources"].as_slice(),
+        ["homeboy", "rig", "install", "update", "demo-rig"].as_slice(),
+        ["homeboy", "rig", "install", "list"].as_slice(),
     ] {
         let command = parsed_command(args);
         let contract = command

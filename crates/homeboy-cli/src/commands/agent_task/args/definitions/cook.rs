@@ -403,6 +403,13 @@ pub struct VerifyGateArgs {
     /// Relative paths use the controller's invocation directory. Repeatable.
     #[arg(long = "verify-bench", value_name = "SPEC", value_hint = clap::ValueHint::FilePath)]
     pub verify_bench: Vec<String>,
+    /// Declare the CPUs a gate reserves in local and Lab admission, overriding
+    /// its measured demand (e.g. `--verify-weight "16=cargo test --workspace"`).
+    /// COMMAND matches a `--verify`/`--private-verify` command exactly.
+    /// Unmeasured, undeclared gates reserve `HOMEBOY_LAB_GATE_CPU_WEIGHT`
+    /// (default 8). Repeatable.
+    #[arg(long = "verify-weight", value_name = "CPUS=COMMAND", value_parser = parse_verify_weight)]
+    pub verify_weight: Vec<(usize, String)>,
     /// Durable source metadata emitted by Homeboy-generated promotion commands.
     /// It carries the immutable provenance of an already snapshotted gate;
     /// private entries retain no source path.
@@ -913,6 +920,11 @@ impl From<VerifyGateArgs> for VerifyGateOptions {
                 extension_sources: Vec::new(),
                 named_extensions: Vec::new(),
                 data_inputs: args.gate_inputs,
+                cpu_weights: args
+                    .verify_weight
+                    .into_iter()
+                    .map(|(cpus, command)| (command, cpus))
+                    .collect(),
             },
             gate_toolchains: args
                 .gate_toolchains
@@ -971,6 +983,22 @@ fn parse_gate_requirements(
     value: &str,
 ) -> Result<homeboy::agents::agent_task_gate::AgentTaskGateRequirements, String> {
     serde_json::from_str(value).map_err(|error| error.to_string())
+}
+
+fn parse_verify_weight(value: &str) -> Result<(usize, String), String> {
+    let (cpus, command) = value
+        .split_once('=')
+        .ok_or_else(|| "expected CPUS=COMMAND".to_string())?;
+    let cpus = cpus
+        .trim()
+        .parse::<usize>()
+        .ok()
+        .filter(|cpus| *cpus > 0)
+        .ok_or_else(|| format!("`{cpus}` is not a positive CPU count"))?;
+    if command.trim().is_empty() {
+        return Err("gate command must not be empty".to_string());
+    }
+    Ok((cpus, command.to_string()))
 }
 
 fn parse_gate_environment(value: &str) -> Result<(String, String), String> {
@@ -1196,6 +1224,7 @@ mod tests {
             ("verify-bench", "/bench-spec.json"),
             ("repro", "test -f FIXED"), ("repro-file", "/repro.sh"),
             ("gate-input-source", r#"{"visibility":"visible","source_kind":"inline","sha256":"sha256:abc","size_bytes":1,"redaction_policy":"full_evidence"}"#),
+            ("verify-weight", "2=printf '%s' \"$VALUE\""),
             ("private-gate-reveal", "full-evidence"),
             ("gate-execution-policy", "continue-all"), ("baseline-policy", "strict"),
             ("gate-timeout-seconds", "42"),
@@ -1859,6 +1888,9 @@ pub struct AgentTaskCookArgs {
     /// or provisioning a worktree. Includes a replayable command.
     #[arg(long)]
     pub preview: bool,
+    /// Return only the durable Cook ID.
+    #[arg(long, conflicts_with_all = ["preview", "cook_id"])]
+    pub detach: bool,
     /// One-line statement of what a successful cook must achieve. Recorded as
     /// framing metadata for the provider task and used for review. Without
     /// --prompt, it supplies the one provider task.

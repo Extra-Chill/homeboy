@@ -178,3 +178,77 @@ fn gate_failing_before_job_admission_releases_its_workspace() {
         );
     });
 }
+
+/// #20079: the controller checkout's branch advances (release commits touching
+/// Cargo.toml, Cargo.lock and the changelog) after the candidate was
+/// fingerprinted. The Lab gate workspace is still exactly the candidate.
+#[test]
+fn candidate_whose_base_advances_after_preparation_still_gates_the_candidate_tree() {
+    use homeboy_agents::agent_task_gate::placement::candidate_subpath;
+
+    crate::test_support::with_isolated_home(|_| {
+        let runner_root = tempfile::tempdir().expect("runner root");
+        let controller = tempfile::tempdir().expect("controller checkout");
+        local_runner(runner_root.path());
+        let repo = controller.path();
+        let git = |args: &[&str]| homeboy_test_support::git::run(repo, args);
+        let release = |version: &str| {
+            fs::write(
+                repo.join("Cargo.toml"),
+                format!("version = \"{version}\"\n"),
+            )
+            .unwrap();
+            fs::write(repo.join("Cargo.lock"), format!("lock {version}\n")).unwrap();
+            fs::write(repo.join("docs/changelog.md"), format!("# {version}\n")).unwrap();
+            git(&["add", "."]);
+            git(&["commit", "-qm", &format!("release: v{version}")]);
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.name", "Homeboy Test"]);
+        git(&["config", "user.email", "test@homeboy.invalid"]);
+        fs::create_dir_all(repo.join("docs")).unwrap();
+        release("0.1.0");
+
+        let candidate = homeboy_agents::agent_task_promotion::candidate_fingerprint(
+            &repo.display().to_string(),
+        )
+        .expect("candidate fingerprint");
+        let request: LabGateRequest = serde_json::from_value(serde_json::json!({
+            "schema": "homeboy/agent-task-lab-gate-request/v2",
+            "runner_id": RUNNER,
+            "candidate_subpath": candidate_subpath(repo, &candidate).expect("subpath"),
+            "candidate": candidate,
+            "index": 0,
+            "argv": ["true"],
+            "label": "true",
+            "visibility": "visible",
+            "reveal_policy": "full_evidence",
+            "environment": {},
+            "package_artifacts": [],
+            "declared_plan": null,
+            "timeout_seconds": 30,
+            "no_progress_timeout_seconds": 30,
+        }))
+        .expect("Lab gate request");
+
+        // Main advances in the controller checkout while the Cook runs.
+        release("0.2.0");
+
+        let workspace =
+            materialize_gate_candidate(&request, repo, RUN_ID).expect("materialize candidate");
+        let remote = Path::new(&workspace.sync.remote_path);
+        request
+            .verify_materialized_candidate(remote)
+            .expect("the gate workspace is the candidate, not the advanced base");
+        assert_eq!(
+            fs::read_to_string(remote.join("Cargo.toml")).unwrap(),
+            "version = \"0.1.0\"\n"
+        );
+        let worktrees = homeboy_core::git::run_git(repo, &["worktree", "list"], "list").unwrap();
+        assert_eq!(
+            worktrees.lines().count(),
+            1,
+            "the pinned candidate checkout is removed: {worktrees}"
+        );
+    });
+}

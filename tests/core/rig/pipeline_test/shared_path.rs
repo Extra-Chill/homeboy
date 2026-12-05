@@ -46,7 +46,6 @@ fn rig_with_shared_path(id: &str, shared: SharedPathSpec, op: SharedPathOp) -> R
         bench_profiles: Default::default(),
         bench_setting_presets: Default::default(),
         fuzz_profiles: Default::default(),
-        app_launcher: None,
     }
 }
 
@@ -91,6 +90,7 @@ fn test_shared_path_symlink_ownership_cases() {
         OwnedCleanup,
         UnownedMatchingCleanup,
         WrongTargetRefused,
+        OwnedDriftRepaired,
     }
     use Case::*;
 
@@ -98,6 +98,7 @@ fn test_shared_path_symlink_ownership_cases() {
         ("shared-cleanup", OwnedCleanup),
         ("shared-unowned", UnownedMatchingCleanup),
         ("shared-wrong-symlink", WrongTargetRefused),
+        ("shared-owned-drift", OwnedDriftRepaired),
     ] {
         with_isolated_home(|_home| {
             let tmp = tempfile::tempdir().expect("tmpdir");
@@ -113,6 +114,15 @@ fn test_shared_path_symlink_ownership_cases() {
                 }
                 Case::WrongTargetRefused => {
                     std::os::unix::fs::symlink(&other, &link).expect("preexisting symlink")
+                }
+                Case::OwnedDriftRepaired => {
+                    // An earlier `up` linked the path to a target the rig
+                    // no longer declares; the link stays rig-owned.
+                    let earlier =
+                        rig_with_shared_path(id, shared(&link, &other), SharedPathOp::Ensure);
+                    run_pipeline(&crate::state::test_state_store(), &earlier, "up", true)
+                        .expect("earlier up");
+                    assert_eq!(fs::read_link(&link).expect("read link"), other);
                 }
                 Case::OwnedCleanup => {}
             }
@@ -149,6 +159,14 @@ fn test_shared_path_symlink_ownership_cases() {
                 Case::WrongTargetRefused => {
                     assert!(!out.is_success(), "wrong symlink should fail");
                     assert_eq!(fs::read_link(&link).expect("read link"), other);
+                }
+                Case::OwnedDriftRepaired => {
+                    assert!(out.is_success(), "outcomes: {:?}", out.steps);
+                    assert_eq!(
+                        fs::read_link(&link).expect("read link"),
+                        target,
+                        "re-running up repairs drift on a rig-owned link"
+                    );
                 }
             }
         });
