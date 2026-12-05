@@ -1158,9 +1158,17 @@ at execution time.
 
 ### Long-running detached workloads
 
-Daemon `runner exec` is attached by default: SIGINT/SIGTERM requests cancellation, and losing the client heartbeat cancels the job after its lease expires (10 seconds plus the daemon maintenance interval). Use `--detach` to print a job ID and log/cancel commands and exit while the job continues. Identical live executions (runner, cwd, argv) are refused with the existing job ID; `--allow-concurrent` explicitly permits them. `runner doctor` reports expired attached owners with a cancel command. Older daemons do not enforce these new ownership and duplicate policies.
+Daemon `runner exec` is attached by default: SIGINT/SIGTERM requests cancellation, and a client that dies without cleanup has its job cancelled once the client heartbeat lease expires (16 minutes plus the daemon maintenance interval). The lease outlasts the 15-minute daemon transport outage the controller rides out, so a quiet long command whose controller is alive survives a stalled tunnel. When the runner does cancel an attached job, `runner exec` exits non-zero and its stderr names the cancellation reason. Identical live executions (runner, cwd, argv) are refused with the existing job ID; `--allow-concurrent` explicitly permits them. `runner doctor` reports expired attached owners with a cancel command. Older daemons do not enforce these new ownership and duplicate policies.
 
-Every runner job is process-tree-isolated under the runner daemon, and when the job's root process exits the runner deterministically terminates and reaps all remaining descendants before reporting terminal evidence. Backgrounding inside the command does not survive this cleanup:
+For a long one-off script, use `--detach`. It returns the job ID immediately; read output with `runner job logs` and stop the job with `runner job cancel`:
+
+```sh
+homeboy runner exec <runner-id> --detach --script-file - < long-script.sh
+homeboy runner job logs <runner-id> <job-id> --follow
+homeboy runner job cancel <runner-id> <job-id>
+```
+
+Every runner job is process-tree-isolated under the runner daemon, and when the job's root process exits the runner deterministically terminates and reaps all remaining descendants before reporting terminal evidence. Backgrounding inside the command, including `nohup` and `setsid`, does not survive this cleanup:
 
 ```sh
 # WRONG: returns immediately, then the runner job cleanup kills the workload.
