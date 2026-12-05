@@ -2,6 +2,11 @@
 
 All notable changes to the **wordpress** extension will be documented in this file.
 
+## [4.1.1] - 2026-12-05
+
+### Changed
+- host-owned /placement/local policy replaces per-feature local_execution keys
+
 ## [4.1.0] - 2026-12-05
 
 ### Added
