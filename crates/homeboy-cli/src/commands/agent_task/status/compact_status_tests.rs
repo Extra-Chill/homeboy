@@ -413,7 +413,7 @@ fn baseline_gate_admission_projects_waiting_for_and_summary_line() {
     .expect("human summary");
     assert!(
         human.contains(
-            "waiting: baseline gate admission (cargo test --workspace --lib -q on homeboy-lab), 21."
+            "waiting: baseline gate `cargo test --workspace --lib -q` on homeboy-lab, running, 21."
         ),
         "{human}"
     );

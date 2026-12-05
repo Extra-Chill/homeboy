@@ -33,12 +33,11 @@ pub fn execution_step_wait(record: &agent_task_lifecycle::AgentTaskRunRecord) ->
     } else {
         String::new()
     };
-    let queue = runner_wait_queue_summary(&wait);
+    let (headline, queue) = runner_wait_blocker(runner, reason, &wait, &context);
     let retry = wait["next_attempt_at"]
         .as_str()
         .map(|time| format!("next attempt {time}"))
         .unwrap_or_else(|| "waiting for runner eligibility; no fixed retry time".to_string());
-    let headline = runner_wait_headline(runner, reason, &context, &wait["waiting_since"]);
     let message = format!("{headline}{queue}{builds}; {retry}; next action: {action}");
     wait["headline"] = json!(headline);
     for field in ["pressure", "pressure_thresholds", "pressure_holders"] {
@@ -64,16 +63,62 @@ pub fn step_admission_wait(key: &str) -> Option<Value> {
     daemon_job_store()?.step_admission_wait(key).ok().flatten()
 }
 
-fn runner_wait_headline(runner: &str, reason: &str, context: &Value, since: &Value) -> String {
-    let explanation = if reason == "pressure" {
-        homeboy_core::runner_pressure::RunnerPressure::refusal_from_wait_context(context)
-            .unwrap_or_else(|| "host resource pressure".into())
-    } else {
-        match reason {
-            "capacity_reached" => "no free admission slot".into(),
-            _ => reason.to_string(),
+/// The headline and queue clause of a runner wait: the admission gate actually
+/// holding the step, then its queue standing. The ETA is an upper bound from
+/// holders' declared slot budgets, so it is printed only while a slot gate
+/// binds; any other hold reports the ETA as unknown (#20225).
+fn runner_wait_blocker(
+    runner: &str,
+    reason: &str,
+    wait: &Value,
+    context: &Value,
+) -> (String, String) {
+    let (explanation, slot_bound) = binding_admission_gate(reason, wait, context);
+    (
+        runner_wait_headline(runner, &explanation, &wait["waiting_since"]),
+        runner_wait_queue_summary(wait, slot_bound),
+    )
+}
+
+/// Name the gate holding a runner wait with its value and threshold, and
+/// whether it is a slot gate (all slots held, or waiters ahead for them).
+fn binding_admission_gate(reason: &str, wait: &Value, context: &Value) -> (String, bool) {
+    match reason {
+        "pressure" => (
+            homeboy_core::runner_pressure::RunnerPressure::refusal_from_wait_context(context)
+                .unwrap_or_else(|| "host resource pressure".into()),
+            false,
+        ),
+        "capacity_reached" => {
+            let budget = wait["effective_budget"].as_u64();
+            let active = wait["active_slots"].as_u64().unwrap_or(0);
+            if let Some(budget) = budget.filter(|budget| active >= *budget) {
+                return (format!("slots {active} of {budget} held"), true);
+            }
+            if let (Some(load), Some(cpus)) =
+                (wait["load_average_1m"].as_f64(), wait["cpus"].as_u64())
+            {
+                if homeboy_core::lab_capacity::load_exceeds_cpus(load, cpus as usize) {
+                    return (
+                        format!(
+                            "load_per_cpu {:.2} > {:.2} (load {load:.1} on {cpus} CPUs)",
+                            load / cpus as f64,
+                            homeboy_core::lab_capacity::LOAD_PER_CPU_LIMIT
+                        ),
+                        false,
+                    );
+                }
+            }
+            match wait["waiters_ahead"].as_u64().filter(|ahead| *ahead > 0) {
+                Some(ahead) => (format!("queue {ahead} waiters ahead"), true),
+                None => ("runner_capacity no free admission slot".into(), false),
+            }
         }
-    };
+        other => (other.to_string(), false),
+    }
+}
+
+fn runner_wait_headline(runner: &str, explanation: &str, since: &Value) -> String {
     let elapsed = since
         .as_str()
         .and_then(|since| chrono::DateTime::parse_from_rfc3339(since).ok())
@@ -91,8 +136,9 @@ fn runner_wait_headline(runner: &str, reason: &str, context: &Value, since: &Val
 
 /// The queue clause of a runner wait message: position (Lab-wide when the Lab
 /// ranked it, else among this controller's waiters), lane, the Lab budget and
-/// load throttling it, and an upper-bound ETA from holders' declared budgets.
-fn runner_wait_queue_summary(wait: &Value) -> String {
+/// load, and an upper-bound ETA from holders' declared budgets while a slot
+/// gate binds. A zero estimate for a waiter still held is no estimate.
+fn runner_wait_queue_summary(wait: &Value, slot_bound: bool) -> String {
     let Some(position) = wait["queue_position"].as_u64() else {
         return String::new();
     };
@@ -117,13 +163,14 @@ fn runner_wait_queue_summary(wait: &Value) -> String {
         }
     }
     match wait["eta_seconds"].as_u64() {
-        Some(eta) => summary.push_str(&format!(
+        Some(eta) if slot_bound && eta > 0 => summary.push_str(&format!(
             "; ETA <= {eta}s{} (estimate from declared budgets)",
             wait["estimated_start_at"]
                 .as_str()
                 .map(|at| format!(", by {at}"))
                 .unwrap_or_default()
         )),
+        Some(_) => summary.push_str("; ETA unknown"),
         None if scope == "Lab-wide" => summary.push_str("; ETA unknown"),
         None => {}
     }
@@ -330,7 +377,7 @@ pub(crate) fn queued_admission_in_store(
 
 #[cfg(test)]
 mod tests {
-    use super::{project_pressure_holders, runner_wait_queue_summary};
+    use super::{project_pressure_holders, runner_wait_blocker};
     use serde_json::json;
 
     const FOREIGN: &str = "agent-task-cc895181-5b96-4384-852f-44e385788f3f-attempt-1-f06a1e78";
@@ -371,27 +418,40 @@ mod tests {
     }
 
     #[test]
-    fn runner_wait_queue_summary_table() {
-        for (wait, expected) in [
-            (json!({}), ""),
+    fn runner_wait_blocker_names_the_binding_gate_and_never_a_zero_eta() {
+        let held_by = |wait: serde_json::Value| {
+            let (headline, queue) =
+                runner_wait_blocker("lab", "capacity_reached", &wait, &json!({}));
+            format!("{headline}{queue}")
+        };
+        for (case, wait, expected) in [
             (
-                json!({"queue_position": 2, "waiters_ahead": 1, "priority": "high"}),
-                "; queue position 2 (1 ahead, high lane, this controller)",
-            ),
-            (
+                "slot-bound",
                 json!({
                     "queue_position": 3, "waiters_ahead": 2, "queue_scope": "lab",
-                    "effective_budget": 4, "active_slots": 4, "load_average_1m": 30.3,
+                    "effective_budget": 4, "active_slots": 4, "cpus": 32, "load_average_1m": 30.3,
                     "eta_seconds": 600, "estimated_start_at": "2026-11-20T12:00:00+00:00",
                 }),
-                "; queue position 3 (2 ahead, normal lane, Lab-wide); Lab budget 4 slots, 4 active, load 30.3; ETA <= 600s, by 2026-11-20T12:00:00+00:00 (estimate from declared budgets)",
+                "waiting for lab: slots 4 of 4 held; queue position 3 (2 ahead, normal lane, Lab-wide); Lab budget 4 slots, 4 active, load 30.3; ETA <= 600s, by 2026-11-20T12:00:00+00:00 (estimate from declared budgets)",
             ),
             (
+                "load-bound",
+                json!({
+                    "queue_position": 1, "waiters_ahead": 0, "queue_scope": "lab",
+                    "effective_budget": 32, "active_slots": 0, "cpus": 32, "load_average_1m": 40.0,
+                    "eta_seconds": 0,
+                }),
+                "waiting for lab: load_per_cpu 1.25 > 1.00 (load 40.0 on 32 CPUs); queue position 1 (0 ahead, normal lane, Lab-wide); Lab budget 32 slots, 0 active, load 40.0; ETA unknown",
+            ),
+            (
+                "unknown ETA",
                 json!({"queue_position": 1, "queue_scope": "lab", "effective_budget": 1}),
-                "; queue position 1 (0 ahead, normal lane, Lab-wide); Lab budget 1 slots, 0 active; ETA unknown",
+                "waiting for lab: runner_capacity no free admission slot; queue position 1 (0 ahead, normal lane, Lab-wide); Lab budget 1 slots, 0 active; ETA unknown",
             ),
         ] {
-            assert_eq!(runner_wait_queue_summary(&wait), expected, "{wait}");
+            let rendered = held_by(wait);
+            assert_eq!(rendered, expected, "{case}");
+            assert!(!rendered.contains("ETA <= 0s"), "{case}: {rendered}");
         }
     }
 }

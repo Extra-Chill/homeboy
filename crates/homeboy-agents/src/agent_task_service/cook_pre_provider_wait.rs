@@ -11,7 +11,8 @@ use serde_json::{json, Value};
 
 use crate::agent_task_gate::phases::format_minutes;
 use crate::agent_task_lifecycle::{
-    AgentTaskLifecycleStore, AgentTaskRunRecord, CONTROLLER_PRE_PROVIDER_PHASES,
+    cook_base_gate, AgentTaskLifecycleStore, AgentTaskRunRecord,
+    BASE_GATE_ADMISSION_PROGRESS_PHASE, CONTROLLER_PRE_PROVIDER_PHASES,
 };
 
 /// The structured pre-provider wait for `record`, or `None` when the run is
@@ -65,7 +66,7 @@ pub fn cook_pre_provider_wait_at(record: &AgentTaskRunRecord, now: DateTime<Utc>
         None => label.to_string(),
     };
     match phase {
-        "baseline_gate_admission" => Some(baseline_gate_wait(progress, since, now)),
+        BASE_GATE_ADMISSION_PROGRESS_PHASE => Some(baseline_gate_wait(record, since, now)),
         "gate_toolchain_preflight" | "dependency_tool_preflight" => {
             let label = if phase == "gate_toolchain_preflight" {
                 "gate readiness probe (gate toolchains)"
@@ -105,23 +106,16 @@ pub fn cook_pre_provider_wait_at(record: &AgentTaskRunRecord, now: DateTime<Utc>
     }
 }
 
-/// Baseline gate admission: the gate running on which runner, or the base-gate
-/// lock held by another Cook, from the evidence admission reported.
-fn baseline_gate_wait(progress: &Value, since: Option<&str>, now: DateTime<Utc>) -> Value {
-    let phase = "baseline_gate_admission";
-    // Evidence recorded before this phase began belongs to an earlier pass.
-    let evidence = progress
-        .pointer("/activity/baseline_gate_admission")
-        .filter(|_| {
-            match (
-                progress["activity_observed_at"].as_str().and_then(parse),
-                since.and_then(parse),
-            ) {
-                (Some(observed), Some(started)) => observed >= started,
-                _ => true,
-            }
-        });
-    let Some(evidence) = evidence else {
+/// Baseline gate admission: the base gate's Lab run and whether it is queued
+/// or running, or the base-gate lock held by another Cook, as
+/// [`cook_base_gate`] reads the recorded evidence.
+fn baseline_gate_wait(
+    record: &AgentTaskRunRecord,
+    since: Option<&str>,
+    now: DateTime<Utc>,
+) -> Value {
+    let phase = BASE_GATE_ADMISSION_PROGRESS_PHASE;
+    let Some(base_gate) = cook_base_gate(record) else {
         return wait_value(
             phase,
             phase,
@@ -130,53 +124,24 @@ fn baseline_gate_wait(progress: &Value, since: Option<&str>, now: DateTime<Utc>)
             "baseline gate admission".to_string(),
         );
     };
-    let command = evidence["command"].as_str();
-    let runner = evidence["runner_id"].as_str();
-    let mut wait = if evidence["state"] == "waiting_for_lock" {
-        let holder = &evidence["holder"];
-        let holder_name = holder["cook_id"]
-            .as_str()
-            .map(|cook| match holder["run_id"].as_str() {
-                Some(run) if run != cook => format!("local Cook {cook} (run {run})"),
-                _ => format!("local Cook {cook}"),
-            })
-            .unwrap_or_else(|| "another Cook".to_string());
-        let subject = command
-            .map(|command| format!("`{command}`"))
-            .unwrap_or_else(|| "base gates".to_string());
-        let mut wait = wait_value(
-            "baseline_gate_lock",
-            phase,
-            since,
-            now,
-            format!("baseline gate lock on {subject} held by {holder_name}"),
-        );
-        if !holder.is_null() {
-            let mut holder = holder.clone();
-            holder["local"] = json!(true);
-            wait["holder"] = holder;
-        }
-        wait
+    let waiting_for = if base_gate.state == "waiting_for_lock" {
+        "baseline_gate_lock"
     } else {
-        let subject = match (command, runner) {
-            (Some(command), Some(runner)) => format!(" ({command} on {runner})"),
-            (Some(command), None) => format!(" ({command})"),
-            (None, Some(runner)) => format!(" (on {runner})"),
-            (None, None) => String::new(),
-        };
-        wait_value(
-            phase,
-            phase,
-            since,
-            now,
-            format!("baseline gate admission{subject}"),
-        )
+        phase
     };
-    wait["command"] = json!(command);
-    wait["runner_id"] = json!(runner);
-    if let Some(index) = evidence["gate_index"].as_u64() {
+    let mut wait = wait_value(waiting_for, phase, since, now, base_gate.detail());
+    if let Some(holder) = &base_gate.holder {
+        let mut holder = holder.clone();
+        holder["local"] = json!(true);
+        wait["holder"] = holder;
+    }
+    wait["command"] = json!(base_gate.gate);
+    wait["runner_id"] = json!(base_gate.runner_id);
+    wait["lab_run_id"] = json!(base_gate.lab_run_id);
+    wait["state"] = json!(base_gate.state);
+    if let Some(index) = base_gate.gate_index {
         wait["gate_index"] = json!(index);
-        wait["gate_count"] = evidence["gate_count"].clone();
+        wait["gate_count"] = json!(base_gate.gate_count);
     }
     wait
 }
@@ -206,7 +171,7 @@ fn parse(value: &str) -> Option<DateTime<Utc>> {
         .map(|value| value.with_timezone(&Utc))
 }
 
-/// `waiting: baseline gate admission (cargo test on homeboy-lab), 21.0m`
+/// ``waiting: baseline gate 1/2 `cargo test` on homeboy-lab, Lab run lab-gate-1 queued, 21.0m``
 pub fn cook_pre_provider_wait_line(wait: &Value) -> Option<String> {
     let detail = wait["detail"].as_str()?;
     Some(match wait["elapsed_ms"].as_u64() {
@@ -313,7 +278,7 @@ mod tests {
         assert_eq!(wait["runner_id"], "homeboy-lab");
         assert_eq!(
             cook_pre_provider_wait_line(&wait).unwrap(),
-            "waiting: baseline gate admission (cargo test --workspace --lib -q on homeboy-lab), 21.0m"
+            "waiting: baseline gate 2/2 `cargo test --workspace --lib -q` on homeboy-lab, running, 21.0m"
         );
     }
 

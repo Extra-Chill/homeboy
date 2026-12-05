@@ -598,6 +598,7 @@ fn lab_wait_standing(
         "eta_kind": eta.map(|_| "upper_bound_from_declared_budgets"),
         "effective_budget": lab.map(|reply| reply["effective_budget"].clone()),
         "active_slots": lab.map(|reply| reply["active_slots"].clone()),
+        "cpus": lab.map(|reply| reply["cpus"].clone()),
         "load_average_1m": lab.map(|reply| reply["load_average_1m"].clone()),
     })
 }
@@ -864,6 +865,7 @@ impl ControllerJobDriver for StepJobDriver {
             "estimated_start_at": progress.get("estimated_start_at").cloned().unwrap_or(Value::Null),
             "effective_budget": progress.get("effective_budget").cloned().unwrap_or(Value::Null),
             "active_slots": progress.get("active_slots").cloned().unwrap_or(Value::Null),
+            "cpus": progress.get("cpus").cloned().unwrap_or(Value::Null),
             "load_average_1m": progress.get("load_average_1m").cloned().unwrap_or(Value::Null),
         }))
     }
@@ -1550,6 +1552,7 @@ fn await_wait_with(
                             "estimated_start_at": estimated_start.map(|at| at.to_rfc3339()),
                             "effective_budget": queue["effective_budget"],
                             "active_slots": queue["active_slots"],
+                            "cpus": queue["cpus"],
                             "load_average_1m": queue["load_average_1m"],
                             "priority": step_priority(request),
                             "next_attempt_at": (chrono::Utc::now()

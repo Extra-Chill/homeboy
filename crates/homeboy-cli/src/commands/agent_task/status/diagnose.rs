@@ -77,8 +77,10 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
     let durable_read = agent_task_lifecycle::exact_durable_local_read_in_store(&store, run_id)?;
     let record = durable_read.record;
     let cook_state = agent_task_lifecycle::CookRunState::of(&record);
+    // A Cook on its pre-agent base gates is waiting on them, not failed.
     if cook_state.phase == agent_task_lifecycle::CookRunPhase::Continuing
         || cook_state.live_gate.is_some()
+        || agent_task_lifecycle::cook_base_gate(&record).is_some()
     {
         return diagnose_live_cook(&record);
     }

@@ -1498,6 +1498,9 @@ pub struct AgentTaskGateLiveStatus {
     pub elapsed_ms: u128,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runner_job_id: Option<String>,
+    /// The `lab-gate-…` run that owns a Lab gate job, as `runs show` names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lab_run_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_progress_ms_ago: Option<u128>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

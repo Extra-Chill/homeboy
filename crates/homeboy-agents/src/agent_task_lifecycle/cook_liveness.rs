@@ -32,7 +32,8 @@ pub const COOK_CONTINUATION_DEADLINE_SECONDS: u64 = 3 * 60 * 60;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CookLivePhase {
     pub schema: &'static str,
-    /// `gating`, `preparing_gates`, `finalizing`, or the controller phase.
+    /// `gating`, `preparing_gates`, `finalizing`, `base_gates`, or the
+    /// controller phase.
     pub phase: String,
     /// `gating: gate 2/3 npm test, base replay (4.2m)`
     pub summary: String,
@@ -71,6 +72,9 @@ pub struct CookLivePhase {
     pub continuation_retry: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub continuation_retry_limit: Option<u32>,
+    /// The pre-agent base gate the Cook is on, when it is in base gating.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_gate: Option<super::CookBaseGate>,
 }
 
 /// Why a continuation reads as stalled.
@@ -132,8 +136,13 @@ pub fn cook_live_phase_at(
             .map(str::to_string)
     };
     let raw_phase = text(source, "phase").unwrap_or_else(|| "continuing".into());
+    let base_gate = promotion
+        .is_none()
+        .then(|| super::cook_base_gate(record))
+        .flatten();
     let phase = match (promotion.is_some(), raw_phase.as_str()) {
         (false, _) if driver.is_some() => "waiting_for_cook_driver".to_string(),
+        (false, _) if base_gate.is_some() => super::BASE_GATES_PHASE.to_string(),
         (true, "gate") => "gating".to_string(),
         (true, "hydration" | "gate_materialization") => "preparing_gates".to_string(),
         (true, "apply") => "applying".to_string(),
@@ -169,13 +178,16 @@ pub fn cook_live_phase_at(
     let phase_elapsed_seconds = seconds_since(phase_started_at.as_deref(), now);
     let admission_wait: Option<crate::agent_task_gate::GateAdmissionWait> = promotion
         .and_then(|progress| serde_json::from_value(progress["admission_wait"].clone()).ok());
-    let mut summary = live_phase_summary(
-        &phase,
-        gate.as_deref(),
-        gate_ordinal.zip(gate_total),
-        base_replay,
-        phase_elapsed_seconds,
-    );
+    let mut summary = match base_gate.as_ref().filter(|_| driver.is_none()) {
+        Some(base_gate) => base_gate.summary(now),
+        None => live_phase_summary(
+            &phase,
+            gate.as_deref(),
+            gate_ordinal.zip(gate_total),
+            base_replay,
+            phase_elapsed_seconds,
+        ),
+    };
     if let Some(wait) = &admission_wait {
         summary.push_str(&format!(
             "; waiting for {} (check by {})",
@@ -202,6 +214,8 @@ pub fn cook_live_phase_at(
         admission_wait,
         runner_job_id: if let Some(progress) = promotion {
             text(progress, "runner_job_id")
+        } else if let Some(base_gate) = &base_gate {
+            base_gate.runner_job_id.clone()
         } else if continuation_owner.is_none() {
             record.runner_job_id().map(str::to_string)
         } else {
@@ -212,6 +226,7 @@ pub fn cook_live_phase_at(
             .map(|work| work.retries),
         continuation_retry_limit: continuation_owner
             .map(|_| crate::agent_task_service::MAX_CONTINUATION_RETRIES),
+        base_gate,
     })
 }
 
