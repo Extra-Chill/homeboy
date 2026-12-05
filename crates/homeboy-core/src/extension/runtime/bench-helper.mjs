@@ -1,4 +1,4 @@
-import { appendFile, mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, writeFile } from 'node:fs/promises';
 import { execFileSync, spawn } from 'node:child_process';
 import { basename, dirname } from 'node:path';
 
@@ -132,19 +132,6 @@ export function homeboyBenchProgress(event = {}) {
     if (event.message) parts.push(homeboyBenchProgressText(event.message));
 
     process.stderr.write(`${parts.join(' ')}\n`);
-}
-
-export async function homeboyBenchResponsivenessPing(event = {}) {
-    const file = process.env.HOMEBOY_BENCH_RESPONSIVENESS_FILE;
-    if (!file) return;
-
-    const ping = {
-        at: new Date().toISOString(),
-        t_ms: Date.now() - homeboyBenchProgressStart,
-        ...event,
-    };
-    await mkdir(dirname(file), { recursive: true });
-    await appendFile(file, `${JSON.stringify(ping)}\n`);
 }
 
 export async function homeboyRunBenchPhase(phase, command, args = [], options = {}) {

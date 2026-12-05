@@ -33,7 +33,6 @@
     "test.failures": true,
     "test.coverage": true,
     "bench.results": true,
-    "bench.responsiveness": true,
     "trace.results": true,
     "fix.results": true,
     "annotations": true
