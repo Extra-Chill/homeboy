@@ -2111,6 +2111,12 @@ fn job_timestamp_ms_to_rfc3339(timestamp_ms: u64) -> String {
 /// control-plane flaps instead of failing the Cook (#4770, #17385). Lab
 /// tunnel flaps routinely outlast a minute; 15 minutes bounds a real outage.
 pub(super) const DAEMON_POLL_TRANSIENT_GRACE: Duration = Duration::from_secs(15 * 60);
+// The attached-exec owner renews over this same transport, so its lease must
+// outlast every outage the poller tolerates (#20221).
+const _: () = assert!(
+    DAEMON_POLL_TRANSIENT_GRACE.as_millis()
+        < homeboy_core::api_jobs::ATTACHED_EXEC_DEADLINE_MS as u128
+);
 pub(super) const DAEMON_POLL_RETRY_BACKOFF: Duration = Duration::from_millis(500);
 /// Ceiling for reattach backoff, so a long outage is probed every few seconds
 /// instead of twice a second for its whole duration.
@@ -3302,7 +3308,10 @@ pub(crate) fn result_event_data(events: &[JobEvent]) -> Option<Value> {
 /// normal result event. Supply the equivalent non-success result locally so the
 /// shared terminal evidence path can project the authoritative job snapshot.
 pub(super) fn append_cancelled_result_if_absent(job: &Job, events: &mut Vec<JobEvent>) {
-    if job.status != JobStatus::Cancelled || result_event_data(events).is_some() {
+    let Some(reason) = cancellation_reason_line(job) else {
+        return;
+    };
+    if result_event_data(events).is_some() {
         return;
     }
     events.push(JobEvent {
@@ -3316,9 +3325,22 @@ pub(super) fn append_cancelled_result_if_absent(job: &Job, events: &mut Vec<JobE
         message: Some("runner job cancelled before producing a result".to_string()),
         data: Some(json!({
             "exit_code": 1,
-            "stderr": "runner job cancelled",
+            "stderr": reason,
         })),
     });
+}
+
+/// The operator-facing line naming why the runner cancelled `job`, or `None`
+/// when the job was not cancelled. A cancelled command must say who stopped
+/// it, not just that it stopped (#20221).
+pub(super) fn cancellation_reason_line(job: &Job) -> Option<String> {
+    (job.status == JobStatus::Cancelled).then(|| {
+        format!(
+            "runner job {} was cancelled: {}\n",
+            job.id,
+            job.stale_reason.as_deref().unwrap_or("no reason recorded")
+        )
+    })
 }
 
 pub(super) fn append_agent_task_lifecycle_workload_event(
