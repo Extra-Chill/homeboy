@@ -2306,11 +2306,16 @@ fn operator_only_reference_rule(value: &str) -> Option<&'static str> {
     {
         return Some(RULE_OPERATOR_URI);
     }
-    if lower.starts_with('/')
-        || lower.starts_with("~/")
-        || lower.contains("/users/")
-        || lower.contains("=/")
-        || lower.contains("=~/")
+    let portable_device = portable_device_path(value)
+        || value
+            .split_once('=')
+            .is_some_and(|(_, assigned)| portable_device_path(normalize_reviewer_token(assigned)));
+    if !portable_device
+        && (lower.starts_with('/')
+            || lower.starts_with("~/")
+            || lower.contains("/users/")
+            || lower.contains("=/")
+            || lower.contains("=~/"))
     {
         return Some(RULE_LOCAL_PATH);
     }
@@ -2347,6 +2352,17 @@ fn operator_only_reference_rule(value: &str) -> Option<&'static str> {
         || host.ends_with(".test")
         || host_ip_literal(host).is_some())
     .then_some(RULE_URL)
+}
+
+/// Device paths every supported runner provides, so a gate naming one (as a
+/// word or a redirect target) is portable rather than machine-local (#20235).
+fn portable_device_path(value: &str) -> bool {
+    matches!(
+        value,
+        "/dev/null" | "/dev/stdin" | "/dev/stdout" | "/dev/stderr"
+    ) || value
+        .strip_prefix("/dev/fd/")
+        .is_some_and(|fd| !fd.is_empty() && fd.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 fn is_internal_run_id(value: &str) -> bool {
@@ -4493,6 +4509,44 @@ mod tests {
                 reviewer_safe_command(value).is_none(),
                 !reviewer_unsafe_tokens(value).is_empty(),
                 "predicate and report disagree for {value}"
+            );
+        }
+    }
+
+    /// #20235: standard device paths are portable on every runner, standalone
+    /// or as a redirect target; other absolute paths stay machine-local.
+    #[test]
+    fn reviewer_safe_command_accepts_portable_device_paths() {
+        for value in [
+            "cargo test > /dev/null",
+            "cargo test 2> /dev/stderr",
+            "cargo test &> /dev/null",
+            "bash check.sh < /dev/stdin",
+            "cargo test > /dev/stdout",
+            "bash check.sh /dev/fd/3",
+            "cargo test 2>/dev/null",
+            "cargo test --output=/dev/null",
+        ] {
+            assert!(
+                reviewer_unsafe_tokens(value).is_empty(),
+                "rejected {value}: {:?}",
+                reviewer_unsafe_tokens(value)
+            );
+            assert_eq!(reviewer_safe_command(value).as_deref(), Some(value));
+        }
+        for (value, token) in [
+            ("cat /dev/sda", "/dev/sda"),
+            ("cargo test > /dev/fd/x", "/dev/fd/x"),
+            ("cargo test > /dev/null/x", "/dev/null/x"),
+            ("bash /Users/x", "/Users/x"),
+        ] {
+            assert_eq!(
+                reviewer_unsafe_tokens(value),
+                vec![ReviewerUnsafeToken {
+                    token: token.into(),
+                    rule: RULE_LOCAL_PATH,
+                }],
+                "{value}"
             );
         }
     }

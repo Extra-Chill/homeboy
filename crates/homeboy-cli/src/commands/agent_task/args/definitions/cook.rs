@@ -142,6 +142,12 @@ impl ReproGateArgs {
         Ok(())
     }
 
+    /// Every repro program, reading unsnapshotted `--repro-file` inputs without
+    /// recording them.
+    pub(crate) fn programs(&self) -> homeboy::core::Result<Vec<String>> {
+        gate_programs(&self.repro, &self.repro_file)
+    }
+
     /// Declare the repro on a Cook gate policy. The Cook also runs each repro
     /// as a visible candidate gate.
     pub(crate) fn apply_to(&self, gates: &mut VerifyGateOptions) {
@@ -589,6 +595,13 @@ impl VerifyGateArgs {
             || !self.verify_bench.is_empty()
     }
 
+    /// Every visible `--verify` program, reading unsnapshotted `--verify-file`
+    /// inputs without recording them, so a pre-handoff check judges the same
+    /// programs the Cook later runs (#20235).
+    pub(crate) fn visible_programs(&self) -> homeboy::core::Result<Vec<String>> {
+        gate_programs(&self.verify, &self.verify_file)
+    }
+
     /// Whether this gate contract carries retained provenance from a
     /// Homeboy-generated replay. Such a contract was already resolved by the
     /// original controller, including component-declared gates or their
@@ -742,6 +755,19 @@ fn inline_gate_source(
 }
 
 const MAX_GATE_FILE_BYTES: u64 = 1024 * 1024;
+
+fn gate_programs(inline: &[String], files: &[String]) -> homeboy::core::Result<Vec<String>> {
+    let mut programs = inline.to_vec();
+    for path in files {
+        let (program, _) = snapshot_gate_file(
+            path,
+            AgentTaskGateVisibility::Visible,
+            AgentTaskGateRevealPolicy::FullEvidence,
+        )?;
+        programs.push(program);
+    }
+    Ok(programs)
+}
 
 fn snapshot_gate_file(
     input: &str,

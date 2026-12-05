@@ -262,6 +262,12 @@ fn diagnose_classifies_input_errors_as_not_recoverable_with_the_operator_step() 
             None,
         );
         duplicate.details["admission_key_admitted_cook"] = json!({"cook_id": "cook-owner"});
+        // #20235: a visible gate that cannot produce a reviewer-safe command.
+        let unsafe_gate = homeboy::agents::agent_task_service::validate_reviewer_visible_gates(
+            &["bash /Users/me/x".to_string()],
+            None,
+        )
+        .unwrap_err();
         for (run_id, error, why, operator_step) in [
             (
                 "cook-20075-base",
@@ -286,6 +292,12 @@ fn diagnose_classifies_input_errors_as_not_recoverable_with_the_operator_step() 
                 duplicate,
                 "Cook `cook-owner` already owns this work",
                 "homeboy agent-task status cook-owner --watch",
+            ),
+            (
+                "cook-20235-unsafe-gate",
+                unsafe_gate,
+                "rejected tokens: `/Users/me/x` (machine-local absolute path)",
+                "homeboy agent-task cook --gate-env NAME=<path> --verify '<command using $NAME>'",
             ),
         ] {
             agent_task_lifecycle::record_unmaterialized_cook_admission_in_store(
@@ -329,6 +341,7 @@ fn diagnose_classifies_input_errors_as_not_recoverable_with_the_operator_step() 
             let next = diagnosis["_homeboy_actionable"]["next_actions"].to_string();
             assert!(next.contains(operator_step), "{run_id}: {next}");
             assert!(!next.contains("agent-task recover"), "{run_id}: {next}");
+            assert!(!next.contains("agent-task diagnose"), "{run_id}: {next}");
         }
     });
 }
