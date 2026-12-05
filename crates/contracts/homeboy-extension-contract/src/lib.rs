@@ -223,7 +223,7 @@ pub use manifest_test_config::{TestPassthroughFilter, TestPassthroughFilterStrat
 pub use runner_contract::{
     phase_failure_category_from_exit_code, phase_status_from_exit_code, ExtensionPhaseTiming,
     PhaseFailure, PhaseFailureCategory, PhaseReport, PhaseStatus, RunnerStepFilter,
-    VerificationPhase, GENERIC_INFRASTRUCTURE_FAILURE_MARKERS,
+    VerificationPhase, GENERIC_INFRASTRUCTURE_FAILURE_MARKERS, PHASE_INFRASTRUCTURE_EXIT_CODE,
 };
 pub use runtime_helper::RuntimeHelperRequirement;
 pub use test_drift::TestDriftConfig;
