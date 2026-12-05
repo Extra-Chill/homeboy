@@ -1455,7 +1455,7 @@ impl Error {
                 .to_string(),
         )
         .with_hint(format!(
-            "If the holder (pid {}) is dead or wedged and will never finish, reclaim the lock with `homeboy rig release-lock {} --force`; without `--force` the lock is only released when its holder is provably gone or past its TTL.",
+            "If the holder (pid {}) is dead or wedged and will never finish, reclaim the lock with `homeboy runs resources --release-lock {} --force`; without `--force` the lock is only released when its holder is provably gone or past its TTL.",
             info.held_by_pid, held_rig_id
         ));
         if let Some(run_id) = held_by_run_id {

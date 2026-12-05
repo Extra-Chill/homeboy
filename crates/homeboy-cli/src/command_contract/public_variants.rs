@@ -158,13 +158,6 @@ pub const PUBLIC_OUTPUT_VARIANT_CONTRACTS: &[PublicOutputVariantContract] = &[
     },
     PublicOutputVariantContract {
         command: "rig",
-        variant: "repair",
-        discriminator_field: Some("variant"),
-        discriminator_value: Some("repair"),
-        golden_fixture: None,
-    },
-    PublicOutputVariantContract {
-        command: "rig",
         variant: "status",
         discriminator_field: Some("variant"),
         discriminator_value: Some("status"),
@@ -189,13 +182,6 @@ pub const PUBLIC_OUTPUT_VARIANT_CONTRACTS: &[PublicOutputVariantContract] = &[
         variant: "sources",
         discriminator_field: Some("variant"),
         discriminator_value: Some("sources"),
-        golden_fixture: None,
-    },
-    PublicOutputVariantContract {
-        command: "rig",
-        variant: "app",
-        discriminator_field: Some("variant"),
-        discriminator_value: Some("app"),
         golden_fixture: None,
     },
     PublicOutputVariantContract {

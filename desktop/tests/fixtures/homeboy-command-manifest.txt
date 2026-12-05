@@ -236,31 +236,16 @@ review ci triage
 review lint
 review test
 rig
-rig app
-rig app install
-rig app uninstall
-rig app update
-rig artifact
-rig artifact register
 rig check
 rig down
 rig install
-rig lint
+rig install list
+rig install remove
+rig install update
 rig list
-rig materialize
-rig package
-rig package lint
-rig release-lock
-rig repair
-rig run
 rig show
-rig sources
-rig sources list
-rig sources refresh
-rig sources remove
 rig status
 rig up
-rig update
 runner
 runner add
 runner broker
@@ -321,6 +306,7 @@ runs artifact get-handle
 runs artifact postprocess
 runs artifact preview
 runs artifact preview-handle
+runs artifact register
 runs artifacts
 runs cancel
 runs compare

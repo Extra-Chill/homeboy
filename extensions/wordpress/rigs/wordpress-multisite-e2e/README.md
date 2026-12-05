@@ -17,9 +17,9 @@ From a homeboy-extensions checkout:
 
 ```bash
 homeboy rig install ./wordpress/rigs/wordpress-multisite-e2e
-homeboy rig materialize ./wordpress/rigs/wordpress-multisite-e2e/rig.json
-homeboy rig lint ./wordpress/rigs/wordpress-multisite-e2e
-homeboy rig package lint ./wordpress/rigs/wordpress-multisite-e2e
+homeboy rig show ./wordpress/rigs/wordpress-multisite-e2e/rig.json --resolved
+homeboy rig check ./wordpress/rigs/wordpress-multisite-e2e --static
+homeboy rig check ./wordpress/rigs/wordpress-multisite-e2e --static --all
 homeboy rig check wordpress-multisite-e2e
 ```
 
