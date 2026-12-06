@@ -175,6 +175,67 @@ fn component_lint_gate_respects_opt_out_replay_and_existing_lint() {
     }
 }
 
+/// #20317: a plain `homeboy review lint <component>` gate resolves to the
+/// Cook-base differential form, like CI's lint, instead of a full-scope run
+/// that fails on the base's lint debt. It stands in for the default gate, its
+/// provenance names the program that runs, and explicit scopes stay as written.
+#[test]
+fn plain_explicit_lint_gate_is_scoped_to_the_cook_base() {
+    let scoped = "HOMEBOY_LINT_BASE=__HOMEBOY_COOK_BASE_SHA__ homeboy review lint data-machine --changed-since __HOMEBOY_COOK_BASE_SHA__";
+    let gates = cook_gates(
+        &[
+            "--verify",
+            "homeboy review lint data-machine",
+            "--verify",
+            "homeboy review test data-machine",
+        ],
+        &[],
+        true,
+        false,
+    );
+    assert_eq!(gates, [scoped, "homeboy review test data-machine"]);
+
+    // Provenance is re-keyed, so preview labels the scoped gate as the
+    // operator's own `--verify` with the command that actually runs.
+    let mut args = parse_cook(&[
+        "homeboy",
+        "agent-task",
+        "cook",
+        "--private-verify",
+        "homeboy review lint data-machine",
+        "--verify",
+        "homeboy review lint data-machine",
+        "--verify-weight",
+        "2=homeboy review lint data-machine",
+    ]);
+    args.gates.snapshot_file_inputs().unwrap();
+    super::apply_component_lint_gate(&mut args, true, None).unwrap();
+    assert_eq!(args.gates.verify, [scoped]);
+    assert_eq!(args.gates.private_verify, [scoped]);
+    assert_eq!(args.gates.verify_weight, [(2, scoped.to_string())]);
+    let digest = format!(
+        "sha256:{:x}",
+        <sha2::Sha256 as sha2::Digest>::digest(scoped.as_bytes())
+    );
+    assert!(args
+        .gates
+        .input_sources
+        .iter()
+        .all(|source| source.sha256 == digest && source.size_bytes == scoped.len() as u64));
+    assert_eq!(args.gates.input_sources.len(), 2);
+
+    for explicit in [
+        "homeboy review lint data-machine --changed-since origin/main",
+        "homeboy review lint data-machine --baseline",
+        "homeboy review lint data-machine --file src/a.php",
+    ] {
+        assert_eq!(
+            cook_gates(&["--verify", explicit], &[], true, false),
+            [explicit]
+        );
+    }
+}
+
 #[test]
 fn repository_level_cook_skips_component_lint_gate_and_keeps_verify() {
     let dir = tempfile::tempdir().expect("temp repo");

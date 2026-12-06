@@ -814,7 +814,7 @@ impl CookRegateInputs {
     }
 
     /// The gates a regate executes: the recorded policy with these operator
-    /// replacements applied.
+    /// replacements applied and plain lint gates scoped to the Cook base.
     pub fn apply(
         &self,
         mut recorded: crate::agent_task_gate::VerifyGateOptions,
@@ -846,6 +846,14 @@ impl CookRegateInputs {
             }
             None => {}
         }
+        // A regate runs a plain lint gate in the same Cook-base differential
+        // form admission resolves, whether the gate was replaced here or was
+        // recorded before admission scoped it (#20317).
+        crate::agent_task_gate::lint_scope::scope_plain_lint_gates(
+            &mut recorded.verify,
+            &mut recorded.private_verify,
+            &mut recorded.input_sources,
+        );
         recorded
     }
 
@@ -3844,6 +3852,40 @@ mod tests {
             authorization.contains("no-progress limit disabled"),
             "{authorization}"
         );
+    }
+
+    /// #20317: a regate runs a plain lint gate in the Cook-base form admission
+    /// resolves, both from a recorded policy that predates admission scoping
+    /// and from a `--regate --verify` replacement. Scoped gates are untouched.
+    #[test]
+    fn regate_scopes_plain_lint_gates_to_the_cook_base() {
+        use sha2::Digest;
+        let plain = "homeboy review lint fixture";
+        let scoped = crate::agent_task_gate::lint_scope::cook_scoped_lint_gate(plain).unwrap();
+        let explicit = "homeboy review lint fixture --changed-since origin/main";
+        let source = |program: &str| crate::agent_task_gate::AgentTaskGateInputSource {
+            visibility: crate::agent_task_gate::AgentTaskGateVisibility::Visible,
+            source_kind: "inline".into(),
+            path: None,
+            sha256: format!("sha256:{:x}", sha2::Sha256::digest(program.as_bytes())),
+            size_bytes: program.len() as u64,
+            redaction_policy: crate::agent_task_gate::AgentTaskGateRevealPolicy::FullEvidence,
+        };
+        let gates = |verify: &[&str]| crate::agent_task_gate::VerifyGateOptions {
+            verify: verify.iter().map(|program| program.to_string()).collect(),
+            input_sources: verify.iter().map(|program| source(program)).collect(),
+            ..Default::default()
+        };
+        let recorded = CookRegateInputs::default().apply(gates(&[plain, explicit]));
+        assert_eq!(recorded.verify, [scoped.as_str(), explicit]);
+        assert_eq!(recorded.input_sources, [source(&scoped), source(explicit)]);
+        let replaced = CookRegateInputs {
+            gates: Some(gates(&[plain])),
+            ..Default::default()
+        }
+        .apply(gates(&["cargo test"]));
+        assert_eq!(replaced.verify, [scoped.as_str()]);
+        assert_eq!(replaced.input_sources, [source(&scoped)]);
     }
 
     #[test]
