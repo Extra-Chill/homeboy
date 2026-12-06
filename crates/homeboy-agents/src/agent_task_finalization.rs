@@ -25,6 +25,7 @@ mod reverification;
 mod schemas;
 
 pub use backend::RealAgentTaskPrFinalizationBackend;
+pub(crate) use reverification::TARGET_CONTAINS_CANDIDATE_KEY;
 use schemas::{finalization_outcome_schema, publication_intent_schema, publication_proof_schema};
 mod types;
 pub use types::*;
