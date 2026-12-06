@@ -789,7 +789,6 @@ pub(super) fn run_preflight_cook_execution(
         },
         finalization: homeboy::agents::agent_task_service::CookFinalization {
             publish_incomplete_draft: args.dispatch.cook.values.publish_incomplete_draft,
-            tracker_note: !args.dispatch.cook.values.no_tracker_note,
             no_finalize: args.no_finalize,
             draft_pr: args.draft_pr,
             base: args.base.expect("Cook base is resolved before execution"),

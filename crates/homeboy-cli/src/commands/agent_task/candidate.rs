@@ -676,7 +676,7 @@ mod tests {
                 provider_transport: CookProviderTransport { provider_invocation: None, attempt_dispatcher: None },
                 gates: Default::default(),
                 retry_policy: CookRetryPolicy { max_attempts: 1 },
-                finalization: CookFinalization { publish_incomplete_draft: false, tracker_note: true, no_finalize: true, draft_pr: false, base: "main".into(), head: Some("cook/head".into()), title: "fix: publish useful candidates".into(), commit_message: "fix: publish useful candidates".into(), protected_branches: vec![] },
+                finalization: CookFinalization { publish_incomplete_draft: false, no_finalize: true, draft_pr: false, base: "main".into(), head: Some("cook/head".into()), title: "fix: publish useful candidates".into(), commit_message: "fix: publish useful candidates".into(), protected_branches: vec![] },
                 harvest_context: homeboy::agents::agent_task_scheduler::HarvestExecutionContext::from_current_process().unwrap(),
             };
             persist_initial_recipe(&options).unwrap();

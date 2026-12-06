@@ -943,9 +943,6 @@ pub(crate) fn cook_replay_argv(args: &AgentTaskCookArgs) -> Vec<String> {
     if args.publish_incomplete_draft {
         argv.push("--publish-incomplete-draft".to_string());
     }
-    if args.no_tracker_note {
-        argv.push("--no-tracker-note".to_string());
-    }
     argv
 }
 
