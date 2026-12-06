@@ -4,6 +4,24 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.533.1] - 2026-12-06
+
+### Changed
+- delete orphaned bench_setting_presets
+
+### Fixed
+- print one Lab handoff and show workload logs
+- show immutable candidate changes in Cook review
+- readiness probes starve gate CPU; retried materialized roots never settle
+- treat a transport's intentional 'skipped' result as final, not unconfirmed
+- let recover take over a stuck queued owner and name the queue blocker in diagnose
+- reclaim stale owners after reboot and record host-interrupted gates as interrupted
+- read workflow instance status from the durable ledger, never the daemon
+- resolve the launchable executable after an upgrade
+- re-admit queued Cook attempts after admission transport loss
+- skip pre-resolving shell-expanded HOMEBOY_LINT_BASE and name the rejected argument in gate deferrals
+- report action, exit status, and output for failed materialization children
+
 ## [0.533.0] - 2026-12-06
 
 ### Added
