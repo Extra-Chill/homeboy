@@ -131,7 +131,7 @@ fn load_policy(path: &str) -> Result<PrPolicyFile> {
             )
         })?
     } else {
-        serde_yml::from_str(&raw).map_err(|e| {
+        serde_yaml_ng::from_str(&raw).map_err(|e| {
             Error::validation_invalid_argument(
                 "policy",
                 format!("PR policy YAML is invalid: {}", e),

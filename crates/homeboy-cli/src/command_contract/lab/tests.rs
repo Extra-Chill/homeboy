@@ -38,6 +38,7 @@ fn cook_help_snapshot_is_task_first_and_full_help_retains_advanced_controls() {
     assert!(compact.contains("--task-url <URL>"), "{compact}");
     assert!(compact.contains("--backend <BACKEND>"), "{compact}");
     assert!(compact.contains("--preview"), "{compact}");
+    assert!(compact.contains("--detach"), "{compact}");
     assert!(compact.contains("--help-full"), "{compact}");
     // Resource admission directs operators to this explicit local override, so
     // it must remain discoverable in the compact task-dispatch help.
@@ -67,7 +68,7 @@ fn cook_help_snapshot_is_task_first_and_full_help_retains_advanced_controls() {
     // The routine path stays readable while the complete reference remains
     // deliberately available through `--help-full`.
     assert!(
-        compact.len() <= 6_000,
+        compact.len() <= 6_100,
         "compact Cook help is {} bytes",
         compact.len()
     );
@@ -97,7 +98,7 @@ fn recover_help_lists_placement_but_not_lab_offload_flags() {
             .lines()
             .filter(|line| line.starts_with("      --"))
             .count(),
-        59, // The five consolidations remove nine net long options from 68.
+        60, // The five consolidations remove nine net long options from 68; --verify-weight adds one.
         "{public_help}"
     );
     assert!(help.contains("--wait[=<DURATION>]"), "{help}");

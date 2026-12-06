@@ -20,11 +20,11 @@ Install with:
 homeboy rig install https://github.com/example-org/homeboy-rigs.git//packages/studio --id studio
 homeboy rig install ./packages/studio
 homeboy rig install ./packages --all
-homeboy rig lint ./packages --all
+homeboy rig check ./packages --static --all
 ```
 
-For git sources, `repo.git//subpath` clones the repository root but discovers specs from the selected subpath. Installed source metadata records the package root, discovery path, linked/cloned ownership, and git revision so `rig update` and `rig sources` can refresh or remove the right files later.
-`rig lint --all` is a safe package validation command: it checks JSON, template
+For git sources, `repo.git//subpath` clones the repository root but discovers specs from the selected subpath. Installed source metadata records the package root, discovery path, linked/cloned ownership, and git revision so `rig install update` and `rig install remove` can refresh or remove the right files later.
+`rig check --static --all` is a safe package validation command: it checks JSON, template
 materialization, and materialized rig-spec contracts without installing rigs or
 touching component checkouts.
 
@@ -49,7 +49,6 @@ touching component checkouts.
 | `workloads` | object | No | Rig-owned out-of-tree workloads for any extension-declared workload kind, keyed by kind slug and then by extension ID. See [`workloads`](#workloads). |
 | `bench_profiles` | object | No | Named benchmark scenario profiles keyed by profile name. |
 | `bench_setting_presets` | object | No | Named bundles of benchmark setting overrides. |
-| `app_launcher` | object | No | Optional desktop launcher wrapper config. |
 
 ## Disposable Rigs
 
@@ -132,7 +131,7 @@ of them as `HOMEBOY_WORKLOAD_EXTRA_PATHS`. See
 
 ## Templates And Variants
 
-Rig package specs may declare `extends` to derive a concrete installed rig from one or more JSON templates in the same package source root. Homeboy resolves each parent relative to the declaring file, materializes the merged JSON during `homeboy rig install` / `rig sources update`, and writes the installed rig without the `extends` field. Runtime commands continue to load ordinary rig JSON. Package tools can consume the same canonical result with `homeboy rig materialize <rig.json>`; see [`rig materialize`](rig.md#materialize) for its machine-readable contract and source-root behavior.
+Rig package specs may declare `extends` to derive a concrete installed rig from one or more JSON templates in the same package source root. Homeboy resolves each parent relative to the declaring file, materializes the merged JSON during `homeboy rig install` / `rig install update`, and writes the installed rig without the `extends` field. Runtime commands continue to load ordinary rig JSON. Package tools can consume the same canonical result with `homeboy rig show <rig.json> --resolved`; see [`rig show`](rig.md#show) for its machine-readable contract and source-root behavior.
 
 Merge rules are intentionally generic:
 
@@ -387,7 +386,7 @@ Both fields are optional. A spec that omits them produces exactly the lifecycle
 records it produced before retention was declarable.
 
 `delete_after_ttl` requires a `ttl`. A policy declared without one is reported by
-`homeboy rig lint` and recorded as `manual`, so a misdeclaration never silently
+`homeboy rig check --static` and recorded as `manual`, so a misdeclaration never silently
 deletes anything or drops the run's lifecycle index.
 
 #### The `lifecycle_snapshots` class
@@ -797,34 +796,6 @@ Passes when `left` is newer than `right`. Each side chooses one time source: `fi
 ## Benchmark Workload Files
 
 Use `bench_workloads` to declare rig-owned workload files for `workload run --kind bench`.
-
-## `app_launcher`
-
-`app_launcher` config powers `homeboy rig app install|update|uninstall`.
-
-| Field | Type | Description |
-|---|---|---|
-| `platform` | enum | `macos` or `linux`. |
-| `wrapper_display_name` | string | Display name for the generated launcher. |
-| `wrapper_bundle_id` | string | Bundle identifier written to `Info.plist` on macOS. |
-| `target_app` | string | App or executable opened after rig prep succeeds. |
-| `install_dir` | string | Optional install directory; defaults to `/Applications` on macOS and `$HOME/.local/share/applications` on Linux. |
-| `preflight` | array | Preflight actions; defaults to `rig:check`. |
-| `on_preflight_fail` | string | Optional failure behavior for generated launcher scripts. |
-
-```jsonc
-{
-  "app_launcher": {
-    "platform": "macos",
-    "wrapper_display_name": "Studio Dev",
-    "wrapper_bundle_id": "dev.homeboy.studio",
-    "target_app": "${components.studio.path}/dist/mac/Studio.app",
-    "preflight": ["rig:check"]
-  }
-}
-```
-
-Linux launchers use the same block with `"platform": "linux"` and write a `.desktop` file that invokes the target executable after preflight and `rig up` succeed.
 
 ## `requirements`
 

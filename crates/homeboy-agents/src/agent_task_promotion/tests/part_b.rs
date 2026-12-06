@@ -1130,7 +1130,7 @@ fn operator_gates_compare_candidate_failures_to_the_immutable_base() {
         (
             "echo inherited >&2; exit 1",
             "accepted_inherited_failure",
-            AgentTaskPromotionStatus::Applied,
+            AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed),
         ),
         (
             "test \"$(cat src/lib.rs)\" = old",
@@ -1195,7 +1195,7 @@ fn operator_gates_compare_candidate_failures_to_the_immutable_base() {
             expected_gate,
             "{command}"
         );
-        assert_eq!(report.finalization_eligible(), expected_gate != "failed");
+        assert_eq!(report.finalization_eligible(), expected_gate == "succeeded");
         assert_eq!(
             report.deterministic_gates[0].baseline_comparison.is_some(),
             expected_gate != "succeeded"
@@ -1642,6 +1642,9 @@ fn promotion_hydrates_destination_package_execution_projections_before_gates() {
         std::fs::write(workspace.join("src/lib.rs"), "old\n").expect("base file");
         std::fs::write(workspace.join("dependency.lock"), "fixture-lock\n")
             .expect("dependency lock fixture");
+        // Hydrated dependencies are ignored, so they outlive the gate round
+        // that restores the destination (#20217).
+        std::fs::write(workspace.join(".gitignore"), "node_modules/\n").expect("ignore fixture");
         std::fs::write(
             workspace.join("homeboy.json"),
             r##"{"id":"projection-fixture","deps":{"provider":"fixture-provider","commands":{"install":{"argv":["sh","-c","mkdir -p node_modules/fixture node_modules/.bin && printf 'console.log(\"explicit module path\")\n' > node_modules/fixture/explicit.js && printf '#!/bin/sh\nexit 0\n' > node_modules/.bin/fixture-bin && chmod +x node_modules/.bin/fixture-bin"]}}}}"##,

@@ -227,6 +227,11 @@ pub enum CookTerminalOutcome {
     SupersededByActiveCook {
         owner: Value,
     },
+    /// The task was resolved outside the Cook; `reason` names the evidence
+    /// (#20209).
+    ResolvedExternally {
+        reason: String,
+    },
 }
 
 /// One `agent-task ship` decision recorded on a published Cook run.
@@ -825,6 +830,14 @@ impl AgentTaskRunRecord {
             if let Some(owner) = self.metadata.get("superseded_by_active_cook") {
                 CookTerminalOutcome::SupersededByActiveCook {
                     owner: owner.clone(),
+                }
+            } else if let Some(blocker) = delivery
+                .as_ref()
+                .and_then(|delivery| delivery.blocker.as_ref())
+                .filter(|blocker| blocker.code == CookDeliveryBlockerCode::ResolvedExternally)
+            {
+                CookTerminalOutcome::ResolvedExternally {
+                    reason: blocker.message.clone(),
                 }
             } else if let Some(publication) = delivery
                 .as_ref()

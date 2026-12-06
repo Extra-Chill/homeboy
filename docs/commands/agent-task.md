@@ -40,11 +40,34 @@ the same branch. Cook refuses stacked PRs (PRs targeting a non-default
 branch) during destination preflight. After the parent branch is merged,
 retarget the PR to the repository's default branch on GitHub and rerun Cook.
 
+When the task worktree for the PR head was already retired, a PR-URL Cook
+re-materializes a fresh checkout of the PR's current head on the same handle
+and publishes to the same branch and PR; `--preview` reports the destination
+action `rematerialize` with the handle, branch and head SHA. A PR head that no
+longer exists on the remote, or lives in a deleted repository, is refused with
+`reason: pr_head_missing`; a head in another repository this Cook cannot push
+to is refused with `reason: pr_head_not_pushable`.
+
 `--repo` accepts a registered component slug (`blocks-engine`), a local
 checkout path (`~/Developer/blocks-engine`, or any clone whose remote matches a
 registered component), or a GitHub `owner/repo` (`Extra-Chill/blocks-engine`);
 all three resolve to the same component. An unmatched value fails with the
 accepted forms and the closest registered components.
+
+Repeat `--repo` for one task that spans several components, for example
+`--repo static-site-importer --repo blocks-engine`. The first `--repo` is the
+primary component: the provider runs in its worktree and its PR is the Cook's
+own. Each further `--repo` gets one Homeboy-managed worktree on the Cook's
+branch. The provider prompt lists these worktrees. Verify gates reach each
+candidate as `{workspace:<component>}`, where the primary resolves to the gate
+root. A placeholder naming a component the Cook does not declare is refused
+before anything is provisioned. On finalization, Cook commits each changed
+linked worktree, pushes it, and opens or reuses its PR. Every PR, the primary
+included, then gets a linked-PR section listing the others in merge order,
+which is the `--repo` order. The finalization evidence records that order
+under `linked_pull_requests.merge_order`
+(`homeboy/agent-task-linked-publication/v1`). Cook does not merge them in that
+order automatically yet (#20277).
 Output plan metadata `cook_issue_resolution` reports `pr_rework` or
 `fresh_branch` and the issue/PR URLs or chosen head. GitHub lookup failures
 stop resolution rather than guessing.
@@ -529,6 +552,11 @@ homeboy agent-task cook --prompt @task.md \
   --verify 'bash "$ACCEPT_GATE"'
 ```
 
+The standard device paths `/dev/null`, `/dev/stdin`, `/dev/stdout`,
+`/dev/stderr` and `/dev/fd/<n>` exist on every runner, so they are accepted,
+standalone or as a redirect target (`cargo test > /dev/null`). Every
+submission applies this check before any handoff, including `cook --detach`.
+
 Every admission path accepts this form, including detached unmaterialized
 admission: it snapshots the `--gate-env` value into the recorded admission
 inputs the way it snapshots `--verify`, after the same redaction check. Values
@@ -771,9 +799,11 @@ are not flagged, and untracked worktree files are not candidate evidence.
 
 Before Cook pushes a PR branch, it checks the target tip. If the tip has moved
 since the original gates ran, Cook merges the candidate onto that tip and reruns
-its recorded gates in an isolated checkout. A merge conflict, a non-passing gate,
-or further target movement before push stops publication. The completion reports
-the original gated base, the observed target tip, and whether Cook re-verified.
+its recorded gates in an isolated checkout. A merge conflict or a non-passing gate
+stops publication. Cook pushes the commit on the tip it verified; later target
+movement is ordinary PR drift that the PR's own checks cover, so an active
+target cannot starve publication. The completion reports the original gated
+base, the observed target tip, and whether Cook re-verified.
 
 ### Gate execution and reports
 
@@ -1539,10 +1569,11 @@ output tail even when the runner is unavailable. Replay admission has an
 independent 500 ms budget; a timeout does not suppress the rest of the diagnosis.
 
 When the recorded failure is an unresolvable base, a merged or closed pull
-request, or another Cook already owning the work, `recovery_step.kind` is
-`not_recoverable`. Its `reason` explains what blocked the Cook, and its
-`operator_step` points to correcting the base, handling the pull request, or
-following the owning Cook instead of replaying the same inputs with `recover`.
+request, a visible gate that cannot produce a reviewer-safe command, or another
+Cook already owning the work, `recovery_step.kind` is `not_recoverable`. Its
+`reason` explains what blocked the Cook, and its `operator_step` points to
+correcting the base, handling the pull request, changing the gate, or following
+the owning Cook instead of replaying the same inputs with `recover`.
 
 After a failed Lab Cook handoff, `recovery_placement` shows the recorded
 placement decision and runner, plus bounded observations of runner readiness

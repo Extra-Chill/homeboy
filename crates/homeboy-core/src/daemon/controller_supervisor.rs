@@ -265,7 +265,12 @@ fn run(
     }));
     let mut cancellation_failed = false;
     loop {
-        if !cancellation_failed && (job.is_cancelled() || cancel_rx.try_recv().is_ok()) {
+        // A stopping daemon leaves the cancellation (durable, and still
+        // queued here) to its successor rather than signalling the work.
+        if !cancellation_failed
+            && !super::replacement_stop::supervising_daemon_stopping(job)
+            && (job.is_cancelled() || cancel_rx.try_recv().is_ok())
+        {
             if driver_cancelled(job, driver.as_ref(), &prepared) {
                 // A successful driver cancellation is not proof of stop.
                 // Join the owned execute thread before terminalizing.

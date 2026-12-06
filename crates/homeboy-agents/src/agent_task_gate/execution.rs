@@ -204,6 +204,7 @@ pub(super) fn run_gate_argv_with_supervision(
     package_artifacts: &[AgentTaskGatePackageArtifactRequirement],
     declared_plan: Option<&homeboy_engine_primitives::test_execution::TestExecutionPlan>,
 ) -> Result<AgentTaskGateReport> {
+    let demand_key = super::gate_weight::demand_key(&command_vec, declared_plan, gate_environment);
     let run = || {
         homeboy_engine_primitives::phase_timing::PhaseTimer::current()
             .time_with_outcome::<_, homeboy_core::Error>(
@@ -229,7 +230,7 @@ pub(super) fn run_gate_argv_with_supervision(
                         declared_plan,
                     )
                     .inspect(|report| {
-                        telemetry::record(report);
+                        telemetry::record(report, demand_key.as_deref());
                     })
                 },
                 |report| {
@@ -504,8 +505,16 @@ pub(super) fn run_gate_argv(
         return placement::dispatch(cwd, &request, supervision);
     }
     // Local placement queues through the host-wide gate admission the Lab
-    // daemon on this host also charges (#18555). Runner-admitted Lab gates
+    // daemon on this host also charges (#18555), reserving the gate's
+    // measured or declared CPU weight (#20171). Runner-admitted Lab gates
     // call `run_gate_argv_local` directly and are never queued twice.
+    let weight = super::gate_weight::resolve(
+        &command_vec,
+        declared_plan,
+        command,
+        gate_environment,
+        homeboy_core::local_dispatch_admission::host_cpu_count(),
+    );
     let (permit, wait) = match homeboy_engine_primitives::phase_timing::PhaseTimer::current().time(
         "stage.local_gate_admission",
         || {
@@ -514,6 +523,7 @@ pub(super) fn run_gate_argv(
             admission::acquire(
                 cwd,
                 index,
+                weight,
                 || {
                     execution
                         .supervision
@@ -531,6 +541,8 @@ pub(super) fn run_gate_argv(
                                 admission_wait: Some(super::GateAdmissionWait {
                                     waiting_for: reason.to_owned(),
                                     next_check_at: chrono::Utc::now() + poll,
+                                    cpu_weight: Some(weight.cpus),
+                                    weight_source: Some(weight.source),
                                 }),
                                 ..Default::default()
                             })?;
@@ -795,6 +807,7 @@ pub(super) fn run_gate_argv_local(
                         admission_wait: None,
                         elapsed_ms: heartbeat.elapsed.as_millis(),
                         runner_job_id: None,
+                        lab_run_id: None,
                         last_progress_ms_ago: heartbeat
                             .last_progress_elapsed
                             .map(|elapsed| elapsed.as_millis()),
@@ -921,7 +934,12 @@ pub(super) fn run_gate_argv_local(
     });
 
     selected_environment.report.resources =
-        telemetry::delta(resources_before, telemetry::children());
+        telemetry::delta(resources_before, telemetry::children()).map(|resources| {
+            telemetry::GateResources {
+                wall_ms: u64::try_from(executed.as_millis()).unwrap_or(u64::MAX),
+                ..resources
+            }
+        });
     selected_environment.report.host_pressure_end = Some(host_pressure_end);
     selected_environment.finish_cargo_target(exit_code == 0)?;
     let bench_compare = homeboy_core::extension::workload::corpus::is_cook_gate_command(command)

@@ -246,7 +246,7 @@ fn default_branch_timeout_error(path: &Path, operation: &str, elapsed: Duration)
         ),
         Some(path.display().to_string()),
         Some(vec![format!(
-            "Inspect Git responsiveness at {}; then retry Cook.",
+            "Check that Git responds at {}; then retry Cook.",
             path.display()
         )]),
     );

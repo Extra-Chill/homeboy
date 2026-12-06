@@ -57,6 +57,7 @@ homeboy runs evidence <run-id> [--proof|--dossier] [--full] [--kind <kind>] [--t
 homeboy runs artifacts <run-id> [--runner <runner-id>] [--pull] [--pull-dir <dir>] [--limit <count>] [--offset <count>] [--full]
 homeboy runs refs [--kind bench] [--component <id>] [--rig <id>] [--status <status>] [--since 24h] [--artifact-kind <kind>] [--aggregate-artifact-kind <kind>]
 homeboy runs artifact attach <run-id> --runner <runner-id> --path <runner-path> --name <artifact-name>
+homeboy runs artifact register --kind <kind> --path <file-or-directory> [--schema <format-id>]
 homeboy runs artifact get <run-id> <artifact-id-or-name> [--runner <runner-id>] [--to <path>]
 homeboy runs artifact show <run-id> <artifact-id-or-name> [--tail N | --grep PATTERN]
 homeboy runs artifact get-handle <opaque-handle> [--to <path>]
@@ -68,6 +69,8 @@ homeboy runs findings <run-id> [--tool <tool>] [--file <path>] [--fingerprint <f
 homeboy runs export --run <run-id> --output <dir>
 homeboy runs export --since <duration> --output <dir>
 homeboy runs import <dir>
+homeboy runs resources [--actionable] [--cleanup-plan] [--apply --cleanup-root <dir>]
+homeboy runs resources --release-lock <rig-id> [--force]
 homeboy runs import --from-gh-actions --component <id> --repo <owner/repo> --workflow <workflow.yml> --artifact-glob <glob>
 homeboy runs import --from-gh-actions --component <id> --repo <owner/repo> --run-id <gh-run-id> --artifact-glob <glob>
 homeboy runs report failure-digest --output-dir <dir> --results <json>
@@ -388,6 +391,8 @@ delete files, or update the local observation store:
 
 - `artifact get`: copies a recorded or selected runner-side file artifact to a local destination.
 - `artifact attach`: copies an existing runner-side file into the persisted local artifact store and inserts an artifact record.
+- `artifact register`: from inside an observed rig command step, records an existing local file or directory in the enclosing run's artifact manifest; Homeboy retains it when the run completes, including failed runs.
+- `resources --release-lock <rig-id>`: releases a rig's active-run lease when its holder is provably gone or past its TTL; `--force` reclaims a live holder's guardrail without stopping the holder.
 - `artifact cleanup-downloads --apply`: deletes locally cached runner artifact download directories that are past the fixed 24h floor and unclaimed by a non-terminal run.
 - `artifact cleanup-persisted --apply`: deletes persisted local artifact files/directories and their database records.
 - `export`: writes an observation bundle directory.

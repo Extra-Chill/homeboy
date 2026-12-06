@@ -20,24 +20,11 @@ pub enum RigCommandOutput {
     UpPlan(RigUpPlanOutput),
     Check(RigCheckOutput),
     Down(RigDownOutput),
-    Repair(RigRepairOutput),
     Status(RigStatusOutput),
     Install(RigInstallOutput),
     Update(RigUpdateOutput),
     Sources(RigSourcesOutput),
-    App(RigAppOutput),
-    ArtifactRegister(RigArtifactRegisterOutput),
-    ReleaseLock(RigReleaseLockOutput),
 }
-
-#[derive(Serialize)]
-pub struct RigArtifactRegisterOutput {
-    pub command: &'static str,
-    #[serde(flatten)]
-    pub registration: rig::LocalArtifactRegistration,
-}
-
-pub type RigReleaseLockOutput = CommandReport<rig::ReleaseLeaseOutcome>;
 
 #[derive(Serialize)]
 pub struct RigListOutput {
@@ -113,7 +100,6 @@ pub struct RigUpPlanStep {
 
 pub type RigCheckOutput = CommandReport<rig::CheckReport>;
 pub type RigDownOutput = CommandReport<rig::DownReport>;
-pub type RigRepairOutput = CommandReport<rig::RepairReport>;
 pub type RigStatusOutput = CommandReport<rig::RigStatusReport>;
 
 #[derive(Serialize)]
@@ -148,10 +134,7 @@ pub type RigSourcesOutput = CommandReport<RigSourcesReport>;
 pub enum RigSourcesReport {
     List(rig::RigSourceListResult),
     Remove(Box<rig::RigSourceRemoveResult>),
-    Refresh(rig::RigSourceUpdateResult),
 }
-
-pub type RigAppOutput = CommandReport<rig::AppLauncherReport>;
 
 #[cfg(test)]
 mod tests {
@@ -210,7 +193,7 @@ mod tests {
     #[test]
     fn rig_materialize_output_uses_the_machine_readable_variant() {
         let output = RigCommandOutput::Materialize(CommandReport {
-            command: "rig.materialize",
+            command: "rig.show.resolved",
             report: rig::MaterializedRigResource {
                 schema: rig::MATERIALIZED_RIG_RESOURCE_SCHEMA.to_string(),
                 rig_id: "example".to_string(),
@@ -224,7 +207,7 @@ mod tests {
             serde_json::json!({
                 "variant": "materialize",
                 "payload": {
-                    "command": "rig.materialize",
+                    "command": "rig.show.resolved",
                     "schema": "homeboy/materialized-rig/v1",
                     "rig_id": "example",
                     "materialized_rig_json_sha256": "sha256:abc123",

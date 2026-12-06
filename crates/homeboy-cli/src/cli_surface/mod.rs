@@ -1398,7 +1398,7 @@ mod tests {
                 "{\"review\":\"fail\"}",
             ]
             .as_slice(),
-            ["homeboy", "rig", "repair", "studio"].as_slice(),
+            ["homeboy", "rig", "up", "studio"].as_slice(),
             ["homeboy", "runner", "doctor", "local"].as_slice(),
             ["homeboy", "runner", "connect", "homeboy-lab"].as_slice(),
             ["homeboy", "runner", "status", "homeboy-lab"].as_slice(),

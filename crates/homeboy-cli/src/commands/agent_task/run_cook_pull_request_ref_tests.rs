@@ -70,6 +70,7 @@ fn cook_pr_refs_resolve_for_linked_worktree_and_repo_preview_with_fake_gh() {
         );
         assert_eq!(
             cook_pull_request_refs("https://github.com/example/repo/pull/1895")
+                .map(|refs| (refs.base, refs.head))
                 .expect("canonical PR refs"),
             ("release".to_string(), "feature".to_string())
         );
@@ -120,7 +121,10 @@ fn cook_pr_refs_resolve_for_linked_worktree_and_repo_preview_with_fake_gh() {
         assert_eq!(pending.head.as_deref(), Some("feature"));
 
         pending.dispatch.cwd = Some(root.path().join("missing").display().to_string());
-        pending.dispatch.repo = Some("unresolved-repository".into());
+        pending
+            .dispatch
+            .repo
+            .set_primary("unresolved-repository".into());
         assert_eq!(super::cook_pull_request_checkout(&pending).unwrap(), None);
         super::resolve_cook_pull_request(&mut pending).expect("PR refs without a checkout");
         assert_eq!(pending.base.as_deref(), Some("release"));
@@ -312,5 +316,61 @@ fn cook_pr_refs_resolve_for_linked_worktree_and_repo_preview_with_fake_gh() {
             (resolved.base.as_deref(), resolved.head.as_deref()),
             (Some("trunk"), Some("work"))
         );
+
+        // Issue #20271: the Cook's workspace for the PR head was retired. A
+        // PR-URL Cook re-materializes a fresh checkout of the PR head on the
+        // same handle instead of refusing the retired record.
+        let origin = root.path().join("origin.git");
+        run_git(&["init", "-q", "--bare", origin.to_str().unwrap()]);
+        run_git(&["remote", "set-url", "origin", origin.to_str().unwrap()]);
+        run_git(&["push", "-q", "origin", "feature"]);
+        homeboy::core::worktree::record_removed_for_test(
+            "repository@feature",
+            &root.path().join("retired"),
+        );
+        let plan = || {
+            let mut input = parse(&[]);
+            let repository = crate::commands::agent_task::run::resolve_cook_repository(&mut input)
+                .expect("repository");
+            resolve_cook_destination(input, repository.as_ref()).and_then(|args| {
+                crate::commands::agent_task::run::provision_cook_destination(
+                    &args,
+                    repository.as_ref(),
+                    true,
+                )
+                .map(|provision| (args, provision))
+            })
+        };
+        let (resolved, preview) = plan().expect("retired PR workspace is re-materialized");
+        assert_eq!(resolved.to_worktree.as_deref(), Some("repository@feature"));
+        assert_eq!(resolved.head.as_deref(), Some("feature"));
+        assert_eq!(preview["action"], "rematerialize", "{preview}");
+        assert_eq!(preview["handle"], "repository@feature");
+        assert_eq!(preview["intent"]["head"], "feature");
+        assert_eq!(preview["rematerialize"]["branch"], "feature");
+        assert_eq!(
+            preview["rematerialize"]["head_sha"].as_str(),
+            Some(pr_head.trim())
+        );
+        // A PR head gone from the remote cannot be re-materialized.
+        run_git(&["push", "-q", "origin", ":feature"]);
+        let error = plan().expect_err("missing PR head is refused");
+        assert_eq!(error.details["reason"], "pr_head_missing", "{error:?}");
+        // A head in a deleted repository, or in a fork without push access, is refused.
+        for (head, reason) in [
+            (r#"{"ref":"feature","repo":null}"#, "pr_head_missing"),
+            (
+                r#"{"ref":"feature","repo":{"full_name":"fork/repo"}}"#,
+                "pr_head_not_pushable",
+            ),
+        ] {
+            let pr = format!(
+                r#"{{"base":{{"ref":"release","repo":{{"full_name":"example/repo","default_branch":"release"}}}},"head":{head}}}"#
+            );
+            std::fs::write(&gh, format!("#!/bin/sh\nprintf '%s' '{pr}'\n")).unwrap();
+            let error = cook_pull_request_refs("https://github.com/example/repo/pull/1895")
+                .expect_err("unusable PR head is refused");
+            assert_eq!(error.details["reason"], reason, "{error:?}");
+        }
     });
 }

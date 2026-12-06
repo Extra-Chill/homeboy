@@ -375,17 +375,42 @@ fn missing_terminal_artifact_evidence(
     stderr: &str,
     private: bool,
 ) -> Error {
-    if let Some(code) = terminal_envelope_error_code(envelope)
-        .and_then(serde_json::Value::as_str)
-        .filter(|code| code.starts_with("validation."))
-    {
-        let message = envelope
+    let code = terminal_envelope_error_code(envelope).and_then(serde_json::Value::as_str);
+    let envelope_message = || {
+        envelope
             .pointer("/diagnostics/message")
             .or_else(|| envelope.pointer("/error/message"))
             .or_else(|| envelope.get("message"))
             .or_else(|| envelope.get("summary"))
             .and_then(serde_json::Value::as_str)
-            .unwrap_or("runner rejected the Lab gate request");
+    };
+    // The runner reported that it never judged the candidate (for example a
+    // workspace that is not the admitted candidate): keep its named cause and
+    // stage, retryable, so the same candidate is re-gated (#20079).
+    if code == Some(homeboy_core::ErrorCode::RunnerLabTransportFailure.as_str()) {
+        let details = envelope
+            .pointer("/diagnostics/details")
+            .or_else(|| envelope.pointer("/error/details"));
+        let stage = details
+            .and_then(|details| details.get("stage"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("terminal_projection");
+        return Error::new(
+            homeboy_core::ErrorCode::RunnerLabTransportFailure,
+            homeboy_core::redaction::redact_string(
+                envelope_message().unwrap_or("runner did not judge the Lab gate candidate"),
+            ),
+            serde_json::json!({
+                "stage": stage,
+                "job_id": job_id,
+                "gate_disposition": "unavailable",
+                "runner_details": details.map(homeboy_core::redaction::redact_json),
+            }),
+        )
+        .with_retryable(true);
+    }
+    if let Some(code) = code.filter(|code| code.starts_with("validation.")) {
+        let message = envelope_message().unwrap_or("runner rejected the Lab gate request");
         return Error::new(
             homeboy_core::ErrorCode::from_str(code)
                 .unwrap_or(homeboy_core::ErrorCode::ValidationInvalidArgument),
@@ -483,16 +508,6 @@ fn gate_test_secret_env_names(
         cwd,
         [gate_argv],
     )
-}
-
-/// CPU demand a Lab gate job declares to its runner. A readiness probe
-/// (`preflight_only`) hydrates nothing and runs no suite; it only checks
-/// toolchains, so it declares no weight and never queues behind, or holds
-/// back, gates that do run suites. Declaring the full suite weight for every
-/// probe let readiness checks fill the runner's CPU reservation, so queued
-/// Cooks sat in `admission (waiting: queued)` while step slots stayed free.
-fn declared_gate_job_cpu_weight(preflight_only: bool) -> Option<usize> {
-    (!preflight_only).then(homeboy_core::lab_capacity::declared_gate_cpu_weight)
 }
 
 fn lab_gate_exec_options(
@@ -629,6 +644,33 @@ fn materialize_gate_workspace(
         crate::WorkspaceCleanupPolicy::DeleteAlways,
     );
     Ok(GateWorkspace { sync, handle })
+}
+
+/// Materialize the gate's candidate workspace from a private checkout of
+/// exactly the admitted candidate, never the controller checkout's current
+/// state, so a branch or base that advances after the candidate was
+/// fingerprinted cannot change what the gate sees (#20079). The checkout is
+/// the repository root the fingerprint names; a subdirectory candidate gates
+/// from its subpath inside it (#17235).
+fn materialize_gate_candidate(
+    request: &LabGateRequest,
+    cwd: &Path,
+    run_id: &str,
+) -> Result<GateWorkspace> {
+    let checkout = request.pinned_candidate_checkout(cwd)?;
+    materialize_gate_workspace(
+        &request.runner_id,
+        checkout.root(),
+        run_id,
+        crate::RunnerWorkspaceSyncOptions {
+            mode: crate::RunnerWorkspaceSyncMode::SnapshotGit,
+            changed_since_base: homeboy_agents::agent_task_gate::component_lint_base(
+                &request.label,
+            )
+            .map(str::to_owned),
+            ..Default::default()
+        },
+    )
 }
 
 fn materialize_gate_resources(runner_id: &str, path: &Path, run_id: &str) -> Result<GateWorkspace> {
@@ -933,22 +975,7 @@ fn execute_owned(
             .display()
             .to_string();
     }
-    // A subdirectory candidate materializes its repository root, the tree
-    // its fingerprint names; the gate runs from the subpath inside it (#17235).
-    let candidate_root = request.materialization_root(cwd)?;
-    let mut candidate_workspace = materialize_gate_workspace(
-        &request.runner_id,
-        &candidate_root,
-        run_id,
-        crate::RunnerWorkspaceSyncOptions {
-            mode: crate::RunnerWorkspaceSyncMode::SnapshotGit,
-            changed_since_base: homeboy_agents::agent_task_gate::component_lint_base(
-                &request.label,
-            )
-            .map(str::to_owned),
-            ..Default::default()
-        },
-    )?;
+    let mut candidate_workspace = materialize_gate_candidate(request, cwd, run_id)?;
     let candidate = candidate_workspace.sync.clone();
     let binary = runner.settings.homeboy_path.as_deref().ok_or_else(|| {
         Error::invalid_argument(
@@ -1022,12 +1049,27 @@ fn execute_owned(
             Some(request.timeout_seconds),
             homeboy_agents::agent_task_gate::lab_parent_job_id().as_deref(),
         ));
-    // The Lab reserves this CPU demand for the gate, not one slot (#19800).
-    if let Some(weight) = declared_gate_job_cpu_weight(request.preflight_only) {
-        options.env.insert(
-            homeboy_core::lab_capacity::LAB_GATE_CPU_WEIGHT_ENV.to_string(),
-            weight.to_string(),
-        );
+    // A readiness probe never runs the gate command: the Lab admits it through
+    // its bounded readiness lane, not full gate capacity (#20123). A real gate
+    // reserves its measured or declared CPU demand, not one slot (#19800,
+    // #20171); the runner clamps it to its own CPUs.
+    let weight = (!request.preflight_only).then(|| {
+        homeboy_agents::agent_task_gate::gate_weight::resolve(
+            &request.argv,
+            request.declared_plan.as_ref(),
+            &request.label,
+            &request.environment,
+            usize::MAX,
+        )
+    });
+    match &weight {
+        Some(weight) => options.env.extend(weight.lab_env()),
+        None => {
+            options.env.insert(
+                homeboy_core::runner_pressure::ADMISSION_CLASS_ENV.to_string(),
+                homeboy_core::runner_pressure::READINESS_ADMISSION_CLASS.to_string(),
+            );
+        }
     }
     // Materialization evidence for the receipt, known before the job exists,
     // so a later controller adopting the finished job records the same (#18727).
@@ -1133,6 +1175,7 @@ fn execute_owned(
                     reveal_policy: request.reveal_policy,
                     elapsed_ms: started.elapsed().as_millis(),
                     runner_job_id: Some(job_id.to_string()),
+                    lab_run_id: Some(run_id.to_string()),
                     last_progress_ms_ago: None,
                     progress: None,
                     admission_wait: waiting_for.map(|reason| {
@@ -1140,6 +1183,8 @@ fn execute_owned(
                             waiting_for: reason.to_owned(),
                             next_check_at: chrono::Utc::now()
                                 + crate::execution::DAEMON_TERMINAL_WAIT_MAX_BACKOFF,
+                            cpu_weight: weight.as_ref().map(|weight| weight.cpus),
+                            weight_source: weight.as_ref().map(|weight| weight.source.clone()),
                         }
                     }),
                     output_tail: String::new(),
@@ -1927,27 +1972,6 @@ mod observation_failure_tests {
 }
 
 #[cfg(test)]
-mod gate_cpu_weight_tests {
-    use super::declared_gate_job_cpu_weight;
-
-    /// A readiness probe runs no suite, so it reserves no runner CPUs and
-    /// cannot crowd out the gates (and Cooks) that do.
-    #[test]
-    fn readiness_probe_declares_no_cpu_weight_while_suite_gates_do() {
-        assert_eq!(declared_gate_job_cpu_weight(true), None);
-        assert_eq!(
-            declared_gate_job_cpu_weight(false),
-            Some(homeboy_core::lab_capacity::declared_gate_cpu_weight())
-        );
-        assert_eq!(
-            homeboy_core::lab_capacity::gate_cpu_weight(None, 32),
-            0,
-            "an undeclared gate job reserves no CPU weight"
-        );
-    }
-}
-
-#[cfg(test)]
 mod gate_job_start_tests {
     use super::*;
     use homeboy_core::api_jobs::JobStatus;
@@ -2276,6 +2300,31 @@ mod public_error_tests {
                 !homeboy_agents::agent_task_gate::placement::is_lab_gate_transport_failure(&public)
             );
         }
+    }
+
+    /// #20079: a runner that found its workspace is not the candidate never
+    /// judged it. The cause stays named and the gate is re-gated, not refused.
+    #[test]
+    fn runner_candidate_materialization_fault_is_a_retryable_transport_failure() {
+        let message = "Lab gate workspace differs from the controller candidate (candidate HEAD a, workspace HEAD b): Cargo.toml";
+        let envelope = serde_json::json!({"success": false, "diagnostics": {
+            "code": "runner.lab_transport_failure", "message": message,
+            "details": {"stage": "candidate_materialization", "expected_head": "a", "actual_head": "b"}
+        }});
+        let error = missing_terminal_artifact_evidence(
+            "job-materialization",
+            "gate-receipt.json",
+            &envelope,
+            42,
+            "",
+            false,
+        );
+        let public = lab_gate_public_error(&error, "homeboy://run/x/artifact/y".into());
+        assert_eq!(public.code.as_str(), "runner.lab_transport_failure");
+        assert_eq!(public.retryable, Some(true));
+        assert_eq!(public.details["stage"], "candidate_materialization");
+        assert!(public.message.contains(message));
+        assert!(homeboy_agents::agent_task_gate::placement::is_lab_gate_transport_failure(&public));
     }
 
     /// A gate the runner stopped before it printed anything reports the

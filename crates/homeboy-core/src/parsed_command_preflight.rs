@@ -271,16 +271,26 @@ pub fn resolve_parsed_command_preflight(
     resolve_with_local_execution_policy(normalized_args, input, policy, None)
 }
 
-/// Resolve preflight with the config key that denies controller execution, if any.
+/// Resolve preflight under the host placement policy that denies local
+/// workload execution, if any. A denial holds for every requested placement.
 pub fn resolve_with_local_execution_policy(
     normalized_args: Vec<String>,
     input: ParsedCommandPreflightInput,
     mut policy: ParsedCommandPolicySnapshot,
-    local_execution_denial: Option<&str>,
+    local_execution_denial: Option<&crate::placement_policy::EffectivePlacementPolicy>,
 ) -> crate::Result<ParsedCommandPreflightResult> {
-    let local_execution_denial =
-        local_execution_denial.filter(|_| !matches!(input.placement, PlacementIntent::Local));
-    if local_execution_denial.is_some() {
+    if let Some(denial) = local_execution_denial {
+        if matches!(
+            input.placement,
+            PlacementIntent::Local | PlacementIntent::LabOrLocal
+        ) {
+            return Err(crate::placement_policy::local_denied_by_host_error(
+                denial,
+                "the requested local placement is refused",
+                None,
+                None,
+            ));
+        }
         policy.auto_local_capacity_fallback = false;
         policy.generic_route.automatic_authorized = true;
     }
@@ -327,7 +337,7 @@ pub fn resolve_with_local_execution_policy(
                         .iter()
                         .any(|runner| Some(runner) == policy.selected_runner_id.as_ref())
             }));
-    if let Some(key) = local_execution_denial.filter(|_| !selected_runner_admitted) {
+    if let Some(denial) = local_execution_denial.filter(|_| !selected_runner_admitted) {
         let runner = policy.selected_runner_id.as_deref().or_else(|| {
             policy.lab_readiness.as_ref().and_then(|readiness| {
                 readiness.selected_runner_id.as_deref().or_else(|| {
@@ -344,7 +354,12 @@ pub fn resolve_with_local_execution_policy(
             }
         });
         return Err(attach_readiness_evidence(
-            controller_execution_denied_error(key, runner, reason.as_deref()),
+            crate::placement_policy::local_denied_by_host_error(
+                denial,
+                "Lab is unavailable for this workload",
+                runner,
+                reason.as_deref(),
+            ),
             policy.lab_readiness.as_ref(),
         ));
     }
@@ -631,7 +646,7 @@ pub fn resolve_with_local_execution_policy(
         deferred_workload,
         fallback,
         placement,
-        local_execution_denial: local_execution_denial.map(str::to_owned),
+        local_execution_denial: local_execution_denial.map(|denial| denial.label()),
         generic_route_runner_id,
         selected_runner_id,
     })
@@ -728,9 +743,14 @@ fn attach_readiness_evidence(
 }
 
 /// A busy runner is temporarily unable to admit a workload, not invalid input.
+/// Queued work refused this way waits on the named runner without spending
+/// its recovery budget.
 pub fn runner_capacity_error(readiness: &LabReadinessSnapshot) -> Option<crate::Error> {
     let details = serde_json::json!({
         "runner_id": readiness.selected_runner_id,
+        "runner_eligible": readiness.selected_runner_id,
+        "admission_reason": "capacity_reached",
+        "execution_step_disposition": "runner_ineligible",
         "readiness_state": readiness.state,
         "readiness_reasons": readiness.reasons,
         "lab_readiness": readiness,
@@ -809,27 +829,6 @@ fn lab_unavailable_error(readiness: &LabReadinessSnapshot) -> crate::Error {
     )
     .with_retryable(true);
     attach_readiness_evidence(error, Some(readiness))
-}
-
-pub fn controller_execution_denied_error(
-    key: &str,
-    runner: Option<&str>,
-    reason: Option<&str>,
-) -> crate::Error {
-    let target = runner.unwrap_or("<runner>");
-    let doctor = format!("homeboy runner doctor {target} --repair");
-    let connect = format!("homeboy runner connect {target}");
-    let reason = reason.unwrap_or("no Lab runner selected");
-    crate::Error::new(
-        crate::ErrorCode::RunnerLabUnavailable,
-        format!("`{key}` denies controller execution and Lab is unavailable ({reason}). Run `{doctor}` or `{connect}` and retry. Use `--placement local` only if controller execution is intentional."),
-        serde_json::json!({
-            "field": key,
-            "runner_id": runner,
-            "reason": reason,
-            "remediation_commands": [doctor, connect],
-        }),
-    )
 }
 
 fn lab_route_inadmissible_reason(
@@ -1613,8 +1612,14 @@ mod tests {
     }
 
     #[test]
-    fn denied_lab_local_execution_refuses_missing_or_disconnected_lab() {
-        let key = Some("/lab/local_execution");
+    fn host_denied_placement_requires_lab_and_refuses_local_requests() {
+        let denial = crate::placement_policy::EffectivePlacementPolicy {
+            pointer: crate::placement_policy::PLACEMENT_LOCAL_POINTER,
+            local: crate::placement_policy::LocalPlacement::Denied,
+            source: crate::placement_policy::PlacementPolicySource::HostPolicy {
+                path: "/etc/homeboy/policy.json".into(),
+            },
+        };
         for (runner, state) in [(None, "absent"), (Some("lab-a"), "disconnected")] {
             let mut policy = auto_route_policy(
                 runner,
@@ -1625,27 +1630,23 @@ mod tests {
                 ResourceAdmissionEvidence::Unavailable,
             );
             policy.auto_local_capacity_fallback = true;
-            for placement in [PlacementIntent::Auto, PlacementIntent::LabOrLocal] {
-                let mut input = auto_route_input();
-                input.placement = placement;
-                let error =
-                    resolve_with_local_execution_policy(Vec::new(), input, policy.clone(), key)
-                        .expect_err("denied works even with local capacity or lab-or-local");
-                let target = runner.unwrap_or("<runner>");
-                assert!(error
-                    .message
-                    .contains(&format!("homeboy runner doctor {target} --repair")));
-                assert!(error
-                    .message
-                    .contains(&format!("homeboy runner connect {target}")));
-            }
+            let error = resolve_with_local_execution_policy(
+                Vec::new(),
+                auto_route_input(),
+                policy,
+                Some(&denial),
+            )
+            .expect_err("denied works even with local capacity");
+            assert_eq!(error.code, crate::ErrorCode::PlacementLocalDeniedByHost);
+            let target = runner.unwrap_or("<runner>");
+            assert!(error
+                .message
+                .contains(&format!("homeboy runner doctor {target} --repair")));
+            assert!(error.message.contains("/etc/homeboy/policy.json"));
+            assert!(!error.message.contains("--placement"));
         }
-    }
 
-    #[test]
-    fn denied_lab_local_execution_routes_ready_lab_but_allows_explicit_local() {
-        let key = Some("/lab/local_execution");
-        let mut policy = auto_route_policy(
+        let ready = auto_route_policy(
             Some("lab-a"),
             "connected_ready",
             vec!["lab-a".into()],
@@ -1653,34 +1654,34 @@ mod tests {
             true,
             ResourceAdmissionEvidence::Unavailable,
         );
+        for placement in [PlacementIntent::Local, PlacementIntent::LabOrLocal] {
+            let mut input = auto_route_input();
+            input.placement = placement;
+            let error = resolve_with_local_execution_policy(
+                Vec::new(),
+                input,
+                ready.clone(),
+                Some(&denial),
+            )
+            .expect_err("local requests are refused under a denying host policy");
+            assert_eq!(error.code, crate::ErrorCode::PlacementLocalDeniedByHost);
+        }
+
+        let mut policy = ready;
         policy.generic_route.automatic_authorized = false;
-        let result =
-            resolve_with_local_execution_policy(Vec::new(), auto_route_input(), policy, key)
-                .expect("policy routes to Lab without pressure authorization");
+        let result = resolve_with_local_execution_policy(
+            Vec::new(),
+            auto_route_input(),
+            policy,
+            Some(&denial),
+        )
+        .expect("policy routes to Lab without pressure authorization");
         assert_eq!(result.generic_route_runner_id.as_deref(), Some("lab-a"));
         assert_eq!(
             result.placement.required,
             ExecutionPlacementRequirement::Lab
         );
         assert!(!result.placement.fallback.local_allowed);
-
-        let mut input = auto_route_input();
-        input.placement = PlacementIntent::Local;
-        let policy = auto_route_policy(
-            None,
-            "absent",
-            Vec::new(),
-            Vec::new(),
-            false,
-            ResourceAdmissionEvidence::Unavailable,
-        );
-        let result = resolve_with_local_execution_policy(Vec::new(), input, policy, key)
-            .expect("explicit local override");
-        assert!(result.placement.override_authorization.authorized);
-        assert_eq!(
-            result.placement.selected,
-            EffectiveExecutionPlacement::Local
-        );
     }
 
     fn split_cook_input() -> ParsedCommandPreflightInput {

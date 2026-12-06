@@ -359,18 +359,12 @@ fn status_without_ci(args: StatusArgs) -> CmdResult<Value> {
                 .get("candidate_ref")
                 .cloned()
                 .unwrap_or(Value::Null);
-            if agent_task_service::CookDelivery::from_run_metadata(&record.metadata).is_some_and(
-                |delivery| {
-                    delivery.gates.iter().any(|gate| {
-                        gate.state
-                            == homeboy::agents::agent_task_gate::AgentTaskGateStatus::Succeeded
-                    })
-                },
-            ) {
-                value["gated_sha"] = promotion
-                    .pointer("/candidate/candidate_sha")
-                    .cloned()
-                    .unwrap_or(Value::Null);
+            if let Some(delivery) =
+                agent_task_service::CookDelivery::from_run_metadata(&record.metadata)
+            {
+                if let Some(sha) = delivery.gated_candidate_sha() {
+                    value["gated_sha"] = json!(sha);
+                }
             }
             value["tree"] = promotion
                 .pointer("/candidate/tree_sha")
@@ -498,6 +492,11 @@ fn attach_recovery_step(value: &mut Value, record: &AgentTaskRunRecord) {
         if step["state"] == "failed" {
             value["blocker"] = step["failure"].clone();
             value["failure"] = step["failure"].clone();
+        } else if step["blocker"].is_object() {
+            // A step queued in daemon admission outranks the pre-step state.
+            value["blocker"] = step["blocker"].clone();
+            value["blocker_summary"] = step["blocker"]["message"].clone();
+            value["waiting_for"] = json!("step_admission");
         }
         value["recovery_step"] = step;
     }

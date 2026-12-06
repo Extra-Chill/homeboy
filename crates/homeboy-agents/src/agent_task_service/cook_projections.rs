@@ -170,7 +170,7 @@ impl AgentTaskCookReport {
             !status.is_in_flight() && status.is_success_exit(),
             matches!(
                 self.status.as_str(),
-                "green_no_finalize" | "intentional_no_change"
+                "green_no_finalize" | "intentional_no_change" | "superseded"
             ),
             self.completion()
                 .is_some_and(|completion| completion.pr_finalized),
@@ -187,7 +187,7 @@ impl AgentTaskCookReport {
     pub fn completion(&self) -> Option<AgentTaskCookCompletion> {
         let finalization_requested = !matches!(
             self.status.as_str(),
-            "green_no_finalize" | "intentional_no_change"
+            "green_no_finalize" | "intentional_no_change" | "superseded"
         );
         cook_completion_with_stores(
             self.report_stores

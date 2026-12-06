@@ -774,7 +774,6 @@ mod dag {
             bench: None,
             fuzz: None,
             trace: Default::default(),
-            app_launcher: None,
             bench_workloads: Default::default(),
             trace_workloads: Default::default(),
             fuzz_workloads: Default::default(),
@@ -1051,7 +1050,6 @@ mod git_steps {
             bench: None,
             fuzz: None,
             trace: Default::default(),
-            app_launcher: None,
             bench_workloads: Default::default(),
             trace_workloads: Default::default(),
             fuzz_workloads: Default::default(),
@@ -1173,7 +1171,6 @@ mod extension_lifecycle {
             bench: None,
             fuzz: None,
             trace: Default::default(),
-            app_launcher: None,
             bench_workloads: Default::default(),
             trace_workloads: Default::default(),
             fuzz_workloads: Default::default(),
@@ -1337,7 +1334,6 @@ mod command_env {
             bench_profiles: Default::default(),
             bench_setting_presets: Default::default(),
             fuzz_profiles: Default::default(),
-            app_launcher: None,
         }
     }
 

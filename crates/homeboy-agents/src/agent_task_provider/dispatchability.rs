@@ -852,33 +852,34 @@ pub fn provider_readiness_is_runner_owned() -> bool {
     })
 }
 
-/// Reject controller-local agent-task admission when `/agent_task/local_execution`
-/// is `denied`.
+/// Reject controller-local agent-task admission under a host placement policy
+/// that denies local execution (`/placement/local: denied`).
 ///
 /// Local admission is either no placement directive (`None`) or a directive whose
 /// selected placement is local — explicit `--placement local`, or `auto` /
-/// `lab-or-local` falling back. A Lab runner executing the attempt on the
-/// controller's behalf (`runner_resident`) is not controller execution.
+/// `lab-or-local` falling back. Lab-provenance environment markers do not
+/// exempt a process on a denying host: that host never runs workloads.
 pub fn enforce_agent_task_local_execution_policy(
-    policy: homeboy_core::defaults::AgentTaskLocalExecutionPolicy,
-    runner_resident: bool,
+    denial: Option<&homeboy_core::placement_policy::EffectivePlacementPolicy>,
     placement: Option<&homeboy_core::parsed_command_preflight::PlacementDirective>,
 ) -> homeboy_core::Result<()> {
-    if !policy.is_denied() || runner_resident {
+    let Some(denial) = denial else {
         return Ok(());
-    }
+    };
     match placement {
         Some(placement)
             if placement.selected == homeboy_lab_contract::EffectiveExecutionPlacement::Lab =>
         {
             Ok(())
         }
-        Some(placement) => Err(
-            homeboy_core::defaults::agent_task_local_execution_denied_error(
-                placement.fallback.reason.as_deref(),
-            ),
-        ),
-        None => Err(homeboy_core::defaults::agent_task_local_execution_denied_error(None)),
+        placement => Err(homeboy_core::placement_policy::local_denied_by_host_error(
+            denial,
+            "agent-task admission selected local execution",
+            placement
+                .and_then(|placement| placement.runner.as_ref())
+                .map(|runner| runner.runner_id.as_str()),
+            placement.and_then(|placement| placement.fallback.reason.as_deref()),
+        )),
     }
 }
 
@@ -902,8 +903,7 @@ pub fn admit_plan_provider_dispatchability(
     use homeboy_lab_contract::{EffectiveExecutionPlacement, ExecutionPlacementRequirement};
 
     enforce_agent_task_local_execution_policy(
-        homeboy_core::defaults::resolve_agent_task_local_execution_policy(),
-        homeboy_core::resource_policy_context::lab_execution_runner_id().is_some(),
+        homeboy_core::placement_policy::local_denial().as_ref(),
         placement,
     )?;
     if let Some(placement) = placement {
@@ -1313,62 +1313,6 @@ mod tests {
                 authorized: false,
                 authority: None,
             },
-        }
-    }
-
-    #[test]
-    fn local_execution_policy_admits_only_permitted_controller_execution() {
-        use homeboy_core::defaults::AgentTaskLocalExecutionPolicy::{Allowed, Denied};
-        use homeboy_lab_contract::{
-            EffectiveExecutionPlacement, ExecutionPlacementRequirement, Placement,
-        };
-        let mut explicit_local = placement_directive(
-            ExecutionPlacementRequirement::Local,
-            EffectiveExecutionPlacement::Local,
-        );
-        explicit_local.override_authorization.authorized = true;
-        let mut auto_fallback = placement_directive(
-            ExecutionPlacementRequirement::Either,
-            EffectiveExecutionPlacement::Local,
-        );
-        auto_fallback.requested = Placement::Auto;
-        auto_fallback.fallback.reason = Some("runner `homeboy-lab` is disconnected".to_string());
-        let lab = placement_directive(
-            ExecutionPlacementRequirement::Either,
-            EffectiveExecutionPlacement::Lab,
-        );
-
-        // (policy, runner executes on the controller's behalf, directive, rejection text)
-        let cases = [
-            (
-                Denied,
-                false,
-                Some(&explicit_local),
-                Some("/agent_task/local_execution"),
-            ),
-            // Local admission without a directive is the same controller execution.
-            (Denied, false, None, Some("/agent_task/local_execution")),
-            (
-                Denied,
-                false,
-                Some(&auto_fallback),
-                Some("runner `homeboy-lab` is disconnected"),
-            ),
-            (Denied, false, Some(&lab), None),
-            // The runner executing the attempt is not controller execution.
-            (Denied, true, Some(&auto_fallback), None),
-            (Allowed, false, Some(&explicit_local), None),
-            (Allowed, false, None, None),
-        ];
-        for (index, (policy, on_runner, directive, rejection)) in cases.into_iter().enumerate() {
-            let result = enforce_agent_task_local_execution_policy(policy, on_runner, directive);
-            match rejection {
-                Some(text) => {
-                    let error = result.expect_err(&format!("case {index} must be rejected"));
-                    assert!(error.message.contains(text), "case {index}: {error}");
-                }
-                None => assert!(result.is_ok(), "case {index} must be admitted"),
-            }
         }
     }
 

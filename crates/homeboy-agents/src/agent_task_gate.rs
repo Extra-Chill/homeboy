@@ -3,6 +3,7 @@ pub use admission::{lab_admission_owner, lab_parent_job_id};
 pub mod data_inputs;
 pub mod execution_start;
 pub mod failure_excerpt;
+pub mod gate_weight;
 pub mod phases;
 pub mod placement;
 pub mod telemetry;
@@ -181,6 +182,11 @@ pub struct VerifyGateOptions {
     /// Opt-in reviewer run on a green candidate before publication (#19588).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub self_review: Option<crate::agent_task_self_review::AgentTaskSelfReviewPolicy>,
+    /// Linked components of a multi-component Cook (#20274). Gates reach each
+    /// candidate through `{workspace:<component>}`; finalization publishes
+    /// their linked pull requests in this declared order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_components: Option<crate::agent_task_linked_components::AgentTaskLinkedComponents>,
 }
 
 /// Admission policy for known failures on the immutable Cook base.
@@ -394,6 +400,11 @@ pub struct AgentTaskGateEnvironmentPolicy {
     pub data_inputs: Vec<data_inputs::GateInput>,
     #[serde(default)]
     pub requirements: AgentTaskGateRequirements,
+    /// Declared CPU weight per gate, keyed by the gate command as declared
+    /// (`--verify-weight N=COMMAND`). Overrides the gate's measured demand in
+    /// local and Lab admission (#20171).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cpu_weights: BTreeMap<String, usize>,
 }
 
 impl AgentTaskGateEnvironmentPolicy {
@@ -531,6 +542,7 @@ impl Default for AgentTaskGateEnvironmentPolicy {
             named_extensions: Vec::new(),
             data_inputs: Vec::new(),
             requirements: AgentTaskGateRequirements::default(),
+            cpu_weights: BTreeMap::new(),
         }
     }
 }
@@ -677,6 +689,15 @@ impl VerifyGateOptions {
     pub fn preflight(&self, workspace: &Path) -> Result<()> {
         let root = homeboy_core::git::repo_root(workspace);
         preflight::preflight_verify_gate_options(root.as_deref().unwrap_or(workspace), self)
+    }
+
+    /// Check that every executable the declared gates invoke resolves on the
+    /// gate PATH, without running anything. Part of [`Self::preflight`]; Cook
+    /// preview runs it separately because it defers executing gate probes.
+    pub fn preflight_executables(&self, workspace: &Path) -> Result<()> {
+        let root = homeboy_core::git::repo_root(workspace);
+        preflight::preflight_gate_executables(root.as_deref().unwrap_or(workspace), self)
+            .map(|_| ())
     }
 
     /// Check that the declared self-review reviewer runs at the gates'
@@ -885,6 +906,7 @@ impl Default for VerifyGateOptions {
             gate_diagnostic_sidecars: Vec::new(),
             hydrate_dependencies: default_hydrate_dependencies(),
             self_review: None,
+            linked_components: None,
         }
     }
 }
@@ -1331,6 +1353,7 @@ impl AgentTaskGateEnvironment {
             shared_cargo_target: self.cargo_target.as_ref().map(|_| true),
             admitted_component_id: None,
             component_cwd: self.component_cwd.clone(),
+            cpu_weights: BTreeMap::new(),
             data_inputs: self.data_inputs.clone(),
             extension_inputs: self
                 .extension_inputs
@@ -1474,6 +1497,11 @@ pub struct AgentTaskGateCapture {
 pub struct GateAdmissionWait {
     pub waiting_for: String,
     pub next_check_at: chrono::DateTime<chrono::Utc>,
+    /// CPUs the waiting gate reserves and where that came from (#20171).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_weight: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weight_source: Option<homeboy_core::lab_capacity::gate_weight::GateWeightSource>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -1485,6 +1513,9 @@ pub struct AgentTaskGateLiveStatus {
     pub elapsed_ms: u128,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runner_job_id: Option<String>,
+    /// The `lab-gate-…` run that owns a Lab gate job, as `runs show` names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lab_run_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_progress_ms_ago: Option<u128>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2147,6 +2178,7 @@ use environment_setup::*;
 mod cargo_selection_admission;
 
 mod preflight;
+pub(crate) mod preflight_reuse;
 pub use preflight::preflight_gate_toolchains;
 #[cfg(test)]
 use preflight::preflight_verify_gate_options;

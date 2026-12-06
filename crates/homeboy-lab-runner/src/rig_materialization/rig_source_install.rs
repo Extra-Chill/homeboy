@@ -1,7 +1,7 @@
 //! Runner-side rig source installation and removal.
 //!
 //! Cohesive group extracted from the rig materialization root: building the
-//! runner-side `rig sources`/`rig install` dispatches, parsing installed source
+//! runner-side `rig install` (and its `list`/`remove` source subcommands) dispatches, parsing installed source
 //! metadata, and validating installed source paths. Kept in a sibling module so
 //! the root stays under the structural item-count threshold (#5241).
 
@@ -362,7 +362,7 @@ fn canonical_source_path(
     })
 }
 
-/// Run a runner-side `rig sources <args...>` command, returning its captured
+/// Run a runner-side `rig install <list|remove> <args...>` command, returning its captured
 /// output and exit code. Extracted so the list/remove dispatches in
 /// `remove_runner_installed_rig_source` share one `RunnerExecOptions`
 /// construction instead of duplicating the boilerplate (#5283).
@@ -385,7 +385,7 @@ pub(super) fn runner_rig_sources_command(command_path: &str, args: &[&str]) -> V
     let mut command = vec![
         command_path.to_string(),
         "rig".to_string(),
-        "sources".to_string(),
+        "install".to_string(),
     ];
     command.extend(args.iter().map(|arg| arg.to_string()));
     command
@@ -466,7 +466,7 @@ fn installed_source_selector_for_rig(stdout: &str, rig_id: &str) -> Result<Optio
     let value: serde_json::Value = serde_json::from_str(stdout).map_err(|e| {
         Error::validation_invalid_json(
             e,
-            Some("parse runner rig sources list output".to_string()),
+            Some("parse runner rig install list output".to_string()),
             Some(stdout.chars().take(200).collect()),
         )
     })?;
@@ -524,10 +524,10 @@ pub(super) fn validate_installed_rig_source(
                 shell_arg(rig_id)
             ),
             format!(
-                "Or remove the stale source metadata with: homeboy rig sources remove {}",
+                "Or remove the stale source metadata with: homeboy rig install remove {}",
                 shell_arg(package_path)
             ),
-            "Run `homeboy rig sources list` to inspect installed rig sources.".to_string(),
+            "Run `homeboy rig install list` to inspect installed rig sources.".to_string(),
         ]),
     ))
 }
@@ -541,11 +541,11 @@ mod tests {
         let root = "/runner/app-homeboy-artifacts/rig-registry";
         assert_eq!(
             runner_rig_sources_command("homeboy", &["list", "--json"]),
-            vec!["homeboy", "rig", "sources", "list", "--json"]
+            vec!["homeboy", "rig", "install", "list", "--json"]
         );
         assert_eq!(
             runner_rig_sources_command("homeboy", &["remove", "old-source"]),
-            vec!["homeboy", "rig", "sources", "remove", "old-source"]
+            vec!["homeboy", "rig", "install", "remove", "old-source"]
         );
         assert_eq!(
             runner_rig_install_command("homeboy", "/runner/source", "fixture"),
@@ -572,7 +572,7 @@ mod tests {
             "data": {
                 "variant": "sources",
                 "payload": {
-                    "command": "rig.sources.list",
+                    "command": "rig.install.list",
                     "variant": "list",
                     "payload": {
                         "sources": [{
@@ -617,7 +617,7 @@ mod tests {
             .join("\n");
         assert!(hints.contains("homeboy rig install"));
         assert!(hints.contains("--id woocommerce-performance --reinstall"));
-        assert!(hints.contains("homeboy rig sources list"));
+        assert!(hints.contains("homeboy rig install list"));
     }
 
     #[test]

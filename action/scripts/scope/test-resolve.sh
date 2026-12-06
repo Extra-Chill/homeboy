@@ -120,6 +120,25 @@ git clone -q --depth=1 --branch checkout-tip "file://${test_dir}/repo" "${test_d
 env_file="$(run_resolve env GITHUB_EVENT_NAME=push SCOPE_INPUT=changed BASE_SHA="${base_tip}")"
 assert_env_contains "${env_file}" "SCOPE_BASE_REF=${base_tip}" "changed push preserves supplied base"
 
+# Operations-only invocations never read changed-file scope: skip base ancestry.
+for commands in 'deploy extrachill --outdated' 'git subtree php-transformer abc123 --apply' 'deploy extrachill,git status'; do
+  log="$(GITHUB_ENV="${test_dir}/ops-env" GITHUB_OUTPUT="${test_dir}/ops-output" GITHUB_EVENT_NAME=pull_request \
+    BASE_SHA="${base_tip}" COMMANDS_INPUT="${commands}" bash "${RESOLVE_SCRIPT}")"
+  if [[ "${log}" != *"skipping changed-scope resolution"* ]] || [[ "${log}" == *"Fetching base ancestry"* ]]; then
+    printf 'FAIL: operations-only PR (%s) skips base ancestry\n%s\n' "${commands}" "${log}"
+    exit 1
+  fi
+  printf 'PASS: operations-only PR (%s) skips base ancestry\n' "${commands}"
+  assert_env_contains "${test_dir}/ops-env" "SCOPE_MODE=full" "operations-only PR (${commands}) uses full scope"
+  assert_env_contains "${test_dir}/ops-env" "SCOPE_BASE_REF=" "operations-only PR (${commands}) has no base ref"
+  assert_env_contains "${test_dir}/ops-env" "SCOPE_CONTEXT=pr" "operations-only PR (${commands}) keeps PR context"
+  rm -f "${test_dir}/ops-env" "${test_dir}/ops-output"
+done
+
+# Quality commands beside operations keep changed scope.
+env_file="$(run_resolve env GITHUB_EVENT_NAME=pull_request BASE_SHA="${base_tip}" COMMANDS_INPUT='review lint,deploy extrachill')"
+assert_env_contains "${env_file}" "SCOPE_MODE=changed" "quality beside operations keeps changed scope"
+
 # A baseline ref must not imply changed-file behaviour in context helpers.
 (
   source "${SCRIPT_DIR}/context.sh"

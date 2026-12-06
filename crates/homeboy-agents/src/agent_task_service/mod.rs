@@ -60,6 +60,7 @@ mod cook_budget;
 mod cook_delivery;
 /// The named readers of the artifacts the `cook_delivery` record holds.
 mod cook_delivery_artifacts;
+mod cook_external_resolution;
 mod cook_summary;
 pub(crate) use cook_summary::cook_summary_in_store;
 pub use cook_summary::{
@@ -102,8 +103,8 @@ pub use cook_list::{list_cooks, CookList, CookListOptions, CookListRow, COOK_LIS
 mod discovery;
 mod lab_admission;
 pub use lab_admission::{
-    cook_admission_wait, cook_identity_first_json, execution_step_wait, local_run_exists,
-    project_pressure_holders, queued_admission, QueuedAdmission,
+    cook_admission_wait, execution_step_wait, local_run_exists, project_pressure_holders,
+    queued_admission, step_admission_wait, QueuedAdmission,
 };
 mod execution;
 mod execution_step;
@@ -154,10 +155,10 @@ pub use cook_recovery::{
     is_store_contention_message, owned_pr_rework_admission, plan_cook_recovery,
     plan_cook_recovery_recorded, prepare_admitted_recovery_continuation,
     published_feedback_admission, published_feedback_candidate, recover_cook, recovers_as_run,
-    with_store_contention_backoff, CookExternalProof, CookPublishRequest, CookRecoveryOverrides,
-    CookRecoveryPerformer, CookRecoveryPlan, CookRecoveryReport, CookRecoveryRequest,
-    CookRecoveryStep, CookRegateInputs, COOK_RECOVERY_SCHEMA, RECOVER_UNDECLARED_FAILURE_CODE,
-    STORE_BUSY_CODE,
+    resolve_recovery_target, with_store_contention_backoff, CookExternalProof, CookPublishRequest,
+    CookRecoveryOverrides, CookRecoveryPerformer, CookRecoveryPlan, CookRecoveryReport,
+    CookRecoveryRequest, CookRecoveryStep, CookRegateInputs, COOK_RECOVERY_SCHEMA,
+    RECOVER_UNDECLARED_FAILURE_CODE, STORE_BUSY_CODE,
 };
 pub(crate) use cook_recovery::{incomplete_review_recovery_command, regate_recovery_command};
 pub use cook_task_pr::COOK_TASK_PR_FIELDS;

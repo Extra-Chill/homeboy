@@ -10,7 +10,7 @@ use homeboy_extension_contract::AppliedLintFix;
 pub use homeboy_extension_contract::LintCommandOutput;
 use homeboy_extension_contract::{
     phase_failure_category_from_exit_code, phase_status_from_exit_code, PhaseFailure,
-    PhaseFailureCategory, PhaseReport, VerificationPhase,
+    PhaseFailureCategory, PhaseReport, VerificationPhase, PHASE_INFRASTRUCTURE_EXIT_CODE,
 };
 
 use super::baseline::{finding_fingerprint, BaselineComparison};
@@ -30,7 +30,12 @@ pub fn from_main_workflow_with_ci_context(
     // Exit code should reflect the computed status, not just the extension's
     // shell exit code. When findings exist but the extension exited 0, the
     // process must still exit non-zero so CI treats it as a failure (#696).
-    let exit_code = if result.status == "failed" && result.exit_code == 0 {
+    // An infrastructure failure exits with the documented infrastructure code
+    // even when the runner itself exited 1, so callers never read it as a
+    // findings verdict on the code under review.
+    let exit_code = if result.infrastructure_failure || result.exit_code >= 2 {
+        PHASE_INFRASTRUCTURE_EXIT_CODE
+    } else if result.status == "failed" && result.exit_code == 0 {
         1
     } else {
         result.exit_code
@@ -510,7 +515,7 @@ mod tests {
 
         let (output, exit_code) = from_main_workflow(result);
 
-        assert_eq!(exit_code, 1);
+        assert_eq!(exit_code, PHASE_INFRASTRUCTURE_EXIT_CODE);
         assert_eq!(output.status, "error");
         assert_eq!(
             output.phase.status,
@@ -518,13 +523,13 @@ mod tests {
         );
         assert_eq!(
             output.phase.summary,
-            "lint phase infrastructure failure (exit 1)"
+            "lint phase infrastructure failure (exit 2)"
         );
         let failure = output.failure.expect("infrastructure failure");
         assert_eq!(failure.category, PhaseFailureCategory::Infrastructure);
         assert_eq!(
             failure.summary,
-            "lint runner infrastructure failure (exit 1)"
+            "lint runner infrastructure failure (exit 2)"
         );
     }
 }

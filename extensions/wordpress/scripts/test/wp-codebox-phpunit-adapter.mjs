@@ -60,6 +60,7 @@ assertIsolatedDatabaseTarget({
 }, 'WordPress PHPUnit runner');
 const discoveryOnly = process.env.HOMEBOY_WORDPRESS_PHPUNIT_DISCOVERY_ONLY === '1';
 const phpunitTimeoutSeconds = configuredWpCodeboxPhpunitTimeoutSeconds(process.env, settings);
+const hostProcess = configuredHostProcess(settings);
 const runtimeCrashGraceSeconds = configuredWpCodeboxRuntimeCrashGraceSeconds(process.env, settings);
 const requestedComponentPath = required(process.env.HOMEBOY_COMPONENT_PATH, 'HOMEBOY_COMPONENT_PATH');
 const { componentPath, root, subpath, pluginSourceDirectory } = resolvePluginSource(requestedComponentPath, settings);
@@ -268,6 +269,10 @@ const options = clean({
   bootstrapMode: phpunitBootstrap.mode,
   projectBootstrap: phpunitBootstrap.projectBootstrap,
   multisite: discoveryOnly ? false : topology.multisite,
+  // Test runs already execute repository code natively on the runner
+  // (composer, npm, build steps), so PHP's exec()/proc_open() may reach the
+  // host shell there. Discovery only lists files and stays sandboxed.
+  hostProcess: discoveryOnly ? undefined : hostProcess,
   preloadFiles: managedPreloadFiles(phpunitBootstrap.mode, activeSuite.preloadFiles === null ? settings.wp_codebox_phpunit_preload_files : activeSuite.preloadFiles),
   mounts: [...canonicalMounts(settings.wp_codebox_phpunit_mounts), ...(managedDefaultSuiteMount ? [managedDefaultSuiteMount] : []), ...(!discoveryOnly ? [
     { source: harnessSource, target: '/wp-codebox-vendor', mode: 'readonly' },
@@ -871,6 +876,15 @@ function parseSettings(value) {
   return parsed;
 }
 function json(value, fallback) { try { return value ? JSON.parse(value) : fallback; } catch { return fallback; } }
+// WP Codebox `runtime.hostProcess` for PHPUnit runs: `shell` (default) lets
+// PHP process functions run through the host shell; `none` keeps them sandboxed.
+function configuredHostProcess(configuration) {
+  const value = configuration.wp_codebox_host_process ?? 'shell';
+  if (value !== 'shell' && value !== 'none') {
+    throw new Error('wp_codebox_host_process must be "shell" or "none".');
+  }
+  return value;
+}
 function clean(value) { return Object.fromEntries(Object.entries(value).filter(([, entry]) => entry !== undefined && entry !== '' && !(Array.isArray(entry) && entry.length === 0))); }
 async function dependencyPaths(configuration, primarySources) {
   const configured = Array.isArray(configuration.validation_dependencies) ? configuration.validation_dependencies : [];

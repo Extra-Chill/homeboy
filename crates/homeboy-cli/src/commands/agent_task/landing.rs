@@ -15,8 +15,21 @@ use std::{
 pub struct ShipArgs {
     /// Published children as a PR URL, or COOK_ID=PR_URL to pin the Cook (repeatable).
     /// A bare URL binds to the newest Cook that published to that PR.
-    #[arg(long = "child", required = true)]
+    #[arg(
+        long = "child",
+        required_unless_present = "batch",
+        conflicts_with = "batch"
+    )]
     pub children: Vec<String>,
+    /// Use the published children of a fanout cook-batch instance.
+    #[arg(long, value_name = "WORKFLOW_INSTANCE")]
+    pub batch: Option<String>,
+    /// Merge only the first unmerged child, in input order.
+    #[arg(long)]
+    pub ordered: bool,
+    /// Continue an ordered queue past blocked children (still exits nonzero).
+    #[arg(long, requires = "ordered")]
+    pub skip_blocked: bool,
     /// Merge strategy: squash, merge, or rebase.
     #[arg(long, default_value = "squash", value_parser = ["squash", "merge", "rebase"])]
     pub method: String,
@@ -32,9 +45,9 @@ pub struct ShipArgs {
     /// Failed-workflow reruns per child when failures are proven flakes.
     #[arg(long, default_value_t = 1)]
     pub max_reruns: usize,
-    /// Base-branch updates per child when the PR is behind its base.
-    #[arg(long, default_value_t = 1)]
-    pub max_updates: usize,
+    /// Base-branch updates per child (default: 1, or the child count with --ordered).
+    #[arg(long)]
+    pub max_updates: Option<usize>,
     /// Repair requests per child routed back to its Cook before blocking.
     #[arg(long, default_value_t = 2)]
     pub max_repairs: usize,
@@ -134,9 +147,16 @@ fn observed_state(event: &Value) -> (&'static str, String) {
 }
 
 pub(crate) fn land(args: ShipArgs) -> CmdResult<Value> {
+    let inputs = match &args.batch {
+        Some(instance) => {
+            let client = homeboy::core::daemon::LocalControllerJobClient::connect()?;
+            super::cook_batch::ship_children(&client.workflow(instance)?)?
+        }
+        None => args.children.clone(),
+    };
     let mut children = Vec::new();
     // Validate all identities before performing any remote mutations.
-    for (cook, url, repo) in parse_children(&args.children)? {
+    for (cook, url, repo) in parse_children(&inputs)? {
         let cook = match cook {
             Some(cook) => cook.to_string(),
             None => homeboy::agents::agent_task_service::resolve_published_cook_id(url)?
@@ -160,7 +180,7 @@ pub(crate) fn land(args: ShipArgs) -> CmdResult<Value> {
         let observed = events
             .last()
             .map(observed_state)
-            .unwrap_or_else(|| ("waiting", "not observed before the deadline".to_string()));
+            .unwrap_or_else(|| ("waiting", "not observed during this invocation".to_string()));
         children.push(Child {
             observed,
             timed_out: false,
@@ -173,18 +193,31 @@ pub(crate) fn land(args: ShipArgs) -> CmdResult<Value> {
             merged: false,
         });
     }
+    let max_updates = args
+        .max_updates
+        .unwrap_or(if args.ordered { children.len() } else { 1 });
     let deadline = Instant::now() + Duration::from_secs(args.timeout_seconds);
-    loop {
-        for child in children
-            .iter_mut()
-            .filter(|c| !c.merged && c.reason.is_none())
-        {
+    'poll: loop {
+        // Fix the rank for this whole sweep. Once that PR merges, give every
+        // remaining child a chance to observe the new base before promoting
+        // another child on the next sweep.
+        let first = children
+            .iter()
+            .position(|c| !c.merged && c.reason.is_none());
+        for (index, child) in children.iter_mut().enumerate() {
             if Instant::now() >= deadline {
                 break;
             }
-            if let Err(error) = advance(child, &args) {
+            if child.merged || child.reason.is_some() {
+                continue;
+            }
+            let may_merge = !args.ordered || first == Some(index);
+            if let Err(error) = advance(child, &args, may_merge, max_updates) {
                 child.record("blocked", json!({"reason": error.message}))?;
                 child.reason = Some(error.message);
+                if args.ordered && !args.skip_blocked {
+                    break 'poll;
+                }
             }
         }
         if children.iter().all(|c| c.merged || c.reason.is_some()) {
@@ -323,7 +356,7 @@ fn repair(child: &mut Child, args: &ShipArgs, sha: &str, message: &str) -> Resul
     Ok(())
 }
 
-fn advance(child: &mut Child, args: &ShipArgs) -> Result<()> {
+fn advance(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usize) -> Result<()> {
     let pr = gh_json(&[
         "pr",
         "view",
@@ -357,18 +390,48 @@ fn advance(child: &mut Child, args: &ShipArgs) -> Result<()> {
     let record = homeboy::agents::agent_task_lifecycle::exact_record(&selected.run_id)?;
     let publication = publication_sha(&record.metadata).ok_or_else(|| {
         Error::internal_unexpected(format!(
-            "head mismatch: PR head {sha}; Cook has no verified pushed publication SHA"
+            "head mismatch: PR head {sha}; Cook has no verified pushed publication SHA or gated candidate"
         ))
     })?;
+    if pr["mergeStateStatus"] == "UNKNOWN" {
+        return child.record(
+            "waiting",
+            json!({"reason": "awaiting mergeability", "sha": sha}),
+        );
+    }
+    let (base, behind) = compare_base(&child.repo, &pr, sha)?;
+    let base = base.as_str();
     validate_head(
         &child.repo,
-        publication,
+        &publication,
         sha,
-        pr["baseRefOid"].as_str().unwrap_or_default(),
+        base,
         &args.allowed_operator_commits,
     )?;
     if pr["mergeStateStatus"] == "DIRTY" {
         return repair(child, args, sha, "Landing found merge conflicts. Rebase onto the PR base, repair conflicts, rerun gates and update this same PR.");
+    }
+    // Refresh stale children even when they are still waiting for their turn
+    // or for CI. Never merge on checks earned against a stale base.
+    if behind {
+        if child.events.iter().any(|event| {
+            event["action"] == "update"
+                && event["detail"]["sha"] == sha
+                && event["detail"]["base"] == base
+        }) {
+            return child.record(
+                "waiting",
+                json!({"reason": "base update requested; awaiting new head", "sha": sha}),
+            );
+        }
+        if child.count("update") >= max_updates {
+            return Err(Error::internal_unexpected(format!(
+                "stale_base: head {sha} is behind base {base} and the base update budget is exhausted"
+            )));
+        }
+        child.record("update", json!({"sha": sha, "base": base}))?;
+        gh(&["pr", "update-branch", &child.url])?;
+        return Ok(());
     }
     let checks = pr["statusCheckRollup"]
         .as_array()
@@ -385,6 +448,9 @@ fn advance(child: &mut Child, args: &ShipArgs) -> Result<()> {
         }
     }
     if checks.iter().all(green) {
+        if !may_merge {
+            return child.record("waiting", json!({"reason": "checks green; awaiting earlier children in the ordered queue", "sha": sha}));
+        }
         if pr["isDraft"] == true {
             child.record("ready", json!({"sha": sha}))?;
             gh(&["pr", "ready", &child.url])?;
@@ -496,10 +562,7 @@ fn advance(child: &mut Child, args: &ShipArgs) -> Result<()> {
             json!({"test": test, "sha": sha, "fingerprint": fingerprint}),
         )?;
     }
-    if pr["mergeStateStatus"] == "BEHIND" && child.count("update") < args.max_updates {
-        child.record("update", json!({"sha": sha, "fingerprint": fingerprint}))?;
-        gh(&["pr", "update-branch", &child.url])?;
-    } else if child.count("rerun") < args.max_reruns {
+    if child.count("rerun") < args.max_reruns {
         child.record("rerun", json!({"sha": sha, "fingerprint": fingerprint}))?;
         for run in failures
             .into_iter()
@@ -518,8 +581,35 @@ fn advance(child: &mut Child, args: &ShipArgs) -> Result<()> {
     }
     Ok(())
 }
-// Prefer the explicit post-push identity; older receipts already retain the remote read-back.
-fn publication_sha(metadata: &Value) -> Option<&str> {
+
+fn compare_base(repo: &str, pr: &Value, head: &str) -> Result<(String, bool)> {
+    let branch = pr["baseRefName"]
+        .as_str()
+        .ok_or_else(|| Error::internal_unexpected("PR has no base branch"))?;
+    // GitHub can report CLEAN or UNSTABLE for a stale PR when branch protection
+    // does not require an up-to-date base. baseRefOid may also lag the ref tip.
+    let mut url = reqwest::Url::parse("https://api.github.com/").expect("constant GitHub URL");
+    url.path_segments_mut()
+        .expect("GitHub URL has path segments")
+        .push(&format!("{branch}...{head}"));
+    let comparison = gh_json(&[
+        "api",
+        &format!("repos/{repo}/compare{}?per_page=1", url.path()),
+    ])?;
+    let base = comparison["base_commit"]["sha"].as_str();
+    let behind = comparison["behind_by"].as_u64();
+    match (base, behind) {
+        (Some(base), Some(behind)) => Ok((base.into(), behind > 0)),
+        _ => Err(Error::internal_unexpected(
+            "PR base comparison has no base SHA or behind count",
+        )),
+    }
+}
+
+/// The commit the PR head must descend from. Prefer the explicit post-push
+/// identity (older receipts retain the remote read-back). A Cook an operator
+/// published itself has no proof; its gated candidate is the publication.
+fn publication_sha(metadata: &Value) -> Option<String> {
     let proof = &metadata["cook_delivery"]["artifacts"]["finalization"]["publication_proof"];
     [
         "/publication_sha",
@@ -532,6 +622,12 @@ fn publication_sha(metadata: &Value) -> Option<&str> {
             .pointer(path)
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
+    })
+    .map(str::to_string)
+    .or_else(|| {
+        homeboy::agents::agent_task_service::CookDelivery::from_run_metadata(metadata)?
+            .gated_candidate_sha()
+            .map(str::to_string)
     })
 }
 
@@ -633,6 +729,10 @@ fn pending(c: &Value) -> bool {
 fn base_check_runs_endpoint(repo: &str, base_branch: &str) -> String {
     format!("repos/{repo}/commits/{base_branch}/check-runs?per_page=100")
 }
+#[cfg(test)]
+#[path = "landing_integration_tests.rs"]
+mod integration_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -746,13 +846,56 @@ mod tests {
         json!({"commit": {"tree": {"sha": tree}}, "parents": ps.iter().map(|sha| json!({"sha": sha})).collect::<Vec<_>>()})
     }
 
+    /// A Cook's delivery record whose gates passed on candidate `cand`.
+    fn gated_cook(proof: Value) -> Value {
+        json!({"cook_delivery": {
+            "schema": homeboy::agents::agent_task_service::COOK_DELIVERY_SCHEMA,
+            "delivery": {
+                "state": "verified",
+                "candidate": {
+                    "promotion": "applied",
+                    "candidate": {"base_sha": "b", "candidate_sha": "cand", "tree_sha": "t"},
+                    "target_applied": true
+                },
+                "gates": [{"state": "succeeded"}]
+            },
+            "artifacts": {"finalization": {"publication_proof": proof}}
+        }})
+    }
+
     #[test]
-    fn published_identity_is_remote_not_candidate() {
-        let metadata = json!({"cook_delivery": {"artifacts": {"finalization": {"publication_proof": {
-            "binding": {"candidate_sha": "pre-push", "remote_sha": "pushed"}
-        }}}}});
-        assert_eq!(publication_sha(&metadata), Some("pushed"));
+    fn pr_head_must_be_the_cook_publication_or_its_gated_candidate() {
+        let pushed =
+            gated_cook(json!({"binding": {"candidate_sha": "cand", "remote_sha": "pushed"}}));
+        let operator_published = gated_cook(Value::Null);
         assert_eq!(publication_sha(&json!({})), None);
+        for (cook, publication) in [(&pushed, "pushed"), (&operator_published, "cand")] {
+            assert_eq!(publication_sha(cook).as_deref(), Some(publication));
+            let merge = format!("{publication}-merged");
+            for (head, lands) in [
+                (publication, true),
+                (merge.as_str(), true),
+                ("unrelated", false),
+            ] {
+                let result = validate_head_with(publication, head, "base", &[], |path| {
+                    Ok(match path.strip_prefix("commits/") {
+                        Some(sha) if sha == publication => commit("published", &["parent"]),
+                        Some(sha) if sha == merge => {
+                            commit("merged", &[publication, "base-parent"])
+                        }
+                        Some("unrelated") => commit("unrelated", &[]),
+                        _ if path == "compare/base-parent...base" => json!({"status": "ahead"}),
+                        _ => panic!("unexpected request {path}"),
+                    })
+                });
+                assert_eq!(result.is_ok(), lands, "{publication} <- {head}: {result:?}");
+                if let Err(error) = result {
+                    assert!(error.message.starts_with(&format!(
+                        "head mismatch: PR head {head}, Cook publication {publication}"
+                    )));
+                }
+            }
+        }
     }
 
     #[test]

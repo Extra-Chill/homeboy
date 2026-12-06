@@ -94,7 +94,7 @@ fn foreground_stop_exit_code(report: &Value) -> Option<i32> {
 fn recover_action(args: RecoverArgs) -> CmdResult<Value> {
     let wait = args.wait;
     let full = args.full;
-    let id = args.id.clone();
+    let id = agent_task_service::resolve_recovery_target(&args.id)?;
     let preflight = args.preflight;
     let cancel_step = args.cancel_step;
     let replace = args.replace;

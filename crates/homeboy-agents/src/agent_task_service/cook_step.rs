@@ -54,7 +54,6 @@ const HOMEBOY_ENV_PREFIX: &str = "HOMEBOY_";
 const INVOCATION_CONTEXT_ENV: &[&str] = &[
     "HOMEBOY_RUN_ID",
     "HOMEBOY_ACTIVE_RUN_ID",
-    "HOMEBOY_BENCH_RUN_ID",
     "HOMEBOY_COMMAND",
     "HOMEBOY_DAEMON_STATE_DIR",
     "HOMEBOY_SETTINGS_JSON",
@@ -381,6 +380,9 @@ pub(super) fn workflow_cook_progress(cook_id: &str) -> Option<Value> {
             .unwrap_or_else(|| json!(state)),
         "updated_at": record.updated_at,
         "provider": record.provider_handles.last().map(|handle| &handle.backend),
+        // The named pre-provider wait, so status and the stall watchdog name
+        // what a quiet Cook is blocked on (#20164).
+        "wait": super::cook_pre_provider_wait::cook_pre_provider_wait(&record),
     }))
 }
 

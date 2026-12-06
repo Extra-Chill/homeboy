@@ -405,9 +405,7 @@ const PROJECT_MUTATING_PATHS: &[&str] = &[
 ];
 const COMPONENT_MUTATING_PATHS: &[&str] = &["create", "set", "delete", "rename", "setup"];
 const COMPONENT_GUARDED_PATHS: &[&str] = &["reconcile", "artifacts"];
-const RIG_STATIC_LINT_PATHS: &[&str] = &["lint", "package lint", "materialize"];
-const RIG_RUNTIME_MUTATING_PATHS: &[&str] = &["down", "repair", "install", "update"];
-const RIG_MANAGED_FILE_PATHS: &[&str] = &["app install", "app update", "app uninstall"];
+const RIG_RUNTIME_MUTATING_PATHS: &[&str] = &["down", "install", "install update"];
 
 const SCRATCH_SUBCOMMAND_SAFETY: &[CommandPathSafetySpec] = &[
     paths_safety(
@@ -459,19 +457,9 @@ const COMPONENT_SUBCOMMAND_SAFETY: &[CommandPathSafetySpec] = &[
 ];
 const RIG_SUBCOMMAND_SAFETY: &[CommandPathSafetySpec] = &[
     paths_safety(
-        RIG_STATIC_LINT_PATHS,
-        CommandSafetySpec::read_only(),
-        "reads rig package files and emits the standard JSON lint report without evaluating the live environment",
-    ),
-    paths_safety(
-        &["release-lock"],
-        operator_safety(None, &["--force"]),
-        "releases a local rig active-run lease; --force can reclaim a live holder's guardrail",
-    ),
-    paths_safety(
         &["up"],
         operator_safety(Some("--dry-run"), &[]),
-        "mutates local rig runtime state unless --dry-run is passed with --runner to emit a runner exec plan",
+        "mutates local rig runtime state, repairing declared drift, unless --dry-run is passed with --runner to emit a runner exec plan",
     ),
     paths_safety(
         RIG_RUNTIME_MUTATING_PATHS,
@@ -479,12 +467,7 @@ const RIG_SUBCOMMAND_SAFETY: &[CommandPathSafetySpec] = &[
         "mutates local rig runtime state or installed rig packages",
     ),
     paths_safety(
-        RIG_MANAGED_FILE_PATHS,
-        operator_safety(Some("--dry-run"), &[]),
-        "mutates rig-managed files unless --dry-run is passed",
-    ),
-    paths_safety(
-        &["sources remove", "sources refresh"],
+        &["install remove"],
         mutating_safety(),
         "mutates installed rig source metadata",
     ),
@@ -712,13 +695,18 @@ const RUNS_SUBCOMMAND_SAFETY: &[CommandPathSafetySpec] = &[
     ),
     paths_safety(
         &["resources"],
-        guarded_mutating_safety(&["--apply"]),
-        "default output is non-mutating; pass --cleanup-plan to plan lifecycle resource cleanup or --apply with --cleanup-root to delete bounded apply-intended candidates",
+        guarded_mutating_safety(&["--apply", "--release-lock", "--force"]),
+        "default output is non-mutating; pass --cleanup-plan to plan lifecycle resource cleanup, --apply with --cleanup-root to delete bounded apply-intended candidates, or --release-lock <rig> to release a stuck rig lease (--force reclaims a live holder's guardrail)",
     ),
     paths_safety(
         &["artifact attach"],
         mutating_safety(),
         "copies an existing runner-side file into the persisted local artifact store and records it against a run",
+    ),
+    paths_safety(
+        &["artifact register"],
+        mutating_safety(),
+        "records an existing local file or directory in the enclosing rig run's artifact manifest",
     ),
 ];
 

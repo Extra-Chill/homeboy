@@ -112,6 +112,25 @@ fn inherited_red_is_visible_in_completion_and_report_summary() {
 }
 
 #[test]
+fn task_resolved_outside_homeboy_completes_without_an_alert() {
+    homeboy_core::test_support::with_isolated_home(|_| {
+        let mut report = report("superseded", None);
+        report.stop_reason = Some(
+            "task resolved outside Homeboy: https://github.com/o/r/issues/1 is closed as completed, merged, or closed without merging"
+                .to_string(),
+        );
+        let payload = terminal_payload(&report, Some("homeboy"), 0);
+        assert_eq!(payload.kind, NotifyEventKind::Completed);
+        assert!(payload.title.as_deref().unwrap().contains("superseded"));
+        assert!(payload
+            .facts
+            .iter()
+            .any(|fact| fact.label == "Resolved externally"
+                && fact.value.contains("issues/1 is closed")));
+    });
+}
+
+#[test]
 fn terminal_outcomes_lead_with_work_and_offer_only_useful_actions() {
     homeboy_core::test_support::with_isolated_home(|_| {
         for (status, code, title, facts, actions) in [

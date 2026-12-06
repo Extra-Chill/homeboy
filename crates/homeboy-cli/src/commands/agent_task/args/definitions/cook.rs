@@ -142,6 +142,12 @@ impl ReproGateArgs {
         Ok(())
     }
 
+    /// Every repro program, reading unsnapshotted `--repro-file` inputs without
+    /// recording them.
+    pub(crate) fn programs(&self) -> homeboy::core::Result<Vec<String>> {
+        gate_programs(&self.repro, &self.repro_file)
+    }
+
     /// Declare the repro on a Cook gate policy. The Cook also runs each repro
     /// as a visible candidate gate.
     pub(crate) fn apply_to(&self, gates: &mut VerifyGateOptions) {
@@ -403,6 +409,13 @@ pub struct VerifyGateArgs {
     /// Relative paths use the controller's invocation directory. Repeatable.
     #[arg(long = "verify-bench", value_name = "SPEC", value_hint = clap::ValueHint::FilePath)]
     pub verify_bench: Vec<String>,
+    /// Declare the CPUs a gate reserves in local and Lab admission, overriding
+    /// its measured demand (e.g. `--verify-weight "16=cargo test --workspace"`).
+    /// COMMAND matches a `--verify`/`--private-verify` command exactly.
+    /// Unmeasured, undeclared gates reserve `HOMEBOY_LAB_GATE_CPU_WEIGHT`
+    /// (default 8). Repeatable.
+    #[arg(long = "verify-weight", value_name = "CPUS=COMMAND", value_parser = parse_verify_weight)]
+    pub verify_weight: Vec<(usize, String)>,
     /// Durable source metadata emitted by Homeboy-generated promotion commands.
     /// It carries the immutable provenance of an already snapshotted gate;
     /// private entries retain no source path.
@@ -582,6 +595,13 @@ impl VerifyGateArgs {
             || !self.verify_bench.is_empty()
     }
 
+    /// Every visible `--verify` program, reading unsnapshotted `--verify-file`
+    /// inputs without recording them, so a pre-handoff check judges the same
+    /// programs the Cook later runs (#20235).
+    pub(crate) fn visible_programs(&self) -> homeboy::core::Result<Vec<String>> {
+        gate_programs(&self.verify, &self.verify_file)
+    }
+
     /// Whether this gate contract carries retained provenance from a
     /// Homeboy-generated replay. Such a contract was already resolved by the
     /// original controller, including component-declared gates or their
@@ -735,6 +755,19 @@ fn inline_gate_source(
 }
 
 const MAX_GATE_FILE_BYTES: u64 = 1024 * 1024;
+
+fn gate_programs(inline: &[String], files: &[String]) -> homeboy::core::Result<Vec<String>> {
+    let mut programs = inline.to_vec();
+    for path in files {
+        let (program, _) = snapshot_gate_file(
+            path,
+            AgentTaskGateVisibility::Visible,
+            AgentTaskGateRevealPolicy::FullEvidence,
+        )?;
+        programs.push(program);
+    }
+    Ok(programs)
+}
 
 fn snapshot_gate_file(
     input: &str,
@@ -913,6 +946,11 @@ impl From<VerifyGateArgs> for VerifyGateOptions {
                 extension_sources: Vec::new(),
                 named_extensions: Vec::new(),
                 data_inputs: args.gate_inputs,
+                cpu_weights: args
+                    .verify_weight
+                    .into_iter()
+                    .map(|(cpus, command)| (command, cpus))
+                    .collect(),
             },
             gate_toolchains: args
                 .gate_toolchains
@@ -929,6 +967,8 @@ impl From<VerifyGateArgs> for VerifyGateOptions {
             hydrate_dependencies: !crate::commands::skip_deps_hydration(),
             // `--self-review` is Cook-only; see `SelfReviewArgs::apply_to`.
             self_review: None,
+            // Linked worktrees exist only after Cook provisions them.
+            linked_components: None,
         }
     }
 }
@@ -971,6 +1011,22 @@ fn parse_gate_requirements(
     value: &str,
 ) -> Result<homeboy::agents::agent_task_gate::AgentTaskGateRequirements, String> {
     serde_json::from_str(value).map_err(|error| error.to_string())
+}
+
+fn parse_verify_weight(value: &str) -> Result<(usize, String), String> {
+    let (cpus, command) = value
+        .split_once('=')
+        .ok_or_else(|| "expected CPUS=COMMAND".to_string())?;
+    let cpus = cpus
+        .trim()
+        .parse::<usize>()
+        .ok()
+        .filter(|cpus| *cpus > 0)
+        .ok_or_else(|| format!("`{cpus}` is not a positive CPU count"))?;
+    if command.trim().is_empty() {
+        return Err("gate command must not be empty".to_string());
+    }
+    Ok((cpus, command.to_string()))
 }
 
 fn parse_gate_environment(value: &str) -> Result<(String, String), String> {
@@ -1196,6 +1252,7 @@ mod tests {
             ("verify-bench", "/bench-spec.json"),
             ("repro", "test -f FIXED"), ("repro-file", "/repro.sh"),
             ("gate-input-source", r#"{"visibility":"visible","source_kind":"inline","sha256":"sha256:abc","size_bytes":1,"redaction_policy":"full_evidence"}"#),
+            ("verify-weight", "2=printf '%s' \"$VALUE\""),
             ("private-gate-reveal", "full-evidence"),
             ("gate-execution-policy", "continue-all"), ("baseline-policy", "strict"),
             ("gate-timeout-seconds", "42"),
@@ -1859,6 +1916,9 @@ pub struct AgentTaskCookArgs {
     /// or provisioning a worktree. Includes a replayable command.
     #[arg(long)]
     pub preview: bool,
+    /// Return only the durable Cook ID.
+    #[arg(long, conflicts_with_all = ["preview", "cook_id"])]
+    pub detach: bool,
     /// One-line statement of what a successful cook must achieve. Recorded as
     /// framing metadata for the provider task and used for review. Without
     /// --prompt, it supplies the one provider task.
@@ -1971,6 +2031,10 @@ pub struct AgentTaskCookArgs {
     /// Issue routing decision persisted in output as cook_issue_resolution.
     #[arg(skip)]
     pub issue_resolution: Option<serde_json::Value>,
+    /// PR rework whose task worktree was retired: the handle, branch and PR
+    /// head SHA a fresh checkout is re-materialized from (#20271).
+    #[arg(skip)]
+    pub pull_request_rematerialize: Option<serde_json::Value>,
     /// Captured at CLI ingress when `--prompt -` is used. This survives route
     /// handoff and plan compilation without asking a later phase to reread stdin.
     #[arg(skip)]

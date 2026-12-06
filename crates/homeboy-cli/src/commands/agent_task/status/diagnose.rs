@@ -77,8 +77,10 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
     let durable_read = agent_task_lifecycle::exact_durable_local_read_in_store(&store, run_id)?;
     let record = durable_read.record;
     let cook_state = agent_task_lifecycle::CookRunState::of(&record);
+    // A Cook on its pre-agent base gates is waiting on them, not failed.
     if cook_state.phase == agent_task_lifecycle::CookRunPhase::Continuing
         || cook_state.live_gate.is_some()
+        || agent_task_lifecycle::cook_base_gate(&record).is_some()
     {
         return diagnose_live_cook(&record);
     }
@@ -213,6 +215,20 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
                 message: stall.message.clone(),
                 source: "cook_continuation".into(),
                 data: serde_json::to_value(&stall).unwrap_or(Value::Null),
+            },
+        );
+    }
+    // An attempt replaced by a successor run (a transport retry) is not where
+    // the Cook stopped; name the run that carries it on (#20238).
+    if let Some(successor) = agent_task_service::superseding_attempt_of_run(&record.run_id) {
+        ranked_reasons.insert(
+            0,
+            CollectedDiagnostic {
+                task_id: record.run_id.clone(),
+                class: "agent_task.attempt_superseded".into(),
+                message: format!("superseded by {successor}"),
+                source: "cook_recipe".into(),
+                data: json!({ "superseded_by": successor }),
             },
         );
     }
@@ -382,6 +398,12 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
         &mut value,
         Some(homeboy::agents::agent_task_service::cook_summary(&record)),
     );
+    // A Cook whose task was resolved outside it names the evidence (#20209).
+    if let Some(outcome @ agent_task_lifecycle::CookTerminalOutcome::ResolvedExternally { .. }) =
+        record.terminal_outcome()
+    {
+        value["terminal_outcome"] = json!(outcome);
+    }
     attach_gate_cleanup_warnings(&mut value, &record);
     attach_recorded_gate_and_hydration_evidence(&mut value, &record);
     super::super::candidate_location::attach_candidate_location(&mut value, &record);
@@ -502,6 +524,13 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
             ));
             value["blocker"] = step["failure"].clone();
             value["failure"] = step["failure"].clone();
+        } else if let Some(message) = step["blocker"]["message"].as_str() {
+            // Queued in daemon admission: the step has not started (#20178).
+            value["summary"] = json!(format!(
+                "Recovery step {} {message}",
+                step["step"].as_str().unwrap_or("recovery"),
+            ));
+            value["blocker"] = step["blocker"].clone();
         } else if step["state"] == "in_flight" {
             // The live step is newer than the source attempt's verdict.
             value["summary"] = json!(format!(
