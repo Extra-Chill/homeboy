@@ -3905,6 +3905,9 @@ impl JobStore {
                 }
             }
         }
+        if terminal_owner_lease.0.status.is_terminal() && self.daemon_scope.is_some() {
+            crate::daemon::allocator::trim_after_terminal_job();
+        }
         Ok(terminal_owner_lease.0)
     }
 

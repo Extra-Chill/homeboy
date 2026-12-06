@@ -539,6 +539,11 @@ impl JobStore {
             }
         }
         let _ = self.clear_controller_completion(job_id);
+        drop(inner);
+        drop(transaction);
+        if self.daemon_scope.is_some() {
+            crate::daemon::allocator::trim_after_terminal_job();
+        }
         Ok(job)
     }
 

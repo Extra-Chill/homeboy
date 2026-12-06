@@ -29,6 +29,7 @@ use homeboy_runner_contract::{
 };
 const VERSION: &str = homeboy_product_identity::product_version();
 
+pub mod allocator;
 pub(crate) mod artifact_download;
 #[cfg(test)]
 mod completion_notify_tests;
