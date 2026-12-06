@@ -302,9 +302,14 @@ fn notification_line(
     if status == "delivered" {
         return Some(status.to_string());
     }
-    let reason = ["rejection_reason", "error_class", "suppression_reason"]
-        .iter()
-        .find_map(|key| outcome.get(*key).and_then(Value::as_str));
+    let reason = [
+        "rejection_reason",
+        "error_class",
+        "suppression_reason",
+        "skip_reason",
+    ]
+    .iter()
+    .find_map(|key| outcome.get(*key).and_then(Value::as_str));
     let failure = &outcome["transport_result"]["error"];
     let mut details: Vec<String> = [
         failure["http_status"]
