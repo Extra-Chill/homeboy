@@ -454,7 +454,7 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
     } else {
         attach_cook_completion(&mut value, &record);
     }
-    attach_lab_admission_wait(&mut value, admission.as_ref());
+    attach_lab_admission_wait(&mut value, &record, admission.as_ref());
     attach_local_dispatch_wait(&mut value, &record);
     attach_pre_provider_wait(&mut value, &record);
     if let Some(selection) = target.selection {
@@ -614,6 +614,7 @@ fn diagnose_live_cook(record: &AgentTaskRunRecord) -> CmdResult<Value> {
         "next_commands": commands,
     });
     attach_live_cook_observation(&mut value, record);
+    attach_lab_admission_wait(&mut value, record, None);
     super::super::candidate_location::attach_candidate_location(&mut value, record);
     super::super::cook_summary::attach(
         &mut value,
