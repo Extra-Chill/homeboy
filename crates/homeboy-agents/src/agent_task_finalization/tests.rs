@@ -94,6 +94,9 @@ pub(super) struct MockBackend {
     /// test observes exactly what finalization would do to the destination.
     pub(super) real_git: bool,
     pub(super) read_failure: bool,
+    /// The outcome of re-verifying the candidate on a moved publication base.
+    reverified: Option<AgentTaskReverifiedPublication>,
+    reverify_calls: u8,
 }
 
 impl AgentTaskPrFinalizationBackend for MockBackend {
@@ -244,6 +247,10 @@ impl AgentTaskPrFinalizationBackend for MockBackend {
         original_commit: &str,
         lifecycle_store: &crate::agent_task_lifecycle::AgentTaskLifecycleStore,
     ) -> Result<AgentTaskReverifiedPublication> {
+        if let Some(reverified) = self.reverified.take() {
+            self.reverify_calls += 1;
+            return Ok(reverified);
+        }
         RealAgentTaskPrFinalizationBackend.reverify_on_publication_base(
             options,
             promotion,
@@ -1263,6 +1270,109 @@ fn manual_finalization_cannot_bypass_acceptance_for_an_existing_run_id() {
         assert!(error.message.contains("awaiting_acceptance"));
         assert!(!backend.committed && !backend.pushed && !backend.created);
     });
+}
+
+/// A gate-passed candidate whose publication target moved after its gates
+/// ran, re-verified on the moved tip with `status`.
+fn moved_target_backend(status: HomeboyGateStatus, summary: &str) -> MockBackend {
+    MockBackend {
+        changed_files: vec!["src/lib.rs".to_string()],
+        lifecycle: Some(successful_lifecycle("openai/gpt-5.6-terra")),
+        gate_proof: Some({
+            let mut proof = successful_gate_proof();
+            proof.promotion.changed_files = vec!["src/lib.rs".to_string()];
+            proof
+        }),
+        publication_base_sha: Some("moved-target-tip".to_string()),
+        reverified: Some(AgentTaskReverifiedPublication {
+            commit_sha: "reverified-sha".to_string(),
+            changed_files: vec!["src/lib.rs".to_string()],
+            gate_results: vec![HomeboyGateResult::new(
+                "gate-1",
+                "1-verify-0924c888.txt",
+                HomeboyGateKind::Command,
+                status,
+            )
+            .summary(summary)],
+            verified_commands: Vec::new(),
+        }),
+        ..Default::default()
+    }
+}
+
+fn durable_options() -> AgentTaskPrFinalizationOptions {
+    let mut options = options();
+    options.manual_finalization = false;
+    options.changed_files = vec!["src/lib.rs".to_string()];
+    options
+}
+
+/// #20304: a candidate whose gates passed on an older target tip finalizes
+/// once re-verification on the moved tip is green, and publishes the
+/// re-verified commit.
+#[test]
+fn moved_target_finalizes_after_green_reverification() {
+    let mut backend = moved_target_backend(HomeboyGateStatus::Passed, "cargo test passed");
+    // The remote branch lands on the re-verified commit.
+    backend.remote_ref_unchanged = Some("reverified-sha".to_string());
+    let report = finalize_pr_with_backend(durable_options(), &mut backend)
+        .expect("green re-verification finalizes");
+    assert_eq!(backend.reverify_calls, 1);
+    assert!(backend.pushed && backend.created);
+    assert_eq!(backend.pushed_commit_sha.as_deref(), Some("reverified-sha"));
+    assert_eq!(
+        report.publication_intent.target.publication_base_reverified,
+        Some(true)
+    );
+}
+
+/// #20304: a re-verification gate that never executed reached no verdict. The
+/// refusal names the gate's cause and the recovery state, not the generic
+/// red-gate message, and nothing is published.
+#[test]
+fn moved_target_blocked_reverification_names_the_gate_cause() {
+    let cause =
+        "Lab gate did not execute: [runner.lab_transport_failure] stage admission; retryable";
+    let summary = format!(
+        "{cause}; {}",
+        crate::agent_task_gate::NON_EXECUTION_NEXT_STEP
+    );
+    let mut backend = moved_target_backend(HomeboyGateStatus::Blocked, &summary);
+    let error = finalize_pr_with_backend(durable_options(), &mut backend)
+        .expect_err("blocked re-verification refuses publication");
+    assert!(error
+        .message
+        .contains("target now moved-target-tip, re-verified: no"));
+    assert!(error.message.contains(cause), "{}", error.message);
+    assert!(
+        error.message.contains("1-verify-0924c888.txt"),
+        "{}",
+        error.message
+    );
+    assert!(
+        !error.message.contains("finalization requires green gates"),
+        "{}",
+        error.message
+    );
+    assert_eq!(
+        error.details["recovery_state"],
+        super::PUBLICATION_REVERIFICATION_UNAVAILABLE
+    );
+    assert_eq!(error.details["blocked_gates"][0]["reason"], cause);
+    assert_eq!(
+        error.details["next_command"],
+        "homeboy agent-task recover cook-3678"
+    );
+    assert_eq!(error.retryable, Some(true));
+    assert!(!backend.pushed && !backend.created);
+
+    // A gate that ran and failed on the moved tip is still a red verdict.
+    let mut backend = moved_target_backend(HomeboyGateStatus::Failed, "tests failed");
+    let error = finalize_pr_with_backend(durable_options(), &mut backend)
+        .expect_err("red re-verification refuses publication");
+    assert!(error.message.contains("finalization requires green gates"));
+    assert!(error.details.get("recovery_state").is_none());
+    assert!(!backend.pushed && !backend.created);
 }
 
 #[test]

@@ -551,6 +551,17 @@ format!(
     continuation_step(inputs)
 }
 
+/// Whether `recover` fences a stalled continuation owner before performing
+/// `step`. Continuing races the owner's gates; publishing a gate-green
+/// candidate re-verifies it on a moved target, which must not run its gates
+/// beside (or queue behind) the stalled owner's own gate work (#20304).
+fn takes_over_stalled_continuation(step: &CookRecoveryStep) -> bool {
+    matches!(
+        step,
+        CookRecoveryStep::Continue { rearm: false } | CookRecoveryStep::Publish
+    )
+}
+
 /// Read the existing liveness classification without projecting or settling
 /// runner state. Only explicit recovery applies the single-run reconciliation.
 fn removed_runner_attempt(run_id: &str) -> bool {
@@ -2657,7 +2668,7 @@ fn plan_recovery_step(
     // continuation deadline, no longer owns the Cook: fence it before
     // re-planning so recovery can never race its gates.
     if !preflight
-        && plan.step == (CookRecoveryStep::Continue { rearm: false })
+        && takes_over_stalled_continuation(&plan.step)
         && agent_task_lifecycle::exact_record(&plan.run_id)
             .ok()
             .is_some_and(|record| agent_task_lifecycle::cook_continuation_stall(&record).is_some())
@@ -3533,6 +3544,63 @@ fn resolve_cook_key(id: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #20304: a publication re-verification whose gate never executed fails
+    /// the publish step with the gate's cause and an actionable recovery
+    /// state, never the generic red-gate refusal, and stays retryable.
+    #[test]
+    fn blocked_publication_reverification_names_its_cause_and_recovery_state() {
+        use homeboy_core::gate::{HomeboyGateKind, HomeboyGateResult, HomeboyGateStatus};
+        let cause =
+            "Lab gate did not execute: [runner.lab_transport_failure] stage admission; retryable";
+        let gates = vec![HomeboyGateResult::new(
+            "gate-1",
+            "1-verify-0924c888.txt",
+            HomeboyGateKind::Command,
+            HomeboyGateStatus::Blocked,
+        )
+        .summary(format!(
+            "{cause}; {}",
+            crate::agent_task_gate::NON_EXECUTION_NEXT_STEP
+        ))];
+        let error = crate::agent_task_finalization::validate_reverified_gates(&gates, "run-1")
+            .expect_err("a gate that never executed refuses publication");
+        let (report, exit_code) =
+            finish_performed_step(no_step_report("durable_failure", "publish"), Err(error));
+        let failure = report.failure.as_ref().unwrap();
+        assert_eq!(exit_code, 1);
+        assert!(is_transient_recovery_failure(failure));
+        let message = failure["message"].as_str().unwrap();
+        assert!(message.contains(cause), "{message}");
+        assert!(
+            !message.contains("finalization requires green gates"),
+            "{message}"
+        );
+        assert!(!message.contains("--regate"), "{message}");
+        assert_eq!(
+            failure["details"]["recovery_state"],
+            crate::agent_task_finalization::PUBLICATION_REVERIFICATION_UNAVAILABLE
+        );
+        assert_eq!(failure["details"]["blocked_gates"][0]["reason"], cause);
+        assert_eq!(
+            failure["details"]["next_command"],
+            "homeboy agent-task recover run-1"
+        );
+    }
+
+    /// #20304: publishing a gate-green candidate re-verifies it on a moved
+    /// target, so recover takes over a stalled continuation first.
+    #[test]
+    fn publish_takes_over_a_stalled_continuation_before_regating() {
+        assert!(takes_over_stalled_continuation(&CookRecoveryStep::Publish));
+        assert!(takes_over_stalled_continuation(
+            &CookRecoveryStep::Continue { rearm: false }
+        ));
+        assert!(!takes_over_stalled_continuation(
+            &CookRecoveryStep::Continue { rearm: true }
+        ));
+        assert!(!takes_over_stalled_continuation(&CookRecoveryStep::Repair));
+    }
 
     #[test]
     fn gates_a_runner_never_executed_leave_recovery_free_to_retry() {

@@ -1609,24 +1609,6 @@ pub(crate) fn regate_candidate_gates(
     }
 }
 
-/// Supervision for replacement gates, built from the declared gate options
-/// exactly as Cook promotion builds it (#15856).
-///
-/// A foreground client running them (`agent-task recover`) cancels them when
-/// it is signalled or outlives its admission bound (#18042). The scope is
-/// captured here because gate supervision may be polled off this thread.
-fn replacement_gate_supervision(
-    gates: &crate::agent_task_gate::VerifyGateOptions,
-) -> crate::agent_task_gate::GateSupervision {
-    let mut supervision = gates.declared_supervision();
-    if let Some(scope) = homeboy_core::foreground_wait::current() {
-        let declared = supervision.is_cancelled.clone();
-        supervision.is_cancelled =
-            std::sync::Arc::new(move || declared() || scope.stop_requested().is_some());
-    }
-    supervision
-}
-
 /// A foreground client that was signalled or outlived its admission bound
 /// returns that stop instead of recording whatever the cancelled gates
 /// reported: they did not judge the candidate (#18042).
@@ -1782,7 +1764,7 @@ fn regate_candidate_gates_owned(
     // The verified-base differential replays below must run inside the same
     // scope: they reach the gate runner without explicit supervision and rely
     // on the active scope for the declared budgets on a Lab runner (#15856).
-    let supervision = replacement_gate_supervision(&gates);
+    let supervision = gates.foreground_supervision();
     let declared_gates = gates.clone();
     let job_submission: std::rc::Rc<dyn Fn(&str, &str, &Value) -> Result<()>> = {
         let lifecycle_store = lifecycle_store.clone();
@@ -6911,7 +6893,6 @@ fn lab_handoff_runtime_recovery(
 
 #[cfg(test)]
 mod replacement_gate_supervision_tests {
-    use super::replacement_gate_supervision;
     use std::time::Duration;
 
     /// Regression for #15856: the declared no-progress and wall-clock budgets
@@ -6923,7 +6904,7 @@ mod replacement_gate_supervision_tests {
             gate_no_progress_timeout_seconds: 1500,
             ..Default::default()
         };
-        let supervision = replacement_gate_supervision(&gates);
+        let supervision = gates.foreground_supervision();
         assert_eq!(supervision.timeout, Duration::from_secs(2100));
         assert_eq!(supervision.no_progress_timeout, Duration::from_secs(1500));
         assert_eq!(
