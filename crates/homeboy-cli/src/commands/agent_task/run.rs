@@ -177,8 +177,9 @@ fn changed_path_guarded_gate(base: &str, path: &str, gate: &str) -> String {
 /// Per-component CI tests every component a change touches, so Cook runs
 /// each sibling's Cook test gate (see [`component_cook_test_gate`]) when it
 /// declares test support and changed since the Cook base. Components a caller
-/// gate already tests are not run twice; single-component checkouts, retained
-/// gate contracts, and `--no-component-test-gate` add nothing.
+/// gate already tests are not run twice; retained gate contracts and
+/// `--no-component-test-gate` add nothing. A single-component checkout gets an
+/// extension-inferred gate instead (see [`apply_single_component_test_gate`]).
 pub(super) fn apply_component_test_gate(
     args: &mut AgentTaskCookArgs,
     retained_gate_contract: bool,
@@ -201,8 +202,11 @@ pub(super) fn apply_component_test_gate_for_siblings(
     args: &mut AgentTaskCookArgs,
     siblings: &[homeboy::core::component::Component],
 ) -> homeboy::core::Result<()> {
-    if siblings.len() < 2 || args.gates.no_component_test_gate {
+    if args.gates.no_component_test_gate {
         return Ok(());
+    }
+    if let [component] = siblings {
+        return apply_single_component_test_gate(args, component);
     }
     let uncovered: Vec<_> = siblings
         .iter()
@@ -233,6 +237,42 @@ pub(super) fn apply_component_test_gate_for_siblings(
     };
     args.gates.push_controller_verify(gate, source);
     Ok(())
+}
+
+/// A component alone in its checkout gets its inferred test gate only when the
+/// caller supplied no gate (#19945). Admission accepted the Cook on that
+/// inference, so a finalizing Cook that cannot resolve it here is refused
+/// rather than published without verification.
+fn apply_single_component_test_gate(
+    args: &mut AgentTaskCookArgs,
+    component: &homeboy::core::component::Component,
+) -> homeboy::core::Result<()> {
+    let admitted_on_inference =
+        !args.gates.has_deterministic_gate() && !args.repro.is_declared() && !args.no_finalize;
+    let gates = super::run_test_gate::single_component_test_gates(args, component);
+    if gates.is_empty() && admitted_on_inference {
+        return Err(missing_cook_verify_gate_error());
+    }
+    for gate in gates {
+        args.gates
+            .push_controller_verify(gate, "extension-inferred");
+    }
+    Ok(())
+}
+
+/// The refusal for a finalizing Cook with no gate to prove its candidate.
+pub(super) fn missing_cook_verify_gate_error() -> homeboy::core::Error {
+    homeboy::core::Error::validation_invalid_argument(
+        "verify",
+        "agent-task cook requires at least one deterministic --verify or --private-verify gate before it can commit, push, and open a PR",
+        None,
+        Some(vec![
+            "Provide a deterministic verification gate, e.g. --verify \"homeboy review test <component>\"."
+                .to_string(),
+            "Use --no-finalize for a read-only Cook that will not commit, push, or open a PR."
+                .to_string(),
+        ]),
+    )
 }
 
 /// Whether a caller gate already runs `review test <id>` (or `homeboy test <id>`).

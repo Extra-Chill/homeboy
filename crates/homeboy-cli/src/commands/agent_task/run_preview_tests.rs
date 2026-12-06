@@ -825,6 +825,150 @@ fn cook_preview_fails_when_a_gate_needs_a_missing_executable() {
     });
 }
 
+#[test]
+fn single_component_extension_test_gate_is_inferred_scoped_and_previewed() {
+    crate::test_support::with_isolated_home(|_| {
+        let (repository, workspace) = linked_preview_workspace();
+        let _capacity = declare_preview_fixture_capacity(repository.path());
+        let checkout = repository.path().join("primary");
+        let plugin = "projects/plugins/wpcomsh";
+        std::fs::create_dir_all(workspace.join(plugin)).unwrap();
+        std::fs::write(
+            workspace.join(plugin).join("composer.json"),
+            r#"{"type":"wordpress-plugin"}"#,
+        )
+        .unwrap();
+        std::fs::write(workspace.join(plugin).join("plugin.php"), "<?php\n").unwrap();
+        crate::test_support::run_git_command(&workspace, &["add", plugin]);
+        crate::test_support::run_git_command(
+            &workspace,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.test",
+                "commit",
+                "-m",
+                "plugin change",
+            ],
+        );
+        let mut component = homeboy::core::component::Component {
+            id: "jetpack-repo".into(),
+            local_path: checkout.display().to_string(),
+            ..Default::default()
+        };
+        homeboy::core::component::write_standalone_component_config(&component).unwrap();
+        let extension = homeboy::core::paths::extension("wordpress").unwrap();
+        std::fs::create_dir_all(&extension).unwrap();
+        let bundled: Value = serde_json::from_str(include_str!(
+            "../../../../../extensions/wordpress/wordpress.json"
+        ))
+        .unwrap();
+        let manifest = extension.join("wordpress.json");
+        let mut fixture =
+            json!({"name":"WordPress fixture", "version":"1.0.0", "provides":bundled["provides"]});
+        std::fs::write(&manifest, fixture.to_string()).unwrap();
+        let args = cook(&[
+            "homeboy",
+            "agent-task",
+            "cook",
+            "--preview",
+            "--backend",
+            "fixture",
+            "--repo",
+            "jetpack-repo",
+            "--base",
+            "main",
+            "--prompt",
+            "implement",
+            "--to-worktree",
+            workspace.to_str().unwrap(),
+        ]);
+        let error = preview_cook(args.clone(), None).unwrap_err();
+        assert!(
+            error
+                .message
+                .contains("requires at least one deterministic --verify"),
+            "{error:?}"
+        );
+
+        fixture["test"] = json!({"extension_script":"test.sh"});
+        std::fs::write(&manifest, fixture.to_string()).unwrap();
+        std::fs::write(extension.join("test.sh"), "#!/bin/sh\nexit 0\n").unwrap();
+        let (preview, code) = preview_cook(args.clone(), None).expect("preview with inferred gate");
+        assert_eq!(code, 0, "{preview}");
+        let command = "homeboy --placement local review test jetpack-repo --path projects/plugins/wpcomsh --extension wordpress";
+        let inferred: Vec<_> = preview["resolved"]["gates"]["entries"]
+            .as_array()
+            .expect("gate entries")
+            .iter()
+            .filter(|gate| gate["source"] == "extension-inferred")
+            .collect();
+        assert_eq!(inferred.len(), 1, "{preview}");
+        assert_eq!(inferred[0]["command"], command);
+        // The isolated gate home receives the detected, unlinked extension.
+        assert_eq!(
+            homeboy::agents::agent_task_gate::gate_test_extension_ids([command]),
+            ["wordpress"]
+        );
+
+        // An explicit gate stays in control.
+        let mut explicit = args.clone();
+        explicit.gates.private_verify.push("true".into());
+        let (preview, _) = preview_cook(explicit, None).expect("explicit preview");
+        assert!(
+            !preview["resolved"]["gates"]["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|gate| gate["source"] == "extension-inferred"),
+            "{preview}"
+        );
+
+        // A repo-only PR resolves its package from the PR file list, without a
+        // materialized worktree or a per-plugin registration.
+        component.remote_url = Some("https://github.com/Automattic/jetpack.git".into());
+        homeboy::core::component::write_standalone_component_config(&component).unwrap();
+        let tracked = checkout.join(plugin);
+        std::fs::create_dir_all(&tracked).unwrap();
+        std::fs::write(
+            tracked.join("plugin.php"),
+            "<?php\n/* Plugin Name: Fixture */\n",
+        )
+        .unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        homeboy_test_support::write_executable(
+            &bin.path().join("gh"),
+            "#!/bin/sh\ncase \"$*\" in *files,changedFiles) printf '%s' '{\"changedFiles\":1,\"files\":[{\"path\":\"projects/plugins/wpcomsh/tests/example.php\"}]}' ;; *) exit 1 ;; esac\n",
+            0o755,
+        ).unwrap();
+        let _path = homeboy::core::test_support::EnvVarGuard::set(
+            "PATH",
+            format!(
+                "{}:{}",
+                bin.path().display(),
+                std::env::var("PATH").unwrap()
+            ),
+        );
+        let mut pr = args.clone();
+        pr.to_worktree = None;
+        pr.dispatch.task_url = Some("https://github.com/Automattic/jetpack/pull/55711".into());
+        assert_eq!(
+            super::super::run_test_gate::single_component_test_gates(&pr, &component),
+            [command]
+        );
+
+        // A linked test extension tests the whole component.
+        component.remote_url = None;
+        component.extensions = Some([(String::from("wordpress"), Default::default())].into());
+        homeboy::core::component::write_standalone_component_config(&component).unwrap();
+        assert_eq!(
+            super::super::run_test_gate::single_component_test_gates(&args, &component),
+            ["homeboy --placement local review test jetpack-repo --path ."]
+        );
+    });
+}
+
 /// #17709: preview without `--prompt` runs the `--task-url` task exactly
 /// as cook-batch children do.
 #[test]

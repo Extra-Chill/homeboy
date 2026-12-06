@@ -42,6 +42,7 @@ mod run_linked_components;
 mod run_preview;
 mod run_provider_evidence;
 mod run_repository;
+mod run_test_gate;
 pub mod status;
 pub mod tool;
 

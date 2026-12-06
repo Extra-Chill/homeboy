@@ -82,10 +82,16 @@ Declares what file types this extension handles and how Homeboy can suggest it f
 - **`file_extensions`** (array): File extensions this extension can process (e.g., `["php", "inc"]`, `["rs"]`)
 - **`discovery_markers`** (array): Component-root marker rules used by diagnostics and gap reporting to suggest an extension without core knowing ecosystem-specific files.
 
-Each `discovery_markers` rule supports:
+- **`test_package_markers`** (array): Positive package identity rules for Cook's default test gate. A test-capable extension must match at least one rule to be inferred from package files. Keep these rules specific enough to distinguish packages from general language or toolchain markers.
+
+Each marker rule supports:
 
 - **`all`** (array): Relative marker paths/globs that must all exist.
 - **`any`** (array): Relative marker paths/globs where at least one must exist when supplied.
+- **`header`** (object): `file` is a root filename or glob; `name` is a case-insensitive header key. A matching file must contain a non-empty `Name: value` line within its first 8 KiB.
+- **`json_field`** (object): `file` is a root filename or glob; `key` and `value` require an exact top-level string field match in a JSON file (up to 1 MiB).
+
+All supplied conditions within a rule must match.
 
 Core treats marker strings generically. Exact strings are checked as paths relative to the component root; strings containing `*`, `?`, or `[` are evaluated as globs relative to the component root.
 

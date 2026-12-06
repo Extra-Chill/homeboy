@@ -2166,7 +2166,9 @@ mod environment;
 use environment::*;
 
 mod gate_secret_env;
-pub use gate_secret_env::{gate_dependency_scopes, gate_test_secret_env_names};
+pub use gate_secret_env::{
+    gate_dependency_scopes, gate_test_extension_ids, gate_test_secret_env_names,
+};
 
 mod rust_cache;
 use rust_cache::*;

@@ -30,6 +30,9 @@ pub struct ProvidesConfig {
     /// manifests own the ecosystem-specific file/glob knowledge.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub discovery_markers: Vec<DiscoveryMarkerConfig>,
+    /// Positive package identity markers used for automatic test gate selection.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub test_package_markers: Vec<DiscoveryMarkerConfig>,
 }
 
 /// Component-root marker rule for extension discovery suggestions.
@@ -41,6 +44,25 @@ pub struct DiscoveryMarkerConfig {
     /// Marker paths/globs where any single match is sufficient.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub any: Vec<String>,
+    /// A root file or glob with a named header in its first 8 KiB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header: Option<DiscoveryHeaderMarker>,
+    /// A root JSON file with a matching string field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub json_field: Option<DiscoveryJsonMarker>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscoveryHeaderMarker {
+    pub file: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscoveryJsonMarker {
+    pub file: String,
+    pub key: String,
+    pub value: String,
 }
 
 /// Scripts that implement extension capabilities.

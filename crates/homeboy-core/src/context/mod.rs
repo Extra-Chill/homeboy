@@ -385,8 +385,12 @@ pub(crate) fn extension_applies_to(manifest: &ExtensionManifest, local_path: &Pa
             .any(|rule| discovery_marker_matches(local_path, rule))
 }
 
-fn discovery_marker_matches(local_path: &Path, rule: &DiscoveryMarkerConfig) -> bool {
-    if rule.all.is_empty() && rule.any.is_empty() {
+pub fn discovery_marker_matches(local_path: &Path, rule: &DiscoveryMarkerConfig) -> bool {
+    if rule.all.is_empty()
+        && rule.any.is_empty()
+        && rule.header.is_none()
+        && rule.json_field.is_none()
+    {
         return false;
     }
     let all_match = rule
@@ -399,7 +403,63 @@ fn discovery_marker_matches(local_path: &Path, rule: &DiscoveryMarkerConfig) -> 
             .iter()
             .any(|marker| marker_exists(local_path, marker));
 
-    all_match && any_match
+    all_match
+        && any_match
+        && rule.header.as_ref().is_none_or(|header| {
+            marker_content_matches(local_path, &header.file, 8192, |bytes| {
+                String::from_utf8_lossy(bytes).lines().any(|line| {
+                    let line = line.trim_start_matches([' ', '\t', '/', '*', '#']);
+                    line.split_once(':').is_some_and(|(name, value)| {
+                        name.eq_ignore_ascii_case(&header.name) && !value.trim().is_empty()
+                    })
+                })
+            })
+        })
+        && rule.json_field.as_ref().is_none_or(|field| {
+            marker_content_matches(local_path, &field.file, 1024 * 1024, |bytes| {
+                serde_json::from_slice::<serde_json::Value>(bytes)
+                    .ok()
+                    .and_then(|value| value.get(&field.key)?.as_str().map(str::to_owned))
+                    .as_deref()
+                    == Some(field.value.as_str())
+            })
+        })
+}
+
+fn marker_content_matches(
+    root: &Path,
+    pattern: &str,
+    limit: u64,
+    matches: impl Fn(&[u8]) -> bool,
+) -> bool {
+    use std::io::Read;
+
+    // Content markers read only regular files directly in the package root.
+    if !matches!(
+        Path::new(pattern)
+            .components()
+            .collect::<Vec<_>>()
+            .as_slice(),
+        [std::path::Component::Normal(_)]
+    ) {
+        return false;
+    }
+    let pattern = format!(
+        "{}/{}",
+        glob::Pattern::escape(&root.to_string_lossy()),
+        pattern
+    );
+    glob::glob(&pattern).is_ok_and(|paths| {
+        paths.filter_map(std::result::Result::ok).any(|path| {
+            if !path.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
+                return false;
+            }
+            let mut bytes = Vec::new();
+            std::fs::File::open(path).is_ok_and(|file| {
+                file.take(limit).read_to_end(&mut bytes).is_ok() && matches(&bytes)
+            })
+        })
+    })
 }
 
 fn marker_exists(local_path: &Path, marker: &str) -> bool {

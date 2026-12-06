@@ -103,6 +103,34 @@ pub(crate) fn gate_test_targets(cwd: &Path, argv: &[String]) -> Vec<GateTestTarg
     targets
 }
 
+/// Extensions explicitly selected by a test gate, including replayed gates.
+pub fn gate_test_extension_ids<'a>(programs: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut ids = BTreeSet::new();
+    for program in programs {
+        scan_script(Path::new("."), program, &mut |_, words| {
+            let Some(args) = test_command_args(words) else {
+                return;
+            };
+            for (index, word) in args.iter().take_while(|word| *word != "--").enumerate() {
+                let id = word.strip_prefix("--extension=").or_else(|| {
+                    (word == "--extension")
+                        .then(|| args.get(index + 1).map(String::as_str))
+                        .flatten()
+                });
+                if let Some(id) = id.filter(|id| {
+                    !id.is_empty()
+                        && id
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                }) {
+                    ids.insert(id.to_string());
+                }
+            }
+        });
+    }
+    ids.into_iter().collect()
+}
+
 /// Flags whose value is the directory a command operates in
 /// (`composer --working-dir=<dir>`, `pnpm --dir <dir>`, `make -C <dir>`).
 const DIRECTORY_FLAGS: [&str; 6] = [
@@ -347,36 +375,9 @@ fn simple_command(dir: &mut PathBuf, words: &[String], visit: &mut dyn FnMut(&Pa
 /// Targets of one `homeboy [global flags] [review] test [<id>] [--path <dir>]`
 /// argv run from `dir`.
 fn command_targets(cwd: &Path, dir: &Path, words: &[String], targets: &mut Vec<GateTestTarget>) {
-    let Some(program) = words.first() else {
+    let Some(args) = test_command_args(words) else {
         return;
     };
-    if program_name(program) != "homeboy" {
-        return;
-    }
-    let mut rest = None;
-    let mut previous_flag = false;
-    for (index, word) in words.iter().enumerate().skip(1) {
-        if word == "review" && words.get(index + 1).is_some_and(|next| next == "test") {
-            rest = Some(index + 2);
-            break;
-        }
-        if word == "test" {
-            rest = Some(index + 1);
-            break;
-        }
-        if word.starts_with('-') {
-            previous_flag = !word.contains('=');
-            continue;
-        }
-        if !previous_flag {
-            return;
-        }
-        previous_flag = false;
-    }
-    let Some(rest) = rest else {
-        return;
-    };
-    let args = &words[rest..];
     let path = args.iter().enumerate().find_map(|(index, arg)| {
         arg.strip_prefix("--path=").map(str::to_string).or_else(|| {
             (arg == "--path")
@@ -394,6 +395,29 @@ fn command_targets(cwd: &Path, dir: &Path, words: &[String], targets: &mut Vec<G
     if let Some(target) = target.filter(|target| !targets.contains(target)) {
         targets.push(target);
     }
+}
+
+fn test_command_args(words: &[String]) -> Option<&[String]> {
+    if program_name(words.first()?) != "homeboy" {
+        return None;
+    }
+    let mut previous_flag = false;
+    for (index, word) in words.iter().enumerate().skip(1) {
+        if word == "review" && words.get(index + 1).is_some_and(|next| next == "test") {
+            return Some(&words[index + 2..]);
+        }
+        if word == "test" {
+            return Some(&words[index + 1..]);
+        }
+        if word.starts_with('-') {
+            previous_flag = !word.contains('=');
+        } else if previous_flag {
+            previous_flag = false;
+        } else {
+            break;
+        }
+    }
+    None
 }
 
 /// Lexical normalization; no filesystem access, so `..` cannot escape `cwd`

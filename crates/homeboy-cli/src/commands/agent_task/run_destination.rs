@@ -304,12 +304,14 @@ pub(crate) fn resolve_cook_destination_with_component_lint_gate(
     retained_gate_contract: bool,
 ) -> homeboy::core::Result<AgentTaskCookArgs> {
     let mut args = resolve_cook_destination(args, repository)?;
-    apply_component_lint_gate(
+    // The test gate resolves first: a single-component inference applies only
+    // when no other gate is declared, and the lint gate is prepended anyway.
+    apply_component_test_gate(
         &mut args,
         retained_gate_contract,
         repository.map(|repo| &repo.component),
     )?;
-    apply_component_test_gate(
+    apply_component_lint_gate(
         &mut args,
         retained_gate_contract,
         repository.map(|repo| &repo.component),

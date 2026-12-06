@@ -735,6 +735,22 @@ homeboy agent-task cook --prompt @task.md --to-worktree project@fix-reload \
 - The PR body's Verification section records `repro: verified` (failed on base
   and passed on the candidate), `repro: failed_on_candidate`, or `repro: none`.
 
+When no verification gate is supplied and the component is the only one
+registered in its checkout, a finalizing Cook uses the component's linked test
+extension (`homeboy review test <component> --path <dir>`) as its gate. Without
+a linked test extension, Cook checks extension `test_package_markers` against
+changed paths from an existing worktree, a local branch, or a same-repository
+GitHub PR (including an issue's single open closing PR). For example, a changed
+WordPress plugin in a monorepo gets a test gate with `--path` set to the plugin
+directory and `--extension wordpress`, without a separate component
+registration. Components with `default_verify_gates` keep owning their
+verification. Checkouts with several registered components use the
+changed-component test gate instead. `--preview` lists inferred gates in
+`resolved.gates.entries` with source `extension-inferred`. If no test gate can
+be resolved (for example, a fresh monorepo issue with no changed paths), supply
+`--verify` or `--verify-file`.
+Explicit gates take precedence; `--no-component-test-gate` disables inference.
+
 Without a repro, `--preview` (`resolved.gates.repro_warning`) and the Cook start
 summary warn that the declared gates do not prove the issue, and the review
 evidence records `repro: none`. This is a warning, not a refusal. A repro needs a
