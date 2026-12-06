@@ -729,6 +729,13 @@ pub fn step_failure_cause_from_log(path: &Path) -> Option<String> {
     child_failure_cause(&std::fs::read_to_string(path).ok()?)
 }
 
+/// The typed command a failed step's child named as the way forward in its
+/// command-result envelope (`details.next_command`), so read surfaces can
+/// offer it instead of re-deriving one (#20291).
+pub fn recorded_step_failure_next_command(job_id: &str) -> Option<String> {
+    child_failure_next_command(&std::fs::read_to_string(recorded_step_log_path(job_id)?).ok()?)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StepChildAuthorization {
     Waiting,
@@ -1283,12 +1290,7 @@ fn signaled_step_error(job_id: &str, signal: Option<i32>) -> Error {
 fn child_failure_cause(log: &str) -> Option<String> {
     const TAIL_LINES: usize = 3;
     const MAX_CHARS: usize = 600;
-    let envelope_start = log
-        .rfind("\n{\n")
-        .map(|index| index + 1)
-        .or_else(|| log.starts_with("{\n").then_some(0));
-    let envelope =
-        envelope_start.and_then(|start| serde_json::from_str::<Value>(&log[start..]).ok());
+    let (envelope_start, envelope) = child_result_envelope(log);
     let output_tail = |text: &str| {
         let lines = text
             .lines()
@@ -1330,6 +1332,33 @@ fn child_failure_cause(log: &str) -> Option<String> {
     } else {
         cause.to_string()
     })
+}
+
+/// Where the command-result envelope ending a step child's log starts, and
+/// the envelope itself when it parses.
+fn child_result_envelope(log: &str) -> (Option<usize>, Option<Value>) {
+    let start = log
+        .rfind("\n{\n")
+        .map(|index| index + 1)
+        .or_else(|| log.starts_with("{\n").then_some(0));
+    let envelope = start.and_then(|start| serde_json::from_str::<Value>(&log[start..]).ok());
+    (start, envelope)
+}
+
+/// The `next_command` a failed child declared: on its error diagnostics, or
+/// on the failure of a report it returned with a nonzero exit.
+fn child_failure_next_command(log: &str) -> Option<String> {
+    let envelope = child_result_envelope(log).1?;
+    [
+        "/diagnostics/details/next_command",
+        "/data/failure/next_command",
+        "/data/failure/details/next_command",
+    ]
+    .into_iter()
+    .find_map(|pointer| envelope.pointer(pointer)?.as_str())
+    .map(str::trim)
+    .filter(|command| !command.is_empty())
+    .map(str::to_string)
 }
 
 /// The envelope carries only the shared generic fallback for an unnamed
@@ -2504,6 +2533,24 @@ mod tests {
             offenders.is_empty(),
             "durable step programs must use step_job::durable_step_program(), not current_exe(): {offenders:?}"
         );
+    }
+
+    /// #20291: the typed next command a failed child declared in its result
+    /// envelope is read back, whether it failed with an error or a report.
+    #[test]
+    fn failed_step_child_next_command_is_read_from_its_envelope() {
+        let command = "homeboy agent-task recover cook --regate --reason '<TEXT>'";
+        let error = format!(
+            "progress\n{{\n  \"success\": false,\n  \"diagnostics\": {{\"code\": \"validation.invalid_argument\", \"message\": \"rerunning interrupted gate execution requires --reason\", \"details\": {{\"next_command\": \"{}\"}}}}\n}}\n",
+            command
+        );
+        assert_eq!(child_failure_next_command(&error).as_deref(), Some(command));
+        let report = "{\n  \"success\": false,\n  \"data\": {\"failure\": {\"next_command\": \"homeboy agent-task status cook\"}}\n}\n";
+        assert_eq!(
+            child_failure_next_command(report).as_deref(),
+            Some("homeboy agent-task status cook")
+        );
+        assert_eq!(child_failure_next_command("fatal: no envelope\n"), None);
     }
 
     /// #16273: a failed step names the child's own cause, not only its status.

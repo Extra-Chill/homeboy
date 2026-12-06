@@ -74,6 +74,12 @@ pub enum CookRecoveryStep {
     FeedbackHandoff { command: String },
     /// Nothing `recover` can perform; `reason` names what is required.
     None { reason: String },
+    /// Every gate that rejected the candidate also fails on the immutable
+    /// base (`gate_baseline_red`). Re-running the same declared gates only
+    /// reproduces that verdict, so a bare `recover` refuses; the step forward
+    /// is a regate with gates that pass on base, or an explicitly forced
+    /// re-run (`--regate --reason`) (#20291).
+    BaselineRed { reason: String },
     /// The Cook failed on an input error (unresolvable base, merged or closed
     /// PR, duplicate Cook) that `recover` would replay unchanged. `reason`
     /// says why; `operator_step` is the command that changes the input
@@ -109,6 +115,10 @@ impl CookRecoveryStep {
                 reason,
                 operator_step,
             } => (reason.clone(), operator_step.clone()),
+            Self::BaselineRed { reason } => (
+                reason.clone(),
+                command(&["recover", run_id, "--regate", "--verify", "<COMMAND>"]),
+            ),
             Self::FeedbackHandoff { command } => (
                 "the feedback attempt budget is spent; apply the feedback in a new Cook".to_string(),
                 command.clone(),
@@ -163,6 +173,9 @@ impl CookRecoveryStep {
             Self::Adopt { .. } => "adopt",
             Self::Relaunch => "relaunch",
             Self::FeedbackHandoff { .. } => "feedback_handoff",
+            // Only an explicit `--regate` with new gates (or `--reason`)
+            // acts; a bare `recover` refuses.
+            Self::BaselineRed { .. } => "regate",
             Self::Blocked { .. } | Self::None { .. } | Self::NotRecoverable { .. } => return None,
         })
     }
@@ -171,7 +184,10 @@ impl CookRecoveryStep {
     pub fn is_none(&self) -> bool {
         matches!(
             self,
-            Self::None { .. } | Self::Blocked { .. } | Self::NotRecoverable { .. }
+            Self::None { .. }
+                | Self::Blocked { .. }
+                | Self::NotRecoverable { .. }
+                | Self::BaselineRed { .. }
         )
     }
 
@@ -258,6 +274,9 @@ pub(crate) struct CookRecoveryInputs<'a> {
     pub applied_gate_failure: bool,
     pub regate_ready: bool,
     pub candidate_code_gate_failure: bool,
+    /// Why the applied candidate's only blocking gates also fail on the
+    /// immutable base, when they do (#20291).
+    pub baseline_red: Option<&'a str>,
     /// Applied, verified candidate with no publication receipt. Gates are
     /// never replayed for it (#16441).
     pub verified_unpublished: bool,
@@ -394,6 +413,16 @@ format!(
                 "Pending operator feedback requires a revision, but retry admission refused this attempt: {}.",
                 inputs.retry_refusal.unwrap_or("retry is not admitted")
             ))
+        };
+    }
+    // Re-running gates that fail on base reproduces the same verdict, so the
+    // only progress is new gates or an explicitly forced re-run (#20291).
+    if let Some(cause) = inputs
+        .baseline_red
+        .filter(|_| !status.as_ref().is_some_and(status_is_settled))
+    {
+        return CookRecoveryStep::BaselineRed {
+            reason: baseline_red_reason(inputs.run_id, cause),
         };
     }
     if inputs.candidate_code_gate_failure && !status.as_ref().is_some_and(status_is_settled) {
@@ -629,17 +658,50 @@ fn continuation_step(inputs: &CookRecoveryInputs<'_>) -> CookRecoveryStep {
 /// same required gate. A gate that fails on base does not verify the
 /// candidate (#19943), so the Cook stops unpublished. The reason names each
 /// baseline-red gate with its base exit code and last base output line
-/// (visible gates only), and the commands that make progress.
+/// (visible gates only), and the commands that make progress. It reads as
+/// the `gate_baseline_red` delivery blocker does on every status surface
+/// (#20291).
 pub(crate) fn baseline_red_refusal(
     cook_id: &str,
     promotion: &crate::agent_task_promotion::AgentTaskPromotionReport,
 ) -> String {
+    baseline_red_reason(cook_id, &baseline_red_cause(promotion))
+}
+
+/// The `gate_baseline_red` explanation from its cause.
+pub(crate) fn baseline_red_reason(id: &str, cause: &str) -> String {
+    format!(
+        "{}: {cause}; next: {}",
+        super::CookDeliveryBlockerCode::GateBaselineRed.as_str(),
+        baseline_red_next_steps(id)
+    )
+}
+
+/// The replacement-gate regate: the step that can make progress on a
+/// candidate whose declared gates are red on base (#20291).
+pub(crate) fn baseline_red_regate_command(id: &str) -> String {
+    format!(
+        "homeboy agent-task recover {} --regate --verify '<COMMAND>'",
+        homeboy_core::error::posix_quote_arg(id)
+    )
+}
+
+/// The commands that make progress on a base-red candidate. A bare regate
+/// re-runs the same base-red gates, so a forced re-run needs `--reason`.
+pub(crate) fn baseline_red_next_steps(id: &str) -> String {
+    format!(
+        "`{}` with a gate that passes on base, or after repairing the runner `homeboy agent-task recover {} --regate --reason '<TEXT>'`",
+        baseline_red_regate_command(id),
+        homeboy_core::error::posix_quote_arg(id)
+    )
+}
+
+/// Why a base-red candidate was not published, naming each baseline-red gate.
+pub(crate) fn baseline_red_cause(
+    promotion: &crate::agent_task_promotion::AgentTaskPromotionReport,
+) -> String {
     let gates = promotion
-        .deterministic_gates
-        .iter()
-        .filter(|gate| {
-            gate.status == crate::agent_task_gate::AgentTaskGateStatus::AcceptedInheritedFailure
-        })
+        .baseline_red_gates()
         .filter_map(|gate| {
             let comparison = gate.baseline_comparison.as_ref()?;
             let visible = gate.visibility == homeboy_core::gate::HomeboyGateVisibility::Visible;
@@ -662,7 +724,7 @@ pub(crate) fn baseline_red_refusal(
         })
         .collect::<Vec<_>>();
     format!(
-        "gate_baseline_red: {}; a gate that fails on the base does not verify the candidate, so it was not published. Repair the runner/setup or declare a gate that passes on base, then run `homeboy agent-task recover {cook_id} --regate`, or re-verify the candidate with corrected gates via `homeboy agent-task recover {cook_id} --regate --verify '<COMMAND>'`",
+        "{}; a gate that fails on the base does not verify the candidate, so it was not published",
         if gates.is_empty() {
             "candidate and immutable baseline failed the same required gate".to_string()
         } else {
@@ -1290,6 +1352,19 @@ fn finish_without_step(mut report: CookRecoveryReport) -> (CookRecoveryReport, i
                 "run_id": report.run_id,
                 "repeated_step": repeated,
                 "blocker": blocker,
+            },
+        }));
+        return (report, 1);
+    }
+    if let CookRecoveryStep::BaselineRed { reason } = &report.step {
+        report.failure = Some(serde_json::json!({
+            "code": "agent_task.recover_gate_baseline_red",
+            "message": reason,
+            "next_command": baseline_red_regate_command(&report.cook_id),
+            "details": {
+                "status": report.status,
+                "run_id": report.run_id,
+                "next_command": baseline_red_regate_command(&report.cook_id),
             },
         }));
         return (report, 1);
@@ -2380,6 +2455,7 @@ fn recover_cook_once(
             CookRecoveryStep::Blocked { .. }
             | CookRecoveryStep::None { .. }
             | CookRecoveryStep::NotRecoverable { .. }
+            | CookRecoveryStep::BaselineRed { .. }
             | CookRecoveryStep::FeedbackHandoff { .. } => {
                 unreachable!("no-step handled before performing")
             }
@@ -2393,6 +2469,30 @@ fn recover_cook_once(
         record_recovery_progress(id, before, &report);
     }
     Ok((report, exit_code))
+}
+
+/// A regate of a base-red candidate re-runs gates that fail on base unless it
+/// replaces them, records external proof, or is forced with `--reason`
+/// (#20291).
+fn refuse_baseline_red_regate(plan: &CookRecoveryPlan, inputs: &CookRegateInputs) -> Result<()> {
+    let CookRecoveryStep::BaselineRed { reason } = &plan.step else {
+        return Ok(());
+    };
+    if inputs.gates.is_some()
+        || inputs.external_proof.is_some()
+        || inputs.interrupted_rerun_authorization.is_some()
+    {
+        return Ok(());
+    }
+    let next_command = baseline_red_regate_command(&plan.cook_id);
+    let mut error = Error::validation_invalid_argument(
+        "regate",
+        reason.clone(),
+        Some(plan.cook_id.clone()),
+        Some(vec![next_command.clone()]),
+    );
+    error.details["next_command"] = Value::from(next_command);
+    Err(error)
 }
 
 /// A recovery step planned and admitted for performing, with the operator
@@ -2556,6 +2656,7 @@ fn plan_recovery_step(
         plan = plan_cook_recovery(id)?;
     }
     if regate {
+        refuse_baseline_red_regate(&plan, &regate_inputs)?;
         refuse_regate_over_live_gate(&plan.run_id, &plan.cook_id)?;
         let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
         let fence = store

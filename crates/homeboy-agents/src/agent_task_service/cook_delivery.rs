@@ -346,6 +346,10 @@ pub enum CookDeliveryBlockerCode {
     /// The task was resolved outside the Cook, so its candidate has nothing
     /// left to deliver (#20209).
     ResolvedExternally,
+    /// Every gate that rejected the candidate fails the same way on the
+    /// immutable base, so re-running the declared gates cannot verify it
+    /// (#19943, #20291).
+    GateBaselineRed,
     /// The candidate's gate verdict stopped delivery.
     #[serde(untagged)]
     Gate(GateVerdict),
@@ -363,6 +367,7 @@ impl CookDeliveryBlockerCode {
             Self::Policy => "policy",
             Self::Cancelled => "cancelled",
             Self::ResolvedExternally => "resolved_externally",
+            Self::GateBaselineRed => "gate_baseline_red",
         }
     }
 
@@ -659,10 +664,12 @@ impl CookDelivery {
                     | AgentTaskPromotionStatus::Gate(GateVerdict::NoChangesGateFailed)
             )
         ) {
-            blocked(gate_blocker(
-                CookDeliveryBlockerCode::Gate(GateVerdict::GateFailed),
-                &gates,
-            ))
+            blocked(promotion.and_then(baseline_red_blocker).unwrap_or_else(|| {
+                gate_blocker(
+                    CookDeliveryBlockerCode::Gate(GateVerdict::GateFailed),
+                    &gates,
+                )
+            }))
         } else if promotion_status
             == Some(AgentTaskPromotionStatus::Gate(
                 GateVerdict::GateEnvironmentUnavailable,
@@ -752,6 +759,9 @@ impl CookDelivery {
                 CookDeliveryState::Blocked,
                 Some(Code::ReviewFormIncomplete | Code::FeedbackUnconsumed),
             ) => (recoverable, Some(CookStatus::CandidateRecoverable)),
+            (CookDeliveryState::Blocked, Some(Code::GateBaselineRed)) => {
+                (recoverable, Some(CookStatus::BaselineRed))
+            }
             (CookDeliveryState::Blocked, Some(Code::ResolvedExternally)) => (
                 Some(RunExecutionState::Succeeded),
                 Some(CookStatus::Superseded),
@@ -1046,6 +1056,26 @@ fn gate_blocker(code: CookDeliveryBlockerCode, gates: &[CookDeliveryGate]) -> Co
         evidence: "/cook_delivery/artifacts/promotion".to_string(),
         output: gate.and_then(|gate| gate.output.clone()),
     }
+}
+
+/// The blocker of a candidate rejected only by gates that also fail on the
+/// immutable base (#20291). Its message is the cause
+/// [`super::cook_recovery::baseline_red_refusal`] reports; the read surface
+/// that knows the Cook adds the commands that make progress.
+fn baseline_red_blocker(promotion: &Value) -> Option<CookDeliveryBlocker> {
+    let report: crate::agent_task_promotion::AgentTaskPromotionReport =
+        serde_json::from_value(promotion.clone()).ok()?;
+    report
+        .blocked_only_by_baseline_red()
+        .then(|| CookDeliveryBlocker {
+            code: CookDeliveryBlockerCode::GateBaselineRed,
+            message: super::cook_recovery::baseline_red_cause(&report),
+            paths: Vec::new(),
+            next_action: None,
+            cause: None,
+            evidence: "/cook_delivery/artifacts/promotion".to_string(),
+            output: None,
+        })
 }
 
 fn manual_failure_blocker(failure: &Value) -> CookDeliveryBlocker {

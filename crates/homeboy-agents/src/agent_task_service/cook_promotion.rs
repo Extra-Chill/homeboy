@@ -5195,6 +5195,16 @@ pub(crate) fn cook_failure_context_with_probe_policy(
                 GateVerdict::GateFailed,
             ))
     });
+    let baseline_red_refusal = delivery
+        .as_ref()
+        .filter(|delivery| {
+            delivery.blocker_code() == Some(super::CookDeliveryBlockerCode::GateBaselineRed)
+        })
+        .and_then(|_| promotion.clone())
+        .and_then(|promotion| serde_json::from_value(promotion).ok())
+        .map(|report: AgentTaskPromotionReport| {
+            super::cook_recovery::baseline_red_refusal(cook_id, &report)
+        });
     let cook_status = CookStatus::from_status(status).or_else(|| {
         record.as_ref().and_then(|record| {
             agent_task_lifecycle::CookRunState::of(record)
@@ -5318,6 +5328,19 @@ pub(crate) fn cook_failure_context_with_probe_policy(
                 .unwrap_or("promotion_rejected")
                 .to_string(),
             Some(diagnostic.clone()),
+        )
+    } else if let Some(refusal) = baseline_red_refusal {
+        // Re-running gates that fail on base cannot verify the candidate;
+        // name that instead of a generic gate failure (#20291).
+        (
+            "deterministic_gate".to_string(),
+            super::CookDeliveryBlockerCode::GateBaselineRed
+                .as_str()
+                .to_string(),
+            Some(json!({
+                "class": "agent_task.gate_baseline_red",
+                "message": refusal,
+            })),
         )
     } else if promotion_gate_failed
         || cook_status.is_some_and(|status| status.is_gate_failure())
@@ -6093,13 +6116,16 @@ pub(crate) fn attempt_agent_incomplete_reason(
 
 /// Facts about the attempt's applied candidate that select the replacement
 /// gate and publication steps.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 struct DeliveredCandidateFacts {
     /// Applied candidate whose gates failed or never completed, without
     /// replacement proof.
     applied_gate_failure: bool,
     regate_ready: bool,
     candidate_code_gate_failure: bool,
+    /// Why every gate blocking the applied candidate also fails on the
+    /// immutable base, when it does (#20291).
+    baseline_red: Option<String>,
     /// An applied immutable candidate can be checked out even when regate
     /// refuses because the destination no longer matches the checkpoint.
     failed_candidate_checkout: bool,
@@ -6212,6 +6238,8 @@ fn delivered_candidate_facts(
                 .next()
                 .is_some(),
         failed_candidate_checkout: applied_gate_failure && promotion.candidate.is_some(),
+        baseline_red: (applied_gate_failure && promotion.blocked_only_by_baseline_red())
+            .then(|| super::cook_recovery::baseline_red_cause(&promotion)),
         verified_unpublished,
     }
 }
@@ -6408,6 +6436,7 @@ fn cook_recovery_actions_with_prefix(
             applied_gate_failure: delivered_candidate.applied_gate_failure,
             regate_ready: delivered_candidate.regate_ready,
             candidate_code_gate_failure: delivered_candidate.candidate_code_gate_failure,
+            baseline_red: delivered_candidate.baseline_red.as_deref(),
             verified_unpublished: delivered_candidate.verified_unpublished,
             post_agent_failure,
             no_progress,
@@ -6812,7 +6841,7 @@ mod recovery_action_tests {
         };
 
         for status in ["candidate_recoverable", "policy_failure"] {
-            let (step, names, legal) = actions(status, false, verified, None);
+            let (step, names, legal) = actions(status, false, verified.clone(), None);
             assert_eq!(step, super::super::CookRecoveryStep::Publish, "{status}");
             assert_eq!(names, ["status", "diagnose", "publish"], "{status}");
             assert_eq!(
@@ -6823,8 +6852,12 @@ mod recovery_action_tests {
 
         // The agent declared its green candidate incomplete: `recover` has no
         // step, but the candidate is still reachable.
-        let (step, names, legal) =
-            actions("candidate_recoverable", false, verified, Some("not done"));
+        let (step, names, legal) = actions(
+            "candidate_recoverable",
+            false,
+            verified.clone(),
+            Some("not done"),
+        );
         assert!(step.is_none(), "{step:?}");
         assert_eq!(names, ["status", "diagnose", "candidate_checkout"]);
         assert_eq!(

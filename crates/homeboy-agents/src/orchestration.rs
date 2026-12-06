@@ -4558,6 +4558,10 @@ fn projected_cook_recovery(
         crate::agent_task_service::CookRecoveryStep::FeedbackHandoff { command } => {
             (None, command.clone())
         }
+        crate::agent_task_service::CookRecoveryStep::BaselineRed { .. } => (
+            None,
+            crate::agent_task_service::baseline_red_regate_command(&plan.cook_id),
+        ),
         step if step.is_none() => (
             None,
             format!("homeboy agent-task diagnose {}", quote(&plan.cook_id)),
@@ -5155,7 +5159,20 @@ fn blocker(
     // The current delivery blocker outranks controller failure history, as
     // it does in `diagnose`.
     if let Some(blocker) = delivery.and_then(|delivery| delivery.blocker.as_ref()) {
-        return Some(delivery_blocker(blocker));
+        let mut projected = delivery_blocker(blocker);
+        // A base-red candidate's way forward names the Cook (#20291).
+        if blocker.code == crate::agent_task_service::CookDeliveryBlockerCode::GateBaselineRed {
+            let cook_id = record
+                .metadata
+                .get("cook_id")
+                .and_then(Value::as_str)
+                .unwrap_or(&record.run_id);
+            projected.reason = Some(redacted_bounded(
+                &crate::agent_task_service::baseline_red_next_steps(cook_id),
+                MESSAGE_BOUND,
+            ));
+        }
+        return Some(projected);
     }
     // Retain the original failure message even when agent evidence disproves
     // a legacy pre-execution classification.

@@ -28,6 +28,7 @@ pub use reaping::{
     read_task_worktree_reaping_audit_in_root, TASK_WORKTREE_REAPING_AUDIT_NAMESPACE,
     TASK_WORKTREE_REAPING_AUDIT_SCHEMA,
 };
+pub use store_ops::branch_checked_out_elsewhere;
 pub use store_ops::inventory_apply_would_reconcile;
 pub use types::{
     authority_set_fingerprint, task_worktree_workspace_identity, AdoptedWorkspaceInventoryRecord,

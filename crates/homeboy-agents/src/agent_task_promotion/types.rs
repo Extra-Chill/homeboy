@@ -113,6 +113,29 @@ impl AgentTaskPromotionReport {
             .filter(|gate| !gate_finalization_eligible(gate))
     }
 
+    /// Gates that failed on the candidate and failed the same way on the
+    /// immutable base (#19943).
+    pub fn baseline_red_gates(&self) -> impl Iterator<Item = &AgentTaskGateReport> {
+        self.deterministic_gates.iter().filter(|gate| {
+            gate.status == AgentTaskGateStatus::AcceptedInheritedFailure
+                && gate.baseline_comparison.as_ref().is_some_and(|comparison| {
+                    comparison.result
+                        == crate::agent_task_gate::AgentTaskGateDifferentialResult::BaselineRed
+                        && comparison.matches_candidate_failure
+                })
+        })
+    }
+
+    /// Whether the only gates keeping this applied candidate from publishing
+    /// also fail on the immutable base. Re-running the same declared gates can
+    /// only reproduce that verdict (#20291): delivery, status and recovery all
+    /// read this one answer.
+    pub fn blocked_only_by_baseline_red(&self) -> bool {
+        let mut blocking = self.finalization_blocking_gates().peekable();
+        blocking.peek().is_some()
+            && blocking.all(|gate| self.baseline_red_gates().any(|red| std::ptr::eq(red, gate)))
+    }
+
     pub fn gate_outcome(&self) -> AgentTaskPromotionGateOutcome {
         let gate_results = self
             .deterministic_gates

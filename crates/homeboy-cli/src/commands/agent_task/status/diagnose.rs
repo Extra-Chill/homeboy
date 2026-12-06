@@ -541,6 +541,27 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
             ));
             value["blocker"] = step["failure"].clone();
             value["failure"] = step["failure"].clone();
+            let attempt = json!({ "recovery_step": step });
+            if let Some(command) =
+                crate::commands::agent_task_summary::failed_recovery_step_next_command(&attempt)
+            {
+                value["next_action"] = json!({
+                    "command": command,
+                    "description": "the failed recovery step's own next command",
+                });
+                value["next_commands"] = json!([command]);
+                attach_actionable_metadata(
+                    &mut value,
+                    CommandActionableMetadata {
+                        run: Some(diagnose_run_ref(&record, runner_id)),
+                        next_actions: vec![CommandNextAction::new(
+                            "the failed recovery step's own next command",
+                            command,
+                        )],
+                        ..Default::default()
+                    },
+                );
+            }
         } else if let Some(message) = step["blocker"]["message"].as_str() {
             // Queued in daemon admission: the step has not started (#20178).
             value["summary"] = json!(format!(

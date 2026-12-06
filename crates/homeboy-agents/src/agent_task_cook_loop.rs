@@ -244,16 +244,9 @@ pub fn evaluate_cook_loop(options: AgentTaskCookLoopOptions) -> AgentTaskCookLoo
     let retry_budget_remaining = options.max_attempts.saturating_sub(options.attempt);
     let baseline_red = options
         .promotion_report
-        .deterministic_gates
-        .iter()
-        .any(|gate| {
-            gate.status == AgentTaskGateStatus::AcceptedInheritedFailure
-                && gate.baseline_comparison.as_ref().is_some_and(|comparison| {
-                    comparison.result
-                        == crate::agent_task_gate::AgentTaskGateDifferentialResult::BaselineRed
-                        && comparison.matches_candidate_failure
-                })
-        });
+        .baseline_red_gates()
+        .next()
+        .is_some();
     let intentional_no_change = (options.promotion_report.status
         == AgentTaskPromotionStatus::VerifiedNoChanges)
         .then(|| {
