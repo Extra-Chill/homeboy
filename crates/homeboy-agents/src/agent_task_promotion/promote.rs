@@ -3710,7 +3710,7 @@ mod lab_gate_binding_tests {
             materialization: None,
             artifact_ref: None,
         })
-}
+    }
 
     /// #16503: a gate round observes each runner's Homeboy identity once,
     /// across its toolchain admission and every gate command; the next round
@@ -3875,9 +3875,10 @@ mod lab_gate_binding_tests {
             repo: &Path,
             store: &homeboy_core::observation::ObservationStore,
         ) -> Result<AgentTaskPromotionReport> {
-            let gates =
-                serde_json::from_value(self.promotion.provenance["resume_contract"]["gates"].clone())
-                    .unwrap();
+            let gates = serde_json::from_value(
+                self.promotion.provenance["resume_contract"]["gates"].clone(),
+            )
+            .unwrap();
             verify_publication_candidate(
                 &self.promotion,
                 gates,
@@ -4044,10 +4045,7 @@ mod lab_gate_binding_tests {
                 assert!(!report.finalization_eligible(), "{report:#?}");
             }
             // The wait was recorded while it lasted, so status named it.
-            let record = fixture
-                .lifecycle_store
-                .read_record(fixture.run_id)
-                .unwrap();
+            let record = fixture.lifecycle_store.read_record(fixture.run_id).unwrap();
             assert_eq!(
                 record.metadata["promotion_progress"]["admission_wait"]["waiting_for"],
                 "queued_for_runner_capacity"
