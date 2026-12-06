@@ -64,7 +64,7 @@ mod probe_tests {
 
 pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult<Value> {
     if crate::commands::agent_task::cook_batch::is_workflow_instance(&args.run_id) {
-        return crate::commands::agent_task::cook_batch::batch_rollup_from_daemon(
+        return crate::commands::agent_task::cook_batch::batch_rollup_from_store(
             &args.run_id,
             "diagnose",
         );

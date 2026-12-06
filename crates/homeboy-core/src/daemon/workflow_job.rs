@@ -1492,14 +1492,9 @@ fn instance_job(
     store: &JobStore,
     instance: &str,
 ) -> Result<(crate::api_jobs::Job, crate::api_jobs::ControllerJobState)> {
-    let job = store.controller_job_for_key(instance).ok_or_else(|| {
-        Error::validation_invalid_argument(
-            "instance",
-            format!("no workflow instance `{instance}` in this daemon"),
-            Some(instance.to_string()),
-            None,
-        )
-    })?;
+    let job = store
+        .controller_job_for_key(instance)
+        .ok_or_else(|| unknown_instance(instance))?;
     let state = store.controller_job_state(job.id)?;
     if state.job_type != WORKFLOW_JOB_TYPE {
         return Err(invalid(format!("`{instance}` is not a workflow instance")));
@@ -1595,6 +1590,27 @@ fn child_instances(store: &JobStore, instance: &str) -> Vec<String> {
             )
         })
         .collect()
+}
+
+fn unknown_instance(instance: &str) -> Error {
+    Error::validation_invalid_argument(
+        "instance",
+        format!("no workflow instance `{instance}` in this daemon"),
+        Some(instance.to_string()),
+        None,
+    )
+}
+
+/// An instance's last durable projection, read from the job ledger without
+/// the daemon. Reading status never starts, restarts, or waits on a daemon,
+/// so it answers while the daemon is down, mid-restart, or wedged after a
+/// host reboot (#20091). The ledger is loaded without SQLite's writer slot.
+pub fn read_workflow_status(instance: &str) -> Result<Value> {
+    let path = crate::paths::observation_db()?;
+    if !JobStore::exists_at_path(&path) {
+        return Err(unknown_instance(instance));
+    }
+    workflow_status(&JobStore::open_without_reconciliation(path)?, instance)
 }
 
 /// `GET /workflows/<instance>`.
