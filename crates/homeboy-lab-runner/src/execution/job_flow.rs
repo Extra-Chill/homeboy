@@ -349,7 +349,7 @@ where
     let RunnerJobResultFields {
         result,
         stdout,
-        stderr,
+        mut stderr,
         metrics,
         capture,
         exit_code,
@@ -359,6 +359,13 @@ where
         flow.redaction_env,
         flow.secret_env_names,
     );
+    // A worker result that raced the cancellation keeps its own stderr; the
+    // operator still needs the runner's reason for stopping the command.
+    if let Some(reason) = cancellation_reason_line(&job) {
+        if !stderr.contains(&reason) {
+            stderr.push_str(&reason);
+        }
+    }
     let terminal_snapshot = RunnerJobLogSnapshot {
         job: job.clone(),
         events: job_events.clone(),

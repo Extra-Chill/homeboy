@@ -425,7 +425,7 @@ async function registerCodeboxBundle(bundle) {
   }
   const homeboy = process.env.HOMEBOY_BIN || process.env.HOMEBOY_RUNTIME_EXECUTABLE || 'homeboy';
   const result = spawnSync(homeboy, [
-    'rig', 'artifact', 'register', '--kind', WP_CODEBOX_BUNDLE_KIND,
+    'runs', 'artifact', 'register', '--kind', WP_CODEBOX_BUNDLE_KIND,
     '--schema', WP_CODEBOX_BUNDLE_SCHEMA, '--path', bundle,
   ], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
   if (result.status !== 0) {

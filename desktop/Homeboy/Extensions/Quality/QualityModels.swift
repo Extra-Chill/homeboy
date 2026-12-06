@@ -65,13 +65,3 @@ struct QualityStageResult: Decodable, Identifiable {
         return passed ? "Passed" : "Failed"
     }
 }
-
-struct RefactorResult: Decodable {
-    let command: String?
-    let componentId: String?
-    let success: Bool?
-    let changed: [String]?
-    let filesChanged: [String]?
-    let summary: JSONValue?
-    let result: JSONValue?
-}

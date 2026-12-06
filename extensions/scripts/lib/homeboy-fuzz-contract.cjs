@@ -1,12 +1,8 @@
 'use strict';
 
 /**
- * Homeboy core fuzz contract, shared by every extension fuzz runner.
- *
- * `homeboy-fuzz-contract.json` is the serialized `fuzz_core_contract()` from
- * `crates/homeboy-fuzz`; a core test fails when it drifts. Runners import
- * schema IDs and the contract version from here instead of re-declaring
- * `homeboy/fuzz-*` literals, so a core contract bump surfaces in one place.
+ * Schema identifiers for extension-owned fuzz payloads. The workload engine
+ * validates the generic result envelope, not these payload formats.
  */
 const HOMEBOY_FUZZ_CORE_CONTRACT = Object.freeze(require('./homeboy-fuzz-contract.json'));
 

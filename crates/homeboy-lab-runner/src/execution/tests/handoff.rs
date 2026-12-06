@@ -1,6 +1,6 @@
 use super::*;
 use homeboy_core::api_jobs::JobEventKind;
-use homeboy_core::observation::{NewRunRecord, ObservationStore};
+use homeboy_core::observation::ObservationStore;
 use homeboy_runner_contract::RunnerSessionRole;
 use reqwest::blocking::Client;
 use serde_json::{json, Value};
@@ -768,6 +768,64 @@ fn daemon_exec_reuses_one_run_and_closes_it_at_the_daemon_finish_time() {
     });
 }
 
+/// A Cook step's nested hydration exec is owned by the step, not by an
+/// attached client: an interrupt the step process survives must not cancel the
+/// hydration jobs it submits afterwards (Cook 7c7fed90 lost its attempt this way).
+#[test]
+fn nested_hydration_exec_survives_an_earlier_process_interrupt() {
+    crate::test_support::with_isolated_home(|_| {
+        crate::register_runner_daemon_exec_driver();
+        let workspace = tempfile::tempdir().expect("workspace");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+        let daemon_url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let _ = homeboy_core::daemon::serve_listener(listener);
+        });
+        let client = Client::builder().no_proxy().build().unwrap();
+        let hydrate = |run_id: &str| {
+            exec_via_daemon(
+                &ssh_runner(),
+                &daemon_url,
+                None,
+                workspace.path().display().to_string(),
+                None,
+                vec!["true".to_string()],
+                Default::default(),
+                Default::default(),
+                false,
+                None,
+                None,
+                Vec::new(),
+                Vec::new(),
+                None,
+                Some(run_id.to_string()),
+                true,
+                false,
+                true,
+                false,
+                None,
+                None,
+                false,
+            )
+        };
+        hydrate("interrupt-lab-hydration-0").expect("first hydration");
+        let interrupted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        homeboy_core::process::install_shutdown_handler(interrupted.clone(), "test").unwrap();
+        assert_eq!(unsafe { libc::raise(libc::SIGINT) }, 0);
+        while !interrupted.load(std::sync::atomic::Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let (output, exit_code) =
+            hydrate("interrupt-lab-hydration-1").expect("hydration after the interrupt");
+
+        assert_eq!(exit_code, 0);
+        let job =
+            fetch_daemon_job(&client, &daemon_url, output.job_id.as_deref().unwrap()).unwrap();
+        assert_eq!(job.status, JobStatus::Succeeded, "{:?}", job.stale_reason);
+    });
+}
+
 #[test]
 fn zero_wait_direct_daemon_preserves_accepted_running_handoff() {
     crate::test_support::with_isolated_home(|_| {
@@ -1331,7 +1389,7 @@ fn runner_exec_source_claim_diagnostic_distinguishes_missing_and_owned_sources()
 
         store
             .start_run_with_id(
-                NewRunRecord::builder("runner_execution")
+                homeboy_core::observation::NewRunRecordBuilder::new("runner_execution")
                     .metadata(json!({ "runner_job_id": "daemon-job" }))
                     .build(),
                 "owned-source".to_string(),

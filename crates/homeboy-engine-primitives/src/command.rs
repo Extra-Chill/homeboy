@@ -1,5 +1,6 @@
 //! Command execution primitives with consistent error handling.
 
+use crate::bounded_io::{append_tail, read_bounded_observing, CaptureMode};
 #[cfg(all(test, target_os = "linux"))]
 use crate::process_table::parse_linux_proc_stat;
 #[cfg(all(unix, not(target_os = "linux")))]
@@ -209,10 +210,16 @@ impl ExecutionOwner {
             if !root_identity_is_live(self.identity) {
                 return DescendantActivity::default();
             }
-            let processes: Vec<_> = crate::process_table::snapshot(false)
-                .unwrap_or_default()
+            // Read /proc directly: spawning `ps` per sample can outlast a short
+            // no-progress window on a loaded host and hide real tree activity.
+            let processes: Vec<_> = std::fs::read_dir("/proc")
                 .into_iter()
-                .filter_map(|row| Some((row.pid, linux_process_stat(row.pid)?)))
+                .flatten()
+                .flatten()
+                .filter_map(|entry| {
+                    let pid = entry.file_name().to_str()?.parse::<u32>().ok()?;
+                    Some((pid, linux_process_stat(pid)?))
+                })
                 .collect();
             fn record(activity: &mut DescendantActivity, pid: u32, stat: &LinuxProcStat) {
                 if stat.state == 'Z' {
@@ -508,22 +515,33 @@ pub fn process_group_is_running(pgid: u32) -> std::result::Result<bool, String> 
 
 /// Whether a PID still names a process that can execute work.
 ///
-/// Linux retains an exited process as a zombie until its parent reaps it, and
-/// `kill(pid, 0)` still succeeds during that interval. Zombies cannot execute
-/// work, so lifecycle supervision and descendant cleanup treat them as exited.
+/// A permission-denied signal probe still establishes existence. On Linux
+/// and macOS, a process known to be a zombie is not running.
 pub fn process_is_running(pid: u32) -> bool {
-    if pid > i32::MAX as u32 {
+    if pid == 0 || pid > i32::MAX as u32 {
         return false;
     }
 
-    #[cfg(target_os = "linux")]
-    if let Some(state) = linux_process_state(pid) {
-        return state != 'Z';
-    }
-
     #[cfg(unix)]
-    unsafe {
-        libc::kill(pid as libc::pid_t, 0) == 0
+    {
+        if unsafe { libc::kill(pid as libc::pid_t, 0) } != 0
+            && io::Error::last_os_error().raw_os_error() != Some(libc::EPERM)
+        {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        if linux_process_state(pid) == Some('Z') {
+            return false;
+        }
+        #[cfg(target_os = "macos")]
+        if Command::new("/bin/ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .is_ok_and(|output| output.stdout.trim_ascii_start().starts_with(b"Z"))
+        {
+            return false;
+        }
+        true
     }
 
     #[cfg(not(unix))]
@@ -1577,8 +1595,8 @@ pub fn wait_with_bounded_output_until_cancelled_with_stdout_observer(
             capture_tail_with_stdout_observer(stream, byte_limit, stdout_line_observer)
         })
     });
-    let stderr_handle =
-        stderr.map(|stream| thread::spawn(move || capture_tail(stream, byte_limit)));
+    let stderr_handle = stderr
+        .map(|stream| thread::spawn(move || capture_command_tail(stream, byte_limit, |_| {})));
 
     let status = loop {
         if let Some(status) = child.try_wait()? {
@@ -1638,8 +1656,8 @@ pub fn wait_with_bounded_output_until_cancelled_with_stdout_observer_owned(
             capture_tail_with_stdout_observer(stream, byte_limit, stdout_line_observer)
         })
     });
-    let stderr_handle =
-        stderr.map(|stream| thread::spawn(move || capture_tail(stream, byte_limit)));
+    let stderr_handle = stderr
+        .map(|stream| thread::spawn(move || capture_command_tail(stream, byte_limit, |_| {})));
 
     let status = loop {
         if let Some(outcome) = owner.try_wait_outcome()? {
@@ -2350,25 +2368,18 @@ impl LiveOutputTail {
 }
 
 fn capture_tail_with_live_snapshot(
-    mut reader: impl Read,
+    reader: impl Read,
     byte_limit: usize,
     stdout: bool,
     live_output: Arc<Mutex<LiveOutputTail>>,
     passthrough: Option<StreamChunkObserver>,
 ) -> io::Result<BoundedStreamCapture> {
-    let mut capture = TailCapture::new(byte_limit);
     let mut pending = Vec::new();
     let mut discard_until_newline = false;
-    let mut buffer = [0_u8; 8_192];
-    loop {
-        let count = reader.read(&mut buffer)?;
-        if count == 0 {
-            break;
-        }
+    capture_command_tail(reader, byte_limit, |chunk| {
         if let Some(passthrough) = &passthrough {
-            passthrough(&buffer[..count], !stdout);
+            passthrough(chunk, !stdout);
         }
-        capture.push(&buffer[..count]);
         if let Ok(mut live) = live_output.lock() {
             live.last_output_at = Some(std::time::Instant::now());
             let destination = if stdout {
@@ -2376,8 +2387,8 @@ fn capture_tail_with_live_snapshot(
             } else {
                 &mut live.stderr
             };
-            destination.push(&buffer[..count]);
-            for byte in &buffer[..count] {
+            destination.push(chunk);
+            for byte in chunk {
                 if discard_until_newline {
                     if *byte == b'\n' {
                         discard_until_newline = false;
@@ -2395,8 +2406,7 @@ fn capture_tail_with_live_snapshot(
                 }
             }
         }
-    }
-    Ok(capture.finish())
+    })
 }
 
 pub fn isolate_process_tree(command: &mut Command) {
@@ -4243,17 +4253,42 @@ fn join_capture_bounded(
         .map_err(|_| io::Error::other("capture thread panicked"))?
 }
 
-fn capture_tail(mut stream: impl Read, byte_limit: usize) -> io::Result<BoundedStreamCapture> {
-    let mut capture = TailCapture::new(byte_limit);
-    let mut buf = [0_u8; 8192];
-    loop {
-        let n = stream.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        capture.push(&buf[..n]);
+fn capture_command_tail(
+    stream: impl Read,
+    byte_limit: usize,
+    mut observe: impl FnMut(&[u8]),
+) -> io::Result<BoundedStreamCapture> {
+    let mut hasher = Sha256::default();
+    let capture = read_bounded_observing(stream, byte_limit, CaptureMode::Tail, |chunk| {
+        hasher.update(chunk);
+        observe(chunk);
+    })?;
+    Ok(command_stream_capture(
+        capture.bytes,
+        capture.seen_bytes as u64,
+        byte_limit,
+        hasher,
+    ))
+}
+
+fn command_stream_capture(
+    bytes: Vec<u8>,
+    bytes_seen: u64,
+    byte_limit: usize,
+    hasher: Sha256,
+) -> BoundedStreamCapture {
+    let bytes_retained = bytes.len();
+    BoundedStreamCapture {
+        bytes,
+        metadata: CaptureMetadata {
+            bytes_seen,
+            bytes_retained,
+            byte_limit,
+            bytes_truncated: bytes_seen.saturating_sub(bytes_retained as u64),
+            truncated: bytes_seen > bytes_retained as u64,
+            sha256: format!("sha256:{:x}", hasher.finalize()),
+        },
     }
-    Ok(capture.finish())
 }
 
 /// The bounded tail of an output file, with the same capture metadata a piped
@@ -4263,7 +4298,7 @@ pub fn capture_file_tail(
     byte_limit: usize,
 ) -> io::Result<(Vec<u8>, CaptureMetadata)> {
     let capture = match std::fs::File::open(path) {
-        Ok(file) => capture_tail(file, byte_limit)?,
+        Ok(file) => capture_command_tail(file, byte_limit, |_| {})?,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             TailCapture::new(byte_limit).finish()
         }
@@ -4273,21 +4308,13 @@ pub fn capture_file_tail(
 }
 
 fn capture_tail_with_stdout_observer(
-    mut stream: impl Read,
+    stream: impl Read,
     byte_limit: usize,
     observer: Option<StdoutLineObserver>,
 ) -> io::Result<BoundedStreamCapture> {
-    let mut capture = TailCapture::new(byte_limit);
     let mut pending = Vec::new();
     let mut discard_until_newline = false;
-    let mut buf = [0_u8; 8192];
-    loop {
-        let n = stream.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        let chunk = &buf[..n];
-        capture.push(chunk);
+    capture_command_tail(stream, byte_limit, |chunk| {
         if let Some(observer) = observer.as_ref() {
             for byte in chunk {
                 if discard_until_newline {
@@ -4308,8 +4335,7 @@ fn capture_tail_with_stdout_observer(
                 }
             }
         }
-    }
-    Ok(capture.finish())
+    })
 }
 
 struct TailCapture {
@@ -4331,7 +4357,7 @@ impl TailCapture {
             bytes: Vec::new(),
             bytes_seen: 0,
             byte_limit,
-            hasher: crate::content_hash::sha256_hasher(),
+            hasher: crate::content_hash::Sha256::default(),
         }
     }
 
@@ -4340,36 +4366,11 @@ impl TailCapture {
         self.bytes_seen = self
             .bytes_seen
             .saturating_add(chunk.len().try_into().unwrap_or(u64::MAX));
-        if self.byte_limit == 0 {
-            self.bytes.clear();
-            return;
-        }
-        if chunk.len() >= self.byte_limit {
-            self.bytes.clear();
-            self.bytes
-                .extend_from_slice(&chunk[chunk.len() - self.byte_limit..]);
-            return;
-        }
-        self.bytes.extend_from_slice(chunk);
-        let overflow = self.bytes.len().saturating_sub(self.byte_limit);
-        if overflow > 0 {
-            self.bytes.drain(..overflow);
-        }
+        append_tail(&mut self.bytes, chunk, self.byte_limit);
     }
 
     fn finish(self) -> BoundedStreamCapture {
-        let bytes_retained = self.bytes.len();
-        BoundedStreamCapture {
-            bytes: self.bytes,
-            metadata: CaptureMetadata {
-                bytes_seen: self.bytes_seen,
-                bytes_retained,
-                byte_limit: self.byte_limit,
-                bytes_truncated: self.bytes_seen.saturating_sub(bytes_retained as u64),
-                truncated: self.bytes_seen > bytes_retained as u64,
-                sha256: format!("sha256:{:x}", self.hasher.finalize()),
-            },
-        }
+        command_stream_capture(self.bytes, self.bytes_seen, self.byte_limit, self.hasher)
     }
 }
 
@@ -4393,6 +4394,36 @@ impl CapturedOutput {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn process_liveness() {
+        let mut child = Command::new("/usr/bin/true").spawn().expect("spawn child");
+        let pid = child.id();
+        let mut info = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
+        // Wait for exit without consuming the status; no race with the probe.
+        let observed = loop {
+            let result =
+                unsafe { libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED | libc::WNOWAIT) };
+            if result == 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                break result;
+            }
+        };
+        let zombie_running = process_is_running(pid);
+        assert!(child.wait().expect("reap child").success());
+        assert_eq!(observed, 0, "waitid must observe an unreaped child");
+
+        for (case, actual, expected) in [
+            ("self", process_is_running(std::process::id()), true),
+            ("reaped child", process_is_running(pid), false),
+            ("zombie child", zombie_running, false),
+            // An unprivileged caller normally gets EPERM for PID 1.
+            ("init", process_is_running(1), true),
+            ("PID zero", process_is_running(0), false),
+        ] {
+            assert_eq!(actual, expected, "{case}");
+        }
+    }
+
     /// Darwin answers EPERM when a process group holds only zombies. A
     /// supervisor that drains a gate whose shell just exited (unreaped) must
     /// treat that group as gone, not fail the gate with "Operation not

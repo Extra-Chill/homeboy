@@ -35,20 +35,12 @@ const EXEMPT_LIST_COMMANDS: &[(&str, &str)] = &[
         "schema-versioned prompt-store report with prompt_dir",
     ),
     (
-        "bench list",
-        "per-component workload discovery report (scenarios, profiles, rig package)",
-    ),
-    (
-        "contract list",
+        "extension contract list",
         "contract catalog keyed by kind, not a registry of entities",
     ),
     (
         "daemon jobs list",
         "action-tagged daemon job projection; follow-up candidate",
-    ),
-    (
-        "fuzz list",
-        "per-component workload discovery report with diagnostics",
     ),
     (
         "project components list",
@@ -66,7 +58,7 @@ const EXEMPT_LIST_COMMANDS: &[(&str, &str)] = &[
         "review ci list",
         "CI inventory with three row sets (profiles, jobs, discovered_jobs)",
     ),
-    ("rig sources list", "two row sets (sources, invalid)"),
+    ("rig install list", "two row sets (sources, invalid)"),
     (
         "runner broker list",
         "RunnerBrokerOutput shared with pair/revoke",
@@ -82,10 +74,6 @@ const EXEMPT_LIST_COMMANDS: &[(&str, &str)] = &[
     (
         "runs list",
         "report-shaped observation runs, schema-versioned lifecycle discovery with --kind agent-task, or daemon workflow instances with --kind workflow",
-    ),
-    (
-        "ssh list",
-        "own versioned schema (homeboy/ssh-list/v1) with operator summary and truncation",
     ),
     (
         "workload list",

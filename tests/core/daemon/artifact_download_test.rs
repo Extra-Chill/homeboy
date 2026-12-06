@@ -1,6 +1,5 @@
 use super::*;
 use crate::observation::ArtifactRecord;
-use crate::observation::NewRunRecord;
 use crate::test_support::HomeGuard;
 
 #[test]
@@ -9,7 +8,7 @@ fn route_serves_run_scoped_artifact_store_tokens() {
     let store = ObservationStore::open_initialized().expect("store");
     let run = store
         .start_run(
-            NewRunRecord::builder("bench")
+            crate::observation::NewRunRecordBuilder::new("bench")
                 .command("homeboy bench")
                 .homeboy_version("test-version")
                 .build(),
@@ -47,7 +46,7 @@ fn canonical_run_scoped_route_does_not_resolve_friendly_aliases() {
     let home_path = std::path::PathBuf::from(std::env::var("HOME").expect("home"));
     let store = ObservationStore::open_initialized().expect("store");
     let run = store
-        .start_run(NewRunRecord::builder("bench").build())
+        .start_run(crate::observation::NewRunRecordBuilder::new("bench").build())
         .expect("run");
     let path = home_path.join("source.png");
     fs::write(&path, b"source bytes").expect("source artifact");
@@ -81,7 +80,7 @@ fn route_serves_percent_encoded_run_scoped_artifact_ids() {
     let store = ObservationStore::open_initialized().expect("store");
     let run = store
         .start_run(
-            NewRunRecord::builder("bench")
+            crate::observation::NewRunRecordBuilder::new("bench")
                 .command("homeboy bench")
                 .homeboy_version("test-version")
                 .build(),

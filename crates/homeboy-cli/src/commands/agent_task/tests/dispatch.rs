@@ -149,7 +149,7 @@ fn explicit_unregistered_repo_is_proven_by_the_workspace_remote() {
         ]))
         .expect("resolve explicit repository identity from its remote");
 
-        assert_eq!(resolved.dispatch.repo.as_deref(), Some("fixture"));
+        assert_eq!(resolved.dispatch.repo.primary(), Some("fixture"));
         assert_eq!(resolved.component, None);
         let identity = resolved.repository_identity.expect("repository identity");
         assert_eq!(
@@ -242,7 +242,7 @@ fn existing_pr_cook_resolution_uses_canonical_refs_for_preview_and_update() {
         let gh = bin.join("gh");
         homeboy_test_support::write_executable(
             &gh,
-            "#!/bin/sh\nprintf '{\"baseRefName\":\"release\",\"headRefName\":\"feature\"}'\n",
+            "#!/bin/sh\ncase \"$1 $2\" in 'pr view') printf '%s' '{\"number\":1895,\"state\":\"OPEN\",\"baseRefName\":\"release\",\"headRefName\":\"feature\"}' ;; *) printf '%s' '{\"base\":{\"ref\":\"release\",\"repo\":{\"default_branch\":\"release\"}},\"head\":{\"ref\":\"feature\"}}' ;; esac\n",
             0o755,
         )
         .expect("fake gh");
@@ -581,7 +581,7 @@ fn cook_infers_repo_from_an_explicit_linked_worktree_cwd_and_persists_its_proven
             "--no-finalize".to_string(),
         ]))
         .expect("infer repository from linked worktree cwd");
-        assert_eq!(args.dispatch.repo.as_deref(), Some("inferred"));
+        assert_eq!(args.dispatch.repo.primary(), Some("inferred"));
         assert_eq!(
             args.repository_identity.as_ref().expect("identity")["remote_identity"],
             "git://github.com/example/inferred"
@@ -614,7 +614,7 @@ fn cook_infers_repo_from_an_explicit_linked_worktree_cwd_and_persists_its_proven
         ]))
         .expect("infer repository from linked worktree destination");
         assert_eq!(
-            inferred_from_worktree.dispatch.repo.as_deref(),
+            inferred_from_worktree.dispatch.repo.primary(),
             Some("inferred")
         );
         assert_eq!(
@@ -752,7 +752,7 @@ fn repo_only_cook_preview_preserves_an_unregistered_repository_path_for_native_c
         .expect("preview unregistered repository path");
 
         assert_eq!(
-            args.dispatch.repo.as_deref(),
+            args.dispatch.repo.primary(),
             Some(repository_name.to_ascii_lowercase().as_str())
         );
         assert_eq!(
@@ -852,7 +852,7 @@ fn cook_preserves_repository_and_component_identity_for_every_destination_form()
         .expect("normalize worktree repository alias");
 
         for args in [&issue, &cwd, &worktree] {
-            assert_eq!(args.dispatch.repo.as_deref(), Some("blocks-engine"));
+            assert_eq!(args.dispatch.repo.primary(), Some("blocks-engine"));
             assert_eq!(args.component.as_deref(), Some("php-transformer"));
             let identity = args
                 .repository_identity
@@ -991,7 +991,7 @@ fn cook_resolves_monorepo_components_with_missing_or_stale_standalone_remotes() 
                     let _repository = super::super::run::resolve_cook_repository(&mut args)
                         .expect("admit monorepo component")
                         .expect("local repository");
-                    assert_eq!(args.dispatch.repo.as_deref(), Some("wp-native"));
+                    assert_eq!(args.dispatch.repo.primary(), Some("wp-native"));
                     assert_eq!(args.component.as_deref(), Some(id));
                     let identity = args.repository_identity.unwrap();
                     assert_eq!(identity["component_cwd"], relative);
@@ -1056,7 +1056,7 @@ fn cook_keeps_root_repository_for_an_explicit_subdirectory_component() {
         ]))
         .expect("resolve explicit subdirectory component");
 
-        assert_eq!(args.dispatch.repo.as_deref(), Some("blocks-engine"));
+        assert_eq!(args.dispatch.repo.primary(), Some("blocks-engine"));
         assert_eq!(args.component.as_deref(), Some("php-transformer"));
         let identity = args.repository_identity.expect("repository identity");
         assert_eq!(identity["repository_name"], "blocks-engine");
@@ -1115,7 +1115,7 @@ fn cook_replay_preserves_exact_component_when_repository_has_multiple_components
                 "--no-finalize".to_string(),
             ]))
             .expect("resolve exact component");
-            assert_eq!(resolved.dispatch.repo.as_deref(), Some("shared-repository"));
+            assert_eq!(resolved.dispatch.repo.primary(), Some("shared-repository"));
             assert_eq!(resolved.component.as_deref(), Some(component));
 
             let replay = super::super::run::cook_replay_argv(&resolved);
@@ -1400,7 +1400,7 @@ fn cook_exact_component_slug_disambiguates_shared_monorepo_remote() {
         ]))
         .expect("exact component slug must disambiguate its shared monorepo remote");
 
-        assert_eq!(args.dispatch.repo.as_deref(), Some("wp-build"));
+        assert_eq!(args.dispatch.repo.primary(), Some("wp-build"));
         assert_eq!(
             args.repository_identity.expect("repository identity")["component_id"],
             "wp-build"
@@ -1940,7 +1940,7 @@ fn cook_infers_an_ssh_scheme_remote_and_redacts_credentials_from_provenance() {
             "--no-finalize".to_string(),
         ]))
         .expect("infer ssh remote");
-        assert_eq!(args.dispatch.repo.as_deref(), Some("secure"));
+        assert_eq!(args.dispatch.repo.primary(), Some("secure"));
         assert_eq!(
             args.repository_identity.expect("identity")["remote_identity"],
             "git://github.com/example/secure"
@@ -2428,8 +2428,10 @@ fn cook_rejects_an_inactive_managed_destination_before_provider_execution() {
         )
         .expect_err("inactive managed destination must fail before execution");
 
-        assert_eq!(error.details["field"], "to_worktree");
-        assert!(error.message.contains("is no longer active"));
+        // A retired record is no claim on the handle (#20271); the removed
+        // checkout the operator supplied as --cwd is what refuses the Cook.
+        assert_eq!(error.details["field"], "cwd");
+        assert!(error.message.contains("cannot use --cwd checkout"));
         assert_eq!(executor.0.load(std::sync::atomic::Ordering::SeqCst), 0);
     });
 }
@@ -3118,7 +3120,7 @@ fn issue_resolution_routes() {
                 })
                 .collect();
             homeboy_test_support::write_executable(&bin.join("gh"), &format!(
-                "#!/bin/sh\ncase \"$*\" in api*) printf '%s' '{}' ;; 'pr view'*) printf '%s' '{{\"baseRefName\":\"main\",\"headRefName\":\"custom/pr-head\"}}' ;; *) printf '[]' ;; esac\n",
+                "#!/bin/sh\ncase \"$1 $2\" in 'api graphql') printf '%s' '{}' ;; 'pr view') printf '%s' '{{\"number\":2,\"state\":\"OPEN\",\"baseRefName\":\"main\",\"headRefName\":\"custom/pr-head\"}}' ;; 'api repos/example/fixture/pulls/'*) printf '%s' '{{\"base\":{{\"ref\":\"main\",\"repo\":{{\"default_branch\":\"main\"}}}},\"head\":{{\"ref\":\"custom/pr-head\"}}}}' ;; *) printf '[]' ;; esac\n",
                 json!(events)
             ), 0o755).unwrap();
             let mut input = cook_args_from_cli(

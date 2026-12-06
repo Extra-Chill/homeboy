@@ -24,6 +24,12 @@ impl RunnerArgs {
 
 #[derive(Subcommand)]
 pub(super) enum RunnerCommand {
+    /// Check sealed Lab source-package admissibility without staging resources
+    SourcePackage {
+        /// Source directory to inspect
+        #[arg(long, value_name = "ROOT")]
+        path: std::path::PathBuf,
+    },
     /// Register a local or SSH execution runner
     Add {
         /// JSON input spec for add/update (supports single or bulk)

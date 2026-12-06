@@ -44,21 +44,8 @@ pub(crate) fn preflight_verify_gate_options(cwd: &Path, gates: &VerifyGateOption
         cwd,
         gates.verify.iter().chain(&gates.private_verify),
     )?;
-    let inferred: Vec<_> = gates
-        .verify
-        .iter()
-        .chain(&gates.private_verify)
-        .flat_map(|gate| {
-            gate_runtime::executables(gate).into_iter().map(|command| {
-                AgentTaskGateToolchainRequirement {
-                    command,
-                    resolve_only: true,
-                    probe_arguments: vec![gate.clone()],
-                }
-            })
-        })
-        .collect();
-    if inferred.is_empty()
+    let inferred_any = preflight_gate_executables(cwd, gates)?;
+    if !inferred_any
         && gates.required_toolchains().is_empty()
         && gates.gate_target_probes().is_empty()
         && gates.gate_package_artifacts.is_empty()
@@ -69,32 +56,7 @@ pub(crate) fn preflight_verify_gate_options(cwd: &Path, gates: &VerifyGateOption
     {
         return Ok(());
     }
-    let mut placements = std::collections::BTreeSet::new();
-    if gates.gate_environment.lab_runner.is_some() {
-        placements.insert(gates.gate_environment.lab_runner.clone());
-    } else {
-        for command in gates.verify.iter().chain(&gates.private_verify) {
-            placements.insert(placement::declared_runner(command)?);
-        }
-        if gates.test_execution_plan.is_some() || placements.is_empty() {
-            placements.insert(None);
-        }
-    }
-    for runner in placements {
-        let mut environment = gates.gate_environment.clone();
-        environment.lab_runner = runner;
-        environment.hydrate_rust_cache &= gates.hydrate_dependencies;
-        environment.hydrate_dependencies &= gates.hydrate_dependencies;
-        if !inferred.is_empty() {
-            preflight_gate_toolchains(
-                cwd,
-                &environment,
-                &inferred,
-                &[],
-                None,
-                gates.gate_timeout(),
-            )?;
-        }
+    for environment in gate_preflight_environments(gates)? {
         preflight_gate_toolchains(
             cwd,
             &environment,
@@ -120,6 +82,79 @@ pub(crate) fn preflight_verify_gate_options(cwd: &Path, gates: &VerifyGateOption
         policy.preflight(cwd, gates)?;
     }
     Ok(())
+}
+
+/// Resolve every executable the declared gates invoke on the gate PATH of
+/// each gate placement, without running any of them. Cook submission and
+/// preview both run this one check (#20236). Returns whether any gate invokes
+/// an inferred executable.
+pub(crate) fn preflight_gate_executables(cwd: &Path, gates: &VerifyGateOptions) -> Result<bool> {
+    let inferred: Vec<_> = gates
+        .verify
+        .iter()
+        .chain(&gates.private_verify)
+        .flat_map(|gate| {
+            gate_runtime::executables(gate).into_iter().map(|command| {
+                AgentTaskGateToolchainRequirement {
+                    command,
+                    resolve_only: true,
+                    probe_arguments: vec![gate.clone()],
+                }
+            })
+        })
+        .collect();
+    if inferred.is_empty() {
+        return Ok(false);
+    }
+    for environment in gate_preflight_environments(gates)? {
+        preflight_gate_toolchains(
+            cwd,
+            &environment,
+            &inferred,
+            &[],
+            None,
+            gates.gate_timeout(),
+        )?;
+    }
+    Ok(true)
+}
+
+/// The gate environment of each placement the declared gates run in.
+fn gate_preflight_environments(
+    gates: &VerifyGateOptions,
+) -> Result<Vec<AgentTaskGateEnvironmentPolicy>> {
+    Ok(gate_preflight_placements(gates)?
+        .into_iter()
+        .map(|runner| {
+            let mut environment = gates.gate_environment.clone();
+            environment.lab_runner = runner;
+            environment.hydrate_rust_cache &= gates.hydrate_dependencies;
+            environment.hydrate_dependencies &= gates.hydrate_dependencies;
+            environment
+        })
+        .collect())
+}
+
+pub(super) fn gate_preflight_placements(
+    gates: &VerifyGateOptions,
+) -> Result<std::collections::BTreeSet<Option<String>>> {
+    let mut placements = std::collections::BTreeSet::new();
+    if gates.gate_environment.lab_runner.is_some() {
+        placements.insert(gates.gate_environment.lab_runner.clone());
+    } else {
+        for command in gates
+            .verify
+            .iter()
+            .chain(&gates.private_verify)
+            .chain(&gates.repro)
+        {
+            placements.insert(placement::declared_runner(command)?);
+        }
+        if gates.test_execution_plan.is_some() || placements.is_empty() {
+            placements.insert(None);
+        }
+    }
+    Ok(placements)
 }
 
 /// A declared gate whose target does not resolve in the gate environment is a

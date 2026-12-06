@@ -122,7 +122,7 @@ pub(crate) fn require_targets(component: &Component) -> Result<&[VersionTarget]>
 pub(crate) fn read_target(local_path: &str, target: &VersionTarget) -> Result<TargetRead> {
     let pattern = resolve_target_pattern(target)?;
     let full_path = resolve_version_file_path(local_path, &target.file);
-    let content = local_files::local().read(Path::new(&full_path))?;
+    let content = local_files::LocalFs::new().read(Path::new(&full_path))?;
 
     let versions = parse_versions(&content, &pattern).ok_or_else(|| {
         Error::validation_invalid_argument(

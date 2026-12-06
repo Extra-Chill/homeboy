@@ -821,7 +821,7 @@ pub(super) fn preflight_lab_runner_availability_from_status_with_transport(
         selection.runner_id.clone(),
         status.connected,
         status.admission_blocking_stale_daemon().is_some(),
-        status.active_jobs.len(),
+        status.capacity_held_job_count(),
         &status.active_job_state,
         capacity,
     );
@@ -1174,9 +1174,18 @@ pub(super) fn lab_runner_availability_error(
     // instead of `invalid_input` (#19733).
     let transient =
         homeboy_core::substrate_wait::reasons_are_transient(reasons.iter().map(String::as_str));
+    let capacity = transient && reasons.iter().any(|reason| reason == "capacity_reached");
+    let (code, headline) = if capacity {
+        (ErrorCode::RunnerCapacityBusy, message.clone())
+    } else {
+        (
+            ErrorCode::ValidationInvalidArgument,
+            format!("Invalid argument 'runner': {message}"),
+        )
+    };
     let mut error = Error::new(
-        ErrorCode::ValidationInvalidArgument,
-        format!("Invalid argument 'runner': {message}"),
+        code,
+        headline,
         serde_json::json!({
             "field": "runner",
             "problem": message,
@@ -1577,12 +1586,17 @@ fn daemon_repair_steps(runner_id: &str, status: &RunnerStatusReport) -> Vec<Daem
         let steps: Vec<_> = warning
             .safe_recovery_actions()
             .into_iter()
-            .map(|action| daemon_repair::action_step(daemon_repair::STALE_DAEMON_RECOVERY, action))
+            .map(|action| {
+                homeboy_core::daemon::DaemonRepairStep::executable(
+                    daemon_repair::STALE_DAEMON_RECOVERY,
+                    action,
+                )
+            })
             .collect();
         if !steps.is_empty() {
             return steps;
         }
-        return vec![daemon_repair::action_step(
+        return vec![homeboy_core::daemon::DaemonRepairStep::executable(
             daemon_repair::RUNNER_DIAGNOSE,
             daemon_repair::diagnose_action(runner_id),
         )];
@@ -1620,25 +1634,24 @@ fn daemon_repair_action(runner_id: &str, status: &RunnerStatusReport) -> Option<
     )
 }
 
-/// Build the fail-closed error for a release-gate routing-policy violation.
-///
-/// `message` is the already-formatted diagnostic. The remediation always
-/// points the operator at the config/env override (the explicit operator-only
-/// escape hatch) rather than a convenience CLI flag, so the bypass cannot
-/// become a habit.
+/// Build the fail-closed error for a release gate whose default runner cannot
+/// take it. Release gates never fall back to local execution silently. When
+/// the host placement policy denies local execution the refusal is the host
+/// policy's, which offers no flag; otherwise `--placement local` is the
+/// operator's explicit local route.
 pub(super) fn release_gate_local_hot_denied_error(message: String, field: &str) -> Error {
-    let config_path = homeboy_core::defaults::config_path()
-        .unwrap_or_else(|_| "the global Homeboy config".to_string());
-    let env_var = homeboy_core::defaults::RELEASE_GATE_LOCAL_HOT_ENV;
+    if let Some(denial) = homeboy_core::placement_policy::local_denial() {
+        return homeboy_core::placement_policy::local_denied_by_host_error(
+            &denial, &message, None, None,
+        );
+    }
     Error::validation_invalid_argument(
         field,
         message,
         Some("fail_closed".to_string()),
         Some(vec![
-            "Run the gate with --placement auto or --placement lab so the configured Lab runner routing applies.".to_string(),
-            format!("Reconnect or upgrade a stale runner with `homeboy runner doctor <runner-id>` before retrying the gate."),
-            format!("To intentionally run a release gate locally, set `/release_gate/local_hot` to `allowed` in {config_path} (the override is recorded in offload metadata)."),
-            format!("For a single invocation, export {env_var}=allowed instead of editing config."),
+            "Reconnect or upgrade a stale runner with `homeboy runner doctor <runner-id> --repair` before retrying the gate.".to_string(),
+            "To run the gate locally on purpose, pass `--placement local` (recorded in the run's placement metadata).".to_string(),
         ]),
     )
 }
@@ -1779,6 +1792,7 @@ mod daemon_repair_step_tests {
             capacity.details["runner_availability"]["reasons"],
             serde_json::json!(["capacity_reached"])
         );
+        assert_eq!(capacity.code, ErrorCode::RunnerCapacityBusy);
         assert_eq!(capacity.retryable, Some(true));
         assert!(homeboy_core::substrate_wait::is_transient_error(&capacity));
 
@@ -1798,10 +1812,12 @@ mod daemon_repair_step_tests {
         // values to it instead of re-parsing `&&`-joined shell text.
         let report = status_report(
             "homeboy-lab",
-            Some(freshness_with_plan(vec![daemon_repair::action_step(
-                daemon_repair::RUNNER_CONNECT,
-                daemon_repair::connect_action("homeboy-lab"),
-            )])),
+            Some(freshness_with_plan(vec![
+                homeboy_core::daemon::DaemonRepairStep::executable(
+                    daemon_repair::RUNNER_CONNECT,
+                    daemon_repair::connect_action("homeboy-lab"),
+                ),
+            ])),
             None,
         );
 
@@ -1878,10 +1894,11 @@ mod daemon_repair_step_tests {
 
     #[test]
     fn unavailable_ownership_plan_offers_a_non_circular_terminal_diagnostic() {
-        let mut freshness = freshness_with_plan(vec![daemon_repair::action_step(
-            daemon_repair::RUNNER_CONNECT,
-            daemon_repair::connect_action("homeboy-lab"),
-        )]);
+        let mut freshness =
+            freshness_with_plan(vec![homeboy_core::daemon::DaemonRepairStep::executable(
+                daemon_repair::RUNNER_CONNECT,
+                daemon_repair::connect_action("homeboy-lab"),
+            )]);
         freshness.stale_reason_code =
             Some(homeboy_core::daemon::DaemonStaleReasonCode::LeaseMissing);
         freshness.recovery_evidence =

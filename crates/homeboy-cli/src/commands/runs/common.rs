@@ -3,6 +3,10 @@
 //! Hosts duration parsing (used by `--since` flags) and JSONPath field
 //! selection (used by `show`/`evidence` `--field`).
 
+use super::types::RunsDirectoryArtifactPublicationGuidance;
+use homeboy::core::api_jobs;
+use homeboy::core::artifact_address::ArtifactAddress;
+use homeboy::core::observation::evidence_report::directory_publication_guidance;
 use std::time::Duration;
 
 use homeboy::core::observation::{ArtifactRecord, ObservationStore, RunRecord};
@@ -144,16 +148,6 @@ pub(crate) fn select_fields(
     Ok(selected)
 }
 
-#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
-pub struct SkippedArtifactRow {
-    pub run_id: String,
-    pub artifact_id: String,
-    pub artifact_kind: String,
-    pub artifact_type: String,
-    pub path: String,
-    pub reason: String,
-}
-
 /// Shared test fixture: a run whose owner PID is unreachable, so it reads as
 /// dead/abandoned. Used by both `tests` and `bundle_import_tests`.
 #[cfg(test)]
@@ -165,7 +159,7 @@ pub(super) fn dead_owned_run(id: &str) -> RunRecord {
         started_at: "2026-05-02T16:46:46Z".to_string(),
         finished_at: None,
         status: "running".to_string(),
-        command: Some("homeboy bench".to_string()),
+        command: Some("homeboy workload run --kind bench".to_string()),
         cwd: Some("/tmp/homeboy-fixture".to_string()),
         homeboy_version: Some("test-version".to_string()),
         git_sha: Some("abc123".to_string()),
@@ -217,4 +211,43 @@ mod tests {
         assert!(select_fields(&root, &["   ".to_string()]).is_err());
         assert!(select_fields(&root, &["$[".to_string()]).is_err());
     }
+}
+
+pub(super) fn active_runner_job_run_summary_if_durable(
+    job: api_jobs::ActiveRunnerJobSummary,
+) -> Option<RunSummary> {
+    let summary = api_jobs::active_runner_job_run_summary_if_durable(job)?;
+    Some(RunSummary {
+        id: summary.id,
+        kind: summary.kind,
+        status: summary.status,
+        started_at: summary.started_at,
+        finished_at: None,
+        component_id: None,
+        rig_id: None,
+        git_sha: None,
+        command: Some(summary.command),
+        cwd: summary.cwd,
+        status_note: Some(summary.status_note),
+        artifact_index: None,
+        sub_runs: Vec::new(),
+    })
+}
+
+pub(super) fn directory_publication_guidance_for_artifacts(
+    artifacts: &[ArtifactRecord],
+) -> Vec<RunsDirectoryArtifactPublicationGuidance> {
+    artifacts
+        .iter()
+        .filter_map(|artifact| {
+            let address = ArtifactAddress::from_record(artifact);
+            directory_publication_guidance(artifact, &address).map(|guidance| {
+                RunsDirectoryArtifactPublicationGuidance {
+                    artifact_id: artifact.id.clone(),
+                    kind: artifact.kind.clone(),
+                    guidance,
+                }
+            })
+        })
+        .collect()
 }

@@ -90,6 +90,15 @@ const GET_RUN_QUERY: &str = r#"
     WHERE id = ?1
 "#;
 
+/// One run by its resource alias (when present) or primary key.
+const GET_RUN_BY_ALIAS_QUERY: &str = r#"
+    SELECT id, kind, component_id, started_at, finished_at, status, command, cwd,
+           homeboy_version, git_sha, rig_id, metadata_json
+    FROM runs
+    WHERE id = COALESCE((SELECT resource_id FROM control_plane_resource_aliases
+                         WHERE resource_type = ?2 AND alias = ?1), ?1)
+"#;
+
 /// Running runs, newest first, through the status index.
 const ACTIVE_RUNS_QUERY: &str = r#"
     SELECT id, kind, component_id, started_at, finished_at, status, command, cwd,
@@ -392,6 +401,7 @@ impl ObservationStore {
             readonly: false,
             roots,
         };
+        store.migrate_cook_schedulers()?;
         if maintain_artifacts {
             static RECONCILED_PATHS: std::sync::OnceLock<
                 std::sync::Mutex<std::collections::HashSet<PathBuf>>,
@@ -466,6 +476,27 @@ impl ObservationStore {
             crate::paths::observation_db_in_root(roots.data()),
             Some(roots.clone()),
         )
+    }
+
+    /// Open an existing lifecycle store, applying pending payload repair before
+    /// returning a read-only handle. Empty and already repaired stores do not
+    /// take a writer lock or run startup artifact maintenance.
+    pub fn open_lifecycle_reader_in_roots(roots: &PathRoots) -> Result<Self> {
+        let store = Self::open_readonly_in_roots(roots)?;
+        if super::cook_scheduler_migration::needs_repair(&store.connection).map_err(|error| {
+            schema::read_store_error(&store.path, "check lifecycle payload version", error)
+        })? && schema::is_current_schema(&store.connection)?
+        {
+            let connection = schema::open_bounded_writer_connection(&store.path)?;
+            Self {
+                connection,
+                path: store.path.clone(),
+                readonly: false,
+                roots: store.roots.clone(),
+            }
+            .migrate_cook_schedulers()?;
+        }
+        Ok(store)
     }
 
     /// Open the store read-only at an explicit database path.
@@ -644,7 +675,7 @@ impl ObservationStore {
             .clone()
             .with_missing_from(RunContext::subprocess_compatibility_from_env());
         let metadata_json =
-            self.serialize_run_metadata(&with_run_context_metadata(run.metadata_json, &context))?;
+            self.serialize_with_payloads(&with_run_context_metadata(run.metadata_json, &context))?;
         let started_at = chrono::Utc::now().to_rfc3339();
         let now = chrono::Utc::now().timestamp_millis();
         let rows = execute_with_retry(&self.connection, "claim expiring singleton run", || {
@@ -701,7 +732,7 @@ impl ObservationStore {
         metadata_json: serde_json::Value,
     ) -> Result<bool> {
         let _payload_guard = self.metadata_payload_lock(false)?;
-        let metadata_json = self.serialize_run_metadata(&metadata_json)?;
+        let metadata_json = self.serialize_with_payloads(&metadata_json)?;
         let finished_at = chrono::Utc::now().to_rfc3339();
         let rows = execute_with_retry(&self.connection, "finish leased running run", || {
             self.connection.execute(
@@ -729,9 +760,9 @@ impl ObservationStore {
         execution_record: serde_json::Value,
     ) -> Result<bool> {
         let _payload_guard = self.metadata_payload_lock(false)?;
-        let failure = self.serialize_run_metadata(&failure)?;
-        let terminal_projection = self.serialize_run_metadata(&terminal_projection)?;
-        let execution_record = self.serialize_run_metadata(&execution_record)?;
+        let failure = self.serialize_with_payloads(&failure)?;
+        let terminal_projection = self.serialize_with_payloads(&terminal_projection)?;
+        let execution_record = self.serialize_with_payloads(&execution_record)?;
         let finished_at = chrono::Utc::now().to_rfc3339();
         let rows = execute_with_retry(&self.connection, "finish pre-handoff runner exec", || {
             self.connection.execute(
@@ -824,7 +855,7 @@ impl ObservationStore {
         metadata_json: serde_json::Value,
     ) -> Result<bool> {
         let _payload_guard = self.metadata_payload_lock(false)?;
-        let metadata_json = self.serialize_run_metadata(&metadata_json)?;
+        let metadata_json = self.serialize_with_payloads(&metadata_json)?;
         let finished_at = chrono::Utc::now().to_rfc3339();
         let rows = execute_with_retry(
             &self.connection,
@@ -881,7 +912,7 @@ impl ObservationStore {
         metadata_json: serde_json::Value,
     ) -> Result<bool> {
         let _payload_guard = self.metadata_payload_lock(false)?;
-        let metadata_json = self.serialize_run_metadata(&metadata_json)?;
+        let metadata_json = self.serialize_with_payloads(&metadata_json)?;
         let rows = execute_with_retry(
             &self.connection,
             "defer claimed runner recovery source",
@@ -928,6 +959,15 @@ impl ObservationStore {
         if let Some(route) = crate::notification_route::current() {
             route.insert_into_metadata(&mut run.metadata_json);
         }
+        // Every observed run records the placement decision it ran under, so a
+        // local run on a host whose policy denies local placement is auditable.
+        if let Some(metadata) = run.metadata_json.as_object_mut() {
+            if !metadata.contains_key("placement") {
+                if let Some(placement) = crate::placement_policy::observed_placement() {
+                    metadata.insert("placement".to_string(), placement);
+                }
+            }
+        }
         validate_required("kind", &run.kind)?;
         let id = requested_id.unwrap_or_else(|| Uuid::new_v4().to_string());
         validate_required("id", &id)?;
@@ -936,7 +976,7 @@ impl ObservationStore {
         }
         let started_at = chrono::Utc::now().to_rfc3339();
         let metadata_json =
-            self.serialize_run_metadata(&with_run_context_metadata(run.metadata_json, &context))?;
+            self.serialize_with_payloads(&with_run_context_metadata(run.metadata_json, &context))?;
 
         let on_conflict = if restart {
             r#"
@@ -1053,7 +1093,7 @@ impl ObservationStore {
                         }
                     }
                 }
-                let serialized = self.serialize_run_metadata(&metadata_json)?;
+                let serialized = self.serialize_with_payloads(&metadata_json)?;
                 execute_with_retry(&self.connection, "finish run record with metadata", || {
                     self.connection.execute(
                         r#"
@@ -1105,7 +1145,7 @@ impl ObservationStore {
         let _payload_guard = self.metadata_payload_lock(false)?;
         validate_required("run_id", run_id)?;
         validate_required("expected_kind", expected_kind)?;
-        let metadata_json = self.serialize_run_metadata(&metadata_json)?;
+        let metadata_json = self.serialize_with_payloads(&metadata_json)?;
         let rows = execute_with_retry(&self.connection, "resume run record", || {
             self.connection.execute(
                 "UPDATE runs SET finished_at = NULL, status = 'running', metadata_json = ?1 \
@@ -1152,7 +1192,7 @@ impl ObservationStore {
                         }
                     }
                 }
-                let serialized = self.serialize_run_metadata(&metadata_json)?;
+                let serialized = self.serialize_with_payloads(&metadata_json)?;
                 execute_with_retry(
                     &self.connection,
                     "finish running run record with metadata",
@@ -1218,8 +1258,8 @@ impl ObservationStore {
             }
         }
         let finished_at = chrono::Utc::now().to_rfc3339();
-        let serialized = self.serialize_run_metadata(&metadata_json)?;
-        let expected = self.serialize_run_metadata(expected_metadata_json)?;
+        let serialized = self.serialize_with_payloads(&metadata_json)?;
+        let expected = self.serialize_with_payloads(expected_metadata_json)?;
         let rows = execute_with_retry(
             &self.connection,
             "finish running run record with metadata CAS",
@@ -1254,7 +1294,7 @@ impl ObservationStore {
     ) -> Result<RunRecord> {
         let _payload_guard = self.metadata_payload_lock(false)?;
         validate_required("run_id", run_id)?;
-        let serialized = self.serialize_run_metadata(&metadata_json)?;
+        let serialized = self.serialize_with_payloads(&metadata_json)?;
         let rows = execute_with_retry(&self.connection, "update run metadata", || {
             self.connection.execute(
                 r#"
@@ -1291,7 +1331,7 @@ impl ObservationStore {
     ) -> Result<Option<RunRecord>> {
         let _payload_guard = self.metadata_payload_lock(false)?;
         validate_required("run_id", run_id)?;
-        let serialized = self.serialize_run_metadata(&metadata_json)?;
+        let serialized = self.serialize_with_payloads(&metadata_json)?;
         let rows = execute_with_retry(&self.connection, "update running run metadata", || {
             self.connection.execute(
                 r#"
@@ -1326,7 +1366,7 @@ impl ObservationStore {
                 None,
             ));
         }
-        let serialized = self.serialize_run_metadata(&patch)?;
+        let serialized = self.serialize_with_payloads(&patch)?;
         let transaction =
             begin_control_plane_write(&self.connection, "patch running run metadata")?;
         let merged: Option<String> = transaction
@@ -1344,7 +1384,7 @@ impl ObservationStore {
             let merged = serde_json::from_str(&merged).map_err(|error| {
                 Error::internal_json(error.to_string(), Some("parse merged run metadata".into()))
             })?;
-            self.serialize_run_metadata(&merged)?
+            self.serialize_with_payloads(&merged)?
         } else {
             merged
         };
@@ -1374,11 +1414,11 @@ impl ObservationStore {
     ) -> Result<Option<RunRecord>> {
         let _payload_guard = self.metadata_payload_lock(false)?;
         validate_required("run_id", run_id)?;
-        let owner = self.serialize_run_metadata(&serde_json::json!({
+        let owner = self.serialize_with_payloads(&serde_json::json!({
             "pid": worker_pid,
             "recorded_at": chrono::Utc::now().to_rfc3339(),
         }))?;
-        let handoff = self.serialize_run_metadata(&serde_json::json!({
+        let handoff = self.serialize_with_payloads(&serde_json::json!({
             "state": "transferring",
             "launcher_pid": std::process::id(),
             "worker_pid": worker_pid,
@@ -1460,7 +1500,7 @@ impl ObservationStore {
             object.insert("error".to_string(), serde_json::json!(reason));
         }
         let finished_at = chrono::Utc::now().to_rfc3339();
-        let metadata = self.serialize_run_metadata(&metadata)?;
+        let metadata = self.serialize_with_payloads(&metadata)?;
         let rows = execute_with_retry(&self.connection, "fail running run handoff", || {
             self.connection.execute(
                 "UPDATE runs SET finished_at = ?1, status = ?2, metadata_json = ?3 WHERE id = ?4 AND status = ?5 AND json_extract(metadata_json, '$.homeboy_ownership_handoff.state') = 'transferring' AND json_extract(metadata_json, '$.homeboy_ownership_handoff.worker_pid') = ?6",
@@ -1537,7 +1577,7 @@ impl ObservationStore {
             object.insert("error".to_string(), serde_json::json!(reason));
         }
         let finished_at = chrono::Utc::now().to_rfc3339();
-        let metadata = self.serialize_run_metadata(&metadata)?;
+        let metadata = self.serialize_with_payloads(&metadata)?;
         let now_unix_ms = chrono::Utc::now().timestamp_millis();
         let rows = execute_with_retry(&self.connection, "expire running run handoff", || {
             self.connection.execute(
@@ -1557,6 +1597,19 @@ impl ObservationStore {
             .query_row(GET_RUN_QUERY, [run_id], row_to_run_record)
             .optional()
             .map_err(|error| self.read_error("read run record", error))
+    }
+
+    /// Follow a durable resource alias and read its run in one query.
+    pub fn get_run_by_alias(&self, id: &str, resource_type: &str) -> Result<Option<RunRecord>> {
+        validate_required("run_id", id)?;
+        self.connection
+            .query_row(
+                GET_RUN_BY_ALIAS_QUERY,
+                [id, resource_type],
+                row_to_run_record,
+            )
+            .optional()
+            .map_err(|error| self.read_error("read run by resource alias", error))
     }
 
     /// Ids of the runs whose id starts with `prefix`, at most `limit`: the
@@ -1991,7 +2044,9 @@ impl ObservationStore {
                 break;
             }
             let run = row.map_err(sqlite_error("collect runner-exec recovery candidates"))?;
-            if crate::observation::run_owner_pid(&run).is_some_and(crate::process::pid_is_running) {
+            if crate::observation::run_owner_pid(&run)
+                .is_some_and(homeboy_engine_primitives::command::process_is_running)
+            {
                 continue;
             }
             candidates.push(run);
@@ -2306,7 +2361,7 @@ impl ObservationStore {
     pub fn import_run(&self, run: &RunRecord) -> Result<()> {
         let _payload_guard = self.metadata_payload_lock(false)?;
         validate_required("run.id", &run.id)?;
-        let metadata_json = self.serialize_run_metadata(&run.metadata_json)?;
+        let metadata_json = self.serialize_with_payloads(&run.metadata_json)?;
         let inserted = execute_with_retry(&self.connection, "import run record", || {
             self.connection.execute(
                 r#"
@@ -2367,7 +2422,7 @@ impl ObservationStore {
                 "synthetic run publication token does not match its metadata",
             ));
         }
-        let metadata_json = self.serialize_run_metadata(&run.metadata_json)?;
+        let metadata_json = self.serialize_with_payloads(&run.metadata_json)?;
         execute_with_retry(&self.connection, "import synthetic run record", || {
             self.connection.execute(
                 r#"
@@ -2537,7 +2592,7 @@ impl ObservationStore {
                 }
             }
         }
-        let metadata_json = self.serialize_run_metadata(&run.metadata_json)?;
+        let metadata_json = self.serialize_with_payloads(&run.metadata_json)?;
         let bound_run = if events.is_empty() {
             None
         } else {
@@ -3079,7 +3134,7 @@ mod tests {
             let store = ObservationStore::open_initialized().expect("store");
             let run = store
                 .start_run(
-                    NewRunRecord::builder("runner_refresh_homeboy")
+                    crate::observation::NewRunRecordBuilder::new("runner_refresh_homeboy")
                         .metadata(serde_json::json!({
                             "progress": { "phase": "refresh" },
                             "evidence": { "job_id": "runner-job" }
@@ -3121,7 +3176,9 @@ mod tests {
         with_isolated_home(|_| {
             let store = ObservationStore::open_initialized().expect("store");
             let run = store
-                .start_run(NewRunRecord::builder("runner_refresh_homeboy").build())
+                .start_run(
+                    crate::observation::NewRunRecordBuilder::new("runner_refresh_homeboy").build(),
+                )
                 .expect("admit run");
             let terminal = store
                 .finish_running_run(
@@ -3169,9 +3226,9 @@ mod tests {
             let store = ObservationStore::open_initialized().expect("store");
             let first = store
                 .restart_run_with_id(
-                    NewRunRecord::builder("fuzz")
+                    crate::observation::NewRunRecordBuilder::new("fuzz")
                         .component_id("component-a")
-                        .command("homeboy fuzz run component-a --run-id stable")
+                        .command("homeboy workload run --kind fuzz component-a --run-id stable")
                         .metadata(serde_json::json!({ "attempt": 1 }))
                         .build(),
                     "stable".to_string(),
@@ -3198,9 +3255,11 @@ mod tests {
 
             let second = store
                 .restart_run_with_id(
-                    NewRunRecord::builder("fuzz")
+                    crate::observation::NewRunRecordBuilder::new("fuzz")
                         .component_id("component-a")
-                        .command("homeboy fuzz run component-a --run-id stable --seed 2")
+                        .command(
+                            "homeboy workload run --kind fuzz component-a --run-id stable --seed 2",
+                        )
                         .metadata(serde_json::json!({ "attempt": 2 }))
                         .build(),
                     "stable".to_string(),
@@ -3223,12 +3282,15 @@ mod tests {
 
             store
                 .start_run_with_id(
-                    NewRunRecord::builder("bench").build(),
+                    crate::observation::NewRunRecordBuilder::new("bench").build(),
                     "foreign".to_string(),
                 )
                 .expect("foreign run");
             let error = store
-                .restart_run_with_id(NewRunRecord::builder("fuzz").build(), "foreign".to_string())
+                .restart_run_with_id(
+                    crate::observation::NewRunRecordBuilder::new("fuzz").build(),
+                    "foreign".to_string(),
+                )
                 .expect_err("a run id of another kind is never taken over");
             assert_eq!(error.details["field"], "run_id");
             assert_eq!(
@@ -3244,7 +3306,7 @@ mod tests {
             let store = ObservationStore::open_initialized().expect("store");
             store
                 .start_run_with_id(
-                    NewRunRecord::builder("review")
+                    crate::observation::NewRunRecordBuilder::new("review")
                         .metadata(serde_json::json!({}))
                         .build(),
                     "handoff-review".to_string(),
@@ -3274,7 +3336,7 @@ mod tests {
 
             store
                 .start_run_with_id(
-                    NewRunRecord::builder("review")
+                    crate::observation::NewRunRecordBuilder::new("review")
                         .metadata(serde_json::json!({}))
                         .build(),
                     "expired-handoff-review".to_string(),
@@ -3309,7 +3371,7 @@ mod tests {
             let store = ObservationStore::open_initialized().expect("store");
             let run = store
                 .start_run_with_id(
-                    NewRunRecord::builder("review")
+                    crate::observation::NewRunRecordBuilder::new("review")
                         .metadata(serde_json::json!({}))
                         .build(),
                     "renewed-handoff-review".to_string(),
@@ -3397,7 +3459,7 @@ mod tests {
             let store = ObservationStore::open_initialized().expect("store");
             let run = store
                 .start_run_with_id(
-                    NewRunRecord::builder("review")
+                    crate::observation::NewRunRecordBuilder::new("review")
                         .metadata(serde_json::json!({ "homeboy_run_owner": { "pid": u32::MAX } }))
                         .build(),
                     "handoff-fenced-reconcile".to_string(),
@@ -3565,7 +3627,7 @@ mod tests {
             let store = ObservationStore::open_initialized().expect("store");
             let run = store
                 .start_run_with_id_in_mission(
-                    NewRunRecord::builder("release")
+                    crate::observation::NewRunRecordBuilder::new("release")
                         .component_id("homeboy")
                         .build(),
                     "release-run-13697".to_string(),
@@ -3574,7 +3636,7 @@ mod tests {
                 .expect("start mission run");
             store
                 .start_run_with_id(
-                    NewRunRecord::builder("unrelated").build(),
+                    crate::observation::NewRunRecordBuilder::new("unrelated").build(),
                     "unrelated-observation".to_string(),
                 )
                 .expect("start unrelated observation");
@@ -3605,7 +3667,7 @@ mod tests {
             // An agent-task run with no mission is still a control-plane run.
             store
                 .start_run_with_id(
-                    NewRunRecord::builder("agent-task").build(),
+                    crate::observation::NewRunRecordBuilder::new("agent-task").build(),
                     "unbound-agent-task".to_string(),
                 )
                 .expect("start unbound agent-task run");
@@ -3633,7 +3695,7 @@ mod tests {
             let run_id = "lifecycle-runner-source";
             store
                 .start_run_with_id(
-                    NewRunRecord::builder("agent-task")
+                    crate::observation::NewRunRecordBuilder::new("agent-task")
                         .metadata(serde_json::json!({
                             "agent_task_run": {
                                 "metadata": { "runner_job_id": "daemon-job" }
@@ -3670,7 +3732,7 @@ mod tests {
             let run_id = "generic-runner-exec-source";
             store
                 .start_run_with_id(
-                    NewRunRecord::builder("runner_execution")
+                    crate::observation::NewRunRecordBuilder::new("runner_execution")
                         .metadata(serde_json::json!({
                             "kind": "runner_exec",
                             "runner_exec_artifact_declarations": {
@@ -3714,7 +3776,7 @@ mod tests {
             let run_id = "foreign-generic-runner-exec-source";
             store
                 .start_run_with_id(
-                    NewRunRecord::builder("runner_execution")
+                    crate::observation::NewRunRecordBuilder::new("runner_execution")
                         .metadata(serde_json::json!({
                             "kind": "runner_exec",
                             "runner_job_id": "other-daemon-job"
@@ -3987,14 +4049,14 @@ mod tests {
             for index in 0..100 {
                 store
                     .start_run_with_id(
-                        NewRunRecord::builder("recovery-child").build(),
+                        crate::observation::NewRunRecordBuilder::new("recovery-child").build(),
                         format!("other-running-child-{index}"),
                     )
                     .expect("other running child");
             }
             let claimed = store
                 .claim_expiring_singleton_run(
-                    NewRunRecord::builder("recovery-child").build(),
+                    crate::observation::NewRunRecordBuilder::new("recovery-child").build(),
                     "target-child".to_string(),
                     "target-token",
                     chrono::Utc::now().timestamp_millis() + 60_000,

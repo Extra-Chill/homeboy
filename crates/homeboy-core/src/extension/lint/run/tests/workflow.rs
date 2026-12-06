@@ -24,10 +24,7 @@ fn test_run_self_check_lint_workflow() {
         lint: vec!["sh lint.sh".to_string()],
         test: Vec::new(),
         build: Vec::new(),
-        bench: Vec::new(),
         bench_compare: Vec::new(),
-        fuzz: Vec::new(),
-        trace: Vec::new(),
         deps: Vec::new(),
     });
 
@@ -41,27 +38,29 @@ fn test_run_self_check_lint_workflow() {
 
 #[test]
 fn test_run_main_lint_workflow() {
-    let dir = tempfile::tempdir().expect("temp dir");
-    std::process::Command::new("git")
-        .args(["init"])
-        .current_dir(dir.path())
-        .output()
-        .expect("git init should run");
-    let run_dir = RunDir::create().expect("run dir");
-    let mut args = lint_args();
-    args.changed_only = true;
+    homeboy_core::test_support::with_isolated_home(|_| {
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::process::Command::new("git")
+            .args(["init"])
+            .current_dir(dir.path())
+            .output()
+            .expect("git init should run");
+        let run_dir = RunDir::create().expect("run dir");
+        let mut args = lint_args();
+        args.changed_only = true;
 
-    let result = run_main_lint_workflow(
-        &component(&dir.path().to_string_lossy()),
-        dir.path(),
-        args,
-        &run_dir,
-    )
-    .expect("unchanged git repo should skip lint runner");
+        let result = run_main_lint_workflow(
+            &component(&dir.path().to_string_lossy()),
+            dir.path(),
+            args,
+            &run_dir,
+        )
+        .expect("unchanged git repo should skip lint runner");
 
-    assert_eq!(result.status, "passed");
-    assert_eq!(result.exit_code, 0);
-    assert!(result.findings.is_none());
+        assert_eq!(result.status, "passed");
+        assert_eq!(result.exit_code, 0);
+        assert!(result.findings.is_none());
+    });
 }
 
 fn routed_lint_component(home: &Path, source: &Path, script: &str) -> Component {
@@ -153,6 +152,47 @@ fn extension_and_self_check_lint_run_together_and_report_failure() {
         .unwrap();
         assert_eq!(known.exit_code, 0);
         assert!(known.baseline_comparison.is_some());
+    });
+}
+
+/// Changed files under a nested component belong to it: the outer
+/// component's runners never receive them, even when they are its only
+/// changes.
+#[test]
+fn changed_files_in_nested_components_stay_out_of_scope() {
+    homeboy_core::test_support::with_isolated_home(|home| {
+        let source = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(source.path().join("nested/src")).unwrap();
+        std::fs::write(source.path().join("nested/homeboy.json"), "{}").unwrap();
+        let marker = source.path().join("linted");
+        let component = routed_lint_component(
+            home.path(),
+            source.path(),
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$HOMEBOY_LINT_GLOB\" >> '{}'\nprintf '[]' > \"$HOMEBOY_LINT_FINDINGS_FILE\"\n",
+                marker.display()
+            ),
+        );
+        for (changed, expected) in [
+            (vec!["nested/src/Foo.php"], None),
+            (vec!["nested/src/Foo.php", "owned.php"], Some("owned.php")),
+        ] {
+            let _ = std::fs::remove_file(&marker);
+            let mut args = routed_lint_args();
+            args.precomputed_changed_files =
+                Some(changed.iter().map(|file| file.to_string()).collect());
+            let result =
+                run_main_lint_workflow(&component, source.path(), args, &RunDir::create().unwrap())
+                    .unwrap();
+            assert_eq!(result.exit_code, 0, "{changed:?}");
+            let linted = std::fs::read_to_string(&marker).unwrap_or_default();
+            assert!(!linted.contains("nested"), "{changed:?}: {linted}");
+            assert_eq!(
+                linted.contains("owned.php"),
+                expected.is_some(),
+                "{changed:?}: {linted}"
+            );
+        }
     });
 }
 

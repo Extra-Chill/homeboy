@@ -436,13 +436,9 @@ CREATE TABLE workflow_cadences (
 
 static SCHEMA_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
-pub(crate) fn database_path() -> Result<PathBuf> {
-    paths::observation_db()
-}
-
 /// Read local observation-store status without creating the database.
-pub(crate) fn status() -> Result<ObservationDbStatus> {
-    let path = database_path()?;
+pub fn status() -> Result<ObservationDbStatus> {
+    let path = paths::observation_db()?;
     if !path.exists() {
         return Ok(ObservationDbStatus {
             path: path.to_string_lossy().to_string(),
@@ -486,6 +482,7 @@ pub(crate) fn ensure_schema(connection: &Connection, path: &Path) -> Result<()> 
                 rusqlite::params![SCHEMA_VERSION, chrono::Utc::now().to_rfc3339()],
             )
             .map_err(sqlite_error("record observation store baseline schema"))?;
+            super::cook_scheduler_migration::mark_repaired(&tx)?;
         }
         StoreState::Unsupported(found) => return Err(unsupported_store_error(path, found)),
     }
@@ -501,6 +498,10 @@ enum StoreState {
     Current,
     /// Has tables but is unversioned (`None`) or recorded at an older version.
     Unsupported(Option<i64>),
+}
+
+pub(super) fn is_current_schema(connection: &Connection) -> Result<bool> {
+    Ok(current_schema_version(connection)? == SCHEMA_VERSION)
 }
 
 fn store_state(connection: &Connection) -> Result<StoreState> {
@@ -829,7 +830,11 @@ pub(crate) fn open_maintenance_connection(path: &Path) -> Result<Connection> {
     Ok(connection)
 }
 
-fn read_store_error(path: &Path, operation: &str, error: rusqlite::Error) -> crate::Error {
+pub(super) fn read_store_error(
+    path: &Path,
+    operation: &str,
+    error: rusqlite::Error,
+) -> crate::Error {
     if super::is_transient_lock_error(&error) {
         return crate::Error::observation_store_busy(
             path.to_string_lossy(),

@@ -125,20 +125,61 @@ shared with other jobs, not attributed to this job alone.
 ## Weighted gate admission
 
 Without a reserved gate lane, a Lab gate reserves CPU weight on its runner, not
-just one child slot. The controller declares the gate's demand in
-`HOMEBOY_LAB_GATE_CPU_WEIGHT` (logical CPUs; set it in the controller's
-environment to override). Undeclared gates reserve a conservative 8 CPUs, the
-cost of a multi-core test suite, clamped to the runner's CPU count. Direct jobs
-that declare no weight hold only their child slot.
+just one child slot. The controller declares the gate's weight in
+`HOMEBOY_LAB_GATE_CPU_WEIGHT` on each submission, with its source in
+`HOMEBOY_LAB_GATE_WEIGHT_SOURCE` and, for light gates, `HOMEBOY_LAB_GATE_LIGHT=1`.
+The weight comes from one model that local admission also uses:
+
+- **Declared**: `--verify-weight CPUS=COMMAND` on the Cook names the CPUs one
+  gate reserves. It overrides any measurement.
+- **Measured**: each gate run records its CPU time (user + system) over its wall
+  time. The record key is the gate's invocation identity and its component, the
+  same identity the gate baseline uses, without the base. A gate's weight is
+  the p90 of its last 20 runs, rounded up and clamped to `[1, cpus]`.
+- **Default**: a gate never measured reserves `HOMEBOY_LAB_GATE_CPU_WEIGHT` from
+  the controller's environment, or a conservative 8 CPUs (a multi-core test
+  suite) when that is unset.
+
+The runner clamps every weight to its CPU count. Direct jobs that declare no
+weight hold only their child slot.
 
 The daemon holds a new gate while gates already running would reserve more than
 the runner's CPUs with it (`pending_admission_reason: gate_cpu_weight`), or while
 the measured one-minute load exceeds the CPU count (`gate_load`). An idle gate
 lane always admits one gate. Held gates start in arrival order; a gate behind an
 earlier waiting gate reports `gate_queue`. The check runs again inside the child
-reservation transaction, so admitted weight never exceeds the CPU count. The
-daemon `/capacity` response reports `gate_reserve.cpu_weight` with `cpus`,
-`load_average_1m`, and the `reserved` weight.
+reservation transaction, so admitted weight never exceeds the CPU count.
+
+A light gate is one with a measured weight of 1 and a p90 wall time under 60
+seconds, such as a JSON check or a lint of a few files. Light gates ride their
+own lane. They skip the heavy queue, the weight pool, and load holds, and they
+are bounded only by `HOMEBOY_GATE_LIGHT_SLOTS` concurrent light gates (default
+2). A light gate held by that cap reports `gate_light_lane`. Light gates never
+hold heavy gates.
+
+The daemon `/capacity` response reports `gate_reserve.cpu_weight` with `cpus`,
+`load_average_1m`, the `reserved` heavy weight, `light_lane` (`active`, `slots`),
+and each gate's `cpu_weight`, `weight_source`, and `light`. A held job's
+admission report carries the same fields under `gate_weight`. A Cook waiting on
+admission records `cpu_weight` and `weight_source` in its gate's
+`admission_wait`.
+
+## Readiness lane
+
+Preflight-only gate jobs (Cook toolchain and gate-environment readiness probes)
+never run the gate command. The controller submits them with
+`HOMEBOY_RUNNER_ADMISSION_CLASS=readiness` and no CPU weight. The daemon admits
+them outside full gate admission: they ignore gate slots, the runner
+concurrency limit, gate CPU weight, and bulk CPU/IO pressure, and they do not
+count against any of these. They keep the memory pressure check. At most two
+readiness jobs hold a child at once; others wait with
+`pending_admission_reason: readiness_slot`.
+
+Within one Cook, a passing Lab preflight for the same runner, toolchain
+requirements, package artifacts, and gate environment (including the
+environment features it requires) is reused for 30 minutes across admission
+retries and attempts. No new Lab job is submitted. Each reuse is recorded on
+the Cook's run as an `agent_task_gate_preflight_reuse` artifact (Refs #20123).
 
 ## Reserved gate lane
 
@@ -162,6 +203,23 @@ The daemon `/capacity` response includes `gate_reserve.reserved_cpus`,
 `slots`, `active` (entries with `slot`, `cpus`, and `job_id`), and `queued_slots`
 (accepted gates not yet holding a child reservation).
 
+## Controller execution steps
+
+A Cook's execution step (`agent-task execution-step`) is admitted by the
+controller daemon against its own host's pressure, not a Lab runner's. Its
+`pending_resource_admission` event names that host: `host: controller`,
+`host_role: controller`, `observed_load_per_cpu`, `load_per_cpu_threshold`, and
+a message such as `waiting on controller host capacity: load 1.1944/CPU >
+1.00/CPU`. Direct runner jobs name their runner (`host_role: runner`) and keep
+the message `waiting on Lab capacity`. `agent-task status`, `diagnose` and
+`recover` report a queued step's wait as the Cook's current blocker.
+
+A recovery step for a Lab-placed Cook is orchestration: its heavy work runs on
+the runner. Up to two such steps run at once while the controller is over its
+load budget; only the memory guard still applies. Further orchestration steps,
+and recovery steps whose gates run on the controller, keep ordinary pressure
+admission.
+
 A client that waits on a queued job heartbeats it with `POST /jobs/:id/observe`
 about once a minute, or opts in at submission with the envelope metadata flag
 `queued_owner_heartbeat: true`. If an opted-in job is still queued after
@@ -169,10 +227,8 @@ about once a minute, or opts in at submission with the envelope metadata flag
 The daemon cancels the job with reason `queued_owner_abandoned`, which frees its
 queue position and `queued_slots` entry. `/capacity` reports each opted-in
 job's silence in `queued_owner_heartbeat_age_ms`. Detached handoffs and older
-clients never opt in, and their queued jobs keep the no-deadline policy
-(Refs #18601).
+clients never opt in, and their queued jobs keep the no-deadline policy.
 
 Detached child handles retain wait ownership on early supervisor returns;
 reapers wait only their own child PID and do not steal other command statuses.
 This does not stop attempt servers or change provider error classification.
-Those remain follow-ups to #17603 (Refs #17455).

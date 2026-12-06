@@ -1567,7 +1567,7 @@ fn runner_exec_explicit_run_id_overrides_conflicting_run_id_env() {
         )
         .expect("provider manifest");
         let provider = extension.path().join("env.sh");
-        homeboy_test_support::write_executable(&provider, "#!/bin/sh\nprintf '%s\\n' '{\"HOMEBOY_ACTIVE_RUN_ID\":\"provider-active\",\"HOMEBOY_RUN_ID\":\"provider-homeboy\",\"HOMEBOY_BENCH_RUN_ID\":\"provider-bench\",\"WORKFLOW_BENCH_RUN_ID\":\"provider-workflow\"}'\n", 0o755)
+        homeboy_test_support::write_executable(&provider, "#!/bin/sh\nprintf '%s\\n' '{\"HOMEBOY_ACTIVE_RUN_ID\":\"provider-active\",\"HOMEBOY_RUN_ID\":\"provider-homeboy\",\"WORKFLOW_BENCH_RUN_ID\":\"provider-workflow\"}'\n", 0o755)
         .expect("provider script");
 
         homeboy_core::extension::lifecycle::install(
@@ -1587,7 +1587,7 @@ fn runner_exec_explicit_run_id_overrides_conflicting_run_id_env() {
                 command: vec![
                     "sh".to_string(),
                     "-c".to_string(),
-                    "printf '%s|%s|%s|%s' \"$HOMEBOY_ACTIVE_RUN_ID\" \"$HOMEBOY_RUN_ID\" \"$HOMEBOY_BENCH_RUN_ID\" \"${WORKFLOW_BENCH_RUN_ID-unset}\"".to_string(),
+                    "printf '%s|%s|%s' \"$HOMEBOY_ACTIVE_RUN_ID\" \"$HOMEBOY_RUN_ID\" \"${WORKFLOW_BENCH_RUN_ID-unset}\"".to_string(),
                 ],
                 env: HashMap::from([
                     (
@@ -1595,10 +1595,6 @@ fn runner_exec_explicit_run_id_overrides_conflicting_run_id_env() {
                         "ambient-active".to_string(),
                     ),
                     ("HOMEBOY_RUN_ID".to_string(), "ambient-homeboy".to_string()),
-                    (
-                        "HOMEBOY_BENCH_RUN_ID".to_string(),
-                        "ambient-bench".to_string(),
-                    ),
                     (
                         "WORKFLOW_BENCH_RUN_ID".to_string(),
                         "ambient-workflow".to_string(),
@@ -1630,10 +1626,7 @@ fn runner_exec_explicit_run_id_overrides_conflicting_run_id_env() {
         .expect("exec local runner");
 
         assert_eq!(exit_code, 0);
-        assert_eq!(
-            output.stdout,
-            "explicit-run|explicit-run|explicit-run|unset"
-        );
+        assert_eq!(output.stdout, "explicit-run|explicit-run|unset");
         let hints = output
             .diagnostics
             .expect("run-id diagnostics")
@@ -1642,7 +1635,6 @@ fn runner_exec_explicit_run_id_overrides_conflicting_run_id_env() {
         assert!(hints.contains("runner exec --run-id took precedence"));
         assert!(hints.contains("HOMEBOY_ACTIVE_RUN_ID"));
         assert!(hints.contains("HOMEBOY_RUN_ID"));
-        assert!(hints.contains("HOMEBOY_BENCH_RUN_ID"));
         assert!(hints.contains("WORKFLOW_BENCH_RUN_ID"));
     });
 }

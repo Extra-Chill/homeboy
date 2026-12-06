@@ -76,8 +76,7 @@ pub use admission::{
 };
 pub use capacity_readiness::{
     capacity_readiness_from_outcome, capacity_readiness_from_probe_result,
-    capacity_readiness_unknown, AgentTaskProviderCapacityReadiness,
-    PROVIDER_READINESS_CAPACITY_CLASSIFICATION,
+    AgentTaskProviderCapacityReadiness, PROVIDER_READINESS_CAPACITY_CLASSIFICATION,
 };
 pub use catalog::*;
 pub use command_runner::{

@@ -43,7 +43,7 @@ pub const STEP_OUTPUT_ENV: &str = "HOMEBOY_STEP_OUTPUT";
 pub const WORKFLOW_INSTANCE_ENV: &str = "HOMEBOY_WORKFLOW_INSTANCE";
 const OUTPUT_FILE: &str = "output.json";
 /// Outputs larger than this are not carried into the instance state.
-const MAX_OUTPUT_BYTES: u64 = 256 * 1024;
+pub const MAX_OUTPUT_BYTES: u64 = 256 * 1024;
 const POLL: Duration = Duration::from_millis(500);
 
 #[path = "workflow_stall_watchdog.rs"]
@@ -1145,11 +1145,11 @@ fn project_timing(request: &WorkflowJobRequest, state: &InstanceState) -> Result
 impl crate::observation::ObservationStore {
     /// Replay completed attempts only after their checkpoint has committed.
     pub fn record_workflow_timing(&self, workflow: &str, state: &InstanceState) -> Result<()> {
-        use crate::observation::{NewRunRecord, RunStatus};
+        use crate::observation::RunStatus;
         let store = self;
         if store.get_run(&state.instance)?.is_none() {
             store.start_run_with_id(
-                NewRunRecord::builder("workflow").build(),
+                crate::observation::NewRunRecordBuilder::new("workflow").build(),
                 state.instance.clone(),
             )?;
         }
@@ -1282,7 +1282,11 @@ pub fn step_request(
                 homeboy_env(),
             )
         }
-        SubmissionKind::Cook { args, cook_id } => {
+        SubmissionKind::Cook {
+            args,
+            cook_id,
+            prompt_content,
+        } => {
             let mut argv = vec![
                 "--wait".to_string(),
                 "--output".to_string(),
@@ -1291,6 +1295,22 @@ pub fn step_request(
                 "cook".to_string(),
             ];
             argv.extend(args.iter().cloned());
+            if let Some(content) = prompt_content {
+                let path = Path::new(&output).with_file_name("cook-prompt.txt");
+                let write = || -> std::io::Result<()> {
+                    use std::io::Write;
+                    let mut file = tempfile::NamedTempFile::new_in(
+                        path.parent().expect("step output directory"),
+                    )?;
+                    file.write_all(content.as_bytes())?;
+                    file.persist(&path)?;
+                    Ok(())
+                };
+                write().map_err(|error| {
+                    Error::internal_io(error.to_string(), Some(path.display().to_string()))
+                })?;
+                argv.push(format!("--prompt=@{}", path.display()));
+            }
             argv.push("--cook-id".to_string());
             argv.push(cook_id.clone());
             argv.push("--workflow-instance".to_string());

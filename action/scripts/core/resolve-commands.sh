@@ -24,11 +24,29 @@
 #   RELEASE_COMMANDS      — comma-separated release command list
 #   OPERATIONS_COMMANDS   — comma-separated operations command list
 #   has-test              — true when an exact test or review test command is present
+#   extension-setup       — true when the extension runtime setup must run
+#
+# Extension runtime setup (`homeboy extension setup`) prepares what quality
+# and release workloads execute: toolchains, linters, test helpers. Operations
+# commands never use it, so an operations-only invocation skips it unless the
+# caller sets EXTENSION_SETUP_INPUT=always.
 
 set -euo pipefail
 
+# shellcheck source=action/scripts/core/command-categories.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/command-categories.sh"
+
 COMMANDS_INPUT="${COMMANDS_INPUT:-}"
 SCOPE_CONTEXT="${SCOPE_CONTEXT:-manual}"
+EXTENSION_SETUP_INPUT="${EXTENSION_SETUP_INPUT:-auto}"
+
+case "${EXTENSION_SETUP_INPUT}" in
+  auto|always) ;;
+  *)
+    echo "::error::extension-setup must be 'auto' or 'always' (got '${EXTENSION_SETUP_INPUT}')."
+    exit 1
+    ;;
+esac
 
 if [ "${HOMEBOY_PREPARE_ONLY:-false}" = "true" ]; then
   ALL_COMMANDS=""
@@ -70,16 +88,16 @@ IFS=',' read -ra _ALL_ARRAY <<< "${ALL_COMMANDS}"
 for _cmd in "${_ALL_ARRAY[@]}"; do
   _cmd="$(echo "${_cmd}" | xargs)"
   [ -z "${_cmd}" ] && continue
-  _base=$(echo "${_cmd}" | awk '{print $1}')
-  case "${_base}" in
+  case "$(command_category "${_cmd}")" in
     release)
       RELEASE_COMMANDS+=("${_cmd}")
       ;;
-    deploy|git)
+    operations)
       OPS_COMMANDS+=("${_cmd}")
       ;;
     *)
       QUALITY_COMMANDS+=("${_cmd}")
+      _base="$(printf '%s' "${_cmd}" | awk '{print $1}')"
       _subcommand="$(printf '%s' "${_cmd}" | awk '{print $2}')"
       if [ "${_base}" = "test" ] || { [ "${_base}" = "review" ] && [ "${_subcommand}" = "test" ]; }; then
         HAS_TEST=true
@@ -104,6 +122,15 @@ if [ ${#RELEASE_COMMANDS[@]} -gt 0 ]; then
   RELEASE_COMMANDS_OUTPUT="$(IFS=','; printf '%s' "${RELEASE_COMMANDS[*]}")"
 fi
 
+EXTENSION_SETUP=false
+if [ "${EXTENSION_SETUP_INPUT}" = "always" ]; then
+  EXTENSION_SETUP=true
+elif commands_are_operations_only "${ALL_COMMANDS}"; then
+  echo "Operations-only invocation: skipping extension runtime setup (set extension-setup: always to force it)."
+elif [ -n "${RESOLVED_COMMANDS}" ] || [ -n "${RELEASE_COMMANDS_OUTPUT}" ]; then
+  EXTENSION_SETUP=true
+fi
+
 if [ -n "${RESOLVED_COMMANDS}" ]; then
   echo "Quality commands: ${RESOLVED_COMMANDS}"
 fi
@@ -117,6 +144,7 @@ fi
 echo "RESOLVED_COMMANDS=${RESOLVED_COMMANDS}" >> "${GITHUB_ENV}"
 echo "resolved-commands=${RESOLVED_COMMANDS}" >> "${GITHUB_OUTPUT}"
 echo "has-test=${HAS_TEST}" >> "${GITHUB_OUTPUT}"
+echo "extension-setup=${EXTENSION_SETUP}" >> "${GITHUB_OUTPUT}"
 
 echo "RELEASE_COMMANDS=${RELEASE_COMMANDS_OUTPUT}" >> "${GITHUB_ENV}"
 echo "release-commands=${RELEASE_COMMANDS_OUTPUT}" >> "${GITHUB_OUTPUT}"

@@ -27,13 +27,6 @@ fn extension_capability_owns_labels_and_scripts() {
             }
         },
         "build": { "extension_script": "build.sh" },
-        "bench": { "extension_script": "bench.sh" },
-        "fuzz": {
-            "extension_script": "fuzz.sh",
-            "env": ["HOMEBOY_SETTINGS_JSON", "SAMPLE_RUNTIME_BIN"],
-            "workloads": [{ "id": "parser", "label": "Parser fuzz" }]
-        },
-        "trace": { "extension_script": "trace.sh" },
         "deps": { "extension_script": "deps.sh" }
     }))
     .unwrap();
@@ -67,9 +60,6 @@ fn extension_capability_owns_labels_and_scripts() {
         (ExtensionCapability::Lint, "lint", "lint.sh", true),
         (ExtensionCapability::Test, "test", "test.sh", true),
         (ExtensionCapability::Build, "build", "build.sh", false),
-        (ExtensionCapability::Bench, "bench", "bench.sh", true),
-        (ExtensionCapability::Fuzz, "fuzz", "fuzz.sh", false),
-        (ExtensionCapability::Trace, "trace", "trace.sh", true),
         (ExtensionCapability::Deps, "deps", "deps.sh", true),
     ] {
         assert_eq!(capability.label(), label);
@@ -77,31 +67,6 @@ fn extension_capability_owns_labels_and_scripts() {
         assert_eq!(capability.script_path(&manifest), Some(script));
         assert_eq!(capability.requires_script(), requires_script);
     }
-
-    assert_eq!(manifest.fuzz_workloads()[0].id, "parser");
-    assert_eq!(
-        manifest.fuzz.as_ref().map(|fuzz| fuzz.env.clone()),
-        Some(vec![
-            "HOMEBOY_SETTINGS_JSON".to_string(),
-            "SAMPLE_RUNTIME_BIN".to_string()
-        ])
-    );
-}
-
-#[test]
-fn fuzz_manifest_support_does_not_require_execution_script() {
-    let manifest: ExtensionManifest = serde_json::from_value(serde_json::json!({
-        "name": "Example",
-        "version": "0.0.0",
-        "fuzz": {
-            "workloads": [{ "id": "parser", "label": "Parser fuzz" }]
-        }
-    }))
-    .unwrap();
-
-    assert!(ExtensionCapability::Fuzz.has_manifest_support(&manifest));
-    assert_eq!(ExtensionCapability::Fuzz.script_path(&manifest), None);
-    assert_eq!(manifest.fuzz_workloads()[0].id, "parser");
 }
 
 #[test]
@@ -109,8 +74,8 @@ fn extension_manifest_parses_trace_browser_evidence_adapters() {
     let manifest: ExtensionManifest = serde_json::from_value(serde_json::json!({
         "name": "Example",
         "version": "0.0.0",
-        "trace": {
-            "extension_script": "trace.sh",
+        "workloads": { "trace": {
+            "script": "trace.sh",
             "browser_evidence": [{
                 "id": "custom-provider.browser-summary",
                 "summary_aliases": [{
@@ -123,11 +88,11 @@ fn extension_manifest_parses_trace_browser_evidence_adapters() {
                 }],
                 "artifact_maps": [{ "field": "files" }]
             }]
-        }
+        } }
     }))
     .unwrap();
 
-    let adapters = manifest.trace_browser_evidence();
+    let adapters: Vec<_> = manifest.trace_browser_evidence().collect();
     assert_eq!(adapters.len(), 1);
     assert_eq!(adapters[0].id, "custom-provider.browser-summary");
     assert_eq!(
@@ -153,7 +118,6 @@ fn manifest_parses_declared_structured_sidecars() {
             },
             "lint.findings": true,
             "lint.producers": true,
-            "fuzz.results": true,
             "trace.results": true,
             "trace.artifacts": true,
             "test.coverage": false
@@ -162,30 +126,27 @@ fn manifest_parses_declared_structured_sidecars() {
     .unwrap();
 
     let sidecars = super::catalog::structured_sidecars(&manifest);
-    assert_eq!(sidecars.len(), 7);
+    assert_eq!(sidecars.len(), 6);
     assert_eq!(sidecars[0].name, "findings");
     assert_eq!(sidecars[0].path, "findings.json");
     assert_eq!(sidecars[0].schema_version.as_deref(), Some("1"));
     assert_eq!(sidecars[0].producer, None);
-    assert_eq!(sidecars[1].name, "fuzz.results");
-    assert_eq!(sidecars[1].path, "fuzz-results.json");
-    assert_eq!(sidecars[1].producer.as_deref(), Some("fuzz"));
-    assert_eq!(sidecars[2].name, "lint.findings");
-    assert_eq!(sidecars[2].path, "lint-findings.json");
-    assert_eq!(sidecars[2].schema_version.as_deref(), Some("v1"));
+    assert_eq!(sidecars[1].name, "lint.findings");
+    assert_eq!(sidecars[1].path, "lint-findings.json");
+    assert_eq!(sidecars[1].schema_version.as_deref(), Some("v1"));
+    assert_eq!(sidecars[1].producer.as_deref(), Some("lint"));
+    assert_eq!(sidecars[2].name, "lint.producers");
+    assert_eq!(sidecars[2].path, "lint-producers.json");
     assert_eq!(sidecars[2].producer.as_deref(), Some("lint"));
-    assert_eq!(sidecars[3].name, "lint.producers");
-    assert_eq!(sidecars[3].path, "lint-producers.json");
+    assert_eq!(sidecars[3].name, "producer.summary");
+    assert_eq!(sidecars[3].path, "producer-summary.json");
     assert_eq!(sidecars[3].producer.as_deref(), Some("lint"));
-    assert_eq!(sidecars[4].name, "producer.summary");
-    assert_eq!(sidecars[4].path, "producer-summary.json");
-    assert_eq!(sidecars[4].producer.as_deref(), Some("lint"));
-    assert_eq!(sidecars[5].name, "trace.artifacts");
-    assert_eq!(sidecars[5].path, "artifacts");
+    assert_eq!(sidecars[4].name, "trace.artifacts");
+    assert_eq!(sidecars[4].path, "artifacts");
+    assert_eq!(sidecars[4].producer.as_deref(), Some("trace"));
+    assert_eq!(sidecars[5].name, "trace.results");
+    assert_eq!(sidecars[5].path, "trace.json");
     assert_eq!(sidecars[5].producer.as_deref(), Some("trace"));
-    assert_eq!(sidecars[6].name, "trace.results");
-    assert_eq!(sidecars[6].path, "trace.json");
-    assert_eq!(sidecars[6].producer.as_deref(), Some("trace"));
 }
 
 #[test]
@@ -223,6 +184,40 @@ fn extension_manifest_accepts_real_extension_fixture_shapes() {
     }
 }
 
+/// Trace runs only as an extension-declared workload kind: each bundled
+/// provider declares it under `workloads.trace`, never as a top-level key,
+/// and the declared adapter ships with the extension.
+#[test]
+fn bundled_providers_declare_trace_only_as_a_workload_kind() {
+    let extensions_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extensions");
+    for (extension_id, raw) in [
+        (
+            "nodejs",
+            include_str!("../../../../extensions/nodejs/nodejs.json"),
+        ),
+        (
+            "wordpress",
+            include_str!("../../../../extensions/wordpress/wordpress.json"),
+        ),
+    ] {
+        let manifest: ExtensionManifest = serde_json::from_str(raw)
+            .unwrap_or_else(|err| panic!("{extension_id} manifest should parse: {err}"));
+
+        assert!(
+            !manifest.extra.contains_key("trace"),
+            "{extension_id} still declares a top-level trace key"
+        );
+        let script = manifest
+            .workload_kind("trace")
+            .and_then(|kind| kind.script.as_deref())
+            .unwrap_or_else(|| panic!("{extension_id} declares no trace workload script"));
+        assert!(
+            extensions_root.join(extension_id).join(script).is_file(),
+            "{extension_id} trace workload script {script} is missing"
+        );
+    }
+}
+
 #[test]
 fn managed_preview_ships_helpers_without_manifest_registrations() {
     let manifest: ExtensionManifest = serde_json::from_str(include_str!(
@@ -231,7 +226,7 @@ fn managed_preview_ships_helpers_without_manifest_registrations() {
     .expect("bundled managed-preview manifest should parse");
 
     assert!(manifest.extra.is_empty(), "{:?}", manifest.extra);
-    assert!(manifest.trace.is_none());
+    assert!(manifest.workloads.is_empty());
 }
 
 #[test]

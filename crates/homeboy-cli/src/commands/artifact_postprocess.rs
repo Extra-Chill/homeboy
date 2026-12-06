@@ -105,7 +105,7 @@ mod tests {
     use homeboy::core::artifacts::{
         ARTIFACT_POSTPROCESS_HELPER_REGISTRY_ENV, ARTIFACT_POSTPROCESS_HELPER_REGISTRY_SCHEMA,
     };
-    use homeboy::core::observation::{runs_service, NewRunRecord, ObservationStore};
+    use homeboy::core::observation::{runs_service, ObservationStore};
     use homeboy_engine_primitives::content_hash;
 
     fn install_test_helper(home: &tempfile::TempDir) {
@@ -153,7 +153,7 @@ mod tests {
             let store = ObservationStore::open_initialized().expect("store");
             let observation = store
                 .start_run(
-                    NewRunRecord::builder("lab-runner")
+                    homeboy::core::observation::NewRunRecordBuilder::new("lab-runner")
                         .command("homeboy runs artifact postprocess")
                         .metadata(serde_json::json!({ "runner_id": "homeboy-lab" }))
                         .build(),

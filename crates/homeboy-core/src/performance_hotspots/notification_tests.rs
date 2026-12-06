@@ -20,7 +20,7 @@ fn install_transport(command: Vec<&str>) {
         }]
     })).unwrap();
     manifest.id = "regression-test".into();
-    crate::extension::catalog::save_manifest(&manifest).unwrap();
+    crate::config::save(&manifest).unwrap();
 }
 #[test]
 fn clean_and_insufficient_do_not_notify_or_claim() {

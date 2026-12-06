@@ -5,6 +5,7 @@ use crate::extension_materialization::runner_extension_git_install_command;
 use crate::Runner;
 use crate::RunnerExecOptions;
 use homeboy_core::Result;
+use homeboy_engine_primitives::text::short_sha;
 use homeboy_upgrade::upgrade::ExtensionUpgradeEntry;
 use homeboy_upgrade::upgrade::RunnerExtensionSyncEntry;
 
@@ -111,6 +112,42 @@ fn sync_progress_item(command: &[String]) -> String {
     format!("install {}", ids.join(", "))
 }
 
+/// How long one `homeboy upgrade` may spend syncing extensions onto its
+/// runners. Binary and daemon convergence finish first; extension setup can
+/// download hundreds of megabytes on a slow link, so without a phase bound an
+/// operator's upgrade blocks for as long as the slowest setup (#20126).
+pub(crate) const RUNNER_EXTENSION_SYNC_BUDGET: std::time::Duration =
+    std::time::Duration::from_secs(15 * 60);
+
+/// Bound every runner job `exec` issues by one shared `deadline`: each job's
+/// timeout is capped at the time left, and once it is spent no further job
+/// starts. The extension sync owner then reports every unsynced extension as
+/// failed with its recovery command, so the upgrade returns partial promptly.
+pub(crate) fn within_deadline<'a>(
+    deadline: std::time::Instant,
+    exec: &'a mut impl FnMut(&str, RunnerExecOptions) -> Result<(runner::RunnerExecOutput, i32)>,
+) -> impl FnMut(&str, RunnerExecOptions) -> Result<(runner::RunnerExecOutput, i32)> + 'a {
+    move |runner_id, mut options| {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(homeboy_core::Error::validation_invalid_argument(
+                "runner_upgrade",
+                format!(
+                    "not attempted: the upgrade's {}-minute runner extension sync budget is spent",
+                    RUNNER_EXTENSION_SYNC_BUDGET.as_secs() / 60
+                ),
+                Some(runner_id.to_string()),
+                None,
+            ));
+        }
+        let timeout = options
+            .diagnostic_ssh_timeout
+            .unwrap_or(crate::homeboy_refresh::SSH_REFRESH_TIMEOUT);
+        options.diagnostic_ssh_timeout = Some(timeout.min(remaining));
+        exec(runner_id, options)
+    }
+}
+
 /// Admit a runner job outside bulk pressure admission, as the daemon does for
 /// a Homeboy refresh (#18376). Process capacity is still reserved.
 pub(crate) fn convergence_admission(mut options: RunnerExecOptions) -> RunnerExecOptions {
@@ -146,7 +183,7 @@ fn synced_entry(
         } else {
             "synced"
         },
-        source_revision.chars().take(7).collect::<String>()
+        short_sha(&source_revision)
     );
     RunnerExtensionSyncEntry {
         extension_id: extension.extension_id.clone(),

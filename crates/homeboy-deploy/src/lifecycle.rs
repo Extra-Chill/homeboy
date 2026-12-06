@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use homeboy_core::error::{Error, Result};
-use homeboy_core::observation::{NewRunRecord, ObservationStore, RunStatus};
+use homeboy_core::observation::{ObservationStore, RunStatus};
 use homeboy_engine_primitives::phase_timing::PhaseTimingReport;
 
 const SCHEMA_VERSION: u32 = 1;
@@ -219,7 +219,7 @@ impl DeployObservation {
         if let Some(checkpoint) = checkpoint {
             metadata[CHECKPOINT_KEY] = checkpoint;
         }
-        let builder = NewRunRecord::builder("deploy")
+        let builder = homeboy_core::observation::NewRunRecordBuilder::new("deploy")
             .component_id(project_id)
             .command(format!("homeboy deploy {project_id}"))
             .current_homeboy_version()

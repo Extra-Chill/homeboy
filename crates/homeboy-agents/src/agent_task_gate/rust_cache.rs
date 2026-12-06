@@ -1,7 +1,7 @@
 use super::*;
 
 pub(super) fn rust_cache_identity(cwd: &Path) -> Result<String> {
-    let mut hasher = homeboy_engine_primitives::content_hash::sha256_hasher();
+    let mut hasher = homeboy_engine_primitives::content_hash::Sha256::default();
     for path in [
         cwd.join("rust-toolchain.toml"),
         cwd.join(".cargo/config.toml"),

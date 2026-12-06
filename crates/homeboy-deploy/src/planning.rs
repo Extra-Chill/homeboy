@@ -59,6 +59,13 @@ pub(super) fn format_bytes(bytes: u64) -> String {
 // Helper Functions
 // =============================================================================
 
+/// Components selected for deploy, plus the remote versions planning already
+/// probed (only `--outdated` probes them) so callers do not probe again.
+pub(super) struct PlannedComponents {
+    pub(crate) components: Vec<Component>,
+    pub(crate) remote_versions: Option<HashMap<String, String>>,
+}
+
 /// Plan which components to deploy based on config flags.
 pub(super) fn plan_components(
     config: &DeployConfig,
@@ -67,7 +74,7 @@ pub(super) fn plan_components(
     project: &Project,
     base_path: &str,
     client: &SshClient,
-) -> Result<Vec<Component>> {
+) -> Result<PlannedComponents> {
     let plan = plan_component_deploys(
         config,
         all_components,
@@ -78,12 +85,16 @@ pub(super) fn plan_components(
     );
     validate_deploy_plan(config, &plan)?;
 
-    Ok(plan.ready_components())
+    Ok(PlannedComponents {
+        components: plan.ready_components(),
+        remote_versions: plan.remote_versions,
+    })
 }
 
 pub(super) struct DeployComponentPlan {
     pub(crate) plan: HomeboyPlan,
     components: HashMap<String, Component>,
+    remote_versions: Option<HashMap<String, String>>,
 }
 
 impl DeployComponentPlan {
@@ -120,6 +131,7 @@ pub(super) fn plan_component_deploys(
         .map(|component| (component.id.clone(), component.clone()))
         .collect::<HashMap<_, _>>();
     let mut steps = Vec::new();
+    let mut probed_remote_versions = None;
 
     if !config.component_ids.is_empty() {
         for component_id in &config.component_ids {
@@ -146,6 +158,7 @@ pub(super) fn plan_component_deploys(
         return DeployComponentPlan {
             plan: deploy_plan("component_ids", config, steps),
             components,
+            remote_versions: None,
         };
     } else if config.check {
         steps.extend(
@@ -162,6 +175,7 @@ pub(super) fn plan_component_deploys(
             fetch_remote_versions_for_project(all_components, Some(project), base_path, client)
                 .versions;
         steps.extend(plan_outdated_steps(all_components, &remote_versions));
+        probed_remote_versions = Some(remote_versions);
     } else if config.behind_upstream {
         let mut git_probe_cache = GitProbeCache::default();
         for component in all_components {
@@ -183,7 +197,7 @@ pub(super) fn plan_component_deploys(
         }
     } else {
         steps.push(
-            PlanStep::builder(
+            homeboy_core::plan::PlanStepBuilder::new(
                 "deploy.selection",
                 "deploy_selection",
                 PlanStepStatus::Missing,
@@ -203,6 +217,7 @@ pub(super) fn plan_component_deploys(
     DeployComponentPlan {
         plan: deploy_plan(selection_mode(config), config, steps),
         components,
+        remote_versions: probed_remote_versions,
     }
 }
 
@@ -472,11 +487,15 @@ fn deploy_step(
     status: PlanStepStatus,
     selection_reason: &str,
 ) -> homeboy_core::plan::PlanStepBuilder {
-    PlanStep::builder(format!("deploy.{component_id}"), "deploy_component", status)
-        .label(format!("Deploy {component_id}"))
-        .scope(vec![component_id.to_string()])
-        .input_value("component_id", serde_json::json!(component_id))
-        .input_value("selection_reason", serde_json::json!(selection_reason))
+    homeboy_core::plan::PlanStepBuilder::new(
+        format!("deploy.{component_id}"),
+        "deploy_component",
+        status,
+    )
+    .label(format!("Deploy {component_id}"))
+    .scope(vec![component_id.to_string()])
+    .input_value("component_id", serde_json::json!(component_id))
+    .input_value("selection_reason", serde_json::json!(selection_reason))
 }
 
 fn selection_mode(config: &DeployConfig) -> &'static str {
@@ -751,10 +770,28 @@ pub(super) fn load_project_components_with_projection(
     let mut extension_skipped = Vec::new();
     let standalone_snapshot = project::StandaloneComponentConfigSnapshot::load();
 
-    for attachment in &project.components {
-        if project.remote_path_owner(&attachment.id) != attachment.id {
-            continue;
-        }
+    // Resolution of a checkout-less component is GitHub round trips, so each
+    // owner attachment resolves concurrently; results keep attachment order.
+    let owners: Vec<_> = project
+        .components
+        .iter()
+        .filter(|attachment| project.remote_path_owner(&attachment.id) == attachment.id)
+        .collect();
+    let resolved = crate::parallel::map_bounded(
+        owners,
+        crate::parallel::COMPONENT_RESOLUTION_CONCURRENCY,
+        |attachment| {
+            let resolved = resolve_project_component(
+                project,
+                &attachment.id,
+                Some(&standalone_snapshot),
+                projection,
+            );
+            (attachment, resolved)
+        },
+    );
+
+    for (attachment, resolved) in resolved {
         let is_requested = requested_ids.is_empty() || requested_ids.contains(&attachment.id);
 
         // `resolve_project_component` tries every fallback it has — a
@@ -779,12 +816,7 @@ pub(super) fn load_project_components_with_projection(
         // already uses (#4587), instead of hiding every other component's
         // status behind one component's failure. A mutating or explicitly
         // targeted deploy still fails closed.
-        let mut loaded = match resolve_project_component(
-            project,
-            &attachment.id,
-            Some(&standalone_snapshot),
-            projection,
-        ) {
+        let mut loaded = match resolved {
             Ok(component) => component,
             Err(_) if !is_requested => continue,
             Err(error) if check => {
@@ -1290,6 +1322,57 @@ mod tests {
             current.skip_reason.as_deref(),
             Some("Component is up to date")
         );
+    }
+
+    /// `--outdated` planning probes remote versions once and hands that pass
+    /// to the orchestrator instead of leaving it to probe again.
+    #[test]
+    fn plan_components_returns_the_outdated_remote_version_probe() {
+        let temp = TempDir::new().expect("temp dir");
+        let local = temp.path().join("local");
+        let remote = temp.path().join("remote");
+        std::fs::create_dir_all(&local).expect("local dir");
+        std::fs::create_dir_all(remote.join("plugin")).expect("remote dir");
+        std::fs::write(remote.join("plugin/VERSION"), "0.9.0\n").expect("remote version");
+        let mut outdated = versioned_component("outdated", &local, "1.0.0");
+        outdated.remote_path = "plugin".to_string();
+        let config = DeployConfig {
+            outdated: true,
+            ..deploy_config()
+        };
+
+        let planned = plan_components(
+            &config,
+            std::slice::from_ref(&outdated),
+            &[],
+            &project(),
+            remote.to_str().expect("remote path"),
+            &ssh_client(),
+        )
+        .expect("outdated plan");
+
+        assert_eq!(planned.components.len(), 1);
+        assert_eq!(
+            planned.remote_versions,
+            Some(HashMap::from([(
+                "outdated".to_string(),
+                "0.9.0".to_string()
+            )]))
+        );
+
+        let all = plan_components(
+            &DeployConfig {
+                all: true,
+                ..deploy_config()
+            },
+            std::slice::from_ref(&outdated),
+            &[],
+            &project(),
+            remote.to_str().expect("remote path"),
+            &ssh_client(),
+        )
+        .expect("all plan");
+        assert_eq!(all.remote_versions, None);
     }
 
     #[cfg(unix)]

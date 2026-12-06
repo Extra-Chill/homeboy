@@ -72,7 +72,7 @@ pub fn run(args: ChangelogArgs) -> CmdResult<ChangelogOutput> {
 
 // Homeboy's own changelog is embedded separately from the docs system
 // to avoid collision with command docs.
-const HOMEBOY_CHANGELOG: &str = include_str!("../../../../../docs/changelog.md");
+const HOMEBOY_CHANGELOG: &str = include_str!("../../../../../CHANGELOG.md");
 
 fn show_homeboy_markdown() -> CmdResult<String> {
     Ok((HOMEBOY_CHANGELOG.to_string(), 0))

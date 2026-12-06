@@ -8,6 +8,7 @@ use crate::paths::PathRoots;
 mod artifacts;
 mod control_plane_actions;
 mod control_plane_events;
+mod cook_scheduler_migration;
 pub mod coordination;
 mod findings;
 mod helpers;
@@ -94,15 +95,10 @@ pub struct ObservationStore {
     /// resolution then falls back to `paths::artifact_root()`.
     roots: Option<PathRoots>,
 }
-
-pub fn database_path() -> Result<PathBuf> {
-    schema::database_path()
-}
+pub use crate::paths::observation_db as database_path;
 
 /// Read local observation-store status without creating the database.
-pub fn status() -> Result<ObservationDbStatus> {
-    schema::status()
-}
+pub use schema::status;
 
 #[cfg(test)]
 #[path = "../../../../../tests/core/observation/store_test.rs"]

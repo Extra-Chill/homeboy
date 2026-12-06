@@ -102,7 +102,7 @@ struct InvocationLease {
 
 impl InvocationGuard {
     fn lease_process_identity_matches(lease: &InvocationLease) -> bool {
-        if !crate::process::pid_is_running(lease.pid) {
+        if !homeboy_engine_primitives::command::process_is_running(lease.pid) {
             return false;
         }
         match lease.linux_starttime_ticks {

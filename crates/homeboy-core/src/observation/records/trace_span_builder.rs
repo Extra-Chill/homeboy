@@ -48,13 +48,3 @@ impl NewTraceSpanRecordBuilder {
         self.record
     }
 }
-
-impl NewTraceSpanRecord {
-    pub fn builder(
-        run_id: impl Into<String>,
-        span_id: impl Into<String>,
-        status: impl Into<String>,
-    ) -> NewTraceSpanRecordBuilder {
-        NewTraceSpanRecordBuilder::new(run_id, span_id, status)
-    }
-}

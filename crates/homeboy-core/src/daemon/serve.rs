@@ -135,6 +135,11 @@ where
     let replacing = intake_draining();
     drop(connection_tx);
     let shutdown_requested = replacing || shutdown_set();
+    // From here the successor owns every running child: supervisors stop
+    // acting on cancellation so none signals a tree it would re-adopt.
+    if shutdown_requested {
+        replacement_stop::mark_lease_stopping(&state.lease_id);
+    }
     // One budget covers the connection workers and the helpers, so a stop
     // never waits on back-to-back drains.
     let drain_deadline = Instant::now() + HELPER_DRAIN_DEADLINE;
@@ -201,7 +206,7 @@ where
             Instant::now(),
             grace_deadline,
             drain_deadline,
-            pid_is_running,
+            process_is_running,
         ) {
             std::thread::sleep(wait);
         }

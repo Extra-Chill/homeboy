@@ -2,13 +2,11 @@
 
 One host daemon per machine, shared by every controller and runner id.
 
-`homeboy runner connect <runner-id>` uses the first-class runner registry added
-for issue #2526.
+`homeboy runner connect <runner-id>` uses the first-class runner registry.
 
 ## Registry Contract
 
-Runner configs are JSON files at `~/.config/homeboy/runners/<id>.json` with the
-initial #2526 shape:
+Runner configs are JSON files at `~/.config/homeboy/runners/<id>.json`:
 
 ```json
 {
@@ -45,7 +43,7 @@ health probes and failed durability observations, not successful observations.
 ## Binary Convergence
 
 A plain `homeboy runner connect <runner-id>` first brings the runner's
-configured Homeboy binary to the controller's release (#16825), then attaches
+configured Homeboy binary to the controller's release, then attaches
 on the direct or service-managed path. `--adopt-live-lease` skips
 convergence, as do placement reconnects.
 
@@ -58,15 +56,24 @@ controller's build:
 | Runner identity unreadable | `skipped_unverifiable` |
 | Runner already at the controller's version | `already_current` |
 | Runner newer than the controller | `skipped_remote_newer` (never downgraded) |
-| Runner older, busy or idle, refresh succeeded | `converged` |
+| Runner older, idle or every active job re-adoptable, refresh succeeded | `converged` |
+| Runner older, an active job a restart would lose | `deferred` with `detail` naming the jobs and the restart command; nothing is promoted |
 | Runner older, install failed (network, checksum, target) | `failed` with `detail`; connect proceeds with the existing binary |
 
 Installing reuses `refresh-homeboy`'s verified release path pinned to the
 controller's exact tag `v<version>` (never `latest`, never a source build) into
 `_homeboy_binaries/homeboy-<sha256>/homeboy`, selects it, and replaces the daemon
 with `refresh-homeboy`'s mechanism: an in-place restart, or the
-service unit repoint and restart. Active jobs are re-adopted by the restarted
-daemon rather than deferring convergence. That refresh holds its own runtime promotion
+service unit repoint and restart. The restart happens only when every active
+job is re-adopted by the restarted daemon (a service daemon the controller is
+not connected to must be idle). A job is re-adoptable when it is a running
+exec job with a recorded child identity, or a controller job that daemon
+startup recovery resumes from its checkpoint, such as a workflow instance and
+its step jobs; otherwise convergence defers rather than
+stopping a busy daemon. A stopping daemon never signals the step, exec, or
+provider process trees it supervises, and the repoint records its initiator
+(controller host, id, version, operation id) in the runner daemon's state
+directory as `replacement-initiator.json`. That refresh holds its own runtime promotion
 lease and finishes before connect takes its lease; its reconnect attaches
 through the non-converging connect, so convergence never recurses.
 
@@ -83,7 +90,7 @@ expired promotion owners as blocking evidence, independently of daemon health.
 
 `homeboy upgrade --upgrade-runner` runs the same convergence decision, but
 targets the controller identity the upgrade just installed rather than the
-running (pre-upgrade) process's build (#16845). See
+running (pre-upgrade) process's build. See
 [`homeboy upgrade`](../commands/upgrade.md#runner-convergence) for how each
 status maps onto the runner upgrade entry.
 
@@ -98,7 +105,7 @@ convergence `failed`.
 ## Daemon State Directory
 
 Each runner host has exactly one daemon state directory per runner, shared by
-every controller (#18063): `~/.config/homeboy/runner-daemons/host`.
+every controller: `~/.config/homeboy/runner-daemons/host`.
 Direct SSH launches, every remote `daemon` command, and the service unit's
 `HOMEBOY_DAEMON_STATE_DIR` derive it from one function, so a restarted daemon
 reopens the job store its predecessor wrote, whichever controller restarted it.
@@ -111,13 +118,11 @@ ledger of earlier daemons. Replacing the daemon publishes the new session under
 the runner state lock only while the recorded lease is still the one being
 replaced, and an in-place restart rebinds the same session to the restarted
 lease. A stop that cannot prove the remote daemon stopped keeps the session; a
-session whose daemon is proven dead is cleared. Controllers no longer read or
-write `generations.json` or `retirement-verdicts.state`; files left by earlier
-versions are ignored and not deleted.
+session whose daemon is proven dead is cleared.
 
 ## Runner-Owned Service
 
-A runner can own its daemon as a systemd user unit (#13881 step 3). The
+A runner can own its daemon as a systemd user unit. The
 controller then never starts, replaces, rotates, or retires the remote daemon.
 
 `homeboy runner service install <runner-id>` requires an idle runner. It:
@@ -138,7 +143,7 @@ For a service-managed runner:
 - **Connect** starts the host unit, installing it from the runner's configured
   homeboy only when the host has none yet, waits for its fresh lease, opens the
   tunnel, and writes the session. The daemon may run another build than this
-  controller configured: Lab contract compatibility admits it (#16577), and the
+  controller configured: Lab contract compatibility admits it, and the
   session records the build that actually runs. Connect takes no runtime
   promotion lease, so attaching never waits behind a running Cook's runtime pin.
 - **Disconnect** closes the tunnel and removes the session. The daemon and its

@@ -8,7 +8,7 @@ use crate::agent_task::AgentTaskTypedArtifact;
 use crate::agent_task_scheduler::{
     AgentTaskAggregate, AgentTaskArtifactLineage, AgentTaskArtifactRunBinding,
 };
-use homeboy_core::artifact_manifest::normalize_relative_artifact_path;
+use homeboy_core::artifact_manifest::validate_artifact_path;
 
 pub(crate) fn reviewer_facing_artifact(artifact: &AgentTaskArtifact) -> AgentTaskArtifact {
     let mut artifact = artifact.clone();
@@ -65,7 +65,7 @@ fn reviewer_facing_lineage(mut lineage: AgentTaskArtifactLineage) -> AgentTaskAr
 }
 
 fn reviewer_facing_path(path: Option<&str>) -> Option<String> {
-    path.and_then(|path| normalize_relative_artifact_path(path).ok())
+    path.and_then(|path| validate_artifact_path(path).ok())
 }
 
 #[cfg(test)]

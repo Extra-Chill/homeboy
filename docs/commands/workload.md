@@ -1,10 +1,12 @@
 # `homeboy workload`
 
-Run, compare, replay and inspect **extension-declared workload kinds** (#15840).
+Run, compare, replay and inspect **extension-declared workload kinds**. The
+design discussion is open in
+[#15840](https://github.com/Extra-Chill/homeboy/issues/15840).
 
 A workload kind (`fuzz`, `bench`, `db-perf`, ...) is not built into Homeboy. An
 extension declares it under `workloads.<kind>` in its manifest, and
-`homeboy workload --kind <kind>` runs whatever is declared. Core reads one
+`homeboy workload run --kind <kind>` runs whatever is declared. Core reads one
 generic result envelope and compares runs by the metrics and findings key the
 kind declares. Everything kind-specific stays in the extension and in the
 envelope's opaque `payload`.
@@ -31,6 +33,10 @@ envelope's opaque `payload`.
   run against the component and checkout the source run used.
 - `inspect <run-id> [--kind <k>] [--full]` shows a persisted run: status,
   cases, metrics, findings and artifacts; `--full` adds the whole envelope.
+- `validate --kind <k> [--result-schema <schema>] <result-file>` checks a
+  standalone result envelope without running a workload or writing a run.
+  A valid envelope can report a failed workload; the validation exit status
+  describes the envelope, not the workload verdict.
 
 `campaign` is a declared capability (`workloads.<k>.campaign`) but has no
 generic command yet.
@@ -188,3 +194,114 @@ and files that are missing, not JSON, or declare no known class keep the
 kind's class. The run metadata records the effective class under
 `safety_class` and where it came from under `safety_class_source`
 (`kind` or `workload_file`).
+
+## Benchmarks
+
+The Node.js, Rust, and WordPress extensions declare `workloads.bench`. Use
+`workload list --kind bench` to discover cases, `workload run --kind bench`
+to record measurements, and `workload inspect --kind bench` to inspect a run.
+`--workload <id>` selects one case; `--baseline` and `--ratchet` use the
+shared baseline engine. The bundled manifests gate p95 latency per case at a
+five percent regression threshold. A `compare.metrics` entry with `per_case`
+matches `<case-id>/<name>` without aggregating unrelated cases together.
+The manifest threshold is the only regression threshold; there is no
+per-invocation override.
+
+Bench controls are workload settings, read by the shared bench adapter
+(`extensions/scripts/lib/bench-workload.sh`):
+
+| Setting | Effect |
+|---------|--------|
+| `iterations` | Measured iterations per case (`--setting iterations=5`). Defaults to the producer's own count. |
+| `warmup` | Discarded warmup iterations per case, where the producer supports warmups. |
+| `shared_state` | Directory workloads may use to persist state across runs. |
+| `progress` | `true` streams per-case progress lines to stderr. |
+
+Script arguments after `--` reach workloads as their `args`. Repeated runs
+and parallel instances are not bench controls: run the command again and
+compare the recorded runs with `--baseline` or `workload compare`.
+
+## Traces
+
+The Node.js and WordPress extensions declare `workloads.trace`. Each trace
+scenario is a workload: `workload list --kind trace <component>` lists the
+project-owned scenarios, and `workload run --kind trace <component>
+--workload <scenario>` runs one. The adapter
+(`scripts/workload/trace-workload.sh`) maps the generic runner environment
+onto the extension's trace runner and publishes its trace results as the
+envelope `payload`, with one case per scenario, numeric `metrics` plus
+`span/<id>/duration_ms` timings, and the files left in the artifact
+directory. Rig-owned scenarios come from `trace_workloads` (see
+[Rig workloads](#rig-workloads)). `runs report browser-evidence-compare`
+reads browser evidence from trace runs through the adapters a kind declares
+under `workloads.<kind>.browser_evidence`.
+
+## Base-vs-head corpus compare
+
+`homeboy workload compare --kind bench` evaluates a component change by running the same
+corpus workload against two revisions and diffing what each side published.
+
+```bash
+homeboy workload compare --kind bench --component blocks-engine --base <sha> --head <sha> --corpus ./captures
+```
+
+- **Materialization.** Each committed revision is checked out as a detached
+  git worktree owned by the run and removed afterwards. `--head WORKTREE`
+  (the default) uses the checkout on disk, uncommitted changes included.
+- **Workload declaration.** Core never hardcodes how a corpus is imported or
+  evaluated. Commands come from `--workload-command` (or the spec's `runner`),
+  then the component's `scripts.bench_compare` in `homeboy.json`, then the
+  `workloads.<kind>.corpus_script` declared by a linked extension. Each command
+  runs once per side inside that side's checkout with
+  `HOMEBOY_BENCH_COMPARE_{SIDE,REF,SHA,CORPUS,RESULTS,ARTIFACT_DIR,SOURCE,COMPONENT,ID}`
+  and writes a `homeboy/bench-compare-side/v1` document to
+  `$HOMEBOY_BENCH_COMPARE_RESULTS`:
+
+  ```json
+  {"routes": [{"route": "/about", "content": "...", "block_markup_sha256": "...",
+               "css": "...", "blockers": ["missing-block"], "findings": [{"id": "f1"}]}]}
+  ```
+- **Lifecycle.** Every command runs in a run-owned process containment
+  boundary. Servers, sites and browsers it backgrounds are torn down when the
+  command exits, fails, times out (`--timeout-seconds`, per side) or the
+  compare is cancelled. A process that survives teardown always fails the
+  compare (`lifecycle.leftover_process_scopes` must be `0`).
+- **Artifact.** `bench-compare.json` (schema `homeboy/bench-compare/v1`) is
+  written to `--output-dir` or `<homeboy data>/bench-compare/<compare-id>`,
+  with per-route content / block markup / CSS deltas, evaluator blocker and
+  finding deltas, an aggregate summary (routes improved / regressed /
+  unchanged / added / missing), per-step lifecycle evidence, and the policy
+  result. Per-side runner logs and results sit beside it.
+- **Policy.** `--fail-on new-blockers` (default) fails on new evaluator
+  blockers or routes missing on head; `regressions` fails on any regressed
+  route; `never` only reports. `--spec <file>` supplies any of these fields
+  as JSON; flags override it.
+
+Compare currently runs locally. Lab placement is a follow-up.
+
+### As a Cook gate
+
+`homeboy agent-task cook --verify-bench <spec.json>` attaches a compare to a
+Cook as a visible gate. The spec declares `component`, `path` (relative to the
+candidate checkout, default `.`), `corpus`, `runner`, `fail_on` and
+`timeout_seconds`; it must not set `base` or `head`. The Cook owns both sides:
+base is its immutable base and head is the candidate checkout the gate runs in
+(`WORKTREE`). The spec's `fail_on` is the gate's regression policy.
+
+- The gate passes when the compare's policy passes and fails otherwise, so it
+  passes when head matches base and fails when head introduces a regression
+  the policy names.
+- The compare runs both sides itself, so Cook never replays a bench gate on
+  the base and a red bench gate never counts as an inherited failure. A base
+  without the feature is just the base side of the comparison.
+- The gate's result carries `bench_compare` (schema
+  `homeboy/workload-compare-gate/v1`): the policy verdict, violations, the
+  aggregate summary and the artifact path. The Cook summary
+  (`cook_summary.gates[].bench_compare`) and the terminal notification
+  (`Bench compare` fact) link the same artifact.
+
+## Settings matrix
+
+`workload matrix --kind <kind> --setting-matrix key=a,b` runs the Cartesian
+product of the declared axes locally. Each cell persists a workload run;
+the matrix output records the cell's settings, run ID, status, and metrics.

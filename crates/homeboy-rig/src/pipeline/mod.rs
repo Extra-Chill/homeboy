@@ -29,10 +29,6 @@ use homeboy_core::error::Result;
 pub use outcome::{PipelineOutcome, PipelineStepOutcome};
 
 pub(super) use command_step::run_command_step;
-/// Ownership key a `lifecycle` step's captured handles are recorded under.
-/// Exported so `repair` classifies live handles with the same key the executor
-/// writes, instead of a second copy that can drift.
-pub(super) use lifecycle_step::step_key as lifecycle_step_key;
 
 #[cfg(test)]
 pub(crate) fn run_pipeline(
@@ -166,11 +162,7 @@ fn is_prepare_requirement_step(step: &PipelineStep, phase: &str) -> bool {
     )
 }
 
-pub(crate) fn cleanup_shared_paths(state_store: &RigStateStore, rig: &RigSpec) -> Result<()> {
-    fs_step::cleanup_shared_paths(state_store, rig)
-}
-
-pub(super) use fs_step::{repair_shared_paths, SharedPathRepair, SharedPathRepairStatus};
+pub(super) use fs_step::cleanup_shared_paths;
 
 fn run_ordered_steps(
     state_store: &RigStateStore,

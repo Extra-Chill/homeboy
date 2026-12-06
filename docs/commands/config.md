@@ -30,7 +30,7 @@ Keys that themselves contain dots (hostnames) still use a JSON pointer.
 
 An unscoped `config show` elides the large multi-line
 `defaults.install_methods.source.upgrade_command` script so
-settings like `agent_task`, `notifications`, and `release_gate` aren't buried
+settings like `agent_task`, `notifications`, and `placement` aren't buried
 in install/upgrade shell programs. The elided entry names the exact pointer
 to read for the full script — e.g. `homeboy config show
 /defaults/install_methods/source/upgrade_command`.

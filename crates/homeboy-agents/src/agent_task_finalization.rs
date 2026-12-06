@@ -21,6 +21,7 @@ pub const AGENT_TASK_PUBLICATION_PROOF_SCHEMA: &str = "homeboy/agent-task-public
 
 mod backend;
 mod proof;
+mod reverification;
 mod schemas;
 
 pub use backend::RealAgentTaskPrFinalizationBackend;
@@ -228,6 +229,7 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
     // Authorization context belongs to durable run evidence, not PR prose.
     backend.publication_context(&options.run_id, lifecycle_store)?;
     let durable_acceptance;
+    let mut durable_promotion = None;
     if options.manual_finalization {
         options.review_dossier.ai_assistance.model =
             crate::execution_provenance::render_execution_provenance(&Default::default());
@@ -308,7 +310,8 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
             ));
         }
         options.candidate = Some(gated);
-        options.normalized_gate_results = gate_proof.promotion.gate_results;
+        options.normalized_gate_results = gate_proof.promotion.gate_results.clone();
+        durable_promotion = Some(gate_proof.promotion);
         if options.normalized_gate_results.is_empty() {
             return Err(Error::validation_invalid_argument(
                 "run_id",
@@ -371,6 +374,7 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
             sha: base.sha.clone(),
             publication_sha: None,
             behind_by: None,
+            reverified: None,
         },
     );
     options.review_dossier.evidence.sort_by(|left, right| {
@@ -385,7 +389,8 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
     options
         .review_dossier
         .validate_for_publication(&options.review_profile, options.draft_pr)?;
-    let proof = build_finalization_proof(&options, options.normalized_gate_results.clone());
+    let mut proof =
+        proof::build_finalization_proof(&options, options.normalized_gate_results.clone());
     let mut intent =
         build_pr_publication_intent(&options, &head, &changed_files, proof.clone(), &base);
     intent.target.publication_route = backend.publication_route(&options.path)?;
@@ -460,8 +465,6 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
             }
         }
     }
-    // The candidate publishes on its gated base (#17675); a base that moved
-    // since is measured and surfaced, never hidden (#17610).
     let publication_base_sha = backend.publication_base_sha(&options.path, &options.base)?;
     let behind_by = match publication_base_sha.as_deref() {
         Some(live) if live == base.sha => Some(0),
@@ -476,6 +479,67 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
         verified_base.publication_sha = publication_base_sha;
         verified_base.behind_by = behind_by;
     }
+    let dates = backend.candidate_dates(&options.path, &candidate.candidate_sha)?;
+    let original_commit = backend.publish_tree(
+        &options.path,
+        &candidate,
+        &base.sha,
+        &options.commit_message,
+        &dates,
+    )?;
+    let mut published_sha = original_commit;
+    let live = intent.target.publication_base_sha.as_deref();
+    if let (Some(promotion), Some(live)) = (durable_promotion.as_ref(), live) {
+        intent.target.publication_base_reverified = Some(false);
+        if live != base.sha {
+            let refreshed = backend
+                .reverify_on_publication_base(
+                    &options,
+                    promotion,
+                    live,
+                    &published_sha,
+                    lifecycle_store,
+                )
+                .and_then(|refreshed| {
+                    validate_finalization_gates(&refreshed.gate_results)?;
+                    Ok(refreshed)
+                })
+                .map_err(|mut error| {
+                    error.message = format!(
+                        "gated on {}, target now {live}, re-verified: no; {}",
+                        base.sha, error.message
+                    );
+                    error
+                })?;
+            options.review_dossier.inherited_failures.clear();
+            options.review_dossier.verified_commands = refreshed.verified_commands;
+            options.evidence.verification.targeted_checks_run = options
+                .review_dossier
+                .verified_commands
+                .iter()
+                .map(|gate| gate.command.clone())
+                .collect();
+            enrich_dossier(
+                &mut options.review_dossier,
+                &options.evidence.artifact_refs,
+                &refreshed.gate_results,
+            );
+            published_sha = refreshed.commit_sha;
+            changed_files = refreshed.changed_files;
+            intent.changed_files.clone_from(&changed_files);
+            options.evidence.attempt_summary = format!(
+                "{} deterministic Cook gates passed on the current target tip",
+                refreshed.gate_results.len()
+            );
+            options.normalized_gate_results = refreshed.gate_results;
+            proof =
+                proof::build_finalization_proof(&options, options.normalized_gate_results.clone());
+            intent.target.publication_base_reverified = Some(true);
+        }
+    }
+    if let Some(base) = options.review_dossier.verified_base.as_mut() {
+        base.reverified = intent.target.publication_base_reverified;
+    }
     if let Some(pr) = &existing {
         reconcile_existing_pr_body(backend, &mut options, pr)?;
     }
@@ -484,15 +548,7 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
         &options.review_profile,
         std::path::Path::new(&options.path),
     );
-    let dates = backend.candidate_dates(&options.path, &candidate.candidate_sha)?;
     checkpoint()?;
-    let published_sha = backend.publish_tree(
-        &options.path,
-        &candidate,
-        &base.sha,
-        &options.commit_message,
-        &dates,
-    )?;
     let commit_sha = published_sha.as_str();
     git_identity.commit_sha = Some(published_sha.clone());
     let tracking = backend.push_branch(&options.path, commit_sha, &head)?;
@@ -1050,7 +1106,7 @@ fn inherit_promotion_gates(
     Ok(())
 }
 
-fn validate_finalization_gates(gates: &[HomeboyGateResult]) -> Result<()> {
+pub(crate) fn validate_finalization_gates(gates: &[HomeboyGateResult]) -> Result<()> {
     if gates.is_empty() {
         return Err(Error::validation_invalid_argument(
             "gate_results",
@@ -1061,15 +1117,21 @@ fn validate_finalization_gates(gates: &[HomeboyGateResult]) -> Result<()> {
     }
     let red: Vec<String> = gates
         .iter()
-        .filter(|gate| {
-            !matches!(
-                gate.status,
-                HomeboyGateStatus::Passed | HomeboyGateStatus::AcceptedInheritedFailure
-            )
-        })
+        // A gate that also fails on base does not verify the candidate (#19943).
+        .filter(|gate| gate.status != HomeboyGateStatus::Passed)
         .map(|gate| format!("{}={:?}", gate.name, gate.status))
         .collect();
     if !red.is_empty() {
+        // A gate that never executed (its runner was unavailable) did not
+        // judge the candidate; running it again can make progress.
+        let unexecuted = gates.iter().all(|gate| {
+            matches!(
+                gate.status,
+                HomeboyGateStatus::Passed
+                    | HomeboyGateStatus::AcceptedInheritedFailure
+                    | HomeboyGateStatus::Blocked
+            )
+        });
         return Err(Error::validation_invalid_argument(
             "gate_results",
             format!(
@@ -1078,7 +1140,8 @@ fn validate_finalization_gates(gates: &[HomeboyGateResult]) -> Result<()> {
             ),
             None,
             None,
-        ));
+        )
+        .with_retryable(unexecuted));
     }
     Ok(())
 }
@@ -1270,6 +1333,7 @@ fn build_pr_publication_intent(
             verified_base_sha: Some(base.sha.clone()),
             publication_base_sha: None,
             publication_base_behind_by: None,
+            publication_base_reverified: None,
             head: Some(head.to_string()),
             url: None,
         },
@@ -1331,8 +1395,9 @@ fn report(
     acceptance: Option<crate::agent_task_lifecycle::AgentTaskAcceptanceRecord>,
 ) -> AgentTaskPrFinalizationReport {
     let normalized_gate_results = options.normalized_gate_results.clone();
-    let proof =
-        proof.unwrap_or_else(|| build_finalization_proof(options, normalized_gate_results.clone()));
+    let proof = proof.unwrap_or_else(|| {
+        proof::build_finalization_proof(options, normalized_gate_results.clone())
+    });
     publication_intent.proof = proof.clone();
     let publication_proof = publication_proof(
         &publication_intent,
@@ -1578,13 +1643,6 @@ fn finalization_outcome(
         pushed,
         published,
     }
-}
-
-fn build_finalization_proof(
-    options: &AgentTaskPrFinalizationOptions,
-    gates: Vec<HomeboyGateResult>,
-) -> HomeboyProof {
-    proof::build_finalization_proof(options, gates)
 }
 
 #[cfg(test)]

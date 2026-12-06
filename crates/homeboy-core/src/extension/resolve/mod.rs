@@ -799,18 +799,7 @@ fn execution_context_for_extension(
 mod tests {
     use super::*;
     use crate::component::ScopedExtensionConfig;
-
-    fn write_extension_manifest(home: &Path, extension_id: &str, capability: &str) {
-        let extension_dir = home.join(".config/homeboy/extensions").join(extension_id);
-        std::fs::create_dir_all(&extension_dir).expect("extension dir");
-        std::fs::write(
-            extension_dir.join(format!("{extension_id}.json")),
-            format!(
-                r#"{{"name":"{extension_id}","version":"1.0.0","{capability}":{{"extension_script":"{capability}.sh"}}}}"#
-            ),
-        )
-        .expect("extension manifest");
-    }
+    use crate::test_support::write_extension_manifest;
 
     fn component_with_extensions(extension_ids: &[&str]) -> Component {
         let extensions = extension_ids
@@ -1065,8 +1054,8 @@ mod tests {
             write_extension_manifest(home.path(), "nodejs", "deps");
 
             let component = component_with_extensions(&["nodejs"]);
-            let err = resolve_extension_for_capability(&component, ExtensionCapability::Bench)
-                .expect_err("nodejs provides deps, not bench");
+            let err = resolve_extension_for_capability(&component, ExtensionCapability::Lint)
+                .expect_err("nodejs provides deps, not lint");
 
             assert!(
                 err.message.contains("no linked extensions that provide"),
@@ -1117,7 +1106,7 @@ mod tests {
     fn explicit_capability_extension_must_be_linked_and_supported() {
         crate::test_support::with_isolated_home(|home| {
             write_extension_manifest(home.path(), "nodejs", "deps");
-            write_extension_manifest(home.path(), "wordpress", "bench");
+            write_extension_manifest(home.path(), "wordpress", "trace");
 
             let mut component = component_with_extensions(&["nodejs"]);
             component

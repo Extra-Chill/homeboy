@@ -41,11 +41,11 @@ fn shared_assets_for_manifest(manifest_path: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
-pub(crate) fn shared_assets_for_root(source_root: &Path) -> Vec<String> {
+pub fn shared_assets_for_root(source_root: &Path) -> Vec<String> {
     shared_assets_for_manifest(&source_root.join(ROOT_MANIFEST))
 }
 
-pub(crate) fn shared_assets_for_extension_source(source: &Path) -> Vec<(String, PathBuf)> {
+pub fn shared_assets_for_extension_source(source: &Path) -> Vec<(String, PathBuf)> {
     if let Some(source_root) = source.parent() {
         let declared = shared_assets_for_root(source_root);
         if !declared.is_empty() {
@@ -89,6 +89,7 @@ pub(super) fn install_from_url(
     url: &str,
     id_override: Option<&str>,
     revision: Option<&str>,
+    run_setup: bool,
 ) -> Result<InstallResult> {
     let extension_id = match id_override {
         Some(id) => slugify_id(id)?,
@@ -142,9 +143,11 @@ pub(super) fn install_from_url(
 
     // A successful install is ready for use. Do not report a successful install
     // if the declared setup command failed.
-    if let Err(err) = run_install_setup(&extension_id, url, revision, false, None) {
-        let _ = std::fs::remove_dir_all(&extension_dir);
-        return Err(err);
+    if run_setup {
+        if let Err(err) = run_install_setup(&extension_id, url, revision, false, None) {
+            let _ = std::fs::remove_dir_all(&extension_dir);
+            return Err(err);
+        }
     }
 
     let manifest_path = paths::extension_manifest(&extension_id)?;
@@ -182,7 +185,7 @@ pub(crate) fn resolve_cloned_extension(
         let subdir = source_root.join(extension_id);
         let manifest_in_subdir = manifest_path_for_extension(&subdir, extension_id);
         // Validate the manifest is parseable before moving.
-        let content = local_files::local().read(&manifest_in_subdir)?;
+        let content = local_files::LocalFs::new().read(&manifest_in_subdir)?;
         let _manifest: ExtensionManifest = from_str(&content)?;
 
         // Cloned installs copy: the clone temp dir is discarded after install,
@@ -264,6 +267,14 @@ fn install_shared_assets_from_root(
     mode: SharedAssetMode,
     owner: Option<(&str, &str)>,
 ) -> Result<()> {
+    // Every extension from one monorepo installs the same shared trees, and
+    // `update_all` refreshes independent extensions on parallel threads. The
+    // staging path is keyed by process, and each install removes and swaps the
+    // target, so concurrent installs in one process must run one at a time.
+    static SHARED_ASSET_INSTALL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _serialized = SHARED_ASSET_INSTALL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let shared_assets = shared_assets_for_root(source_root);
     // Preflight all declarations before touching any existing shared tree.
     if let Some((extension_id, url)) = owner {
@@ -440,10 +451,7 @@ fn installed_shared_asset_target(extension_dir: &Path, shared_dir: &str) -> Resu
     Ok(shared_asset_target(extensions_dir, shared_dir))
 }
 
-pub(crate) fn isolated_shared_asset_target(
-    config_root: &Path,
-    asset_path: &str,
-) -> Result<PathBuf> {
+pub fn isolated_shared_asset_target(config_root: &Path, asset_path: &str) -> Result<PathBuf> {
     if asset_path.is_empty()
         || Path::new(asset_path)
             .components()
@@ -702,6 +710,7 @@ pub(super) fn install_from_path(
     id_override: Option<&str>,
     revision: Option<&str>,
     setup_replay: Option<&[String]>,
+    run_setup: bool,
 ) -> Result<InstallResult> {
     let source = local_source_directory(source_path)?;
     let extension_id = local_extension_id(source_path, &source, id_override)?;
@@ -711,7 +720,7 @@ pub(super) fn install_from_path(
 
     let source = resolve_local_extension(&source, &extension_id)?;
     let manifest_content =
-        local_files::local().read(&manifest_path_for_extension(&source, &extension_id))?;
+        local_files::LocalFs::new().read(&manifest_path_for_extension(&source, &extension_id))?;
     let _manifest: ExtensionManifest = from_str(&manifest_content)?;
 
     let extension_dir = paths::extension(&extension_id)?;
@@ -749,15 +758,17 @@ pub(super) fn install_from_path(
         source_revision.clone(),
     );
     super::write_requested_source_ref(&extension_dir, revision);
-    if let Err(err) = run_install_setup(
-        &extension_id,
-        &source.to_string_lossy(),
-        revision,
-        false,
-        setup_replay,
-    ) {
-        let _ = std::fs::remove_file(&extension_dir);
-        return Err(err);
+    if run_setup {
+        if let Err(err) = run_install_setup(
+            &extension_id,
+            &source.to_string_lossy(),
+            revision,
+            false,
+            setup_replay,
+        ) {
+            let _ = std::fs::remove_file(&extension_dir);
+            return Err(err);
+        }
     }
     let manifest_path = paths::extension_manifest(&extension_id)?;
 
@@ -801,6 +812,71 @@ pub(super) fn run_install_setup(
         retry.splice(3..3, ["--ref".to_string(), revision.to_string()]);
     }
     run_setup_with_retry(extension_id, &retry).map(|_| ())
+}
+
+#[cfg(test)]
+mod parallel_shared_asset_tests {
+    use super::{resolve_cloned_extension, ROOT_MANIFEST};
+
+    // `update_all` refreshes extensions from one monorepo on parallel threads,
+    // and each refresh reinstalls the monorepo's shared trees.
+    #[test]
+    fn parallel_monorepo_installs_share_their_assets_safely() {
+        let url = "https://github.com/Extra-Chill/homeboy";
+        let ids = ["alpha", "beta", "gamma", "delta"];
+        for round in 0..5 {
+            let work = tempfile::tempdir().unwrap();
+            let extensions = work.path().join("extensions");
+            std::fs::create_dir_all(&extensions).unwrap();
+            let clones: Vec<_> = ids
+                .iter()
+                .map(|id| {
+                    let clone = work.path().join(format!("clone-{id}"));
+                    let write = |path: &str, data: &str| {
+                        let path = clone.join(path);
+                        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                        std::fs::write(path, data).unwrap();
+                    };
+                    write(ROOT_MANIFEST, r#"{"shared_assets":["scripts/lib"]}"#);
+                    write(
+                        &format!("{id}/{id}.json"),
+                        &format!(r#"{{"id":"{id}","name":"{id}","version":"1.0.0"}}"#),
+                    );
+                    for file in 0..300 {
+                        write(&format!("scripts/lib/dir{}/f{file}.sh", file % 10), "lib");
+                    }
+                    clone
+                })
+                .collect();
+            std::thread::scope(|scope| {
+                let installs: Vec<_> = ids
+                    .iter()
+                    .zip(&clones)
+                    .map(|(id, clone)| {
+                        let target = extensions.join(id);
+                        scope.spawn(move || resolve_cloned_extension(clone, id, &target, url))
+                    })
+                    .collect();
+                for install in installs {
+                    install.join().unwrap().unwrap_or_else(|error| {
+                        panic!("round {round}: parallel install failed: {error}")
+                    });
+                }
+            });
+            let lib = extensions.join("scripts/lib");
+            let files = walk_files(&lib);
+            assert_eq!(files, 300, "round {round}: shared tree is incomplete");
+        }
+    }
+
+    fn walk_files(dir: &std::path::Path) -> usize {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| !path.file_name().unwrap().to_string_lossy().starts_with('.'))
+            .map(|path| if path.is_dir() { walk_files(&path) } else { 1 })
+            .sum()
+    }
 }
 
 #[cfg(test)]

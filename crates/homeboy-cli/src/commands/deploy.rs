@@ -1,4 +1,6 @@
-use clap::{Args, ValueEnum};
+mod recover_effects;
+
+use clap::{Args, Subcommand, ValueEnum};
 use serde::Serialize;
 use std::collections::BTreeMap;
 
@@ -39,8 +41,17 @@ const DEPLOY_RECIPES: &[&str] = &[
     "Bulk JSON object: homeboy deploy --project <project> --json '{\"component_ids\":[\"component-a\",\"component-b\"]}'",
 ];
 
+#[derive(Subcommand)]
+pub enum DeployCommand {
+    /// Reconcile an ambiguous deployment-provider effect using authoritative evidence
+    RecoverEffects(recover_effects::RecoverEffectsArgs),
+}
+
 #[derive(Args)]
+#[command(args_conflicts_with_subcommands = true)]
 pub struct DeployArgs {
+    #[command(subcommand)]
+    pub command: Option<DeployCommand>,
     /// Target ID: project ID or component ID (order is auto-detected)
     pub target_id: Option<String>,
     /// Additional component IDs (enables project/component order detection)
@@ -173,7 +184,21 @@ pub struct DeployOutput {
     pub actionable: Option<CommandActionableMetadata>,
 }
 
-pub fn run(mut args: DeployArgs) -> CmdResult<DeployOutput> {
+pub fn run(args: DeployArgs) -> CmdResult<impl Serialize> {
+    #[derive(Serialize)]
+    #[serde(untagged)]
+    enum Output {
+        Deploy(Box<DeployOutput>),
+        Recovery(Box<homeboy_extension_contract::api::v1::ExtensionApiDeploymentProviderReconcileResponse>),
+    }
+    match args.command {
+        Some(DeployCommand::RecoverEffects(args)) => recover_effects::run(args)
+            .map(|(output, code)| (Output::Recovery(Box::new(output)), code)),
+        None => run_deploy(args).map(|(output, code)| (Output::Deploy(Box::new(output)), code)),
+    }
+}
+
+fn run_deploy(mut args: DeployArgs) -> CmdResult<DeployOutput> {
     if args.release_set.is_some() && args.check {
         return Err(homeboy::core::Error::validation_invalid_argument(
             "check",
@@ -217,7 +242,7 @@ pub fn run(mut args: DeployArgs) -> CmdResult<DeployOutput> {
                 project_id
             ))
             .with_hint(
-                "Run 'homeboy status --full' to see project context and available components",
+                "Run 'homeboy project status --full' to see project context and available components",
             )
         } else {
             e

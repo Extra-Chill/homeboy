@@ -252,7 +252,7 @@ pub(super) fn supersede_previous_cook_candidate(
             continue;
         }
         if let Some(recipe) = super::load_recipe_for_attempt(&old.run_id)? {
-            if super::cook_prior_candidate::cook_driver_is_live(&recipe.cook_id)? {
+            if super::cook::cook_driver_is_live(&recipe.cook_id)? {
                 continue;
             }
         }
@@ -493,6 +493,17 @@ pub(super) fn apply_persisted_task_base(
     Ok(())
 }
 
+/// The base SHA this Cook pinned at admission. Base gates and the repro base
+/// check materialize from it, so a base branch that advances mid-Cook never
+/// changes what they run against (#20078).
+pub(super) fn pinned_cook_base_sha(options: &CookRequest) -> Option<String> {
+    options.workspace.task_base_sha.clone().or_else(|| {
+        options.identity.initial_plan.metadata["cook_workspace_base"]["sha"]
+            .as_str()
+            .map(str::to_string)
+    })
+}
+
 pub(super) fn pin_cook_workspace_base_at(
     options: &mut CookRequest,
     workspace: &Path,
@@ -514,22 +525,49 @@ pub(super) fn pin_cook_workspace_base_at(
     {
         counter.count.fetch_add(1, Ordering::SeqCst);
     }
-    let declared = &options.finalization.base;
-    let pinned = match homeboy_core::worktree::convergence::retry_fetch(|| {
-        crate::agent_task_promotion::capture_declared_base(workspace, Some(declared))
-    }) {
-        Ok(Some(base)) => CookWorkspaceBasePin {
-            base: base.base,
-            sha: base.sha,
-            provenance: "origin_ls_remote",
-            remote_freshness: "checked",
-        },
-        Ok(None) => return Ok(()),
-        Err(error) => return Err(error),
+    // An explicit `--cwd` checkout is the operator's chosen base: the Cook
+    // never converges it, so pinning the fetched origin tip would leave the
+    // base and the promotion destination disagreeing whenever that checkout
+    // is behind origin (#20169). A preview-prepared base remains authority.
+    let explicit_head = cook_uses_explicit_cwd_workspace(options)
+        && options
+            .identity
+            .initial_plan
+            .metadata
+            .get("cook_prepared_base_sha")
+            .is_none();
+    let pinned = if explicit_head {
+        CookWorkspaceBasePin {
+            base: "HEAD".to_string(),
+            sha: homeboy_core::git::run_git(
+                workspace,
+                &["rev-parse", "--verify", "HEAD^{commit}"],
+                "resolve explicit Cook workspace HEAD",
+            )?
+            .trim()
+            .to_string(),
+            provenance: "explicit_cwd_head",
+            remote_freshness: "not_applicable",
+        }
+    } else {
+        let declared = &options.finalization.base;
+        match homeboy_core::worktree::convergence::retry_fetch(|| {
+            crate::agent_task_promotion::capture_declared_base(workspace, Some(declared))
+        }) {
+            Ok(Some(base)) => CookWorkspaceBasePin {
+                base: base.base,
+                sha: base.sha,
+                provenance: "origin_ls_remote",
+                remote_freshness: "checked",
+            },
+            Ok(None) => return Ok(()),
+            Err(error) => return Err(error),
+        }
     };
-    // PR rework retains its candidate diff boundary. New issue work must use
-    // the freshly resolved target, not the destination HEAD observed before
-    // admission (which may belong to a stale runner checkout).
+    // PR rework retains its candidate diff boundary. New issue work in a
+    // managed worktree must use the freshly resolved target, not the
+    // destination HEAD observed before admission (which may belong to a stale
+    // runner checkout).
     let pr_rework = options
         .identity
         .initial_plan
@@ -625,17 +663,13 @@ pub(super) fn preflight_cook_workspace_base_ancestry_with_provider(
             .map(|snapshot| snapshot.map(CookWorkspaceBaseValidation::Snapshot));
         }
     }
-    let base = if cook_uses_explicit_cwd_workspace(options) {
-        &options.finalization.base
-    } else {
-        options
-            .identity
-            .initial_plan
-            .metadata
-            .pointer("/cook_workspace_base/sha")
-            .and_then(Value::as_str)
-            .unwrap_or(&options.finalization.base)
-    };
+    let base = options
+        .identity
+        .initial_plan
+        .metadata
+        .pointer("/cook_workspace_base/sha")
+        .and_then(Value::as_str)
+        .unwrap_or(&options.finalization.base);
     if tracked_candidate {
         // Authentication happened before this call. Neither convergence nor a
         // scheduler snapshot may replace the gate-verified candidate's HEAD.
@@ -826,15 +860,11 @@ pub fn prepare_cook_workspace_base(
         &["remote", "add", "origin", &origin],
         "configure isolated Cook base preparation origin",
     )?;
-    let common_dir = homeboy_core::git::run_git(
-        target,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-        "resolve Cook destination object database",
-    )?;
+    let common_dir = homeboy_core::git::git_common_dir(target, None)?;
     let alternates = graph.path().join("objects/info/alternates");
-    std::fs::write(&alternates, format!("{}/objects\n", common_dir.trim())).map_err(|error| {
-        Error::internal_io(error.to_string(), Some(alternates.display().to_string()))
-    })?;
+    std::fs::write(&alternates, format!("{}/objects\n", common_dir.display())).map_err(
+        |error| Error::internal_io(error.to_string(), Some(alternates.display().to_string())),
+    )?;
     let Some(resolved) =
         tolerate_retryable_cook_base_resolution(homeboy_core::worktree::convergence::retry_fetch(
             || crate::agent_task_promotion::capture_declared_base(graph.path(), Some(base)),
@@ -1199,11 +1229,15 @@ pub(super) fn materialize_pending_cook_workspace(
             .map(str::to_string);
     }
     let provider = homeboy_core::worktree_provider::NativeWorktreeProvider;
-    let destination = match provider.resolve(&options.workspace.to_worktree)? {
-        Some(ownership) => {
-            homeboy_core::worktree_provider::WorktreeProvisionDestination { ownership }
+    let (destination, orphan) = match provider.resolve(&options.workspace.to_worktree)? {
+        Some(ownership) => (
+            homeboy_core::worktree_provider::WorktreeProvisionDestination { ownership },
+            None,
+        ),
+        None => {
+            let provision = provision_pending_cook_workspace(lifecycle_store, options)?;
+            (provision.destination, provision.orphan)
         }
-        None => provision_pending_cook_workspace(lifecycle_store, options)?.destination,
     };
     if destination.ownership.handle != options.workspace.to_worktree {
         return Err(Error::validation_invalid_argument(
@@ -1245,6 +1279,12 @@ pub(super) fn materialize_pending_cook_workspace(
         Value::String("native".to_string());
     options.identity.initial_plan.metadata["cook_provision"]["action"] =
         Value::String("existing".to_string());
+    // The Cook's own record says what happened to a checkout it displaced.
+    if let Some(orphan) = orphan {
+        options.identity.initial_plan.metadata["cook_provision"]["orphan"] =
+            serde_json::to_value(orphan)
+                .map_err(|error| Error::internal_json(error.to_string(), None))?;
+    }
     options.workspace.source_worktree_path = Some(target);
     agent_task_lifecycle::persist_controller_plan_in_store(
         lifecycle_store,

@@ -2,7 +2,7 @@ use crate::component::{
     load, load_in_root, portable::read_portable_config, try_discover_from_portable, Component,
 };
 use crate::error::{Error, Result};
-use crate::git::run_git;
+use crate::git::git_common_dir;
 use homeboy_extension_contract::ExtensionCapability;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
@@ -308,7 +308,7 @@ fn static_git_checkout(path: &Path) -> Option<StaticGitCheckout> {
         if !git_dir.is_dir() || !git_dir.join("HEAD").is_file() {
             return None;
         }
-        let common_dir = bounded_text_file(&git_dir.join("commondir"))
+        let common_dir = read_small_git_metadata(&git_dir.join("commondir"))
             .map(|value| {
                 let common = PathBuf::from(value.trim());
                 if common.is_absolute() {
@@ -320,14 +320,14 @@ fn static_git_checkout(path: &Path) -> Option<StaticGitCheckout> {
             .unwrap_or(git_dir);
         return Some(StaticGitCheckout {
             root: root.to_path_buf(),
-            remote: bounded_text_file(&common_dir.join("config"))
+            remote: read_small_git_metadata(&common_dir.join("config"))
                 .and_then(|config| origin_url_from_git_config(&config)),
         });
     }
     None
 }
 
-fn bounded_text_file(path: &Path) -> Option<String> {
+fn read_small_git_metadata(path: &Path) -> Option<String> {
     let metadata = std::fs::symlink_metadata(path).ok()?;
     if !metadata.is_file() || metadata.len() > MAX_STATIC_GIT_METADATA_BYTES {
         return None;
@@ -1230,28 +1230,10 @@ pub fn worktree_source_from_repository(
 }
 
 fn same_git_common_dir(a: &Path, b: &Path) -> bool {
-    match (git_common_dir(a), git_common_dir(b)) {
-        (Some(a), Some(b)) => a == b,
+    match (git_common_dir(a, None), git_common_dir(b, None)) {
+        (Ok(a), Ok(b)) => a == b,
         _ => false,
     }
-}
-
-fn git_common_dir(dir: &Path) -> Option<PathBuf> {
-    let raw = run_git(dir, &["rev-parse", "--git-common-dir"], "git common dir")
-        .ok()?
-        .trim()
-        .to_string();
-    if raw.is_empty() {
-        return None;
-    }
-
-    let path = PathBuf::from(raw);
-    let absolute = if path.is_absolute() {
-        path
-    } else {
-        dir.join(path)
-    };
-    absolute.canonicalize().ok()
 }
 
 fn synthetic_component_for_path(path: &str) -> Component {
@@ -1275,7 +1257,7 @@ fn synthetic_component_for_path(path: &str) -> Component {
 
 fn resolve_path_override(config_root: Option<&Path>, path: &str) -> Result<Component> {
     if let Some(component) =
-        registered_component_for_worktree_path(config_root, Path::new(path), None)?
+        registered_component_for_explicit_path(config_root, Path::new(path), None)?
     {
         return Ok(component);
     }
@@ -1306,6 +1288,22 @@ fn resolve_path_override(config_root: Option<&Path>, path: &str) -> Result<Compo
     }
 
     Ok(synthetic_component_for_path(path))
+}
+
+/// An explicit directory below the matched registration inherits its config,
+/// but remains the invocation's source path.
+fn registered_component_for_explicit_path(
+    config_root: Option<&Path>,
+    dir: &Path,
+    expected_id: Option<&str>,
+) -> Result<Option<Component>> {
+    let mut component = registered_component_for_worktree_path(config_root, dir, expected_id)?;
+    if let Some(component) = &mut component {
+        if path_is_at_or_inside(Path::new(&component.local_path), dir) {
+            component.local_path = dir.to_string_lossy().into_owned();
+        }
+    }
+    Ok(component)
 }
 
 /// Whether `component_id` names a component registered in the standalone/project
@@ -1547,9 +1545,7 @@ fn path_strictly_contains(parent: &Path, child: &Path) -> bool {
 /// `rev-parse --show-toplevel` and returns the trimmed, non-empty toplevel as a
 /// `PathBuf` on success — rather than assembling the raw arg-vector here. The
 /// observable contract (best-effort `Option<PathBuf>`) is unchanged.
-pub fn detect_git_root(dir: &Path) -> Option<PathBuf> {
-    crate::git::repo_root(dir)
-}
+pub use crate::git::repo_root as detect_git_root;
 
 /// Resolve a Component from an optional ID, with CWD auto-discovery fallback.
 pub fn resolve(id: Option<&str>) -> Result<Component> {
@@ -1690,7 +1686,7 @@ fn resolve_effective_inner(
     if let Some(id) = id {
         if let Some(path) = path_override {
             if let Some(component) =
-                registered_component_for_worktree_path(config_root, Path::new(path), Some(id))?
+                registered_component_for_explicit_path(config_root, Path::new(path), Some(id))?
             {
                 return Ok(component);
             }
@@ -1724,11 +1720,6 @@ fn resolve_effective_inner(
                 // Fallback: create a synthetic component when --path is
                 // explicitly provided but the directory has no homeboy.json.
                 // This supports ad-hoc operations on unregistered projects.
-                if let Some(component) =
-                    registered_component_for_worktree_path(config_root, Path::new(path), Some(id))?
-                {
-                    return Ok(component);
-                }
                 Ok(Component {
                     id: id.to_string(),
                     local_path: path.to_string(),

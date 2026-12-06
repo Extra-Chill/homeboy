@@ -296,7 +296,7 @@ pub(super) fn reliability(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::observation::{NewRunRecord, RunStatus};
+    use crate::observation::RunStatus;
     use crate::performance_hotspots::phase_hotspots;
     use homeboy_engine_primitives::phase_timing::PhaseTimer;
     use serde_json::json;
@@ -330,7 +330,7 @@ mod tests {
         ] {
             let run = store
                 .start_run(
-                    NewRunRecord::builder("agent-task")
+                    crate::observation::NewRunRecordBuilder::new("agent-task")
                         .component_id("engine")
                         .homeboy_version(version)
                         .metadata(json!({"agent_task_run":{"metadata":metadata}}))
@@ -405,7 +405,7 @@ mod tests {
         let mission = "reliability-mission";
         let first = store
             .start_run_in_mission(
-                NewRunRecord::builder("agent-task")
+                crate::observation::NewRunRecordBuilder::new("agent-task")
                     .homeboy_version("old")
                     .build(),
                 mission,
@@ -415,7 +415,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(2));
         let latest = store
             .start_run_in_mission(
-                NewRunRecord::builder("agent-task")
+                crate::observation::NewRunRecordBuilder::new("agent-task")
                     .homeboy_version("new")
                     .build(),
                 mission,
@@ -423,7 +423,7 @@ mod tests {
             .unwrap();
         store.finish_run(&latest.id, RunStatus::Pass, None).unwrap();
         let malformed = store
-            .start_run(NewRunRecord::builder("agent-task").build())
+            .start_run(crate::observation::NewRunRecordBuilder::new("agent-task").build())
             .unwrap();
         let connection = rusqlite::Connection::open(&path).unwrap();
         connection

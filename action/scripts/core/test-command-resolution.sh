@@ -103,6 +103,22 @@ git_with_quality_output="$(run_resolve "review lint,git subtree php-transformer 
 assert_equals "review lint" "$(get_output "${git_with_quality_output}" "resolved-commands")" "quality commands remain routed beside a native git command"
 assert_equals "git subtree php-transformer abc123 --apply" "$(get_output "${git_with_quality_output}" "operations-commands")" "a native git command routes to operations beside quality commands"
 
+deploy_output="$(run_resolve "deploy extrachill --outdated --dry-run")"
+assert_equals "deploy extrachill --outdated --dry-run" "$(get_output "${deploy_output}" "operations-commands")" "deploy routes to the operations bucket"
+assert_equals "false" "$(get_output "${deploy_output}" "extension-setup")" "operations-only invocation skips extension runtime setup"
+assert_equals "false" "$(get_output "${git_output}" "extension-setup")" "native git invocation skips extension runtime setup"
+assert_equals "true" "$(get_output "${review_test_output}" "extension-setup")" "review test runs extension runtime setup"
+assert_equals "true" "$(get_output "${release_only_output}" "extension-setup")" "release runs extension runtime setup"
+assert_equals "true" "$(get_output "${git_with_quality_output}" "extension-setup")" "quality beside operations runs extension runtime setup"
+forced_output="$(EXTENSION_SETUP_INPUT=always run_resolve "deploy extrachill --dry-run")"
+assert_equals "true" "$(get_output "${forced_output}" "extension-setup")" "extension-setup: always forces setup for operations-only invocations"
+if EXTENSION_SETUP_INPUT=sometimes GITHUB_OUTPUT="$(make_temp_file)" GITHUB_ENV="$(make_temp_file)" \
+  COMMANDS_INPUT="deploy extrachill" bash "${RESOLVE_COMMANDS}" >/dev/null 2>&1; then
+  printf 'FAIL: invalid extension-setup value is rejected\n'
+  exit 1
+fi
+printf 'PASS: invalid extension-setup value is rejected\n'
+
 for inferred_context in pr push cron manual; do
   inferred_output="$(run_resolve "" "${inferred_context}")"
   assert_equals "" "$(get_output "${inferred_output}" "operations-commands")" "${inferred_context} context never infers an operations command"

@@ -29,7 +29,7 @@ pub fn generate_key(server_id: &str) -> Result<KeyGenerateResult> {
     let key_path_str = key_path.to_string_lossy().to_string();
 
     if let Some(parent) = key_path.parent() {
-        local_files::local().ensure_dir(parent)?;
+        local_files::LocalFs::new().ensure_dir(parent)?;
     }
 
     // Best effort cleanup: files may not exist, ignore removal errors
@@ -63,7 +63,7 @@ pub fn generate_key(server_id: &str) -> Result<KeyGenerateResult> {
     let server = set_identity_file(server_id, Some(key_path_str.clone()))?;
 
     let pub_key_path = format!("{}.pub", key_path_str);
-    let public_key = local_files::local().read(std::path::Path::new(&pub_key_path))?;
+    let public_key = local_files::LocalFs::new().read(std::path::Path::new(&pub_key_path))?;
 
     Ok(KeyGenerateResult {
         server,
@@ -123,7 +123,7 @@ pub fn import_key(server_id: &str, source_path: &str) -> Result<KeyImportResult>
     let key_path_str = key_path.to_string_lossy().to_string();
 
     if let Some(parent) = key_path.parent() {
-        local_files::local().ensure_dir(parent)?;
+        local_files::LocalFs::new().ensure_dir(parent)?;
     }
 
     local_files::write_file(&key_path, &private_key, "write ssh private key")?;

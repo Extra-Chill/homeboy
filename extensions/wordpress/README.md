@@ -43,10 +43,10 @@ homeboy review lint <component-id> --fix
 homeboy review build <component-id>
 
 # Benchmark configured workloads
-homeboy bench <component-id>
+homeboy workload run --kind bench <component-id>
 
 # Run a scenario trace
-homeboy trace <component-id> --scenario <name>
+homeboy workload run --kind trace <component-id> --workload <name>
 ```
 
 ## Deploy hooks
@@ -1016,7 +1016,7 @@ Project-owned scenarios live under one of:
 - `tests/traces/<scenario>.trace.php`
 - `scripts/trace/<scenario>.sh`
 
-Run with `homeboy trace <component-id> --scenario <name>`.
+Run with `homeboy workload run --kind trace <component-id> --workload <name>`.
 
 ## WordPress runtime task planner
 
@@ -1049,6 +1049,10 @@ or rejected-artifact tracker.
 
 Configure per-component in the component's homeboy/component config under
 `extensions.wordpress.settings`. All settings have safe defaults.
+For WP Codebox PHPUnit and bench runs, pass object overrides with
+`--setting-json 'wp_config_defines={"IS_ATOMIC":true}'`. Passing an entire
+object with `--setting` sends a string, which the adapters reject before
+starting the sandbox.
 
 | Setting | Type | Default | Purpose |
 |---|---|---|---|
@@ -1061,6 +1065,7 @@ Configure per-component in the component's homeboy/component config under
 | `wordpress_runtime_blueprint` | object | `{}` | Runtime blueprint merged into the generated recipe |
 | `wp_codebox_extra_plugins` | array | `[]` | Additional plugin entries that are not Homeboy validation dependencies |
 | `wordpress_runtime_workloads` | array | `[]` | Workloads passed to `wordpress.bench` through the generated recipe after deps and component load |
+| `wp_codebox_host_process` | string | `shell` | WP Codebox PHPUnit `hostProcess`: `shell` lets PHP `exec()`/`proc_open()` reach the host shell, as review and gate runs already execute repository code on the runner; `none` keeps them sandboxed. Discovery-only runs always omit it |
 | `wp_codebox_file_mounts` | array | `[]` | Files from the component or validation dependencies mounted into explicit WordPress runtime paths |
 | `fixture_profile` | object | `{}` | Product-agnostic fixture profile mapped to WP Codebox `inputs.siteSeeds` for sandbox setup before fuzz/coverage workloads run |
 | `bench_browser_target` | object | `{}` | Browser bench target descriptor (see Bench runner above) |

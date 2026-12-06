@@ -113,6 +113,54 @@ impl From<DispatchCoreArgs> for DispatchCoreInputs {
     }
 }
 
+/// `--repo` selectors in declared order. The first is the primary repository
+/// the Cook works in; each further one is a linked component of a
+/// multi-component Cook (#20274).
+#[derive(Args, Debug, Clone, Default, PartialEq, Eq)]
+pub struct CookRepos {
+    /// Repository or configured component slug, e.g. sample-plugin. Cook also
+    /// accepts a local checkout path or a GitHub owner/repo, configured
+    /// component aliases, preserves the canonical owning repository
+    /// for provisioning and task grouping, and resolves the execution component
+    /// separately. It infers both from an explicit --workspace or --cwd Git
+    /// checkout when its configured remote mapping is unambiguous; an explicit
+    /// value must match the checkout.
+    ///
+    /// Repeat --repo for one task that spans several components. The first is
+    /// the primary component the provider works in; each further component
+    /// gets its own Homeboy-managed worktree on the Cook branch, which verify
+    /// gates reach as `{workspace:<component>}`. Finalization opens one linked
+    /// pull request per changed component, merged in --repo order.
+    #[arg(id = "repo", long = "repo", value_name = "REPO")]
+    selectors: Vec<String>,
+}
+
+impl CookRepos {
+    pub fn from_selectors(selectors: impl IntoIterator<Item = String>) -> Self {
+        Self {
+            selectors: selectors.into_iter().collect(),
+        }
+    }
+
+    /// The primary repository selector.
+    pub fn primary(&self) -> Option<&str> {
+        self.selectors.first().map(String::as_str)
+    }
+
+    /// Replace the primary selector with its resolved identity.
+    pub fn set_primary(&mut self, repo: String) {
+        match self.selectors.first_mut() {
+            Some(primary) => *primary = repo,
+            None => self.selectors.push(repo),
+        }
+    }
+
+    /// Linked component selectors, in declared order.
+    pub fn linked(&self) -> &[String] {
+        self.selectors.get(1..).unwrap_or_default()
+    }
+}
+
 #[derive(Args, Debug, Clone)]
 pub struct DispatchArgs {
     /// Inline prompt, `@<path>` to read a file, `-` to read stdin, or
@@ -145,15 +193,8 @@ pub struct DispatchArgs {
     #[arg(long, value_name = "ID_OR_PATH")]
     pub workspace: Option<String>,
 
-    /// Repository or configured component slug, e.g. sample-plugin. Cook also
-    /// accepts a local checkout path or a GitHub owner/repo, configured
-    /// component aliases, preserves the canonical owning repository
-    /// for provisioning and task grouping, and resolves the execution component
-    /// separately. It infers both from an explicit --workspace or --cwd Git
-    /// checkout when its configured remote mapping is unambiguous; an explicit
-    /// value must match the checkout.
-    #[arg(long, value_name = "REPO")]
-    pub repo: Option<String>,
+    #[command(flatten)]
+    pub repo: CookRepos,
 
     /// Issue, PR, or tracker URL the task is cooking.
     #[arg(long, value_name = "URL")]
@@ -202,7 +243,7 @@ impl From<DispatchArgs> for AgentTaskDispatchCommand {
             tasks: args.tasks,
             cwd: args.cwd,
             workspace: args.workspace,
-            repo: args.repo,
+            repo: args.repo.primary().map(str::to_string),
             component: None,
             task_url: args.task_url,
             backend: args.cook.values.backend,
@@ -316,7 +357,7 @@ mod tests {
                 tasks: Vec::new(),
                 cwd: None,
                 workspace: None,
-                repo: None,
+                repo: CookRepos::default(),
                 task_url: None,
                 cook: Default::default(),
                 required_capabilities: Vec::new(),
@@ -416,7 +457,7 @@ mod tests {
             tasks: Vec::new(),
             cwd: overrides.cwd,
             workspace: overrides.workspace,
-            repo: overrides.repo,
+            repo: CookRepos::from_selectors(overrides.repo),
             task_url: overrides.task_url,
             cook,
             required_capabilities: Vec::new(),

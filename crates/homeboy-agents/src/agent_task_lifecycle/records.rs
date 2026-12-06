@@ -1,3 +1,4 @@
+use super::run_owner::OwnerLiveness;
 use super::*;
 use homeboy_core::cook_status::GateVerdict;
 use homeboy_lifecycle_contract::RunExecutionState;
@@ -172,19 +173,6 @@ impl ExecutionSupervisor {
     }
 }
 
-/// Reconciled local ownership evidence for a running record.
-///
-/// A PID is only live when its persisted process identity still matches. An
-/// unavailable probe is intentionally distinct from a dead owner: callers may
-/// inspect it, but must not reclaim work from it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LocalOwnerLiveness {
-    Absent,
-    Live,
-    Dead,
-    Unverifiable,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentTaskRecordHealthReason {
@@ -239,9 +227,14 @@ pub enum CookTerminalOutcome {
     SupersededByActiveCook {
         owner: Value,
     },
+    /// The task was resolved outside the Cook; `reason` names the evidence
+    /// (#20209).
+    ResolvedExternally {
+        reason: String,
+    },
 }
 
-/// One batch-landing decision recorded on a published Cook run.
+/// One `agent-task ship` decision recorded on a published Cook run.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentTaskLandingEvent {
     pub at: String,
@@ -298,9 +291,7 @@ pub struct AgentTaskRunRecord {
     execution_custody: Option<ExecutionCustody>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     detached_handoff: Option<DetachedHandoff>,
-    /// The processes holding this run, at most one per role (#19767). Handing
-    /// a role on replaces its owner; liveness is read only through
-    /// `run_owner_liveness`.
+    /// The owners holding this run, at most one per role (#19767).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     run_owners: Vec<super::StoredRunOwner>,
     /// Continuation a terminal Cook attempt owes; changes only through
@@ -308,6 +299,12 @@ pub struct AgentTaskRunRecord {
     /// records copied through deep Cook call stacks stay small.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cook_continuation: Option<Box<CookContinuation>>,
+    /// What the owning Cook declared for this attempt (#20062), copied from
+    /// its recipe when the attempt registers with the Cook through the
+    /// lifecycle store that owns both, so read-time classification never
+    /// consults a recipe outside that store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cook_declaration: Option<CookDeclaration>,
     /// The run's canonical execution placement decision. The record is its
     /// only owner; it changes only through
     /// [`AgentTaskRunRecord::adopt_execution_placement`].
@@ -320,7 +317,7 @@ pub struct AgentTaskRunRecord {
     /// verified against this durable cook run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate_adoption: Option<AgentTaskCandidateAdoptionAttempt>,
-    /// Batch-landing decisions for this run's publication, appended before
+    /// `agent-task ship` decisions for this run's publication, appended before
     /// each side effect so a later landing run resumes from them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub landing_events: Vec<AgentTaskLandingEvent>,
@@ -769,6 +766,7 @@ impl AgentTaskRunRecord {
             detached_handoff: None,
             run_owners: Vec::new(),
             cook_continuation: None,
+            cook_declaration: None,
             execution_placement_decision: None,
             lab_preacceptance: None,
             candidate_adoption: None,
@@ -832,6 +830,14 @@ impl AgentTaskRunRecord {
             if let Some(owner) = self.metadata.get("superseded_by_active_cook") {
                 CookTerminalOutcome::SupersededByActiveCook {
                     owner: owner.clone(),
+                }
+            } else if let Some(blocker) = delivery
+                .as_ref()
+                .and_then(|delivery| delivery.blocker.as_ref())
+                .filter(|blocker| blocker.code == CookDeliveryBlockerCode::ResolvedExternally)
+            {
+                CookTerminalOutcome::ResolvedExternally {
+                    reason: blocker.message.clone(),
                 }
             } else if let Some(publication) = delivery
                 .as_ref()
@@ -958,7 +964,7 @@ impl AgentTaskRunRecord {
             && self.runner_id().is_some()
             && self.runner_job_id().is_some()
             && self.lab_handoff.is_none()
-            && self.local_owner_liveness() == LocalOwnerLiveness::Absent
+            && self.run_owner(RunOwnerRole::Runner).is_none()
             && !self.has_planned_runner_execution()
             && !self.has_live_execution_step_owner()
             && self.totals.is_none()
@@ -1046,7 +1052,8 @@ impl AgentTaskRunRecord {
     }
 
     pub(crate) fn owner_process_is_running(&self) -> bool {
-        self.local_owner_liveness() == LocalOwnerLiveness::Live
+        self.run_owner(RunOwnerRole::Runner)
+            .is_some_and(|owner| owner.liveness() == OwnerLiveness::Live)
     }
 
     /// Durable step custody replaces the caller's expiring retry lease.
@@ -1125,6 +1132,16 @@ impl AgentTaskRunRecord {
     #[cfg(any(test, feature = "test-support"))]
     pub fn set_detached_handoff_for_test(&mut self, handoff: Option<DetachedHandoff>) {
         self.detached_handoff = handoff;
+    }
+
+    /// What the owning Cook declared for this attempt, or `None` for a run
+    /// outside any Cook or registered without a readable recipe.
+    pub fn cook_declaration(&self) -> Option<CookDeclaration> {
+        self.cook_declaration
+    }
+
+    pub(crate) fn set_cook_declaration(&mut self, declaration: Option<CookDeclaration>) {
+        self.cook_declaration = declaration;
     }
 
     pub fn cook_continuation(&self) -> Option<&CookContinuation> {
@@ -1279,17 +1296,17 @@ impl AgentTaskRunRecord {
         }
     }
 
-    pub(crate) fn local_owner_liveness(&self) -> LocalOwnerLiveness {
-        super::run_owner::local_owner_liveness(self)
-    }
-
     pub(crate) fn owner_pid(&self) -> Option<u32> {
         self.run_owner(super::RunOwnerRole::Runner)
-            .map(|owner| owner.process.pid)
+            .and_then(super::StoredRunOwner::pid)
     }
 
     pub fn run_owner(&self, role: super::RunOwnerRole) -> Option<&super::StoredRunOwner> {
         self.run_owners.iter().find(|owner| owner.role == role)
+    }
+
+    pub fn daemon_run_owner(&self, role: super::RunOwnerRole) -> Option<&super::DaemonJobOwner> {
+        self.run_owner(role)?.job_owner()
     }
 
     /// Hand `role` to this process, replacing that role's previous owner.

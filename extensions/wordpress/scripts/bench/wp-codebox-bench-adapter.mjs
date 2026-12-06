@@ -13,12 +13,14 @@ import { createRequire } from 'node:module';
 import { rigWorkloadInputs, selectedScenarioIds } from './wp-codebox-bench-selection.mjs';
 import { boundedText } from '../lib/wp-codebox-timeout-diagnostics.mjs';
 import { assertIsolatedDatabaseTarget } from '../lib/wordpress-database-isolation-guard.mjs';
+import { validateObjectSettings } from '../lib/wp-codebox-object-settings.mjs';
 
 const requireFromHere = createRequire(import.meta.url);
-const { preflightWpCodeboxCommand, preflightWpCodeboxRuntime, wpCodeboxCommand } = requireFromHere('../../lib/wp-codebox-runtime-selection.js');
+const { formatWpCodeboxPreflightFailure, preflightWpCodeboxCommand, preflightWpCodeboxRuntime, wpCodeboxCommand } = requireFromHere('../../lib/wp-codebox-runtime-selection.js');
 const CHILD_OUTPUT_BYTES = 128 * 1024;
 
 const settings = json(process.env.HOMEBOY_SETTINGS_JSON, {});
+validateObjectSettings(settings, 'wp_config_defines', 'bench_env', 'wordpress_runtime_blueprint');
 // Bench installs a WordPress site too; refuse any DB target the runtime did not
 // provision (#18886).
 assertIsolatedDatabaseTarget({ environment: process.env, settings }, 'WordPress bench runner');
@@ -56,12 +58,12 @@ const options = clean({
 });
 const runtime = preflightWpCodeboxRuntime({ env: process.env, settings });
 if (!runtime.ready) {
-  throw new Error(`WP Codebox runtime preflight failed: ${runtime.reason}; required >=${runtime.required_version}, observed ${runtime.selected.version || 'unavailable'} at ${runtime.selected.path || 'no executable'}. Run ${runtime.remediation}.`);
+  throw new Error(formatWpCodeboxPreflightFailure(runtime, 'runtime'));
 }
 const invocation = wpCodeboxCommand(runtime.selected.path);
 const commandPreflight = preflightWpCodeboxCommand([invocation.command, ...invocation.args], { env: process.env });
 if (!commandPreflight.ready) {
-  throw new Error(`WP Codebox command preflight failed: ${commandPreflight.reason}; required >=${commandPreflight.required_version}, observed ${commandPreflight.selected.version || 'unavailable'} at ${commandPreflight.selected.path || 'no executable'}. Run ${commandPreflight.remediation}.`);
+  throw new Error(formatWpCodeboxPreflightFailure(commandPreflight, 'command'));
 }
 
 try {

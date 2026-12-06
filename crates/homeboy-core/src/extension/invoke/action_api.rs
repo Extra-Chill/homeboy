@@ -121,7 +121,7 @@ mod tests {
             }))
             .expect("manifest");
             manifest.id = "registry".to_string();
-            crate::extension::catalog::save_manifest(&manifest).expect("save manifest");
+            crate::config::save(&manifest).expect("save manifest");
 
             let resolved = resolve_api(&ExtensionApiResolveRequest {
                 schema: EXTENSION_API_RESOLVE_REQUEST_SCHEMA.to_string(),
@@ -170,7 +170,7 @@ mod tests {
             }))
             .expect("manifest");
             manifest.id = "registry".to_string();
-            crate::extension::catalog::save_manifest(&manifest).expect("save manifest");
+            crate::config::save(&manifest).expect("save manifest");
 
             let response = invoke_action_api(&ExtensionApiActionInvokeRequest {
                 schema: EXTENSION_API_ACTION_INVOKE_REQUEST_SCHEMA.to_string(),
@@ -203,7 +203,7 @@ mod tests {
             }))
             .expect("manifest");
             manifest.id = "registry".to_string();
-            crate::extension::catalog::save_manifest(&manifest).expect("save manifest");
+            crate::config::save(&manifest).expect("save manifest");
 
             let response = invoke_action_api(&ExtensionApiActionInvokeRequest {
                 schema: EXTENSION_API_ACTION_INVOKE_REQUEST_SCHEMA.to_string(),

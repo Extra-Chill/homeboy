@@ -2,7 +2,7 @@ use homeboy_core::defaults;
 use homeboy_core::engine::shell::quote_path;
 use homeboy_core::error::{Error, ErrorCode, Result};
 use homeboy_core::git::{run_git, run_git_output};
-use homeboy_core::stream_capture::StreamCaptureMetadata;
+use homeboy_core::stream_capture::{bound_captured_stream, StreamCaptureMetadata};
 use homeboy_engine_primitives::command::{
     supports_process_tree_isolation, wait_with_bounded_output_supervised_owned, ExecutionOwner,
     SupervisedCommandTermination,
@@ -25,8 +25,7 @@ use super::types::InstallMethod;
 /// Maximum number of bytes retained per captured stream when surfacing an
 /// upgrade-command failure. The upgrade command's stdout/stderr are
 /// attacker-influenced and otherwise unbounded, so the retained evidence is
-/// capped with truncation metadata. Mirrors the bounded-capture pattern used by
-/// `agent_task_promotion` / runner exec captures (#5297).
+/// capped with truncation metadata.
 const UPGRADE_CAPTURE_LIMIT_BYTES: usize = 65_536;
 const SOURCE_UPGRADE_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 const INSTALLER_UPGRADE_TIMEOUT: Duration = Duration::from_secs(20 * 60);
@@ -108,26 +107,6 @@ impl ReplacementEvidence {
             expected_sha256,
         })
     }
-}
-
-/// Bound a captured stream to a retained-byte cap, keeping the trailing bytes
-/// (the most relevant tail for a failure message) and returning the retained
-/// text plus truncation metadata. Mirrors the `bound_captured_stream` pattern
-/// in `agent_task_promotion`.
-pub(crate) fn bound_captured_stream(bytes: &[u8], limit: usize) -> (String, StreamCaptureMetadata) {
-    let seen = bytes.len();
-    let retained: &[u8] = if seen > limit {
-        &bytes[seen - limit..]
-    } else {
-        bytes
-    };
-    let metadata = StreamCaptureMetadata {
-        limit_bytes: limit,
-        seen_bytes: seen,
-        retained_bytes: retained.len(),
-        truncated: seen > retained.len(),
-    };
-    (String::from_utf8_lossy(retained).to_string(), metadata)
 }
 
 /// Append a human-readable truncation note when the retained capture dropped

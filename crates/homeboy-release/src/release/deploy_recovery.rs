@@ -70,12 +70,10 @@ impl Drop for RecoveryAdmission {
     }
 }
 
-fn db_path(data_root: &Path) -> PathBuf {
-    homeboy_core::paths::observation_db_in_root(data_root)
-}
-
 fn open_store(data_root: &Path) -> Result<ObservationStore> {
-    ObservationStore::open_initialized_for_lifecycle_at(db_path(data_root))
+    ObservationStore::open_initialized_for_lifecycle_at(
+        homeboy_core::paths::observation_db_in_root(data_root),
+    )
 }
 
 /// Admit one recovery for `component_id`, or `None` when another live
@@ -95,7 +93,7 @@ pub(super) fn admit(data_root: &Path, component_id: &str) -> Result<Option<Recov
         payload: &payload,
     })? {
         LeaseAcquire::Acquired(holder) => Ok(Some(RecoveryAdmission {
-            db_path: db_path(data_root),
+            db_path: homeboy_core::paths::observation_db_in_root(data_root),
             component_id: component_id.to_string(),
             holder_token: holder.holder_token,
         })),

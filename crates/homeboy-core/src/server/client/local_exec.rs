@@ -1219,7 +1219,7 @@ mod tests {
     #[cfg(unix)]
     fn assert_pid_reaped(pid: libc::pid_t) {
         assert!(
-            !crate::process::pid_is_running(pid as u32),
+            !homeboy_engine_primitives::command::process_is_running(pid as u32),
             "process {pid} was not reaped"
         );
     }

@@ -22,7 +22,7 @@ pub(crate) fn with_lab_apply_patch_step(
 
     with_step(
         plan,
-        PlanStep::builder(
+        homeboy_core::plan::PlanStepBuilder::new(
             "lab.apply_patch",
             "lab.apply_patch",
             PlanStepStatus::Success,
@@ -219,7 +219,7 @@ pub(crate) fn in_flight_daemon_disconnect_outcome(
     })?;
     let plan = with_step(
         plan,
-        PlanStep::builder("lab.exec.detached", "lab.exec.detached", PlanStepStatus::PartialSuccess)
+        homeboy_core::plan::PlanStepBuilder::new("lab.exec.detached", "lab.exec.detached", PlanStepStatus::PartialSuccess)
             .skip_reason(format!(
                 "controller disconnected after durable run `{run_id}` dispatched to runner job `{job_id}`"
             ))
@@ -538,11 +538,11 @@ pub(crate) fn enrich_lab_cannot_proceed_error(
     // only — no ecosystem tooling) so the core-agnostic-source gate stays green.
     if let Some(runner_id) = &context.runner_id {
         error = error.with_hint(format!(
-            "Fix runner state and retry: `homeboy runner status {runner_id}`, then re-materialize dependencies with `homeboy deps install` and re-run the Lab command."
+            "Fix runner state and retry: `homeboy runner status {runner_id}`, then re-materialize dependencies with `homeboy component deps install` and re-run the Lab command."
         ));
     } else {
         error = error.with_hint(
-            "Fix runner state and retry: select an available runner with `homeboy runner status`, re-materialize dependencies with `homeboy deps install`, and re-run the Lab command."
+            "Fix runner state and retry: select an available runner with `homeboy runner status`, re-materialize dependencies with `homeboy component deps install`, and re-run the Lab command."
                 .to_string(),
         );
     }

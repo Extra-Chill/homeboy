@@ -918,7 +918,7 @@ fn recorded_transcripts_reach_workflow_hotspots_idempotently() {
 
 #[test]
 fn cook_batch_hotspots_attribute_child_time_once() {
-    use crate::observation::{NewRunRecord, ObservationStore};
+    use crate::observation::ObservationStore;
     use crate::performance_hotspots::{phase_hotspots, PhaseHotspotQuery};
     use homeboy_engine_primitives::phase_timing::{PhaseStatus, PhaseTimingReport};
 
@@ -941,7 +941,10 @@ fn cook_batch_hotspots_attribute_child_time_once() {
     let at = |ms| (start + chrono::Duration::milliseconds(ms)).to_rfc3339();
     let cook_ms = wait_ms - 200.0;
     let mut child = store
-        .start_run_in_mission(NewRunRecord::builder("agent-task").build(), cook_id)
+        .start_run_in_mission(
+            crate::observation::NewRunRecordBuilder::new("agent-task").build(),
+            cook_id,
+        )
         .unwrap();
     child.started_at = at(100);
     child.finished_at = Some(at(wait_ms as i64 - 100));

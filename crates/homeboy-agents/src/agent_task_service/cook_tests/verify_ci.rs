@@ -312,12 +312,6 @@ fn review_feedback_during_the_ci_wait_dispatches_the_next_attempt() {
             &first,
             &|_| Ok(Some(detached.clone())),
             |_, _| {
-                // The owner is not in its CI wait yet: still refused.
-                let refused =
-                    crate::agent_task_service::submit_cook_feedback(submission("Too early"))
-                        .expect_err("an owner outside the CI wait refuses feedback");
-                assert!(refused.message.contains("is in flight"), "{refused:?}");
-
                 crate::agent_task_service::cook::report_cook_progress(
                     &store,
                     None,
@@ -355,10 +349,7 @@ fn review_feedback_during_the_ci_wait_dispatches_the_next_attempt() {
             .expect("a CI-waiting owner records feedback");
         assert!(accepted["run_id"].is_null(), "{accepted:#}");
         assert_eq!(accepted["created"], true);
-        assert!(accepted["recovery"]["step"]["reason"]
-            .as_str()
-            .unwrap()
-            .contains("waiting on required CI"));
+        assert_eq!(accepted["state"], "queued");
 
         let receipt = cook_ci_status_in(&recipes, cook_id).unwrap().unwrap();
         let successor = successor.unwrap_or_else(|| panic!("{receipt:#}"));
@@ -560,7 +551,7 @@ fn capture_notifications(log: &std::path::Path) {
         }))
         .unwrap();
     manifest.id = "cook-verify-ci-capture".to_string();
-    homeboy_core::extension::catalog::save_manifest(&manifest).unwrap();
+    homeboy_core::config::save(&manifest).unwrap();
     let mut config = homeboy_core::defaults::load_config();
     config.notifications.default_transport = Some("test.capture".to_string());
     homeboy_core::defaults::save_config(&config).unwrap();

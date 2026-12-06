@@ -3,6 +3,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use homeboy::core::defaults::{self, Defaults};
+use homeboy::core::placement_policy;
 
 use super::CmdResult;
 
@@ -63,6 +64,9 @@ pub struct ConfigOutput {
     source: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     deleted: Option<bool>,
+    /// Effective host placement policy and the layer it came from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    placement_policy: Option<Value>,
 }
 
 pub fn run(args: ConfigArgs) -> CmdResult<ConfigOutput> {
@@ -89,7 +93,7 @@ fn show(builtin: bool, pointer: Option<&str>) -> CmdResult<ConfigOutput> {
     }
 
     if builtin {
-        let mut defaults = defaults_value(&defaults::builtin_defaults())?;
+        let mut defaults = defaults_value(&defaults::Defaults::default())?;
         elide_large_install_scripts(&mut defaults, "/install_methods", " --builtin");
         Ok((
             ConfigOutput {
@@ -102,6 +106,7 @@ fn show(builtin: bool, pointer: Option<&str>) -> CmdResult<ConfigOutput> {
                 value: None,
                 source: None,
                 deleted: None,
+                placement_policy: None,
             },
             0,
         ))
@@ -109,6 +114,8 @@ fn show(builtin: bool, pointer: Option<&str>) -> CmdResult<ConfigOutput> {
         let config = defaults::load_config_for_read()?;
         let mut config = redacted_config_value(&config)?;
         elide_large_install_scripts(&mut config, "/defaults/install_methods", "");
+        let placement_policy = placement_policy::resolve();
+        config["placement"]["local"] = serde_json::to_value(placement_policy.local)?;
         Ok((
             ConfigOutput {
                 command: "config.show".to_string(),
@@ -120,6 +127,7 @@ fn show(builtin: bool, pointer: Option<&str>) -> CmdResult<ConfigOutput> {
                 value: None,
                 source: None,
                 deleted: None,
+                placement_policy: Some(serde_json::to_value(placement_policy)?),
             },
             0,
         ))
@@ -197,15 +205,39 @@ fn show_pointer(builtin: bool, pointer: &str) -> CmdResult<ConfigOutput> {
         let (config, file_value) = defaults::load_config_and_file_value_for_read(&pointer)?;
         (redacted_config_value(&config)?, file_value)
     };
+    let mut config = config;
+    let host_policy = (!builtin && is_placement_pointer(&pointer))
+        .then(placement_policy::resolve)
+        .filter(|policy| {
+            matches!(
+                policy.source,
+                placement_policy::PlacementPolicySource::HostPolicy { .. }
+            )
+        });
+    if let Some(policy) = &host_policy {
+        config["placement"]["local"] = serde_json::to_value(policy.local)?;
+    }
     let value = homeboy::core::config::get_json_pointer(&config, &pointer)?
         .cloned()
         .ok_or_else(|| missing_pointer_error(&config, &pointer))?;
-    let source = if !builtin && file_value.is_some() {
+    let source = if host_policy.is_some() {
+        "host_policy"
+    } else if !builtin && file_value.is_some() {
         "file"
     } else {
         "builtin"
     };
-    let path = (source == "file").then(defaults::config_path).transpose()?;
+    let path = match (&host_policy, source) {
+        (
+            Some(placement_policy::EffectivePlacementPolicy {
+                source: placement_policy::PlacementPolicySource::HostPolicy { path },
+                ..
+            }),
+            _,
+        ) => Some(path.clone()),
+        (_, "file") => Some(defaults::config_path()?),
+        _ => None,
+    };
 
     Ok((
         ConfigOutput {
@@ -218,9 +250,14 @@ fn show_pointer(builtin: bool, pointer: &str) -> CmdResult<ConfigOutput> {
             value: Some(value),
             source: Some(source.to_string()),
             deleted: None,
+            placement_policy: None,
         },
         0,
     ))
+}
+
+fn is_placement_pointer(pointer: &str) -> bool {
+    pointer == "/placement" || pointer == placement_policy::PLACEMENT_LOCAL_POINTER
 }
 
 fn missing_pointer_error(config: &Value, pointer: &str) -> homeboy::core::Error {
@@ -273,6 +310,7 @@ fn escape_pointer_token(token: &str) -> String {
 
 fn set(pointer: &str, value_str: &str, string: bool) -> CmdResult<ConfigOutput> {
     let pointer = homeboy::core::config::config_pointer(pointer)?;
+    placement_policy::ensure_not_host_managed(&pointer)?;
 
     let value = parse_config_set_value(&pointer, value_str, string)?;
 
@@ -310,6 +348,7 @@ fn set(pointer: &str, value_str: &str, string: bool) -> CmdResult<ConfigOutput> 
             value: Some(value),
             source: None,
             deleted: None,
+            placement_policy: None,
         },
         0,
     ))
@@ -363,6 +402,7 @@ fn looks_like_unquoted_string(value_str: &str) -> bool {
 
 fn remove(pointer: &str) -> CmdResult<ConfigOutput> {
     let pointer = homeboy::core::config::config_pointer(pointer)?;
+    placement_policy::ensure_not_host_managed(&pointer)?;
 
     // Load current config
     let mut config = defaults::load_config();
@@ -398,6 +438,7 @@ fn remove(pointer: &str) -> CmdResult<ConfigOutput> {
             value: None,
             source: None,
             deleted: None,
+            placement_policy: None,
         },
         0,
     ))
@@ -431,13 +472,14 @@ fn reset() -> CmdResult<ConfigOutput> {
         ConfigOutput {
             command: "config.reset".to_string(),
             config: None,
-            defaults: Some(defaults_value(&defaults::builtin_defaults())?),
+            defaults: Some(defaults_value(&defaults::Defaults::default())?),
             path: Some(defaults::config_path()?),
             exists: None,
             pointer: None,
             value: None,
             source: None,
             deleted: Some(deleted),
+            placement_policy: None,
         },
         0,
     ))
@@ -458,6 +500,7 @@ fn path() -> CmdResult<ConfigOutput> {
             value: None,
             source: None,
             deleted: None,
+            placement_policy: None,
         },
         0,
     ))
@@ -623,7 +666,7 @@ mod tests {
 
     /// #13635: an unscoped `config show` keeps the multi-line binary-upgrade
     /// and source-build scripts out of the output, so settings like
-    /// `agent_task`/`notifications`/`release_gate` stay readable.
+    /// `agent_task`/`notifications`/`placement` stay readable.
     #[test]
     fn unscoped_show_elides_large_install_scripts_but_keeps_real_settings_readable() {
         homeboy::core::test_support::with_isolated_home(|_| {
@@ -640,8 +683,8 @@ mod tests {
                 "notifications settings must still be present: {config}"
             );
             assert!(
-                config.get("release_gate").is_some(),
-                "release_gate settings must still be present: {config}"
+                config.get("placement").is_some(),
+                "placement settings must still be present: {config}"
             );
 
             // The large embedded source-build script does not dominate the

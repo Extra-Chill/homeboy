@@ -10,7 +10,7 @@ Agent work breaks down when every repo has a different way to test, review, benc
 homeboy review --changed-since origin/main --output review.json
 homeboy runs show <run-id>
 homeboy agent-task review <run-id>
-homeboy contract manifest
+homeboy extension contract manifest
 ```
 
 The terminal output stays useful for humans. The JSON and run artifacts stay useful for agents, CI, dashboards, and scheduled automation.
@@ -86,6 +86,7 @@ Reviewer-facing output should include:
 
 ## Start Here
 
+- [Cook a change](../workflows/cook-a-change.md)
 - [Review a branch](../workflows/review-a-branch.md)
 - [Capture evidence](../workflows/capture-evidence.md)
 - [Run multi-step workflows](../commands/workflow.md)

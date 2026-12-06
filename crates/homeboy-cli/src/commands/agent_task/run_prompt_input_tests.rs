@@ -9,7 +9,7 @@ fn dispatch_with_prompt(prompt: Option<&str>) -> DispatchArgs {
         tasks: Vec::new(),
         cwd: None,
         workspace: None,
-        repo: None,
+        repo: Default::default(),
         task_url: None,
         cook: Default::default(),
         required_capabilities: Vec::new(),
@@ -37,7 +37,7 @@ fn dispatch_with_prompt(prompt: Option<&str>) -> DispatchArgs {
 fn at_file_prompts_are_read_verbatim_from_relative_and_absolute_paths() {
     let cwd = std::env::current_dir().expect("current directory");
     let file = tempfile::NamedTempFile::new_in(&cwd).expect("prompt file");
-    let body = "Run `cargo test` for $HOME\n\nUse \"quotes\" and 'apostrophes'.\n\n";
+    let body = "@someone: run `cargo test` for $HOME\n\nUse \"quotes\" and 'apostrophes'.\n\n";
     std::fs::write(file.path(), body).expect("write prompt");
     let relative = file
         .path()
@@ -48,6 +48,10 @@ fn at_file_prompts_are_read_verbatim_from_relative_and_absolute_paths() {
         let mut args = dispatch_with_prompt(Some(&format!("@{}", path.display())));
         resolve_dispatch_prompt(&mut args).expect("resolve @file prompt");
         assert_eq!(args.prompt.as_deref(), Some(body), "{}", path.display());
+        assert!(
+            args.prompt_is_literal,
+            "resolved file content is not another input spec"
+        );
     }
 }
 

@@ -11,7 +11,7 @@ fn queued_approval_is_owned_by_outbox_and_route_reaches_steps() {
             }]
         })).unwrap();
         manifest.id = "offline-test".into();
-        crate::extension::catalog::save_manifest(&manifest).unwrap();
+        crate::config::save(&manifest).unwrap();
         let mut request = request(
             json!({
                 "schema": "homeboy/workflow/v1", "id": "queued-approval",

@@ -2,7 +2,7 @@ pub mod agent_task_terminal_recovery;
 pub(crate) mod persistence;
 mod remote_runner;
 mod runner_job_preparation;
-mod sql_store;
+pub(crate) mod sql_store;
 #[cfg(test)]
 pub(crate) use sql_store::{ACTIVE_JOBS_QUERY, PENDING_STEP_DELIVERY_COUNT_QUERY};
 mod store;
@@ -31,6 +31,8 @@ pub(crate) use store::ControllerJobSubmissionOutcome;
 pub(crate) use store::LocalChildStartDiscriminator;
 pub(crate) use store::LocalRunnerJob;
 pub(crate) use store::LocalRunnerJobRequest;
+#[cfg(test)]
+pub(crate) use store::ORCHESTRATION_ADMISSION_SLOTS;
 pub use store::{JobHandle, JobRunner, JobStore, RecoveredTerminalJob};
 pub use summary::{active_runner_job_run_summary, active_runner_job_run_summary_if_durable};
 pub use types::{

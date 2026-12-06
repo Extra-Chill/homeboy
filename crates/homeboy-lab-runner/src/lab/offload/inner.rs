@@ -4,21 +4,11 @@
 use super::*;
 use homeboy_core::build_identity;
 use homeboy_core::secret_env_plan::SECRET_ENV_PLAN_ENV_DELTA_SOURCE;
-
-/// Homeboy-owned Lab artifact directory for a given runner checkout root.
-///
-/// Lab structured output is a Homeboy-owned artifact, not part of the synced
-/// source tree. Writing it inside `checkout_root` made the runner checkout
-/// dirty and the next Lab run failed the dirty-workspace preflight (#6219).
-/// Derive a sibling directory (a `-homeboy-artifacts` suffix on the checkout
-/// path) so the artifact lives OUTSIDE the git checkout and never dirties it.
-pub(crate) fn remote_lab_artifact_dir(checkout_root: &str) -> String {
-    RunnerWorkspaceOutputPaths::artifact_dir_for_workspace(checkout_root)
-}
+use homeboy_lab_contract::lab_workspace_artifact_dir;
 
 /// Job-scoped rig registry rooted in the run-owned artifact sibling.
 pub(crate) fn remote_lab_rig_registry_root(checkout_root: &str) -> String {
-    format!("{}/rig-registry", remote_lab_artifact_dir(checkout_root))
+    format!("{}/rig-registry", lab_workspace_artifact_dir(checkout_root))
 }
 
 pub(crate) fn lab_rig_registry_env(
@@ -45,7 +35,7 @@ pub(crate) fn remote_lab_output_file(checkout_root: &str) -> String {
         .unwrap_or_default();
     format!(
         "{}/homeboy-lab-structured-output-{}.json",
-        remote_lab_artifact_dir(checkout_root),
+        lab_workspace_artifact_dir(checkout_root),
         nonce
     )
 }
@@ -125,7 +115,10 @@ where
     F: FnMut() -> Result<()>,
 {
     check_cancelled()?;
-    ensure_remote_lab_artifact_directory(runner.id.as_str(), &remote_lab_artifact_dir(remote_cwd))?;
+    ensure_remote_lab_artifact_directory(
+        runner.id.as_str(),
+        &lab_workspace_artifact_dir(remote_cwd),
+    )?;
     check_cancelled()?;
 
     let candidate_rig_registry_root = remote_lab_rig_registry_root(remote_cwd);
@@ -159,8 +152,10 @@ where
     }
     let rig_registry_root = (!synced_rigs.is_empty()).then_some(candidate_rig_registry_root);
 
-    let extension_runtime_root =
-        format!("{}/extension-runtime", remote_lab_artifact_dir(remote_cwd));
+    let extension_runtime_root = format!(
+        "{}/extension-runtime",
+        lab_workspace_artifact_dir(remote_cwd)
+    );
     let extension_overlays = crate::materialize_lab_job_extension_overlays(
         runner,
         &extension_runtime_root,
@@ -326,7 +321,7 @@ pub(crate) struct LabDispatchExecutionContext<'a> {
     pub(crate) runner_status: &'a RunnerStatusReport,
     pub(crate) source_path: std::path::PathBuf,
     pub(crate) remote_cwd: String,
-    pub(crate) review_subdirectory: Option<std::path::PathBuf>,
+    pub(crate) command_cwd: String,
     pub(crate) command: Vec<String>,
     pub(crate) remote_command: Vec<String>,
     pub(crate) accepted_extension_settings: Vec<String>,
@@ -388,10 +383,7 @@ fn lab_runner_exec_options(
     RunnerExecOptions {
         execution_context:
             homeboy_core::runner_job_execution_context::RunnerJobExecutionContext::local(executable),
-        cwd: Some(workspace_command_cwd(
-            &context.remote_cwd,
-            context.review_subdirectory.as_deref(),
-        )),
+        cwd: Some(context.command_cwd.clone()),
         project_id: None,
         allow_diagnostic_ssh: false,
         diagnostic_ssh_timeout: None,
@@ -658,9 +650,13 @@ pub(crate) fn exec_lab_context(
                 let reason = health.reason.clone();
                 context.plan = with_step(
                     context.plan,
-                    PlanStep::builder("lab.exec", "lab.exec", PlanStepStatus::Failed)
-                        .skip_reason(reason.clone())
-                        .build(),
+                    homeboy_core::plan::PlanStepBuilder::new(
+                        "lab.exec",
+                        "lab.exec",
+                        PlanStepStatus::Failed,
+                    )
+                    .skip_reason(reason.clone())
+                    .build(),
                 );
                 if let Some(job_id) = in_flight_job_id.as_deref() {
                     crate::observation_health::record_observation_failure(
@@ -764,13 +760,14 @@ pub(crate) fn exec_lab_context(
 
     let in_flight = exec_output.is_in_flight();
     let exec_step = if in_flight {
-        PlanStep::builder("lab.exec", "lab.exec", PlanStepStatus::PartialSuccess)
+        homeboy_core::plan::PlanStepBuilder::new("lab.exec", "lab.exec", PlanStepStatus::PartialSuccess)
             .skip_reason(
                 "controller wait expired after durable runner handoff; remote command outcome remains pending",
             )
             .build()
     } else {
-        PlanStep::builder("lab.exec", "lab.exec", PlanStepStatus::Success).build()
+        homeboy_core::plan::PlanStepBuilder::new("lab.exec", "lab.exec", PlanStepStatus::Success)
+            .build()
     };
     context.plan = with_step(context.plan, exec_step);
     if let Some(run_id) = context.agent_task_run_id.as_deref() {
@@ -833,7 +830,7 @@ pub(crate) fn exec_lab_context(
     if exec_output.mirror_run_id.is_some() {
         context.plan = with_step(
             context.plan,
-            PlanStep::builder(
+            homeboy_core::plan::PlanStepBuilder::new(
                 "lab.mirror_evidence",
                 "lab.mirror_evidence",
                 PlanStepStatus::Success,
@@ -1571,7 +1568,7 @@ pub(crate) fn run_lab_offload_inner(
     if let Some(terminal) = terminal_lab_run_evidence(request.normalized_args, &source_path) {
         plan = with_step(
             plan,
-            PlanStep::builder(
+            homeboy_core::plan::PlanStepBuilder::new(
                 "lab.run_idempotency_guard",
                 "lab.run_idempotency_guard",
                 PlanStepStatus::Success,
@@ -1763,7 +1760,7 @@ pub(crate) fn run_lab_offload_inner(
     )?;
     plan = with_step(
         plan,
-        PlanStep::builder(
+        homeboy_core::plan::PlanStepBuilder::new(
             "lab.runner_homeboy",
             "lab.runner_homeboy",
             if blocking_runner_homeboy_drift {
@@ -1831,7 +1828,7 @@ pub(crate) fn run_lab_offload_inner(
                 let reason = format!("runner capability preflight failed: {}", err.message);
                 plan = with_step(
                     plan,
-                    PlanStep::builder(
+                    homeboy_core::plan::PlanStepBuilder::new(
                         "lab.capability_preflight",
                         "lab.capability_preflight",
                         PlanStepStatus::Failed,
@@ -1882,7 +1879,7 @@ pub(crate) fn run_lab_offload_inner(
                 LabRunnerSelectionSource::Default => {
                     plan = with_step(
                         plan,
-                        PlanStep::builder(
+                        homeboy_core::plan::PlanStepBuilder::new(
                             "lab.capability_preflight",
                             "lab.capability_preflight",
                             PlanStepStatus::Missing,
@@ -2043,7 +2040,7 @@ pub(crate) fn run_lab_offload_inner(
     let mut materialized_workspace = MaterializedWorkspace::new(
         runner_id.to_string(),
         remote_cwd.clone(),
-        Some(remote_lab_artifact_dir(&remote_cwd)),
+        Some(lab_workspace_artifact_dir(&remote_cwd)),
         cleanup_policy,
     );
 
@@ -2240,6 +2237,7 @@ pub(crate) fn run_lab_offload_inner(
     )?;
     merge_managed_service_secret_env(&mut secret_env_handoff, request.durable_agent_task_plan);
     lab_metadata["secret_env_handoff"] = secret_env_handoff.diagnostics.clone();
+    let command_cwd = workspace_command_cwd(&remote_cwd, review_subdirectory.as_deref());
     let mut lab_runner_workload = build_lab_runner_workload_for_dispatched_command(
         LabRunnerWorkloadBuildInput {
             plan: &plan,
@@ -2251,7 +2249,7 @@ pub(crate) fn run_lab_offload_inner(
             runner_mode: status_tunnel_mode(&runner_status).metadata_value(),
             assignment_source: selection.source.metadata_value(),
             status: "offloaded",
-            remote_workspace: Some(&remote_cwd),
+            remote_workspace: Some(&command_cwd),
             fallback_reason: None,
             workspace_mapping_ref: path_materialization_plan.mapping_ref(),
             proof_id: lab_metadata
@@ -2415,7 +2413,7 @@ pub(crate) fn run_lab_offload_inner(
         runner_status: &runner_status,
         source_path,
         remote_cwd,
-        review_subdirectory,
+        command_cwd,
         command,
         remote_command,
         accepted_extension_settings,
@@ -2651,7 +2649,7 @@ pub(crate) fn ensure_lab_offload_streams_not_truncated(
     if !capture.stdout.truncated && !capture.stderr.truncated {
         return Ok(());
     }
-    if structured_output_available || has_recoverable_fuzz_result_artifact(exec_output) {
+    if structured_output_available || has_recoverable_workload_result_artifact(exec_output) {
         return Ok(());
     }
 
@@ -2669,46 +2667,43 @@ pub(crate) fn ensure_lab_offload_streams_not_truncated(
     Err(error)
 }
 
-fn has_recoverable_fuzz_result_artifact(
+fn has_recoverable_workload_result_artifact(
     exec_output: &super::super::super::RunnerExecOutput,
 ) -> bool {
     exec_output
         .artifacts
         .iter()
-        .any(job_artifact_is_fuzz_result)
+        .any(job_artifact_is_workload_result)
         || exec_output.runner_result.as_ref().is_some_and(|result| {
             result
                 .artifact_refs
                 .iter()
-                .any(runner_artifact_is_fuzz_result)
+                .any(runner_artifact_is_workload_result)
         })
 }
 
-fn job_artifact_is_fuzz_result(artifact: &homeboy_core::api_jobs::JobArtifactMetadata) -> bool {
+fn job_artifact_is_workload_result(artifact: &homeboy_core::api_jobs::JobArtifactMetadata) -> bool {
     artifact
         .name
         .as_deref()
-        .is_some_and(artifact_name_or_kind_is_fuzz_result)
+        .is_some_and(artifact_name_or_kind_is_workload_result)
         || artifact
             .metadata
             .as_ref()
             .and_then(|metadata| metadata.get("kind"))
             .and_then(serde_json::Value::as_str)
-            .is_some_and(artifact_name_or_kind_is_fuzz_result)
+            .is_some_and(artifact_name_or_kind_is_workload_result)
 }
 
-fn runner_artifact_is_fuzz_result(artifact: &crate::RunnerArtifactRef) -> bool {
+fn runner_artifact_is_workload_result(artifact: &crate::RunnerArtifactRef) -> bool {
     artifact
         .name
         .as_deref()
-        .is_some_and(artifact_name_or_kind_is_fuzz_result)
+        .is_some_and(artifact_name_or_kind_is_workload_result)
 }
 
-fn artifact_name_or_kind_is_fuzz_result(value: &str) -> bool {
-    matches!(
-        value,
-        "fuzz_results" | "fuzz_result_envelope" | "result_envelope"
-    )
+fn artifact_name_or_kind_is_workload_result(value: &str) -> bool {
+    value == homeboy_core::extension::workload::WORKLOAD_RESULT_ARTIFACT_KIND
 }
 
 #[cfg(test)]
@@ -2907,7 +2902,7 @@ mod tests {
             runner_status: &runner_status,
             source_path: std::path::PathBuf::from("/controller/app"),
             remote_cwd: "/runner/app".to_string(),
-            review_subdirectory: None,
+            command_cwd: "/runner/app".to_string(),
             command: vec!["/runner/admitted-homeboy".to_string(), "bench".to_string()],
             remote_command: Vec::new(),
             accepted_extension_settings: Vec::new(),

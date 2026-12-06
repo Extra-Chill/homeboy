@@ -46,15 +46,9 @@ pub(crate) fn recover_reserved_lab_runner_job_in_store(
         return Ok(false);
     };
     if record
-        .metadata
-        .pointer("/lab_admission_reservation/state")
-        .and_then(Value::as_str)
-        != Some("reserved")
-        || record
-            .metadata
-            .pointer("/lab_admission_reservation/runner_id")
-            .and_then(Value::as_str)
-            != Some(runner_id.as_str())
+        .daemon_run_owner(RunOwnerRole::LabAdmission)
+        .and_then(|job| job.scope.as_deref())
+        != Some(runner_id.as_str())
     {
         return Ok(false);
     }
@@ -95,7 +89,7 @@ pub(crate) fn recover_reserved_lab_runner_job_in_store(
 /// boundary for the eventual authoritative result.
 pub fn has_accepted_runner_handoff(run_id: &str) -> Result<bool> {
     let record = store::read_record(&sanitize_run_id(run_id))?;
-    Ok(is_accepted_runner_handoff(&record))
+    Ok(crate::agent_task_lifecycle::CookRunState::accepted_lab_handoff(&record))
 }
 
 /// Whether a failed Lab handoff may be dispatched again in place: the run is
@@ -105,7 +99,7 @@ pub fn has_accepted_runner_handoff(run_id: &str) -> Result<bool> {
 pub fn preacceptance_retry_safe(run_id: &str) -> Result<bool> {
     let record = store::read_record(&sanitize_run_id(run_id))?;
     Ok(!record.state().is_terminal()
-        && !is_accepted_runner_handoff(&record)
+        && !crate::agent_task_lifecycle::CookRunState::accepted_lab_handoff(&record)
         && !record.has_recorded_provider_progress())
 }
 
@@ -142,12 +136,6 @@ pub fn run_owes_candidate_follow_up_in_store(
                 .is_some_and(|status| matches!(status, "pending" | "failed"))),
         Err(_) => Ok(false),
     }
-}
-
-/// Pure durable-handoff predicate for callers that already hold the lifecycle
-/// record and must not re-enter the store.
-pub(crate) fn is_accepted_runner_handoff(record: &AgentTaskRunRecord) -> bool {
-    CookRunState::accepted_lab_handoff(record)
 }
 
 /// The store-rooted counterpart of [`expire_unaccepted_lab_handoff`].
@@ -237,8 +225,11 @@ pub(crate) fn expire_unaccepted_lab_handoff_in_store(
 pub(crate) fn reconcile_runner_job_state_in_store(
     lifecycle_store: &AgentTaskLifecycleStore,
     record: &mut AgentTaskRunRecord,
+    persist_disconnect: bool,
 ) -> Result<()> {
-    if record.state().is_terminal() || !is_accepted_runner_handoff(record) {
+    if record.state().is_terminal()
+        || !crate::agent_task_lifecycle::CookRunState::accepted_lab_handoff(record)
+    {
         return Ok(());
     }
     let (Some(runner_id), Some(job_id)) = (
@@ -268,13 +259,15 @@ pub(crate) fn reconcile_runner_job_state_in_store(
             } else {
                 terminalize_lost_accepted_lab_job_in_store(lifecycle_store, record, 1)?;
             }
-            record.ensure_metadata_object().insert(
-                "reconciliation".into(),
-                json!({
-                    "reason": "runner_job_absent", "evidence": evidence,
-                }),
-            );
-            lifecycle_store.commit_record(record)?;
+            *record = lifecycle_store
+                .mutate_record(&record.run_id, |stored| {
+                    stored.ensure_metadata_object().insert(
+                        "reconciliation".into(),
+                        json!({"reason": "runner_job_absent", "evidence": evidence}),
+                    );
+                    true
+                })?
+                .expect("reconciliation annotation");
             Ok(())
         }
         super::runner_continuation::RunnerJobReconciliation::LedgerTerminal(status, error) => {
@@ -293,8 +286,24 @@ pub(crate) fn reconcile_runner_job_state_in_store(
             let disconnected = super::runner_continuation::with_runner_continuation(|p| {
                 !p.is_runner_connected(&runner_id)
             });
-            if disconnected {
+            if disconnected && !persist_disconnect {
                 record.annotate_runner_disconnected();
+            } else if disconnected {
+                if let Some(committed) =
+                    lifecycle_store.mutate_record(&record.run_id, |stored| {
+                        if stored.state() != RunExecutionState::Running
+                            || !stored.is_runner_backed()
+                            || stored.runner_disconnected()
+                            || stored.lab_handoff() != record.lab_handoff()
+                        {
+                            return RecordMutation::Skip;
+                        }
+                        stored.annotate_runner_disconnected();
+                        RecordMutation::RenewWorkspace
+                    })?
+                {
+                    *record = committed;
+                }
             }
             Ok(())
         }
@@ -401,34 +410,37 @@ pub(crate) fn terminalize_lost_accepted_lab_job_in_store(
             "accepted_lab_runner_job_lost",
         )
         .map_err(Error::internal_unexpected)?;
-    let mut terminal = crate::agent_task_lifecycle::record_pre_execution_failure_in_store(
+    crate::agent_task_lifecycle::record_pre_execution_failure_in_store(
         lifecycle_store,
         &run_id,
         &plan,
         "accepted_lab_runner_job_lost",
         &error,
     )?;
-    let metadata = terminal.ensure_metadata_object();
-    if service_cleanup != serde_json::json!({ "transport": "local", "services": [] }) {
-        metadata.insert("managed_service_cleanup".to_string(), service_cleanup);
-    }
-    metadata.insert("phase".to_string(), json!("accepted_lab_runner_job_lost"));
-    metadata.insert(
+    *record = lifecycle_store
+        .mutate_record(&run_id, |stored| {
+            let metadata = stored.ensure_metadata_object();
+            if service_cleanup != serde_json::json!({ "transport": "local", "services": [] }) {
+                metadata.insert("managed_service_cleanup".to_string(), service_cleanup);
+            }
+            metadata.insert("phase".to_string(), json!("accepted_lab_runner_job_lost"));
+            metadata.insert(
         "phase_activity".to_string(),
         json!("accepted runner job was confirmed absent across authoritative daemon generations"),
     );
-    metadata.insert(METADATA_KEY_RETRYABLE.to_string(), json!(true));
-    metadata.insert(
-        "lost_accepted_runner_job".to_string(),
-        json!({
-            "runner_id": runner_id,
-            "runner_job_id": runner_job_id,
-            "checked_generations": checked_generations,
-            "safe_next_action": format!("homeboy agent-task retry {run_id} --run"),
-        }),
-    );
-    lifecycle_store.commit_record(&mut terminal)?;
-    *record = terminal;
+            metadata.insert(METADATA_KEY_RETRYABLE.to_string(), json!(true));
+            metadata.insert(
+                "lost_accepted_runner_job".to_string(),
+                json!({
+                    "runner_id": runner_id,
+                    "runner_job_id": runner_job_id,
+                    "checked_generations": checked_generations,
+                    "safe_next_action": format!("homeboy agent-task retry {run_id} --run"),
+                }),
+            );
+            true
+        })?
+        .expect("lost runner annotation");
     Ok(())
 }
 

@@ -1,0 +1,22 @@
+➤ YN0000: · Yarn 4.18.1
+➤ YN0000: ┌ Link step
+➤ YN0007: │ @playwright/browser-chromium@npm:1.57.0 must be built because it never has been before or the last one failed
+➤ YN0007: │ @playwright/browser-firefox@npm:1.57.0 must be built because it never has been before or the last one failed
+➤ YN0000: │ @playwright/browser-chromium@npm:1.57.0 STDERR /workspace/node_modules/playwright-core/lib/server/registry/index.js:1143
+➤ YN0000: │ @playwright/browser-chromium@npm:1.57.0 STDERR       throw new Error(`ERROR: Playwright does not support ${descriptor.name} on ${import_hostPlatform.hostPlatform}`);
+➤ YN0000: │ @playwright/browser-chromium@npm:1.57.0 STDERR             ^
+➤ YN0000: │ @playwright/browser-chromium@npm:1.57.0 STDERR
+➤ YN0000: │ @playwright/browser-chromium@npm:1.57.0 STDERR Error: ERROR: Playwright does not support chromium on ubuntu26.04-x64
+➤ YN0000: │ @playwright/browser-chromium@npm:1.57.0 STDERR     at Registry._downloadExecutable (/workspace/node_modules/playwright-core/lib/server/registry/index.js:1143:13)
+➤ YN0000: │ @playwright/browser-chromium@npm:1.57.0 STDERR     at Registry.install (/workspace/node_modules/playwright-core/lib/server/registry/index.js:1056:24)
+➤ YN0009: │ @playwright/browser-chromium@npm:1.57.0 couldn't be built successfully (exit code 1, logs can be found here: /tmp/xfs-chromium/build.log)
+➤ YN0000: │ @playwright/browser-firefox@npm:1.57.0 STDERR /workspace/node_modules/playwright-core/lib/server/registry/index.js:1143
+➤ YN0000: │ @playwright/browser-firefox@npm:1.57.0 STDERR       throw new Error(`ERROR: Playwright does not support ${descriptor.name} on ${import_hostPlatform.hostPlatform}`);
+➤ YN0000: │ @playwright/browser-firefox@npm:1.57.0 STDERR             ^
+➤ YN0000: │ @playwright/browser-firefox@npm:1.57.0 STDERR
+➤ YN0000: │ @playwright/browser-firefox@npm:1.57.0 STDERR Error: ERROR: Playwright does not support firefox on ubuntu26.04-x64
+➤ YN0000: │ @playwright/browser-firefox@npm:1.57.0 STDERR     at Registry._downloadExecutable (/workspace/node_modules/playwright-core/lib/server/registry/index.js:1143:13)
+➤ YN0000: │ @playwright/browser-firefox@npm:1.57.0 STDERR     at Registry.install (/workspace/node_modules/playwright-core/lib/server/registry/index.js:1056:24)
+➤ YN0009: │ @playwright/browser-firefox@npm:1.57.0 couldn't be built successfully (exit code 1, logs can be found here: /tmp/xfs-firefox/build.log)
+➤ YN0000: └ Completed
+➤ YN0000: · Failed with errors

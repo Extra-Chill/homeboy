@@ -20,12 +20,13 @@ use crate::extension::invoke::{
     build_scenario_runner, provision_declared_helpers, ScenarioRunnerOptions,
 };
 use crate::observation::{
-    finding_records_from_homeboy_findings, ActiveObservation, NewRunRecord, RunRecord, RunStatus,
+    finding_records_from_homeboy_findings, ActiveObservation, RunRecord, RunStatus,
 };
 
 use super::compare::{WorkloadAdapter, WorkloadComparison};
 use super::resolve::ResolvedWorkloadKind;
 use super::safety::DestructiveAuthorization;
+use super::stored::WorkloadRunCases;
 use super::{
     absolute_workload_path, baseline_key, env, safety, RigWorkloadFile,
     SAFETY_CLASS_SOURCE_METADATA_KEY, WORKLOAD_ARTIFACT_KIND, WORKLOAD_COMPARE_METADATA_KEY,
@@ -242,7 +243,7 @@ pub fn run(request: WorkloadRunRequest<'_>) -> Result<WorkloadRunOutcome> {
     metadata[WORKLOAD_COMPARE_METADATA_KEY] =
         serde_json::to_value(&resolved.config.compare).unwrap_or_default();
     let observation = ActiveObservation::start_with_stable_id(
-        NewRunRecord::builder(kind)
+        crate::observation::NewRunRecordBuilder::new(kind)
             .component_id(&resolved.context.component_id)
             .command(request.command.clone())
             .optional_cwd_path(cwd.as_deref())
@@ -424,27 +425,34 @@ pub fn run(request: WorkloadRunRequest<'_>) -> Result<WorkloadRunOutcome> {
     };
     let success = exit_code == 0;
 
+    let mut finish_metadata = serde_json::json!({
+        "status": status.as_str(),
+        "exit_code": exit_code,
+        "success": success,
+        "result_status": result.as_ref().map(|result| result.status.as_str()),
+        "result_error": result_error,
+        "case_totals": result.as_ref().map(WorkloadResult::case_totals),
+        "finding_count": result.as_ref().map(|result| result.findings.len()),
+        "metrics": result.as_ref().map(|result| &result.metrics),
+        "runner_exit_code": output.exit_code,
+        "runner_timed_out": output.timed_out,
+        "baseline": baseline_comparison.as_ref().map(|comparison| serde_json::json!({
+            "status": comparison.status,
+            "regressions": comparison.regressions,
+        })),
+    });
+    if let (Some(target), serde_json::Value::Object(cases)) = (
+        finish_metadata.as_object_mut(),
+        serde_json::to_value(WorkloadRunCases::from_result(
+            result.as_ref(),
+            request.workload_id,
+        ))
+        .unwrap_or_default(),
+    ) {
+        target.extend(cases);
+    }
     let finished = observation
-        .try_finish_with_merged_metadata(
-            status,
-            serde_json::json!({
-                "status": status.as_str(),
-                "exit_code": exit_code,
-                "success": success,
-                "workload_id": result.as_ref().and_then(|result| result.workload_id.clone()).or(request.workload_id.map(str::to_string)),
-                "result_status": result.as_ref().map(|result| result.status.as_str()),
-                "result_error": result_error,
-                "case_totals": result.as_ref().map(WorkloadResult::case_totals),
-                "finding_count": result.as_ref().map(|result| result.findings.len()),
-                "metrics": result.as_ref().map(|result| result.metrics.clone()),
-                "runner_exit_code": output.exit_code,
-                "runner_timed_out": output.timed_out,
-                "baseline": baseline_comparison.as_ref().map(|comparison| serde_json::json!({
-                    "status": comparison.status,
-                    "regressions": comparison.regressions,
-                })),
-            }),
-        )
+        .try_finish_with_merged_metadata(status, finish_metadata)
         .map_err(&interrupted)?;
     run_dir.finish(success);
 

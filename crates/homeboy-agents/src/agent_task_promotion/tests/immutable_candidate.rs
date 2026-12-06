@@ -1,6 +1,6 @@
 //! Fresh promotion must use Git objects, never patch evidence.
 use super::super::promote::{
-    promote_with_provider_and_checkpoint_in_observation_store, CandidateDestinationMoved,
+    promote_with_provider_and_checkpoint_in_observation_store, CandidateDestinationBaseMismatch,
     CandidateTreeMismatch,
 };
 use super::super::types::AgentTaskPromotionStatus;
@@ -133,15 +133,25 @@ fn ordered_fail_fast_inherited_then(
     });
 }
 
+/// A gate that also fails on base does not verify the candidate (#19943):
+/// it keeps its baseline-red evidence but still blocks finalization.
 #[test]
-fn ordered_fail_fast_inherited_then_passing_gate_promotes() {
+fn ordered_fail_fast_inherited_then_passing_gate_blocks_on_the_inherited_gate() {
     ordered_fail_fast_inherited_then("test -f provider", |report| {
         assert_eq!(
             report.deterministic_gates[1].status,
             crate::agent_task_gate::AgentTaskGateStatus::Succeeded
         );
-        assert_eq!(report.status, AgentTaskPromotionStatus::Applied);
-        assert!(report.applied_with_passing_verdict());
+        assert_eq!(
+            report.status,
+            AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed)
+        );
+        assert!(!report.applied_with_passing_verdict());
+        let blockers: Vec<_> = report
+            .finalization_blocking_gates()
+            .map(|gate| gate.id.as_str())
+            .collect();
+        assert_eq!(blockers, ["gate-1"]);
         assert!(report
             .operator_notification
             .message
@@ -157,14 +167,14 @@ fn ordered_fail_fast_inherited_then_regression_reports_the_second_gate() {
             AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed)
         );
         let blockers: Vec<_> = report.finalization_blocking_gates().collect();
-        assert_eq!(blockers.len(), 1);
-        assert_eq!(blockers[0].id, "gate-2");
+        assert_eq!(blockers.len(), 2);
+        assert_eq!(blockers[1].id, "gate-2");
         assert_eq!(
-            blockers[0].status,
+            blockers[1].status,
             crate::agent_task_gate::AgentTaskGateStatus::Failed
         );
         assert_eq!(
-            blockers[0].baseline_comparison.as_ref().unwrap().result,
+            blockers[1].baseline_comparison.as_ref().unwrap().result,
             crate::agent_task_gate::AgentTaskGateDifferentialResult::CandidateRegression
         );
         assert!(report
@@ -285,7 +295,7 @@ fn ignored_local_pr_head_is_preserved_and_aligned_but_unrelated_movement_is_refu
         .unwrap_err();
         assert!(error
             .to_string()
-            .contains("candidate destination HEAD moved"));
+            .contains("differs from the candidate base"));
         assert_eq!(git_head(repo, "HEAD"), unrelated);
         assert!(!repo.join("dirty").exists());
 
@@ -344,7 +354,7 @@ fn moved_destination_is_a_typed_error_and_never_materializes() {
         .unwrap_err();
         assert!(std::error::Error::source(&error)
             .unwrap()
-            .downcast_ref::<CandidateDestinationMoved>()
+            .downcast_ref::<CandidateDestinationBaseMismatch>()
             .is_some());
         assert_eq!(git_head(repo, "HEAD"), head);
         assert!(!repo.join("dirty").exists());
@@ -440,6 +450,111 @@ fn an_earlier_attempts_candidate_at_head_is_superseded_by_the_retry() {
             );
         });
     }
+}
+
+#[test]
+fn regate_reapplies_rebased_pr_candidate() {
+    fixture(|repo, candidate, store| {
+        // The published PR and the provider's rebased HEAD diverged. Harvest
+        // retained both parents, with the published PR as the promotion base.
+        let trunk = candidate.base_sha;
+        std::fs::write(repo.join("old-pr-only"), "old PR contents\n").unwrap();
+        git(repo, &["add", "old-pr-only"]);
+        git(repo, &["commit", "-m", "published PR"]);
+        let published = git_head(repo, "HEAD");
+        let rebased = git_head(repo, &format!("{}^", candidate.candidate_sha));
+        let candidate_sha = homeboy_core::git::run_git_trimmed(
+            repo,
+            &[
+                "commit-tree",
+                &candidate.tree_sha,
+                "-p",
+                &published,
+                "-p",
+                &rebased,
+                "-m",
+                "harvested rebase",
+            ],
+        )
+        .unwrap();
+        git(
+            repo,
+            &["update-ref", "refs/homeboy/candidates/test", &candidate_sha],
+        );
+        let candidate = AgentTaskCandidate {
+            base_sha: published.clone(),
+            candidate_sha,
+            tree_sha: candidate.tree_sha,
+        };
+        let mut options = request(repo, Some(candidate.clone()));
+        options.source_run_id = Some("test".into());
+        let mut source: Value = serde_json::from_str(&options.source).unwrap();
+        source["metadata"]["candidate_harvest_shape"] = json!("rebased_head_merged");
+        source["metadata"]["source_provenance"]["cook_pr_head_resolution"] = json!({
+            "source": "fetched_remote_pr_head", "remote_head": published, "local_head": published,
+        });
+        options.source = source.to_string();
+        let mut provider = FakePromotionWorkspaceProvider {
+            workspace_path: Some(repo.into()),
+            ..Default::default()
+        };
+        provider.run_verify_command = true;
+        options.gates.verify = vec!["exit 1".into()];
+        options.gates.repro = options.gates.verify.clone();
+        let failed = promote_with_provider_and_checkpoint_in_observation_store(
+            options.clone(),
+            &mut provider,
+            &mut |_| Ok(()),
+            store,
+        )
+        .unwrap();
+        assert!(failed.status.gate_failed());
+        let checkpoint = serde_json::to_value(failed).unwrap();
+
+        // A regate should run the replacement command on the restored tree,
+        // not silently accept the old PR head or a previous gate verdict.
+        git(repo, &["reset", "--hard", &published]);
+        options.gates.verify = vec!["grep -qx uncommitted dirty && test ! -e old-pr-only".into()];
+        let regate = || {
+            super::super::resume_promoted_patch_replacement_gates_in_observation_store(
+                options.clone(),
+                repo,
+                &checkpoint,
+                store,
+                || Ok(()),
+            )
+        };
+
+        std::fs::write(repo.join("base"), "operator edit\n").unwrap();
+        assert_eq!(
+            regate().unwrap_err().details["kind"],
+            "candidate_tree_mismatch"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("base")).unwrap(),
+            "operator edit\n"
+        );
+        git(repo, &["reset", "--hard", &trunk]);
+        assert_eq!(
+            regate().unwrap_err().details["kind"],
+            "candidate_tree_mismatch"
+        );
+        assert_eq!(git_head(repo, "HEAD"), trunk);
+        git(repo, &["reset", "--hard", &published]);
+
+        let regated = regate().expect("regate the harvested rebase from the published PR head");
+        assert_eq!(regated.status, AgentTaskPromotionStatus::Applied);
+        assert_eq!(regated.candidate, Some(candidate.clone()));
+        assert_eq!(
+            regated.deterministic_gates[0].status,
+            crate::agent_task_gate::AgentTaskGateStatus::Succeeded
+        );
+        assert_eq!(git_head(repo, "HEAD"), published);
+        assert_eq!(
+            crate::agent_task_candidate_tree::workspace_tree(repo).unwrap(),
+            candidate.tree_sha
+        );
+    });
 }
 
 /// Gate feedback onto a destination that never received the previous
@@ -596,6 +711,44 @@ fn gate_feedback_applies_after_a_failed_gate_restores_its_workspace() {
             }
         });
     }
+}
+
+/// #20217: a passing gate that rewrites and stages tracked files must not
+/// leave those writes in the destination a later Cook will reuse.
+#[test]
+fn passing_gate_writes_do_not_persist_in_the_destination() {
+    fixture(|repo, candidate, store| {
+        let mut provider = FakePromotionWorkspaceProvider {
+            run_verify_command: true,
+            workspace_path: Some(repo.into()),
+            ..Default::default()
+        };
+        let mut options = request(repo, Some(candidate.clone()));
+        options.gates.verify = vec![
+            "printf 'pin downgrade\\n' > base; printf 'lock\\n' > gate-created; git add base gate-created".into(),
+        ];
+        let report = promote_with_provider_and_checkpoint_in_observation_store(
+            options,
+            &mut provider,
+            &mut |_| Ok(()),
+            store,
+        )
+        .unwrap();
+        assert_eq!(
+            report.status,
+            super::super::AgentTaskPromotionStatus::Applied
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("base")).unwrap(),
+            "base\n"
+        );
+        assert!(!repo.join("gate-created").exists());
+        let index = homeboy_core::git::run_git(repo, &["write-tree"], "destination index")
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(index, candidate.tree_sha);
+    });
 }
 
 #[test]

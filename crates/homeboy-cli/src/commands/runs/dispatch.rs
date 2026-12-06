@@ -10,8 +10,8 @@ use homeboy::core::paths::PathRoots;
 use homeboy::core::Error;
 
 use super::types::{
-    RunsArgs, RunsArtifactArgs, RunsArtifactCommand, RunsArtifactGetArgs, RunsArtifactsArgs,
-    RunsCommand, RunsOutput,
+    RunsArgs, RunsArtifactArgs, RunsArtifactCommand, RunsArtifactGetArgs, RunsArtifactShowArgs,
+    RunsArtifactsArgs, RunsCommand, RunsOutput,
 };
 use super::CmdResult;
 use super::{
@@ -139,6 +139,15 @@ impl RunsArgs {
         Ok(RunsMarkdown(markdown))
     }
 
+    pub(crate) fn into_artifact_show(self) -> Result<RunsArtifactShowArgs, Self> {
+        match self.command {
+            RunsCommand::Artifact(RunsArtifactArgs {
+                command: RunsArtifactCommand::Show(args),
+            }) => Ok(args),
+            _ => Err(self),
+        }
+    }
+
     pub(crate) fn is_bundle_export(&self) -> bool {
         matches!(self.command, RunsCommand::Export(_))
     }
@@ -255,17 +264,34 @@ pub fn run(args: RunsArgs) -> CmdResult<RunsOutput> {
             0,
         ));
     }
-    if args.workflow_reader_id().is_some() || args.workflow_discovery() {
-        return super::workflow::run(args);
-    }
     if let RunsCommand::List(list) = &args.command {
         super::cook::validate_discovery(list)?;
+    }
+    if args.workflow_reader_id().is_some() || args.workflow_discovery() {
+        return super::workflow::run(args);
     }
     if args.cook_discovery() {
         let RunsCommand::List(list) = args.command else {
             unreachable!()
         };
         return super::cook::discover(list).map(|(value, code)| (RunsOutput::Cook(value), code));
+    }
+    // Lease release and in-step artifact registration act on the rig lease and
+    // the active run's manifest; neither reads the observation store.
+    if let RunsCommand::Resources(resources::RunsResourcesArgs {
+        release_lock: Some(rig_id),
+        force,
+        ..
+    }) = &args.command
+    {
+        let roots = PathRoots::from_environment()?;
+        return resources::release_rig_lock(roots.config(), rig_id, *force);
+    }
+    if let RunsCommand::Artifact(RunsArtifactArgs {
+        command: RunsArtifactCommand::Register(register),
+    }) = &args.command
+    {
+        return handlers::artifact_register(register);
     }
     // Durable events must not depend on opening the observation store.
     if let RunsCommand::Logs(args) = args.command {

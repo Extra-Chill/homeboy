@@ -398,7 +398,7 @@ fn artifact_route_response(
     target: &str,
     mut headers: Vec<(String, String)>,
 ) -> Result<Option<ArtifactOriginResponse>> {
-    let Some(response) = daemon::artifact_response_for_path(target) else {
+    let Some(response) = daemon::artifact_download::route(target) else {
         return Ok(None);
     };
     let Some(artifact) = response.artifact else {
@@ -489,7 +489,7 @@ fn reason(status: u16) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::observation::{NewRunRecord, ObservationStore};
+    use crate::observation::ObservationStore;
     use crate::test_support::{env_lock, EnvVarGuard};
 
     #[test]
@@ -605,7 +605,7 @@ mod tests {
             std::fs::write(&artifact_path, br#"{"ok":true}"#).expect("write artifact");
             let store = ObservationStore::open_initialized().expect("store");
             let run = store
-                .start_run(NewRunRecord::builder("bench").build())
+                .start_run(crate::observation::NewRunRecordBuilder::new("bench").build())
                 .expect("run");
             let artifact = store
                 .record_artifact(&run.id, "report", &artifact_path)
@@ -647,7 +647,7 @@ mod tests {
             );
             let store = ObservationStore::open_initialized().expect("store");
             let run = store
-                .start_run(NewRunRecord::builder("runner-exec").build())
+                .start_run(crate::observation::NewRunRecordBuilder::new("runner-exec").build())
                 .expect("run");
             let fixture = [
                 ("source", "source.png", b"source bytes".as_slice()),

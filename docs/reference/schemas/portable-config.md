@@ -88,7 +88,7 @@ Without `lock`, existing provider-backed locked-version lookup and refresh
 behavior are unchanged. GitHub sources accept stable `v?<semver>` release
 tags, excluding drafts and prereleases. npm sources use `dist-tags.latest`.
 Source failures are unresolvable, never current. Version-file paths must
-resolve within the checkout. See [deps commands](../../commands/deps.md#plain-version-pins)
+resolve within the checkout. See [deps commands](../../commands/component-deps.md#plain-version-pins)
 for complete examples and breaking-verdict behavior.
 
 ## Usage
@@ -123,8 +123,8 @@ homeboy component create --local-path /path/to/repo --changelog-target "CHANGELO
 | `extract_command` | Post-upload command (supports `{artifact}`, `{targetDir}`) |
 | `version_targets` | Version detection patterns (`file`, `pattern`, optional `artifact_path`) |
 | `changelog_target` | Path to changelog file |
-| `scripts` | Optional component-owned `lint`, `test`, `build`, `bench`, and `trace` shell commands |
-| `deps` | Declarative dependency manifest (`provider`, `commands`, `outputs`, `packages`); see [deps](../../commands/deps.md) |
+| `scripts` | Optional component-owned `lint`, `test`, `build`, and `bench` shell commands |
+| `deps` | Declarative dependency manifest (`provider`, `commands`, `outputs`, `packages`); see [deps](../../commands/component-deps.md) |
 | `runtimes` | Runtime IDs mapped to version requirements, independent of extensions |
 | `extensions` | Extension configuration (e.g., `{"wordpress": {}}`) |
 | `capability_extensions` | Optional explicit extension ownership by capability label (e.g., `{"deps": "nodejs"}`) when more than one linked extension supports the same capability |

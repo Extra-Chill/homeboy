@@ -288,11 +288,11 @@ fn missing_linked_source_gets_rig_source_diagnostic_not_not_found_hint() {
     assert!(err
         .hints
         .iter()
-        .any(|hint| hint.message.contains("homeboy rig sources list")));
+        .any(|hint| hint.message.contains("homeboy rig install list")));
     assert!(err
         .hints
         .iter()
-        .any(|hint| hint.message.contains("homeboy rig sources remove")));
+        .any(|hint| hint.message.contains("homeboy rig install remove")));
     assert!(!list_ids(&test_config_root())
         .expect("list ids")
         .contains(&"alpha".to_string()));
@@ -411,7 +411,7 @@ fn update_all_reports_broken_sources_and_continues() {
 
     // No selector refreshes every source, same as `update_all_sources`.
     let result =
-        update_source(&test_config_root(), None).expect("update all continues after broken source");
+        update_all_sources(&test_config_root()).expect("update all continues after broken source");
 
     assert_eq!(result.failed.len(), 1);
     assert_eq!(result.failed[0].source, broken_source);
@@ -450,7 +450,7 @@ fn refresh_source_selector_updates_recorded_package() {
     let package_id = list_sources(&test_config_root()).expect("sources").sources[0]
         .package_id
         .clone();
-    let result = update_source(&test_config_root(), Some(&package_id)).expect("refresh source");
+    let result = update_source(&test_config_root(), &package_id).expect("refresh source");
 
     assert_eq!(result.updated.len(), 1);
     assert_eq!(result.updated[0].id, "alpha");

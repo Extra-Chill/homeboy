@@ -1,15 +1,15 @@
-use homeboy::core::api_jobs;
-use homeboy::core::artifact_address::ArtifactAddress;
 use homeboy::core::execution_contract::{encode_uri_component, EXECUTION_CONTRACT};
-use homeboy::core::observation::evidence_report::directory_publication_guidance;
 use homeboy::core::observation::ArtifactRecord;
 use homeboy::core::resource_lifecycle_index::resource_lifecycle_index_from_artifacts;
 use homeboy::core::Error;
 use homeboy::runner::runners as runner;
 
+use super::common::{
+    active_runner_job_run_summary_if_durable, directory_publication_guidance_for_artifacts,
+};
 use super::types::{
     actionable_for_run_list, RunsArtifactGetArgs, RunsArtifactPage, RunsArtifactPathGuide,
-    RunsArtifactsArgs, RunsArtifactsOutput, RunsDirectoryArtifactPublicationGuidance,
+    RunsArtifactsArgs, RunsArtifactsOutput,
 };
 use super::{remote_artifact, CmdResult, RunSummary, RunsListArgs, RunsListOutput, RunsOutput};
 
@@ -228,27 +228,6 @@ fn append_missing_run_summaries(runs: &mut Vec<RunSummary>, jobs: Vec<RunSummary
     }
 }
 
-fn active_runner_job_run_summary_if_durable(
-    job: api_jobs::ActiveRunnerJobSummary,
-) -> Option<RunSummary> {
-    let summary = api_jobs::active_runner_job_run_summary_if_durable(job)?;
-    Some(RunSummary {
-        id: summary.id,
-        kind: summary.kind,
-        status: summary.status,
-        started_at: summary.started_at,
-        finished_at: None,
-        component_id: None,
-        rig_id: None,
-        git_sha: None,
-        command: Some(summary.command),
-        cwd: summary.cwd,
-        status_note: Some(summary.status_note),
-        artifact_index: None,
-        sub_runs: Vec::new(),
-    })
-}
-
 pub(crate) fn runner_artifacts(runner_id: &str, args: &RunsArtifactsArgs) -> CmdResult<RunsOutput> {
     let run_id = &args.run_id;
     let query = artifact_query(args);
@@ -284,7 +263,6 @@ pub(crate) fn runner_artifacts(runner_id: &str, args: &RunsArtifactsArgs) -> Cmd
             directory_publication,
             preview_entrypoints: Vec::new(),
             matrix_summary: None,
-            fuzz_result_envelopes: Vec::new(),
             pull: None,
         }),
         0,
@@ -317,24 +295,6 @@ fn artifact_query(args: &RunsArtifactsArgs) -> String {
     (!query.is_empty())
         .then(|| format!("?{}", query.join("&")))
         .unwrap_or_default()
-}
-
-fn directory_publication_guidance_for_artifacts(
-    artifacts: &[ArtifactRecord],
-) -> Vec<RunsDirectoryArtifactPublicationGuidance> {
-    artifacts
-        .iter()
-        .filter_map(|artifact| {
-            let address = ArtifactAddress::from_record(artifact);
-            directory_publication_guidance(artifact, &address).map(|guidance| {
-                RunsDirectoryArtifactPublicationGuidance {
-                    artifact_id: artifact.id.clone(),
-                    kind: artifact.kind.clone(),
-                    guidance,
-                }
-            })
-        })
-        .collect()
 }
 
 fn resolve_runner_artifact_record(
@@ -607,7 +567,7 @@ mod tests {
         let persisted = || {
             vec![summary(
                 "durable-run-1",
-                "homeboy bench",
+                "homeboy workload run --kind bench",
                 "2026-07-06T00:00:00Z",
             )]
         };
@@ -628,7 +588,10 @@ mod tests {
         let mut runs = persisted();
         append_missing_run_summaries(&mut runs, jobs(), 20);
         assert_eq!(runs.len(), 2);
-        assert_eq!(runs[0].command.as_deref(), Some("homeboy bench"));
+        assert_eq!(
+            runs[0].command.as_deref(),
+            Some("homeboy workload run --kind bench")
+        );
         assert_eq!(runs[1].id, "runner-job-job-2");
         assert_eq!(runs[1].cwd.as_deref(), Some("/srv/homeboy"));
 
@@ -647,7 +610,7 @@ mod tests {
             source: "runner-daemon".to_string(),
             kind: "runner.exec".to_string(),
             status: JobStatus::Running,
-            command: "homeboy bench homeboy".to_string(),
+            command: "homeboy workload run --kind bench homeboy".to_string(),
             cwd: Some("/srv/homeboy".to_string()),
             started_at_ms: 1_700_000_000_000,
             updated_at_ms: 1_700_000_001_000,
@@ -736,8 +699,16 @@ mod tests {
     #[test]
     fn remote_command_and_time_filters_apply() {
         let mut runs = vec![
-            summary("r1", "homeboy bench alpha", "2026-07-20T00:00:00Z"),
-            summary("r2", "homeboy trace beta", "2026-07-23T00:00:00Z"),
+            summary(
+                "r1",
+                "homeboy workload run --kind bench alpha",
+                "2026-07-20T00:00:00Z",
+            ),
+            summary(
+                "r2",
+                "homeboy workload run --kind trace beta",
+                "2026-07-23T00:00:00Z",
+            ),
         ];
         let mut args = list_args();
         args.command_contains = Some("trace".to_string());
@@ -746,8 +717,16 @@ mod tests {
         assert_eq!(runs[0].id, "r2");
 
         let mut runs = vec![
-            summary("r1", "homeboy bench alpha", "2026-07-20T00:00:00Z"),
-            summary("r2", "homeboy trace beta", "2026-07-23T00:00:00Z"),
+            summary(
+                "r1",
+                "homeboy workload run --kind bench alpha",
+                "2026-07-20T00:00:00Z",
+            ),
+            summary(
+                "r2",
+                "homeboy workload run --kind trace beta",
+                "2026-07-23T00:00:00Z",
+            ),
         ];
         let mut args = list_args();
         args.since = Some("2026-07-22T00:00:00Z".to_string());

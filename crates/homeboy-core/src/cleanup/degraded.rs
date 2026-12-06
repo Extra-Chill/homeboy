@@ -45,10 +45,10 @@
 //!   quietly omitted or dishonestly counted.
 //! * [`crate::cleanup::leaked_test_homes::cleanup_leaked_test_homes`] —
 //!   genuinely store-free, and the largest single reclaim on a host that has
-//!   been killing test processes. Its ownership proof is a filename prefix plus
-//!   a `kill(pid, 0)`; neither reads a row. It belongs in a degraded sweep
-//!   precisely because the state it reclaims from — a host under disk pressure
-//!   after OOM kills — is the state that shuts the store in the first place
+//!   been killing test processes. It checks the PID from the filename with
+//!   the shared process-liveness primitive, without reading a row. It belongs
+//!   in a degraded sweep precisely because a host under disk pressure after
+//!   OOM kills is also the state that shuts the store in the first place
 //!   (#11073).
 //!
 //! # Why this is not just "let each category fail"

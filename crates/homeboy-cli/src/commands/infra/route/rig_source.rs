@@ -61,9 +61,6 @@ pub(super) fn run_rig_source_management_on_runner(
     // The controller writes the runner's stdout as the output artifact. Request
     // structured stdout explicitly rather than saving the compact listing.
     if output_file.is_some() && source_list_json == Some(false) {
-        if command.last().is_some_and(|arg| arg == "sources") {
-            command.push("list".to_string());
-        }
         command.push("--json".to_string());
     }
     if let Some(source_root) = rig_install_source_root.as_deref() {
@@ -199,6 +196,11 @@ pub(super) fn rig_install_source_arg(command: &[String]) -> Option<String> {
         }
         if arg.starts_with('-') {
             continue;
+        }
+        // `rig install list|update|remove` manage installed sources; they
+        // carry no package path to sync.
+        if matches!(arg.as_str(), "list" | "update" | "remove") {
+            return None;
         }
         return Some(arg.clone());
     }

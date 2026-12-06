@@ -1,5 +1,6 @@
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use hmac::{Hmac, Mac};
+use homeboy_engine_primitives::bounded_io::{read_bounded, BoundedRead, CaptureMode};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::io::{Read, Write};
@@ -222,12 +223,26 @@ impl AgentTaskAcceptanceVerifier for CommandAcceptanceVerifier {
         let (stdout_sender, stdout_receiver) = mpsc::sync_channel(1);
         let stdout_deadline = io_deadline.clone();
         let _ = std::thread::spawn(move || {
-            let _ = stdout_sender.send(read_bounded(&mut stdout, limit, &stdout_deadline));
+            let _ = stdout_sender.send(read_bounded(
+                VerifierPipe {
+                    reader: &mut stdout,
+                    deadline: &stdout_deadline,
+                },
+                limit,
+                CaptureMode::DrainPrefix,
+            ));
         });
         let (stderr_sender, stderr_receiver) = mpsc::sync_channel(1);
         let stderr_deadline = io_deadline.clone();
         let _ = std::thread::spawn(move || {
-            let _ = stderr_sender.send(read_bounded(&mut stderr, limit, &stderr_deadline));
+            let _ = stderr_sender.send(read_bounded(
+                VerifierPipe {
+                    reader: &mut stderr,
+                    deadline: &stderr_deadline,
+                },
+                limit,
+                CaptureMode::DrainPrefix,
+            ));
         });
         let writer_deadline = io_deadline.clone();
         // The writer owns stdin and observes the same drain deadline. Dropping
@@ -265,27 +280,27 @@ impl AgentTaskAcceptanceVerifier for CommandAcceptanceVerifier {
         finish_process_io(&io_deadline);
         let stdout = receive_process_io(&stdout_receiver, &io_deadline);
         let stderr = receive_process_io(&stderr_receiver, &io_deadline);
-        if !stdout.complete || !stderr.complete {
+        let (Some(stdout), Some(stderr)) = (stdout, stderr) else {
             return Err(Error::validation_invalid_argument(
                 "acceptance",
                 "acceptance verifier output capture was incomplete",
                 None,
                 None,
             ));
-        }
+        };
         if stdout.truncated || stderr.truncated || !status.success() {
             return Err(Error::validation_invalid_argument(
                 "acceptance",
                 format!(
                     "acceptance verifier failed: {}",
-                    redact_verifier_output(&stderr.output, &request.token)
+                    redact_verifier_output(&String::from_utf8_lossy(&stderr.bytes), &request.token)
                 ),
                 None,
                 None,
             ));
         }
         let verdict: CommandAcceptanceVerdict =
-            serde_json::from_str(&stdout.output).map_err(|_| {
+            serde_json::from_str(&String::from_utf8_lossy(&stdout.bytes)).map_err(|_| {
                 Error::validation_invalid_argument(
                     "acceptance",
                     "acceptance verifier returned an invalid structured verdict",
@@ -419,64 +434,41 @@ fn process_io_finished(deadline: &Mutex<Option<Instant>>) -> bool {
         .is_some_and(|deadline| Instant::now() >= deadline)
 }
 
-struct ProcessCapture {
-    output: String,
-    truncated: bool,
-    complete: bool,
-}
-
 fn receive_process_io(
-    receiver: &mpsc::Receiver<ProcessCapture>,
+    receiver: &mpsc::Receiver<std::io::Result<BoundedRead>>,
     deadline: &Mutex<Option<Instant>>,
-) -> ProcessCapture {
+) -> Option<BoundedRead> {
     let deadline = deadline
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .expect("process I/O deadline is set before receiving capture");
-    match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-        Ok(capture) => capture,
-        // The reader owns its pipe and will close it after seeing the deadline.
-        // A detached capture cannot establish that its output was complete.
-        Err(_) => ProcessCapture {
-            output: String::new(),
-            truncated: false,
-            complete: false,
-        },
-    }
+    receiver
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .ok()?
+        .ok()
 }
 
-fn read_bounded(
-    reader: &mut impl Read,
-    limit: usize,
-    deadline: &Mutex<Option<Instant>>,
-) -> ProcessCapture {
-    let mut bytes = Vec::new();
-    let mut buffer = [0u8; 8192];
-    let mut truncated = false;
-    let complete = loop {
-        match reader.read(&mut buffer) {
-            Ok(0) => break true,
-            Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                if process_io_finished(deadline) {
-                    break false;
-                }
-                std::thread::sleep(Duration::from_millis(5));
+struct VerifierPipe<'a, R> {
+    reader: R,
+    deadline: &'a Mutex<Option<Instant>>,
+}
+
+impl<R: Read> Read for VerifierPipe<'_, R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            let result = self.reader.read(buffer);
+            if matches!(result, Ok(0)) {
+                return result;
             }
-            Err(_) => break false,
-            Ok(count) => {
-                let available = limit.saturating_sub(bytes.len());
-                bytes.extend_from_slice(&buffer[..count.min(available)]);
-                truncated |= count > available;
-                if process_io_finished(deadline) {
-                    break false;
-                }
+            if process_io_finished(self.deadline) {
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
+            if matches!(&result, Err(error) if error.kind() == std::io::ErrorKind::WouldBlock) {
+                std::thread::sleep(Duration::from_millis(5));
+            } else {
+                return result;
             }
         }
-    };
-    ProcessCapture {
-        output: String::from_utf8_lossy(&bytes).to_string(),
-        truncated,
-        complete,
     }
 }
 
@@ -726,14 +718,41 @@ mod tests {
     {
         let request = request("token");
         let output = signed_output(&request);
+        // Dropping the directory releases the descendant after the assertions,
+        // including on panic, without depending on a PID or a fixed lifetime.
+        let hold_open = tempfile::tempdir().unwrap();
         let file = script(&format!(
-            "perl -MPOSIX -e 'exit 0 if fork; POSIX::setsid() or die $!; sleep 1'\nprintf '%s' '{}'\nexit 0",
+            r#"perl -MPOSIX -e '
+                pipe(my $ready_read, my $ready_write) or die $!;
+                my $pid = fork();
+                defined $pid or die $!;
+                if ($pid) {{
+                    close $ready_write;
+                    sysread($ready_read, my $ready, 1) or die "descendant did not signal readiness";
+                    exit 0;
+                }}
+                close $ready_read;
+                POSIX::setsid() or die $!;
+                close STDIN or die $!;
+                close STDOUT or die $!;
+                # Signal the parent only once stderr is the sole verifier pipe held open.
+                syswrite($ready_write, "1") or die $!;
+                close $ready_write;
+                while (-d $ARGV[0]) {{ select(undef, undef, undef, 0.01); }}
+            ' "$1" || exit 1
+            printf '%s' '{}'"#,
             output.replace('\'', "'\\''")
         ));
         let started = Instant::now();
-        let error = verifier(vec![file.display().to_string()], 10_000)
-            .verify_acceptance(&request)
-            .unwrap_err();
+        let error = verifier(
+            vec![
+                file.display().to_string(),
+                hold_open.path().to_str().unwrap().to_owned(),
+            ],
+            10_000,
+        )
+        .verify_acceptance(&request)
+        .unwrap_err();
         assert!(
             error.message.contains("output capture was incomplete"),
             "unexpected verification error: {}",

@@ -2,6 +2,7 @@
 //! the fixers are allowed to keep, release-owned file protection, and the
 //! callable-signature guard.
 
+use crate::paths::{normalize_repo_path, RepoPathPolicy};
 use homeboy_core::component::Component;
 use homeboy_core::git;
 use homeboy_core::Error;
@@ -314,7 +315,9 @@ pub(super) fn lint_finding_scope_files(
         } else {
             path
         };
-        if let Some(normalized) = normalize_relative_release_path(&path.to_string_lossy()) {
+        if let Some(normalized) =
+            normalize_repo_path(&path.to_string_lossy(), RepoPathPolicy::Strict)
+        {
             files.insert(normalized);
         }
     }
@@ -341,38 +344,20 @@ pub(super) fn release_owned_file_paths(component: &Component) -> BTreeSet<String
     let mut paths = BTreeSet::new();
 
     if let Some(changelog) = component.changelog_target.as_deref() {
-        if let Some(path) = normalize_relative_release_path(changelog) {
+        if let Some(path) = normalize_repo_path(changelog, RepoPathPolicy::Strict) {
             paths.insert(path);
         }
     }
 
     if let Some(targets) = component.version_targets.as_deref() {
         for target in targets {
-            if let Some(path) = normalize_relative_release_path(&target.file) {
+            if let Some(path) = normalize_repo_path(&target.file, RepoPathPolicy::Strict) {
                 paths.insert(path);
             }
         }
     }
 
     paths
-}
-
-fn normalize_relative_release_path(path: &str) -> Option<String> {
-    let path = Path::new(path);
-    if path.is_absolute() {
-        return None;
-    }
-
-    let mut parts = Vec::new();
-    for component in path.components() {
-        match component {
-            std::path::Component::Normal(part) => parts.push(part.to_string_lossy().to_string()),
-            std::path::Component::CurDir => {}
-            _ => return None,
-        }
-    }
-
-    (!parts.is_empty()).then(|| parts.join("/"))
 }
 
 #[cfg(test)]
