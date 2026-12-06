@@ -4,6 +4,17 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.534.0] - 2026-12-06
+
+### Added
+- infer package-scoped Cook test gates
+
+### Fixed
+- attribute attempt timings and consolidate Lab gate preflight
+- keep Lab admission within budget and hold transient capacity in the queue
+- cancel stops the Cook process tree and releases its worktree lease
+- admit cook-batch instance before gate preflight
+
 ## [0.533.1] - 2026-12-06
 
 ### Changed
