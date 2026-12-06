@@ -2,6 +2,11 @@
 
 All notable changes to the **wordpress** extension will be documented in this file.
 
+## [4.1.2] - 2026-12-06
+
+### Fixed
+- never downgrade a managed release symlink on a failed release-layout precondition
+
 ## [4.1.1] - 2026-12-05
 
 ### Changed
