@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.535.1] - 2026-12-06
+
+### Fixed
+- give moved-target re-verification a real verdict on recover
+
 ## [0.535.0] - 2026-12-06
 
 ### Changed
