@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.535.2] - 2026-12-06
+
+### Fixed
+- run transports from the config root so a deleted Cook worktree can't drop alerts
+
 ## [0.535.1] - 2026-12-06
 
 ### Fixed
