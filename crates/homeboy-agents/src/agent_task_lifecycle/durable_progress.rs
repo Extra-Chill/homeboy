@@ -286,8 +286,49 @@ impl PromotionHeartbeatThrottle {
     }
 }
 
+/// Supervision under the declared gate budgets that records each gate start
+/// and throttled heartbeat, with its Lab job and admission wait, as `run_id`'s
+/// durable promotion progress. It cancels nothing; callers that own a
+/// cancellation signal replace `is_cancelled`.
+pub(crate) fn durable_progress_gate_supervision(
+    store: &AgentTaskLifecycleStore,
+    gates: &crate::agent_task_gate::VerifyGateOptions,
+    run_id: &str,
+) -> crate::agent_task_gate::GateSupervision {
+    let mut supervision = gates.declared_supervision();
+    supervision.on_spawn = std::sync::Arc::new({
+        let run_id = run_id.to_string();
+        let store = store.clone();
+        let gates = gates.clone();
+        move |_, command| {
+            record_promotion_gate_start_in_store(
+                &store,
+                &run_id,
+                command,
+                gates.gate_position(command),
+            )
+        }
+    });
+    supervision.on_heartbeat = std::sync::Arc::new({
+        let run_id = run_id.to_string();
+        let store = store.clone();
+        let throttle = std::sync::Mutex::new(PromotionHeartbeatThrottle::default());
+        move |status| {
+            let due = throttle
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .due(status.runner_job_id.as_deref(), std::time::Instant::now());
+            if !due {
+                return Ok(());
+            }
+            record_promotion_gate_heartbeat_in_store(&store, &run_id, status)
+        }
+    });
+    supervision
+}
+
 /// Record a gate heartbeat with its accepted Lab job, if any.
-pub(crate) fn record_promotion_gate_heartbeat_in_store(
+fn record_promotion_gate_heartbeat_in_store(
     store: &AgentTaskLifecycleStore,
     run_id: &str,
     status: &crate::agent_task_gate::AgentTaskGateLiveStatus,

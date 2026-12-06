@@ -1561,8 +1561,18 @@ mod remote_base_tests {
         proof.promotion.provenance["resume_contract"] = serde_json::json!({"gates": {
             "verify": [gate], "hydrate_dependencies": false,
         }});
-        let context = homeboy_core::test_support::HermeticTestContext::new();
-        let store = crate::agent_task_lifecycle::AgentTaskLifecycleStore::new(context.path_roots());
+        // Re-verification records gate progress and telemetry on the attempt
+        // (#20300), so the attempt exists and its store owns the ambient roots.
+        let _home = homeboy_core::test_support::HomeGuard::new();
+        let store =
+            crate::agent_task_lifecycle::AgentTaskLifecycleStore::from_environment().unwrap();
+        store
+            .submit_plan_with_runtime_admission(
+                &crate::agent_task_scheduler::AgentTaskPlan::new("reverify", Vec::new()),
+                &options.run_id,
+                |_| Ok(serde_json::json!({})),
+            )
+            .unwrap();
         let mut backend = MockBackend::default();
         backend.real_git = true;
         backend.lifecycle = Some(successful_lifecycle("openai/gpt-5.6-terra"));

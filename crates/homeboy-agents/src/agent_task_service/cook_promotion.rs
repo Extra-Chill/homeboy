@@ -590,46 +590,15 @@ fn cook_gate_supervision(
     options: &CookRequest,
     run_id: &str,
 ) -> crate::agent_task_gate::GateSupervision {
+    let supervision = agent_task_lifecycle::durable_progress_gate_supervision(
+        lifecycle_store,
+        &options.gates,
+        run_id,
+    );
     let run_id = run_id.to_string();
     let gate_store = lifecycle_store.clone();
     let cook_id = options.identity.cook_id.clone();
     crate::agent_task_gate::GateSupervision {
-        timeout: options.gates.gate_timeout(),
-        no_progress_timeout: options.gates.gate_no_progress_timeout(),
-        heartbeat_interval: options.gates.gate_heartbeat_interval(),
-        on_spawn: Arc::new({
-            let run_id = run_id.clone();
-            let gate_store = gate_store.clone();
-            let gates = options.gates.clone();
-            move |_, command| {
-                agent_task_lifecycle::record_promotion_gate_start_in_store(
-                    &gate_store,
-                    &run_id,
-                    command,
-                    gates.gate_position(command),
-                )
-            }
-        }),
-        on_heartbeat: Arc::new({
-            let run_id = run_id.clone();
-            let gate_store = gate_store.clone();
-            let throttle =
-                std::sync::Mutex::new(agent_task_lifecycle::PromotionHeartbeatThrottle::default());
-            move |status| {
-                let due = throttle
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .due(status.runner_job_id.as_deref(), std::time::Instant::now());
-                if !due {
-                    return Ok(());
-                }
-                agent_task_lifecycle::record_promotion_gate_heartbeat_in_store(
-                    &gate_store,
-                    &run_id,
-                    &status,
-                )
-            }
-        }),
         is_cancelled: Arc::new({
             let gate_store = gate_store.clone();
             let fenced = move || {
@@ -656,6 +625,7 @@ fn cook_gate_supervision(
                     || super::cook_gate_setup::promotion_cancel_requested(&cancel_store, &run_id)
             }
         }),
+        ..supervision
     }
 }
 

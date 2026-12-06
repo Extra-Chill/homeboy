@@ -96,7 +96,12 @@ pub(super) fn reverify(
         "materialize publication candidate",
     )?;
     let verified = crate::agent_task_promotion::verify_publication_candidate(
-        promotion, &path, &candidate, &store,
+        promotion,
+        &path,
+        &candidate,
+        &store,
+        lifecycle_store,
+        &options.run_id,
     );
     let cleanup = run_git(
         root,

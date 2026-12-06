@@ -2187,6 +2187,8 @@ pub(crate) fn verify_publication_candidate(
     path: &Path,
     candidate: &crate::agent_task::AgentTaskCandidate,
     store: &homeboy_core::observation::ObservationStore,
+    lifecycle_store: &crate::agent_task_lifecycle::AgentTaskLifecycleStore,
+    run_id: &str,
 ) -> Result<AgentTaskPromotionReport> {
     let gates = promotion
         .provenance
@@ -2215,7 +2217,14 @@ pub(crate) fn verify_publication_candidate(
         provider_invocation: None,
         repository_integrity_evidence: promotion.repository_integrity_evidence.clone(),
     };
-    let gates = with_gate_supervision(options.gates.declared_supervision(), || {
+    // Re-verification reports gate progress and admission waits like the
+    // promotion it replays, so a queued gate is not read as a stall (#20300).
+    let supervision = crate::agent_task_lifecycle::durable_progress_gate_supervision(
+        lifecycle_store,
+        &options.gates,
+        run_id,
+    );
+    let gates = with_gate_supervision(supervision, || {
         crate::agent_task_gate::verdict::without_reuse(|| {
             run_promotion_gates(&options, path, None, Some(candidate), None, store)
         })
@@ -3774,6 +3783,120 @@ mod lab_gate_binding_tests {
                     "round {round} probes runner `{runner}` once"
                 );
             }
+        });
+    }
+
+    const ADMISSION_WAIT_RUNNER: &str = "identity-round-admission-wait";
+
+    /// A Lab runner that holds the gate in its capacity queue, reporting the
+    /// structured admission wait as the native transport does, then runs it.
+    struct AdmissionWaitingTransport(IdentityProbingTransport);
+
+    impl crate::agent_task_gate::placement::LabGateTransport for AdmissionWaitingTransport {
+        fn declared_runner(&self, command: &str) -> Result<Option<String>> {
+            self.0.declared_runner(command)
+        }
+        fn execute(
+            &self,
+            cwd: &Path,
+            request: &crate::agent_task_gate::placement::LabGateRequest,
+            supervision: Option<&crate::agent_task_gate::GateSupervision>,
+        ) -> Result<crate::agent_task_gate::placement::LabGateReceipt> {
+            if request.runner_id == ADMISSION_WAIT_RUNNER && !request.preflight_only {
+                let supervision = supervision.expect("Lab gates run supervised");
+                (supervision.on_heartbeat)(&crate::agent_task_gate::AgentTaskGateLiveStatus {
+                    admission_wait: Some(crate::agent_task_gate::GateAdmissionWait {
+                        waiting_for: "queued_for_runner_capacity".to_string(),
+                        next_check_at: chrono::Utc::now() + chrono::Duration::seconds(30),
+                        cpu_weight: None,
+                        weight_source: None,
+                    }),
+                    runner_job_id: Some("job-queued".to_string()),
+                    ..Default::default()
+                })?;
+                // The runner, not this controller, spawns the admitted gate.
+                return self.0.execute(cwd, request, None);
+            }
+            self.0.execute(cwd, request, supervision)
+        }
+    }
+
+    /// #20300: publication re-verification gates report progress and Lab
+    /// admission waits on the attempt, so a queued re-verification is a live
+    /// wait status can name, not a stall `recover` restarts.
+    #[test]
+    fn publication_reverification_records_gate_admission_wait() {
+        use crate::agent_task_gate::placement;
+        placement::register_lab_gate_transport(Arc::new(AdmissionWaitingTransport(
+            IdentityProbingTransport {
+                previous: placement::active_transport(),
+            },
+        )));
+        with_git_candidate(|repo, store| {
+            let lifecycle_store =
+                crate::agent_task_lifecycle::AgentTaskLifecycleStore::from_environment().unwrap();
+            let run_id = "reverify-admission-wait";
+            lifecycle_store
+                .submit_plan_with_runtime_admission(
+                    &crate::agent_task_scheduler::AgentTaskPlan::new("reverify", Vec::new()),
+                    run_id,
+                    |_| Ok(json!({})),
+                )
+                .unwrap();
+            let candidate = crate::agent_task_promotion::tests::candidate_snapshot::snapshot(
+                repo,
+                &run_git_trimmed(repo, &["rev-parse", "HEAD"]).unwrap(),
+                run_id,
+            );
+            let promotion: AgentTaskPromotionReport = serde_json::from_value(json!({
+                "status": "applied",
+                "source": { "kind": "fixture", "task_id": "task" },
+                "to_worktree": "fixture",
+                "target": { "worktree": "fixture" },
+                "candidate": null,
+                "provenance": { "resume_contract": { "gates": {
+                    "verify": ["true"], "hydrate_dependencies": false,
+                    "gate_environment": {
+                        "lab_runner": ADMISSION_WAIT_RUNNER, "hydrate_rust_cache": false
+                    }
+                } } },
+                "operator_notification": { "status": "completed", "message": "fixture" }
+            }))
+            .unwrap();
+
+            verify_publication_candidate(
+                &promotion,
+                repo,
+                &candidate,
+                store,
+                &lifecycle_store,
+                run_id,
+            )
+            .unwrap();
+
+            let record = lifecycle_store.read_record(run_id).unwrap();
+            let progress = &record.metadata["promotion_progress"];
+            assert_eq!(
+                progress["admission_wait"]["waiting_for"], "queued_for_runner_capacity",
+                "{progress}"
+            );
+            let heartbeat_at = chrono::DateTime::parse_from_rfc3339(
+                progress["updated_at"].as_str().expect("progress timestamp"),
+            )
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+            let now = heartbeat_at + chrono::Duration::seconds(30);
+            assert!(
+                crate::agent_task_lifecycle::cook_continuation_stall_at(&record, now).is_none()
+            );
+            let live = crate::agent_task_lifecycle::cook_live_phase_at(&record, now)
+                .expect("live phase while re-verifying");
+            assert!(
+                live.summary
+                    .contains("waiting for queued_for_runner_capacity"),
+                "{}",
+                live.summary
+            );
         });
     }
 }
