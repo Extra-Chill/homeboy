@@ -11834,6 +11834,153 @@ fn gate_feedback_refused_successor_leaves_cook_regateable() {
     });
 }
 
+/// #20291: a candidate blocked only by a gate that fails the same way on the
+/// immutable base reports `gate_baseline_red` on every read surface, names
+/// the replacement-gate regate as its next step, and refuses a bare
+/// `recover` (or a bare `--regate`) instead of re-running the same red gates.
+/// Replacement gates that pass publish; `--regate --reason` still forces a
+/// re-run.
+#[test]
+fn baseline_red_candidate_refuses_bare_recover_and_publishes_with_replacement_gates() {
+    use crate::agent_task_service::{
+        recover_cook, CookRecoveryRequest, CookRecoveryStep, CookRegateInputs,
+    };
+    with_corrected_gate_failure(false, |options, _| {
+        let cook = &options.identity.cook_id;
+        let run = &options.identity.initial_run_id;
+        let store = test_lifecycle_store();
+        let mut promotion = persisted_promotion_for_attempt(run).unwrap().unwrap();
+        let base = promotion.verified_base.as_ref().unwrap().sha.clone();
+        let gate = &mut promotion.deterministic_gates[0];
+        gate.status = crate::agent_task_gate::AgentTaskGateStatus::AcceptedInheritedFailure;
+        gate.baseline_comparison = Some(crate::agent_task_gate::AgentTaskGateBaselineComparison {
+            base_ref: base,
+            exit_code: 101,
+            failure_fingerprint: "zero-tests".to_string(),
+            matches_candidate_failure: true,
+            result: crate::agent_task_gate::AgentTaskGateDifferentialResult::BaselineRed,
+            diagnostic: None,
+            failure_attribution: None,
+        });
+        promotion.normalize_gate_outcome();
+        assert!(promotion.blocked_only_by_baseline_red());
+        store
+            .record_promotion(run, serde_json::to_value(&promotion).unwrap())
+            .unwrap();
+
+        // Every read surface names `gate_baseline_red` and the regate with
+        // replacement gates, never a bare `recover`.
+        let regate = format!("homeboy agent-task recover {cook} --regate --verify '<COMMAND>'");
+        let plan = crate::agent_task_service::plan_cook_recovery(cook).unwrap();
+        let CookRecoveryStep::BaselineRed { reason } = &plan.step else {
+            panic!("{plan:#?}");
+        };
+        assert!(reason.starts_with("gate_baseline_red: gate `"), "{reason}");
+        assert!(reason.contains("--regate --verify '<COMMAND>'"), "{reason}");
+        assert!(reason.contains("--regate --reason '<TEXT>'"), "{reason}");
+        let context =
+            crate::agent_task_service::cook_failure_context(cook, Some(run), &plan.status).unwrap();
+        assert_eq!(context.reason_code, "gate_baseline_red");
+        assert!(context.diagnostic.as_ref().unwrap()["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("gate_baseline_red: "));
+        let next = context
+            .next_actions
+            .iter()
+            .find(|action| !matches!(action.action.as_str(), "status" | "diagnose"))
+            .unwrap();
+        assert!(
+            next.command.contains("--regate --verify '<COMMAND>'"),
+            "{next:?}"
+        );
+        let resource = crate::agent_task_service::control_plane_run(cook).unwrap();
+        let blocker = resource.blocker.as_ref().unwrap();
+        assert_eq!(blocker.code.as_deref(), Some("gate_baseline_red"));
+        assert!(
+            blocker.reason.as_deref().unwrap().contains(&regate),
+            "{blocker:?}"
+        );
+        let recovery = resource.recovery.as_ref().unwrap();
+        assert_eq!(recovery.command, regate);
+
+        // A bare `recover` and a bare `--regate` refuse and admit nothing.
+        let (refused, exit) =
+            recover_cook(cook, Default::default(), &ReplacementOnlyRecoveryPerformer).unwrap();
+        assert_eq!(exit, 1, "{refused:#?}");
+        assert!(refused.admission.is_none());
+        let failure = refused.failure.as_ref().unwrap();
+        assert_eq!(failure["code"], "agent_task.recover_gate_baseline_red");
+        assert_eq!(failure["message"].as_str(), Some(reason.as_str()));
+        assert_eq!(failure["details"]["next_command"], regate.as_str());
+        let error = recover_cook(
+            cook,
+            CookRecoveryRequest {
+                regate: true,
+                ..Default::default()
+            },
+            &ReplacementOnlyRecoveryPerformer,
+        )
+        .unwrap_err();
+        assert!(error.message.contains("gate_baseline_red: "), "{error:?}");
+        assert_eq!(error.details["next_command"], regate.as_str());
+        assert_eq!(
+            persisted_promotion_for_attempt(run).unwrap().unwrap(),
+            promotion,
+            "a refused recovery runs no gate"
+        );
+
+        // `--regate --reason` still forces a re-run of the declared gates.
+        let (forced, _) = recover_cook(
+            cook,
+            CookRecoveryRequest {
+                regate: true,
+                regate_inputs: CookRegateInputs {
+                    interrupted_rerun_authorization: Some("runner repaired".to_string()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            &ReplacementOnlyRecoveryPerformer,
+        )
+        .unwrap();
+        assert_eq!(forced.step, CookRecoveryStep::Regate, "{forced:#?}");
+
+        // Replacement gates that pass on the base-red candidate publish it.
+        store
+            .record_promotion(run, serde_json::to_value(&promotion).unwrap())
+            .unwrap();
+        assert!(matches!(
+            crate::agent_task_service::plan_cook_recovery(cook)
+                .unwrap()
+                .step,
+            CookRecoveryStep::BaselineRed { .. }
+        ));
+        let (published, exit) = recover_cook(
+            cook,
+            CookRecoveryRequest {
+                regate: true,
+                regate_inputs: CookRegateInputs {
+                    gates: Some(VerifyGateOptions {
+                        verify: vec!["test \"$(cat tracked.txt)\" = promoted".to_string()],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            &ReplacementOnlyRecoveryPerformer,
+        )
+        .unwrap();
+        assert_eq!(exit, 0, "{published:#?}");
+        assert!(published.failure.is_none(), "{published:#?}");
+        assert_eq!(
+            published.result.as_ref().unwrap()["published_run"],
+            run.as_str()
+        );
+    });
+}
+
 fn persist_deferred_fixture(run_id: &str) {
     let mut promotion = persisted_promotion_for_attempt(run_id).unwrap().unwrap();
     promotion.status = AgentTaskPromotionStatus::Gate(GateVerdict::GateEnvironmentUnavailable);

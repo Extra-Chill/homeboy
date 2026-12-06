@@ -150,6 +150,10 @@ pub(crate) use cook_pre_execution::*;
 pub use cook_pre_execution::{recover_recipe_attempt, retryable_pre_execution_failure};
 pub use cook_promotion::*;
 pub use cook_recipe::*;
+pub(crate) use cook_recovery::{
+    baseline_red_next_steps, baseline_red_regate_command, incomplete_review_recovery_command,
+    regate_recovery_command,
+};
 pub use cook_recovery::{
     cook_recovery_delegation, ensure_recover_failure_contract, is_store_contention,
     is_store_contention_message, owned_pr_rework_admission, perform_admitted_continuation,
@@ -161,7 +165,6 @@ pub use cook_recovery::{
     CONTINUE_NO_PROGRESS_CODE, COOK_RECOVERY_SCHEMA, RECOVER_UNDECLARED_FAILURE_CODE,
     STORE_BUSY_CODE,
 };
-pub(crate) use cook_recovery::{incomplete_review_recovery_command, regate_recovery_command};
 pub use cook_task_pr::COOK_TASK_PR_FIELDS;
 
 /// Observe the local controller daemon with the one freshness report
