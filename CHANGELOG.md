@@ -4,6 +4,14 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.535.0] - 2026-12-06
+
+### Changed
+- fail closed instead of falling back to in-place when release_layout is declared
+
+### Fixed
+- record progress and admission waits for publication re-verification gates
+
 ## [0.534.1] - 2026-12-06
 
 ### Fixed
