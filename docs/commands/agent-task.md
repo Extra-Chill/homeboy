@@ -340,6 +340,7 @@ Machine-readable `cook`, `recover`, `recover --candidate-ref`, and `status` resp
 | `cook` | Run one workspace task through the patch-artifact handoff workflow. |
 | `fanout cook-batch <issue-url>... \| --manifest <file> --repo <repo>` | Cook independent tasks as one workflow instance: one child Cook per issue, a bounded wave, and a join gate. |
 | `batch-prepare <issue-url>... --repo <repo>` | The `prepare` step of a cook-batch: resolve the base once, name each child, and prepare the shared Lab workspace bundle. |
+| `batch-preflight --repo <repo> [gate flags]` | The `preflight` step of a cook-batch: run the single-Cook gate preflight once for the batch. |
 | `recover <id>` | Plan or admit the next action. See [Recovery](#recovery). |
 | `review <run-id>` | Build a durable aggregate review envelope from run state, logs, artifacts, and promotion hints. |
 | `recover <run-or-cook-id> --candidate-ref <sha>` | Adopt an immutable commit candidate through the recorded cook gates and finalization policy. |
@@ -350,9 +351,17 @@ Machine-readable `cook`, `recover`, `recover --candidate-ref`, and `status` resp
 ### Cook batch
 
 `agent-task fanout cook-batch` is shorthand for one `homeboy/workflow/v1`
-instance (see [`homeboy workflow`](workflow.md)). It compiles the batch into two
-steps and admits that workflow on the local daemon:
+instance (see [`homeboy workflow`](workflow.md)). It compiles the batch into three
+steps and admits that workflow on the local daemon. Neither `--preview` nor
+`--run-plan` runs gate preflight or any Lab readiness check: `--run-plan`
+persists the instance and prints its id first, so a caller timeout never loses
+the submission.
 
+- **`preflight`** runs `homeboy agent-task batch-preflight`: the gate preflight
+  a single Cook runs at admission, once for the batch and on the children's Lab
+  runner. A passing Lab readiness check is reused for 30 minutes within the
+  instance. A gate that cannot run fails this step, visible in
+  `homeboy runs show <instance>`, and no child Cook starts.
 - **`prepare`** runs `homeboy agent-task batch-prepare`. It resolves the base
   branch and its commit once, names each child's branch
   (`<prefix>/issue-<number>-<repo>`) and worktree, renders each child's prompt
@@ -365,8 +374,8 @@ steps and admits that workflow on the local daemon:
   once. Every child at that commit then installs it from the runner's git object
   cache; the step output reports
   that transfer as `workspace_bundle`.
-- **`cook`** fans out one ordinary `agent-task cook` per child
-  (`foreach` over the prepared children), at most `--max-concurrency` at a time.
+- **`cook`** needs `preflight` and `prepare`, then fans out one ordinary
+  `agent-task cook` per child (`foreach` over the prepared children), at most `--max-concurrency` at a time.
   Each child creates its worktree, runs its deterministic gates, and finalizes
   its own PR exactly like a single Cook. `--join` decides the batch outcome:
   `all` (default) needs every child to succeed, `any` one, and a number `N` at

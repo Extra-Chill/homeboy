@@ -46,13 +46,14 @@ pub mod status;
 pub mod tool;
 
 pub use args::{
-    AcceptArgs, AgentTaskArgs, AgentTaskAuthArgs, AgentTaskAuthCommand, AgentTaskBatchPrepareArgs,
-    AgentTaskCapacityArgs, AgentTaskCommand, AgentTaskCookArgs, AgentTaskDoctorArgs,
-    AgentTaskFanoutArgs, AgentTaskFanoutCommand, AgentTaskFanoutCookBatchArgs, CancelArgs,
-    ContractArgs, ContractFormat, CookFeedbackArgs, DiagnoseArgs, FinalizePrArgs, HistoryArgs,
-    ListArgs, PlacementUpdateArgs, PromotionProviderArgs, ProvidersArgs, RecoverArgs,
-    RetainedArtifactsArgs, RetainedArtifactsCommand, RetryArgs, ReviewArgs, RunPlanArgs,
-    StatusArgs, ValidatePlanArgs, VerifyGateArgs,
+    AcceptArgs, AgentTaskArgs, AgentTaskAuthArgs, AgentTaskAuthCommand,
+    AgentTaskBatchPreflightArgs, AgentTaskBatchPrepareArgs, AgentTaskCapacityArgs,
+    AgentTaskCommand, AgentTaskCookArgs, AgentTaskDoctorArgs, AgentTaskFanoutArgs,
+    AgentTaskFanoutCommand, AgentTaskFanoutCookBatchArgs, CancelArgs, ContractArgs, ContractFormat,
+    CookFeedbackArgs, DiagnoseArgs, FinalizePrArgs, HistoryArgs, ListArgs, PlacementUpdateArgs,
+    PromotionProviderArgs, ProvidersArgs, RecoverArgs, RetainedArtifactsArgs,
+    RetainedArtifactsCommand, RetryArgs, ReviewArgs, RunPlanArgs, StatusArgs, ValidatePlanArgs,
+    VerifyGateArgs,
 };
 
 /// Shallow-merge rotation route overrides over the materialized base config,
@@ -409,6 +410,7 @@ pub(crate) fn run_with_cook_progress_and_provenance(
         AgentTaskCommand::Recover(args) => recover::recover(args),
         AgentTaskCommand::Fanout(fanout_args) => cook_batch::fanout(fanout_args),
         AgentTaskCommand::BatchPrepare(args) => cook_batch::batch_prepare(args),
+        AgentTaskCommand::BatchPreflight(args) => cook_batch::batch_preflight(args),
         AgentTaskCommand::Review(review_args) => review::review(review_args),
         AgentTaskCommand::PromotionProvider(provider_args) => {
             run::promotion_provider(provider_args)

@@ -1297,7 +1297,7 @@ mod tests {
             let args = parse(&argv.iter().map(String::as_str).collect::<Vec<_>>());
             let definition = compile(&args, Placement::Auto, None).unwrap();
             crate::commands::workflow::validate(&definition).unwrap();
-            let child = definition.steps[1].cook.as_ref().unwrap();
+            let child = definition.steps[2].cook.as_ref().unwrap();
             let mut argv = vec!["homeboy".to_string(), "agent-task".into(), "cook".into()];
             for (key, value) in child {
                 match value {

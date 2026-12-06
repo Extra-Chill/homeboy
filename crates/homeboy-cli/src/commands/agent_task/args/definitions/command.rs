@@ -1,7 +1,7 @@
 use super::super::super::prompts::AgentTaskPromptsArgs;
 use super::super::super::tool::AgentTaskToolArgs;
 use super::cook::{AgentTaskCookArgs, PromotionProviderArgs};
-use super::fanout::{AgentTaskBatchPrepareArgs, AgentTaskFanoutArgs};
+use super::fanout::{AgentTaskBatchPreflightArgs, AgentTaskBatchPrepareArgs, AgentTaskFanoutArgs};
 use super::lifecycle::{
     CancelArgs, DiagnoseArgs, FinalizePrArgs, PlacementUpdateArgs, RecoverArgs, RetryArgs,
     ReviewArgs, RunArgs, RunPlanArgs, StatusArgs, ValidatePlanArgs,
@@ -212,6 +212,9 @@ pub enum AgentTaskCommand {
     /// Plan a cook-batch: resolve its base once, name each child, and prepare
     /// the shared Lab workspace bundle. The `prepare` step of `fanout cook-batch`.
     BatchPrepare(AgentTaskBatchPrepareArgs),
+    /// Check a cook-batch's shared gates are runnable, once for the batch. The
+    /// `preflight` step of `fanout cook-batch`; every child Cook needs it.
+    BatchPreflight(AgentTaskBatchPreflightArgs),
     /// Build a durable aggregate review envelope from run state, logs, artifacts,
     /// and promotion hints.
     Review(ReviewArgs),

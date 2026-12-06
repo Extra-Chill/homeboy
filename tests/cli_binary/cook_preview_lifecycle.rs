@@ -3,88 +3,178 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
+/// A repository registered as a component, with this build on PATH for its
+/// `homeboy` gate.
+fn preflight_fixture() -> (
+    tempfile::TempDir,
+    tempfile::TempDir,
+    PathBuf,
+    std::ffi::OsString,
+) {
+    let home = tempfile::tempdir().expect("home");
+    let repository = tempfile::tempdir().expect("repository");
+    let repo = repository.path().join("repo");
+    initialize_git_repository(&repo);
+    run_homeboy(
+        home.path(),
+        [
+            "component",
+            "create",
+            "--local-path",
+            repo.to_str().unwrap(),
+        ],
+    );
+    // The gate runs `homeboy`, so the submission must find this build on PATH.
+    let path = std::env::join_paths(
+        std::iter::once(homeboy_bin().parent().unwrap().to_path_buf()).chain(
+            std::env::split_paths(&super::fake_pi::install(home.path(), "test model")),
+        ),
+    )
+    .unwrap();
+    (home, repository, repo, path)
+}
+
+fn fixture_command(
+    home: &std::path::Path,
+    repo: &std::path::Path,
+    path: &std::ffi::OsStr,
+) -> Command {
+    let mut command = Command::new(homeboy_bin());
+    command
+        .current_dir(repo)
+        .env("PATH", path)
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("HOMEBOY_NO_UPDATE_CHECK", "1");
+    command
+}
+
+const UNRUNNABLE_GATE: &str = "homeboy review test missing-preflight-component";
+
+fn assert_unrunnable_gate_refusal(text: &str) {
+    assert!(
+        text.contains("cannot run in the gate environment"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Declare a gate that runs from the repository itself"),
+        "{text}"
+    );
+}
+
 #[test]
 fn cook_submissions_refuse_gates_that_fail_preflight() {
-    for batch in [false, true] {
-        let home = tempfile::tempdir().expect("home");
-        let repository = tempfile::tempdir().expect("repository");
-        let repo = repository.path().join("repo");
-        initialize_git_repository(&repo);
-        run_homeboy(
-            home.path(),
-            [
-                "component",
-                "create",
-                "--local-path",
-                repo.to_str().unwrap(),
-            ],
-        );
-        // The gate runs `homeboy`, so the submission must find this build on PATH.
-        let path = std::env::join_paths(
-            std::iter::once(homeboy_bin().parent().unwrap().to_path_buf()).chain(
-                std::env::split_paths(&super::fake_pi::install(home.path(), "test model")),
-            ),
-        )
-        .unwrap();
-        let mut command = Command::new(homeboy_bin());
-        command
-            .current_dir(&repo)
-            .env("PATH", path)
-            .env("HOME", home.path())
-            .env("XDG_CONFIG_HOME", home.path().join(".config"))
-            .env("XDG_DATA_HOME", home.path().join(".local/share"))
-            .env("HOMEBOY_NO_UPDATE_CHECK", "1")
-            .args(["--placement", "local", "agent-task"]);
-        if batch {
-            command.args(["fanout", "cook-batch"]);
-        } else {
-            command.args([
-                "cook",
-                "--goal",
-                "Check preflight",
-                "--head",
-                "fix/preflight",
-            ]);
-        }
-        command.args([
+    let (home, _repository, repo, path) = preflight_fixture();
+    let output = fixture_command(home.path(), &repo, &path)
+        .args([
+            "--placement",
+            "local",
+            "agent-task",
+            "cook",
+            "--goal",
+            "Check preflight",
+            "--head",
+            "fix/preflight",
             "--repo",
             repo.to_str().unwrap(),
             "--base",
             "main",
             "--verify",
-            "homeboy review test missing-preflight-component",
-        ]);
-        if !batch {
-            command.arg("--task-url");
-        }
-        command.arg("https://github.com/Extra-Chill/homeboy/issues/17283");
-        let output = command.output().expect("Cook submission");
+            UNRUNNABLE_GATE,
+            "--task-url",
+            "https://github.com/Extra-Chill/homeboy/issues/17283",
+        ])
+        .output()
+        .expect("Cook submission");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!output.status.success(), "{text}");
+    assert_unrunnable_gate_refusal(&text);
+}
+
+/// #19514: a cook-batch admits its workflow instance before any gate
+/// preflight runs. Preview runs no gate preflight; the admitted instance runs
+/// it as its own `preflight` step, so a failing gate leaves a persisted
+/// instance whose `preflight` step failed and whose children never started.
+#[cfg(unix)]
+#[test]
+fn cook_batch_admits_its_instance_before_gate_preflight() {
+    let (home, _repository, repo, path) = preflight_fixture();
+    let batch = |mode: &str| {
+        let output = fixture_command(home.path(), &repo, &path)
+            .args([
+                "--placement",
+                "local",
+                "agent-task",
+                "fanout",
+                "cook-batch",
+                "--repo",
+                repo.to_str().unwrap(),
+                "--base",
+                "main",
+                "--verify",
+                UNRUNNABLE_GATE,
+                mode,
+                "https://github.com/Extra-Chill/homeboy/issues/17283",
+            ])
+            .output()
+            .expect("cook-batch submission");
         let text = format!(
             "{}{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
-        assert!(!output.status.success(), "batch={batch}: {text}");
-        assert!(
-            text.contains("cannot run in the gate environment"),
-            "batch={batch}: {text}"
-        );
-        assert!(
-            text.contains("Declare a gate that runs from the repository itself"),
-            "{text}"
-        );
-        // A batch is refused before admission; a single Cook records its
-        // refused submission (#18250).
-        if batch {
-            assert!(
-                !home
-                    .path()
-                    .join(".local/share/homeboy/agent-task-runs")
-                    .exists(),
-                "batch admission created a run before gate preflight: {text}"
-            );
+        assert!(output.status.success(), "{mode}: {text}");
+        serde_json::from_slice::<Value>(&output.stdout).unwrap_or_else(|_| panic!("{text}"))
+    };
+
+    let preview = batch("--preview");
+    assert_eq!(preview["data"]["mode"], "preview", "{preview}");
+    assert_eq!(
+        preview["data"]["workflow"]["steps"][0]["id"], "preflight",
+        "{preview}"
+    );
+
+    let admitted = batch("--run-plan");
+    let instance = admitted["data"]["instance"]
+        .as_str()
+        .unwrap_or_else(|| panic!("instance id printed at admission: {admitted}"))
+        .to_string();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let finished = loop {
+        let output = fixture_command(home.path(), &repo, &path)
+            .args(["runs", "show", &instance])
+            .output()
+            .expect("runs show");
+        let view: Value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
+        let status = view["data"]["status"].as_str().unwrap_or_default();
+        if !status.is_empty() && !matches!(status, "pending" | "running") {
+            break view;
         }
-    }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "persisted instance {instance} finished: {view}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    };
+    let _ = fixture_command(home.path(), &repo, &path)
+        .args(["daemon", "stop"])
+        .status();
+    let steps = &finished["data"]["steps"];
+    assert_eq!(steps["preflight"]["outcome"], "failed", "{finished}");
+    assert_unrunnable_gate_refusal(steps["preflight"]["error"].as_str().unwrap_or_default());
+    assert_eq!(steps["cook"]["outcome"], "skipped", "{finished}");
+    assert!(
+        !home
+            .path()
+            .join(".local/share/homeboy/agent-task-runs")
+            .exists(),
+        "no child Cook runs before the batch preflight passes: {finished}"
+    );
 }
 
 #[cfg(unix)]

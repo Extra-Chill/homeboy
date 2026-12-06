@@ -2,13 +2,17 @@
 //!
 //! A cook-batch is a `homeboy/workflow/v1` instance. This module only compiles
 //! the operator's one-line batch into that definition and admits it; the
-//! workflow driver runs it. The definition has two steps:
+//! workflow driver runs it. The definition has three steps:
 //!
+//! - `preflight` runs `agent-task batch-preflight`: the single-Cook gate
+//!   preflight, once for the batch. It runs inside the admitted instance, so a
+//!   slow Lab readiness check never delays admission or loses the submission
+//!   (#19514), and its failure is the instance's own durable step failure.
 //! - `prepare` runs `agent-task batch-prepare`: it resolves the base once,
 //!   names each child's branch and worktree, renders each child's prompt, and
 //!   transfers the base commit to the Lab runner once so every child installs
 //!   it from the runner's object cache instead of shipping its own bundle.
-//! - `cook` fans out one `agent-task cook` per child, at most
+//! - `cook` needs both, fans out one `agent-task cook` per child, at most
 //!   `--max-concurrency` at a time, and its `join` decides the batch outcome.
 //!
 //! Status, per-child progress, and cancellation are the workflow's own
@@ -32,13 +36,14 @@ use crate::cli_surface::Placement;
 
 use super::super::CmdResult;
 use super::args::{
-    AgentTaskBatchPrepareArgs, AgentTaskFanoutArgs, AgentTaskFanoutCommand,
-    AgentTaskFanoutCookBatchArgs, CookBatchJoin,
+    AgentTaskBatchPreflightArgs, AgentTaskBatchPrepareArgs, AgentTaskFanoutArgs,
+    AgentTaskFanoutCommand, AgentTaskFanoutCookBatchArgs, CookBatchJoin,
 };
 use super::default_branch::{resolve_default_branch, DefaultBranchRequest};
 
 pub const COOK_BATCH_SCHEMA: &str = "homeboy/agent-task-cook-batch/v1";
 pub const BATCH_PREPARE_SCHEMA: &str = "homeboy/agent-task-batch-prepare/v1";
+pub const BATCH_PREFLIGHT_SCHEMA: &str = "homeboy/agent-task-batch-preflight/v1";
 pub const COOK_BATCH_STATUS_SCHEMA: &str = "homeboy/agent-task-cook-batch-status/v1";
 const COOK_BATCH_WORKFLOW_ID: &str = "cook-batch";
 
@@ -180,18 +185,20 @@ fn cook_batch(mut args: AgentTaskFanoutCookBatchArgs, placement: Placement) -> C
         Placement::Lab | Placement::LabOrLocal => lab_runner()?,
         Placement::Auto | Placement::Local => None,
     };
-    let workspace =
-        super::run::cook_component_path_for_repository_name(&component)?.ok_or_else(|| {
-            Error::validation_invalid_argument(
-                "repo",
-                "Cook gate preflight requires a repository checkout",
-                Some(selection),
-                None,
-            )
-        })?;
-    let mut gates = visible.into();
+    if super::run::cook_component_path_for_repository_name(&component)?.is_none() {
+        return Err(Error::validation_invalid_argument(
+            "repo",
+            "Cook gate preflight requires a repository checkout",
+            Some(selection),
+            None,
+        ));
+    }
+    // Gate preflight is the workflow's `preflight` step: neither preview nor
+    // admission waits on a Lab readiness check (#19514). Selecting extension
+    // inputs is local and pins the same inputs for that step and every child.
+    let mut gates: homeboy::agents::agent_task_gate::VerifyGateOptions = visible.into();
     repro.apply_to(&mut gates);
-    super::run::preflight_resolved_cook_gates(&mut gates, Path::new(&workspace))?;
+    gates.select_extension_inputs()?;
     args.cook.gates.gate_extension_inputs = gates.gate_environment.extension_inputs;
     let definition = compile(&args, placement, bundle_runner.as_deref())?;
     super::super::workflow::validate(&definition)?;
@@ -206,8 +213,8 @@ fn cook_batch(mut args: AgentTaskFanoutCookBatchArgs, placement: Placement) -> C
                 "mode": "preview",
                 "instance": instance,
                 "children": batch_child_count(&definition, children.len()),
-                "max_parallel": definition.steps[1].max_parallel,
-                "join": definition.steps[1].join,
+                "max_parallel": cook_step(&definition).max_parallel,
+                "join": cook_step(&definition).join,
                 "bundle_runner": bundle_runner,
                 "notification_resolution": notification_resolution,
                 "workflow": definition,
@@ -364,6 +371,16 @@ pub(super) fn compile(
     };
 
     let mut cook = args.cook.child_flags()?;
+    let mut preflight = vec![
+        "agent-task".to_string(),
+        "batch-preflight".to_string(),
+        "--repo".to_string(),
+        args.repo.clone().expect("resolved --repo"),
+    ];
+    if let Some(runner) = bundle_runner {
+        preflight.extend(["--lab-runner".to_string(), runner.to_string()]);
+    }
+    preflight.extend(flag_argv(&cook)?);
     cook.extend([
         ("repo".into(), json!(args.repo)),
         ("task-url".into(), json!(task_url)),
@@ -397,10 +414,11 @@ pub(super) fn compile(
         "env": { "secrets": args.cook.secret_env },
         "budget": args.max_duration.map(|seconds| json!({ "deadline": format!("{seconds}s") })),
         "steps": [
+            { "id": "preflight", "homeboy": preflight },
             { "id": "prepare", "homeboy": prepare },
             {
                 "id": "cook",
-                "needs": ["prepare"],
+                "needs": ["preflight", "prepare"],
                 "foreach": foreach,
                 "max_parallel": max_parallel,
                 "join": Value::from(match args.join {
@@ -414,7 +432,7 @@ pub(super) fn compile(
     });
     let mut definition = definition;
     if args.manifest.is_some() {
-        definition["steps"][1]["literal_prompt"] = json!(true);
+        definition["steps"][2]["literal_prompt"] = json!(true);
     }
     if definition["budget"].is_null() {
         definition.as_object_mut().expect("object").remove("budget");
@@ -422,8 +440,49 @@ pub(super) fn compile(
     WorkflowDefinition::from_value(definition)
 }
 
+/// The `foreach` step of a cook-batch definition that runs the child Cooks.
+fn cook_step(
+    definition: &WorkflowDefinition,
+) -> &homeboy::core::workflow::definition::StepDefinition {
+    definition
+        .steps
+        .iter()
+        .find(|step| step.id == "cook")
+        .expect("a cook-batch definition has a cook step")
+}
+
+/// The Cook flags as the argv of a `homeboy` step: the same flag forms a
+/// workflow `cook` step renders for each child.
+fn flag_argv(flags: &serde_json::Map<String, Value>) -> Result<Vec<String>> {
+    let mut argv = Vec::new();
+    for (key, value) in flags {
+        let flag = format!("--{key}");
+        match value {
+            Value::Bool(true) => argv.push(flag),
+            Value::Bool(false) | Value::Null => {}
+            Value::String(text) => argv.extend([flag, text.clone()]),
+            Value::Number(number) => argv.extend([flag, number.to_string()]),
+            Value::Array(values) => {
+                for value in values {
+                    let value = match value {
+                        Value::String(text) => text.clone(),
+                        other => other.to_string(),
+                    };
+                    argv.extend([flag.clone(), value]);
+                }
+            }
+            Value::Object(_) => {
+                return Err(Error::internal_unexpected(format!(
+                    "cook-batch Cook flag `{key}` cannot be an object"
+                )))
+            }
+        }
+    }
+    Ok(argv)
+}
+
 fn batch_child_count(definition: &WorkflowDefinition, issue_count: usize) -> usize {
-    definition.steps[1]
+    cook_step(definition)
         .foreach
         .as_ref()
         .and_then(Value::as_array)
@@ -629,6 +688,44 @@ pub(super) fn batch_prepare(args: AgentTaskBatchPrepareArgs) -> CmdResult<Value>
             "default_branch_resolution": resolution,
             "children": children,
             "workspace_bundle": bundle,
+        }),
+        0,
+    ))
+}
+
+/// `agent-task batch-preflight`: the batch's gate preflight, run once as the
+/// workflow's `preflight` step. It is the single-Cook admission preflight; its
+/// passing Lab readiness checks are reused for this instance (#20123), so a
+/// resumed or retried step does not queue them again.
+pub(super) fn batch_preflight(args: AgentTaskBatchPreflightArgs) -> CmdResult<Value> {
+    let (_, component) = super::run::cook_repository_names_for_selection(&args.repo)?;
+    let workspace =
+        super::run::cook_component_path_for_repository_name(&component)?.ok_or_else(|| {
+            Error::validation_invalid_argument(
+                "repo",
+                "Cook gate preflight requires a repository checkout",
+                Some(args.repo.clone()),
+                None,
+            )
+        })?;
+    let mut visible = args.cook.gates.clone();
+    visible.snapshot_file_inputs()?;
+    let mut repro = args.cook.repro.clone();
+    repro.snapshot_file_inputs()?;
+    let mut gates: homeboy::agents::agent_task_gate::VerifyGateOptions = visible.into();
+    repro.apply_to(&mut gates);
+    gates.gate_environment.lab_runner = args.lab_runner.clone();
+    let instance = std::env::var(homeboy::core::daemon::workflow_job::WORKFLOW_INSTANCE_ENV).ok();
+    let _reuse = instance.as_deref().map(|instance| {
+        homeboy::agents::agent_task_gate::preflight_reuse::enter_cook_scope(instance, None)
+    });
+    super::run::preflight_resolved_cook_gates(&mut gates, Path::new(&workspace))?;
+    Ok((
+        json!({
+            "schema": BATCH_PREFLIGHT_SCHEMA,
+            "status": "passed",
+            "component": component,
+            "lab_runner": gates.gate_environment.lab_runner,
         }),
         0,
     ))
@@ -1177,6 +1274,34 @@ mod tests {
         assert!(error.to_string().contains("--manifest"));
     }
 
+    /// Finish the batch's `preflight` step successfully: no child Cook is
+    /// submitted before it passes.
+    fn passed_preflight(
+        definition: &WorkflowDefinition,
+        state: homeboy::core::workflow::advance::InstanceState,
+    ) -> homeboy::core::workflow::advance::InstanceState {
+        use homeboy::core::workflow::advance::{advance, Event, FinishedStatus, StepResult};
+        let (state, commands) = advance(
+            definition,
+            &state,
+            &Event::StepFinished(StepResult {
+                key: state.steps["preflight"].key.clone().unwrap(),
+                status: FinishedStatus::Succeeded,
+                output: Some(json!({"schema": BATCH_PREFLIGHT_SCHEMA, "status": "passed"})),
+                error: None,
+                outcome: None,
+                run_id: None,
+                usage: None,
+            }),
+            1,
+        );
+        assert!(
+            commands.is_empty(),
+            "children wait for prepare: {commands:?}"
+        );
+        state
+    }
+
     const ISSUES: [&str; 3] = [
         "https://github.com/chubes4/homeboy-cook-scratch/issues/1",
         "https://github.com/chubes4/homeboy-cook-scratch/issues/2",
@@ -1270,7 +1395,7 @@ mod tests {
             )
             .expect("infer registered component from issue URL");
             assert_eq!(
-                preview["workflow"]["steps"][1]["cook"]["repo"],
+                preview["workflow"]["steps"][2]["cook"]["repo"],
                 "extrachill-events"
             );
 
@@ -1312,6 +1437,7 @@ mod tests {
             };
             let state = InstanceState::new(&definition, "wf-manifest-test", BTreeMap::new());
             let (state, _) = advance(&definition, &state, &Event::Start, 1);
+            let state = passed_preflight(&definition, state);
             let (_, commands) = advance(
                 &definition,
                 &state,
@@ -1483,14 +1609,36 @@ mod tests {
         let value = serde_json::to_value(&definition).unwrap();
         assert_eq!(value["id"], "cook-batch");
         assert_eq!(value["env"]["secrets"], json!(["SCRATCH_TOKEN"]));
-        let prepare = value["steps"][0]["homeboy"].as_array().unwrap();
+        let prepare = value["steps"][1]["homeboy"].as_array().unwrap();
         assert_eq!(prepare[..2], [json!("agent-task"), json!("batch-prepare")]);
         assert!(prepare.contains(&json!("--bundle-runner")));
         assert_eq!(
             prepare[prepare.len() - 3..],
             ISSUES.map(|issue| json!(issue))
         );
-        let cook = &value["steps"][1];
+        // Gate preflight runs once, inside the instance, with the children's
+        // gates on their runner; every child Cook needs it (#19514).
+        let preflight = &value["steps"][0];
+        assert_eq!(preflight["id"], "preflight");
+        assert_eq!(
+            preflight["homeboy"],
+            json!([
+                "agent-task",
+                "batch-preflight",
+                "--repo",
+                "homeboy-cook-scratch",
+                "--lab-runner",
+                "homeboy-lab",
+                "--gate-timeout-seconds",
+                "60",
+                "--secret-env",
+                "SCRATCH_TOKEN",
+                "--verify",
+                "test -f DONE",
+            ])
+        );
+        let cook = &value["steps"][2];
+        assert_eq!(cook["needs"], json!(["preflight", "prepare"]));
         assert_eq!(cook["foreach"], "{{steps.prepare.output/children}}");
         assert_eq!(cook["max_parallel"], 2);
         assert_eq!(cook["join"], json!({"min_succeeded": 2}));
@@ -1577,7 +1725,7 @@ mod tests {
             )
         };
         let definition = compiled(ISSUES[1]).unwrap();
-        let prepare = definition.steps[0].homeboy.as_ref().unwrap();
+        let prepare = definition.steps[1].homeboy.as_ref().unwrap();
         let at = prepare
             .iter()
             .position(|arg| arg == "--issue-prompt")
@@ -1602,7 +1750,7 @@ mod tests {
             ISSUES[0],
         ]);
         let definition = compile(&args, Placement::Auto, None).unwrap();
-        let child = definition.steps[1].cook.as_ref().unwrap();
+        let child = definition.steps[2].cook.as_ref().unwrap();
         let cwd = std::env::current_dir().unwrap();
         assert_eq!(
             child["verify-file"],
@@ -1625,7 +1773,7 @@ mod tests {
             let definition = compile(&parse(&argv), Placement::Auto, None).unwrap();
             super::super::super::workflow::validate(&definition)
                 .expect("priority is a live cook flag");
-            let child = definition.steps[1].cook.as_ref().unwrap();
+            let child = definition.steps[2].cook.as_ref().unwrap();
             assert_eq!(
                 child.get("priority").and_then(|value| value.as_str()),
                 expected,
@@ -1675,9 +1823,9 @@ mod tests {
 
         let definition = compile(&args, placement, None).unwrap();
         let value = serde_json::to_value(&definition).unwrap();
-        assert_eq!(value["steps"][1]["cook"]["placement"], "lab");
-        assert_eq!(value["steps"][1]["join"], "all");
-        assert!(!value["steps"][0]["homeboy"]
+        assert_eq!(value["steps"][2]["cook"]["placement"], "lab");
+        assert_eq!(value["steps"][2]["join"], "all");
+        assert!(!value["steps"][1]["homeboy"]
             .as_array()
             .unwrap()
             .contains(&json!("--bundle-runner")));
@@ -1685,6 +1833,7 @@ mod tests {
         // The Cook the workflow runs for a child resolves to Lab admission.
         let state = InstanceState::new(&definition, "wf-auto-test", BTreeMap::new());
         let (state, _) = advance(&definition, &state, &Event::Start, 1);
+        let state = passed_preflight(&definition, state);
         let (_, commands) = advance(
             &definition,
             &state,

@@ -156,7 +156,8 @@ impl Commands {
                     agent_task::AgentTaskCommand::Fanout(agent_task::AgentTaskFanoutArgs {
                         command: agent_task::AgentTaskFanoutCommand::CookBatch(_),
                     })
-                    | agent_task::AgentTaskCommand::BatchPrepare(_),
+                    | agent_task::AgentTaskCommand::BatchPrepare(_)
+                    | agent_task::AgentTaskCommand::BatchPreflight(_),
             }) => LabCommandContract::local_only(
                 AGENT_TASK_FANOUT_COOK_BATCH_LAB_LABEL,
                 AGENT_TASK_FANOUT_COORDINATOR_CONTROLLER_REASON,

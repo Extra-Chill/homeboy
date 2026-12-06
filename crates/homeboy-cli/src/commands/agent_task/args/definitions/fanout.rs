@@ -12,10 +12,12 @@ pub struct AgentTaskFanoutArgs {
 pub enum AgentTaskFanoutCommand {
     /// Cook a wave of independent tasks, one child Cook per task.
     ///
-    /// Shorthand for a `homeboy/workflow/v1` instance: a `prepare` step
+    /// Shorthand for a `homeboy/workflow/v1` instance: a `preflight` step
+    /// (`agent-task batch-preflight`) checks the shared gates once after
+    /// admission, a `prepare` step
     /// (`agent-task batch-prepare`) resolves the base once, names each child's
     /// branch, and seeds the Lab runner with the shared base workspace bundle;
-    /// a `cook` fan-out step then runs one `agent-task cook` per task, at most
+    /// a `cook` fan-out step then needs both and runs one `agent-task cook` per task, at most
     /// `--max-concurrency` at a time, and its `--join` decides whether the batch
     /// succeeded. Without `--run-plan` the command prints the compiled workflow
     /// and admits nothing. Observe the instance and its child Cook ids with
@@ -166,4 +168,19 @@ pub struct AgentTaskBatchPrepareArgs {
     /// commit is transferred once here and reused by every child.
     #[arg(long = "bundle-runner", value_name = "RUNNER_ID")]
     pub bundle_runner: Option<String>,
+}
+
+/// `agent-task batch-preflight`: the gate readiness step of a cook-batch
+/// workflow. It runs the single-Cook gate preflight once for the batch, after
+/// the instance is admitted, and every child Cook step needs it.
+#[derive(Args, Debug, Clone)]
+pub struct AgentTaskBatchPreflightArgs {
+    /// Registered repository/component slug whose checkout the gates run in.
+    #[arg(long = "repo", value_name = "REPO_SLUG_OR_PRIMARY_PATH")]
+    pub repo: String,
+    /// Lab runner the children run on; its gates are preflighted there.
+    #[arg(long = "lab-runner", value_name = "RUNNER_ID")]
+    pub lab_runner: Option<String>,
+    #[command(flatten)]
+    pub cook: CookOptions,
 }
