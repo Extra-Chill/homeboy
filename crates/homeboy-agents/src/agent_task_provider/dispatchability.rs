@@ -1559,6 +1559,37 @@ mod tests {
             .contains("Retry the bounded Pi model catalog probe"));
     }
 
+    /// #20281: a probe that exits non-zero must say why. The Lab failure was a
+    /// launcher that could not load its sibling module, and the bare "probe
+    /// failed" remediation hid that behind every skipped route.
+    #[test]
+    fn failed_pi_probe_remediation_names_the_flag_status_and_stderr_cause() {
+        let fake = route_pi(
+            "printf 'node:internal/modules/cjs/loader:1517\\nError: Cannot find module ./cli-runtime.js\\nNode.js v24\\n' >&2; exit 1",
+        );
+        let verdict = evaluate_provider_dispatchability(
+            &catalog(fake.provider()),
+            "pi",
+            None,
+            None,
+            &fake.config(),
+            true,
+            &[],
+            &mut ProviderRuntimeReadinessCache::default(),
+            &mut None,
+            None,
+        );
+
+        let remediation = &verdict.checks.credentials.remediation[0];
+        assert!(remediation.contains("--list-models"), "{remediation}");
+        assert!(remediation.contains("exit status: 1"), "{remediation}");
+        assert!(
+            remediation.contains("Error: Cannot find module ./cli-runtime.js"),
+            "{remediation}"
+        );
+        assert!(!remediation.contains("Node.js v24"), "{remediation}");
+    }
+
     #[test]
     fn unresolved_route_never_claims_credentials_are_missing() {
         let provider: super::super::AgentTaskExecutorProvider = serde_json::from_value(json!({
