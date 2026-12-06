@@ -826,9 +826,13 @@ pub(super) fn cook_repository_identities_for_workspace(
             homeboy::core::git::remote_url(&git_root, remote).map(|url| (remote.to_string(), url))
         })
         .collect::<Vec<_>>();
+    // A checkout's configured remotes are its identity evidence. Extra remotes
+    // that name no configured repository (a fork clone's `upstream`) are not a
+    // second identity; only a checkout with no configured remote falls back to
+    // its default remote, the same remote destination validation reads.
     let mut identities = Vec::new();
-    for (remote_name, remote_url) in remotes {
-        let Some(remote_identity) = canonical_remote_identity(&remote_url) else {
+    for (remote_name, remote_url) in &remotes {
+        let Some(remote_identity) = canonical_remote_identity(remote_url) else {
             continue;
         };
         for component in configured {
@@ -840,7 +844,7 @@ pub(super) fn cook_repository_identities_for_workspace(
             };
             if component_identity == remote_identity {
                 identities.push(CookRepositoryIdentity {
-                    repository_name: normalize_repository_name(&remote_url),
+                    repository_name: normalize_repository_name(remote_url),
                     slug: component.id.clone(),
                     aliases: component.aliases.clone(),
                     remote_identity: remote_identity.clone(),
@@ -850,23 +854,28 @@ pub(super) fn cook_repository_identities_for_workspace(
                 });
             }
         }
-        if requested_repository.is_some()
-            && !identities
-                .iter()
-                .any(|identity| identity.remote_identity == remote_identity)
-        {
-            let repository_name = normalize_repository_name(&remote_url);
-            identities.push(CookRepositoryIdentity {
-                repository_name: repository_name.clone(),
-                slug: repository_name,
-                aliases: Vec::new(),
-                remote_identity,
-                workspace_path: git_root.clone(),
-                provenance: format!("{flag}:git-remote:{remote_name}"),
-                component: None,
-            });
-        }
     }
+    if !identities.is_empty() || requested_repository.is_none() {
+        return Ok(identities);
+    }
+    let default_remote = homeboy::core::git::resolve_default_remote(&git_root);
+    let Some((remote_name, remote_url)) = remotes.iter().find(|(name, _)| *name == default_remote)
+    else {
+        return Ok(identities);
+    };
+    let Some(remote_identity) = canonical_remote_identity(remote_url) else {
+        return Ok(identities);
+    };
+    let repository_name = normalize_repository_name(remote_url);
+    identities.push(CookRepositoryIdentity {
+        repository_name: repository_name.clone(),
+        slug: repository_name,
+        aliases: Vec::new(),
+        remote_identity,
+        workspace_path: git_root.clone(),
+        provenance: format!("{flag}:git-remote:{remote_name}"),
+        component: None,
+    });
     Ok(identities)
 }
 

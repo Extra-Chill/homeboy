@@ -1761,6 +1761,91 @@ fn cook_rejects_ambiguous_or_mismatching_workspace_repository_identity() {
 }
 
 #[test]
+fn cook_fork_clone_upstream_remote_is_not_an_identity_conflict() {
+    with_isolated_home(|_| {
+        let base = tempfile::tempdir().expect("base clone");
+        init_runtime_component_checkout(base.path());
+        let target_root = tempfile::tempdir().expect("target root");
+        let target = target_root.path().join("task");
+        assert!(Command::new("git")
+            .args([
+                "worktree",
+                "add",
+                "-b",
+                "fix/fork-task",
+                target.to_str().expect("target path"),
+                "HEAD"
+            ])
+            .current_dir(base.path())
+            .status()
+            .expect("create linked worktree")
+            .success());
+        let fork = "https://github.com/fork-owner/two-factor.git";
+        let upstream = "https://github.com/WordPress/two-factor.git";
+        add_remote(base.path(), "origin", fork);
+        add_remote(base.path(), "upstream", upstream);
+        register_component("two-factor", base.path(), fork);
+
+        // The detached child replays the preview's destination as --to-worktree.
+        let cook = |repo: Option<&str>| {
+            let mut argv = [
+                "homeboy",
+                "agent-task",
+                "cook",
+                "--prompt",
+                "implement the fix",
+                "--to-worktree",
+            ]
+            .map(str::to_string)
+            .to_vec();
+            argv.push(target.display().to_string());
+            argv.push("--no-finalize".to_string());
+            if let Some(repo) = repo {
+                argv.extend(["--repo".to_string(), repo.to_string()]);
+            }
+            cook_args_from_cli(argv)
+        };
+        let child_args = || cook(Some("two-factor"));
+        let resolved = resolve_cook(child_args()).expect("fork clone resolves");
+        assert_eq!(resolved.component.as_deref(), Some("two-factor"));
+        assert_eq!(
+            resolved.repository_identity.expect("identity")["remote_identity"],
+            "git://github.com/fork-owner/two-factor"
+        );
+        super::super::run::existing_cook_caller_workspace(&child_args())
+            .expect("detached handoff destination validation passes")
+            .expect("materialized destination");
+
+        // Without --repo the upstream remote is still not a second identity.
+        assert_eq!(
+            resolve_cook(cook(None))
+                .expect("inferred")
+                .component
+                .as_deref(),
+            Some("two-factor")
+        );
+
+        // When the upstream remote is itself a configured repository, the
+        // inferred checkout genuinely maps to two identities and both the
+        // resolution and the detached handoff validation refuse it.
+        register_component("wordpress-two-factor", base.path(), upstream);
+        for error in [
+            resolve_cook(cook(None)).expect_err("conflicting checkout"),
+            super::super::run::existing_cook_caller_workspace(&cook(None))
+                .expect_err("conflicting checkout"),
+        ] {
+            assert!(
+                error
+                    .message
+                    .contains("cannot select one conflicting checkout"),
+                "{}",
+                error.message
+            );
+        }
+    });
+}
+
+#[test]
 fn cook_requires_repo_when_an_explicit_workspace_has_no_repository_mapping() {
     for (git_checkout, reason) in [
         (false, "the supplied workspace is not a Git checkout"),
