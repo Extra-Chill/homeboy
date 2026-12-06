@@ -164,6 +164,32 @@ async function checkPreconditionWithFakeFpm() {
 		const dead = await runPrecondition(component, { HOMEBOY_PHP_FPM_SOCKET: path.join(work, 'missing.sock') });
 		assert.equal(dead.status, 1, 'an unreachable socket fails closed');
 		assert.match(dead.stdout, /connect failed/);
+		assert.doesNotMatch(dead.stdout, /retrying/, 'a missing socket is not a transient error');
+
+		// A socket file with no listener refuses connections, like FPM mid-reload
+		// (homeboy#20288): the probe retries and passes once FPM listens again.
+		const reloading = path.join(work, 'reloading.sock');
+		if (spawnSync('python3', ['-c', 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])', reloading]).status === 0) {
+			const pending = runPrecondition(component, { HOMEBOY_PHP_FPM_SOCKET: reloading });
+			await new Promise((resolve) => setTimeout(resolve, 400));
+			fs.unlinkSync(reloading);
+			const { server: back } = await fakeFpm(reloading, () => 'revalidate_path=on');
+			try {
+				const recovered = await pending;
+				assert.equal(recovered.status, 0, `a refused connect is retried: ${recovered.stdout}`);
+				assert.match(recovered.stdout, /connect failed \(.*\); retrying \(1 of 4\)/);
+			} finally {
+				back.close();
+			}
+
+			spawnSync('python3', ['-c', 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])', reloading]);
+			const refused = await runPrecondition(component, { HOMEBOY_PHP_FPM_SOCKET: reloading });
+			assert.equal(refused.status, 1, 'a socket that keeps refusing fails closed after the retries');
+			assert.match(refused.stdout, /retrying \(4 of 4\)/);
+			fs.unlinkSync(reloading);
+		} else {
+			console.log('SKIP: python3 not available; transient connect retry check skipped');
+		}
 
 		// No socket at all. A configured list that names no socket exercises the
 		// same branch deterministically; host discovery is exercised too when
