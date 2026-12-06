@@ -4,6 +4,14 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.535.5] - 2026-12-06
+
+### Fixed
+- retain lint gate findings for status, evidence and gate-fix prompts
+- stop base-red Cooks looping on recover
+- cap glibc malloc arenas and trim after terminal jobs so the daemon returns freed memory
+- sync symlinked provider commands by their target; name readiness failures
+
 ## [0.535.4] - 2026-12-06
 
 ### Fixed
