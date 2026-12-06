@@ -348,7 +348,43 @@ pub(crate) fn local_cancellable_owner(
         Some(owner) => owner.process_owner()?.clone(),
         None => ProcessOwner::from(record.current_execution_step_process()?),
     };
-    if owner.pid == std::process::id() || owner.observation() != ProcessIdentityState::Live {
+    signallable(owner)
+}
+
+/// Every local process a settled run still names as its runner, promotion or
+/// execution step, whatever intent it served. A run's terminal state does not stop its
+/// processes; a Cook cancellation terminates these survivors (#19810).
+pub(crate) fn surviving_run_processes(
+    record: &AgentTaskRunRecord,
+) -> Vec<(u32, ProcessStartIdentity)> {
+    let mut owners = record
+        .execution_step_process()
+        .map(ProcessOwner::from)
+        .into_iter()
+        .chain(
+            [RunOwnerRole::Promotion, RunOwnerRole::Runner]
+                .into_iter()
+                .filter_map(|role| record.run_owner(role)?.process_owner().cloned()),
+        )
+        .filter_map(signallable)
+        .collect::<Vec<_>>();
+    owners.sort_by_key(|(pid, _)| *pid);
+    owners.dedup_by_key(|(pid, _)| *pid);
+    owners
+}
+
+/// The one rule for signalling a recorded local process: exact start evidence
+/// proves it is still the recorded process, and it is neither this process
+/// nor the daemon that hosts in-process controllers.
+pub(crate) fn signallable(owner: ProcessOwner) -> Option<(u32, ProcessStartIdentity)> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if super::run_processes::daemon_pids().contains(&owner.pid) {
+        return None;
+    }
+    if owner.pid <= 1
+        || owner.pid == std::process::id()
+        || owner.observation() != ProcessIdentityState::Live
+    {
         return None;
     }
     Some((owner.pid, owner.start_identity?))

@@ -2696,6 +2696,11 @@ fn claim_lifecycle_record(
                 claim_identity: claim_identity.clone(),
                 owner_pid: std::process::id(),
                 owner_boot_id: homeboy_core::process::boot_id(),
+                owner_start_identity: homeboy_core::process::process_start_identity(
+                    std::process::id(),
+                )
+                .ok()
+                .flatten(),
                 cancel_requested: false,
             };
             claimed = true;
@@ -2971,6 +2976,11 @@ pub fn claim_continuation_for_recovery_and_clear_failure_in_store(
                 claim_identity: claim_identity.clone(),
                 owner_pid: std::process::id(),
                 owner_boot_id: homeboy_core::process::boot_id(),
+                owner_start_identity: homeboy_core::process::process_start_identity(
+                    std::process::id(),
+                )
+                .ok()
+                .flatten(),
                 cancel_requested: false,
             };
             work.retries = 0;
@@ -4165,6 +4175,7 @@ mod tests {
                                         claim_identity: "dead".into(),
                                         owner_pid: u32::MAX,
                                         owner_boot_id: None,
+                                        owner_start_identity: None,
                                         cancel_requested: false,
                                     },
                                     retries: 0,
@@ -5489,6 +5500,7 @@ mod tests {
                             // A live PID: this very process.
                             owner_pid: std::process::id(),
                             owner_boot_id,
+                            owner_start_identity: None,
                             cancel_requested: false,
                         };
                     record.set_cook_continuation_for_test(Some(continuation));
@@ -5787,6 +5799,7 @@ mod tests {
                 claim_identity: "dead".into(),
                 owner_pid: u32::MAX,
                 owner_boot_id: None,
+                owner_start_identity: None,
                 cancel_requested: false,
             },
         ] {
@@ -6546,6 +6559,7 @@ mod tests {
                         claim_identity: "dead".into(),
                         owner_pid: u32::MAX,
                         owner_boot_id: None,
+                        owner_start_identity: None,
                         cancel_requested: false,
                     };
                 });

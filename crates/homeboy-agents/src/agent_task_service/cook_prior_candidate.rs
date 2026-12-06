@@ -130,8 +130,11 @@ pub(crate) fn require_destination_free_of_live_cook(
             _ => None,
         });
     let Some(path) = path else { return Ok(None) };
-    let Some(owner_cook) =
-        crate::agent_task_promotion::destination::live_owner(&path, &options.identity.cook_id)?
+    let Some(owner_cook) = crate::agent_task_promotion::destination::live_owner(
+        lifecycle_store,
+        &path,
+        &options.identity.cook_id,
+    )?
     else {
         return Ok(None);
     };

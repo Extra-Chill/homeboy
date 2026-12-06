@@ -1348,6 +1348,49 @@ pub fn cook_driver_is_live(cook_id: &str) -> Result<bool> {
         .is_some())
 }
 
+/// The one answer to "does `cook_id` still own live work?" (#19810, #19829).
+/// Task-URL dedupe, admission keys and destination supersession all ask it, so
+/// a cancelled or settled Cook can never refuse or cancel a new one.
+///
+/// A Cook owns live work only while its mission is unfenced, its current run
+/// is not terminal (or a live gate or continuation still carries it), and an
+/// owner process is alive to drive it. A stray process still holding the Cook
+/// driver lock after the run settled is not an owner. A queued run that claims
+/// no owner process yet (pending admission or scheduling) is still in flight.
+pub(crate) fn cook_live_run_in_store(
+    lifecycle: &agent_task_lifecycle::AgentTaskLifecycleStore,
+    cook_id: &str,
+) -> Option<agent_task_lifecycle::AgentTaskRunRecord> {
+    use agent_task_lifecycle::{CookRunPhase, CookRunState};
+    let record = super::cook_observation_in_store(lifecycle, cook_id).ok()?;
+    if agent_task_lifecycle::cook_cancellation_fence(lifecycle, &record).is_some() {
+        return None;
+    }
+    let state = CookRunState::of(&record);
+    if !state.is_provisional() {
+        return None;
+    }
+    let has_owner = if let Some(step) = record.execution_step_process() {
+        // A queued intent is not proof that its already-started process survived.
+        state.live_owner
+            || record.current_execution_step_process() == Some(step)
+                && step
+                    .process_start_identity
+                    .as_ref()
+                    .is_some_and(|identity| {
+                        homeboy_core::process::process_identity_state_with_start_identity(
+                            step.pid,
+                            None,
+                            Some(identity),
+                        ) == homeboy_core::process::ProcessIdentityState::Live
+                    })
+    } else {
+        (state.phase == CookRunPhase::Queued && record.owner_pid().is_none())
+            || CookRunState::is_live_attempt_in_store(lifecycle, &record)
+    };
+    has_owner.then_some(record)
+}
+
 /// Whether a held Cook driver lock owns `record` as unspawned work: the record
 /// names its Cook, claims neither a runner process (`runner_pid`) nor a runner
 /// job, and some controller (this process included) holds that Cook's driver

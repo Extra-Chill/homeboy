@@ -69,6 +69,10 @@ pub enum CookContinuationStage {
         /// boot is abandoned whatever process now holds its PID (#20091).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         owner_boot_id: Option<String>,
+        /// The claiming process's start identity, so cancellation can signal
+        /// exactly that process and never a reused PID (#19829).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner_start_identity: Option<homeboy_core::process::ProcessStartIdentity>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         cancel_requested: bool,
     },
@@ -135,12 +139,21 @@ pub enum CookContinuationScheduler {
 impl CookContinuation {
     /// Work claimed by this live process, for fixtures that need a live owner.
     pub fn claimed_by_this_process_for_test(cook_id: &str) -> Self {
+        Self::claimed_by_for_test(cook_id, std::process::id(), None)
+    }
+
+    pub fn claimed_by_for_test(
+        cook_id: &str,
+        owner_pid: u32,
+        owner_start_identity: Option<homeboy_core::process::ProcessStartIdentity>,
+    ) -> Self {
         Self {
             work: Some(CookContinuationWork {
                 cook_id: cook_id.to_string(),
                 stage: CookContinuationStage::Claimed {
                     claim_identity: "test-claim".to_string(),
-                    owner_pid: std::process::id(),
+                    owner_pid,
+                    owner_start_identity,
                     owner_boot_id: homeboy_core::process::boot_id(),
                     cancel_requested: false,
                 },
@@ -192,6 +205,7 @@ mod tests {
                         claim_identity: "1-x".into(),
                         owner_pid: 1,
                         owner_boot_id: None,
+                        owner_start_identity: None,
                         cancel_requested: false,
                     })),
                     scheduler: None,

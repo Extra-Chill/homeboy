@@ -268,9 +268,7 @@ fn in_flight_task_cooks(
         if distinct_slice(slice.head.as_deref(), request.head) {
             return false;
         }
-        if let Some(status) =
-            super::super::cook_admission_key::in_flight_cook(&recipes, lifecycle, &cook)
-        {
+        if let Some(status) = super::super::cook_admission_key::in_flight_cook(lifecycle, &cook) {
             found.push(InFlightTaskCook {
                 status,
                 prompt_ref: slice.prompt_ref,
