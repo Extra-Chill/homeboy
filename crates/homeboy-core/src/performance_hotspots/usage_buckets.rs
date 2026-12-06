@@ -74,9 +74,9 @@ pub fn span_class(id: &str) -> SpanClass {
 /// with one key count once; time spans with different keys share goes to the
 /// smallest key. Skipped spans own nothing, and a span whose start cannot be
 /// parsed contributes its duration without overlap information.
-pub fn exclusive_wall_ms<K: Ord + Copy>(
-    spans: &[PhaseSpan],
-    key: impl Fn(&PhaseSpan) -> K,
+pub fn exclusive_wall_ms<'a, K: Ord + Copy>(
+    spans: &'a [PhaseSpan],
+    key: impl Fn(&'a PhaseSpan) -> K,
 ) -> BTreeMap<K, f64> {
     let mut owned = BTreeMap::new();
     let mut events = Vec::new();

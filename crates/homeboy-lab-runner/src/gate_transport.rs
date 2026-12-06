@@ -66,7 +66,16 @@ impl LabGateTransport for NativeLabGateTransport {
                 "gate-execute".to_string(),
             ],
         )?;
+        let phase = if request.preflight_only {
+            "stage.gate_toolchain_preflight.lab"
+        } else {
+            "gate.lab"
+        };
+        let mut span = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+            .into_guard(phase)
+            .with_child_run(Some(run_id.clone()));
         let result = execute_owned(cwd, request, supervision, &run_id);
+        span.complete(result.is_err());
         match result {
             Ok(receipt) => Ok(receipt),
             Err(error) => {
@@ -925,6 +934,14 @@ fn execute_owned(
         }
         advertised = Some(capabilities);
     }
+    let phase = if request.preflight_only {
+        "stage.gate_toolchain_preflight.lab.materialize"
+    } else {
+        "gate.lab.materialize"
+    };
+    let mut materialization_timing = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+        .into_guard(phase)
+        .with_child_run(Some(run_id.to_string()));
     let resource_run = homeboy_core::engine::run_dir::RunDir::create()?;
     let resource_invocation = homeboy_core::engine::invocation::InvocationGuard::acquire(
         &resource_run,
@@ -1022,6 +1039,7 @@ fn execute_owned(
         spec.require_private();
     }
     crate::lab::offload::materialize_lab_at_files_on_runner(&request.runner_id, &at_files)?;
+    materialization_timing.complete(false);
     command = crate::lab_args::remap_lab_at_file_args(&command, &at_files);
     let secret_env_names = gate_test_secret_env_names(
         request.environment.admitted_component_id.as_deref(),
@@ -1161,7 +1179,22 @@ fn execute_owned(
     let stop_requested = std::cell::Cell::new(false);
     let job_start = GateJobStart::new(&request.runner_id, job_id);
     let previous_wait = std::cell::RefCell::new(None::<String>);
+    let capacity_wait = std::cell::RefCell::new(None);
     let on_status = |job: &homeboy_core::api_jobs::Job, waiting_for: Option<&str>| -> Result<()> {
+        if job.status == homeboy_core::api_jobs::JobStatus::Queued {
+            capacity_wait.borrow_mut().get_or_insert_with(|| {
+                let phase = if request.preflight_only {
+                    "stage.gate_toolchain_preflight.lab.capacity_wait"
+                } else {
+                    "gate.lab.capacity_wait"
+                };
+                homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+                    .into_guard(phase)
+                    .with_child_run(Some(run_id.to_string()))
+            });
+        } else {
+            drop(capacity_wait.borrow_mut().take());
+        }
         if let Some(policy) = supervision {
             if previous_wait.borrow().as_deref() != waiting_for
                 || last_heartbeat
@@ -1221,6 +1254,7 @@ fn execute_owned(
         &cancelled,
         &on_status,
     );
+    drop(capacity_wait.into_inner());
     let terminal = match terminal {
         Ok(terminal) => terminal,
         Err(error)

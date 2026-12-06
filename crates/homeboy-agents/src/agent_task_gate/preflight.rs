@@ -44,37 +44,73 @@ pub(crate) fn preflight_verify_gate_options(cwd: &Path, gates: &VerifyGateOption
         cwd,
         gates.verify.iter().chain(&gates.private_verify),
     )?;
-    let inferred_any = preflight_gate_executables(cwd, gates)?;
-    if !inferred_any
-        && gates.required_toolchains().is_empty()
-        && gates.gate_target_probes().is_empty()
-        && gates.gate_package_artifacts.is_empty()
-        && gates.gate_environment.extension_inputs.is_empty()
-        && gates.gate_environment.data_inputs.is_empty()
-        && gates.gate_environment.requirements == AgentTaskGateRequirements::default()
+    let inferred = inferred_executables(gates);
+    let required = gates.required_toolchains();
+    let targets = gates.gate_target_probes();
+    let has_environment_inputs = !gates.gate_package_artifacts.is_empty()
+        || !gates.gate_environment.extension_inputs.is_empty()
+        || !gates.gate_environment.data_inputs.is_empty()
+        || gates.gate_environment.requirements != AgentTaskGateRequirements::default();
+    if inferred.is_empty()
+        && required.is_empty()
+        && targets.is_empty()
+        && !has_environment_inputs
         && gates.self_review.is_none()
     {
         return Ok(());
     }
     for environment in gate_preflight_environments(gates)? {
+        if environment.lab_runner.is_some() {
+            // All probes use the same runner and candidate. Stage them as one
+            // readiness job, preserving the probe order and the typed target
+            // refusal.
+            let tools: Vec<_> = inferred
+                .iter()
+                .chain(&required)
+                .chain(targets.iter().map(|(_, probe)| probe))
+                .cloned()
+                .collect();
+            if !tools.is_empty() || has_environment_inputs {
+                preflight_gate_toolchains(
+                    cwd,
+                    &environment,
+                    &tools,
+                    &gates.gate_package_artifacts,
+                    None,
+                    gates.gate_timeout(),
+                )
+                .map_err(|error| lab_preflight_error(cwd, &required, &targets, error))?;
+            }
+            continue;
+        }
+        if !inferred.is_empty() {
+            preflight_gate_toolchains(
+                cwd,
+                &environment,
+                &inferred,
+                &[],
+                None,
+                gates.gate_timeout(),
+            )?;
+        }
         preflight_gate_toolchains(
             cwd,
             &environment,
-            &gates.required_toolchains(),
+            &required,
             &gates.gate_package_artifacts,
             None,
             gates.gate_timeout(),
         )?;
-        for (gate, probe) in gates.gate_target_probes() {
+        for (gate, probe) in &targets {
             preflight_gate_toolchains(
                 cwd,
                 &environment,
-                std::slice::from_ref(&probe),
+                std::slice::from_ref(probe),
                 &[],
                 None,
                 gates.gate_timeout(),
             )
-            .map_err(|error| gate_target_preflight_error(cwd, &gate, &probe, error))?;
+            .map_err(|error| gate_target_preflight_error(cwd, gate, probe, error))?;
         }
     }
     // The reviewer runs at the gates' own placement, not per declared runner.
@@ -84,25 +120,35 @@ pub(crate) fn preflight_verify_gate_options(cwd: &Path, gates: &VerifyGateOption
     Ok(())
 }
 
+/// Type a combined Lab readiness failure: a failed gate-target probe is a
+/// broken gate declaration unless a declared toolchain probe is the same probe.
+fn lab_preflight_error(
+    cwd: &Path,
+    required: &[AgentTaskGateToolchainRequirement],
+    targets: &[(String, AgentTaskGateToolchainRequirement)],
+    error: Error,
+) -> Error {
+    let failure = &error.details["diagnostic"]["details"]["toolchain_preflight"];
+    let matches = |probe: &AgentTaskGateToolchainRequirement| {
+        failure["command"] == probe.command && failure["arguments"] == json!(probe.probe_arguments)
+    };
+    if !required
+        .iter()
+        .any(|probe| !probe.resolve_only && matches(probe))
+    {
+        if let Some((gate, probe)) = targets.iter().find(|(_, probe)| matches(probe)) {
+            return gate_target_preflight_error(cwd, gate, probe, error);
+        }
+    }
+    error
+}
+
 /// Resolve every executable the declared gates invoke on the gate PATH of
 /// each gate placement, without running any of them. Cook submission and
 /// preview both run this one check (#20236). Returns whether any gate invokes
 /// an inferred executable.
 pub(crate) fn preflight_gate_executables(cwd: &Path, gates: &VerifyGateOptions) -> Result<bool> {
-    let inferred: Vec<_> = gates
-        .verify
-        .iter()
-        .chain(&gates.private_verify)
-        .flat_map(|gate| {
-            gate_runtime::executables(gate).into_iter().map(|command| {
-                AgentTaskGateToolchainRequirement {
-                    command,
-                    resolve_only: true,
-                    probe_arguments: vec![gate.clone()],
-                }
-            })
-        })
-        .collect();
+    let inferred = inferred_executables(gates);
     if inferred.is_empty() {
         return Ok(false);
     }
@@ -117,6 +163,24 @@ pub(crate) fn preflight_gate_executables(cwd: &Path, gates: &VerifyGateOptions) 
         )?;
     }
     Ok(true)
+}
+
+/// A resolve-only probe for every executable the declared gates invoke.
+fn inferred_executables(gates: &VerifyGateOptions) -> Vec<AgentTaskGateToolchainRequirement> {
+    gates
+        .verify
+        .iter()
+        .chain(&gates.private_verify)
+        .flat_map(|gate| {
+            gate_runtime::executables(gate).into_iter().map(|command| {
+                AgentTaskGateToolchainRequirement {
+                    command,
+                    resolve_only: true,
+                    probe_arguments: vec![gate.clone()],
+                }
+            })
+        })
+        .collect()
 }
 
 /// The gate environment of each placement the declared gates run in.

@@ -295,6 +295,13 @@ See the [Cook workflow](../workflows/cook-a-change.md#2-follow-the-cook-and-insp
 for inspection commands. When recorded, `attempts[]` includes per-attempt
 `queued_ms`, `agent_ms`, `gate_ms`, `slowest_gate_phase`, `finalize_ms`, and
 `outcome`. Reused gate verdicts add no execution time; absent timings are not zero.
+Each attempt's `phase_steps` groups recorded `{id, wall_ms}` entries by phase
+(`admission`, `gates`, `materialize`, `setup`, `agent`, `gate`, `finalize`),
+longest first. Overlapping spans count once: a more specific step within a
+phase takes precedence over its enclosing span. The human summary names the
+largest step of each timed phase, for example
+`finalize 2.1m (publish.finalization.push 1.8m)`. The `gate` steps are elapsed
+wall time and can include Lab capacity waits that `gate_ms` excludes.
 
 Each status `artifacts` entry has a control-plane reference `id`, distinct from an
 artifact-store byte ID. A producer-artifact `uri` retains the exact task and artifact,

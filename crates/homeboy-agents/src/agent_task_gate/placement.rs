@@ -2467,6 +2467,85 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn lab_preflight_dispatches_one_handoff_for_all_probes() {
+        struct CapturePreflight {
+            previous: Arc<dyn LabGateTransport>,
+            calls: Arc<std::sync::Mutex<Vec<Vec<AgentTaskGateToolchainRequirement>>>>,
+        }
+        impl LabGateTransport for CapturePreflight {
+            fn declared_runner(&self, command: &str) -> Result<Option<String>> {
+                self.previous.declared_runner(command)
+            }
+            fn execute(
+                &self,
+                cwd: &Path,
+                request: &LabGateRequest,
+                supervision: Option<&GateSupervision>,
+            ) -> Result<LabGateReceipt> {
+                if request.runner_id != "combined-preflight-runner" {
+                    return self.previous.execute(cwd, request, supervision);
+                }
+                assert!(request.preflight_only);
+                self.calls.lock().unwrap().push(request.toolchains.clone());
+                execute_with_context(request.clone(), cwd, &runner_context(&request.runner_id))
+            }
+        }
+        homeboy_core::test_support::with_isolated_home(|_| {
+            let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+            register_lab_gate_transport(Arc::new(CapturePreflight {
+                previous: active_transport(),
+                calls: calls.clone(),
+            }));
+            let root = tempfile::tempdir().unwrap();
+            repository(root.path());
+            let bin = tempfile::tempdir().unwrap();
+            for command in ["homeboy", "php"] {
+                homeboy_test_support::write_executable(
+                    bin.path().join(command),
+                    "#!/bin/sh\nexit 0\n",
+                    0o755,
+                )
+                .unwrap();
+            }
+            let gates = VerifyGateOptions {
+                verify: vec!["homeboy review test fixture".to_string()],
+                gate_toolchains: vec![AgentTaskGateToolchainRequirement {
+                    command: "php".to_string(),
+                    resolve_only: false,
+                    probe_arguments: vec!["-v".to_string()],
+                }],
+                gate_environment: AgentTaskGateEnvironmentPolicy {
+                    lab_runner: Some("combined-preflight-runner".to_string()),
+                    variables: [("PATH".to_string(), bin.path().display().to_string())].into(),
+                    hydrate_rust_cache: false,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            {
+                // An admission retry in the same Cook reuses the combined pass.
+                let _cook = super::super::preflight_reuse::enter_cook_scope("combined-cook", None);
+                for _ in 0..2 {
+                    gates
+                        .preflight(root.path())
+                        .expect("combined readiness receipt");
+                }
+            }
+            let calls = calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            let probes = &calls[0];
+            assert_eq!(probes.len(), 3);
+            assert!(probes[0].resolve_only);
+            assert_eq!(probes[1].command, "php");
+            assert!(probes[2]
+                .probe_arguments
+                .iter()
+                .any(|arg| arg == "--preflight-only"));
+        });
+    }
+
+    #[test]
     fn pressure_refused_preflight_waits_then_reports_ready() {
         struct PressureOnce {
             previous: Arc<dyn LabGateTransport>,

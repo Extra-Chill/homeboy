@@ -5,6 +5,9 @@
 //! `runs show` / `runs profile` use), and its persisted gate reports. A field
 //! with no recorded data is absent, never zero.
 
+use std::cmp::Reverse;
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -45,6 +48,10 @@ pub struct CookAttemptTiming {
     /// The `finalize` usage bucket.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finalize_ms: Option<u64>,
+    /// Exclusive recorded wall time by phase and durable step ID. The `gate`
+    /// steps include setup/replay, unlike the gate command total in `gate_ms`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub phase_steps: BTreeMap<String, Vec<CookPhaseStepTiming>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<String>,
     /// The first failed gate's failure summary, so a `gate_failed` attempt
@@ -53,7 +60,21 @@ pub struct CookAttemptTiming {
     pub outcome_reason: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CookPhaseStepTiming {
+    pub id: String,
+    pub wall_ms: u64,
+}
+
 impl CookAttemptTiming {
+    fn step_summary(&self, phase: &str) -> String {
+        self.phase_steps
+            .get(phase)
+            .and_then(|steps| steps.first())
+            .map(|step| format!(" ({} {})", step.id, format_minutes(step.wall_ms)))
+            .unwrap_or_default()
+    }
+
     /// `attempt 2: admission 0.3m · gates 76.0m · materialize 12.0m · setup 0.4m · agent 3.6m · gate 4.8m (slowest: acceptance 3.6m) · finalize 1.1m → passed`
     pub fn summary_line(&self) -> String {
         let mut parts = Vec::new();
@@ -65,7 +86,11 @@ impl CookAttemptTiming {
             ("agent", self.agent_ms),
         ] {
             if let Some(ms) = ms {
-                parts.push(format!("{label} {}", format_minutes(ms)));
+                parts.push(format!(
+                    "{label} {}{}",
+                    format_minutes(ms),
+                    self.step_summary(label)
+                ));
             }
         }
         if let Some(ms) = self.gate_ms {
@@ -82,8 +107,16 @@ impl CookAttemptTiming {
                 .unwrap_or_default();
             parts.push(format!("gate {}{slowest}", format_minutes(ms)));
         }
+        let gate_steps = self.step_summary("gate");
+        if !gate_steps.is_empty() {
+            parts.push(format!("gate wall{gate_steps}"));
+        }
         if let Some(ms) = self.finalize_ms {
-            parts.push(format!("finalize {}", format_minutes(ms)));
+            parts.push(format!(
+                "finalize {}{}",
+                format_minutes(ms),
+                self.step_summary("finalize")
+            ));
         }
         let mut line = format!("attempt {}:", self.attempt);
         if parts.is_empty() {
@@ -211,20 +244,49 @@ fn attempt_timing(
     // attempt's wall time (#19671).
     let owned = exclusive_wall_ms(spans, |span| {
         let stage = setup_stage(&span.id);
-        (span_class(&span.id), stage.is_none(), stage)
+        // Keep the existing phase precedence, then prefer more specific
+        // steps to enclosing spans within that phase.
+        (
+            span_class(&span.id),
+            stage.is_none(),
+            stage,
+            Reverse(span.id.matches('.').count()),
+            span.id.as_str(),
+        )
     });
-    let mut buckets = std::collections::BTreeMap::<&str, f64>::new();
-    let mut stages = std::collections::BTreeMap::<SetupStage, f64>::new();
-    for ((class, _, stage), ms) in owned {
-        *buckets.entry(USAGE_BUCKETS[class.bucket]).or_default() += ms;
-        if let Some(stage) = stage {
-            *stages.entry(stage).or_default() += ms;
-        }
-    }
+    let mut buckets = BTreeMap::<&str, f64>::new();
+    let mut stages = BTreeMap::<SetupStage, f64>::new();
+    let mut phase_steps = BTreeMap::<String, Vec<CookPhaseStepTiming>>::new();
     let positive = |ms: f64| {
         let ms = ms.round();
         (ms > 0.0).then_some(ms as u64)
     };
+    for ((class, _, stage, _, id), ms) in owned {
+        let bucket = USAGE_BUCKETS[class.bucket];
+        *buckets.entry(bucket).or_default() += ms;
+        if let Some(stage) = stage {
+            *stages.entry(stage).or_default() += ms;
+        }
+        let phase = match stage {
+            Some(SetupStage::Admission) => "admission",
+            Some(SetupStage::PreDispatchGates) => "gates",
+            Some(SetupStage::Materialize) => "materialize",
+            None if bucket == "verify" => "gate",
+            None => bucket,
+        };
+        if let Some(wall_ms) = positive(ms) {
+            phase_steps
+                .entry(phase.to_string())
+                .or_default()
+                .push(CookPhaseStepTiming {
+                    id: id.to_string(),
+                    wall_ms,
+                });
+        }
+    }
+    for steps in phase_steps.values_mut() {
+        steps.sort_by(|a, b| b.wall_ms.cmp(&a.wall_ms).then_with(|| a.id.cmp(&b.id)));
+    }
     let stage_ms = |stage: SetupStage| stages.get(&stage).copied().and_then(positive);
     let bucket_ms = |name: &str| buckets.get(name).copied().and_then(positive);
     let split_ms: f64 = stages.values().sum();
@@ -263,6 +325,7 @@ fn attempt_timing(
         gate_ms: executed_gate_ms.or_else(|| bucket_ms("verify")),
         slowest_gate_phase: slowest_gate_phase(&phases).cloned(),
         finalize_ms: bucket_ms("finalize"),
+        phase_steps,
         outcome: gate_outcome(&gates).or(state),
         outcome_reason: gates
             .iter()
@@ -389,6 +452,16 @@ mod tests {
             .expect("record spans");
     }
 
+    fn step_entry((phase, id, wall_ms): (&str, &str, u64)) -> (String, Vec<CookPhaseStepTiming>) {
+        (
+            phase.to_string(),
+            vec![CookPhaseStepTiming {
+                id: id.to_string(),
+                wall_ms,
+            }],
+        )
+    }
+
     #[test]
     fn cook_attempt_timeline_splits_agent_gate_and_finalize_per_attempt() {
         homeboy_core::test_support::with_isolated_home(|_| {
@@ -448,6 +521,16 @@ mod tests {
                             elapsed_ms: 216_000,
                         }),
                         finalize_ms: Some(66_000),
+                        phase_steps: [
+                            ("setup", "stage.workspace", 24_000),
+                            ("agent", "provider.command", 216_000),
+                            ("gate", "gate.test", 100_000),
+                            ("finalize", "publish.aggregate", 66_000),
+                            ("other", "promote", 200_000),
+                        ]
+                        .into_iter()
+                        .map(step_entry)
+                        .collect(),
                         outcome: Some("passed".to_string()),
                         outcome_reason: None,
                     },
@@ -461,6 +544,13 @@ mod tests {
                         gate_ms: Some(60_000),
                         slowest_gate_phase: None,
                         finalize_ms: None,
+                        phase_steps: [
+                            ("agent", "provider.command", 120_000),
+                            ("gate", "gate.test", 60_000),
+                        ]
+                        .into_iter()
+                        .map(step_entry)
+                        .collect(),
                         outcome: Some("gate_failed".to_string()),
                         outcome_reason: Some(
                             "the gate modified tracked files: dist/a.mjs".to_string()
@@ -470,11 +560,16 @@ mod tests {
             );
             assert_eq!(
                 timeline[1].summary_line(),
-                "attempt 2: agent 2.0m · gate 1.0m → gate_failed (the gate modified tracked files: dist/a.mjs)"
+                "attempt 2: agent 2.0m (provider.command 2.0m) · gate 1.0m · gate wall (gate.test 1.0m) → gate_failed (the gate modified tracked files: dist/a.mjs)"
             );
-            assert_eq!(
-                timeline[0].summary_line(),
-                "attempt 1: setup 0.4m · agent 3.6m · gate 4.8m (slowest: acceptance 3.6m) · finalize 1.1m → passed"
+            let line = timeline[0].summary_line();
+            assert!(
+                line.contains("gate 4.8m (slowest: acceptance 3.6m)"),
+                "{line}"
+            );
+            assert!(
+                line.contains("finalize 1.1m (publish.aggregate 1.1m) → passed"),
+                "{line}"
             );
             let absent = serde_json::to_value(&timeline[1]).unwrap();
             assert!(absent.get("setup_ms").is_none());
@@ -593,8 +688,57 @@ mod tests {
             assert!(!line.contains("queued"), "{line}");
             assert!(
                 line.starts_with(
-                    "attempt 1: admission 0.3m · gates 75.5m · materialize 11.0m · setup 0.1m"
+                    "attempt 1: admission 0.3m (admit.runner.wait 0.3m) · gates 75.5m (stage.baseline_gate_admission 44.2m)"
                 ),
+                "{line}"
+            );
+        });
+    }
+
+    #[test]
+    fn cook_attempt_timeline_attributes_nested_steps_without_double_counting() {
+        homeboy_core::test_support::with_isolated_home(|_| {
+            let store = AgentTaskLifecycleStore::from_environment().expect("store");
+            let cook = "timeline-step-cook";
+            record_attempt(
+                &store,
+                cook,
+                1,
+                &[
+                    ("stage.gate_toolchain_preflight", 0, 600_000),
+                    ("stage.gate_toolchain_preflight.lab", 0, 600_000),
+                    ("admit.runner.wait", 0, 60_000),
+                    ("gate.replay", 600_000, 100_000),
+                    ("terminal.decision", 700_000, 750_000),
+                    ("publish.finalization.push", 710_000, 120_000),
+                    ("publish.finalization.pr", 830_000, 600_000),
+                ],
+                json!([]),
+            );
+            let timing =
+                &cook_attempt_timeline_in_store(&store, cook, chrono::Utc::now()).unwrap()[0];
+            assert_eq!(timing.admission_ms, Some(60_000));
+            assert_eq!(timing.pre_dispatch_gates_ms, Some(540_000));
+            assert_eq!(timing.finalize_ms, Some(750_000));
+            let projected = serde_json::to_value(timing).unwrap();
+            assert_eq!(
+                projected["phase_steps"]["gates"],
+                json!([
+                    {"id": "stage.gate_toolchain_preflight.lab", "wall_ms": 540_000}
+                ])
+            );
+            assert_eq!(
+                projected["phase_steps"]["finalize"],
+                json!([
+                    {"id": "publish.finalization.pr", "wall_ms": 600_000},
+                    {"id": "publish.finalization.push", "wall_ms": 120_000},
+                    {"id": "terminal.decision", "wall_ms": 30_000}
+                ])
+            );
+            let line = timing.summary_line();
+            assert!(line.contains("gate wall (gate.replay 1.7m)"), "{line}");
+            assert!(
+                line.contains("finalize 12.5m (publish.finalization.pr 10.0m)"),
                 "{line}"
             );
         });

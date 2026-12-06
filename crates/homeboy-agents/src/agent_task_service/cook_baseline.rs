@@ -823,13 +823,16 @@ pub(crate) fn admit_base_gates_observed(
                     None => command.clone(),
                 })
                 .collect();
-            hydrate_base_gate_workspace(
-                base,
-                &environment,
-                component.as_deref(),
-                &commands,
-                gates.gate_timeout(),
-            )?;
+            let mut timing = homeboy_engine_primitives::phase_timing::PhaseTimer::current();
+            timing.time("stage.baseline_gate_admission.hydration", || {
+                hydrate_base_gate_workspace(
+                    base,
+                    &environment,
+                    component.as_deref(),
+                    &commands,
+                    gates.gate_timeout(),
+                )
+            })?;
             let mut results = Vec::new();
             for index in 0..(commands.len() + usize::from(gates.test_execution_plan.is_some())) {
                 let input = serde_json::json!([
@@ -910,41 +913,44 @@ pub(crate) fn admit_base_gates_observed(
                     }),
                 ));
                 let run_dir = homeboy_core::engine::run_dir::RunDir::create()?;
-                let result = (|| {
-                    let runtime = homeboy_core::engine::invocation::InvocationGuard::acquire(
-                        &run_dir,
-                        &homeboy_core::engine::invocation::InvocationRequirements::default(),
-                    )?;
-                    let visibility = if index < verify.len() || commands.get(index).is_none() {
-                        crate::agent_task_gate::AgentTaskGateVisibility::Visible
-                    } else {
-                        crate::agent_task_gate::AgentTaskGateVisibility::Private
-                    };
-                    if let Some(command) = commands.get(index) {
-                        run_gate_command_with_timeout(
-                            base,
-                            index + 1,
-                            command,
-                            visibility,
-                            gates.private_gate_reveal,
-                            &runtime.context().tmp_dir,
-                            gates.gate_timeout(),
-                            &environment,
-                            &gates.gate_package_artifacts,
-                        )
-                    } else {
-                        run_declared_test_with_timeout(
-                            base,
-                            index + 1,
-                            gates.test_execution_plan.as_ref().unwrap(),
-                            visibility,
-                            gates.private_gate_reveal,
-                            &runtime.context().tmp_dir,
-                            &environment,
-                            &gates.gate_package_artifacts,
-                        )
-                    }
-                })();
+                let result = timing.time(
+                    format!("stage.baseline_gate_admission.gate.{}", index + 1),
+                    || {
+                        let runtime = homeboy_core::engine::invocation::InvocationGuard::acquire(
+                            &run_dir,
+                            &homeboy_core::engine::invocation::InvocationRequirements::default(),
+                        )?;
+                        let visibility = if index < verify.len() || commands.get(index).is_none() {
+                            crate::agent_task_gate::AgentTaskGateVisibility::Visible
+                        } else {
+                            crate::agent_task_gate::AgentTaskGateVisibility::Private
+                        };
+                        if let Some(command) = commands.get(index) {
+                            run_gate_command_with_timeout(
+                                base,
+                                index + 1,
+                                command,
+                                visibility,
+                                gates.private_gate_reveal,
+                                &runtime.context().tmp_dir,
+                                gates.gate_timeout(),
+                                &environment,
+                                &gates.gate_package_artifacts,
+                            )
+                        } else {
+                            run_declared_test_with_timeout(
+                                base,
+                                index + 1,
+                                gates.test_execution_plan.as_ref().unwrap(),
+                                visibility,
+                                gates.private_gate_reveal,
+                                &runtime.context().tmp_dir,
+                                &environment,
+                                &gates.gate_package_artifacts,
+                            )
+                        }
+                    },
+                );
                 run_dir.finish(result.is_ok());
                 *live_gate
                     .lock()
@@ -1040,8 +1046,13 @@ fn lock_base_gate_observed(
                 .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
                 .unwrap_or(Value::Null);
             progress(waiting);
-            lock.lock()
-                .map_err(|error| Error::internal_unexpected(error.to_string()))?;
+            homeboy_engine_primitives::phase_timing::PhaseTimer::current().time(
+                "stage.baseline_gate_admission.lock_wait",
+                || {
+                    lock.lock()
+                        .map_err(|error| Error::internal_unexpected(error.to_string()))
+                },
+            )?;
         }
         Err(std::fs::TryLockError::Error(error)) => {
             return Err(Error::internal_unexpected(error.to_string()));

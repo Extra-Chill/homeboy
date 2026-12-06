@@ -1556,10 +1556,7 @@ pub(super) fn ensure_published(
         ));
     }
     ctx.progress("finalization", None)?;
-    let finalized = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
-        .time("cook.publish", || {
-            (ctx.side_effects).finalize(lifecycle_store, options, run_id, &promotion)
-        });
+    let finalized = (ctx.side_effects).finalize(lifecycle_store, options, run_id, &promotion);
     let finalization = match finalized {
         Ok(finalization) => finalization,
         Err(error) if error.message.contains("awaiting_acceptance") => {
