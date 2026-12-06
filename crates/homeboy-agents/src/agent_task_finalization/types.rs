@@ -458,6 +458,11 @@ pub trait AgentTaskPrFinalizationBackend {
     fn publication_base_sha(&mut self, _path: &str, _base: &str) -> Result<Option<String>> {
         Ok(None)
     }
+    /// Observes the live tip of the publication head branch on its push
+    /// remote; `None` when the branch does not exist there yet.
+    fn publication_head_sha(&mut self, _path: &str, _head: &str) -> Result<Option<String>> {
+        Ok(None)
+    }
     /// Counts the commits `live_base_sha` holds beyond `verified_base_sha`.
     /// Best effort: `None` when the count cannot be observed (#17610).
     fn publication_base_behind_by(
