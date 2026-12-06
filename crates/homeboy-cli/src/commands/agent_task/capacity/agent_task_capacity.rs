@@ -214,7 +214,7 @@ fn lab_route_free_slots_follow_the_effective_admission_budget() {
         reasons: vec!["pressure".into()],
         pressure: json!({"cpu": 1118}),
     };
-    let route = lab_route_value("homeboy-lab", Some(32), Some(1), Some(&pressured));
+    let route = lab_route_value("homeboy-lab", Some(32), Some(1), None, Some(&pressured));
     assert_eq!(route["effective_budget"], 32);
     assert_eq!(
         route["free_slots"], 0,
@@ -238,7 +238,7 @@ fn lab_route_free_slots_follow_the_effective_admission_budget() {
         reasons: vec!["pressure".into()],
         pressure: json!({"io": 2500, "pressure_thresholds": {"cpu": 10, "io": 20, "memory": 5, "load_per_cpu": 100}}),
     };
-    let route = lab_route_value("homeboy-lab", Some(20), None, Some(&measured));
+    let route = lab_route_value("homeboy-lab", Some(20), None, None, Some(&measured));
     assert_eq!(route["free_slots"], 0);
     let hold = &route["next_admission"]["hold"];
     assert_eq!(hold["detail"], "io pressure 25.00% > 20%");
@@ -256,17 +256,24 @@ fn lab_route_free_slots_follow_the_effective_admission_budget() {
         pressure: Value::Null,
     };
     // High self-load must not turn a reduced observation into a cap.
-    let route = lab_route_value("homeboy-lab", Some(24), Some(1), Some(&idle));
+    let route = lab_route_value("homeboy-lab", Some(24), Some(1), None, Some(&idle));
     assert_eq!(route["effective_budget"], 24);
     assert_eq!(route["free_slots"], 14);
     assert_eq!(route["admissible"], true);
     assert_eq!(route["next_admission"]["refused"], false);
     assert!(route["next_admission"]["hold"].is_null());
+    assert!(route["slot_leak"].is_null());
+
+    // #20092: held slots above the budget are a leak that names the holders.
+    let holders = json!([{"owner": "wf-a", "job_id": "job-1", "pid": 42}]);
+    let route = lab_route_value("homeboy-lab", Some(8), None, Some(&holders), Some(&idle));
+    assert_eq!(route["slot_leak"]["excess_slots"], 2);
+    assert_eq!(route["slot_leak"]["holders"], holders);
 
     // Without a host observation the configured limit is the budget.
-    let route = lab_route_value("homeboy-lab", Some(4), None, Some(&idle));
+    let route = lab_route_value("homeboy-lab", Some(4), None, None, Some(&idle));
     assert_eq!(route["free_slots"], 0);
-    let route = lab_route_value("homeboy-lab", Some(4), None, None);
+    let route = lab_route_value("homeboy-lab", Some(4), None, None, None);
     assert!(route["free_slots"].is_null());
     assert!(route["next_admission"].is_null());
 }

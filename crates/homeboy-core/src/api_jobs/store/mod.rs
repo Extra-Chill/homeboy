@@ -3544,18 +3544,34 @@ impl JobStore {
                     && stored.local_child.is_some()
             })
             .filter_map(|stored| {
+                let runner = stored.local_runner.as_ref()?;
+                let child = stored.local_child.as_ref()?;
                 let dispatch = stored
                     .pending_execution_envelope
-                    .as_ref()?
-                    .dispatch
-                    .as_ref()?;
-                crate::lab_capacity::runner_job_holder(
-                    |name| dispatch.env.get(name).map(String::as_str),
-                    stored.job.started_at_ms.unwrap_or(stored.job.created_at_ms),
+                    .as_ref()
+                    .and_then(|envelope| envelope.dispatch.as_ref());
+                let started_at_ms = stored.job.started_at_ms.unwrap_or(stored.job.created_at_ms);
+                let holder = crate::lab_capacity::runner_job_holder(
+                    |name| {
+                        dispatch
+                            .and_then(|dispatch| dispatch.env.get(name))
+                            .map(String::as_str)
+                    },
+                    started_at_ms,
                 )
-                .map(|holder| crate::lab_capacity::LabHolder {
-                    // Children name this id as their parent (HOMEBOY_RUNNER_JOB_ID).
+                .unwrap_or_else(|| crate::lab_capacity::LabHolder {
+                    owner: runner.runner_id.clone(),
+                    priority: crate::lab_capacity::LabPriority::Normal,
+                    kind: crate::lab_capacity::HolderKind::RunnerJob,
+                    started_at_ms,
+                    budget: None,
+                    job_id: None,
+                    pid: None,
+                    parent_job_id: None,
+                });
+                Some(crate::lab_capacity::LabHolder {
                     job_id: Some(stored.job.id.to_string()),
+                    pid: child.process.as_ref().map(|process| process.pid),
                     ..holder
                 })
             })
@@ -4023,6 +4039,8 @@ impl JobStore {
             .unwrap_or(0);
         let gate_host = crate::lab_capacity::GateHost::observe();
         let live_waiters = self.live_admission_waiters();
+        let _admission = crate::lab_capacity::lock_admission();
+        let active_steps = crate::lab_capacity::active_step_slots();
         self.durable_transaction(|inner| {
             let job = inner
                 .jobs
@@ -4081,28 +4099,22 @@ impl JobStore {
                     return Ok(false);
                 }
             }
-            if let Some((runner_id, capacity)) =
-                runner_capacity.filter(|_| !reserved_gate && !readiness)
-            {
+            if let Some((_, capacity)) = runner_capacity.filter(|_| !reserved_gate && !readiness) {
                 let active = inner.jobs.values().filter(|candidate| {
                     candidate.job.id != job_id
-                        && matches!(candidate.job.status, JobStatus::Queued | JobStatus::Running)
-                        && candidate.local_child.is_some()
+                        && !candidate.job.status.is_terminal()
+                        && candidate.local_runner.is_some()
                         && !readiness_lane::is_readiness(candidate)
                         && candidate
-                            .local_runner
+                            .local_child
                             .as_ref()
-                            .is_some_and(|runner| runner.runner_id == runner_id)
+                            .is_some_and(|child| child.gate_slot.is_none())
                 });
-                // Charged holders never take the last slot: remote work progresses.
-                let ceiling = capacity
-                    .saturating_sub(local_gate_holders)
-                    .max(capacity.min(1));
-                if active.count() >= ceiling {
+                if active.count() + active_steps + local_gate_holders >= capacity {
                     return Ok(false);
                 }
                 // Count and reserve CPU weight under the same transaction, so
-                // concurrent gates never admit past the runner's CPUs.
+                // concurrent shared-lane gates never admit past the runner's CPUs.
                 if Self::weighted_gate_wait(inner, job_id, &gate_host, &live_waiters).is_some() {
                     return Ok(false);
                 }
@@ -4174,6 +4186,39 @@ impl JobStore {
             .lock()
             .expect("live local child workers mutex poisoned")
             .contains(&job_id)
+    }
+
+    /// Release a spawned child's reservation after both the worker and the
+    /// recorded process identity are gone. A live worker may still harvest a
+    /// result after its child exits, so it retains ownership until it leaves.
+    pub(crate) fn reconcile_dead_local_children(&self) -> Result<()> {
+        let dead = {
+            let inner = self.inner.lock().expect("job store mutex poisoned");
+            inner
+                .jobs
+                .values()
+                .filter_map(|stored| {
+                    let child = stored.local_child.as_ref()?;
+                    let id = stored.job.id;
+                    (self.owns(stored)
+                        && !stored.job.status.is_terminal()
+                        && child.process.is_some()
+                        && !self.local_child_worker_is_live(id)
+                        && matches!(
+                            local_child_liveness(child),
+                            LocalChildLiveness::Dead | LocalChildLiveness::IdentityMismatch
+                        ))
+                    .then_some(id)
+                })
+                .collect::<Vec<_>>()
+        };
+        for id in dead {
+            self.fail(
+                id,
+                "local child exited without a worker to collect its result",
+            )?;
+        }
+        Ok(())
     }
 
     /// Terminalize orphaned expired pre-spawn reservations. A PID-bound child
@@ -5162,6 +5207,61 @@ mod local_child_tests {
             vec![job.id]
         );
         assert_eq!(store.get(job.id).expect("job").status, JobStatus::Failed);
+    }
+
+    /// #20092: a spawned child that died with no worker to harvest it held its
+    /// Lab slot for hours. The reconciler releases it once both are gone.
+    #[test]
+    fn dead_child_without_a_worker_releases_its_slot() {
+        let spawn = |store: &JobStore, pid: u32| {
+            let job = store.create("runner.exec");
+            store
+                .reserve_local_child_at_with_runner_capacity(job.id, timestamp_ms(), None)
+                .map(|_| ())
+                .expect("reserve child");
+            store
+                .start_with_reserved_child_identity(
+                    job.id,
+                    pid,
+                    None,
+                    LocalChildStartDiscriminator::Unsupported {
+                        evidence: "fixture".to_string(),
+                    },
+                )
+                .expect("bind child identity");
+            job.id
+        };
+        let store = JobStore::default();
+        let live_child = spawn(&store, std::process::id());
+        let dead_child = spawn(&store, u32::MAX);
+        let harvesting = spawn(&store, u32::MAX);
+        let worker = LocalChildWorkerLiveness::register(&store, harvesting);
+
+        store
+            .reconcile_dead_local_children()
+            .expect("reconcile dead children");
+        assert_eq!(
+            store.get(live_child).expect("job").status,
+            JobStatus::Running
+        );
+        assert_eq!(
+            store.get(dead_child).expect("job").status,
+            JobStatus::Failed
+        );
+        assert_eq!(
+            store.get(harvesting).expect("job").status,
+            JobStatus::Running,
+            "a live worker may still collect the exited child's result"
+        );
+
+        drop(worker);
+        store
+            .reconcile_dead_local_children()
+            .expect("reconcile after worker exit");
+        assert_eq!(
+            store.get(harvesting).expect("job").status,
+            JobStatus::Failed
+        );
     }
 
     /// Without a start-time discriminator, PID liveness is the only proof: a

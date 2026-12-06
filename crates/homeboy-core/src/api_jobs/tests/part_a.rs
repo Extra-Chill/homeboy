@@ -784,3 +784,32 @@ fn status_evidence_reports_linked_active_and_unresolved_as_blocking() {
         Some(DaemonLinkedDurableRunState::Unresolved)
     );
 }
+
+#[test]
+fn step_slots_and_runner_children_share_one_admission_budget() {
+    // #20092: step admission and direct runner-child admission each counted
+    // only their own holders, so the Lab ran 44 holders against a 32 budget.
+    let store = JobStore::default();
+    let job = store.create_test_local_runner_job(Some(super::store::LocalRunnerJob {
+        runner_id: "homeboy-lab".to_string(),
+        command: vec!["homeboy".to_string()],
+        cwd: None,
+        lifecycle: None,
+        workspace_owner_lease: None,
+    }));
+    let step = crate::lab_capacity::acquire_step(
+        Some(4),
+        crate::lab_capacity::StepClaim::owner("workflow-a"),
+        |_, _| Ok(true),
+    )
+    .expect("acquire step")
+    .expect("idle host admits the step");
+
+    assert!(!store
+        .reserve_local_child_with_runner_capacity(job.id, "homeboy-lab", 1)
+        .expect("child waits behind the step slot"));
+    drop(step);
+    assert!(store
+        .reserve_local_child_with_runner_capacity(job.id, "homeboy-lab", 1)
+        .expect("released step slot admits the child"));
+}
