@@ -11,6 +11,10 @@ use crate::agent_task::AgentTaskCandidate;
 use crate::agent_task_lifecycle::AgentTaskLifecycleStore;
 use crate::agent_task_promotion::AgentTaskPromotionReport;
 
+/// Error detail naming the live target tip that already contains the
+/// candidate, read by the Cook's external-resolution owner.
+pub(crate) const TARGET_CONTAINS_CANDIDATE_KEY: &str = "target_contains_candidate";
+
 pub(super) fn reverify(
     options: &AgentTaskPrFinalizationOptions,
     promotion: &AgentTaskPromotionReport,
@@ -58,10 +62,22 @@ pub(super) fn reverify(
     .map(str::to_string)
     .collect::<Vec<_>>();
     if changed_files.is_empty() {
-        return Err(Error::invalid_argument(
+        // The target already holds the candidate: a resolution of the task,
+        // not a publication failure. The Cook settles it as superseded with
+        // the containing tip as evidence (#20302).
+        let candidate_sha = promotion
+            .candidate
+            .as_ref()
+            .map_or(original_commit, |candidate| &candidate.candidate_sha);
+        let mut error = Error::invalid_argument(
             "candidate",
             "the current target already contains the Cook changes",
-        ));
+        );
+        error.details[TARGET_CONTAINS_CANDIDATE_KEY] = serde_json::json!({
+            "base_sha": live_base,
+            "candidate_sha": candidate_sha,
+        });
+        return Err(error);
     }
     let store = lifecycle_store.open_observation_initialized()?;
     let dir = tempfile::tempdir().map_err(|error| Error::internal_io(error.to_string(), None))?;

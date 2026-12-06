@@ -215,6 +215,74 @@ fn candidate_already_on_base_supersedes_instead_of_retrying() {
     });
 }
 
+/// #20302: a green Cook whose finalization re-verifies on a target that
+/// already contains the candidate settles `superseded`, naming the containing
+/// tip, instead of failing publication and paging.
+#[test]
+fn finalization_on_a_target_containing_the_candidate_supersedes_without_an_alert() {
+    homeboy_core::test_support::with_isolated_home(|home| {
+        let marker = install_recording_transport(home.path());
+        let (work, base, candidate) = candidate_landed_on_base(home.path());
+        git(&work, &["fetch", "-q", "origin"]);
+        let tip = git(&work, &["rev-parse", "origin/main"]);
+        let cook_id = "cook-finalization-target-contains";
+        let run_id = format!("{cook_id}-attempt-1");
+        let (options, mut applied) = seed_moving_base_attempt_with(cook_id, &run_id, |options| {
+            options.finalization.base = "main".to_string();
+        });
+        let path = work.display().to_string();
+        applied.target.path = Some(path.clone());
+        applied.changed_files = vec!["lib.rs".to_string()];
+        applied.candidate = Some(crate::agent_task::AgentTaskCandidate {
+            base_sha: base.clone(),
+            candidate_sha: candidate.clone(),
+            tree_sha: git(&work, &["rev-parse", "HEAD^{tree}"]),
+        });
+        applied.verified_base.as_mut().unwrap().sha = base;
+        agent_task_lifecycle::record_promotion(&run_id, serde_json::to_value(&applied).unwrap())
+            .unwrap();
+
+        let promoted = applied.clone();
+        let report = run_cook(CookContext {
+            side_effects: Some(CookSideEffects::for_test(
+                move |_, _, _| Ok(promoted.clone()),
+                move |store, _, _, promotion| {
+                    // Finalization's re-verification on the moved target tip.
+                    let mut finalization = commit_message_finalization_options("fix");
+                    finalization.path.clone_from(&path);
+                    RealAgentTaskPrFinalizationBackend
+                        .reverify_on_publication_base(
+                            &finalization,
+                            promotion,
+                            &tip,
+                            &candidate,
+                            store,
+                        )
+                        .map(|_| panic!("the target already contains the candidate"))
+                },
+            )),
+            ..CookContext::new(options, Arc::new(UnusedExecutor))
+        })
+        .expect("Cook reports");
+
+        assert_superseded(
+            cook_id,
+            &report,
+            0,
+            &format!(
+                "candidate {} is already contained in main at {}",
+                applied.candidate.as_ref().unwrap().candidate_sha,
+                git(&work, &["rev-parse", "origin/main"]),
+            ),
+        );
+        let notifications = std::fs::read_to_string(&marker).unwrap_or_default();
+        assert!(
+            !notifications.contains("needs attention"),
+            "{notifications}"
+        );
+    });
+}
+
 /// #20239: how a terminal continuation resumes the Cook.
 #[derive(Debug, Clone, Copy)]
 enum ContinuationEntry {

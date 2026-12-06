@@ -1234,6 +1234,28 @@ impl<'a> CookDeliveryContext<'a, '_> {
         })
     }
 
+    /// End the Cook as superseded when finalization found its target already
+    /// containing the candidate: a resolution, not a failure (#20302).
+    fn supersede_if_target_contains(
+        &mut self,
+        error: &Error,
+    ) -> Result<Option<AgentTaskRunResult<AgentTaskCookReport>>> {
+        let Some(resolution) = super::cook_external_resolution::target_contains_candidate(
+            error,
+            &self.options.finalization.base,
+        ) else {
+            return Ok(None);
+        };
+        super::cook_external_resolution::supersede(
+            self.stores(),
+            self.cook_id.to_string(),
+            self.run_id,
+            std::mem::take(self.attempts),
+            &resolution,
+        )
+        .map(Some)
+    }
+
     /// Record why delivery stopped in the delivery record and end the Cook
     /// with it. Nothing is queued: the blocker names what must change first.
     fn blocked<T>(
@@ -1583,6 +1605,9 @@ pub(super) fn ensure_published(
             ));
         }
         Err(error) => {
+            if let Some(report) = ctx.supersede_if_target_contains(&error)? {
+                return Ok(report);
+            }
             // A refusal is decided from durable facts the next pass reads
             // unchanged: stop on it instead of re-running gates (#16441).
             let Some(code) = CookDeliveryBlockerCode::of_error(&error) else {
@@ -1612,7 +1637,16 @@ pub(super) fn publish_accepted(
 ) -> Result<AgentTaskRunResult<AgentTaskCookReport>> {
     ctx.progress("finalization", Some(detail))?;
     let (lifecycle_store, options, run_id) = (ctx.lifecycle_store, ctx.options, ctx.run_id);
-    let finalization = (ctx.side_effects).finalize(lifecycle_store, options, run_id, promotion)?;
+    let finalization =
+        match (ctx.side_effects).finalize(lifecycle_store, options, run_id, promotion) {
+            Ok(finalization) => finalization,
+            Err(error) => {
+                return match ctx.supersede_if_target_contains(&error)? {
+                    Some(report) => Ok(report),
+                    None => Err(error),
+                };
+            }
+        };
     let (final_status, published) = publication_status(&finalization);
     let status = published_status
         .filter(|_| published)
