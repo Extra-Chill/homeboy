@@ -1153,6 +1153,71 @@ fn rig_component_path_env_extra_workspaces_rejects_missing_component_path() {
     });
 }
 
+/// #20281: an installed provider CLI is usually a relative symlink such as
+/// `pi/bin/pi -> ../lib/node_modules/<pkg>/dist/bundle/cli.js`. Syncing the
+/// link's own parent shipped a lone launcher to Lab that could not load its
+/// `cli-runtime.js` sibling, so every Pi readiness probe exited 1 and every
+/// provider route was skipped before dispatch.
+#[test]
+#[cfg(unix)]
+fn agent_task_run_plan_symlinked_provider_command_syncs_the_link_target_directory() {
+    let controller = tempfile::tempdir().expect("controller");
+    let source = controller.path().join("primary");
+    let install = controller.path().join("pi");
+    let bundle = install.join("lib/node_modules/pi-coding-agent/dist/bundle");
+    let launcher = install.join("bin/pi");
+    let plan = source.join("agent-task-plan.json");
+    std::fs::create_dir_all(&source).expect("source dir");
+    std::fs::create_dir_all(&bundle).expect("bundle dir");
+    std::fs::create_dir_all(launcher.parent().unwrap()).expect("bin dir");
+    std::fs::write(
+        bundle.join("cli.js"),
+        "#!/usr/bin/env node\nrequire('./cli-runtime.js');\n",
+    )
+    .expect("launcher target");
+    std::fs::write(bundle.join("cli-runtime.js"), "// runtime\n").expect("runtime sibling");
+    std::os::unix::fs::symlink(
+        "../lib/node_modules/pi-coding-agent/dist/bundle/cli.js",
+        &launcher,
+    )
+    .expect("relative launcher symlink");
+    std::fs::write(
+        &plan,
+        serde_json::json!({
+            "schema": "homeboy/agent-task-plan/v1",
+            "plan_id": "cook",
+            "tasks": [{
+                "task_id": "cook-task",
+                "executor": {
+                    "backend": "pi",
+                    "config": { "command": launcher }
+                },
+                "instructions": "test"
+            }]
+        })
+        .to_string(),
+    )
+    .expect("plan file");
+    let args = vec![
+        "homeboy".to_string(),
+        "agent-task".to_string(),
+        "run-plan".to_string(),
+        "--plan".to_string(),
+        format!("@{}", plan.display()),
+    ];
+
+    let workspaces = agent_task_plan_extra_workspaces(&args, &source).expect("workspaces");
+
+    assert_eq!(workspaces.len(), 1);
+    assert_eq!(workspaces[0].role, "agent_task_plan_config");
+    assert_eq!(
+        workspaces[0].path,
+        bundle.canonicalize().unwrap(),
+        "the synced workspace must hold the launcher target and its siblings, not the symlink's bin dir"
+    );
+    assert!(workspaces[0].path.join("cli-runtime.js").is_file());
+}
+
 #[test]
 #[cfg(unix)]
 fn agent_task_run_plan_syncs_symlinked_dependency_target_inside_primary_workspace() {

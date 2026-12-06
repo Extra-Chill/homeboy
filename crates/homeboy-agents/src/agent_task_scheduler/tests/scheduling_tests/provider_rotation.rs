@@ -1233,6 +1233,25 @@ mod provider_rotation_tests {
         assert_eq!(skipped[0]["classification"], "account");
         assert_eq!(skipped[0]["remediation"], "switch account");
         assert_eq!(skipped[0]["cache_identity"], "account-a");
+        // #20281: the summary names each skipped route and its evidence rather
+        // than blaming unspecified "cached readiness evidence".
+        let summary = outcome.summary.as_deref().expect("summary");
+        assert!(!summary.contains("cached readiness evidence"), "{summary}");
+        assert!(
+            summary.contains("pi xai/grok-4.6 (provider_account_blocked: account is blocked)"),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("pi pi-go/kimi-k3 (usage_capped: five-hour usage cap is active)"),
+            "{summary}"
+        );
+        assert!(
+            outcome.diagnostics[0]
+                .message
+                .ends_with("Remediation: switch account"),
+            "{}",
+            outcome.diagnostics[0].message
+        );
         assert_eq!(
             outcome.failure_classification,
             Some(AgentTaskFailureClassification::RateLimited)

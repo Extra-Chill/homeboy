@@ -2467,3 +2467,32 @@ mod lab_args_rewrite_tests {
             .contains("controller-side file does not exist"));
     }
 }
+
+mod symlinked_provider_command_tests {
+    use crate::lab_args::path_remap::{remap_local_path, LabPathRemap};
+
+    /// #20281: once the symlink target's directory is the synced workspace, the
+    /// controller-side launcher path must remap onto the runner copy of the
+    /// target, not stay a dead controller path or point at the bare link.
+    #[test]
+    #[cfg(unix)]
+    fn symlinked_provider_command_remaps_to_the_synced_link_target() {
+        let controller = tempfile::tempdir().expect("controller");
+        let bundle = controller.path().join("pi/lib/pkg/dist/bundle");
+        let launcher = controller.path().join("pi/bin/pi");
+        std::fs::create_dir_all(&bundle).expect("bundle dir");
+        std::fs::create_dir_all(launcher.parent().unwrap()).expect("bin dir");
+        std::fs::write(bundle.join("cli.js"), "#!/usr/bin/env node\n").expect("cli");
+        std::os::unix::fs::symlink("../lib/pkg/dist/bundle/cli.js", &launcher)
+            .expect("relative launcher symlink");
+        let mapping = LabPathRemap {
+            local: bundle.canonicalize().unwrap().to_string_lossy().to_string(),
+            remote: "/runner/_lab_workspaces/bundle-1".to_string(),
+        };
+
+        assert_eq!(
+            remap_local_path(&launcher.to_string_lossy(), &[&mapping]).as_deref(),
+            Some("/runner/_lab_workspaces/bundle-1/cli.js")
+        );
+    }
+}
