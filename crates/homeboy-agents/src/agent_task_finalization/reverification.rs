@@ -329,13 +329,19 @@ mod tests {
         let base = run_git_trimmed(&origin, &["rev-parse", "HEAD"]).unwrap();
         // The candidate edits the top of the shared file; the target then
         // moves by editing its bottom, so the merge needs every version.
-        std::fs::write(origin.join("shared.txt"), lines.replace("line 1\n", "candidate\n"))
-            .unwrap();
+        std::fs::write(
+            origin.join("shared.txt"),
+            lines.replace("line 1\n", "candidate\n"),
+        )
+        .unwrap();
         git(&origin, &["commit", "-qam", "candidate"]);
         let candidate = run_git_trimmed(&origin, &["rev-parse", "HEAD"]).unwrap();
         git(&origin, &["checkout", "-q", &base]);
-        std::fs::write(origin.join("shared.txt"), lines.replace("line 20\n", "target\n"))
-            .unwrap();
+        std::fs::write(
+            origin.join("shared.txt"),
+            lines.replace("line 20\n", "target\n"),
+        )
+        .unwrap();
         git(&origin, &["commit", "-qam", "target moved"]);
         let live = run_git_trimmed(&origin, &["rev-parse", "HEAD"]).unwrap();
         git(&origin, &["branch", "-q", "target"]);
@@ -353,10 +359,26 @@ mod tests {
                 clone.to_str().unwrap(),
             ],
         );
-        git(&clone, &["fetch", "-q", "--filter=blob:none", "origin", &candidate, &live]);
+        git(
+            &clone,
+            &[
+                "fetch",
+                "-q",
+                "--filter=blob:none",
+                "origin",
+                &candidate,
+                &live,
+            ],
+        );
         let missing = run_git_trimmed(
             &clone,
-            &["rev-list", "--objects", "--missing=print", &candidate, &live],
+            &[
+                "rev-list",
+                "--objects",
+                "--missing=print",
+                &candidate,
+                &live,
+            ],
         )
         .unwrap();
         assert!(

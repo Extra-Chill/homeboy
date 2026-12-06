@@ -3922,7 +3922,6 @@ mod lab_gate_binding_tests {
             );
         });
     }
-}
 
     const HELD_IN_QUEUE_RUNNER: &str = "identity-round-held-in-queue";
 
@@ -4042,6 +4041,7 @@ mod lab_gate_binding_tests {
             );
         });
     }
+}
 
 fn run_declared_promotion_test(
     options: &AgentTaskPromotionRequest,
