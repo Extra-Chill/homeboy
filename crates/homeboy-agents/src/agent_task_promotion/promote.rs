@@ -2188,6 +2188,8 @@ pub(crate) fn verify_publication_candidate(
     path: &Path,
     candidate: &crate::agent_task::AgentTaskCandidate,
     store: &homeboy_core::observation::ObservationStore,
+    lifecycle_store: &crate::agent_task_lifecycle::AgentTaskLifecycleStore,
+    run_id: &str,
 ) -> Result<AgentTaskPromotionReport> {
     let options = AgentTaskPromotionRequest {
         source: String::new(),
@@ -2205,7 +2207,17 @@ pub(crate) fn verify_publication_candidate(
         provider_invocation: None,
         repository_integrity_evidence: promotion.repository_integrity_evidence.clone(),
     };
-    let gates = with_gate_supervision(options.gates.foreground_supervision(), || {
+    // Re-verification reports gate progress and admission waits like the
+    // promotion it replays, so a queued gate is not read as a stall (#20300),
+    // and `recover`'s signal and admission bound cancel it (#20304).
+    let supervision = crate::agent_task_gate::foreground_cancellable(
+        crate::agent_task_lifecycle::durable_progress_gate_supervision(
+            lifecycle_store,
+            &options.gates,
+            run_id,
+        ),
+    );
+    let gates = with_gate_supervision(supervision, || {
         crate::agent_task_gate::verdict::without_reuse(|| {
             run_promotion_gates(&options, path, None, Some(candidate), None, store)
         })
@@ -3766,7 +3778,270 @@ mod lab_gate_binding_tests {
             }
         });
     }
+
+    const ADMISSION_WAIT_RUNNER: &str = "identity-round-admission-wait";
+
+    /// A Lab runner that holds the gate in its capacity queue, reporting the
+    /// structured admission wait as the native transport does, then runs it.
+    struct AdmissionWaitingTransport(IdentityProbingTransport);
+
+    impl crate::agent_task_gate::placement::LabGateTransport for AdmissionWaitingTransport {
+        fn declared_runner(&self, command: &str) -> Result<Option<String>> {
+            self.0.declared_runner(command)
+        }
+        fn execute(
+            &self,
+            cwd: &Path,
+            request: &crate::agent_task_gate::placement::LabGateRequest,
+            supervision: Option<&crate::agent_task_gate::GateSupervision>,
+        ) -> Result<crate::agent_task_gate::placement::LabGateReceipt> {
+            if request.runner_id == ADMISSION_WAIT_RUNNER && !request.preflight_only {
+                let supervision = supervision.expect("Lab gates run supervised");
+                (supervision.on_heartbeat)(&crate::agent_task_gate::AgentTaskGateLiveStatus {
+                    admission_wait: Some(crate::agent_task_gate::GateAdmissionWait {
+                        waiting_for: "queued_for_runner_capacity".to_string(),
+                        next_check_at: chrono::Utc::now() + chrono::Duration::seconds(30),
+                        cpu_weight: None,
+                        weight_source: None,
+                    }),
+                    runner_job_id: Some("job-queued".to_string()),
+                    ..Default::default()
+                })?;
+                // The runner, not this controller, spawns the admitted gate.
+                return self.0.execute(cwd, request, None);
+            }
+            self.0.execute(cwd, request, supervision)
+        }
+    }
+
+    /// A re-verification of the fixture repository's HEAD on `runner`, with
+    /// the attempt record its gate progress is written to.
+    struct ReverificationFixture {
+        lifecycle_store: crate::agent_task_lifecycle::AgentTaskLifecycleStore,
+        run_id: &'static str,
+        candidate: crate::agent_task::AgentTaskCandidate,
+        promotion: AgentTaskPromotionReport,
+    }
+
+    impl ReverificationFixture {
+        fn new(repo: &Path, run_id: &'static str, runner: &str) -> Self {
+            let lifecycle_store =
+                crate::agent_task_lifecycle::AgentTaskLifecycleStore::from_environment().unwrap();
+            lifecycle_store
+                .submit_plan_with_runtime_admission(
+                    &crate::agent_task_scheduler::AgentTaskPlan::new("reverify", Vec::new()),
+                    run_id,
+                    |_| Ok(json!({})),
+                )
+                .unwrap();
+            let candidate = crate::agent_task_promotion::tests::candidate_snapshot::snapshot(
+                repo,
+                &run_git_trimmed(repo, &["rev-parse", "HEAD"]).unwrap(),
+                run_id,
+            );
+            let promotion = serde_json::from_value(json!({
+                "status": "applied",
+                "source": { "kind": "fixture", "task_id": "task" },
+                "to_worktree": "fixture",
+                "target": { "worktree": "fixture" },
+                "candidate": null,
+                "provenance": { "resume_contract": { "gates": {
+                    "verify": ["true"], "hydrate_dependencies": false,
+                    "gate_environment": { "lab_runner": runner, "hydrate_rust_cache": false }
+                } } },
+                "operator_notification": { "status": "completed", "message": "fixture" }
+            }))
+            .unwrap();
+            Self {
+                lifecycle_store,
+                run_id,
+                candidate,
+                promotion,
+            }
+        }
+
+        fn verify(
+            &self,
+            repo: &Path,
+            store: &homeboy_core::observation::ObservationStore,
+        ) -> Result<AgentTaskPromotionReport> {
+            let gates =
+                serde_json::from_value(self.promotion.provenance["resume_contract"]["gates"].clone())
+                    .unwrap();
+            verify_publication_candidate(
+                &self.promotion,
+                gates,
+                repo,
+                &self.candidate,
+                store,
+                &self.lifecycle_store,
+                self.run_id,
+            )
+        }
+    }
+
+    /// #20300: publication re-verification gates report progress and Lab
+    /// admission waits on the attempt, so a queued re-verification is a live
+    /// wait status can name, not a stall `recover` restarts.
+    #[test]
+    fn publication_reverification_records_gate_admission_wait() {
+        use crate::agent_task_gate::placement;
+        placement::register_lab_gate_transport(Arc::new(AdmissionWaitingTransport(
+            IdentityProbingTransport {
+                previous: placement::active_transport(),
+            },
+        )));
+        with_git_candidate(|repo, store| {
+            let fixture =
+                ReverificationFixture::new(repo, "reverify-admission-wait", ADMISSION_WAIT_RUNNER);
+            fixture.verify(repo, store).unwrap();
+
+            let lifecycle_store = &fixture.lifecycle_store;
+            let record = lifecycle_store.read_record(fixture.run_id).unwrap();
+            let progress = &record.metadata["promotion_progress"];
+            assert_eq!(
+                progress["admission_wait"]["waiting_for"], "queued_for_runner_capacity",
+                "{progress}"
+            );
+            let heartbeat_at = chrono::DateTime::parse_from_rfc3339(
+                progress["updated_at"].as_str().expect("progress timestamp"),
+            )
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+            let now = heartbeat_at + chrono::Duration::seconds(30);
+            assert!(
+                crate::agent_task_lifecycle::cook_continuation_stall_at(&record, now).is_none()
+            );
+            let live = crate::agent_task_lifecycle::cook_live_phase_at(&record, now)
+                .expect("live phase while re-verifying");
+            assert!(
+                live.summary
+                    .contains("waiting for queued_for_runner_capacity"),
+                "{}",
+                live.summary
+            );
+        });
+    }
 }
+
+    const HELD_IN_QUEUE_RUNNER: &str = "identity-round-held-in-queue";
+
+    /// How long the queue-held transport waits for a stop before declaring
+    /// the hang reproduced; the reported hang lasted 15+ minutes (#20304).
+    const HELD_IN_QUEUE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(20);
+
+    /// A Lab runner whose capacity queue never admits the gate: it reports the
+    /// queued job and admission wait until its supervision cancels it, which
+    /// is the only way the controller can withdraw a queued Lab job.
+    struct HeldInQueueTransport {
+        inner: IdentityProbingTransport,
+        withdrawn: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl crate::agent_task_gate::placement::LabGateTransport for HeldInQueueTransport {
+        fn declared_runner(&self, command: &str) -> Result<Option<String>> {
+            self.inner.declared_runner(command)
+        }
+        fn execute(
+            &self,
+            cwd: &Path,
+            request: &crate::agent_task_gate::placement::LabGateRequest,
+            supervision: Option<&crate::agent_task_gate::GateSupervision>,
+        ) -> Result<crate::agent_task_gate::placement::LabGateReceipt> {
+            if request.runner_id != HELD_IN_QUEUE_RUNNER || request.preflight_only {
+                return self.inner.execute(cwd, request, supervision);
+            }
+            let supervision = supervision.expect("Lab gates run supervised");
+            let started = std::time::Instant::now();
+            loop {
+                (supervision.on_heartbeat)(&crate::agent_task_gate::AgentTaskGateLiveStatus {
+                    admission_wait: Some(crate::agent_task_gate::GateAdmissionWait {
+                        waiting_for: "queued_for_runner_capacity".to_string(),
+                        next_check_at: chrono::Utc::now() + chrono::Duration::seconds(30),
+                        cpu_weight: None,
+                        weight_source: None,
+                    }),
+                    runner_job_id: Some("job-held".to_string()),
+                    ..Default::default()
+                })?;
+                if (supervision.is_cancelled)() {
+                    self.withdrawn
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    return Err(Error::internal_unexpected(
+                        "queued gate job withdrawn before admission",
+                    ));
+                }
+                assert!(
+                    started.elapsed() < HELD_IN_QUEUE_DEADLINE,
+                    "re-verification stayed queued on the Lab after recover stopped: \
+                     its supervision never cancels the queued job, so the wait is unbounded (#20304)"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+    }
+
+    /// #20304: a re-verification gate held in a Lab capacity queue is
+    /// withdrawn when `recover`, the foreground client running it, is stopped
+    /// by its admission bound or a signal. Under plain declared supervision
+    /// nothing cancelled the queued job, so `recover` hung for 15+ minutes;
+    /// this test reproduces that as a deadline failure.
+    #[test]
+    fn publication_reverification_queued_on_the_lab_stops_with_recover() {
+        use crate::agent_task_gate::placement;
+        use homeboy_core::foreground_wait;
+        let withdrawn = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        placement::register_lab_gate_transport(Arc::new(HeldInQueueTransport {
+            inner: IdentityProbingTransport {
+                previous: placement::active_transport(),
+            },
+            withdrawn: withdrawn.clone(),
+        }));
+        with_git_candidate(|repo, store| {
+            let fixture =
+                ReverificationFixture::new(repo, "reverify-held-in-queue", HELD_IN_QUEUE_RUNNER);
+            let started = std::time::Instant::now();
+            let result = foreground_wait::with_foreground_wait_reporting(
+                foreground_wait::ForegroundWaitPolicy::default(),
+                Arc::new(|_: &str| {}),
+                || {
+                    // `recover` outlives its admission bound while the gate is
+                    // queued. Request the stop from outside the gate thread,
+                    // as the bound or a signal arrives.
+                    let scope = foreground_wait::current().expect("recover's scope");
+                    let stopper = std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                        scope.request_stop(foreground_wait::WaitStop::AdmissionTimeout {
+                            waited: std::time::Duration::from_millis(200),
+                            limit: std::time::Duration::from_millis(100),
+                        });
+                    });
+                    let result = fixture.verify(repo, store);
+                    stopper.join().unwrap();
+                    result
+                },
+            );
+            assert!(
+                withdrawn.load(std::sync::atomic::Ordering::SeqCst),
+                "the queued gate job was withdrawn"
+            );
+            assert!(started.elapsed() < HELD_IN_QUEUE_DEADLINE);
+            // A withdrawn gate never judged the candidate: re-verification
+            // does not come back green.
+            if let Ok(report) = &result {
+                assert!(!report.finalization_eligible(), "{report:#?}");
+            }
+            // The wait was recorded while it lasted, so status named it.
+            let record = fixture
+                .lifecycle_store
+                .read_record(fixture.run_id)
+                .unwrap();
+            assert_eq!(
+                record.metadata["promotion_progress"]["admission_wait"]["waiting_for"],
+                "queued_for_runner_capacity"
+            );
+        });
+    }
 
 fn run_declared_promotion_test(
     options: &AgentTaskPromotionRequest,

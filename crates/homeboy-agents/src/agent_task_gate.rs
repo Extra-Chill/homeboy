@@ -575,6 +575,18 @@ pub fn base_explainable(command: &str, repro: &[String]) -> bool {
 /// fail on base, so a passing candidate does not prove the issue is fixed.
 pub const NO_REPRO_GATE_WARNING: &str = "no --repro gate declared: the declared gates are not shown to fail on base, so they do not prove this issue is fixed (repro: none). Add --repro <command> (or --repro-file <path>) that fails on base and passes once the issue is fixed";
 
+/// `supervision`, also cancelled when the active foreground client (`agent-task
+/// recover`) is signalled or outlives its admission bound (#18042), so no
+/// recovery gate wait outlives its client (#20304). The scope is captured
+/// here because gate supervision may be polled off this thread.
+pub(crate) fn foreground_cancellable(mut supervision: GateSupervision) -> GateSupervision {
+    if let Some(scope) = homeboy_core::foreground_wait::current() {
+        let declared = supervision.is_cancelled.clone();
+        supervision.is_cancelled = Arc::new(move || declared() || scope.stop_requested().is_some());
+    }
+    supervision
+}
+
 impl VerifyGateOptions {
     /// Advisory only: extension lint contracts can change, and `--locked` or
     /// workspace selection may be stronger than the extension's clippy gate.
@@ -767,13 +779,7 @@ impl VerifyGateOptions {
     /// gate wait outlives its client (#20304). The scope is captured here
     /// because gate supervision may be polled off this thread.
     pub(crate) fn foreground_supervision(&self) -> GateSupervision {
-        let mut supervision = self.declared_supervision();
-        if let Some(scope) = homeboy_core::foreground_wait::current() {
-            let declared = supervision.is_cancelled.clone();
-            supervision.is_cancelled =
-                Arc::new(move || declared() || scope.stop_requested().is_some());
-        }
-        supervision
+        foreground_cancellable(self.declared_supervision())
     }
 
     /// Explicit initialization probes supplement inferred executable discovery.
