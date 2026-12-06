@@ -420,8 +420,65 @@ fn component_lint_gate_selects_changed_monorepo_sibling_at_gate_time() {
 #[test]
 fn component_lint_gate_quotes_component_id() {
     assert_eq!(
-        component_lint_gate("odd id", ".", "odd base"),
+        component_lint_gate("odd id", ".", &[], "odd base"),
         "HOMEBOY_LINT_BASE='odd base' homeboy --placement local review lint 'odd id' --path . --changed-since 'odd base'"
+    );
+}
+
+/// #20333: a component whose extensions are linked only on the controller
+/// (registry entry, git-excluded `homeboy.json`) carries them into the
+/// injected lint gate, so a Lab runner without that registry entry resolves
+/// the same extensions. A committed manifest that declares them needs none.
+#[test]
+fn component_lint_gate_projects_controller_only_extensions() {
+    let dir = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        assert!(std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir.path())
+            .status()
+            .unwrap()
+            .success());
+    };
+    git(&["init", "-q"]);
+    std::fs::write(dir.path().join("README.md"), "fixture\n").unwrap();
+    std::fs::write(
+        dir.path().join("homeboy.json"),
+        r#"{"id":"two-factor","extensions":{"wordpress":{}}}"#,
+    )
+    .unwrap();
+    std::fs::write(dir.path().join(".git/info/exclude"), "homeboy.json\n").unwrap();
+    git(&["add", "README.md"]);
+    let component: homeboy::core::component::Component =
+        serde_json::from_value(serde_json::json!({
+            "id": "two-factor",
+            "local_path": dir.path(),
+            "scripts": {"lint": ["echo lint"]},
+            "extensions": {"wordpress": {}}
+        }))
+        .unwrap();
+    let gates = |component: &homeboy::core::component::Component| {
+        let mut args = parse_cook(&["homeboy", "agent-task", "cook", "--verify", "echo test"]);
+        args.base = Some("main".to_string());
+        super::apply_component_lint_gate(&mut args, false, Some(component)).unwrap();
+        args.gates.verify.clone()
+    };
+    assert_eq!(
+        gates(&component),
+        [
+            "HOMEBOY_LINT_BASE=__HOMEBOY_COOK_BASE_SHA__ homeboy --placement local review lint two-factor --path . --extension wordpress --changed-since __HOMEBOY_COOK_BASE_SHA__",
+            "echo test"
+        ]
+    );
+
+    std::fs::write(dir.path().join(".git/info/exclude"), "").unwrap();
+    git(&["add", "homeboy.json"]);
+    assert_eq!(
+        gates(&component),
+        [
+            "HOMEBOY_LINT_BASE=__HOMEBOY_COOK_BASE_SHA__ homeboy --placement local review lint two-factor --path . --changed-since __HOMEBOY_COOK_BASE_SHA__",
+            "echo test"
+        ]
     );
 }
 
@@ -440,7 +497,7 @@ fn controller_lint_gate_records_provenance_and_dedupes() {
         .expect("snapshot inline gates");
     for _ in 0..2 {
         args.gates.push_controller_verify(
-            component_lint_gate("data-machine", ".", "main"),
+            component_lint_gate("data-machine", ".", &[], "main"),
             "homeboy-injected",
         );
     }
