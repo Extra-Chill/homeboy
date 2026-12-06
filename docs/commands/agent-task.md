@@ -841,8 +841,12 @@ are not flagged, and untracked worktree files are not candidate evidence.
 
 Before Cook pushes a PR branch, it checks the target tip. If the tip has moved
 since the original gates ran, Cook merges the candidate onto that tip and reruns
-its recorded gates in an isolated checkout. A merge conflict or a non-passing gate
-stops publication. Cook pushes the commit on the tip it verified; later target
+its recorded gates in an isolated checkout, on the Lab runner the original
+passing gates ran on. A merge conflict or a non-passing gate stops publication.
+A re-verification gate that never executed reached no verdict: publication
+stops with `publication_reverification_unavailable`, naming each such gate's
+cause, and `agent-task recover <id>` re-verifies once the cause is resolved.
+Recovery takes over a stalled continuation before it re-verifies. Cook pushes the commit on the tip it verified; later target
 movement is ordinary PR drift that the PR's own checks cover, so an active
 target cannot starve publication. The completion reports the original gated
 base, the observed target tip, and whether Cook re-verified.

@@ -496,6 +496,7 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
     if let (Some(promotion), Some(live)) = (durable_promotion.as_ref(), live) {
         intent.target.publication_base_reverified = Some(false);
         if live != base.sha {
+            let run_id = options.run_id.clone();
             let refreshed = backend
                 .reverify_on_publication_base(
                     &options,
@@ -505,7 +506,7 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
                     lifecycle_store,
                 )
                 .and_then(|refreshed| {
-                    validate_finalization_gates(&refreshed.gate_results)?;
+                    validate_reverified_gates(&refreshed.gate_results, &run_id)?;
                     Ok(refreshed)
                 })
                 .map_err(|mut error| {
@@ -1152,6 +1153,69 @@ pub(crate) fn validate_finalization_gates(gates: &[HomeboyGateResult]) -> Result
         .with_retryable(unexecuted));
     }
     Ok(())
+}
+
+/// The state a run is left in when re-verification on a moved target could not
+/// execute a gate: it has no verdict, so it is neither green nor red.
+pub const PUBLICATION_REVERIFICATION_UNAVAILABLE: &str = "publication_reverification_unavailable";
+
+/// Re-verification on a moved publication target. A gate that ran and failed
+/// keeps the red-gate refusal; a gate that never executed (`Blocked`) reached
+/// no verdict, so the refusal names each such gate's cause and the recovery
+/// state instead of calling it red (#20304).
+pub(crate) fn validate_reverified_gates(gates: &[HomeboyGateResult], run_id: &str) -> Result<()> {
+    let blocked: Vec<_> = gates
+        .iter()
+        .filter(|gate| gate.status == HomeboyGateStatus::Blocked)
+        .collect();
+    let judged_red = gates.iter().any(|gate| {
+        !matches!(
+            gate.status,
+            HomeboyGateStatus::Passed | HomeboyGateStatus::Blocked
+        )
+    });
+    if blocked.is_empty() || judged_red {
+        return validate_finalization_gates(gates);
+    }
+    let suffix = format!("; {}", crate::agent_task_gate::NON_EXECUTION_NEXT_STEP);
+    let causes: Vec<_> = blocked
+        .iter()
+        .map(|gate| {
+            let reason = gate.summary.trim_end_matches(suffix.as_str()).trim();
+            let reason = if reason.is_empty() {
+                "the gate did not execute and recorded no cause"
+            } else {
+                reason
+            };
+            json!({ "id": gate.id, "name": gate.name, "reason": reason })
+        })
+        .collect();
+    let named = causes
+        .iter()
+        .map(|cause| {
+            format!(
+                "{}: {}",
+                cause["name"].as_str().unwrap_or_default(),
+                cause["reason"].as_str().unwrap_or_default()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    let next_command = format!("homeboy agent-task recover {run_id}");
+    let mut error = Error::validation_invalid_argument(
+        "publication_base_reverification",
+        format!(
+            "re-verification on the current target could not execute {} gate(s) and reached no verdict ({PUBLICATION_REVERIFICATION_UNAVAILABLE}): {named}; the candidate's original gates stay green. Resolve the cause, then run `{next_command}`",
+            blocked.len()
+        ),
+        Some(run_id.to_string()),
+        Some(vec![next_command.clone()]),
+    )
+    .with_retryable(true);
+    error.details["recovery_state"] = json!(PUBLICATION_REVERIFICATION_UNAVAILABLE);
+    error.details["blocked_gates"] = json!(causes);
+    error.details["next_command"] = json!(next_command);
+    Err(error)
 }
 
 fn is_green_status(status: &str) -> bool {

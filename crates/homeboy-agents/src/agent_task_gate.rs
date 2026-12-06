@@ -760,6 +760,22 @@ impl VerifyGateOptions {
         }
     }
 
+    /// [`Self::declared_supervision`] for gates a foreground client runs on a
+    /// recorded candidate (`agent-task recover`: replacement gates and
+    /// publication re-verification). The client cancels them when it is
+    /// signalled or outlives its admission bound (#18042), so no recovery
+    /// gate wait outlives its client (#20304). The scope is captured here
+    /// because gate supervision may be polled off this thread.
+    pub(crate) fn foreground_supervision(&self) -> GateSupervision {
+        let mut supervision = self.declared_supervision();
+        if let Some(scope) = homeboy_core::foreground_wait::current() {
+            let declared = supervision.is_cancelled.clone();
+            supervision.is_cancelled =
+                Arc::new(move || declared() || scope.stop_requested().is_some());
+        }
+        supervision
+    }
+
     /// Explicit initialization probes supplement inferred executable discovery.
     pub(crate) fn required_toolchains(&self) -> Vec<AgentTaskGateToolchainRequirement> {
         self.gate_toolchains.clone()

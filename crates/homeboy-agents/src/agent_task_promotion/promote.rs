@@ -2184,20 +2184,11 @@ fn recorded_base_failure(
 /// Run the recorded gate contract on a materialized publication commit.
 pub(crate) fn verify_publication_candidate(
     promotion: &AgentTaskPromotionReport,
+    gates: crate::agent_task_gate::VerifyGateOptions,
     path: &Path,
     candidate: &crate::agent_task::AgentTaskCandidate,
     store: &homeboy_core::observation::ObservationStore,
 ) -> Result<AgentTaskPromotionReport> {
-    let gates = promotion
-        .provenance
-        .pointer("/resume_contract/gates")
-        .cloned()
-        .ok_or_else(|| {
-            Error::invalid_argument(
-                "publication_base",
-                "promotion has no replayable gate contract",
-            )
-        })?;
     let options = AgentTaskPromotionRequest {
         source: String::new(),
         source_run_id: promotion.source.run_id.clone(),
@@ -2210,12 +2201,11 @@ pub(crate) fn verify_publication_candidate(
         task_id: None,
         artifact_id: None,
         dry_run: false,
-        gates: serde_json::from_value(gates)
-            .map_err(|error| Error::internal_json(error.to_string(), None))?,
+        gates,
         provider_invocation: None,
         repository_integrity_evidence: promotion.repository_integrity_evidence.clone(),
     };
-    let gates = with_gate_supervision(options.gates.declared_supervision(), || {
+    let gates = with_gate_supervision(options.gates.foreground_supervision(), || {
         crate::agent_task_gate::verdict::without_reuse(|| {
             run_promotion_gates(&options, path, None, Some(candidate), None, store)
         })

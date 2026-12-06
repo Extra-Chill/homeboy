@@ -22,6 +22,7 @@ pub(super) fn reverify(
     original_commit: &str,
     lifecycle_store: &AgentTaskLifecycleStore,
 ) -> Result<AgentTaskReverifiedPublication> {
+    let gates = publication_gate_contract(promotion)?;
     let root = Path::new(&options.path);
     let tree = run_git_trimmed(
         root,
@@ -96,7 +97,7 @@ pub(super) fn reverify(
         "materialize publication candidate",
     )?;
     let verified = crate::agent_task_promotion::verify_publication_candidate(
-        promotion, &path, &candidate, &store,
+        promotion, gates, &path, &candidate, &store,
     );
     let cleanup = run_git(
         root,
@@ -113,4 +114,114 @@ pub(super) fn reverify(
         ),
         gate_results: verified.gate_results,
     })
+}
+
+/// The gate contract a publication re-verification replays: the promotion's
+/// recorded contract, placed where its passing gates actually ran.
+///
+/// A contract that leaves placement to per-command resolution re-resolves it
+/// in the recovering process, which need not resolve it as the process that
+/// gated the candidate did. Each passing gate report records the Lab runner
+/// it ran on; re-verification keeps that placement so a moved target is
+/// judged where the original verdict was reached (#20304).
+fn publication_gate_contract(
+    promotion: &AgentTaskPromotionReport,
+) -> Result<crate::agent_task_gate::VerifyGateOptions> {
+    let recorded = promotion
+        .provenance
+        .pointer("/resume_contract/gates")
+        .cloned()
+        .ok_or_else(|| {
+            Error::invalid_argument(
+                "publication_base",
+                "promotion has no replayable gate contract",
+            )
+        })?;
+    let mut gates: crate::agent_task_gate::VerifyGateOptions = serde_json::from_value(recorded)
+        .map_err(|error| Error::internal_json(error.to_string(), None))?;
+    if gates.gate_environment.lab_runner.is_none() {
+        let mut runners = promotion
+            .deterministic_gates
+            .iter()
+            .filter(|gate| gate.status == crate::agent_task_gate::AgentTaskGateStatus::Succeeded)
+            .map(|gate| gate.environment.lab_runner.as_deref());
+        if let Some(Some(first)) = runners.next() {
+            if runners.all(|runner| runner == Some(first)) {
+                gates.gate_environment.lab_runner = Some(first.to_string());
+            }
+        }
+    }
+    Ok(gates)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn promotion(
+        contract: serde_json::Value,
+        runners: &[Option<&str>],
+    ) -> AgentTaskPromotionReport {
+        let gates: Vec<_> = runners
+            .iter()
+            .enumerate()
+            .map(|(index, runner)| {
+                serde_json::json!({
+                    "id": format!("gate-{}", index + 1),
+                    "command": ["cargo", "test"],
+                    "status": "succeeded",
+                    "exit_code": 0,
+                    "environment": {"lab_runner": runner},
+                })
+            })
+            .collect();
+        serde_json::from_value(serde_json::json!({
+            "status": "applied",
+            "source": {"kind": "aggregate", "task_id": "task", "run_id": "cook-1"},
+            "to_worktree": "worktree",
+            "target": {"worktree": "worktree", "path": "/repo"},
+            "operator_notification": {"status": "completed", "message": "complete"},
+            "provenance": {"resume_contract": {"gates": contract}},
+            "deterministic_gates": gates,
+        }))
+        .expect("promotion")
+    }
+
+    /// #20304: a contract that left placement to the gate commands replays on
+    /// the Lab runner its passing gates ran on, not wherever the recovering
+    /// process re-resolves it.
+    #[test]
+    fn reverification_replays_on_the_runner_the_passing_gates_ran_on() {
+        let contract = serde_json::json!({"verify": ["cargo test"]});
+        let placed = |runners: &[Option<&str>]| {
+            publication_gate_contract(&promotion(contract.clone(), runners))
+                .unwrap()
+                .gate_environment
+                .lab_runner
+        };
+        assert_eq!(
+            placed(&[Some("lab-1"), Some("lab-1")]).as_deref(),
+            Some("lab-1")
+        );
+        // Local or split placements keep per-command resolution.
+        assert_eq!(placed(&[None]), None);
+        assert_eq!(placed(&[Some("lab-1"), Some("lab-2")]), None);
+        assert_eq!(placed(&[Some("lab-1"), None]), None);
+        // An explicit recorded placement always wins.
+        let explicit = serde_json::json!({
+            "verify": ["cargo test"],
+            "gate_environment": {"lab_runner": "lab-explicit"},
+        });
+        assert_eq!(
+            publication_gate_contract(&promotion(explicit, &[Some("lab-1")]))
+                .unwrap()
+                .gate_environment
+                .lab_runner
+                .as_deref(),
+            Some("lab-explicit")
+        );
+        let mut missing = promotion(contract, &[Some("lab-1")]);
+        missing.provenance = serde_json::json!({});
+        assert!(publication_gate_contract(&missing).is_err());
+    }
 }
