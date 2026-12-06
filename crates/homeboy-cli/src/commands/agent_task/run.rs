@@ -69,11 +69,31 @@ pub(super) fn apply_component_default_verify_gates(
 /// Explicit caller gates never suppress it; repository-level checkouts and
 /// `--no-component-lint-gate` do. Runs after destination resolution, because
 /// the gate is scoped to the Cook's resolved base (#17226).
+///
+/// A plain explicit `homeboy review lint <component>` gate is first scoped to
+/// the Cook base the same way, so it gives CI's differential verdict instead
+/// of failing on lint debt the base already carries (#20317). The scoped gate
+/// then stands in for the default lint gate.
 pub(super) fn apply_component_lint_gate(
     args: &mut AgentTaskCookArgs,
     retained_gate_contract: bool,
     component: Option<&homeboy::core::component::Component>,
 ) -> homeboy::core::Result<()> {
+    let gates = &mut args.gates;
+    for (declared, scoped) in homeboy::agents::agent_task_gate::lint_scope::scope_plain_lint_gates(
+        &mut gates.verify,
+        &mut gates.private_verify,
+        &mut gates.input_sources,
+    ) {
+        for (_, command) in &mut gates.verify_weight {
+            if *command == declared {
+                command.clone_from(&scoped);
+            }
+        }
+        eprintln!(
+            "cook: scoped lint gate `{declared}` to the Cook base, as CI lints a change: `{scoped}`"
+        );
+    }
     let Some(component) = component else {
         return Ok(());
     };

@@ -4,6 +4,7 @@ pub mod data_inputs;
 pub mod execution_start;
 pub mod failure_excerpt;
 pub mod gate_weight;
+pub mod lint_scope;
 pub mod phases;
 pub mod placement;
 pub mod telemetry;

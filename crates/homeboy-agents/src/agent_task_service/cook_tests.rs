@@ -4859,6 +4859,177 @@ fn adoption_stops_unpublished_when_a_command_gate_also_fails_on_base() {
     }
 }
 
+/// #20317: a component already carries lint findings in a file the candidate
+/// touches. The operator declared a plain `homeboy review lint <component>`
+/// gate, which Cook resolves to the Cook-base differential form. A candidate
+/// that adds no findings passes it and publishes, as CI's differential lint
+/// does; one that adds a finding fails it as a new failure. The full-scope
+/// form still stops baseline-red, as #20257 requires of any opaque command
+/// gate that is red on base.
+#[cfg(unix)]
+#[test]
+fn plain_lint_gate_scoped_to_cook_base_matches_ci_on_lint_debt() {
+    use crate::agent_task_gate::AgentTaskGateDifferentialResult::BaselineRed;
+    let plain = "homeboy review lint fixture";
+    let scoped = crate::agent_task_gate::lint_scope::cook_scoped_lint_gate(plain)
+        .expect("plain lint gate resolves to the Cook-base form");
+    for (case, gate, candidate_line, expected) in [
+        (
+            "lint-debt-clean",
+            scoped.as_str(),
+            "clean();\n",
+            "draft_published",
+        ),
+        // The gate failure is a candidate regression that a retry may fix.
+        (
+            "lint-debt-new",
+            scoped.as_str(),
+            "FINDING new();\n",
+            "durable_failure",
+        ),
+        ("lint-debt-full", plain, "clean();\n", "baseline_red"),
+    ] {
+        homeboy_core::test_support::with_isolated_home(|home| {
+            // A stand-in `homeboy review lint`: a line containing FINDING is a
+            // finding. Unscoped, it reports every finding in the tree. With
+            // `--changed-since`, it fails only when a changed file has more
+            // findings than it had at that base, as Homeboy's lint baseline does.
+            let bin = home.path().join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            let since_log = home.path().join("lint-since");
+            homeboy_test_support::write_executable(
+                &bin.join("homeboy"),
+                format!(
+                    r#"#!/bin/sh
+since=
+while [ $# -gt 0 ]; do
+  case "$1" in --changed-since) since=$2; shift ;; esac
+  shift
+done
+if [ -z "$since" ]; then
+  found=$(git grep -c FINDING | wc -l)
+  [ "$found" -eq 0 ] || {{ git grep -n FINDING; exit 1; }}
+  exit 0
+fi
+[ "$HOMEBOY_LINT_BASE" = "$since" ] || {{ echo 'lint base is not the changed-since base'; exit 2; }}
+echo "$since" >> '{log}'
+for file in $(git diff --name-only "$since"); do
+  now=$(grep -c FINDING "$file")
+  was=$(git show "$since:$file" 2>/dev/null | grep -c FINDING)
+  [ "$now" -le "$was" ] || {{ echo "$file: new lint finding"; exit 1; }}
+done
+"#,
+                    log = since_log.display()
+                ),
+                0o755,
+            )
+            .unwrap();
+            let _path = homeboy_core::test_support::EnvVarGuard::set(
+                "PATH",
+                format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+            );
+            // The publication path of a recovered candidate, as in
+            // `dirty_destination_recovery_actions_commit_review_and_adopt_through_publication`.
+            let mut fixture =
+                CandidateAdoptionFixture::new_without_recovery(case, 2, 1, false, None);
+            let git = |args: &[&str]| homeboy_test_support::git::output(&fixture.source, args);
+            // The base already has lint debt in the file the candidate edits.
+            std::fs::write(fixture.source.join("legacy.php"), "FINDING old();\n").unwrap();
+            git(&["add", "legacy.php"]);
+            git(&["commit", "-m", "lint debt"]);
+            let base = git(&["rev-parse", "HEAD"]);
+            fixture.options.workspace.task_base_sha = Some(base.clone());
+            fixture.options.gates.verify = vec![gate.to_string()];
+            persist_initial_recipe(&fixture.options).unwrap();
+            git(&["checkout", "-q", "-b", "lint-candidate"]);
+            std::fs::write(
+                fixture.source.join("legacy.php"),
+                format!("FINDING old();\n{candidate_line}"),
+            )
+            .unwrap();
+            let mut invalid_input = Error::validation_invalid_argument(
+                "to_worktree",
+                "explicit Cook checkout must be clean before its first provider execution",
+                Some(fixture.source.display().to_string()),
+                None,
+            );
+            invalid_input.details["dirty_candidate_adoption"] = serde_json::json!({
+                "workspace": fixture.source,
+                "reason": "first_provider_admission",
+            });
+            super::super::materialize_initial_cook_attempt(&fixture.options).unwrap();
+            agent_task_lifecycle::record_pre_execution_failure(
+                &fixture.run_id,
+                &fixture.options.identity.initial_plan,
+                "cook_pre_execution",
+                &invalid_input,
+            )
+            .unwrap();
+            git(&["commit", "-am", "candidate"]);
+            fixture.candidate = git(&["rev-parse", "HEAD"]);
+            std::fs::write(
+                &fixture.provider,
+                format!(
+                    "#!/bin/sh\ncat >/dev/null\ngit -C {target} fetch origin {candidate}\ngit -C {target} reset --hard --quiet FETCH_HEAD\nprintf '{{\"schema\":\"homeboy/agent-task-promotion-apply-response/v1\",\"workspace_path\":\"{target}\",\"command_evidence\":[]}}'\n",
+                    target = fixture.target.display(),
+                    candidate = fixture.candidate,
+                ),
+            )
+            .unwrap();
+
+            let mut backend = CaptureBackend {
+                hydrate_run_id: Some(fixture.run_id.clone()),
+                ..Default::default()
+            };
+            let result = fixture
+                .adopt(|_| Ok(None), Arc::new(ReviewFormOnlyExecutor), &mut backend)
+                .unwrap();
+            assert_eq!(
+                result.value.status.as_str(),
+                expected,
+                "{case}: {:#?}",
+                result.value
+            );
+            assert_eq!(backend.created, expected == "draft_published", "{case}");
+            if gate == scoped {
+                // The scoped gate diffed from the Cook base, never full scope.
+                let since = std::fs::read_to_string(&since_log).unwrap();
+                assert!(
+                    since.lines().next() == Some(base.as_str()),
+                    "{case}: {since}"
+                );
+            }
+            let gate = &result.value.attempts[0]
+                .promotion
+                .as_ref()
+                .unwrap()
+                .deterministic_gates[0];
+            let comparison = gate.baseline_comparison.as_ref().map(|c| c.result);
+            match case {
+                "lint-debt-clean" => assert_eq!(
+                    gate.status,
+                    crate::agent_task_gate::AgentTaskGateStatus::Succeeded,
+                    "{gate:#?}"
+                ),
+                "lint-debt-new" => {
+                    assert_eq!(
+                        gate.status,
+                        crate::agent_task_gate::AgentTaskGateStatus::Failed,
+                        "{gate:#?}"
+                    );
+                    assert!(gate.stdout.contains("legacy.php: new lint finding"));
+                    assert_eq!(
+                        comparison,
+                        Some(crate::agent_task_gate::AgentTaskGateDifferentialResult::CandidateRegression),
+                        "{gate:#?}"
+                    );
+                }
+                _ => assert_eq!(comparison, Some(BaselineRed), "{gate:#?}"),
+            }
+        });
+    }
+}
+
 #[test]
 fn adoption_replays_candidate_and_baseline_gates_from_the_repository_root() {
     homeboy_core::test_support::with_isolated_home(|_| {
