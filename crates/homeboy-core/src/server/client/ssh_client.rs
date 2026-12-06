@@ -126,6 +126,7 @@ fn collect_ssh_child_output(
     pid: u32,
     status: Option<std::io::Result<std::process::ExitStatus>>,
     stdin_failed: bool,
+    interrupted_signal: Option<i32>,
     stdout: Option<Receiver<Vec<u8>>>,
     stderr: Option<Receiver<Vec<u8>>>,
 ) -> CommandOutput {
@@ -163,21 +164,31 @@ fn collect_ssh_child_output(
         }
         stderr.push_str("Homeboy SSH cleanup outcome is indeterminate after its bounded deadline.");
     }
+    let stderr =
+        crate::server::process_cleanup::stderr_with_interruption(stderr, interrupted_signal);
     match status {
         Some(Ok(status)) => CommandOutput {
             stdout,
             stderr,
-            success: status.success() && !stdin_failed && !streams_stalled,
+            success: status.success()
+                && !stdin_failed
+                && !streams_stalled
+                && interrupted_signal.is_none(),
             exit_code: if streams_stalled {
                 124
             } else if stdin_failed && status.code().unwrap_or(-1) == 0 {
                 1
             } else {
-                status.code().unwrap_or(-1)
+                crate::server::process_cleanup::interrupted_exit_code(
+                    interrupted_signal,
+                    status.code().unwrap_or(-1),
+                )
             },
             timed_out: streams_stalled,
             observation: if stdin_failed {
                 super::CommandObservation::StdinDeliveryFailed
+            } else if interrupted_signal.is_some() {
+                super::CommandObservation::Cancelled
             } else if streams_stalled {
                 super::CommandObservation::StreamDrainTimedOut
             } else {
@@ -224,8 +235,48 @@ pub(super) fn run_ssh_with_child(mut cmd: Command) -> CommandOutput {
     let pid = child.id();
     let stdout = child.stdout.take().map(read_stream);
     let stderr = child.stderr.take().map(read_stream);
-    let status = child.wait();
-    collect_ssh_child_output(&mut child, pid, Some(status), false, stdout, stderr)
+    let (status, interrupted_signal) = wait_ssh_child_or_cleanup_signal(&mut child, pid);
+    collect_ssh_child_output(
+        &mut child,
+        pid,
+        status,
+        false,
+        interrupted_signal,
+        stdout,
+        stderr,
+    )
+}
+
+/// Wait for an untimed SSH child while honoring a cancelled caller.
+///
+/// `configure_process_group_cleanup` replaced the default SIGINT/SIGTERM
+/// disposition with a recording handler, so the signal no longer terminates
+/// this process. A blocking `wait()` therefore outlived its caller's deadline
+/// (for example `timeout 180 homeboy ssh ...`) until something SIGKILLed it
+/// (#20343). Poll the recorded signal the same way the bounded loops do
+/// (#10418) and terminate the child's process group when it arrives.
+fn wait_ssh_child_or_cleanup_signal(
+    child: &mut std::process::Child,
+    pid: u32,
+) -> (
+    Option<std::io::Result<std::process::ExitStatus>>,
+    Option<i32>,
+) {
+    loop {
+        if let Some(signal) = crate::server::process_cleanup::active_cleanup_signal() {
+            let deadline = Instant::now() + PROCESS_CLEANUP_ALLOWANCE;
+            let status = terminate_process_group_with_deadline(child, pid, deadline)
+                .ok()
+                .flatten()
+                .map(Ok);
+            return (status, Some(signal));
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => return (Some(Ok(status)), None),
+            Ok(None) => thread::sleep(Duration::from_millis(25)),
+            Err(error) => return (Some(Err(error)), None),
+        }
+    }
 }
 
 impl SshClient {
@@ -864,11 +915,19 @@ pub(super) fn run_command_with_stdin_source(
         .map(|pipe| spawn_stdin_pump(pipe, source));
     let stdout = child.stdout.take().map(read_stream);
     let stderr = child.stderr.take().map(read_stream);
-    let status = child.wait();
+    let (status, interrupted_signal) = wait_ssh_child_or_cleanup_signal(&mut child, pid);
     let stdin_failed = writer
         .and_then(|writer| writer.finish_after_child())
         .is_some_and(|result: std::io::Result<()>| result.is_err());
-    collect_ssh_child_output(&mut child, pid, Some(status), stdin_failed, stdout, stderr)
+    collect_ssh_child_output(
+        &mut child,
+        pid,
+        status,
+        stdin_failed,
+        interrupted_signal,
+        stdout,
+        stderr,
+    )
 }
 
 pub(super) fn read_stream(mut pipe: impl Read + Send + 'static) -> Receiver<Vec<u8>> {
@@ -1600,6 +1659,17 @@ const PROCESS_TERMINATION_GRACE: Duration = Duration::from_millis(100);
 /// the local `ssh` process. We copy the remote shell's fd 0 to fd 3 before
 /// backgrounding and then explicitly redirect the child's fd 0 from fd 3,
 /// restoring the original stdin stream.
+///
+/// A non-pty SSH session never delivers SIGHUP when the client goes away:
+/// sshd exits, the wrapper is reparented, and the `HUP INT TERM` trap never
+/// fires, so a SIGKILLed controller or a dropped network left the command
+/// running indefinitely (#20343). A watcher therefore polls the wrapper's
+/// original parent (the SSH session) and signals the wrapper into the same
+/// cleanup once that parent is gone. The watcher reads /dev/null and writes
+/// nowhere, so it neither consumes the command's stdin nor holds the SSH
+/// output pipes open. It is skipped when the parent cannot be probed (for
+/// example a parent owned by another user) and is reaped before a normal
+/// exit so the command's exit status is unchanged.
 pub(super) fn wrap_owned_remote_command(command: &str) -> String {
     // Bind the payload once. Embedding it separately in the setsid and Perl
     // branches doubled every remote command inside a single `exec` argv, and
@@ -1608,7 +1678,7 @@ pub(super) fn wrap_owned_remote_command(command: &str) -> String {
     // with `Argument list too long` before any branch ran. See #14304, and
     // #8855, #8951, #9009, #10492 for the same limit at other sites.
     format!(
-        "exec 3<&0 || {{ printf '%s\\n' 'Homeboy SSH execution could not preserve remote stdin.' >&2; exit 1; }}; __homeboy_remote_command={}; if command -v setsid >/dev/null 2>&1; then setsid sh -c \"$__homeboy_remote_command\" <&3 & elif command -v perl >/dev/null 2>&1; then perl -MPOSIX -e {} sh -c \"$__homeboy_remote_command\" <&3 & else printf '%s\\n' 'Homeboy SSH execution requires remote session authority (setsid or Perl POSIX).' >&2; exec 3<&-; exit 127; fi; __homeboy_remote_pid=$!; exec 3<&-; __homeboy_remote_cleanup() {{ kill -TERM -\"$__homeboy_remote_pid\" 2>/dev/null || true; __homeboy_remote_attempt=0; while kill -0 -\"$__homeboy_remote_pid\" 2>/dev/null && [ \"$__homeboy_remote_attempt\" -lt 10 ]; do sleep 0.01; __homeboy_remote_attempt=$((__homeboy_remote_attempt + 1)); done; kill -KILL -\"$__homeboy_remote_pid\" 2>/dev/null || true; }}; trap '__homeboy_remote_cleanup; exit 143' HUP INT TERM; wait \"$__homeboy_remote_pid\"; __homeboy_remote_status=$?; __homeboy_remote_cleanup; exit \"$__homeboy_remote_status\"",
+        "exec 3<&0 || {{ printf '%s\\n' 'Homeboy SSH execution could not preserve remote stdin.' >&2; exit 1; }}; __homeboy_remote_command={}; if command -v setsid >/dev/null 2>&1; then setsid sh -c \"$__homeboy_remote_command\" <&3 & elif command -v perl >/dev/null 2>&1; then perl -MPOSIX -e {} sh -c \"$__homeboy_remote_command\" <&3 & else printf '%s\\n' 'Homeboy SSH execution requires remote session authority (setsid or Perl POSIX).' >&2; exec 3<&-; exit 127; fi; __homeboy_remote_pid=$!; exec 3<&-; __homeboy_remote_cleanup() {{ kill -TERM -\"$__homeboy_remote_pid\" 2>/dev/null || true; __homeboy_remote_attempt=0; while kill -0 -\"$__homeboy_remote_pid\" 2>/dev/null && [ \"$__homeboy_remote_attempt\" -lt 10 ]; do sleep 0.01; __homeboy_remote_attempt=$((__homeboy_remote_attempt + 1)); done; kill -KILL -\"$__homeboy_remote_pid\" 2>/dev/null || true; }}; trap '__homeboy_remote_cleanup; exit 143' HUP INT TERM; __homeboy_session_ppid=$PPID; __homeboy_watcher_pid=; if kill -0 \"$__homeboy_session_ppid\" 2>/dev/null; then ( while kill -0 \"$__homeboy_session_ppid\" 2>/dev/null; do sleep 1; done; kill -TERM $$ 2>/dev/null ) </dev/null >/dev/null 2>&1 & __homeboy_watcher_pid=$!; fi; wait \"$__homeboy_remote_pid\"; __homeboy_remote_status=$?; if [ -n \"$__homeboy_watcher_pid\" ]; then kill \"$__homeboy_watcher_pid\" 2>/dev/null; wait \"$__homeboy_watcher_pid\" 2>/dev/null; fi; __homeboy_remote_cleanup; exit \"$__homeboy_remote_status\"",
         posix_quote_arg(command),
         posix_quote_arg("POSIX::setsid() >= 0 or die \"setsid: $!\\n\"; exec @ARGV or die \"exec: $!\\n\";"),
     )
@@ -1889,12 +1959,22 @@ impl SshClient {
                     .ok()
                     .flatten()
                     .map(Ok);
-                return collect_ssh_child_output(&mut child, pid, status, true, stdout, stderr);
+                return collect_ssh_child_output(
+                    &mut child, pid, status, true, None, stdout, stderr,
+                );
             }
             // Drop closes stdin (EOF) so the remote read loop terminates.
         }
-        let status = child.wait();
-        collect_ssh_child_output(&mut child, pid, Some(status), false, stdout, stderr)
+        let (status, interrupted_signal) = wait_ssh_child_or_cleanup_signal(&mut child, pid);
+        collect_ssh_child_output(
+            &mut child,
+            pid,
+            status,
+            false,
+            interrupted_signal,
+            stdout,
+            stderr,
+        )
     }
 
     pub fn execute_interactive(&self, command: Option<&str>) -> i32 {
