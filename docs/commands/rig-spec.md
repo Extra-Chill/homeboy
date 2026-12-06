@@ -48,7 +48,6 @@ touching component checkouts.
 | `fuzz_workloads` | object | No | Rig-owned out-of-tree fuzz workloads keyed by extension ID. |
 | `workloads` | object | No | Rig-owned out-of-tree workloads for any extension-declared workload kind, keyed by kind slug and then by extension ID. See [`workloads`](#workloads). |
 | `bench_profiles` | object | No | Named benchmark scenario profiles keyed by profile name. |
-| `bench_setting_presets` | object | No | Named bundles of benchmark setting overrides. |
 
 ## Disposable Rigs
 

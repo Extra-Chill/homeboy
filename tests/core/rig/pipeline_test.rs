@@ -783,7 +783,6 @@ mod dag {
             trace_experiments: Default::default(),
             trace_guardrails: Default::default(),
             bench_profiles: Default::default(),
-            bench_setting_presets: Default::default(),
             fuzz_profiles: Default::default(),
         }
     }
@@ -1059,7 +1058,6 @@ mod git_steps {
             trace_experiments: Default::default(),
             trace_guardrails: Default::default(),
             bench_profiles: Default::default(),
-            bench_setting_presets: Default::default(),
             fuzz_profiles: Default::default(),
         }
     }
@@ -1180,7 +1178,6 @@ mod extension_lifecycle {
             trace_experiments: Default::default(),
             trace_guardrails: Default::default(),
             bench_profiles: Default::default(),
-            bench_setting_presets: Default::default(),
             fuzz_profiles: Default::default(),
         }
     }
@@ -1332,7 +1329,6 @@ mod command_env {
             trace_experiments: Default::default(),
             trace_guardrails: Default::default(),
             bench_profiles: Default::default(),
-            bench_setting_presets: Default::default(),
             fuzz_profiles: Default::default(),
         }
     }
