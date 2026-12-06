@@ -109,6 +109,9 @@ pub enum AgentTaskAdvance {
     RecordDaemonOwner,
     /// Record delivery evidence without changing run state.
     CookDelivery,
+    /// Record `recover`'s takeover from an owner that only waited for
+    /// admission, clearing its wait, without changing run state.
+    AdmissionWaitTakeover,
 }
 
 impl AgentTaskAdvance {
@@ -131,6 +134,7 @@ impl AgentTaskAdvance {
             Self::CandidateAdoption => "candidate_adoption",
             Self::RecordDaemonOwner => "record_daemon_owner",
             Self::CookDelivery => "cook_delivery",
+            Self::AdmissionWaitTakeover => "admission_wait_takeover",
         }
     }
 
@@ -167,6 +171,11 @@ impl AgentTaskAdvance {
                 && handoff_phase(prepared) == handoff_phase(stored))
         {
             return Some("this transition cannot change detached admission");
+        }
+        if prepared.admission_wait_takeover() != stored.admission_wait_takeover()
+            && self != Self::AdmissionWaitTakeover
+        {
+            return Some("this transition cannot change the admission-wait takeover");
         }
         if prepared.cook_continuation() != stored.cook_continuation()
             && self != Self::CookContinuation
@@ -237,7 +246,8 @@ impl AgentTaskAdvance {
             | Self::ReplacementGate
             | Self::CandidateAdoption
             | Self::RecordDaemonOwner
-            | Self::CookDelivery => {
+            | Self::CookDelivery
+            | Self::AdmissionWaitTakeover => {
                 ownership_change(stored, prepared)
                     .is_some()
                     .then_some("this transition cannot change run state or ownership")

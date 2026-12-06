@@ -30,6 +30,7 @@ use lifecycle_store as store;
 
 mod acceptance_verifier;
 mod action_eligibility;
+mod admission_wait_owner;
 pub mod agent_task_handoff_event;
 pub mod agent_task_lifecycle_event;
 mod aggregate_transition;
@@ -81,6 +82,7 @@ pub use acceptance_verifier::{
     AgentTaskAcceptanceVerifier, AgentTaskAcceptanceVerifierProvenance,
 };
 pub use action_eligibility::*;
+pub use admission_wait_owner::*;
 pub(crate) use aggregate_transition::*;
 pub use cancellation::*;
 pub use control_plane_identities::{

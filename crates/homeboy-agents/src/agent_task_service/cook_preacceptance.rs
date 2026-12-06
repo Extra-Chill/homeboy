@@ -161,11 +161,11 @@ pub(super) fn prepare_through_admission(
         |error, _| {
             waited = true;
             let _ = lifecycle.mutate_record(run_id, |record| {
-                record.metadata["lab_admission_wait"] = serde_json::json!({
-                    "status": "pending_resource_admission",
-                    "started_at": started_at,
-                    "blocker": error.message,
-                });
+                record.metadata["lab_admission_wait"] =
+                    crate::agent_task_lifecycle::pending_admission_wait(
+                        &started_at,
+                        &error.message,
+                    );
                 true
             });
             let _ = report_cook_progress(

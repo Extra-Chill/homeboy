@@ -671,6 +671,10 @@ pub struct CookRunState {
     /// (#20062).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unsettled_success: Option<UnsettledSuccess>,
+    /// The live owner has only waited for admission past the takeover
+    /// threshold, so it does not hold the run against `recover` (#20094).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waiting_owner: Option<super::AdmissionWaitingOwner>,
     /// The Cook status label this state reports. A label that reads as in
     /// flight never survives on a terminal record: the record's execution
     /// state outranks a stale label from an earlier exit.
@@ -737,6 +741,7 @@ impl CookRunState {
             _ => settled_status(record, phase),
         };
         let live_gate = live_gate_owner_at(record, now);
+        let waiting_owner = super::admission_waiting_owner_at(record, now);
         Self {
             liveness,
             phase,
@@ -752,6 +757,7 @@ impl CookRunState {
                 || live_gate.is_some(),
             live_gate,
             unsettled_success,
+            waiting_owner,
             status,
         }
     }
@@ -993,7 +999,11 @@ pub fn legal_actions(
     if !state.terminal || state.live_owner {
         actions.insert(A::Cancel);
     }
-    if state.live_owner || (!state.terminal && !state.liveness.is_reconcilable()) {
+    // An owner only waiting for admission past the takeover threshold does
+    // not hold the run: recover takes it over (#20094).
+    if state.waiting_owner.is_none()
+        && (state.live_owner || (!state.terminal && !state.liveness.is_reconcilable()))
+    {
         return actions;
     }
     if state.fenced {
@@ -1005,6 +1015,9 @@ pub fn legal_actions(
         return actions;
     }
     match state.phase {
+        P::Queued if state.waiting_owner.is_some() => {
+            actions.insert(A::Recover);
+        }
         // Admission or a live continuation owns every transition.
         P::Queued | P::Continuing => {}
         // Recovery first reconciles a running record whose owner is gone.
@@ -1048,6 +1061,7 @@ mod tests {
             live_owner,
             live_gate: None,
             unsettled_success: None,
+            waiting_owner: None,
             status: CookRunStatus::of_phase(phase),
         }
     }

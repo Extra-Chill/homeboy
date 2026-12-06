@@ -103,8 +103,8 @@ pub use cook_list::{list_cooks, CookList, CookListOptions, CookListRow, COOK_LIS
 mod discovery;
 mod lab_admission;
 pub use lab_admission::{
-    cook_admission_wait, execution_step_wait, local_run_exists, project_pressure_holders,
-    queued_admission, step_admission_wait, QueuedAdmission,
+    admission_queue_blocker, cook_admission_wait, execution_step_wait, local_run_exists,
+    project_pressure_holders, queued_admission, step_admission_wait, QueuedAdmission,
 };
 mod execution;
 mod execution_step;

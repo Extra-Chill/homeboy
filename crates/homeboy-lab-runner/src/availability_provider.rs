@@ -145,6 +145,9 @@ pub fn register() {
                 "controller_build": homeboy_core::build_identity::current(),
                 "runner_build": snapshot.as_ref().and_then(|snapshot| snapshot.summary.daemon_build_identity.as_ref()),
                 "pressure": snapshot.as_ref().and_then(|snapshot| snapshot.summary.pressure.as_ref()),
+                // Capacity against budget, for queue-blocker diagnostics (#20094).
+                "active_jobs": snapshot.as_ref().and_then(|snapshot| snapshot.summary.active_job_count),
+                "concurrency_limit": crate::load(runner).ok().and_then(|runner| runner.settings.concurrency_limit),
                 "pressure_thresholds": snapshot.as_ref()
                     .and_then(|snapshot| snapshot.status.daemon_freshness.as_ref())
                     .and_then(|freshness| freshness.runtime_paths.as_ref())
