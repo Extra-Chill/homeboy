@@ -256,6 +256,63 @@ fn run_restricted(script: &str, bin: &Path) -> (Option<DeployResult>, Vec<String
     (outcome, warnings)
 }
 
+/// Everything a failed deploy must leave alone: what the target is (absent,
+/// file, directory, symlink) and the bytes it serves, plus the release list.
+#[derive(Debug, PartialEq, Eq)]
+struct Snapshot {
+    target: String,
+    releases: Vec<String>,
+}
+
+impl Fixture {
+    fn snapshot(&self) -> Snapshot {
+        let target = self.target();
+        let target = match fs::symlink_metadata(&target) {
+            Err(_) => "absent".to_string(),
+            Ok(meta) if meta.file_type().is_symlink() => format!(
+                "symlink {} serving {}",
+                fs::read_link(&target).expect("link").display(),
+                read(&target.join("main.txt"))
+            ),
+            Ok(meta) if meta.is_dir() => format!("dir serving {}", read(&target.join("main.txt"))),
+            Ok(_) => format!("file {}", read(&target)),
+        };
+        Snapshot {
+            target,
+            releases: self.releases(),
+        }
+    }
+
+    /// The deploy failed closed: the target and the release list are what they
+    /// were, and no staged tree, temp link, or new release leaks.
+    fn assert_failed_closed(&self, before: &Snapshot, error: Option<&str>, needle: &str) {
+        let error = error.unwrap_or_default();
+        assert!(error.contains("ERROR:"), "clear ERROR line: {error}");
+        assert!(error.contains(needle), "expected {needle:?} in: {error}");
+        assert!(
+            !error.contains("in-place exchange flow"),
+            "never falls back in place: {error}"
+        );
+        assert_eq!(&self.snapshot(), before, "the live target is untouched");
+        let leaked: Vec<_> = fs::read_dir(self.parent())
+            .expect("parent")
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name != SLUG && name != ".homeboy-releases")
+            .collect();
+        assert!(
+            leaked.is_empty(),
+            "nothing leaks beside the target: {leaked:?}"
+        );
+        if before.releases.is_empty() {
+            assert!(
+                !self.parent().join(".homeboy-releases").exists(),
+                "the staged release is discarded"
+            );
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Acceptance (#18365): concurrent readers never see a mixed release.
 // ---------------------------------------------------------------------------
@@ -490,118 +547,62 @@ fn migration_never_exposes_a_missing_target() {
 }
 
 #[test]
-fn migration_without_atomic_exchange_falls_back_in_place_with_a_warning() {
+fn migration_without_atomic_exchange_fails_closed() {
     let fixture = Fixture::new();
     assert!(fixture.deploy("v0", &fixture.policy(None)).success);
+    let before = fixture.snapshot();
     let bin = restricted_bin(fixture.temp.path(), false);
     let script = fixture.install_script("v1", &fixture.policy(Some(layout(None))));
 
-    let (failure, warnings) = run_restricted(&script, &bin);
-    assert!(failure.is_none(), "{:?}", failure.and_then(|f| f.error));
-    assert!(
-        warnings
-            .iter()
-            .any(|w| w.contains("needs an atomic exchange")),
-        "{warnings:?}"
+    let (failure, _) = run_restricted(&script, &bin);
+    let failure = failure.expect("no atomic exchange fails the install");
+    assert!(!failure.success);
+    fixture.assert_failed_closed(
+        &before,
+        failure.error.as_deref(),
+        "needs an atomic exchange",
     );
-    assert!(
-        !is_symlink(&fixture.target()),
-        "no migration without an atomic exchange"
-    );
-    assert_eq!(read(&fixture.target().join("main.txt")), "v1");
-    assert!(
-        !fixture.parent().join(".homeboy-releases").exists(),
-        "the unused release directory is discarded"
-    );
+    assert_eq!(read(&fixture.target().join("main.txt")), "v0");
 }
 
+/// A failed precondition fails the deploy whatever the target is: a legacy
+/// real directory, nothing yet, or a managed release symlink (#20288, never
+/// downgraded to a real directory). The output is the evidence, and nothing
+/// after publication (after_switch_command) runs.
 #[test]
-fn precondition_failure_falls_back_to_in_place_with_a_warning_and_evidence() {
-    let fixture = Fixture::new();
-    let mut policy = fixture.policy(Some(layout(Some(
-        "echo 'runtime: revalidate_path=off on /run/fpm.sock'\necho detail >&2\nexit 3",
-    ))));
-    let refreshed = fixture.temp.path().join("refreshed");
-    policy.after_switch_command = Some(format!("touch '{}'", refreshed.display()));
+fn precondition_failure_fails_closed_with_evidence_and_leaves_the_target() {
+    let failing = "echo 'runtime: revalidate_path=off on /run/fpm.sock'\necho detail >&2\nexit 3";
+    for existing in ["real directory", "absent", "managed symlink"] {
+        let fixture = Fixture::new();
+        match existing {
+            "real directory" => assert!(fixture.deploy("v0", &fixture.policy(None)).success),
+            "managed symlink" => assert!(
+                fixture
+                    .deploy("v0", &fixture.policy(Some(layout(None))))
+                    .success
+            ),
+            _ => {}
+        }
+        let before = fixture.snapshot();
+        let mut policy = fixture.policy(Some(layout(Some(failing))));
+        let refreshed = fixture.temp.path().join("refreshed");
+        policy.after_switch_command = Some(format!("touch '{}'", refreshed.display()));
 
-    let result = fixture.deploy("v1", &policy);
-    assert!(result.success, "{:?}", result.error);
-    assert!(
-        !is_symlink(&fixture.target()),
-        "in-place flow publishes a real directory"
-    );
-    assert_eq!(read(&fixture.target().join("main.txt")), "v1");
-    assert!(
-        refreshed.exists(),
-        "the in-place flow still runs after_switch_command"
-    );
-    assert!(!fixture.parent().join(".homeboy-releases").exists());
-    assert_eq!(result.warnings.len(), 1, "{:?}", result.warnings);
-    let warning = &result.warnings[0];
-    assert!(
-        warning.contains("precondition failed (exit 3)"),
-        "{warning}"
-    );
-    assert!(
-        warning.contains("revalidate_path=off"),
-        "command output is evidence: {warning}"
-    );
-    assert!(
-        warning.contains("detail"),
-        "stderr is evidence too: {warning}"
-    );
-}
-
-/// A precondition that fails (for example a transient PHP-FPM connect error)
-/// while the target is already a managed release symlink must not run the
-/// in-place flow over it (#20288): the symlink flips to the new release.
-#[test]
-fn precondition_failure_over_a_managed_release_symlink_keeps_the_layout() {
-    let fixture = Fixture::new();
-    assert!(
-        fixture
-            .deploy("v1", &fixture.policy(Some(layout(None))))
-            .success
-    );
-    let old = fixture.active_release();
-
-    let result = fixture.deploy(
-        "v2",
-        &fixture.policy(Some(layout(Some(
-            "echo 'connect failed (Resource temporarily unavailable)'\nexit 1",
-        )))),
-    );
-    assert!(result.success, "{:?}", result.error);
-    assert!(
-        is_symlink(&fixture.target()),
-        "the managed symlink is never replaced by a real directory"
-    );
-    let new = fixture.active_release();
-    assert_ne!(new, old, "the symlink flips to the new release");
-    assert_eq!(read(&fixture.target().join("main.txt")), "v2");
-    assert_eq!(fixture.releases(), {
-        let mut both = vec![old.clone(), new.clone()];
-        both.sort();
-        both
-    });
-    assert!(
-        result
-            .warnings
-            .iter()
-            .any(|w| w.contains("precondition failed (exit 1)")
-                && w.contains("already a managed release symlink")
-                && w.contains("Resource temporarily unavailable")),
-        "{:?}",
-        result.warnings
-    );
-    assert!(
-        !result
-            .warnings
-            .iter()
-            .any(|w| w.contains("in-place exchange flow")),
-        "{:?}",
-        result.warnings
-    );
+        let result = fixture.deploy("v1", &policy);
+        assert!(!result.success, "{existing}: the deploy fails");
+        fixture.assert_failed_closed(
+            &before,
+            result.error.as_deref(),
+            "precondition failed (exit 3)",
+        );
+        let error = result.error.as_deref().unwrap_or_default();
+        assert!(
+            error.contains("revalidate_path=off"),
+            "{existing}: command output is evidence: {error}"
+        );
+        assert!(error.contains("detail"), "{existing}: stderr too: {error}");
+        assert!(!refreshed.exists(), "{existing}: nothing was published");
+    }
 }
 
 #[test]
@@ -666,8 +667,10 @@ fn unmanaged_symlink_target_is_flipped_without_touching_its_destination() {
 }
 
 #[test]
-fn invalid_release_root_disables_the_layout_with_a_warning() {
+fn invalid_release_root_fails_closed() {
     let fixture = Fixture::new();
+    assert!(fixture.deploy("v0", &fixture.policy(None)).success);
+    let before = fixture.snapshot();
     let result = fixture.deploy(
         "v1",
         &fixture.policy(Some(DeployReleaseLayoutPolicy {
@@ -675,12 +678,39 @@ fn invalid_release_root_disables_the_layout_with_a_warning() {
             ..Default::default()
         })),
     );
-    assert!(result.success, "{:?}", result.error);
-    assert!(result
-        .warnings
-        .iter()
-        .any(|w| w.contains("Release layout disabled")));
-    assert!(!is_symlink(&fixture.target()));
+    assert!(!result.success);
+    fixture.assert_failed_closed(&before, result.error.as_deref(), "release_root_dir");
+    assert!(!fixture.temp.path().join("escape").exists());
+}
+
+#[test]
+fn target_that_is_neither_a_directory_nor_a_symlink_fails_closed() {
+    let fixture = Fixture::new();
+    fs::write(fixture.target(), "not a tree").expect("file target");
+    let before = fixture.snapshot();
+    let result = fixture.deploy("v1", &fixture.policy(Some(layout(None))));
+    assert!(!result.success);
+    fixture.assert_failed_closed(
+        &before,
+        result.error.as_deref(),
+        "neither a directory nor a symlink",
+    );
+}
+
+#[test]
+fn first_install_that_cannot_place_the_symlink_fails_closed() {
+    let fixture = Fixture::new();
+    let before = fixture.snapshot();
+    // `mv -T` and python3 both unavailable: the symlink cannot be renamed in.
+    let bin = restricted_bin(fixture.temp.path(), true);
+    let script = fixture.install_script("v1", &fixture.policy(Some(layout(None))));
+    let (failure, _) = run_restricted(&script, &bin);
+    let failure = failure.expect("symlink placement failure fails the install");
+    fixture.assert_failed_closed(
+        &before,
+        failure.error.as_deref(),
+        "could not place the release symlink",
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -846,7 +876,7 @@ fn gc_failure_never_fails_the_deploy() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn rendered_layout_script_is_valid_shell_and_keeps_in_place_fallback() {
+fn rendered_layout_script_is_valid_shell_without_an_in_place_branch() {
     let fixture = Fixture::new();
     let script = fixture.install_script("v1", &fixture.policy(Some(layout(Some("exit 0")))));
     let output = std::process::Command::new("sh")
@@ -858,9 +888,15 @@ fn rendered_layout_script_is_valid_shell_and_keeps_in_place_fallback() {
         "ln -s \"$release_link\" \"$link_tmp\"",
         "mv -fT \"$link_tmp\" \"$target\"",
         "mv -T --exchange \"$link_tmp\" \"$target\"",
-        "mv -T --exchange \"$extracted\" \"$target\"",
     ] {
         assert!(script.contains(needle), "{needle}");
+    }
+    for absent in [
+        "mv -T --exchange \"$extracted\" \"$target\"",
+        "use_release",
+        "in-place",
+    ] {
+        assert!(!script.contains(absent), "no in-place fallback: {absent}");
     }
     assert!(
         !script.contains("rm -f \"$target\"") && !script.contains("rm -rf \"$target\" && ln"),
@@ -869,8 +905,8 @@ fn rendered_layout_script_is_valid_shell_and_keeps_in_place_fallback() {
 }
 
 /// The shipped WordPress policies opt in to the layout, and their FPM
-/// precondition fails closed: with no PHP-FPM socket the deploy installs in
-/// place, warns, and still runs the inline opcache refresh.
+/// precondition fails closed: with no PHP-FPM socket the deploy fails and
+/// installs nothing.
 #[test]
 fn wordpress_policies_fail_closed_without_an_fpm_socket() {
     if std::process::Command::new("php")
@@ -897,16 +933,17 @@ fn wordpress_policies_fail_closed_without_an_fpm_socket() {
         env: HashMap::from([("HOMEBOY_PHP_FPM_SOCKET".to_string(), " , ".to_string())]),
         ..local_client()
     };
+    let before = fixture.snapshot();
     let result = fixture.deploy_with(&client, "v1", &policy);
-    assert!(result.success, "{:?}", result.error);
-    assert!(!is_symlink(&fixture.target()));
-    assert_eq!(read(&fixture.target().join("main.txt")), "v1");
+    assert!(!result.success);
+    fixture.assert_failed_closed(&before, result.error.as_deref(), "precondition failed");
     assert!(
         result
-            .warnings
-            .iter()
-            .any(|w| w.contains("precondition failed") && w.contains("no writable PHP-FPM socket")),
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("no writable PHP-FPM socket"),
         "{:?}",
-        result.warnings
+        result.error
     );
 }

@@ -20,11 +20,18 @@
 //! script. It knows nothing about any runtime: whether a runtime is safe to
 //! serve through a flipped symlink is the extension's `precondition_command`.
 //!
+//! Fail closed (#20290). A declared layout is never replaced by the in-place
+//! exchange flow. Any reason the layout cannot be used (invalid
+//! configuration, a failed precondition, a migration with no atomic exchange,
+//! a target that is neither a directory nor a symlink, a symlink that cannot
+//! be placed) fails the component deploy with an `ERROR:` line. The live
+//! target is left untouched and the staged release is discarded.
+//!
 //! Script contract. The archive install prelude has already set `target`,
 //! `parent`, `backup`, `zip_root`, `staged` (adjacent temp dir, removed by an
-//! EXIT trap) and `extracted` (the staged tree). [`decide_and_install`] sets
-//! `use_release=1` only after the target points at the new release; otherwise
-//! `use_release=0` and `extracted` names the tree the in-place flow publishes.
+//! EXIT trap together with `discard_release`) and `extracted` (the staged
+//! tree). [`decide_and_install`] either exits non-zero or returns with the
+//! target pointing at the new release and `release_id` set.
 
 use homeboy_core::error::posix_quote_arg;
 use homeboy_extension_contract::DeployReleaseLayoutPolicy;
@@ -35,25 +42,23 @@ use super::install_script::{LOG_MARKER, WARN_MARKER};
 /// `mv` lacks `-T`. No single quotes or braces, like the renameat2 helper.
 const PY_REPLACE: &str = "import os, sys; os.replace(sys.argv[1], sys.argv[2])";
 
-/// Shell that decides between the release layout and the in-place flow and,
-/// when the layout is chosen, publishes the staged tree as a new release.
+/// Shell that publishes the staged tree as a new release, or exits non-zero
+/// without touching the target when the layout cannot be used.
 ///
 /// `exchange_py` is the already-quoted python3 `renameat2(RENAME_EXCHANGE)`
 /// helper shared with the in-place flow.
 pub(crate) fn decide_and_install(layout: &DeployReleaseLayoutPolicy, exchange_py: &str) -> String {
     if let Err(error) = layout.validate() {
         return format!(
-            "use_release=0\nrelease_dir=\nprintf '\\n{WARN_MARKER}%s\\n' {}\n",
+            "echo {} && exit 1\n",
             posix_quote_arg(&format!(
-                "Release layout disabled: {error}; installing with the in-place exchange flow"
+                "ERROR: release layout cannot be used: {error}; the target is unchanged"
             ))
         );
     }
     let precondition = match layout.precondition_command.as_deref() {
         Some(command) => PRECONDITION.replace("@PRECONDITION@", command),
-        None => format!(
-            "use_release=1\necho '{LOG_MARKER}Release layout enabled (no precondition declared)'\n"
-        ),
+        None => format!("echo '{LOG_MARKER}Release layout enabled (no precondition declared)'\n"),
     };
     let script = format!("{HEADER}{precondition}{INSTALL}");
     script
@@ -73,8 +78,7 @@ pub(crate) fn garbage_collect(layout: &DeployReleaseLayoutPolicy) -> String {
         .replace("@LOG@", LOG_MARKER)
 }
 
-const HEADER: &str = r#"use_release=0
-release_dir=
+const HEADER: &str = r#"release_dir=
 release_slug=$(basename "$target")
 release_root="$parent/@ROOT@"
 release_base="$release_root/$release_slug"
@@ -82,40 +86,32 @@ release_rel_prefix="@ROOT@/$release_slug"
 "#;
 
 // The precondition runs in a subshell with its output captured, so `exit` in
-// the extension command is scoped and its output becomes evidence.
-//
-// A target that is already a managed release symlink keeps the layout when the
-// precondition fails (#20288): the layout already ran on this host, and the
-// in-place flow would replace the symlink with a real directory that the next
-// deploy migrates back, changing the path under in-flight requests.
+// the extension command is scoped and its output becomes evidence. A failure
+// stops the deploy before anything is published (#20290): replacing a
+// managed symlink with a real directory, or serving a mixed tree in place, is
+// worse than a failed deploy (#20288).
 const PRECONDITION: &str = r#"precondition_log="$staged/.homeboy-release-precondition.log"
 ( @PRECONDITION@
 ) >"$precondition_log" 2>&1; precondition_rc=$?
 cat "$precondition_log" 2>/dev/null
-if [ "$precondition_rc" -eq 0 ]; then
-use_release=1
-echo '@LOG@Release layout precondition passed'
-else
+if [ "$precondition_rc" -ne 0 ]; then
 precondition_tail=$(tail -c 1500 "$precondition_log" 2>/dev/null | tr '\n\t' '  ')
-if [ -L "$target" ] && case "$(readlink "$target")" in "$release_rel_prefix"/*) true ;; *) false ;; esac; then
-use_release=1
-printf '\n@WARN@%s\n' "Release layout precondition failed (exit $precondition_rc), but $target is already a managed release symlink; keeping the release layout instead of replacing it with a real directory: $precondition_tail"
-else
-printf '\n@WARN@%s\n' "Release layout precondition failed (exit $precondition_rc); installing with the in-place exchange flow instead: $precondition_tail"
-fi
+echo "ERROR: release layout precondition failed (exit $precondition_rc); $target is unchanged: $precondition_tail"
+exit 1
 fi
 rm -f "$precondition_log"
+echo '@LOG@Release layout precondition passed'
 "#;
 
-const INSTALL: &str = r#"if [ "$use_release" = 1 ]; then
-artifact_sum=$(cksum < "{{stagingArtifact}}" 2>/dev/null | awk '{ printf "%08x", $1 }')
+// Every failure after the release directory exists exits with
+// `discard_release` set, so the EXIT trap removes the unpublished release.
+const INSTALL: &str = r#"artifact_sum=$(cksum < "{{stagingArtifact}}" 2>/dev/null | awk '{ printf "%08x", $1 }')
 release_id="$(date -u +%Y%m%dT%H%M%SZ)-${artifact_sum:-00000000}-$$"
 release_dir="$release_base/$release_id"
 release_link="$release_rel_prefix/$release_id/$release_slug"
 if ! { mkdir -p "$release_base" && mkdir "$release_dir"; }; then echo "ERROR: could not create release directory $release_dir" && exit 1; fi
 discard_release="$release_dir"
 if ! mv "$extracted" "$release_dir/$release_slug"; then echo 'ERROR: could not move the staged tree into the release directory' && exit 1; fi
-extracted="$release_dir/$release_slug"
 previous_id=
 link_tmp="$parent/.homeboy-link.$release_id"
 rm -f "$link_tmp"
@@ -145,28 +141,22 @@ previous_id=
 fi
 else
 rm -f "$link_tmp"
-printf '\n@WARN@%s\n' "Release layout migration needs an atomic exchange (mv --exchange or renameat2 via python3), unavailable on this host; installing with the in-place exchange flow instead"
-use_release=0
+echo "ERROR: release layout migration needs an atomic exchange (mv --exchange or renameat2 via python3), unavailable on this host; $target is unchanged" && exit 1
 fi
 elif [ -e "$target" ]; then
 rm -f "$link_tmp"
-printf '\n@WARN@%s\n' "Deploy target $target is neither a directory nor a symlink; installing with the in-place exchange flow instead"
-use_release=0
+echo "ERROR: deploy target $target is neither a directory nor a symlink; the release layout cannot replace it and it is unchanged" && exit 1
 else
 if mv -fT "$link_tmp" "$target" 2>/dev/null || python3 -c @REPLACE_PY@ "$link_tmp" "$target" 2>/dev/null; then
 echo "@LOG@Release $release_id installed (first install)"
 else
 rm -f "$link_tmp"
-printf '\n@WARN@%s\n' "Could not place the release symlink (needs mv -T or python3); installing with the in-place exchange flow instead"
-use_release=0
+echo "ERROR: could not place the release symlink at $target (needs mv -T or python3); nothing was installed" && exit 1
 fi
 fi
-if [ "$use_release" = 1 ]; then
 discard_release=
 if [ -n "$previous_id" ]; then touch "$release_base/.deactivated-$previous_id" 2>/dev/null || true; fi
 test -d "$target" || { echo 'ERROR: target missing after release flip' && exit 1; }
-fi
-fi
 "#;
 
 // Ordering: previous releases sort by deactivation time (marker mtime, or the
