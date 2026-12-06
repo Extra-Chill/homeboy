@@ -223,7 +223,7 @@ pub(super) fn cook_provision_repository(args: &AgentTaskCookArgs) -> Option<Stri
                 .filter(|repository| !repository.trim().is_empty())
                 .map(str::to_string)
         })
-        .or_else(|| args.dispatch.repo.clone())
+        .or_else(|| args.dispatch.repo.primary().map(str::to_string))
 }
 
 /// An explicit CWD is the Cook workspace authority. A co-supplied destination
@@ -369,7 +369,7 @@ pub(crate) fn resolve_cook_destination(
         resolve_cook_base(&mut args, repository)?;
         return Ok(args);
     }
-    let repo = args.dispatch.repo.as_deref().ok_or_else(|| {
+    let repo = args.dispatch.repo.primary().ok_or_else(|| {
         homeboy::core::Error::validation_missing_argument(vec![
             "--repo <repo> is required when --to-worktree is omitted".to_string(),
         ])

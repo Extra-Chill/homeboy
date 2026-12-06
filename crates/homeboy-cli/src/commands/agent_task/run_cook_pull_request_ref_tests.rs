@@ -121,7 +121,10 @@ fn cook_pr_refs_resolve_for_linked_worktree_and_repo_preview_with_fake_gh() {
         assert_eq!(pending.head.as_deref(), Some("feature"));
 
         pending.dispatch.cwd = Some(root.path().join("missing").display().to_string());
-        pending.dispatch.repo = Some("unresolved-repository".into());
+        pending
+            .dispatch
+            .repo
+            .set_primary("unresolved-repository".into());
         assert_eq!(super::cook_pull_request_checkout(&pending).unwrap(), None);
         super::resolve_cook_pull_request(&mut pending).expect("PR refs without a checkout");
         assert_eq!(pending.base.as_deref(), Some("release"));

@@ -311,7 +311,7 @@ fn preview_replay_rewrites_repository_and_component_identity_without_losing_flag
         "--prompt",
         "fix it",
     ]);
-    args.dispatch.repo = Some("blocks-engine".to_string());
+    args.dispatch.repo.set_primary("blocks-engine".to_string());
     args.component = Some("php-transformer".to_string());
     let mut replay = vec![
         "homeboy".to_string(),

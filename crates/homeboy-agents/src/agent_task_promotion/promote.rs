@@ -2503,6 +2503,18 @@ fn run_promotion_gates_inner(
             *command = command.replace("__HOMEBOY_COOK_BASE_SHA__", &base);
         }
     }
+    // A multi-component Cook's gates name each candidate by component; the
+    // primary candidate is this gate root (#20274).
+    if let Some(linked) = options.gates.linked_components.as_ref() {
+        for command in bound_options
+            .gates
+            .verify
+            .iter_mut()
+            .chain(&mut bound_options.gates.private_verify)
+        {
+            *command = linked.bind_placeholders(command, worktree_path);
+        }
+    }
     let options = &bound_options;
     emit_promotion_progress(
         "hydration",

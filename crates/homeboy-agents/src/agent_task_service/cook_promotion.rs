@@ -2641,6 +2641,45 @@ fn publish_cook_finalization<B: AgentTaskPrFinalizationBackend + ?Sized>(
     Ok(value)
 }
 
+/// Publish a multi-component Cook's linked pull requests after its primary
+/// pull request (#20274). The primary receipt is already durable, so a failed
+/// linked push or PR leaves it for recovery; the merge order is recorded on
+/// the same finalization evidence.
+fn publish_linked_cook_finalization<B: AgentTaskPrFinalizationBackend + ?Sized>(
+    lifecycle_store: &agent_task_lifecycle::AgentTaskLifecycleStore,
+    run_id: &str,
+    backend: &mut B,
+    linked: Option<&crate::agent_task_linked_components::AgentTaskLinkedComponents>,
+    mut value: Value,
+) -> Result<Value> {
+    let Some(linked) = linked else {
+        return Ok(value);
+    };
+    let report: crate::agent_task_finalization::AgentTaskPrFinalizationReport =
+        serde_json::from_value(value.clone())
+            .map_err(|error| Error::internal_json(error.to_string(), None))?;
+    let (Some(number), Some(url)) = (report.pr_number, report.pr_url) else {
+        return Ok(value);
+    };
+    let publication = crate::agent_task_linked_components::publish_linked_pull_requests(
+        backend,
+        linked,
+        crate::agent_task_linked_components::AgentTaskLinkedPrimary {
+            path: &report.path,
+            pr: crate::agent_task_finalization::AgentTaskPrRef {
+                number,
+                url,
+                is_draft: report.pr_draft.unwrap_or(false),
+            },
+            title: &report.title,
+        },
+    )?;
+    value["linked_pull_requests"] = serde_json::to_value(publication)
+        .map_err(|error| Error::internal_json(error.to_string(), None))?;
+    lifecycle_store.record_cook_finalization(run_id, value.clone())?;
+    Ok(value)
+}
+
 #[cfg(test)]
 pub(crate) fn cook_finalization_options(
     options: &CookRequest,
@@ -3109,7 +3148,7 @@ pub(crate) fn publish_cook_candidate<B: AgentTaskPrFinalizationBackend + ?Sized>
                 options,
             )?;
         }
-        publish_cook_finalization(
+        let value = publish_cook_finalization(
             lifecycle_store,
             run_id,
             promotion,
@@ -3117,6 +3156,16 @@ pub(crate) fn publish_cook_candidate<B: AgentTaskPrFinalizationBackend + ?Sized>
             backend,
             preflight,
             receipt,
+        )?;
+        if preflight {
+            return Ok(value);
+        }
+        publish_linked_cook_finalization(
+            lifecycle_store,
+            run_id,
+            backend,
+            options.gates.linked_components.as_ref(),
+            value,
         )
     };
     let (request, preflight, tracker) = match scope_input {

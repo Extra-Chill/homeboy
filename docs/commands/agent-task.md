@@ -53,6 +53,21 @@ checkout path (`~/Developer/blocks-engine`, or any clone whose remote matches a
 registered component), or a GitHub `owner/repo` (`Extra-Chill/blocks-engine`);
 all three resolve to the same component. An unmatched value fails with the
 accepted forms and the closest registered components.
+
+Repeat `--repo` for one task that spans several components, for example
+`--repo static-site-importer --repo blocks-engine`. The first `--repo` is the
+primary component: the provider runs in its worktree and its PR is the Cook's
+own. Each further `--repo` gets one Homeboy-managed worktree on the Cook's
+branch. The provider prompt lists these worktrees. Verify gates reach each
+candidate as `{workspace:<component>}`, where the primary resolves to the gate
+root. A placeholder naming a component the Cook does not declare is refused
+before anything is provisioned. On finalization, Cook commits each changed
+linked worktree, pushes it, and opens or reuses its PR. Every PR, the primary
+included, then gets a linked-PR section listing the others in merge order,
+which is the `--repo` order. The finalization evidence records that order
+under `linked_pull_requests.merge_order`
+(`homeboy/agent-task-linked-publication/v1`). Cook does not merge them in that
+order automatically yet (#20277).
 Output plan metadata `cook_issue_resolution` reports `pr_rework` or
 `fresh_branch` and the issue/PR URLs or chosen head. GitHub lookup failures
 stop resolution rather than guessing.
