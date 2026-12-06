@@ -98,7 +98,10 @@ pub(crate) fn materialize_lab_job_extension_overlays(
         return Ok(overlays);
     }
     let command = lab_job_extension_overlay_command(runtime_root, &overlays);
-    let (_, exit_code) = exec(&runner.id, runner_raw_shell(command))?;
+    let (_, exit_code) = exec(
+        &runner.id,
+        runner_raw_shell("extension-runtime-overlay", command),
+    )?;
     if exit_code != 0 {
         return Err(Error::validation_invalid_argument(
             "extensions",
@@ -297,7 +300,10 @@ fn ensure_lab_extension_cache(
     let entry = build.entry.trim_end_matches('/');
     let (_, ready) = exec(
         &runner.id,
-        runner_raw_shell(lab_extension_cache_probe_command(entry)),
+        runner_raw_shell(
+            "extension-cache-probe",
+            lab_extension_cache_probe_command(entry),
+        ),
     )?;
     if ready == 0 {
         return Ok(());
@@ -336,12 +342,15 @@ fn ensure_lab_extension_cache(
     // As with Cook dispatch, runner exec loads runner.env separately from job env.
     let (output, exit_code) = exec(
         &runner.id,
-        runner_raw_shell(lab_extension_cache_publish_command(
-            entry,
-            &build_root,
-            &extension_dir,
-            setup.as_deref(),
-        )),
+        runner_raw_shell(
+            "extension-cache-publish",
+            lab_extension_cache_publish_command(
+                entry,
+                &build_root,
+                &extension_dir,
+                setup.as_deref(),
+            ),
+        ),
     )?;
     if exit_code != 0 {
         return Err(Error::validation_invalid_argument(
@@ -949,7 +958,10 @@ fn upload_snapshot(
     transfer.ensure_directory(remote_parent)?;
     transfer.upload_file(&archive.display().to_string(), &remote_archive)?;
     let extract = extension_snapshot_extract_command(&plan.synced_source_path, &remote_archive);
-    let (_output, exit_code) = exec(&runner.id, runner_raw_shell(extract))?;
+    let (_output, exit_code) = exec(
+        &runner.id,
+        runner_raw_shell("extension-snapshot-extract", extract),
+    )?;
     if exit_code != 0 {
         return Err(Error::validation_invalid_argument(
             "extensions",
@@ -1135,11 +1147,14 @@ fn runner_exec_options(
     command: Vec<String>,
 ) -> RunnerExecOptions {
     // Runner exec loads and validates runner.env separately from job overrides.
-    RunnerExecOptions::raw_command(command).with_env(env.cloned().unwrap_or_default())
+    RunnerExecOptions::raw_command(command)
+        .with_env(env.cloned().unwrap_or_default())
+        .for_setup_step("extension-materialization")
 }
 
-fn runner_raw_shell(script: String) -> RunnerExecOptions {
+fn runner_raw_shell(step_id: &'static str, script: String) -> RunnerExecOptions {
     RunnerExecOptions::raw_command(vec!["bash".to_string(), "-lc".to_string(), script])
+        .for_setup_step(step_id)
 }
 
 fn runner_exec_detail(output: &super::RunnerExecOutput) -> String {

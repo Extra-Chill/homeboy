@@ -117,6 +117,7 @@ pub(super) fn run_rig_source_management_on_runner(
             allow_concurrent: false,
             mirror_evidence: true,
             print_handoff: true,
+            setup_step: None,
             read_only_artifact_access: false,
         },
     )?;

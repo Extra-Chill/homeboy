@@ -1415,6 +1415,7 @@ fn test_exec_runs_local_runner_command() {
                 detach_after_handoff: false,
                 mirror_evidence: true,
                 print_handoff: true,
+                setup_step: None,
                 read_only_artifact_access: false,
             },
         )
@@ -1542,6 +1543,7 @@ fn test_exec_isolates_ambient_process_env_and_preserves_explicit_request_env() {
                 detach_after_handoff: false,
                 mirror_evidence: true,
                 print_handoff: true,
+                setup_step: None,
                 read_only_artifact_access: false,
             },
         )
@@ -1617,6 +1619,7 @@ fn runner_exec_explicit_run_id_overrides_conflicting_run_id_env() {
                 detach_after_handoff: false,
                 mirror_evidence: true,
                 print_handoff: true,
+                setup_step: None,
                 read_only_artifact_access: false,
             },
         )
@@ -1686,6 +1689,7 @@ fn test_exec_rejects_missing_required_local_runner_path() {
                 detach_after_handoff: false,
                 mirror_evidence: true,
                 print_handoff: true,
+                setup_step: None,
                 read_only_artifact_access: false,
             },
         )
@@ -1745,6 +1749,7 @@ fn test_exec_reports_required_path_diagnostics() {
                 detach_after_handoff: false,
                 mirror_evidence: true,
                 print_handoff: true,
+                setup_step: None,
                 read_only_artifact_access: false,
             },
         )
@@ -1822,6 +1827,7 @@ fn test_exec_rejects_unreachable_ssh_runner_without_diagnostic_fallback() {
                 detach_after_handoff: false,
                 mirror_evidence: true,
                 print_handoff: true,
+                setup_step: None,
                 read_only_artifact_access: false,
             },
         )
@@ -1866,6 +1872,7 @@ fn explicit_diagnostic_ssh_wins_for_ssh_runners() {
         detach_after_handoff: false,
         mirror_evidence: true,
         print_handoff: true,
+        setup_step: None,
         read_only_artifact_access: false,
     };
 

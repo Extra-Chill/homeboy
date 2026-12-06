@@ -1438,6 +1438,7 @@ mod tests {
             durable_run_id: Some(run_id.to_string()),
             active_child_count: None,
             active_cell_count: None,
+            setup_step: None,
         }
     }
 

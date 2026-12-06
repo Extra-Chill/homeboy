@@ -630,6 +630,10 @@ pub(super) enum RunnerJobCommand {
         #[arg(long)]
         json: bool,
 
+        /// Include the recorded command and detailed events for internal setup jobs
+        #[arg(long)]
+        verbose: bool,
+
         /// Return only lifecycle events, exit code, and a bounded stdout/stderr tail
         #[arg(long)]
         compact: bool,

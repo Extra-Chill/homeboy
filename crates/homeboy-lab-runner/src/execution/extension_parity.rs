@@ -1566,7 +1566,8 @@ fn probe_runner_extension_inventory(
     let (output, code) = exec_runner(
         &runner.id,
         // Runner exec loads and validates runner.env separately from job env.
-        RunnerExecOptions::raw_command(runner_extension_inventory_command(homeboy_path)),
+        RunnerExecOptions::raw_command(runner_extension_inventory_command(homeboy_path))
+            .for_setup_step("extension-inventory"),
     )
     .map_err(|err| err.message)?;
     if code != 0 {

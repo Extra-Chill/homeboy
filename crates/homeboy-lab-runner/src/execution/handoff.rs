@@ -37,10 +37,10 @@ pub(crate) fn lab_offload_handoff_hints(
         format!("{runner_exec_prefix} homeboy runs list --status running --limit 20");
     let mut hints = match state {
         DaemonJobHandoffState::InFlight => vec![format!(
-            "Lab offload handoff: runner `{runner_id}` has daemon job `{job_id}` still in flight; the runner-side Homeboy command may continue after this controller exits."
+            "The daemon job `{job_id}` on runner `{runner_id}` is still in flight; the runner-side Homeboy command may continue after this controller exits."
         )],
         DaemonJobHandoffState::Terminal(status) => vec![format!(
-            "Lab offload handoff: runner `{runner_id}` daemon job `{job_id}` finished with status `{}`.",
+            "The daemon job `{job_id}` on runner `{runner_id}` finished with status `{}`.",
             status.as_str()
         )],
     };
@@ -88,8 +88,20 @@ pub(super) fn print_lab_offload_handoff(
     job_id: &str,
     persisted_run_id: Option<&str>,
     state: DaemonJobHandoffState,
+    daemon_identity: Option<&str>,
+    binary: Option<&Value>,
 ) {
     eprintln!("Lab offload handoff:");
+    if let Some(path) = binary.and_then(|value| value["path"].as_str()) {
+        if let Some(identity) = binary.and_then(|value| value["build_identity"].as_str()) {
+            eprintln!("- Runner Homeboy binary: {path} ({identity})");
+        } else {
+            eprintln!("- Runner Homeboy binary: {path}");
+        }
+    }
+    if let Some(identity) = daemon_identity {
+        eprintln!("- Active runner daemon: {identity}");
+    }
     for hint in
         lab_offload_handoff_hints(runner_id, remote_cwd, job_id, persisted_run_id, state, true)
     {

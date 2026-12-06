@@ -52,6 +52,7 @@ fn test_runner_policy_denies_raw_ssh_exec_by_default() {
         detach_after_handoff: false,
         mirror_evidence: true,
         print_handoff: true,
+        setup_step: None,
         read_only_artifact_access: false,
     };
 
@@ -102,6 +103,7 @@ fn test_runner_policy_enforces_projects_commands_workspace_and_artifacts() {
         detach_after_handoff: false,
         mirror_evidence: true,
         print_handoff: true,
+        setup_step: None,
         read_only_artifact_access: false,
     };
     validate_runner_policy(

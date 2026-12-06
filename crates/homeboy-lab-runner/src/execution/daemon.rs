@@ -72,6 +72,7 @@ pub(super) fn exec_via_daemon(
     detach_after_handoff: bool,
     mirror_evidence: bool,
     print_handoff_output: bool,
+    setup_step: Option<&str>,
     accepted_daemon_identity: Option<String>,
     allow_concurrent: bool,
 ) -> Result<(RunnerExecOutput, i32)> {
@@ -97,6 +98,7 @@ pub(super) fn exec_via_daemon(
         source: Some("runner-daemon".to_string()),
         kind: Some("runner.exec".to_string()),
         durable_run_id: run_id.clone(),
+        setup_step: setup_step.map(str::to_string),
         ..Default::default()
     };
     let workspace_owner_request = if run_id_owns_generic_exec {
@@ -248,9 +250,6 @@ pub(super) fn exec_via_daemon(
     if body["admission"]["pending_admission_reason"].is_string() {
         observe_exec_admission(&client, &submitted_endpoint, &body, &job)?;
     }
-    if detach_after_handoff && print_handoff_output {
-        eprintln!("Job {} detached.\nhomeboy runner job logs {} {} --follow\nhomeboy runner job cancel {} {}", job.id, runner.id, job.id, runner.id, job.id);
-    }
     let roots = homeboy_core::paths::PathRoots::from_environment()?;
     let lease_store = run_id
         .as_deref()
@@ -281,6 +280,7 @@ pub(super) fn exec_via_daemon(
             detach_after_handoff,
             mirror_evidence,
             print_handoff_output,
+            daemon_identity: accepted_daemon_identity.as_deref(),
         },
         job,
         |job| {
@@ -2093,13 +2093,6 @@ pub(super) fn detached_handoff_output(
     let record_path_materialization_plan = path_materialization_plan
         .clone()
         .or_else(|| fallback_path_materialization_plan(Some(&source_snapshot), &require_paths));
-    print_lab_offload_handoff(
-        &runner.id,
-        Some(&cwd),
-        &job_id,
-        mirror_run_id.as_deref(),
-        DaemonJobHandoffState::InFlight,
-    );
     let envelope = homeboy_core::lab_contract::LabRunnerHandoffEnvelope::detached_lab_offload(
         &runner.id,
         &job_id,

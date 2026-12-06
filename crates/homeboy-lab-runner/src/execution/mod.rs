@@ -220,6 +220,8 @@ pub struct RunnerExecOptions {
     pub allow_concurrent: bool,
     pub mirror_evidence: bool,
     pub print_handoff: bool,
+    /// Stable ID for an internal staging step, not the operator's workload.
+    pub setup_step: Option<&'static str>,
     /// This runner exec is a read-only retrieval of evidence that a completed
     /// run or artifact already retains on the runner (for example, hydrating a
     /// retained matrix result). It reads through the runner's current daemon
@@ -298,6 +300,7 @@ impl Default for RunnerExecOptions {
             allow_concurrent: false,
             mirror_evidence: true,
             print_handoff: true,
+            setup_step: None,
             read_only_artifact_access: false,
         }
     }
@@ -333,6 +336,12 @@ impl RunnerExecOptions {
         capability_preflight: RunnerCapabilityPreflight,
     ) -> Self {
         self.capability_preflight = Some(capability_preflight);
+        self
+    }
+
+    pub(crate) fn for_setup_step(mut self, step_id: &'static str) -> Self {
+        self.setup_step = Some(step_id);
+        self.print_handoff = false;
         self
     }
 
@@ -1186,6 +1195,7 @@ fn exec_with_status_snapshot_attempt(
                 options.detach_after_handoff,
                 options.mirror_evidence,
                 options.print_handoff,
+                options.setup_step,
                 connected
                     .session
                     .as_ref()

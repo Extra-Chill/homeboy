@@ -724,7 +724,9 @@ fn run_runtime_overlay_install_step(
 
     let (output, exit_code) = super::exec(
         runner_id,
-        super::RunnerExecOptions::raw_command(command).with_cwd(remote_workdir),
+        super::RunnerExecOptions::raw_command(command)
+            .with_cwd(remote_workdir)
+            .for_setup_step("runtime-overlay-install"),
     )?;
     if exit_code == 0 {
         return Ok(());

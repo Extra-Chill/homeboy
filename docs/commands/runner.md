@@ -795,6 +795,7 @@ homeboy runner job list <runner-id> --json
 homeboy runner job show <runner-id> <job-id>
 homeboy runner job show <runner-id> <job-id> --events 25
 homeboy runner job logs <runner-id> <job-id>
+homeboy runner job logs <runner-id> <job-id> --verbose
 homeboy runner job logs <runner-id> <job-id> --follow --poll-ms 1000
 homeboy runner job logs <runner-id> <job-id> --follow --cursor 65028
 homeboy runner job cancel <runner-id> <job-id>
@@ -805,9 +806,13 @@ has submitted work to a connected runner. `logs` fetches the persisted job plus
 its event stream; `--follow` keeps polling until the job reaches a terminal state
 and prints newly observed events as they arrive. Use this when a controller exits
 after dispatching runner work and you need to inspect the already-started job.
+Human logs show captured workload stdout and stderr as text. Pass `--json`
+for the structured payload. Tagged internal setup jobs instead show a one-line
+step ID and exit code when available. Use `--verbose` to see their recorded
+command or script and detailed events.
 
-Every `logs` payload states what the job ran and what it printed, whether it is
-running or finished: `runner_job.command` is the daemon's recorded (redacted)
+For workload jobs, the structured payload states what the job ran and what it
+printed, whether it is running or finished: `runner_job.command` is the daemon's recorded (redacted)
 argv, `exit_code` comes from the job's result once it has one, and
 `stdout`/`stderr` hold a bounded tail (`--tail <KB>`, default 4 KB). While the
 job runs, that tail is the daemon's redacted live output (`GET /jobs/:id/output`);

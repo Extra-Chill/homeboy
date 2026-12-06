@@ -72,6 +72,7 @@ pub(super) struct SubmittedRunnerJobFlow<'a> {
     pub(super) detach_after_handoff: bool,
     pub(super) mirror_evidence: bool,
     pub(super) print_handoff_output: bool,
+    pub(super) daemon_identity: Option<&'a str>,
 }
 
 #[expect(
@@ -170,7 +171,28 @@ where
         flow.run_id.as_deref(),
         persisted_run_id.as_deref(),
     )?;
+    if flow.print_handoff_output {
+        let state = if job.status.is_terminal() {
+            DaemonJobHandoffState::Terminal(job.status)
+        } else {
+            DaemonJobHandoffState::InFlight
+        };
+        let binary = flow
+            .redaction_env
+            .get(crate::execution_bundle::LAB_EXECUTION_BUNDLE_ENV)
+            .and_then(|raw| homeboy_core::observation::resolve_json_value(raw));
+        print_lab_offload_handoff(
+            &flow.runner.id,
+            Some(&flow.cwd),
+            &job.id.to_string(),
+            persisted_run_id.as_deref().or(flow.run_id.as_deref()),
+            state,
+            flow.daemon_identity,
+            binary.as_ref().and_then(|bundle| bundle.get("binary")),
+        );
+    }
     after_handoff(&job)?;
+    let handoff_status = job.status;
     if flow.detach_after_handoff {
         let (output, _) = detached_handoff_output(
             flow.runner,
@@ -278,7 +300,11 @@ where
             return Ok(RunnerExecCompletion::InFlight(output));
         }
         std::thread::sleep(Duration::from_millis(200));
+        let previous_status = job.status;
         job = poll(&job)?;
+        if flow.print_handoff_output && job.status != previous_status && !job.status.is_terminal() {
+            eprintln!("Job {job_id}: {}", job.status.as_str());
+        }
         observed_terminal_daemon_job = job.status.is_terminal();
         if let Ok(events) = events(&job) {
             note_refresh_subphases(&events);
@@ -432,14 +458,8 @@ where
         .map(|evidence| evidence.artifacts)
         .unwrap_or_default();
     let mutation_artifacts = mutation_artifacts_from_job(&job, &result);
-    if flow.print_handoff_output {
-        print_lab_offload_handoff(
-            &flow.runner.id,
-            Some(&flow.cwd),
-            &job_id,
-            mirror_run_id.as_deref(),
-            DaemonJobHandoffState::Terminal(job.status),
-        );
+    if flow.print_handoff_output && job.status != handoff_status {
+        eprintln!("Job {job_id}: {} (exit {exit_code})", job.status.as_str());
     }
     let runner_job = RunnerJob::from_job(
         &flow.runner.id,

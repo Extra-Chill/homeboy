@@ -772,7 +772,7 @@ fn exec_hydration(
     runner_id: &str,
     options: RunnerExecOptions,
 ) -> Result<(crate::execution::RunnerExecOutput, i32)> {
-    let (output, exit_code) = exec(runner_id, options)?;
+    let (output, exit_code) = exec(runner_id, options.for_setup_step("dependency-hydration"))?;
     if let Some(error) = hydration_cancellation_error(output.job.as_ref()) {
         return Err(error);
     }

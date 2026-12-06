@@ -7112,6 +7112,7 @@ mod tests {
             durable_run_id: Some("agent-task-run-123".to_string()),
             active_child_count: None,
             active_cell_count: None,
+            setup_step: None,
         };
 
         let metadata = canonical_run_ref_metadata(
