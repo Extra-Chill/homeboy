@@ -322,8 +322,12 @@ and classified error kinds survive instead of collapsing to an exit code.
 A transport confirms an event only through that object. Homeboy records an
 event as delivered when the transport exits `0` and its last stdout line is a
 JSON object whose `status` is `delivered`; under `--dry-run` it must print
-`status: dry_run` instead. An exit `0` with no envelope, prose only, or any
-other status returned no delivery confirmation: the event is queued for retry
+`status: dry_run` instead. An exit `0` with `status: skipped` is the
+transport's final, intentional non-delivery (for example progress events on a
+host with no post destination): it is not retried or dead-lettered, and the
+Cook's outcome records `skipped` with the envelope's `delivery.reason`. A
+skipped terminal event never counts as announced. An exit `0` with no envelope,
+prose only, or any other status returned no delivery confirmation: the event is queued for retry
 through the notification outbox like any other failed attempt, and an explicit
 `--notification-route` on that transport is refused at admission and in
 `--preview`.
