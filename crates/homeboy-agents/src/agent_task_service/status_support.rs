@@ -133,6 +133,46 @@ fn hydrate_homeboy_evidence_ref(
             (Some(plan), None) => json!(plan),
             (None, _) => json!({ "summary": "plan is not available for this run" }),
         },
+        "aggregate" if parsed.evidence.is_some() => {
+            let outcome = aggregate.and_then(|aggregate| {
+                aggregate.outcomes.iter().find(|outcome| {
+                    Some(outcome.task_id.as_str()) == parsed.outcome.as_deref()
+                        && task_id.is_none_or(|task| task == outcome.task_id)
+                })
+            });
+            let selected_uri = selected_runner_evidence_uri(uri);
+            let selected =
+                outcome
+                    .zip(selected_uri.as_deref())
+                    .and_then(|(outcome, selected_uri)| {
+                        let reference = outcome
+                            .evidence_refs
+                            .iter()
+                            .find(|reference| reference.uri == selected_uri)?;
+                        let projection = outcome.metadata["runner_evidence_projection"]
+                            .get(parsed.evidence.as_deref()?)?;
+                        Some((reference, projection))
+                    });
+            let (reference, projection) = selected.ok_or_else(|| {
+                homeboy_core::Error::validation_invalid_argument(
+                    "evidence_ref",
+                    "runner evidence selector was not retained in this aggregate",
+                    None,
+                    None,
+                )
+            })?;
+            return Ok(HydratedContent {
+                source: "homeboy".to_string(),
+                truncated: projection["truncated"].as_bool().unwrap_or_default(),
+                bytes_read: projection["bytes_read"].as_u64().and_then(|bytes| usize::try_from(bytes).ok()),
+                omitted_bytes: projection["omitted_bytes"].as_u64(),
+                content: projection.get("content").cloned().unwrap_or_else(|| json!({
+                    "evidence": reference,
+                    "projection": projection,
+                    "summary": "Only this evidence reference was retained; the original runner content is unavailable.",
+                })),
+            });
+        }
         "aggregate" => match (aggregate, parsed.outcome.as_deref().or(task_id)) {
             (Some(aggregate), Some(task_id)) => {
                 crate::agent_task_artifacts::reviewer_facing_aggregate(aggregate)
@@ -330,11 +370,14 @@ fn hydrate_local_path_evidence_ref(path: &Path) -> Result<HydratedContent> {
             .map_err(|error| file_evidence_io_error("read_dir", path, error))?
             .flatten()
             .filter_map(|entry| entry.file_name().into_string().ok())
+            .take(257)
             .collect::<Vec<_>>();
         entries.sort();
+        let truncated = entries.len() > 256;
+        entries.truncate(256);
         return Ok(HydratedContent {
             source: "directory".to_string(),
-            truncated: false,
+            truncated,
             bytes_read: None,
             omitted_bytes: None,
             content: json!({ "path": path, "entries": entries }),
@@ -349,7 +392,13 @@ fn hydrate_local_path_evidence_ref(path: &Path) -> Result<HydratedContent> {
         ));
     }
 
-    let bytes = fs::read(path).map_err(|error| file_evidence_io_error("read", path, error))?;
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .and_then(|file| {
+            file.take((EVIDENCE_TEXT_LIMIT + 1) as u64)
+                .read_to_end(&mut bytes)
+        })
+        .map_err(|error| file_evidence_io_error("read", path, error))?;
     let truncated = bytes.len() > EVIDENCE_TEXT_LIMIT;
     let visible = &bytes[..bytes.len().min(EVIDENCE_TEXT_LIMIT)];
     let text = String::from_utf8_lossy(visible);
@@ -362,7 +411,8 @@ fn hydrate_local_path_evidence_ref(path: &Path) -> Result<HydratedContent> {
         source: "file".to_string(),
         truncated,
         bytes_read: Some(visible.len()),
-        omitted_bytes: truncated.then_some(bytes.len().saturating_sub(EVIDENCE_TEXT_LIMIT) as u64),
+        omitted_bytes: truncated
+            .then_some(metadata.len().saturating_sub(EVIDENCE_TEXT_LIMIT as u64)),
         content,
     })
 }
@@ -418,6 +468,7 @@ struct ParsedAgentTaskUri {
     section: String,
     task: Option<String>,
     outcome: Option<String>,
+    evidence: Option<String>,
     artifact: Option<String>,
     gate: Option<String>,
 }
@@ -460,6 +511,7 @@ fn parse_agent_task_homeboy_uri(uri: &str) -> Result<ParsedAgentTaskUri> {
         section: section.to_string(),
         task: fragment_value(fragment, "task", uri)?,
         outcome: fragment_value(fragment, "outcome", uri)?,
+        evidence: fragment_value(fragment, "evidence", uri)?,
         artifact: fragment_value(fragment, "artifact", uri)?,
         gate: fragment_value(fragment, "gate", uri)?,
     })
@@ -490,6 +542,43 @@ pub fn evidence_ref_task_id(evidence_ref: &AgentTaskEvidenceRef) -> Option<Strin
     parse_agent_task_homeboy_uri(&evidence_ref.uri)
         .ok()
         .and_then(|parsed| parsed.task.or(parsed.outcome))
+}
+
+pub(crate) fn runner_evidence_digest(kind: &str, uri: &str) -> String {
+    homeboy_engine_primitives::content_hash::sha256_hex(format!("{kind}\0{uri}").as_bytes())
+}
+
+pub(crate) fn snapshot_runner_evidence(uri: &str) -> Option<Value> {
+    let evidence = hydrate_file_evidence_ref(uri).ok()?;
+    Some(redaction::redact_json(&json!({
+        "content": evidence.content,
+        "truncated": evidence.truncated,
+        "bytes_read": evidence.bytes_read,
+        "omitted_bytes": evidence.omitted_bytes,
+    })))
+}
+
+/// Keep the complete owned selector for a projected runner evidence entry.
+pub(crate) fn selected_runner_evidence_uri(uri: &str) -> Option<String> {
+    use homeboy_core::execution_contract::encode_uri_component;
+    let parsed = parse_agent_task_homeboy_uri(uri).ok()?;
+    let task = parsed.outcome?;
+    let digest = parsed.evidence?;
+    if parsed.section != "aggregate"
+        || digest.len() != 64
+        || !digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+        || [&parsed.run_id, &task]
+            .into_iter()
+            .any(|id| id.contains('\0') || redaction::redact_string(id) != *id)
+    {
+        return None;
+    }
+    let canonical = format!(
+        "homeboy://agent-task/run/{}/aggregate#outcome={}&evidence={digest}",
+        encode_uri_component(&parsed.run_id),
+        encode_uri_component(&task)
+    );
+    (uri == canonical).then_some(canonical)
 }
 
 /// Retain only the selectors owned by the artifact-evidence grammar. Unknown

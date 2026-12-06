@@ -533,7 +533,36 @@ impl CookDelivery {
         let record = metadata.get(COOK_DELIVERY_KEY).filter(|record| {
             record.get("schema").and_then(Value::as_str) == Some(COOK_DELIVERY_SCHEMA)
         })?;
-        serde_json::from_value(record.get("delivery")?.clone()).ok()
+        let mut delivery: Self = serde_json::from_value(record.get("delivery")?.clone()).ok()?;
+        // Older projections dropped the post-apply proof when the final gate
+        // report replaced the checkpoint. Reuse that same durable proof on read.
+        if let Some(candidate) = delivery
+            .candidate
+            .as_mut()
+            .filter(|candidate| !candidate.target_applied)
+        {
+            candidate.target_applied = can_have_applied(candidate.promotion)
+                && record
+                    .pointer("/artifacts/source_checkpoint")
+                    .is_some_and(|checkpoint| {
+                        let proof = read_candidate(
+                            checkpoint,
+                            AgentTaskPromotionStatus::VerificationPending,
+                            None,
+                        );
+                        let destination = read_destination(Some(checkpoint), None);
+                        proof.target_applied
+                            && proof.candidate == candidate.candidate
+                            && destination
+                                .as_ref()
+                                .zip(delivery.destination.as_ref())
+                                .is_some_and(|(recorded, current)| {
+                                    recorded.worktree == current.worktree
+                                        && recorded.path == current.path
+                                })
+                    });
+        }
+        Some(delivery)
     }
 
     /// Store `delivery` and the artifacts it was projected from as
@@ -842,21 +871,24 @@ fn read_candidate(
     let candidate: Option<AgentTaskCandidate> = promotion
         .get("candidate")
         .and_then(|candidate| serde_json::from_value(candidate.clone()).ok());
-    let candidate_recorded = promotion
-        .pointer("/provenance/candidate")
-        .is_some_and(|candidate| !candidate.is_null());
-    let target_applied = matches!(
-        status,
-        AgentTaskPromotionStatus::VerificationPending
-            | AgentTaskPromotionStatus::Applied
-            | AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed)
-    ) && promotion
-        .pointer("/provenance/post_apply")
-        .and_then(Value::as_bool)
-        == Some(true)
+    let proves_application = |report: &Value| {
+        report
+            .pointer("/provenance/candidate")
+            .is_some_and(|fingerprint| !fingerprint.is_null())
+            && (report.pointer("/provenance/post_apply") == Some(&Value::Bool(true))
+                || report.pointer("/provenance/resumed_post_apply_promotion")
+                    == Some(&Value::Bool(true)))
+    };
+    let matching_checkpoint = checkpoint.is_some_and(|checkpoint| {
+        proves_application(checkpoint)
+            && checkpoint.get("candidate") == promotion.get("candidate")
+            && destination_worktree(checkpoint) == destination_worktree(promotion)
+            && string_at(checkpoint, "/target/path") == string_at(promotion, "/target/path")
+    });
+    let target_applied = can_have_applied(status)
         && candidate.is_some()
         && destination_worktree(promotion).is_some()
-        && candidate_recorded;
+        && (proves_application(promotion) || matching_checkpoint);
     CookDeliveryCandidate {
         task_id: string_at(promotion, "/task_id"),
         promotion: status,
@@ -864,6 +896,15 @@ fn read_candidate(
         verified_base: identity("/verified_base/sha"),
         target_applied,
     }
+}
+
+fn can_have_applied(status: AgentTaskPromotionStatus) -> bool {
+    matches!(
+        status,
+        AgentTaskPromotionStatus::VerificationPending
+            | AgentTaskPromotionStatus::Applied
+            | AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed)
+    )
 }
 
 fn destination_worktree(promotion: &Value) -> Option<String> {

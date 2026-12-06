@@ -1393,7 +1393,7 @@ fn review_promotion_candidates(
     aggregate: &crate::agent_task_schedule::AgentTaskAggregate,
     review: &crate::agent_task_aggregate::AgentTaskAggregateReport,
     record: &AgentTaskRunRecord,
-    cook_contract: Option<&(String, Value)>,
+    cook_contract: Option<&(&str, &Value)>,
 ) -> Vec<Value> {
     review
         .apply_candidates
@@ -1472,7 +1472,7 @@ fn review_promotion_candidates(
                             command.push("--gates-from-resume-contract".to_string());
                         }
                     } else if let Some((base, _)) = cook_contract {
-                        command.extend(["--base".to_string(), base.clone()]);
+                        command.extend(["--base".to_string(), base.to_string()]);
                     }
                     if cook_contract.is_some() {
                         command.push("--gates-from-cook-recipe".to_string());
@@ -1572,7 +1572,11 @@ impl OrchestrationService<LifecycleStoreLookup> {
         let aggregate_review = aggregate.as_ref().map(|aggregate| {
             crate::agent_task_aggregate::AgentTaskAggregateReport::from(aggregate.outcomes.clone())
         });
-        let cook_contract = review_cook_contract(&self.lookup.store, run_id)?;
+        let recipe =
+            crate::agent_task_service::CookRecipeStore::new(self.lookup.store.roots().clone())
+                .load_recipe_for_attempt(run_id)
+                .map_err(map_lifecycle_error)?;
+        let cook_contract = recipe.as_ref().map(review_cook_contract).transpose()?;
         let promotion_candidates = aggregate
             .as_ref()
             .zip(aggregate_review.as_ref())
@@ -1594,6 +1598,13 @@ impl OrchestrationService<LifecycleStoreLookup> {
         let delivery = CookDelivery::from_run_metadata(&record.metadata);
         let canonical_candidate =
             review_canonical_candidate(delivery.as_ref(), aggregate_review.as_ref(), &resource);
+        let promotion = crate::agent_task_service::recorded_promotion_report(&record.metadata)
+            .map_err(map_lifecycle_error)?;
+        let recipe_source = recipe
+            .as_ref()
+            .and_then(|recipe| recipe.finalization["source_worktree_path"].as_str());
+        let candidate_diff =
+            review_candidate_diff(record, delivery.as_ref(), promotion.as_ref(), recipe_source);
         let (source_record, cleanup_evidence) = review_record_projection(&durable_read.record);
         let mut evidence = serde_json::json!({
             "record": source_record,
@@ -1606,6 +1617,7 @@ impl OrchestrationService<LifecycleStoreLookup> {
             "failure_reasons": failure_reasons,
             "execution_states": review_execution_states(aggregate.as_ref(), aggregate_review.as_ref(), &canonical_candidate, delivery.as_ref(), &resource),
             "canonical_candidate": canonical_candidate,
+            "candidate_diff": candidate_diff,
             "next_actions": review_next_actions(
                 record,
                 aggregate_review.as_ref(),
@@ -3092,16 +3104,8 @@ fn action_operation_digest(operation_key: &str) -> String {
 }
 
 fn review_cook_contract(
-    store: &AgentTaskLifecycleStore,
-    run_id: &str,
-) -> Result<Option<(String, Value)>, ControlPlaneError> {
-    let recipe_store = crate::agent_task_service::CookRecipeStore::new(store.roots().clone());
-    let Some(recipe) = recipe_store
-        .load_recipe_for_attempt(run_id)
-        .map_err(map_lifecycle_error)?
-    else {
-        return Ok(None);
-    };
+    recipe: &crate::agent_task_service::AgentTaskCookRecipe,
+) -> Result<(&str, &Value), ControlPlaneError> {
     let base = recipe
         .finalization
         .get("base")
@@ -3111,9 +3115,8 @@ fn review_cook_contract(
             ControlPlaneError::invalid_argument(
                 "durable Cook recipe is missing its declared promotion base",
             )
-        })?
-        .to_string();
-    Ok(Some((base, recipe.gate_policy)))
+        })?;
+    Ok((base, &recipe.gate_policy))
 }
 
 fn review_failure_reasons(
@@ -3316,6 +3319,69 @@ fn review_execution_states(
         "finalization": { "state": finalization_state, "finalized": finalized },
         "publication": resource.publication,
     })
+}
+
+/// Measure the recorded commits, not the current index or working tree. A
+/// collected checkout or pruned object leaves the metrics unknown, not zero.
+fn review_candidate_diff(
+    record: &AgentTaskRunRecord,
+    delivery: Option<&CookDelivery>,
+    promotion: Option<&Value>,
+    recipe_source: Option<&str>,
+) -> Option<Value> {
+    let candidate = record
+        .candidate
+        .as_ref()
+        .or_else(|| delivery?.candidate.as_ref()?.candidate.as_ref())?;
+    let (base, head) = (&candidate.base_sha, &candidate.candidate_sha);
+    let is_oid =
+        |sha: &str| matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit());
+    let paths = [
+        promotion.and_then(|report| report["candidate_repo_path"].as_str()),
+        delivery.and_then(|delivery| delivery.destination.as_ref()?.path.as_deref()),
+        recipe_source,
+        record
+            .metadata
+            .pointer("/source_checkout/local_path")
+            .and_then(Value::as_str),
+    ];
+    let metrics = paths.into_iter().flatten().find_map(|path| {
+        let path = std::path::Path::new(path);
+        if !path.is_absolute() || !is_oid(base) || !is_oid(head) {
+            return None;
+        }
+        let diff = |format: &[&str]| {
+            let mut args = vec![
+                "--no-replace-objects",
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+            ];
+            args.extend_from_slice(format);
+            args.extend([base.as_str(), head.as_str(), "--"]);
+            homeboy_core::git::run_git_complete_output_timeout(
+                path,
+                &args,
+                "measure immutable candidate diff",
+                std::time::Duration::from_secs(5),
+                32 * 1024 * 1024,
+            )
+            .ok()
+            .map(|output| output.stdout)
+        };
+        let changed = diff(&["--name-only", "-z"])?;
+        Some((
+            changed.iter().filter(|&&b| b == 0).count(),
+            diff(&["--patch"])?.len(),
+        ))
+    });
+    Some(serde_json::json!({
+        "base_sha": base,
+        "candidate_sha": head,
+        "changed_files": metrics.map(|(files, _)| files),
+        "diff_bytes": metrics.map(|(_, bytes)| bytes),
+    }))
 }
 
 fn review_canonical_candidate(
@@ -5820,7 +5886,9 @@ fn stable_reference_id(prefix: &str, parts: &[&str]) -> String {
 }
 
 fn redacted_reference_uri(value: &str, max: usize) -> String {
-    if let Some(reference) = crate::agent_task_service::selected_artifact_reference_uri(value) {
+    if let Some(reference) = crate::agent_task_service::selected_artifact_reference_uri(value)
+        .or_else(|| crate::agent_task_service::selected_runner_evidence_uri(value))
+    {
         // Truncating a selector changes its identity. Only emit the complete
         // owned locator; other references retain the bounded collection form.
         if reference.chars().count() <= max {

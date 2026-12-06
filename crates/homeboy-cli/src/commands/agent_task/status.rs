@@ -521,6 +521,14 @@ fn attach_recovery_step(value: &mut Value, record: &AgentTaskRunRecord) {
     }
 }
 
+/// `review` reads the same recorded gate failures and dependency hydration
+/// steps that `status --full` and `diagnose` report for the run.
+pub(super) fn attach_recorded_review_evidence(value: &mut Value, run_id: &str) {
+    if let Ok(record) = bounded_exact_record(run_id) {
+        attach_recorded_gate_and_hydration_evidence(value, &record);
+    }
+}
+
 fn bounded_exact_record(run_id: &str) -> homeboy::core::Result<AgentTaskRunRecord> {
     homeboy::agents::agent_task_lifecycle::exact_record_bounded_in_store(
         &agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?,

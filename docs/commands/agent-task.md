@@ -460,9 +460,19 @@ Pre-defined multi-step and repeating agent work (a command gate that launches a 
 - `logs`: scheduler events from queued or completed lifecycle state.
 - `artifacts`: artifacts and evidence refs from the completed aggregate.
 - `aggregate_review`: apply/retry/issue-report/review candidate reconciliation.
+- `candidate_diff`: changed-file count and diff bytes for the recorded base and
+  candidate commits, even when no patch artifact exists. If the Git objects
+  are no longer available, the metrics are unknown. Target application is
+  reported from recorded promotion evidence, not the current checkout.
+- `gate_failures` and `dependency_hydration_steps`: the same recorded output
+  tails, artifact handles, and install steps as `agent-task status --full`.
 - `promotion_candidates`: candidate metadata for applying verified output to a
   destination worktree.
 - `transport.chat_state_required: false`, making Homeboy the source of truth.
+
+Runner evidence links identify individual entries. `homeboy runs evidence`
+shows their retained previews; older runs that did not retain the original
+content can only show the evidence reference and its provenance.
 
 This is the terminal/daemon-owned review surface for fleet cooking. A chat UI
 should submit, poll, render, and call these commands rather than

@@ -1837,7 +1837,15 @@ fn render_review_summary(payload: &Value) -> Option<String> {
     let failed = summary
         .and_then(|_| usize_value(payload, &["aggregate_review", "summary", "failed"]))
         .unwrap_or(0);
-    let metrics = code_production_metrics(payload);
+    let mut metrics = code_production_metrics(payload);
+    let candidate_diff = payload
+        .get("candidate_diff")
+        .filter(|diff| diff.is_object());
+    if let Some(diff) = candidate_diff {
+        metrics.diff_bytes = diff["diff_bytes"].as_u64().unwrap_or_default();
+        metrics.changed_files = usize_value(diff, &["changed_files"]).unwrap_or_default();
+        metrics.changed_files_unknown_patches = usize::from(diff["changed_files"].is_null());
+    }
     let promotable = matches!(
         metrics.candidate_state,
         CandidateState::ApplyReady | CandidateState::PatchAvailable
@@ -1881,13 +1889,18 @@ fn render_review_summary(payload: &Value) -> Option<String> {
         format!("Status: {state}"),
         format!("Outcome: {outcome}"),
     ];
-    lines.extend(code_production_lines(&metrics));
+    let mut production = code_production_lines(&metrics);
+    if candidate_diff.is_some_and(|diff| diff["diff_bytes"].is_null()) {
+        production[3] = "Diff bytes: unknown".to_string();
+    }
+    lines.extend(production);
     if let Some(line) = target_application_line(payload) {
         lines.push(line);
     }
     if let Some(diagnostic) = first_actionable_diagnostic(payload) {
         lines.push(format!("Diagnostic: {diagnostic}"));
     }
+    lines.extend(recorded_gate_and_hydration_lines(payload));
     lines.extend(review_form_lines(payload));
     if let Some(patch_path) = patch_path {
         lines.push(format!("Patch: {patch_path}"));

@@ -822,7 +822,7 @@ pub(super) fn attach_gate_failure(value: &mut Value, record: &AgentTaskRunRecord
 /// (#19838): each failed or inherited-failure gate's exit code, bounded output
 /// tail and artifact handle, and the Lab dependency hydration steps from the
 /// run's hydration stage receipt and visible Lab gate setup evidence.
-pub(super) fn attach_recorded_gate_and_hydration_evidence(
+pub(in crate::commands::agent_task) fn attach_recorded_gate_and_hydration_evidence(
     value: &mut Value,
     record: &AgentTaskRunRecord,
 ) {
@@ -871,7 +871,7 @@ pub(super) fn attach_recorded_gate_and_hydration_evidence(
         }
     }
     if !steps.is_empty() {
-        value["dependency_hydration_steps"] = json!(steps);
+        value["dependency_hydration_steps"] = homeboy::core::redaction::redact_json(&json!(steps));
     }
 }
 

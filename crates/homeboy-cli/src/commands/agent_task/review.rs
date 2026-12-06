@@ -176,7 +176,8 @@ pub(crate) fn review(args: ReviewArgs) -> CmdResult<Value> {
             provider_argv: args.provider_argv,
         },
     )?;
-    let value = serde_json::to_value(review).unwrap_or(Value::Null);
+    let mut value = serde_json::to_value(&review).unwrap_or(Value::Null);
+    super::status::attach_recorded_review_evidence(&mut value["evidence"], review.run.as_str());
     Ok((compact_review(value, args.full), 0))
 }
 
@@ -230,6 +231,9 @@ fn compact_review(value: Value, full: bool) -> Value {
         "failure_reasons": value.pointer("/evidence/failure_reasons"),
         "execution_states": value.pointer("/evidence/execution_states"),
         "canonical_candidate": value.pointer("/evidence/canonical_candidate"),
+        "candidate_diff": value.pointer("/evidence/candidate_diff"),
+        "gate_failures": value.pointer("/evidence/gate_failures"),
+        "dependency_hydration_steps": value.pointer("/evidence/dependency_hydration_steps"),
         "selected_candidate": selected_candidate,
         "gates": gates,
         "promotion_candidates": value.pointer("/evidence/promotion_candidates"),
