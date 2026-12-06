@@ -3657,50 +3657,60 @@ mod lab_gate_binding_tests {
                     false,
                 );
             }
-            let mut environment = request.environment.clone();
-            environment.lab_runner = None;
-            let mut report = crate::agent_task_gate::run_gate_command_with_supervision(
-                cwd,
-                request.index,
-                if request.preflight_only {
-                    "true"
-                } else {
-                    &request.label
-                },
-                request.visibility,
-                request.reveal_policy,
-                None,
-                supervision,
-                &environment,
-                &[],
-            )?;
-            report.environment.lab_runner = Some(request.runner_id.clone());
-            if request.preflight_only {
-                report.status = AgentTaskGateStatus::Skipped;
-            }
-            Ok(crate::agent_task_gate::placement::LabGateReceipt {
-                schema: crate::agent_task_gate::placement::LAB_GATE_RECEIPT_SCHEMA.to_string(),
-                request_sha256: request.identity()?,
-                candidate: request.candidate.clone(),
-                execution_context:
-                    homeboy_core::runner_job_execution_context::RunnerJobExecutionContext::direct_daemon(
-                        Some("controller-run"),
-                        &request.runner_id,
-                        "job",
-                        "homeboy",
-                        "reservation",
-                    )?
-                    .evidence_record()?,
-                report,
-                setup: vec![],
-                readiness: request
-                    .preflight_only
-                    .then(|| json!({"status":"ready"})),
-                materialization: None,
-                artifact_ref: None,
-            })
+            local_lab_receipt(cwd, request, supervision)
         }
     }
+
+    /// Run a Lab gate request in `cwd` and return the receipt the runner
+    /// would have returned for it.
+    fn local_lab_receipt(
+        cwd: &Path,
+        request: &crate::agent_task_gate::placement::LabGateRequest,
+        supervision: Option<&crate::agent_task_gate::GateSupervision>,
+    ) -> Result<crate::agent_task_gate::placement::LabGateReceipt> {
+        let mut environment = request.environment.clone();
+        environment.lab_runner = None;
+        let mut report = crate::agent_task_gate::run_gate_command_with_supervision(
+            cwd,
+            request.index,
+            if request.preflight_only {
+                "true"
+            } else {
+                &request.label
+            },
+            request.visibility,
+            request.reveal_policy,
+            None,
+            supervision,
+            &environment,
+            &[],
+        )?;
+        report.environment.lab_runner = Some(request.runner_id.clone());
+        if request.preflight_only {
+            report.status = AgentTaskGateStatus::Skipped;
+        }
+        Ok(crate::agent_task_gate::placement::LabGateReceipt {
+            schema: crate::agent_task_gate::placement::LAB_GATE_RECEIPT_SCHEMA.to_string(),
+            request_sha256: request.identity()?,
+            candidate: request.candidate.clone(),
+            execution_context:
+                homeboy_core::runner_job_execution_context::RunnerJobExecutionContext::direct_daemon(
+                    Some("controller-run"),
+                    &request.runner_id,
+                    "job",
+                    "homeboy",
+                    "reservation",
+                )?
+                .evidence_record()?,
+            report,
+            setup: vec![],
+            readiness: request
+                .preflight_only
+                .then(|| json!({"status":"ready"})),
+            materialization: None,
+            artifact_ref: None,
+        })
+}
 
     /// #16503: a gate round observes each runner's Homeboy identity once,
     /// across its toolchain admission and every gate command; the next round
@@ -3923,7 +3933,9 @@ mod lab_gate_binding_tests {
         });
     }
 
-    const HELD_IN_QUEUE_RUNNER: &str = "identity-round-held-in-queue";
+    // Not an `identity-round-` runner: transports other tests register pass it
+    // through to this one.
+    const HELD_IN_QUEUE_RUNNER: &str = "reverify-held-in-queue";
 
     /// How long the queue-held transport waits for a stop before declaring
     /// the hang reproduced; the reported hang lasted 15+ minutes (#20304).
@@ -3933,13 +3945,13 @@ mod lab_gate_binding_tests {
     /// queued job and admission wait until its supervision cancels it, which
     /// is the only way the controller can withdraw a queued Lab job.
     struct HeldInQueueTransport {
-        inner: IdentityProbingTransport,
+        previous: Arc<dyn crate::agent_task_gate::placement::LabGateTransport>,
         withdrawn: Arc<std::sync::atomic::AtomicBool>,
     }
 
     impl crate::agent_task_gate::placement::LabGateTransport for HeldInQueueTransport {
         fn declared_runner(&self, command: &str) -> Result<Option<String>> {
-            self.inner.declared_runner(command)
+            self.previous.declared_runner(command)
         }
         fn execute(
             &self,
@@ -3947,8 +3959,11 @@ mod lab_gate_binding_tests {
             request: &crate::agent_task_gate::placement::LabGateRequest,
             supervision: Option<&crate::agent_task_gate::GateSupervision>,
         ) -> Result<crate::agent_task_gate::placement::LabGateReceipt> {
-            if request.runner_id != HELD_IN_QUEUE_RUNNER || request.preflight_only {
-                return self.inner.execute(cwd, request, supervision);
+            if request.runner_id != HELD_IN_QUEUE_RUNNER {
+                return self.previous.execute(cwd, request, supervision);
+            }
+            if request.preflight_only {
+                return local_lab_receipt(cwd, request, supervision);
             }
             let supervision = supervision.expect("Lab gates run supervised");
             let started = std::time::Instant::now();
@@ -3991,9 +4006,7 @@ mod lab_gate_binding_tests {
         use homeboy_core::foreground_wait;
         let withdrawn = Arc::new(std::sync::atomic::AtomicBool::new(false));
         placement::register_lab_gate_transport(Arc::new(HeldInQueueTransport {
-            inner: IdentityProbingTransport {
-                previous: placement::active_transport(),
-            },
+            previous: placement::active_transport(),
             withdrawn: withdrawn.clone(),
         }));
         with_git_candidate(|repo, store| {
