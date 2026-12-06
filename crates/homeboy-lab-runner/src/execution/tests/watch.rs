@@ -235,8 +235,7 @@ fn watch_follow_reproduces_the_daemon_event_log_and_reports_promotion_once() {
 }
 
 #[test]
-fn attached_hydration_heartbeats_past_owner_deadline_while_watch_is_stalled() {
-    use homeboy_core::api_jobs::ATTACHED_EXEC_DEADLINE_MS;
+fn attached_hydration_keeps_heartbeating_while_watch_is_stalled() {
     use serde_json::json;
     use std::time::Instant;
 
@@ -275,7 +274,10 @@ fn attached_hydration_heartbeats_past_owner_deadline_while_watch_is_stalled() {
                 "created_at_ms": 1, "updated_at_ms": 1, "event_count": 0, "artifacts": []
             });
             let accepted = Instant::now();
-            let deadline = Duration::from_millis(ATTACHED_EXEC_DEADLINE_MS);
+            // The owner renews about once a second; a gap of several beats
+            // means renewal waited on the stalled watch.
+            let max_gap = Duration::from_secs(3);
+            let stall = Duration::from_secs(5);
             let mut last_heartbeat = accepted;
             let mut missed_deadline = false;
             let mut held_watch = Vec::new();
@@ -285,12 +287,12 @@ fn attached_hydration_heartbeats_past_owner_deadline_while_watch_is_stalled() {
                 json!({"job": queued, "admission": {"pending_admission_reason": "pressure"}}),
             );
 
-            // Stall the watch through the entire owner expiry window while
-            // leaving the observe route available. The daemon would cancel if
-            // no owner heartbeat arrived during the stalled control read.
-            while watch_started.unwrap_or(accepted).elapsed() < deadline + Duration::from_secs(1) {
+            // Stall the watch for several heartbeat intervals while leaving
+            // the observe route available. Renewal must not wait on the
+            // stalled control read.
+            while watch_started.unwrap_or(accepted).elapsed() < stall {
                 let request = server.recv_timeout(Duration::from_millis(100)).unwrap();
-                missed_deadline |= last_heartbeat.elapsed() >= deadline;
+                missed_deadline |= last_heartbeat.elapsed() >= max_gap;
                 if let Some(request) = request {
                     if request.url().ends_with("/observe") {
                         last_heartbeat = Instant::now();
@@ -329,7 +331,7 @@ fn attached_hydration_heartbeats_past_owner_deadline_while_watch_is_stalled() {
                     respond(request, json!({"job": terminal}));
                 }
             }
-            assert!(!missed_deadline, "the queued attached owner expired");
+            assert!(!missed_deadline, "owner renewal stalled with the watch");
         });
 
         let result = exec_via_daemon(
@@ -357,6 +359,95 @@ fn attached_hydration_heartbeats_past_owner_deadline_while_watch_is_stalled() {
         );
         daemon.join().unwrap();
         assert_eq!(result.unwrap().0.job.unwrap().status, JobStatus::Succeeded);
+    });
+}
+
+#[test]
+fn attached_exec_cancelled_by_the_daemon_exits_non_zero_with_the_reason() {
+    use serde_json::json;
+
+    crate::test_support::with_isolated_home(|_| {
+        let workspace = tempfile::tempdir().unwrap();
+        let runner = ssh_runner();
+        let reason = "attached_exec_owner_abandoned: client heartbeat expired";
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", server.server_addr());
+        let runner_id = runner.id.clone();
+        let daemon = std::thread::spawn(move || {
+            fn respond(request: tiny_http::Request, body: Value) {
+                let _ = request.respond(tiny_http::Response::from_string(
+                    json!({"success": true, "data": {"body": body}}).to_string(),
+                ));
+            }
+            let submit = server
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap()
+                .unwrap();
+            assert_eq!(submit.url(), "/exec");
+            let id = uuid::Uuid::new_v4().to_string();
+            let running = json!({
+                "id": id, "operation": "runner.exec", "status": "running", "target_runner_id": runner_id,
+                "created_at_ms": 1, "updated_at_ms": 1, "started_at_ms": 1, "event_count": 0, "artifacts": []
+            });
+            respond(submit, json!({"job": running}));
+            // The daemon cancels the attached job while the controller waits.
+            let mut cancelled = running;
+            cancelled["status"] = json!("cancelled");
+            cancelled["finished_at_ms"] = json!(2);
+            cancelled["updated_at_ms"] = json!(2);
+            cancelled["stale_reason"] = json!(reason);
+            let watch = json!({"response": {
+                "schema": "homeboy/runner-api-watch-response/v1",
+                "api_version": homeboy_runner_contract::RUNNER_API_V1,
+                "job_id": id, "events": [], "next_sequence": 0,
+                "terminal": true, "terminal_outcome": "cancelled",
+            }});
+            while let Some(request) = server.recv_timeout(Duration::from_secs(3)).unwrap() {
+                if request.url().contains("/watch?") {
+                    respond(request, watch.clone());
+                } else {
+                    respond(request, json!({"job": cancelled}));
+                }
+            }
+        });
+
+        let (output, exit_code) = exec_via_daemon(
+            &runner,
+            &endpoint,
+            None,
+            workspace.path().display().to_string(),
+            None,
+            vec!["sleep".to_string(), "3600".to_string()],
+            Default::default(),
+            Default::default(),
+            false,
+            None,
+            None,
+            Vec::new(),
+            Vec::new(),
+            None,
+            None,
+            false,
+            false,
+            false,
+            false,
+            None,
+            false,
+        )
+        .expect("attached exec reports the daemon cancellation");
+        daemon.join().unwrap();
+
+        assert_ne!(exit_code, 0);
+        assert_eq!(output.exit_code, exit_code);
+        assert_eq!(
+            output.job.as_ref().map(|job| job.status),
+            Some(JobStatus::Cancelled)
+        );
+        assert!(
+            output.stderr.contains(reason),
+            "stderr must name the cancellation reason: {}",
+            output.stderr
+        );
     });
 }
 

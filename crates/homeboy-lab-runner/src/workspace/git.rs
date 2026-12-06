@@ -443,9 +443,164 @@ pub(super) fn bundled_ref_commits(
     Ok(commits)
 }
 
-/// Create one bundle, excluding `prerequisites`, and install it on the runner.
-/// Returns the transferred bundle digest.
-pub(super) fn bundle_create_command(
+/// Run `git bundle create` for `refs`, excluding `prerequisites`, and return
+/// the finished child for the caller to judge with its own action context.
+///
+/// A bundle with prerequisites is a thin pack: `pack-objects --thin` reads the
+/// prerequisite boundary trees' blobs at every path it sends, as delta bases.
+/// In a partial clone those old blobs are usually promised, not present, and
+/// with lazy fetching disabled `git bundle create` dies on the first one. The
+/// bases are hydrated first in one batched promisor fetch.
+pub(super) fn create_controller_bundle(
+    cwd: &Path,
+    bundle: &Path,
+    refs: &[String],
+    prerequisites: &[String],
+    action: &str,
+    control: &WorkspaceControl,
+) -> Result<std::process::Output> {
+    hydrate_thin_bundle_bases(cwd, refs, prerequisites, control)?;
+    control.output(
+        &mut bundle_create_command(cwd, bundle, refs, prerequisites),
+        action,
+    )
+}
+
+/// Fetch the promised blobs `pack-objects --thin` will read as delta bases:
+/// the blobs in each prerequisite boundary tree at a path the bundle sends.
+/// Any failed probe leaves hydration to `git bundle create`, whose failure the
+/// caller reports with full command evidence.
+fn hydrate_thin_bundle_bases(
+    local_path: &Path,
+    refs: &[String],
+    prerequisites: &[String],
+    control: &WorkspaceControl,
+) -> Result<()> {
+    if prerequisites.is_empty() {
+        return Ok(());
+    }
+    let Some(remote) = promisor_remote(local_path, control)? else {
+        return Ok(());
+    };
+    let range: Vec<String> = refs
+        .iter()
+        .cloned()
+        .chain(prerequisites.iter().map(|commit| format!("^{commit}")))
+        .collect();
+    let git_lines = |args: &[&str], action: &str| -> Result<Option<Vec<String>>> {
+        let output = control.output_exact(
+            &mut homeboy_core::git::git_command(local_path, args, &[])
+                .env("GIT_NO_LAZY_FETCH", "1"),
+            action,
+        )?;
+        Ok(output.status.success().then(|| {
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .map(str::to_string)
+                .collect()
+        }))
+    };
+    let range_args = range.iter().map(String::as_str).collect::<Vec<_>>();
+    let Some(boundary) = git_lines(
+        &[&["rev-list", "--boundary"][..], &range_args].concat(),
+        "list git bundle prerequisite boundary",
+    )?
+    else {
+        return Ok(());
+    };
+    let boundary: Vec<String> = boundary
+        .iter()
+        .filter_map(|line| line.strip_prefix('-'))
+        .map(str::to_string)
+        .collect();
+    if boundary.is_empty() {
+        return Ok(());
+    }
+    let Some(sent) = git_lines(
+        &[
+            &["rev-list", "--objects", "--missing=allow-promisor"][..],
+            &range_args,
+        ]
+        .concat(),
+        "list git bundle object paths",
+    )?
+    else {
+        return Ok(());
+    };
+    let sent_paths: std::collections::HashSet<&str> = sent
+        .iter()
+        .filter_map(|line| line.split_once(' ').map(|(_, path)| path))
+        .filter(|path| !path.is_empty())
+        .collect();
+    let mut candidates = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for commit in &boundary {
+        control.checkpoint()?;
+        let Some(entries) = git_lines(
+            &["ls-tree", "-r", commit.as_str()],
+            "list git bundle prerequisite tree",
+        )?
+        else {
+            return Ok(());
+        };
+        for entry in &entries {
+            let Some((meta, path)) = entry.split_once('\t') else {
+                continue;
+            };
+            let mut fields = meta.split_whitespace();
+            let (Some(_mode), Some("blob"), Some(oid)) =
+                (fields.next(), fields.next(), fields.next())
+            else {
+                continue;
+            };
+            if sent_paths.contains(path) && seen.insert(oid.to_string()) {
+                candidates.push(oid.to_string());
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    let mut input = tempfile::NamedTempFile::new()
+        .map_err(|error| Error::internal_io(error.to_string(), None))?;
+    {
+        use std::io::Write as _;
+        input
+            .write_all(format!("{}\n", candidates.join("\n")).as_bytes())
+            .map_err(|error| Error::internal_io(error.to_string(), None))?;
+    }
+    let output = control.output_with_stdin(
+        &mut homeboy_core::git::git_command(
+            local_path,
+            &["cat-file", "--batch-check=%(objectname)"],
+            &[],
+        )
+        .env("GIT_NO_LAZY_FETCH", "1"),
+        input
+            .reopen()
+            .map_err(|error| Error::internal_io(error.to_string(), None))?,
+        "probe git bundle delta bases",
+    )?;
+    if !output.status.success() {
+        return Ok(());
+    }
+    let missing: Vec<String> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.strip_suffix(" missing"))
+        .map(str::to_string)
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    // A refused batched fetch is not fatal here: `git bundle create` reports
+    // any base it still cannot read. Cancellation and deadlines still stop.
+    match fetch_promisor_objects(local_path, &remote, &missing, control) {
+        Err(error) if error.details["workspace_sync"].is_object() => Err(error),
+        _ => Ok(()),
+    }
+}
+
+fn bundle_create_command(
     cwd: &Path,
     bundle: &Path,
     refs: &[String],
@@ -479,18 +634,17 @@ fn transfer_git_bundle(
         .time::<_, homeboy_core::Error>(
         "stage.lab.source_materialization.bundle_build",
         || {
-            control.output(
-                &mut bundle_create_command(request.local_path, bundle_path, refs, prerequisites),
+            create_controller_bundle(
+                request.local_path,
+                bundle_path,
+                refs,
+                prerequisites,
                 "create git bundle",
+                control,
             )
         },
     )?;
-    if !output.status.success() {
-        return Err(Error::internal_unexpected(format!(
-            "create git bundle failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        )));
-    }
+    super::util::shell_output_failure(output, "create git bundle")?;
     let sha256 = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
         .time::<_, homeboy_core::Error>(
         "stage.lab.source_materialization.bundle_hash",

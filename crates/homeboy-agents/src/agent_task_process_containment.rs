@@ -31,6 +31,14 @@
 //! The forked controller-death guard closes every inherited descriptor except
 //! its own liveness pipe, so overlapping containments do not keep each other's
 //! guards alive.
+//!
+//! A descendant can still leave the group (`nohup … &`, `setsid`, a
+//! daemonizing tool). On Linux hosts with a delegated job cgroup subtree the
+//! workload root also joins its own [`JobCgroup`], which no descendant can
+//! leave, and teardown ends with `cgroup.kill`. Without one, teardown ends with
+//! a [`DescendantSweep`]. Either way every process that had to be killed after
+//! the group teardown, or survived it, is reported through
+//! [`AgentTaskProcessContainment::swept_processes`] (#20215).
 
 use std::ops::{Deref, DerefMut};
 use std::process::{Child, Command};
@@ -38,6 +46,9 @@ use std::process::{Child, Command};
 use homeboy_core::engine::command::{
     ExecutionCleanup, ExecutionIdentity, ExecutionOwner, ExecutionOwnerPrep,
 };
+use homeboy_core::job_cgroup::JobCgroup;
+
+use crate::agent_task_process_sweep::{DescendantSweep, SweepMatch, SweptProcess};
 
 /// Owns the process group of one spawned agent-task child.
 ///
@@ -49,18 +60,60 @@ pub(crate) struct AgentTaskProcessContainment {
     owner: Option<ExecutionOwner>,
     identity: Option<ExecutionIdentity>,
     reaped: bool,
+    cgroup: Option<JobCgroup>,
+    sweep: DescendantSweep,
+    swept: Vec<SweptProcess>,
+    swept_done: bool,
 }
 
 impl AgentTaskProcessContainment {
     /// Install process-group isolation and the controller death guard on
     /// `command`. Must be called before `command.spawn()`.
     pub(crate) fn prepare(command: &mut Command) -> std::io::Result<Self> {
+        let prep = ExecutionOwner::prepare(command)?;
+        // Registered after the owner's isolation, so only the workload root
+        // (and every descendant it forks) joins: the Linux execution
+        // supervisor stays outside and survives `cgroup.kill` to report.
+        // Without delegation this is `None` and teardown sweeps instead.
+        let cgroup = JobCgroup::create_unlimited(&format!("agent-task-{}", uuid::Uuid::new_v4()))
+            .ok()
+            .flatten();
+        if let Some(cgroup) = cgroup.as_ref() {
+            cgroup.join_before_exec(command);
+        }
         Ok(Self {
-            prep: Some(ExecutionOwner::prepare(command)?),
+            prep: Some(prep),
             owner: None,
             identity: None,
             reaped: false,
+            cgroup,
+            sweep: DescendantSweep::default(),
+            swept: Vec::new(),
+            swept_done: false,
         })
+    }
+
+    /// Treat processes whose cwd is inside `root` as part of this tree when
+    /// no job cgroup contains it. Only for attempt-owned workspaces, which
+    /// Homeboy removes once the attempt is terminal.
+    pub(crate) fn sweep_workspace(&mut self, root: &std::path::Path) {
+        self.sweep.set_workspace(root);
+    }
+
+    /// Record the tree's current ancestry so a descendant that is later
+    /// reparented is still recognized at teardown.
+    pub(crate) fn observe_descendants(&mut self) {
+        if self.cgroup.is_some() {
+            return;
+        }
+        if let Some(identity) = self.identity {
+            self.sweep.observe(&[identity.wait_pid, identity.root_pid]);
+        }
+    }
+
+    /// Processes Homeboy had to kill after the group teardown, or could not.
+    pub(crate) fn swept_processes(&self) -> &[SweptProcess] {
+        &self.swept
     }
 
     /// Start the death guard for `child`. Called after spawn so the guard
@@ -104,10 +157,12 @@ impl AgentTaskProcessContainment {
     /// This replaces `Child::kill`, which signals only the direct child and
     /// leaves its build/test descendants running.
     pub(crate) fn terminate_live(&mut self) -> Result<(), String> {
-        let Some(owner) = self.owner.as_mut() else {
+        if self.owner.is_none() {
             return Err("process containment was not attached to a child".to_string());
-        };
-        match owner.drain_and_reap() {
+        }
+        self.observe_descendants();
+        let owner = self.owner.as_mut().expect("attached owner");
+        let result = match owner.drain_and_reap() {
             Ok(outcome) => {
                 self.reaped = outcome.cleanup == ExecutionCleanup::Complete;
                 outcome.into_root_status().map(|_| ()).map_err(|error| {
@@ -121,6 +176,42 @@ impl AgentTaskProcessContainment {
                 "could not terminate the contained provider process group{}: {primary_error}",
                 self.leader_suffix()
             )),
+        };
+        let swept = self.sweep_remaining();
+        result.and(swept)
+    }
+
+    /// Kill whatever of the tree outlived the group teardown: `cgroup.kill`
+    /// when the root joined a job cgroup, the descendant sweep otherwise.
+    /// Runs once; an error names processes that are still running.
+    fn sweep_remaining(&mut self) -> Result<(), String> {
+        if self.swept_done {
+            return Ok(());
+        }
+        self.swept_done = true;
+        self.swept = match self.cgroup.take() {
+            Some(cgroup) => sweep_cgroup(&cgroup),
+            None => self.sweep.sweep(),
+        };
+        let survivors: Vec<String> = self
+            .swept
+            .iter()
+            .filter(|process| !process.terminated)
+            .map(|process| format!("{} {}", process.pid, process.command))
+            .collect();
+        if survivors.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "descendants of the contained provider{} survived {}: {}",
+                self.leader_suffix(),
+                self.swept
+                    .iter()
+                    .find(|process| !process.terminated)
+                    .map(|process| process.signal)
+                    .unwrap_or("SIGKILL"),
+                survivors.join(", ")
+            ))
         }
     }
 
@@ -134,11 +225,13 @@ impl AgentTaskProcessContainment {
         if self.reaped {
             return Ok(());
         }
-        let Some(owner) = self.owner.as_mut() else {
+        if self.owner.is_none() {
             self.reaped = true;
             return Ok(());
-        };
-        match owner.try_wait_outcome() {
+        }
+        self.observe_descendants();
+        let owner = self.owner.as_mut().expect("attached owner");
+        let result = match owner.try_wait_outcome() {
             Ok(Some(outcome)) => {
                 self.reaped = outcome.cleanup == ExecutionCleanup::Complete;
                 outcome.into_root_status().map(|_| ()).map_err(|error| {
@@ -148,12 +241,14 @@ impl AgentTaskProcessContainment {
                     )
                 })
             }
-            Ok(None) => self.terminate_live(),
+            Ok(None) => return self.terminate_live(),
             Err(error) => Err(format!(
                 "contained provider process group{} outlived its leader and did not exit: {error}",
                 self.leader_suffix()
             )),
-        }
+        };
+        let swept = self.sweep_remaining();
+        result.and(swept)
     }
 
     fn leader_suffix(&self) -> String {
@@ -161,6 +256,50 @@ impl AgentTaskProcessContainment {
             .map(|pid| format!(" (leader pid {pid})"))
             .unwrap_or_default()
     }
+}
+
+/// Snapshot the job cgroup's members, `cgroup.kill` them, and wait until the
+/// cgroup is empty. Members cannot have left the cgroup by changing session or
+/// process group, so this is the whole remaining tree.
+fn sweep_cgroup(cgroup: &JobCgroup) -> Vec<SweptProcess> {
+    let mut swept: Vec<SweptProcess> = cgroup
+        .members()
+        .into_iter()
+        .filter_map(|pid| u32::try_from(pid).ok())
+        .map(|pid| SweptProcess {
+            pid,
+            command: process_command(pid),
+            cwd: process_cwd(pid),
+            matched_by: SweepMatch::Cgroup,
+            signal: "cgroup.kill",
+            terminated: true,
+        })
+        .collect();
+    if cgroup.stop().is_err() {
+        let remaining = cgroup.members();
+        for process in &mut swept {
+            process.terminated = !remaining.contains(&(process.pid as i32));
+        }
+    }
+    swept
+}
+
+fn process_command(pid: u32) -> String {
+    std::fs::read(format!("/proc/{pid}/cmdline"))
+        .map(|bytes| {
+            String::from_utf8_lossy(&bytes)
+                .split('\0')
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .unwrap_or_default()
+}
+
+fn process_cwd(pid: u32) -> Option<String> {
+    std::fs::read_link(format!("/proc/{pid}/cwd"))
+        .ok()
+        .map(|cwd| cwd.display().to_string())
 }
 
 impl Drop for AgentTaskProcessContainment {
@@ -189,6 +328,14 @@ impl AgentTaskProcessSupervisor {
 
     pub(crate) fn identity(&self) -> Option<ExecutionIdentity> {
         self.containment.identity
+    }
+
+    pub(crate) fn observe_descendants(&mut self) {
+        self.containment.observe_descendants();
+    }
+
+    pub(crate) fn swept_processes(&self) -> &[SweptProcess] {
+        self.containment.swept_processes()
     }
 
     pub(crate) fn terminate_live(&mut self) -> Result<(), String> {
@@ -317,6 +464,60 @@ mod tests {
         containment
             .reap_after_exit()
             .expect("reaping an already drained group succeeds");
+    }
+
+    /// #20215: a process that left the provider's process group keeps running
+    /// in the attempt workspace after the provider exits. Teardown must kill it
+    /// and report it, ignoring a SIGTERM trap, while leaving processes
+    /// elsewhere alone.
+    #[test]
+    fn teardown_sweeps_and_reports_escaped_processes_in_the_attempt_workspace() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let elsewhere = tempfile::tempdir().expect("elsewhere");
+        // Started outside the contained tree, as a daemonized escapee is by
+        // the time teardown runs: no ancestry, no shared process group.
+        let mut escaped = Command::new("sh")
+            .args(["-c", "trap '' TERM; while :; do sleep 1; done"])
+            .current_dir(workspace.path())
+            .stdin(Stdio::null())
+            .spawn()
+            .expect("spawn escaped process");
+        let mut unrelated = Command::new("sleep")
+            .arg("30")
+            .current_dir(elsewhere.path())
+            .spawn()
+            .expect("spawn unrelated process");
+
+        let mut command = Command::new("sh");
+        command.args(["-c", "exit 0"]).stdin(Stdio::null());
+        let mut containment =
+            AgentTaskProcessContainment::prepare(&mut command).expect("prepare containment");
+        containment.sweep_workspace(workspace.path());
+        let child = command.spawn().expect("spawn contained child");
+        let mut supervisor = containment.supervise(child).expect("supervise child");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while supervisor.try_wait().expect("leader wait").is_none() {
+            assert!(Instant::now() < deadline, "leader did not exit on its own");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        supervisor
+            .reap_after_exit()
+            .expect("swept processes were terminated");
+        let _ = escaped.wait();
+
+        let swept = supervisor.swept_processes();
+        let entry = swept
+            .iter()
+            .find(|process| process.pid == escaped.id())
+            .unwrap_or_else(|| panic!("escaped process was not swept: {swept:?}"));
+        assert_eq!(entry.matched_by, SweepMatch::WorkspaceCwd);
+        assert_eq!(entry.signal, "SIGKILL", "the TERM trap forces a KILL");
+        assert!(entry.terminated);
+        assert!(entry.command.contains("trap"), "{entry:?}");
+        assert!(!swept.iter().any(|process| process.pid == unrelated.id()));
+        assert!(unrelated.try_wait().expect("unrelated status").is_none());
+        let _ = unrelated.kill();
+        let _ = unrelated.wait();
     }
 
     /// A Homeboy-initiated kill (timeout / liveness watchdog) must take the

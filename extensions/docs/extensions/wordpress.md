@@ -1252,8 +1252,7 @@ Reviewer rerun sequence:
 ```bash
 homeboy review build <component>
 homeboy review test <component> --ci-job wp-codebox-phpunit
-homeboy config set /bench/local_execution '"denied"'
-homeboy workload run --kind bench <component> --ci-profile wp-codebox-validation-bench --runner <runner-id>
+homeboy --placement lab workload run --kind bench <component> --ci-profile wp-codebox-validation-bench --runner <runner-id>
 ```
 
 Use `wp-codebox-validation-bench` for `homeboy workload run --kind bench --ci-profile` because the
@@ -1266,9 +1265,9 @@ Evidence expectations:
 
 - Local checks may include build/package validation and the WP Codebox PHPUnit
   smoke runner.
-- Benchmark evidence must come from a connected Homeboy Lab/runner run. Set
-  `/bench/local_execution` to `denied` first so missing runner/offload setup
-  fails closed instead of falling back to local execution.
+- Benchmark evidence must come from a connected Homeboy Lab/runner run. Pass
+  `--placement lab` so missing runner/offload setup fails closed instead of
+  falling back to local execution.
 - Reviewer-facing summaries should link the Homeboy run/artifact bundle and
   include the rerun commands above. Do not cite machine-local paths as PR
   evidence.

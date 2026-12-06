@@ -101,8 +101,10 @@ pub(crate) fn provision_cook_destination(
     if preview {
         let (homeboy::core::worktree_provider::WorktreeProvisionPlan::Admitted(destination)
         | homeboy::core::worktree_provider::WorktreeProvisionPlan::Planned(destination)) = plan;
+        let rematerialize = args.pull_request_rematerialize.as_ref();
         return Ok(serde_json::json!({
-            "action": if planned_unshallow { "planned_unshallow" } else { "planned_create" }, "kind": "native",
+            "action": if planned_unshallow { "planned_unshallow" } else if rematerialize.is_some() { "rematerialize" } else { "planned_create" }, "kind": "native",
+            "rematerialize": rematerialize,
             "handle": destination.ownership.handle, "path": destination.ownership.path,
             "branch": destination.ownership.branch,
             "intent": { "handle": intent.handle, "repo": intent.repo, "base": intent.base,
@@ -221,7 +223,7 @@ pub(super) fn cook_provision_repository(args: &AgentTaskCookArgs) -> Option<Stri
                 .filter(|repository| !repository.trim().is_empty())
                 .map(str::to_string)
         })
-        .or_else(|| args.dispatch.repo.clone())
+        .or_else(|| args.dispatch.repo.primary().map(str::to_string))
 }
 
 /// An explicit CWD is the Cook workspace authority. A co-supplied destination
@@ -367,7 +369,7 @@ pub(crate) fn resolve_cook_destination(
         resolve_cook_base(&mut args, repository)?;
         return Ok(args);
     }
-    let repo = args.dispatch.repo.as_deref().ok_or_else(|| {
+    let repo = args.dispatch.repo.primary().ok_or_else(|| {
         homeboy::core::Error::validation_missing_argument(vec![
             "--repo <repo> is required when --to-worktree is omitted".to_string(),
         ])
@@ -709,7 +711,11 @@ pub(super) fn resolve_cook_pull_request(args: &mut AgentTaskCookArgs) -> homeboy
             return Ok(());
         }
     }
-    let (base, head) = cook_pull_request_refs(url)?;
+    let CookPullRequestRefs {
+        base,
+        head,
+        head_sha,
+    } = cook_pull_request_refs(url)?;
     for (flag, explicit, canonical) in [("base", &args.base, &base), ("head", &args.head, &head)] {
         if explicit.as_deref().is_some_and(|value| value != canonical) {
             return Err(homeboy::core::Error::validation_invalid_argument(
@@ -732,10 +738,23 @@ pub(super) fn resolve_cook_pull_request(args: &mut AgentTaskCookArgs) -> homeboy
                     eprintln!(
                         "cook: --to-worktree {supplied} does not name pull request head {head}; using {handle}"
                     );
-                    Some(handle)
+                    Some(handle.clone())
                 }
-                None => Some(handle),
+                None => Some(handle.clone()),
             };
+            if args.to_worktree.as_deref() == Some(handle.as_str())
+                && homeboy::core::worktree_provider::retired_native_worktree_branch(&handle)?
+                    .is_some()
+            {
+                args.pull_request_rematerialize = Some(prepare_pull_request_rematerialization(
+                    url,
+                    path.as_deref(),
+                    &handle,
+                    &head,
+                    head_sha,
+                    args.preview,
+                )?);
+            }
         }
     }
     args.base = Some(base);
@@ -758,7 +777,89 @@ fn checkout_on_branch(worktree: &str, branch: &str) -> homeboy::core::Result<boo
     Ok(path.is_dir() && homeboy::core::git::current_branch(&path).as_deref() == Some(branch))
 }
 
-pub(super) fn cook_pull_request_refs(url: &str) -> homeboy::core::Result<(String, String)> {
+/// The pull request's head ref, read before a retired task worktree on that
+/// head is re-materialized (#20271). A head that is gone from the remote is
+/// refused; otherwise execution fetches it and fast-forwards a stale local
+/// branch so the fresh checkout starts at the PR's current head.
+fn prepare_pull_request_rematerialization(
+    url: &str,
+    checkout: Option<&Path>,
+    handle: &str,
+    head: &str,
+    head_sha: Option<String>,
+    preview: bool,
+) -> homeboy::core::Result<Value> {
+    let remote_sha = match checkout {
+        Some(path) => {
+            let path_str = path.to_string_lossy();
+            let Some(sha) = homeboy::core::git::remote_branch_commit(&path_str, head)? else {
+                return Err(pull_request_head_refusal(
+                    url,
+                    "pr_head_missing",
+                    format!("PR head branch {head} no longer exists on the remote; its retired workspace {handle} cannot be re-materialized"),
+                ));
+            };
+            if !preview {
+                let remote = homeboy::core::git::resolve_default_remote(path);
+                let tracking = format!("refs/remotes/{remote}/{head}");
+                homeboy::core::git::run_git(
+                    path,
+                    &["fetch", &remote, &format!("+refs/heads/{head}:{tracking}")],
+                    "git fetch pull request head",
+                )?;
+                let local = format!("refs/heads/{head}");
+                if homeboy::core::git::output_optional(
+                    path,
+                    &["rev-parse", "--verify", "--quiet", &local],
+                )
+                .is_some()
+                    && homeboy::core::git::is_ancestor(&path_str, &local, &tracking)?
+                {
+                    homeboy::core::git::run_git(
+                        path,
+                        &["branch", "-f", head, &tracking],
+                        "git fast-forward pull request head",
+                    )?;
+                }
+            }
+            Some(sha)
+        }
+        None => None,
+    };
+    let head_sha = remote_sha.or(head_sha);
+    eprintln!(
+        "cook: workspace {handle} for pull request {url} was retired; re-materializing {head} at {}",
+        head_sha.as_deref().unwrap_or("its remote head")
+    );
+    Ok(json!({
+        "action": "rematerialize",
+        "handle": handle,
+        "branch": head,
+        "head_sha": head_sha,
+        "pull_request": url,
+    }))
+}
+
+fn pull_request_head_refusal(url: &str, reason: &str, problem: String) -> homeboy::core::Error {
+    let mut error = homeboy::core::Error::validation_invalid_argument(
+        "task_url",
+        problem,
+        Some(url.to_string()),
+        None,
+    );
+    error.details["reason"] = json!(reason);
+    error
+}
+
+/// Canonical refs of the pull request a Cook reworks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct CookPullRequestRefs {
+    pub(super) base: String,
+    pub(super) head: String,
+    pub(super) head_sha: Option<String>,
+}
+
+pub(super) fn cook_pull_request_refs(url: &str) -> homeboy::core::Result<CookPullRequestRefs> {
     let invalid_url = || {
         homeboy::core::Error::validation_invalid_argument(
             "task_url",
@@ -828,7 +929,35 @@ pub(super) fn cook_pull_request_refs(url: &str) -> homeboy::core::Result<(String
             "After the parent branch is merged, retarget the PR to {default} on GitHub and rerun Cook."
         )));
     }
-    Ok((base, head))
+    // REST reports a deleted head repository (or fork) as `head.repo: null`.
+    if pr["head"].get("repo").is_some_and(Value::is_null) {
+        return Err(pull_request_head_refusal(
+            url,
+            "pr_head_missing",
+            format!("PR head {head} no longer exists: its repository was deleted"),
+        ));
+    }
+    let full_name = |side: &str| {
+        pr[side]["repo"]["full_name"]
+            .as_str()
+            .map(str::to_ascii_lowercase)
+    };
+    if let (Some(head_repo), Some(base_repo)) = (full_name("head"), full_name("base")) {
+        let pushable = pr["maintainer_can_modify"].as_bool() == Some(true)
+            || pr["head"]["repo"]["permissions"]["push"].as_bool() == Some(true);
+        if head_repo != base_repo && !pushable {
+            return Err(pull_request_head_refusal(
+                url,
+                "pr_head_not_pushable",
+                format!("PR head {head} is in {head_repo}, which this Cook cannot push to"),
+            ));
+        }
+    }
+    Ok(CookPullRequestRefs {
+        base,
+        head,
+        head_sha: branch(&pr["head"]["sha"]),
+    })
 }
 
 pub(super) fn validate_cook_base_before_provisioning(

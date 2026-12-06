@@ -15,6 +15,21 @@ pub fn run_terminal_cook_continuation(
 ) -> Result<super::WorkJobStep> {
     use super::{CookContinuationState, ScheduledContinuationClaim, WorkJobStep};
 
+    // One live continuation worker per Cook (#20153). The worker takes the
+    // Cook's driver lease before it claims anything, so a second worker for
+    // any attempt of this Cook exits at once instead of claiming beside the
+    // first and losing the driver race mid-pass.
+    let Some(_driver) = store.try_acquire_cook_driver(cook_id)? else {
+        let driver_pid = store.foreign_cook_driver(cook_id)?;
+        return Ok(WorkJobStep::Continue {
+            checkpoint,
+            progress: serde_json::json!({
+                "phase": "terminal_continuation", "cook_id": cook_id, "run_id": run_id,
+                "waiting_for": "cook_driver_or_claim", "driver_pid": driver_pid,
+            }),
+            wait: Duration::from_secs(1),
+        });
+    };
     let claim = match store.claim_scheduled_continuation_for(cook_id, run_id)? {
         ScheduledContinuationClaim::Claimed(claim) => *claim,
         // A retryable failure spaced its next automatic attempt. Keep this job
@@ -236,11 +251,16 @@ fn terminal_continuation_failure_step(
     }
 }
 
+/// Announce a failed terminal continuation. The alert describes the Cook, so
+/// an attempt a successor run already replaced stays silent (#20238).
 pub fn announce_failed_terminal_continuation(
     store: &super::CookRecipeStore,
     cook_id: &str,
     run_id: &str,
 ) {
+    if store.superseding_attempt(cook_id, run_id).is_some() {
+        return;
+    }
     let diagnostic = super::failed_continuation_diagnostic_in_store(store, run_id)
         .ok()
         .flatten()

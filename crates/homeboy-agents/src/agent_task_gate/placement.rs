@@ -4062,6 +4062,86 @@ mod tests {
         });
     }
 
+    /// #20078: a base branch that receives a release commit after the
+    /// candidate was fingerprinted does not change what the gate sees when the
+    /// workspace comes from the pinned candidate, and a workspace that is not
+    /// the candidate is refused with both commit SHAs named.
+    #[test]
+    fn materialized_workspace_is_judged_against_the_pinned_candidate() {
+        enum Workspace {
+            PinnedCheckout,
+            AdvancedBase,
+            UncommittedEdit,
+        }
+        let release = |root: &Path| {
+            fs::write(root.join("Cargo.toml"), "version = \"0.2.0\"\n").unwrap();
+            fs::write(root.join("Cargo.lock"), "lock 0.2.0\n").unwrap();
+            homeboy_test_support::git::run(root, &["add", "."]);
+            homeboy_test_support::git::run(root, &["commit", "-qm", "release: v0.2.0"]);
+        };
+        for (workspace, differing_paths, head_moves) in [
+            (Workspace::PinnedCheckout, None, false),
+            (
+                Workspace::AdvancedBase,
+                Some(vec!["Cargo.lock", "Cargo.toml"]),
+                true,
+            ),
+            (
+                Workspace::UncommittedEdit,
+                Some(vec!["candidate.txt"]),
+                false,
+            ),
+        ] {
+            homeboy_core::test_support::with_isolated_home(|_| {
+                let temp = tempfile::tempdir().unwrap();
+                let root = temp.path();
+                repository(root);
+                let request = request(root);
+                let AgentTaskPromotionCandidate::Git { fingerprint } = &request.candidate else {
+                    panic!("Git candidate");
+                };
+                let checkout;
+                let gate_root = match workspace {
+                    Workspace::PinnedCheckout => {
+                        release(root);
+                        checkout = request.pinned_candidate_checkout(root).unwrap();
+                        checkout.root().to_path_buf()
+                    }
+                    Workspace::AdvancedBase => {
+                        release(root);
+                        root.to_path_buf()
+                    }
+                    Workspace::UncommittedEdit => {
+                        fs::write(root.join("candidate.txt"), "edited\n").unwrap();
+                        root.to_path_buf()
+                    }
+                };
+                let result = request.verify_materialized_candidate(&gate_root);
+                let Some(paths) = differing_paths.clone() else {
+                    result.expect("the pinned candidate verifies");
+                    return;
+                };
+                let error = result.expect_err("a workspace that is not the candidate");
+                let workspace_head = homeboy_core::git::run_git(
+                    &gate_root,
+                    &["rev-parse", "HEAD"],
+                    "workspace head",
+                )
+                .unwrap()
+                .trim()
+                .to_string();
+                assert_eq!(workspace_head != fingerprint.head, head_moves);
+                for sha in [&fingerprint.head, &workspace_head] {
+                    assert!(error.message.contains(sha.as_str()), "{}", error.message);
+                }
+                assert_eq!(error.details["expected_head"], fingerprint.head.as_str());
+                assert_eq!(error.details["actual_head"], workspace_head.as_str());
+                assert_eq!(error.details["differing_paths"], serde_json::json!(paths));
+                assert_eq!(error.retryable, Some(true));
+            });
+        }
+    }
+
     #[test]
     fn pre_run_candidate_mismatch_refuses_execution_and_names_changed_paths() {
         homeboy_core::test_support::with_isolated_home(|_| {

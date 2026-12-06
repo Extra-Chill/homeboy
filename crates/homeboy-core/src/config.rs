@@ -392,6 +392,46 @@ fn lock_bounded(
     }
 }
 
+/// Who holds the exclusive bounded lock at `lock_path` right now, as its
+/// holder recorded itself. Never waits: a reader that must stay bounded uses
+/// this to say whose write it is not waiting for. `None` when the lock is free
+/// or the file does not exist.
+#[derive(Debug, Clone, Serialize)]
+pub struct BoundedLockHolder {
+    pub pid: Option<u32>,
+    pub operation: Option<String>,
+    pub acquired_at: Option<String>,
+}
+
+#[cfg(unix)]
+pub fn bounded_lock_holder(lock_path: &Path) -> Option<BoundedLockHolder> {
+    use std::os::fd::AsRawFd;
+
+    let file = File::open(lock_path).ok()?;
+    loop {
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
+            unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+            return None;
+        }
+        match std::io::Error::last_os_error().raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(libc::EWOULDBLOCK) => break,
+            _ => return None,
+        }
+    }
+    let owner = read_lock_owner(&file);
+    Some(BoundedLockHolder {
+        pid: owner.as_ref().map(|owner| owner.pid),
+        operation: owner.as_ref().map(|owner| owner.operation.clone()),
+        acquired_at: owner.and_then(|owner| owner.acquired_at),
+    })
+}
+
+#[cfg(not(unix))]
+pub fn bounded_lock_holder(_lock_path: &Path) -> Option<BoundedLockHolder> {
+    None
+}
+
 #[cfg(not(unix))]
 pub fn lock_exclusive_bounded(_file: &File, _lock_path: &Path, _context: &str) -> Result<()> {
     Ok(())

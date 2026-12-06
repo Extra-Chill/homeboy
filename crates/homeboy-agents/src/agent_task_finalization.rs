@@ -548,16 +548,6 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
         &options.review_profile,
         std::path::Path::new(&options.path),
     );
-    if durable_promotion.is_some()
-        && backend.publication_base_sha(&options.path, &options.base)?
-            != intent.target.publication_base_sha
-    {
-        return Err(Error::invalid_argument(
-            "publication_base",
-            "target moved during finalization; retry publication to verify against its new tip",
-        )
-        .with_retryable(true));
-    }
     checkpoint()?;
     let commit_sha = published_sha.as_str();
     git_identity.commit_sha = Some(published_sha.clone());
@@ -1127,12 +1117,8 @@ pub(crate) fn validate_finalization_gates(gates: &[HomeboyGateResult]) -> Result
     }
     let red: Vec<String> = gates
         .iter()
-        .filter(|gate| {
-            !matches!(
-                gate.status,
-                HomeboyGateStatus::Passed | HomeboyGateStatus::AcceptedInheritedFailure
-            )
-        })
+        // A gate that also fails on base does not verify the candidate (#19943).
+        .filter(|gate| gate.status != HomeboyGateStatus::Passed)
         .map(|gate| format!("{}={:?}", gate.name, gate.status))
         .collect();
     if !red.is_empty() {

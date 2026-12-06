@@ -208,6 +208,13 @@ out-of-scope fingerprints. To persist an improvement found by a scoped run,
 rerun without the scope or overrides. `--ignore-baseline` disables comparison
 and ratcheting; `--baseline` explicitly records the current run instead.
 
+`review lint` exits `1` only for findings. When the lint phase fails on
+infrastructure (a tool crash, a config error, or a runner that found nothing to
+analyse), it exits `2` with `failure.category: "infrastructure"`, even if the
+underlying runner exited `1`. Cook gates read that as an environment failure, so
+the candidate stays recoverable with `recover --regate` instead of being
+rejected.
+
 ### `review test`
 
 Runs the test workflow. Common flags: `--skip-lint`, `--coverage`,

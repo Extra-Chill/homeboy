@@ -27,8 +27,10 @@ use super::{
 };
 
 mod path_binary_sync;
+mod replacement_gate;
 pub use path_binary_sync::HomeboyPathBinarySync;
 use path_binary_sync::{parse_path_binary_sync, path_binary_sync_script};
+use replacement_gate::{replacement_deferral, ReplacementTarget};
 
 const REFRESH_SUBPHASES: &[&str] = &[
     "prepare",
@@ -189,6 +191,11 @@ pub struct HomeboyBinaryRefreshOutput {
     /// onto the promoted slot, so the host runs one Homeboy version (#17241).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub path_binaries: Vec<HomeboyPathBinarySync>,
+    /// Why the daemon restart was deferred rather than interrupting active
+    /// work. Nothing was promoted or restarted; `followup_commands` carries the
+    /// command that completes the refresh once the work allows (#20228).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart_deferred: Option<String>,
     /// Complete materialization/select transcript retained by the controller
     /// artifact projection. It is intentionally excluded from response payloads.
     #[serde(skip)]
@@ -412,13 +419,19 @@ pub(crate) enum ControllerReleaseInstall {
         path_binaries: Vec<HomeboyPathBinarySync>,
         readopted_jobs: usize,
     },
+    /// The daemon's active work deferred its restart; nothing was promoted.
+    Deferred {
+        reason: String,
+        restart_command: String,
+    },
     Failed(String),
 }
 
 /// Install the `controller` release's exact tag into `runner_id` through the
 /// verified release path and replace its daemon with the in-place restart
 /// mechanism. Never a source build, never "latest", never a downgrade, and
-/// never interrupting a job the restarted daemon cannot re-adopt.
+/// never interrupting a job the restarted daemon cannot re-adopt: such work
+/// defers the install instead (#20228).
 pub(crate) fn install_controller_release(
     runner_id: &str,
     controller: &homeboy_product_identity::BuildIdentity,
@@ -448,6 +461,12 @@ pub(crate) fn install_controller_release_with(
             ));
         }
     };
+    if let Some(reason) = output.restart_deferred.clone() {
+        return ControllerReleaseInstall::Deferred {
+            reason,
+            restart_command: output.followup_commands.join("; "),
+        };
+    }
     if let Err(detail) = verify_daemon_refresh(&output, exit_code) {
         return ControllerReleaseInstall::Failed(logged_convergence_failure(
             detail,
@@ -534,6 +553,7 @@ fn new_refresh_output(
         bootstrap_provenance: None,
         rollback: None,
         path_binaries: Vec::new(),
+        restart_deferred: None,
         build_transcript: None,
         artifacts: None,
         plan: plan.clone(),
@@ -652,6 +672,37 @@ fn refresh_homeboy_binary_inner_in_roots(
         Some(status) => refresh_promotion_authorities_in_roots(&plan.runner_id, status)?,
         None => fresh_refresh_promotion_authorities(),
     };
+    // Never stop a daemon whose work the restart would cost (#20228). Checked
+    // before promotion, so a deferred refresh changes nothing.
+    let replacement = match post_lease_status.as_ref() {
+        Some(status) if reconnect_session_after_promotion(status).is_some() => {
+            ReplacementTarget::Connected(
+                (status.active_job_state == super::RunnerActiveJobState::Available)
+                    .then_some(status.active_jobs.as_slice()),
+            )
+        }
+        _ if service_managed && ssh_maintenance => ReplacementTarget::UnconnectedService(
+            super::connection::service_daemon_active_jobs(&plan.runner_id),
+        ),
+        _ => ReplacementTarget::NoRestart,
+    };
+    if let Some(reason) = replacement_deferral(replacement) {
+        phase_summary.push(refresh_phase("daemon_restart_deferred", true, 1));
+        return Ok((
+            HomeboyBinaryRefreshOutput {
+                identity: parse_identity(&exec_output.stdout).ok(),
+                phase_summary,
+                followup_commands: vec![format!(
+                    "homeboy runner refresh-homeboy {} --select {}",
+                    shell_arg(&plan.runner_id),
+                    shell_arg(&selected_binary_path)
+                )],
+                restart_deferred: Some(reason),
+                ..output
+            },
+            1,
+        ));
+    }
     // Persist selection only after verifying the candidate and version policy.
     set_refresh_live_sub_phase("promote");
     let bootstrap = if ssh_maintenance {

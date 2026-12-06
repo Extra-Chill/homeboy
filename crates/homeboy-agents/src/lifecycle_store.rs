@@ -282,6 +282,15 @@ impl AgentTaskLifecycleStore {
         ObservationStore::open_initialized_in_roots(&self.roots)
     }
 
+    /// The writer holding this store's lifecycle lock now, if any. Never
+    /// waits, so a bounded reader can mark its projection stale and name the
+    /// holder instead of blocking behind it (#20091).
+    pub fn store_lock_holder(&self) -> Option<homeboy_core::config::BoundedLockHolder> {
+        homeboy_core::config::bounded_lock_holder(
+            &self.data_root().join("agent-task-runs/lifecycle.lock"),
+        )
+    }
+
     fn lock_is_held(&self) -> bool {
         let lock_path = self.data_root().join("agent-task-runs/lifecycle.lock");
         LIFECYCLE_LOCK_PATHS.with(|paths| paths.borrow().contains(&lock_path))

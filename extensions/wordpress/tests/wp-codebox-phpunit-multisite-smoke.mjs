@@ -135,6 +135,23 @@ try {
   const defaultPhp = singleSite;
   assert.equal('phpVersion' in defaultPhp, false, 'omitted runtime PHP version preserves WP Codebox defaults');
 
+  assert.equal(singleSite.hostProcess, 'shell', 'PHPUnit runs enable the WP Codebox host shell by default');
+  const sandboxedProcess = await resolvedOptions({ fixture: 'single-site', settings: { wp_codebox_host_process: 'none' } });
+  assert.equal(sandboxedProcess.hostProcess, 'none', 'wp_codebox_host_process=none keeps PHP process functions sandboxed');
+  const invalidHostProcess = spawnSync(runner, [], {
+    env: {
+      ...process.env,
+      HOMEBOY_COMPONENT_PATH: path.join(extension, 'tests', 'fixtures', 'wp-codebox-phpunit-topology', 'single-site'),
+      COMPONENT_ID: 'plugin-invalid-host-process',
+      HOMEBOY_WP_CODEBOX_BIN: cli,
+      OBSERVED: path.join(root, 'observed-invalid-host-process.jsonl'),
+      HOMEBOY_SETTINGS_JSON: JSON.stringify({ wp_codebox_host_process: 'bash' }),
+    },
+    encoding: 'utf8',
+  });
+  assert.notEqual(invalidHostProcess.status, 0, 'an unsupported wp_codebox_host_process value fails closed');
+  assert.match(invalidHostProcess.stderr, /wp_codebox_host_process must be "shell" or "none"/);
+
   const configuredPhp = await resolvedOptions({ fixture: 'single-site', settings: { wordpress_runtime_php_version: '8.4' } });
   assert.equal(configuredPhp.phpVersion, '8.4', 'configured runtime PHP version maps to the WP Codebox phpVersion contract');
 } finally {

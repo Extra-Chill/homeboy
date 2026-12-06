@@ -1049,8 +1049,10 @@ pub(crate) fn read_record_for_test(id: &str) -> TaskWorktreeRecord {
     read_record(&metadata_dir().expect("task worktree store"), id).expect("read record")
 }
 
-#[cfg(test)]
-pub(crate) fn record_removed_for_test(id: &str, worktree_path: &Path) {
+/// Register a retired (removed) task-worktree record against the current test home.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn record_removed_for_test(id: &str, worktree_path: &Path) {
     record_for_test(id, worktree_path, TaskWorktreeState::Removed, None);
 }
 

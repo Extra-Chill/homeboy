@@ -300,10 +300,12 @@ pub(crate) fn request_cook_continuation_cancel(
                 claim_identity,
                 owner_pid,
                 owner_start_identity: Some(identity),
+                owner_boot_id,
                 ..
             } => super::run_owner::signallable(super::run_owner::ProcessOwner {
                 pid: *owner_pid,
                 start_identity: Some(identity.clone()),
+                boot_id: owner_boot_id.clone(),
             })
             .map(|(pid, _)| (pid, claim_identity.clone())),
             _ => None,
@@ -379,6 +381,8 @@ pub fn preserved_cook_candidates_in_store(
         .map(
             |record| homeboy_control_plane_contract::ControlPlanePreservedCandidate {
                 recover_command: format!("homeboy agent-task recover {} --regate", record.run_id),
+                retire_command: (record.state() == RunExecutionState::CandidateRecoverable)
+                    .then(|| format!("homeboy agent-task cancel {}", record.run_id)),
                 state: serde_json::to_value(record.state())
                     .ok()
                     .and_then(|value| value.as_str().map(str::to_owned))
@@ -1827,6 +1831,9 @@ mod tests {
                         recover_command:
                             "homeboy agent-task recover preserve-candidate-attempt-1 --regate"
                                 .into(),
+                        retire_command: Some(
+                            "homeboy agent-task cancel preserve-candidate-attempt-1".into()
+                        ),
                     }
                 ]
             );

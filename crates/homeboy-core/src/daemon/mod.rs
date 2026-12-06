@@ -50,6 +50,7 @@ pub mod orchestration;
 mod patch_capture;
 pub mod recovery_actions;
 mod remote_runner;
+mod replacement_stop;
 #[cfg(test)]
 mod restart_safe_jobs_tests;
 mod router;
@@ -86,6 +87,7 @@ use daemon_lease::{
 /// build-specific durable store, so runner drivers launch Homeboy children
 /// from this path rather than from configuration or `PATH`.
 pub use lifetime::launchable_executable;
+pub use lifetime::record_running_executable;
 pub use lifetime::ExecutableIdentity;
 /// Idle window, in seconds, for automatically launched daemons; `0` selects a
 /// resident launch. See `lifetime::launch_idle_timeout`.
@@ -1620,6 +1622,7 @@ pub fn serve_with_analysis_runner_and_shutdown<R>(
 where
     R: AnalysisJobRunner,
 {
+    lifetime::record_running_executable();
     let owner_lock = acquire_daemon_owner_lock()?;
     let listener = TcpListener::bind(addr)
         .map_err(|e| Error::internal_io(e.to_string(), Some(format!("bind daemon to {}", addr))))?;
@@ -4335,6 +4338,34 @@ pub(crate) fn recover_controller_jobs(job_store: &JobStore) {
     }
 }
 
+/// Whether daemon startup recovery resumes this controller job: its driver is
+/// registered, its execution ownership is provable (not unavailable), and it
+/// has a checkpoint or its driver derives one from the admitted request.
+///
+/// This is the one answer to "does a daemon restarted in place on the same
+/// state directory continue this job?", shared by startup recovery and the
+/// active-job view that gates daemon replacement (#20244). A workflow
+/// instance and its step jobs both resume from checkpoints, so neither holds
+/// back a runner binary convergence.
+pub(crate) fn controller_job_resumes_after_restart(
+    state: &crate::api_jobs::ControllerJobState,
+) -> bool {
+    let Ok(driver) = controller_job_driver::driver(&state.job_type, state.version) else {
+        // A missing driver cannot prove that its work stopped.
+        return false;
+    };
+    if matches!(
+        driver.execution_owner(&state.request, state.checkpoint.as_ref()),
+        Err(_)
+            | Ok(Some(
+                controller_job_driver::ControllerJobExecutionOwner::Unavailable
+            ))
+    ) {
+        return false;
+    }
+    state.checkpoint.is_some() || matches!(driver.recovery_checkpoint(&state.request), Ok(Some(_)))
+}
+
 fn recover_controller_job(
     job_store: &JobStore,
     job_id: Uuid,
@@ -4363,23 +4394,15 @@ fn recover_controller_job(
     {
         return;
     }
-    let Ok(driver) = controller_job_driver::driver(&state.job_type, state.version) else {
-        // A missing driver cannot prove that its work stopped.
-        return;
-    };
-    if matches!(
-        driver.execution_owner(&state.request, state.checkpoint.as_ref()),
-        Err(_)
-            | Ok(Some(
-                controller_job_driver::ControllerJobExecutionOwner::Unavailable
-            ))
-    ) {
+    if !controller_job_resumes_after_restart(&state) {
+        // Preserve the pre-checkpoint handoff when its domain cannot
+        // establish a safe resume. Status reports the owner ambiguity.
         return;
     }
     if state.checkpoint.is_none() {
-        let Ok(Some(checkpoint)) = driver.recovery_checkpoint(&state.request) else {
-            // Preserve the pre-checkpoint handoff when its domain cannot
-            // establish a safe resume. Status reports the owner ambiguity.
+        let Ok(Some(checkpoint)) = controller_job_driver::driver(&state.job_type, state.version)
+            .and_then(|driver| driver.recovery_checkpoint(&state.request))
+        else {
             return;
         };
         if job_store
@@ -8039,6 +8062,17 @@ fn daemon_admission_fence_timeout_error(wait: Duration) -> Error {
 }
 
 fn daemon_admission_fence_timeout_error_at(path: &Path, wait: Duration) -> Error {
+    let status = read_status().ok();
+    // Fence contention behind a daemon that is gone is not an argument error:
+    // the caller cannot reach a daemon at all. Name the recorded stop and the
+    // repair instead of the lock (#20081).
+    if let Some(termination) = status
+        .as_ref()
+        .filter(|status| !status.running)
+        .and_then(|status| status.termination_evidence.as_ref())
+    {
+        return daemon_unavailable_error(termination, path, wait);
+    }
     let mut error = Error::validation_invalid_argument(
         "daemon_admission_fence",
         "timed out waiting for daemon admission; no daemon recovery or lease cleanup was performed",
@@ -8059,7 +8093,7 @@ fn daemon_admission_fence_timeout_error_at(path: &Path, wait: Duration) -> Error
     });
     // A held admission fence is not itself proof of deferred replacement.
     // Require a resident daemon with protected work before classifying it so.
-    if let Ok(status) = read_status() {
+    if let Some(status) = status {
         if status.running && !status.fresh && status.freshness.active_jobs > 0 {
             error.details["restart_required"] = serde_json::json!(true);
             error.details["protected_job_count"] = serde_json::json!(status.freshness.active_jobs);
@@ -8068,6 +8102,46 @@ fn daemon_admission_fence_timeout_error_at(path: &Path, wait: Duration) -> Error
     }
     error
 }
+
+fn daemon_unavailable_error(
+    termination: &DaemonTerminationEvidence,
+    path: &Path,
+    wait: Duration,
+) -> Error {
+    let classification = match termination.classification {
+        DaemonTerminationClassification::CleanStop if termination.stop_requested => {
+            "clean stop (stop requested)"
+        }
+        DaemonTerminationClassification::CleanStop => "clean stop",
+        DaemonTerminationClassification::UnexpectedExit => "unexpected exit",
+    };
+    let pid = termination
+        .pid
+        .map(|pid| format!(", pid {pid}"))
+        .unwrap_or_default();
+    let message = format!(
+        "the local daemon is not running: it stopped at {} ({classification}{pid}, {} active jobs; {}); start it with `{DAEMON_REPAIR_COMMAND}`",
+        termination.observed_at, termination.active_jobs, termination.os_evidence
+    );
+    Error::new(
+        crate::error::ErrorCode::DaemonUnavailable,
+        message,
+        serde_json::json!({
+            "classification": "daemon_unavailable",
+            "termination": termination,
+            "recovery_command": DAEMON_REPAIR_COMMAND,
+            "lock_path": path,
+            "wait_ms": wait.as_millis(),
+            "lifecycle_mutation": "not_started",
+        }),
+    )
+    .with_retryable(true)
+    .with_hint(format!(
+        "Run `{DAEMON_REPAIR_COMMAND}` to start the daemon, then retry."
+    ))
+}
+
+const DAEMON_REPAIR_COMMAND: &str = "homeboy daemon ensure-running";
 
 /// One ownership rule for automatic replacement and manual drain. Only a
 /// controller continuation linked to an active run of this lease may enter.

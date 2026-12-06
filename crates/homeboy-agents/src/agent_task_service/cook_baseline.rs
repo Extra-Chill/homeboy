@@ -717,19 +717,24 @@ pub(crate) fn admit_base_gates(
     store: &ObservationStore,
     base_sha: &str,
 ) -> Result<Value> {
-    admit_base_gates_observed(options, store, base_sha, &|_| {})
+    admit_base_gates_observed(options, store, base_sha, std::sync::Arc::new(|_| {}))
 }
 
 /// [`admit_base_gates`] reporting what admission is doing to `progress`:
 /// which gate runs on which runner, or which Cook holds the base-gate lock
-/// this admission is waiting on (#19554). Progress is observation only; it
-/// never changes which gates run or how the locks are taken.
+/// this admission is waiting on (#19554). A running gate's live status adds
+/// its `lab-gate-…` run and whether Lab admission still queues it (#20225).
+/// Progress is observation only; it never changes which gates run or how the
+/// locks are taken.
 pub(crate) fn admit_base_gates_observed(
     options: &super::cook::CookRequest,
     store: &ObservationStore,
     base_sha: &str,
-    progress: &dyn Fn(Value),
+    progress: std::sync::Arc<dyn Fn(Value) + Send + Sync>,
 ) -> Result<Value> {
+    let live_gate = std::sync::Arc::new(std::sync::Mutex::new(None::<(Value, Value)>));
+    let progress_handle = progress;
+    let progress = progress_handle.as_ref();
     let Some(root) = options.workspace.source_worktree_path.as_ref() else {
         return Ok(serde_json::json!([]));
     };
@@ -770,181 +775,219 @@ pub(crate) fn admit_base_gates_observed(
     if let Some(record) = store.coordination_record(BASELINE_RECORDS, &key)? {
         return Ok(record.payload);
     }
-    let results = crate::agent_task_promotion::with_gate_supervision(
-        gates.declared_supervision(),
-        || {
-            with_detached_base_checkout(root, base_sha, |base| {
-                // Repro gates already ran on this base before dispatch, and a
-                // base failure never excuses them, so admission skips them.
-                // Bench gates compare base and candidate themselves (#18869).
-                let verify: Vec<_> = gates
-                    .verify
-                    .iter()
-                    .filter(|command| {
-                        crate::agent_task_gate::base_explainable(command, &gates.repro)
+    let mut supervision = gates.declared_supervision();
+    supervision.on_heartbeat = std::sync::Arc::new({
+        let live_gate = live_gate.clone();
+        let progress = progress_handle.clone();
+        move |status| {
+            let mut slot = live_gate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((gate, reported)) = slot.as_mut() {
+                let observed = serde_json::json!({
+                    "state": if status.admission_wait.is_some() { "queued" } else { "running" },
+                    "lab_run_id": status.lab_run_id,
+                    "runner_job_id": status.runner_job_id,
+                    "waiting_for": status.admission_wait.as_ref().map(|wait| &wait.waiting_for),
+                });
+                if observed != *reported {
+                    let mut update = gate.clone();
+                    for (key, value) in observed.as_object().into_iter().flatten() {
+                        update[key] = value.clone();
+                    }
+                    *reported = observed;
+                    progress(update);
+                }
+            }
+            Ok(())
+        }
+    });
+    let results = crate::agent_task_promotion::with_gate_supervision(supervision, || {
+        with_detached_base_checkout(root, base_sha, |base| {
+            // Repro gates already ran on this base before dispatch, and a
+            // base failure never excuses them, so admission skips them.
+            // Bench gates compare base and candidate themselves (#18869).
+            let verify: Vec<_> = gates
+                .verify
+                .iter()
+                .filter(|command| crate::agent_task_gate::base_explainable(command, &gates.repro))
+                .collect();
+            // Linked worktrees still sit at their base before dispatch, so
+            // their candidate paths are the base paths too (#20274).
+            let commands: Vec<_> = verify
+                .iter()
+                .copied()
+                .chain(&gates.private_verify)
+                .map(|command| match gates.linked_components.as_ref() {
+                    Some(linked) => linked.bind_placeholders(command, base),
+                    None => command.clone(),
+                })
+                .collect();
+            hydrate_base_gate_workspace(
+                base,
+                &environment,
+                component.as_deref(),
+                &commands,
+                gates.gate_timeout(),
+            )?;
+            let mut results = Vec::new();
+            for index in 0..(commands.len() + usize::from(gates.test_execution_plan.is_some())) {
+                let input = serde_json::json!([
+                    identity,
+                    base_sha,
+                    commands.get(index),
+                    if commands.get(index).is_none() {
+                        gates.test_execution_plan.as_ref()
+                    } else {
+                        None
+                    },
+                    environment,
+                    gates.gate_package_artifacts,
+                    gates.gate_diagnostic_sidecars,
+                    gates.gate_timeout_seconds,
+                    gates.gate_no_progress_timeout_seconds,
+                    gates.gate_heartbeat_interval_seconds,
+                    index < verify.len(),
+                    gates.private_gate_reveal,
+                ]);
+                let observation_key = format!(
+                    "gate-admission-{:x}",
+                    Sha256::digest(input.to_string().as_bytes())
+                );
+                let gate_lock = std::fs::OpenOptions::new()
+                    .create(true)
+                    .truncate(false)
+                    .read(true)
+                    .write(true)
+                    .open(lock_root.join(&observation_key))
+                    .map_err(|error| Error::internal_unexpected(error.to_string()))?;
+                let command = commands.get(index).cloned();
+                let runner_id = environment.lab_runner.clone().or_else(|| {
+                    command.as_deref().and_then(|command| {
+                        crate::agent_task_gate::placement::declared_runner(command)
+                            .ok()
+                            .flatten()
+                            .filter(|runner| !runner.is_empty())
                     })
-                    .collect();
-                let commands: Vec<_> = verify
-                    .iter()
-                    .copied()
-                    .chain(&gates.private_verify)
-                    .cloned()
-                    .collect();
-                hydrate_base_gate_workspace(
-                    base,
-                    &environment,
-                    component.as_deref(),
-                    &commands,
-                    gates.gate_timeout(),
+                });
+                let gate = serde_json::json!({
+                    "scope": "gate",
+                    "gate_index": index + 1,
+                    "gate_count": commands.len()
+                        + usize::from(gates.test_execution_plan.is_some()),
+                    "command": command
+                        .clone()
+                        .unwrap_or_else(|| "declared test execution plan".to_string()),
+                    "runner_id": runner_id,
+                });
+                lock_base_gate_observed(
+                    &gate_lock,
+                    &lock_root.join(&observation_key),
+                    &holder,
+                    gate.clone(),
+                    progress,
                 )?;
-                let mut results = Vec::new();
-                for index in 0..(commands.len() + usize::from(gates.test_execution_plan.is_some()))
+                if let Some(record) =
+                    store.coordination_record(BASELINE_RECORDS, &observation_key)?
                 {
-                    let input = serde_json::json!([
-                        identity,
-                        base_sha,
-                        commands.get(index),
-                        if commands.get(index).is_none() {
-                            gates.test_execution_plan.as_ref()
-                        } else {
-                            None
-                        },
-                        environment,
-                        gates.gate_package_artifacts,
-                        gates.gate_diagnostic_sidecars,
-                        gates.gate_timeout_seconds,
-                        gates.gate_no_progress_timeout_seconds,
-                        gates.gate_heartbeat_interval_seconds,
-                        index < verify.len(),
-                        gates.private_gate_reveal,
-                    ]);
-                    let observation_key = format!(
-                        "gate-admission-{:x}",
-                        Sha256::digest(input.to_string().as_bytes())
-                    );
-                    let gate_lock = std::fs::OpenOptions::new()
-                        .create(true)
-                        .truncate(false)
-                        .read(true)
-                        .write(true)
-                        .open(lock_root.join(&observation_key))
-                        .map_err(|error| Error::internal_unexpected(error.to_string()))?;
-                    let command = commands.get(index).cloned();
-                    let runner_id = environment.lab_runner.clone().or_else(|| {
-                        command.as_deref().and_then(|command| {
-                            crate::agent_task_gate::placement::declared_runner(command)
-                                .ok()
-                                .flatten()
-                                .filter(|runner| !runner.is_empty())
-                        })
-                    });
-                    let gate = serde_json::json!({
-                        "scope": "gate",
-                        "gate_index": index + 1,
-                        "gate_count": commands.len()
-                            + usize::from(gates.test_execution_plan.is_some()),
-                        "command": command
-                            .clone()
-                            .unwrap_or_else(|| "declared test execution plan".to_string()),
-                        "runner_id": runner_id,
-                    });
-                    lock_base_gate_observed(
-                        &gate_lock,
-                        &lock_root.join(&observation_key),
-                        &holder,
-                        gate.clone(),
-                        progress,
+                    let mut reused = gate;
+                    reused["state"] = serde_json::json!("reused");
+                    progress(reused);
+                    results.push(record.payload);
+                    continue;
+                }
+                let mut running = gate;
+                running["state"] = serde_json::json!("running");
+                running["since"] = serde_json::json!(base_gate_now());
+                progress(running.clone());
+                *live_gate
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((
+                    running,
+                    serde_json::json!({
+                        "state": "running", "lab_run_id": null,
+                        "runner_job_id": null, "waiting_for": null,
+                    }),
+                ));
+                let run_dir = homeboy_core::engine::run_dir::RunDir::create()?;
+                let result = (|| {
+                    let runtime = homeboy_core::engine::invocation::InvocationGuard::acquire(
+                        &run_dir,
+                        &homeboy_core::engine::invocation::InvocationRequirements::default(),
                     )?;
-                    if let Some(record) =
-                        store.coordination_record(BASELINE_RECORDS, &observation_key)?
-                    {
-                        let mut reused = gate;
-                        reused["state"] = serde_json::json!("reused");
-                        progress(reused);
-                        results.push(record.payload);
-                        continue;
+                    let visibility = if index < verify.len() || commands.get(index).is_none() {
+                        crate::agent_task_gate::AgentTaskGateVisibility::Visible
+                    } else {
+                        crate::agent_task_gate::AgentTaskGateVisibility::Private
+                    };
+                    if let Some(command) = commands.get(index) {
+                        run_gate_command_with_timeout(
+                            base,
+                            index + 1,
+                            command,
+                            visibility,
+                            gates.private_gate_reveal,
+                            &runtime.context().tmp_dir,
+                            gates.gate_timeout(),
+                            &environment,
+                            &gates.gate_package_artifacts,
+                        )
+                    } else {
+                        run_declared_test_with_timeout(
+                            base,
+                            index + 1,
+                            gates.test_execution_plan.as_ref().unwrap(),
+                            visibility,
+                            gates.private_gate_reveal,
+                            &runtime.context().tmp_dir,
+                            &environment,
+                            &gates.gate_package_artifacts,
+                        )
                     }
-                    let mut running = gate;
-                    running["state"] = serde_json::json!("running");
-                    running["since"] = serde_json::json!(base_gate_now());
-                    progress(running);
-                    let run_dir = homeboy_core::engine::run_dir::RunDir::create()?;
-                    let result = (|| {
-                        let runtime = homeboy_core::engine::invocation::InvocationGuard::acquire(
-                            &run_dir,
-                            &homeboy_core::engine::invocation::InvocationRequirements::default(),
-                        )?;
-                        let visibility = if index < verify.len() || commands.get(index).is_none() {
-                            crate::agent_task_gate::AgentTaskGateVisibility::Visible
-                        } else {
-                            crate::agent_task_gate::AgentTaskGateVisibility::Private
-                        };
-                        if let Some(command) = commands.get(index) {
-                            run_gate_command_with_timeout(
-                                base,
-                                index + 1,
-                                command,
-                                visibility,
-                                gates.private_gate_reveal,
-                                &runtime.context().tmp_dir,
-                                gates.gate_timeout(),
-                                &environment,
-                                &gates.gate_package_artifacts,
-                            )
-                        } else {
-                            run_declared_test_with_timeout(
-                                base,
-                                index + 1,
-                                gates.test_execution_plan.as_ref().unwrap(),
-                                visibility,
-                                gates.private_gate_reveal,
-                                &runtime.context().tmp_dir,
-                                &environment,
-                                &gates.gate_package_artifacts,
-                            )
-                        }
-                    })();
-                    run_dir.finish(result.is_ok());
-                    let gate = result?;
-                    if gates.baseline_policy == crate::agent_task_gate::BaselinePolicy::Strict {
-                        if let Some(error) = gate.lab_dependency_hydration_error() {
-                            return Err(error);
-                        }
+                })();
+                run_dir.finish(result.is_ok());
+                *live_gate
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                let gate = result?;
+                if gates.baseline_policy == crate::agent_task_gate::BaselinePolicy::Strict {
+                    if let Some(error) = gate.lab_dependency_hydration_error() {
+                        return Err(error);
                     }
-                    let mut facts = BaselineFacts::from_gate(&gate);
-                    facts.run_id = Some(format!("baseline-{}", uuid::Uuid::new_v4()));
-                    let payload = serde_json::to_value(&facts)
-                        .map_err(|error| Error::internal_unexpected(error.to_string()))?;
-                    if facts.comparable() {
-                        let gate_key = baseline_record_key(&gate, base_sha)?;
-                        store.put_coordination_record(
-                            BASELINE_RECORDS,
-                            &gate_key,
-                            ExpectedRevision::Absent,
-                            RecordWrite {
-                                state: "comparable",
-                                payload: &payload,
-                                expires_at_ms: None,
-                            },
-                        )?;
-                    }
-                    let observation = serde_json::json!({"command": gate.command, "status": if gate.status == AgentTaskGateStatus::Failed { "baseline_red" } else if gate.status == AgentTaskGateStatus::Succeeded { "passed" } else { "inconclusive" }, "facts": payload});
+                }
+                let mut facts = BaselineFacts::from_gate(&gate);
+                facts.run_id = Some(format!("baseline-{}", uuid::Uuid::new_v4()));
+                let payload = serde_json::to_value(&facts)
+                    .map_err(|error| Error::internal_unexpected(error.to_string()))?;
+                if facts.comparable() {
+                    let gate_key = baseline_record_key(&gate, base_sha)?;
                     store.put_coordination_record(
                         BASELINE_RECORDS,
-                        &observation_key,
+                        &gate_key,
                         ExpectedRevision::Absent,
                         RecordWrite {
-                            state: "observed",
-                            payload: &observation,
+                            state: "comparable",
+                            payload: &payload,
                             expires_at_ms: None,
                         },
                     )?;
-                    results.push(observation);
                 }
-                Ok(Value::Array(results))
-            })
-        },
-    )?;
+                let observation = serde_json::json!({"command": gate.command, "status": if gate.status == AgentTaskGateStatus::Failed { "baseline_red" } else if gate.status == AgentTaskGateStatus::Succeeded { "passed" } else { "inconclusive" }, "facts": payload});
+                store.put_coordination_record(
+                    BASELINE_RECORDS,
+                    &observation_key,
+                    ExpectedRevision::Absent,
+                    RecordWrite {
+                        state: "observed",
+                        payload: &observation,
+                        expires_at_ms: None,
+                    },
+                )?;
+                results.push(observation);
+            }
+            Ok(Value::Array(results))
+        })
+    })?;
     store.put_coordination_record(
         BASELINE_RECORDS,
         &key,
@@ -2502,15 +2545,13 @@ mod tests {
                         == AgentTaskGateStatus::AcceptedInheritedFailure,
                     accepted
                 );
+                // A gate the base also fails does not verify the candidate
+                // (#19943): the promotion stays gate-failed either way.
                 assert_eq!(
                     promotion.status,
-                    if accepted {
-                        crate::agent_task_promotion::AgentTaskPromotionStatus::Applied
-                    } else {
-                        crate::agent_task_promotion::AgentTaskPromotionStatus::Gate(
-                            GateVerdict::GateFailed,
-                        )
-                    }
+                    crate::agent_task_promotion::AgentTaskPromotionStatus::Gate(
+                        GateVerdict::GateFailed,
+                    )
                 );
             }
         });

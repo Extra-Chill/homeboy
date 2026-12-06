@@ -205,6 +205,9 @@ pub enum AgentTaskCommand {
     /// `fanout cook-batch` compiles to a `homeboy/workflow/v1` fan-out: each
     /// child is an ordinary `agent-task cook` that finalizes its own pull
     /// request when its deterministic gates pass.
+    #[command(
+        after_help = "Land published children with `homeboy agent-task ship --batch <instance>`. Add --ordered to land in batch order."
+    )]
     Fanout(AgentTaskFanoutArgs),
     /// Plan a cook-batch: resolve its base once, name each child, and prepare
     /// the shared Lab workspace bundle. The `prepare` step of `fanout cook-batch`.

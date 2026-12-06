@@ -8,7 +8,8 @@
 //! The runner-side `homeboy upgrade` owns neither those slots nor the units,
 //! so the owner of a unit's binary is the controller-side runner convergence:
 //! the host unit is repointed and restarted through the
-//! established `refresh-homeboy` handoff, which re-adopts running jobs. The unit is observed after convergence, and a
+//! established `refresh-homeboy` handoff, which re-adopts running jobs and
+//! defers while any active job would be lost (#20228). The unit is observed after convergence, and a
 //! runner whose host unit still runs another version is never reported
 //! converged.
 
@@ -27,6 +28,8 @@ pub(crate) enum ServiceRefreshOutcome {
         admission_note: Option<String>,
         readopted_jobs: usize,
     },
+    /// The daemon's active work deferred the restart (#20228).
+    Deferred(String),
     Failed(String),
 }
 
@@ -107,7 +110,7 @@ fn attach_recovery(runner_id: &str, homeboy_path: &str, entry: &mut RunnerServic
         entry.recovery_commands.clear();
         return;
     }
-    // The in-place restart re-adopts running jobs.
+    // The in-place restart re-adopts running jobs, or defers while it cannot.
     entry.recovery_commands = vec![format!(
         "homeboy runner refresh-homeboy {} --select {}",
         homeboy_core::error::posix_quote_arg(runner_id),
@@ -256,6 +259,11 @@ pub(crate) fn converge_runner_service_binaries(
                     }
                 }
             }
+            ServiceRefreshOutcome::Deferred(reason) => {
+                let stale = unit.reason.take().unwrap_or_default();
+                unit.status = "pending".to_string();
+                unit.reason = Some(format!("{stale}; restart deferred: {reason}"));
+            }
             ServiceRefreshOutcome::Failed(reason) => {
                 let stale = unit.reason.take().unwrap_or_default();
                 unit.reason = Some(format!("{stale}; refresh failed: {reason}"));
@@ -305,7 +313,8 @@ pub(crate) fn converge_runner_service_binaries(
 }
 
 /// Production refresh: the `refresh-homeboy --select <path>`
-/// handoff. Running jobs are re-adopted by the restarted daemon.
+/// handoff. It restarts the daemon only when no active job would be lost,
+/// and otherwise defers (#20228).
 pub(crate) fn refresh_runner_service(runner: &Runner, homeboy_path: &str) -> ServiceRefreshOutcome {
     let options = crate::HomeboyBinaryRefreshOptions {
         runner_id: runner.id.clone(),
@@ -317,6 +326,9 @@ pub(crate) fn refresh_runner_service(runner: &Runner, homeboy_path: &str) -> Ser
         dry_run: false,
     };
     match crate::refresh_homeboy_binary(options) {
+        Ok((output, _)) if output.restart_deferred.is_some() => {
+            ServiceRefreshOutcome::Deferred(output.restart_deferred.unwrap_or_default())
+        }
         Ok((output, exit_code)) => {
             match crate::homeboy_refresh::verify_daemon_refresh(&output, exit_code) {
                 Ok(()) => ServiceRefreshOutcome::Refreshed {
@@ -587,8 +599,40 @@ mod tests {
         );
     }
 
-    /// A busy daemon is never restarted: the handoff defers and the unit is
-    /// reported `pending`, naming the unit and the reason.
+    /// #20228: a busy daemon is never restarted. The handoff defers and the
+    /// unit is reported `pending` with the reason and the restart command.
+    #[test]
+    fn deferred_restart_reports_the_unit_pending_with_its_restart_command() {
+        let entry = converge_runner_service_binaries(
+            &runner(true),
+            converged_entry("homeboy-lab", "0.417.15"),
+            &mut |_| Ok(vec![unit(HOST_UNIT, "0.417.14")]),
+            &mut |_, _| {
+                ServiceRefreshOutcome::Deferred(
+                    "the runner service daemon holds 7 active job(s)".to_string(),
+                )
+            },
+        );
+
+        assert!(!entry.success);
+        let unit = &entry.service_binaries[0];
+        assert_eq!(unit.status, "pending");
+        assert!(
+            unit.reason.as_deref().unwrap().contains("7 active job(s)"),
+            "{unit:?}"
+        );
+        assert_eq!(
+            unit.recovery_commands,
+            vec![
+                "homeboy runner refresh-homeboy homeboy-lab --select /home/u/Developer/_homeboy_binaries/homeboy-new/homeboy"
+                    .to_string()
+            ]
+        );
+        assert_eq!(entry.recovery_commands, unit.recovery_commands);
+    }
+
+    /// A refresh that reports success without converging the unit leaves it
+    /// blocking.
     #[test]
     fn refresh_that_does_not_converge_the_unit_stays_blocking() {
         let entry = converge_runner_service_binaries(

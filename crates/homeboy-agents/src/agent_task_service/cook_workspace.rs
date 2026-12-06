@@ -493,6 +493,17 @@ pub(super) fn apply_persisted_task_base(
     Ok(())
 }
 
+/// The base SHA this Cook pinned at admission. Base gates and the repro base
+/// check materialize from it, so a base branch that advances mid-Cook never
+/// changes what they run against (#20078).
+pub(super) fn pinned_cook_base_sha(options: &CookRequest) -> Option<String> {
+    options.workspace.task_base_sha.clone().or_else(|| {
+        options.identity.initial_plan.metadata["cook_workspace_base"]["sha"]
+            .as_str()
+            .map(str::to_string)
+    })
+}
+
 pub(super) fn pin_cook_workspace_base_at(
     options: &mut CookRequest,
     workspace: &Path,

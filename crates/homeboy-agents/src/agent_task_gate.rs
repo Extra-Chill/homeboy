@@ -182,6 +182,11 @@ pub struct VerifyGateOptions {
     /// Opt-in reviewer run on a green candidate before publication (#19588).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub self_review: Option<crate::agent_task_self_review::AgentTaskSelfReviewPolicy>,
+    /// Linked components of a multi-component Cook (#20274). Gates reach each
+    /// candidate through `{workspace:<component>}`; finalization publishes
+    /// their linked pull requests in this declared order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_components: Option<crate::agent_task_linked_components::AgentTaskLinkedComponents>,
 }
 
 /// Admission policy for known failures on the immutable Cook base.
@@ -686,6 +691,15 @@ impl VerifyGateOptions {
         preflight::preflight_verify_gate_options(root.as_deref().unwrap_or(workspace), self)
     }
 
+    /// Check that every executable the declared gates invoke resolves on the
+    /// gate PATH, without running anything. Part of [`Self::preflight`]; Cook
+    /// preview runs it separately because it defers executing gate probes.
+    pub fn preflight_executables(&self, workspace: &Path) -> Result<()> {
+        let root = homeboy_core::git::repo_root(workspace);
+        preflight::preflight_gate_executables(root.as_deref().unwrap_or(workspace), self)
+            .map(|_| ())
+    }
+
     /// Check that the declared self-review reviewer runs at the gates'
     /// placement (#19613). Part of [`Self::preflight`]; Cook preview runs it
     /// separately from its read-only gate environment compatibility check.
@@ -892,6 +906,7 @@ impl Default for VerifyGateOptions {
             gate_diagnostic_sidecars: Vec::new(),
             hydrate_dependencies: default_hydrate_dependencies(),
             self_review: None,
+            linked_components: None,
         }
     }
 }
@@ -1498,6 +1513,9 @@ pub struct AgentTaskGateLiveStatus {
     pub elapsed_ms: u128,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runner_job_id: Option<String>,
+    /// The `lab-gate-…` run that owns a Lab gate job, as `runs show` names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lab_run_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_progress_ms_ago: Option<u128>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

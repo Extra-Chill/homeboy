@@ -190,7 +190,7 @@ fn batch_status(args: &StatusArgs) -> CmdResult<Value> {
 
 fn status_by_id(args: StatusArgs) -> CmdResult<Value> {
     if super::cook_batch::is_workflow_instance(&args.run_id) {
-        return super::cook_batch::batch_rollup_from_daemon(&args.run_id, "status");
+        return super::cook_batch::batch_rollup_from_store(&args.run_id, "status");
     }
     if args.watch {
         return watch_status(args);
@@ -199,7 +199,26 @@ fn status_by_id(args: StatusArgs) -> CmdResult<Value> {
 }
 
 fn status_once(args: StatusArgs) -> CmdResult<Value> {
+    // Status never waits on the lifecycle lock. A writer holding it may be
+    // about to change what this read returns, so the projection is the last
+    // committed one and names whose write it did not wait for (#20091).
+    let lock_holder = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()
+        .ok()
+        .and_then(|store| store.store_lock_holder());
     let (mut value, code) = status_without_feedback(args.clone())?;
+    if let Some(holder) = lock_holder {
+        value["staleness"] = json!({
+            "stale": true,
+            "reason": "lifecycle_store_locked",
+            "lock_holder_pid": holder.pid,
+            "lock_holder_operation": holder.operation,
+            "lock_held_since": holder.acquired_at,
+            "message": match holder.pid {
+                Some(pid) => format!("the lifecycle store is locked by pid {pid}; this is the last committed projection"),
+                None => "the lifecycle store is locked by an unrecorded holder; this is the last committed projection".to_string(),
+            },
+        });
+    }
     // CI receipts and recipe-only Cooks have no record to project (#18817).
     super::cook_summary::ensure(&mut value);
     let cook_id = bounded_exact_record(&args.run_id)
@@ -359,18 +378,12 @@ fn status_without_ci(args: StatusArgs) -> CmdResult<Value> {
                 .get("candidate_ref")
                 .cloned()
                 .unwrap_or(Value::Null);
-            if agent_task_service::CookDelivery::from_run_metadata(&record.metadata).is_some_and(
-                |delivery| {
-                    delivery.gates.iter().any(|gate| {
-                        gate.state
-                            == homeboy::agents::agent_task_gate::AgentTaskGateStatus::Succeeded
-                    })
-                },
-            ) {
-                value["gated_sha"] = promotion
-                    .pointer("/candidate/candidate_sha")
-                    .cloned()
-                    .unwrap_or(Value::Null);
+            if let Some(delivery) =
+                agent_task_service::CookDelivery::from_run_metadata(&record.metadata)
+            {
+                if let Some(sha) = delivery.gated_candidate_sha() {
+                    value["gated_sha"] = json!(sha);
+                }
             }
             value["tree"] = promotion
                 .pointer("/candidate/tree_sha")

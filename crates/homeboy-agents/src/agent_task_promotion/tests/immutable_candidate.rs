@@ -133,15 +133,25 @@ fn ordered_fail_fast_inherited_then(
     });
 }
 
+/// A gate that also fails on base does not verify the candidate (#19943):
+/// it keeps its baseline-red evidence but still blocks finalization.
 #[test]
-fn ordered_fail_fast_inherited_then_passing_gate_promotes() {
+fn ordered_fail_fast_inherited_then_passing_gate_blocks_on_the_inherited_gate() {
     ordered_fail_fast_inherited_then("test -f provider", |report| {
         assert_eq!(
             report.deterministic_gates[1].status,
             crate::agent_task_gate::AgentTaskGateStatus::Succeeded
         );
-        assert_eq!(report.status, AgentTaskPromotionStatus::Applied);
-        assert!(report.applied_with_passing_verdict());
+        assert_eq!(
+            report.status,
+            AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed)
+        );
+        assert!(!report.applied_with_passing_verdict());
+        let blockers: Vec<_> = report
+            .finalization_blocking_gates()
+            .map(|gate| gate.id.as_str())
+            .collect();
+        assert_eq!(blockers, ["gate-1"]);
         assert!(report
             .operator_notification
             .message
@@ -157,14 +167,14 @@ fn ordered_fail_fast_inherited_then_regression_reports_the_second_gate() {
             AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed)
         );
         let blockers: Vec<_> = report.finalization_blocking_gates().collect();
-        assert_eq!(blockers.len(), 1);
-        assert_eq!(blockers[0].id, "gate-2");
+        assert_eq!(blockers.len(), 2);
+        assert_eq!(blockers[1].id, "gate-2");
         assert_eq!(
-            blockers[0].status,
+            blockers[1].status,
             crate::agent_task_gate::AgentTaskGateStatus::Failed
         );
         assert_eq!(
-            blockers[0].baseline_comparison.as_ref().unwrap().result,
+            blockers[1].baseline_comparison.as_ref().unwrap().result,
             crate::agent_task_gate::AgentTaskGateDifferentialResult::CandidateRegression
         );
         assert!(report
@@ -701,6 +711,44 @@ fn gate_feedback_applies_after_a_failed_gate_restores_its_workspace() {
             }
         });
     }
+}
+
+/// #20217: a passing gate that rewrites and stages tracked files must not
+/// leave those writes in the destination a later Cook will reuse.
+#[test]
+fn passing_gate_writes_do_not_persist_in_the_destination() {
+    fixture(|repo, candidate, store| {
+        let mut provider = FakePromotionWorkspaceProvider {
+            run_verify_command: true,
+            workspace_path: Some(repo.into()),
+            ..Default::default()
+        };
+        let mut options = request(repo, Some(candidate.clone()));
+        options.gates.verify = vec![
+            "printf 'pin downgrade\\n' > base; printf 'lock\\n' > gate-created; git add base gate-created".into(),
+        ];
+        let report = promote_with_provider_and_checkpoint_in_observation_store(
+            options,
+            &mut provider,
+            &mut |_| Ok(()),
+            store,
+        )
+        .unwrap();
+        assert_eq!(
+            report.status,
+            super::super::AgentTaskPromotionStatus::Applied
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("base")).unwrap(),
+            "base\n"
+        );
+        assert!(!repo.join("gate-created").exists());
+        let index = homeboy_core::git::run_git(repo, &["write-tree"], "destination index")
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(index, candidate.tree_sha);
+    });
 }
 
 #[test]

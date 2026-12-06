@@ -1588,8 +1588,23 @@ mod remote_base_tests {
         git(root, &["push", "origin", "main"]);
         git(root, &["checkout", "feature"]);
         let tip = read(&["rev-parse", "main"]);
+        // Trunk moves again while the re-verification runs. The commit is
+        // pushed on the tip it was verified against: chasing every merge
+        // would starve publication on an active target (#20246).
+        let origin_dir = origin.path().display().to_string();
+        let moving_gate = format!(
+            "{gate} && git --git-dir={origin_dir} update-ref refs/heads/main \
+             $(git -c user.name=trunk -c user.email=trunk@example.invalid --git-dir={origin_dir} commit-tree {tip}^{{tree}} -p {tip} -m 'trunk moves again')"
+        );
+        backend.gate_proof.as_mut().unwrap().promotion.provenance["resume_contract"]["gates"]
+            ["verify"] = serde_json::json!([moving_gate]);
         let report = super::super::finalize_pr_with_backend(options, &mut backend, &store)
-            .expect("the merged candidate passes on the new tip");
+            .expect("the merged candidate passes on the tip it was verified against");
+        assert_ne!(
+            homeboy_test_support::git::output(origin.path(), &["rev-parse", "main"]),
+            tip,
+            "trunk moved during re-verification"
+        );
         assert_eq!(
             report
                 .review_dossier

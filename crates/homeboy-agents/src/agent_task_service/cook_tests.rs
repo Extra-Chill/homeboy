@@ -4794,35 +4794,48 @@ fn candidate_failure_resolves_from_the_admission_baseline_without_retry_or_repla
     });
 }
 
+/// A command gate that fails on the immutable base does not verify the
+/// candidate (#19943): base-red + candidate-red stops the Cook unpublished at
+/// `baseline_red`, naming the gate and its base failure, under the default
+/// `new-failures-only` policy.
 #[test]
-fn adoption_compares_immutable_baseline_failures() {
+fn adoption_stops_unpublished_when_a_command_gate_also_fails_on_base() {
     use crate::agent_task_gate::AgentTaskGateDifferentialResult::BaselineRed;
-    for (case, command, status, exit_code, comparison) in [
-        (
-            "inherited",
-            "printf inherited >&2; exit 1",
-            "green_no_finalize",
-            0,
-            BaselineRed,
-        ),
-        (
-            "opaque_red",
-            "cat lib.rs >&2; exit 1",
-            "green_no_finalize",
-            0,
-            BaselineRed,
-        ),
+    for (case, command, base_output) in [
+        ("inherited", "printf inherited >&2; exit 1", "inherited"),
+        ("opaque_red", "cat lib.rs >&2; exit 1", "base"),
     ] {
         homeboy_core::test_support::with_isolated_home(|_| {
-            let mut fixture = CandidateAdoptionFixture::new(case, 1, 0, true, None);
+            let mut fixture = CandidateAdoptionFixture::new(case, 1, 0, false, None);
             fixture.options.gates.verify = vec![command.to_string()];
+            assert_eq!(
+                fixture.options.gates.baseline_policy,
+                crate::agent_task_gate::BaselinePolicy::NewFailuresOnly
+            );
             persist_initial_recipe(&fixture.options).unwrap();
             let mut backend = CaptureBackend::default();
             let result = fixture
                 .adopt(|_| Ok(None), Arc::new(UnusedExecutor), &mut backend)
                 .unwrap();
-            assert_eq!(result.exit_code, exit_code, "{case}: {:#?}", result.value);
-            assert_eq!(result.value.status.as_str(), status, "{case}");
+            assert_eq!(result.exit_code, 1, "{case}: {:#?}", result.value);
+            assert_eq!(result.value.status.as_str(), "baseline_red", "{case}");
+            assert!(
+                !backend.committed && !backend.pushed && !backend.created,
+                "{case}"
+            );
+            assert!(result.value.finalization.is_none(), "{case}");
+            let reason = result.value.stop_reason.as_deref().unwrap_or_default();
+            assert!(
+                reason.starts_with("gate_baseline_red: gate `"),
+                "{case}: {reason}"
+            );
+            assert!(reason.contains(command), "{case}: {reason}");
+            assert!(
+                reason.contains("(exit 1, base output: `"),
+                "{case}: {reason}"
+            );
+            assert!(reason.contains(base_output), "{case}: {reason}");
+            assert!(reason.contains("--regate"), "{case}: {reason}");
             let gate = &result.value.attempts[0]
                 .promotion
                 .as_ref()
@@ -4830,7 +4843,7 @@ fn adoption_compares_immutable_baseline_failures() {
                 .deterministic_gates[0];
             assert_eq!(
                 gate.baseline_comparison.as_ref().unwrap().result,
-                comparison,
+                BaselineRed,
                 "{case}"
             );
             let replay = fixture
@@ -4838,9 +4851,10 @@ fn adoption_compares_immutable_baseline_failures() {
                 .unwrap();
             assert_eq!(
                 replay.value.status.as_str(),
-                status,
+                "baseline_red",
                 "{case}: durable replay"
             );
+            assert!(!backend.created, "{case}: durable replay");
         });
     }
 }
@@ -5529,14 +5543,18 @@ fn lab_preacceptance_failure_falls_back_before_ensuring_one_worktree() {
                     &store, &lifecycle, &staged, materialized.created,
                 ).unwrap();
                 let mut recipe = materialized.recipe;
-                super::super::cook_preacceptance::resolve_before_provisioning(
-                    &store,
-                    &lifecycle,
-                    &mut recipe,
-                    &mut staged,
-                    None,
-                )
-                .unwrap();
+                assert!(
+                    super::super::cook_preacceptance::resolve_before_provisioning(
+                        &store,
+                        &lifecycle,
+                        &mut recipe,
+                        &mut staged,
+                        None,
+                        std::time::Duration::ZERO,
+                    )
+                    .unwrap()
+                    .is_continue()
+                );
                 let record = agent_task_lifecycle::exact_record(&run_id).expect("fallback record");
                 assert_eq!(
                     record.metadata["execution_placement_outcome"]["effective"],
@@ -5604,7 +5622,9 @@ fn lab_preacceptance_failure_falls_back_before_ensuring_one_worktree() {
 
 /// A Lab runner briefly full of short-lived gate jobs refuses preacceptance
 /// with `capacity_reached`. The Cook waits through it instead of failing as
-/// `invalid_input`; a hard refusal still fails on the first probe (#19733).
+/// `invalid_input` (#19733). A runner still full when the wait budget ends
+/// returns the same attempt to resource admission without spending provider
+/// or recovery budget (#19828); a hard refusal still fails on the first probe.
 #[test]
 fn lab_preacceptance_waits_through_transient_capacity_but_not_hard_refusals() {
     use homeboy_lab_contract::{
@@ -5656,9 +5676,10 @@ fn lab_preacceptance_waits_through_transient_capacity_but_not_hard_refusals() {
         }
     }
 
-    for (reason, refusals, ready, expected_probes) in [
-        ("capacity_reached", 2, true, 3),
-        ("stale_daemon", usize::MAX, false, 1),
+    for (reason, refusals, expected_probes) in [
+        ("capacity_reached", 2, 3),
+        ("capacity_reached", usize::MAX, 1),
+        ("stale_daemon", usize::MAX, 1),
     ] {
         homeboy_core::test_support::with_isolated_home(|_| {
             let (_repo, source) =
@@ -5724,13 +5745,22 @@ fn lab_preacceptance_waits_through_transient_capacity_but_not_hard_refusals() {
                 &mut recipe,
                 &mut options,
                 None,
+                // A budget that ends at the first refusal stands in for a
+                // runner that stays full for the whole admission wait.
+                if refusals == usize::MAX {
+                    std::time::Duration::ZERO
+                } else {
+                    std::time::Duration::from_secs(10)
+                },
             );
 
             assert_eq!(probes.load(Ordering::SeqCst), expected_probes, "{reason}");
             let record = agent_task_lifecycle::exact_record(&run_id).expect("durable attempt");
-            let receipt = record.lab_preacceptance().expect("preacceptance receipt");
-            if ready {
-                result.expect("transient capacity is waited through");
+            if refusals != usize::MAX {
+                assert!(result
+                    .expect("transient capacity is waited through")
+                    .is_continue());
+                let receipt = record.lab_preacceptance().expect("preacceptance receipt");
                 assert_eq!(
                     receipt.state,
                     agent_task_lifecycle::LabPreacceptanceState::Ready
@@ -5740,8 +5770,18 @@ fn lab_preacceptance_waits_through_transient_capacity_but_not_hard_refusals() {
                     "{:?}",
                     record.metadata["pre_execution_failure"]
                 );
+            } else if reason == "capacity_reached" {
+                assert!(result.expect("a full runner requeues").is_break());
+                assert_eq!(record.state(), RunExecutionState::Queued);
+                assert!(record.lab_preacceptance().is_none());
+                assert!(record.metadata["pre_execution_failure"].is_null());
+                assert_eq!(record.provider_executions_consumed(), 0);
+                let scheduling = &record.metadata["execution_scheduling"];
+                assert_eq!(scheduling["recovery_failures"], 0);
+                assert!(scheduling["current_intent_id"].is_string());
             } else {
                 result.expect_err("hard refusal fails immediately");
+                let receipt = record.lab_preacceptance().expect("preacceptance receipt");
                 assert_eq!(
                     receipt.state,
                     agent_task_lifecycle::LabPreacceptanceState::Failed
@@ -7342,6 +7382,7 @@ fn recover_takes_over_abandoned_continuation_claims() {
                         agent_task_lifecycle::CookContinuationStage::Claimed {
                             claim_identity: "abandoned".into(),
                             owner_pid: owner,
+                            owner_boot_id: None,
                             owner_start_identity: None,
                             cancel_requested: false,
                         };
@@ -8577,6 +8618,11 @@ fn cook_dispatch_capacity_waits_without_terminalizing_the_attempt() {
             assert_eq!(
                 record.metadata["lab_admission_wait"]["status"],
                 "pending_resource_admission"
+            );
+            // The waiting driver is named so `recover` can take it over (#20094).
+            assert_eq!(
+                record.metadata["lab_admission_wait"]["owner"]["pid"],
+                std::process::id()
             );
             assert!(record.metadata["pre_execution_failure"].is_null());
             Ok(())
@@ -10662,7 +10708,7 @@ fn verified_empty_attempt_dispatches_the_next_rotation_route() {
 }
 
 #[test]
-fn canonical_completion_accepts_green_and_proven_inherited_gate_evidence() {
+fn canonical_completion_accepts_green_but_not_baseline_red_gate_evidence() {
     let mut green = promotion("canonical-green");
     green.candidate.as_mut().unwrap().tree_sha = "canonical-sha".to_string();
     assert!(canonical_finalization_eligible(&green, true));
@@ -10695,7 +10741,7 @@ fn canonical_completion_accepts_green_and_proven_inherited_gate_evidence() {
             diagnostic: None,
             failure_attribution: None,
         });
-    // Accepted baseline evidence must not turn back into a rejection.
+    // A gate the base also fails does not verify the candidate (#19943).
     use crate::agent_task_gate::{AgentTaskGateFailureClassification, AgentTaskGateStatus};
     for (name, status, classification, baseline_matches, publishable) in [
         (
@@ -10703,7 +10749,7 @@ fn canonical_completion_accepts_green_and_proven_inherited_gate_evidence() {
             AgentTaskGateStatus::AcceptedInheritedFailure,
             AgentTaskGateFailureClassification::CandidateCode,
             true,
-            true,
+            false,
         ),
         (
             "candidate-only",
@@ -10766,19 +10812,7 @@ fn canonical_completion_accepts_green_and_proven_inherited_gate_evidence() {
             );
             assert_eq!(outcome.gate_results[0].id, report.deterministic_gates[0].id);
             report.normalize_gate_outcome();
-            assert!(report.finalization_eligible());
-            assert!(report
-                .operator_notification
-                .message
-                .contains("baseline-red"));
-            assert!(report
-                .operator_notification
-                .message
-                .contains(&report.deterministic_gates[0].id));
-            assert!(report
-                .operator_notification
-                .message
-                .contains("cargo test --locked agent_task_promotion --lib"));
+            assert!(!report.finalization_eligible());
             assert_eq!(
                 report.deterministic_gates[0].command,
                 inherited.deterministic_gates[0].command
@@ -11229,6 +11263,9 @@ mod verify_ci;
 
 #[path = "cook_tests/lazy_baseline.rs"]
 mod lazy_baseline;
+
+#[path = "cook_tests/external_resolution.rs"]
+mod external_resolution;
 
 /// Run operator gates on the applied candidate through the regate gate path,
 /// placed where a regate of the recorded Cook places them.
@@ -14940,8 +14977,8 @@ fn green_incomplete_cook_publishes_partial_and_tracks_remaining_scope() {
 }
 
 /// #19807: every publish entry asks the one derived candidate proof, so a
-/// baseline-red candidate passes all four and a failed candidate is refused
-/// by all four with the same regate refusal.
+/// failed or baseline-red candidate (#19943) is refused by all four with the
+/// same regate refusal.
 #[test]
 fn every_publish_entry_makes_the_same_candidate_proof_decision() {
     homeboy_core::test_support::with_isolated_home(|_| {
@@ -14998,7 +15035,7 @@ fn every_publish_entry_makes_the_same_candidate_proof_decision() {
             failure_attribution: None,
         });
         inherited.normalize_gate_outcome();
-        assert!(inherited.finalization_eligible());
+        assert!(!inherited.finalization_eligible());
         let mut failed = green.clone();
         failed.status = AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed);
         failed.deterministic_gates[0].status = crate::agent_task_gate::AgentTaskGateStatus::Failed;
@@ -15011,7 +15048,6 @@ fn every_publish_entry_makes_the_same_candidate_proof_decision() {
             Err(error) if error.message.contains(REFUSAL) => Some(error.message),
             Err(error) => panic!("unexpected non-proof refusal: {error:?}"),
         };
-        // The refused candidate runs first: the passing one publishes.
         for (name, candidate) in [("failed", &failed), ("inherited", &inherited)] {
             agent_task_lifecycle::record_promotion(
                 run_id,
@@ -15088,16 +15124,13 @@ fn every_publish_entry_makes_the_same_candidate_proof_decision() {
                     "{name}: {entry} disagrees with cook finalize"
                 );
             }
-            match name {
-                "inherited" => assert_eq!(decisions[0].1, None, "{decisions:?}"),
-                _ => assert!(
-                    decisions[0]
-                        .1
-                        .as_deref()
-                        .is_some_and(|message| message.contains("--regate [--verify '<COMMAND>']")),
-                    "{decisions:?}"
-                ),
-            }
+            assert!(
+                decisions[0]
+                    .1
+                    .as_deref()
+                    .is_some_and(|message| message.contains("--regate [--verify '<COMMAND>']")),
+                "{name}: {decisions:?}"
+            );
         }
     });
 }

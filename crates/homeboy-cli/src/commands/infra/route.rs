@@ -7,7 +7,6 @@ use homeboy::core::git;
 use homeboy::core::lab_routing::{
     self, ExecutionPlacementOutcomeTarget, LabRouteOutcome, LabRoutingRequest,
 };
-use homeboy::core::parsed_command_preflight::controller_execution_denied_error as lab_policy_unavailable;
 use homeboy::core::redaction::RedactionPolicy;
 use homeboy::core::Error;
 use homeboy::runner::lab_staging_controller::{LabStagingSource, GENERIC_LAB_REPLAY_SCHEMA};
@@ -787,6 +786,21 @@ fn finalize_placement(
     directive.finalize(materialized_placement_identity(task, source_path))
 }
 
+/// The host placement policy's refusal when a Lab-required workload could not
+/// reach Lab. `denial` is the policy label preflight recorded.
+fn lab_policy_unavailable(
+    denial: &str,
+    runner: Option<&str>,
+    reason: Option<&str>,
+) -> homeboy::core::Error {
+    homeboy::core::placement_policy::local_denied_by_host_error(
+        &homeboy::core::placement_policy::resolve(),
+        &format!("Lab is unavailable for this workload under {denial}"),
+        runner,
+        reason,
+    )
+}
+
 #[cfg(test)]
 fn fixture_preflight_decision(
     cli: &Cli,
@@ -1164,7 +1178,7 @@ fn admit_unmaterialized_cook(
             "resource_policy": preflight.resource_policy,
         },
         "source": {
-            "repository": resolved.dispatch.repo,
+            "repository": resolved.dispatch.repo.primary(),
             "repository_identity": resolved.repository_identity,
             "task_refs": resolved.dispatch.task_url.iter().collect::<Vec<_>>(),
         },

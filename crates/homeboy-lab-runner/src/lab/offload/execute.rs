@@ -173,9 +173,12 @@ pub fn execute_lab_offload(request: LabOffloadRequest<'_>) -> Result<LabOffloadO
     // This is what keeps `agent-task status/logs/diagnose/evidence` and
     // `agent-task providers` resolving against the machine that owns their
     // durable record (#11597, #11599).
+    let lab_required = request.placement_decision.required
+        == homeboy_lab_contract::ExecutionPlacementRequirement::Lab;
     if pinned_runner.is_none()
         && !contract.routing_policy.default_lab_offload
         && !placement.requests_lab()
+        && !lab_required
     {
         record_local_outcome(&request)?;
         let reason = LocalFallbackReason::AutomaticOffloadDisabled;
@@ -236,7 +239,7 @@ pub fn execute_lab_offload(request: LabOffloadRequest<'_>) -> Result<LabOffloadO
             .skip_reason(&reason)
             .build(),
         );
-        if placement == homeboy_lab_contract::Placement::Lab {
+        if placement == homeboy_lab_contract::Placement::Lab || lab_required {
             return Err(local_execution_denied_error(&reason, None));
         }
         // No runner was selected: record the skip reason as the fallback so the
@@ -262,8 +265,6 @@ pub fn execute_lab_offload(request: LabOffloadRequest<'_>) -> Result<LabOffloadO
         Some(selection.mode.metadata_value()),
     );
 
-    let release_gate_local_hot_allowed =
-        homeboy_core::defaults::resolve_release_gate_local_hot_policy().is_allowed();
     let default_selection = matches!(selection.source, LabRunnerSelectionSource::Default);
     let offload_reason = if default_selection {
         auto_offload_reason(
@@ -283,10 +284,10 @@ pub fn execute_lab_offload(request: LabOffloadRequest<'_>) -> Result<LabOffloadO
         // to keep it local. Without this the first sign of remote execution is
         // a confusing remote-specific failure (e.g. a local `@file` that does
         // not exist on the runner).
-        let local_hot_hint = if contract.routing_policy.release_gate
-            && !release_gate_local_hot_allowed
-        {
-            " Release-gate local-hot fallback is disabled by `/release_gate/local_hot: fail_closed`; repair the runner instead of bypassing Lab routing."
+        let local_hot_hint = if lab_required {
+            " Local execution is not permitted for this placement; repair the runner instead of bypassing Lab routing."
+        } else if contract.routing_policy.release_gate {
+            " Release gates do not fall back to local execution when the runner is unavailable; repair the runner, or pass `--placement local` to run the gate locally on purpose."
         } else {
             " Pass `--placement local` to run it locally instead."
         };
@@ -326,15 +327,14 @@ pub fn execute_lab_offload(request: LabOffloadRequest<'_>) -> Result<LabOffloadO
                 Err(error) => {
                     if contract.routing_policy.release_gate
                         && matches!(selection.source, LabRunnerSelectionSource::Default)
-                        && !release_gate_local_hot_allowed
                     {
                         return Err(release_gate_local_hot_denied_error(
-                        format!(
-                            "Release gate `{}` selected default Lab runner `{}` but it cannot accept jobs ({}); `/release_gate/local_hot` is `fail_closed`, so the gate will not silently fall back to local execution",
-                            contract.hot_label, selection.runner_id, error.message
-                        ),
-                        "release_gate",
-                    ));
+                            format!(
+                                "Release gate `{}` selected default Lab runner `{}` but it cannot accept jobs ({}); release gates do not silently fall back to local execution",
+                                contract.hot_label, selection.runner_id, error.message
+                            ),
+                            "release_gate",
+                        ));
                     }
                     if request
                         .placement_decision
@@ -384,14 +384,14 @@ pub fn execute_lab_offload(request: LabOffloadRequest<'_>) -> Result<LabOffloadO
             // not faithful to the routing policy. Fail closed with a clear
             // diagnostic that surfaces the underlying runner reason, rather
             // than letting a stale launcher route the gate to the controller.
-            // The operator-only override is `/release_gate/local_hot: allowed`.
+            // The operator's explicit route is `--placement local`, when the
+            // host placement policy allows local execution.
             if contract.routing_policy.release_gate
                 && matches!(selection.source, LabRunnerSelectionSource::Default)
-                && !release_gate_local_hot_allowed
             {
                 return Err(release_gate_local_hot_denied_error(
                     format!(
-                        "Release gate `{}` selected default Lab runner `{}` but could not prepare it for remote execution ({}); `/release_gate/local_hot` is `fail_closed`, so the gate will not silently fall back to local execution",
+                        "Release gate `{}` selected default Lab runner `{}` but could not prepare it for remote execution ({}); release gates do not silently fall back to local execution",
                         contract.hot_label, selection.runner_id, reason
                     ),
                     "release_gate",

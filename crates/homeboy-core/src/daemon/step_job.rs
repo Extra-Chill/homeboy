@@ -76,9 +76,7 @@ const RUNNER_WAIT_CAP: Duration = Duration::from_secs(30);
 const RUNNER_WAIT_HIGH_CAP: Duration = Duration::from_secs(5);
 const RUNNER_WAIT_DEADLINE: Duration = Duration::from_secs(10 * 60);
 
-/// The suffix Linux appends to `/proc/self/exe` once the running binary has
-/// been unlinked or replaced (for example by a Homeboy self-upgrade).
-pub const DELETED_EXECUTABLE_SUFFIX: &str = " (deleted)";
+pub use super::lifetime::DELETED_EXECUTABLE_SUFFIX;
 
 /// The path a durable step program must be launched from.
 ///
@@ -100,15 +98,12 @@ pub fn launchable_step_program(program: &str) -> String {
 /// raw `std::env::current_exe()`, which names `<path> (deleted)` at that
 /// point; this resolves the launchable startup path instead.
 pub fn durable_step_program() -> Result<PathBuf> {
-    let program = crate::daemon::launchable_executable().map_err(|error| {
+    crate::daemon::launchable_executable().map_err(|error| {
         Error::internal_io(
             error.to_string(),
             Some("resolve launchable Homeboy executable for a durable step".to_string()),
         )
-    })?;
-    Ok(PathBuf::from(launchable_step_program(
-        &program.to_string_lossy(),
-    )))
+    })
 }
 
 /// Runner convergence and pressure refusals have a bounded wait budget.
@@ -598,6 +593,7 @@ fn lab_wait_standing(
         "eta_kind": eta.map(|_| "upper_bound_from_declared_budgets"),
         "effective_budget": lab.map(|reply| reply["effective_budget"].clone()),
         "active_slots": lab.map(|reply| reply["active_slots"].clone()),
+        "cpus": lab.map(|reply| reply["cpus"].clone()),
         "load_average_1m": lab.map(|reply| reply["load_average_1m"].clone()),
     })
 }
@@ -864,6 +860,7 @@ impl ControllerJobDriver for StepJobDriver {
             "estimated_start_at": progress.get("estimated_start_at").cloned().unwrap_or(Value::Null),
             "effective_budget": progress.get("effective_budget").cloned().unwrap_or(Value::Null),
             "active_slots": progress.get("active_slots").cloned().unwrap_or(Value::Null),
+            "cpus": progress.get("cpus").cloned().unwrap_or(Value::Null),
             "load_average_1m": progress.get("load_average_1m").cloned().unwrap_or(Value::Null),
         }))
     }
@@ -1196,7 +1193,7 @@ fn run_step(mut checkpoint: StepJobCheckpoint, job: &ControllerJobHandle) -> Res
 
     let mut child_wait = step_child_wait(&checkpoint.request);
     loop {
-        if job.is_cancelled() {
+        if super::replacement_stop::cancellation_actionable(job.job()) {
             record_cgroup_usage(&job_id, cgroup.as_ref());
             let _ = stop_child(&child, cgroup.as_ref());
             let _ = process.wait();
@@ -1550,6 +1547,7 @@ fn await_wait_with(
                             "estimated_start_at": estimated_start.map(|at| at.to_rfc3339()),
                             "effective_budget": queue["effective_budget"],
                             "active_slots": queue["active_slots"],
+                            "cpus": queue["cpus"],
                             "load_average_1m": queue["load_average_1m"],
                             "priority": step_priority(request),
                             "next_attempt_at": (chrono::Utc::now()
@@ -1677,7 +1675,7 @@ fn supervise_adopted(
     job: &ControllerJobHandle,
 ) -> Result<()> {
     loop {
-        if job.is_cancelled() {
+        if super::replacement_stop::cancellation_actionable(job.job()) {
             return stop_child(child, cgroup);
         }
         match child_state(child) {
@@ -2705,6 +2703,56 @@ mod tests {
                 );
                 std::thread::sleep(Duration::from_millis(20));
             }
+        });
+    }
+
+    /// #20228: a daemon stopping for replacement never signals a step's tree,
+    /// even when it observes a cancellation; its successor acts on that.
+    #[test]
+    fn a_stopping_daemon_never_signals_its_running_step() {
+        with_isolated_home(|home| {
+            let marker = home.path().join("grandchild.pid");
+            let script = format!("sleep 60 & echo $! > {}; wait", marker.display());
+            let request = request(&script, EnvMaterializationPlan::default());
+            register_step_job_driver();
+            let lease = format!("stopping-lease-{}", uuid::Uuid::new_v4());
+            let harness = ControllerJobHarness::durable_queued(
+                Arc::new(StepJobDriver),
+                to_value(&request).unwrap(),
+                &home.path().join("step-jobs.sqlite"),
+                &lease,
+            )
+            .unwrap();
+            harness.start_via_controller_boundary().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !marker.exists() {
+                assert!(Instant::now() < deadline, "grandchild never started");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            let grandchild: u32 = std::fs::read_to_string(&marker)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+
+            super::super::replacement_stop::mark_lease_stopping(&lease);
+            crate::daemon::cancel_controller_job(
+                harness.job().unwrap().id,
+                "cancelled while the daemon stops",
+                harness.store(),
+            )
+            .unwrap();
+            std::thread::sleep(Duration::from_millis(500));
+            let stopping = homeboy_engine_primitives::command::process_is_running(grandchild);
+            let still_running = !harness.job().unwrap().status.is_terminal();
+
+            // The successor acts on the cancellation once it owns the step.
+            super::super::replacement_stop::clear_lease_stopping(&lease);
+            let job = harness.wait_until_terminal().unwrap();
+            assert!(stopping, "a stopping daemon signalled its step's tree");
+            assert!(still_running, "a stopping daemon settled its step");
+            assert_eq!(job.status, crate::api_jobs::JobStatus::Cancelled);
         });
     }
 

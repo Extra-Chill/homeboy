@@ -87,6 +87,25 @@ pub(crate) fn execution_lineage(
     None
 }
 
+/// The attempt that replaced `run_id`: a transport retry or pre-provider
+/// correction recorded with a [`CookLineageKind::Replacement`] edge. The
+/// replaced attempt is superseded and the Cook continues through this
+/// successor, so its continuation settles without alerting and its status
+/// names the successor (#20238).
+pub(crate) fn replacement_successor<'a>(
+    attempts: &'a [super::cook_recipe::AgentTaskCookRecipeAttempt],
+    run_id: &str,
+) -> Option<&'a str> {
+    attempts
+        .iter()
+        .find(|attempt| {
+            attempt.lineage.as_ref().is_some_and(|edge| {
+                edge.kind == CookLineageKind::Replacement && edge.source_run_id == run_id
+            })
+        })
+        .map(|attempt| attempt.run_id.as_str())
+}
+
 /// Construct a remediation edge at the current plan-producer boundary.
 /// Persisted Cook decisions read the resulting recipe edge, not this payload.
 pub(crate) fn plan_lineage(plan: &AgentTaskPlan) -> Option<CookAttemptLineage> {

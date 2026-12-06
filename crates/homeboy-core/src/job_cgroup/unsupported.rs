@@ -51,6 +51,10 @@ impl JobCgroup {
 
     pub fn kill(&self) {}
 
+    pub fn members(&self) -> Vec<i32> {
+        Vec::new()
+    }
+
     pub fn usage(
         &self,
         _wall_ms: u64,

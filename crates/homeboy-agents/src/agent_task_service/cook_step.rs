@@ -380,6 +380,9 @@ pub(super) fn workflow_cook_progress(cook_id: &str) -> Option<Value> {
             .unwrap_or_else(|| json!(state)),
         "updated_at": record.updated_at,
         "provider": record.provider_handles.last().map(|handle| &handle.backend),
+        // The named pre-provider wait, so status and the stall watchdog name
+        // what a quiet Cook is blocked on (#20164).
+        "wait": super::cook_pre_provider_wait::cook_pre_provider_wait(&record),
     }))
 }
 

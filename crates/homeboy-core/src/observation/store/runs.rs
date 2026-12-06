@@ -959,6 +959,15 @@ impl ObservationStore {
         if let Some(route) = crate::notification_route::current() {
             route.insert_into_metadata(&mut run.metadata_json);
         }
+        // Every observed run records the placement decision it ran under, so a
+        // local run on a host whose policy denies local placement is auditable.
+        if let Some(metadata) = run.metadata_json.as_object_mut() {
+            if !metadata.contains_key("placement") {
+                if let Some(placement) = crate::placement_policy::observed_placement() {
+                    metadata.insert("placement".to_string(), placement);
+                }
+            }
+        }
         validate_required("kind", &run.kind)?;
         let id = requested_id.unwrap_or_else(|| Uuid::new_v4().to_string());
         validate_required("id", &id)?;

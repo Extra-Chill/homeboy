@@ -1260,6 +1260,7 @@ pub(crate) fn apply_cook_handoff_event(
                         handoff.child = Some(ProcessOwner {
                             pid,
                             start_identity: Some(identity.clone()),
+                            boot_id: homeboy_core::process::boot_id(),
                         });
                         handoff.supervisor_job_id = Some(job_id.to_owned());
                     }
@@ -3984,6 +3985,7 @@ pub fn record_detached_cook_handoff_child_in_store(
         handoff.child = Some(ProcessOwner {
             pid,
             start_identity: Some(start_identity),
+            boot_id: None,
         });
         handoff.deadline = Some(detached_admission_deadline());
         record.set_detached_handoff_for_test(Some(handoff));

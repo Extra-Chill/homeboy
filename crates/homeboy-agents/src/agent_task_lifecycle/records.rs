@@ -227,6 +227,11 @@ pub enum CookTerminalOutcome {
     SupersededByActiveCook {
         owner: Value,
     },
+    /// The task was resolved outside the Cook; `reason` names the evidence
+    /// (#20209).
+    ResolvedExternally {
+        reason: String,
+    },
 }
 
 /// One `agent-task ship` decision recorded on a published Cook run.
@@ -308,6 +313,10 @@ pub struct AgentTaskRunRecord {
     /// Cook-owned Lab preacceptance receipt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     lab_preacceptance: Option<LabPreacceptanceReceipt>,
+    /// `recover`'s takeover from an owner that only waited for admission
+    /// (#20094); set only by the typed admission-wait takeover transition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    admission_wait_takeover: Option<super::AdmissionWaitTakeover>,
     /// Controller-owned progress for an externally prepared candidate being
     /// verified against this durable cook run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -764,6 +773,7 @@ impl AgentTaskRunRecord {
             cook_declaration: None,
             execution_placement_decision: None,
             lab_preacceptance: None,
+            admission_wait_takeover: None,
             candidate_adoption: None,
             landing_events: Vec::new(),
             adoption_run_id: None,
@@ -825,6 +835,14 @@ impl AgentTaskRunRecord {
             if let Some(owner) = self.metadata.get("superseded_by_active_cook") {
                 CookTerminalOutcome::SupersededByActiveCook {
                     owner: owner.clone(),
+                }
+            } else if let Some(blocker) = delivery
+                .as_ref()
+                .and_then(|delivery| delivery.blocker.as_ref())
+                .filter(|blocker| blocker.code == CookDeliveryBlockerCode::ResolvedExternally)
+            {
+                CookTerminalOutcome::ResolvedExternally {
+                    reason: blocker.message.clone(),
                 }
             } else if let Some(publication) = delivery
                 .as_ref()
@@ -1230,6 +1248,18 @@ impl AgentTaskRunRecord {
         receipt: Option<LabPreacceptanceReceipt>,
     ) {
         self.lab_preacceptance = receipt;
+    }
+
+    pub fn admission_wait_takeover(&self) -> Option<&super::AdmissionWaitTakeover> {
+        self.admission_wait_takeover.as_ref()
+    }
+
+    pub(crate) fn set_admission_wait_takeover(
+        &mut self,
+        _: &SealedWrite,
+        takeover: super::AdmissionWaitTakeover,
+    ) {
+        self.admission_wait_takeover = Some(takeover);
     }
 
     pub(crate) fn execution_custody(&self) -> Option<&ExecutionCustody> {

@@ -48,7 +48,7 @@ pub(crate) const COOK_DELIVERY_KEY: &str = "cook_delivery";
 
 /// Evidence pointer of a blocker [`ensure_published`] records in the
 /// `cook_delivery` record itself, for steps that leave no receipt of their own.
-const RECORDED_BLOCKER_EVIDENCE: &str = "/cook_delivery/blocker";
+pub(super) const RECORDED_BLOCKER_EVIDENCE: &str = "/cook_delivery/blocker";
 
 /// One typed read of where a Cook's candidate is on its way to publication.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -343,6 +343,9 @@ pub enum CookDeliveryBlockerCode {
     FeedbackUnconsumed,
     Policy,
     Cancelled,
+    /// The task was resolved outside the Cook, so its candidate has nothing
+    /// left to deliver (#20209).
+    ResolvedExternally,
     /// The candidate's gate verdict stopped delivery.
     #[serde(untagged)]
     Gate(GateVerdict),
@@ -359,6 +362,7 @@ impl CookDeliveryBlockerCode {
             Self::FeedbackUnconsumed => "cook_feedback.unconsumed",
             Self::Policy => "policy",
             Self::Cancelled => "cancelled",
+            Self::ResolvedExternally => "resolved_externally",
         }
     }
 
@@ -612,6 +616,13 @@ impl CookDelivery {
             )
         } else if finalization.is_some_and(is_no_change_receipt) {
             (CookDeliveryState::NoChange, None)
+        } else if let Some(resolved) = recorded
+            .and_then(|recorded| recorded.blocker.clone())
+            .filter(|blocker| blocker.code == CookDeliveryBlockerCode::ResolvedExternally)
+        {
+            // A task resolved outside the Cook outranks its candidate's own
+            // gate verdict: there is nothing left to repair (#20209).
+            blocked(resolved)
         } else if matches!(
             promotion_status,
             Some(
@@ -712,6 +723,10 @@ impl CookDelivery {
                 CookDeliveryState::Blocked,
                 Some(Code::ReviewFormIncomplete | Code::FeedbackUnconsumed),
             ) => (recoverable, Some(CookStatus::CandidateRecoverable)),
+            (CookDeliveryState::Blocked, Some(Code::ResolvedExternally)) => (
+                Some(RunExecutionState::Succeeded),
+                Some(CookStatus::Superseded),
+            ),
             (CookDeliveryState::Blocked, Some(Code::PublishRefused)) => {
                 (None, Some(CookStatus::FinalizationFailed))
             }
@@ -750,6 +765,26 @@ impl CookDelivery {
     /// (`verification_pending`), e.g. after a dependency rebase re-armed it.
     pub fn awaits_verification(&self) -> bool {
         self.promotion() == Some(AgentTaskPromotionStatus::VerificationPending)
+    }
+
+    /// The candidate commit the recorded gates passed on (`gated_sha`): the
+    /// commit an operator may publish when the Cook did not publish it. At
+    /// least one gate succeeded and none failed; deferred gates are allowed
+    /// because landing still requires green CI on the PR head.
+    pub fn gated_candidate_sha(&self) -> Option<&str> {
+        let passed = self
+            .gates
+            .iter()
+            .any(|gate| gate.state == AgentTaskGateStatus::Succeeded);
+        let failed = self
+            .gates
+            .iter()
+            .any(|gate| gate.state == AgentTaskGateStatus::Failed);
+        if !passed || failed {
+            return None;
+        }
+        let candidate = self.candidate.as_ref()?.candidate.as_ref()?;
+        Some(candidate.candidate_sha.as_str())
     }
 
     /// A publication receipt was recorded, whatever it proves.
