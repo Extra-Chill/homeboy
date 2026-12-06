@@ -2,6 +2,11 @@
 
 All notable changes to the **wordpress** extension will be documented in this file.
 
+## [4.2.0] - 2026-12-06
+
+### Added
+- infer package-scoped Cook test gates
+
 ## [4.1.3] - 2026-12-06
 
 ### Fixed
