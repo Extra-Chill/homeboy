@@ -442,20 +442,17 @@ fn sync_workspace_batch_once(
             .time::<_, homeboy_core::Error>(
             "stage.lab.source_materialization.bundle_build",
             || {
-                control.output(
-                    &mut super::super::git::bundle_create_command(
-                        local_path,
-                        &bundle,
-                        &refs,
-                        &prerequisites,
-                    ),
+                super::super::git::create_controller_bundle(
+                    local_path,
+                    &bundle,
+                    &refs,
+                    &prerequisites,
                     "build batch Git bundle",
+                    control,
                 )
             },
         )?;
-        if !output.status.success() {
-            return Err(io(String::from_utf8_lossy(&output.stderr)));
-        }
+        child_output(output, "build batch Git bundle")?;
         let digest = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
             .time::<_, homeboy_core::Error>(
             "stage.lab.source_materialization.bundle_hash",
