@@ -20,6 +20,8 @@ mod github_pr_comments;
 mod pr_merge_when_green;
 pub use pr_merge_when_green::{pr_merge_when_green, MergeHold, MergeWhenGreenOutput};
 mod baseline_run;
+mod bounded_pack;
+pub use bounded_pack::bounded_pack_args;
 mod common_dir;
 mod github_types;
 mod operation_output;

@@ -25,6 +25,7 @@ pub mod agent_task_lifecycle;
 pub mod agent_task_linked_components;
 pub mod agent_task_model;
 pub mod caller_context;
+pub(crate) mod candidate_bundling;
 pub mod orchestration;
 pub mod recovery_action;
 pub(crate) mod shell_heredoc;

@@ -607,11 +607,11 @@ fn bundle_create_command(
     prerequisites: &[String],
 ) -> Command {
     use std::ffi::OsString;
-    let mut args = vec![
+    let mut args = homeboy_core::git::bounded_pack_args([
         OsString::from("bundle"),
         OsString::from("create"),
         bundle.into(),
-    ];
+    ]);
     args.extend(refs.iter().map(OsString::from));
     args.extend(
         prerequisites
