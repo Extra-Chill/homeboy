@@ -70,6 +70,12 @@ pub(crate) fn gate_failure_evidence(
     let stdout_tail = text_tail(stdout, 20);
     let stderr_tail = text_tail(stderr, 20);
     let failed_tests = gate_failed_tests(stdout, stderr);
+    // A lint gate names no tests; its structured findings are its failures.
+    let (failed_tests, failure_noun) = if failed_tests.is_empty() {
+        (gate_lint_findings(stdout), "findings")
+    } else {
+        (failed_tests, "tests")
+    };
     let missing_script = npm_run_script(command).filter(|script| {
         stderr.contains(&format!("Missing script: \"{script}\""))
             || stderr.contains(&format!("Missing script: {script}"))
@@ -176,7 +182,7 @@ pub(crate) fn gate_failure_evidence(
                 "The gate is invalid, not candidate-code feedback. `{command}` could not resolve its target in the gate environment before it checked the candidate (for example the component is registered only in operator config that isolated gate XDG hides, no extension provides the capability, or an extension manifest could not be read). Declare a gate that runs from the repository itself (such as its own test script), or give the component a portable homeboy.json with the needed extension, then rerun Cook. Do not change repository code to satisfy this gate."
             ),
             (None, None) if !failed_tests.is_empty() => format!(
-                "A deterministic verification gate failed after the candidate patch was applied. Fix the code so `{command}` passes. These tests failed; use their messages and output as the primary failure evidence, then the captured stdout/stderr tails.\n{}",
+                "A deterministic verification gate failed after the candidate patch was applied. Fix the code so `{command}` passes. These {failure_noun} failed; use their messages and output as the primary failure evidence, then the captured stdout/stderr tails.\n{}",
                 failed_tests_feedback(&failed_tests)
             ),
             (None, None) => format!(
@@ -258,6 +264,200 @@ pub(super) fn gate_failed_tests(stdout: &str, stderr: &str) -> Vec<AgentTaskGate
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Findings of a failed nested Homeboy lint (`homeboy review lint`, single or
+/// multi-component, or the lint stage of `homeboy review`), read from the
+/// gate's full structured stdout before tails are cut (#20313). Each finding
+/// becomes one failure entry: `file:line [tool] rule` with the tool's
+/// message. Only lint results that did not pass contribute, and when the
+/// result carries a baseline comparison only its new findings do.
+pub(crate) fn gate_lint_findings(stdout: &str) -> Vec<AgentTaskGateFailedTest> {
+    use homeboy_core::extension::test::failure_digest::{
+        TEST_FAILURE_DIGEST_MAX_TESTS, TEST_FAILURE_MESSAGE_MAX_BYTES,
+    };
+    // One envelope per component when a gate chains several lints.
+    let envelopes = serde_json::Deserializer::from_str(stdout.trim())
+        .into_iter::<serde_json::Value>()
+        .collect::<std::result::Result<Vec<_>, _>>();
+    let fragments = match &envelopes {
+        Ok(_) => Vec::new(),
+        Err(_) => tail_capped_findings(stdout),
+    };
+    let mut findings = Vec::new();
+    match &envelopes {
+        Ok(envelopes) => {
+            for envelope in envelopes {
+                collect_failed_lint_findings(envelope, 0, &mut findings);
+            }
+        }
+        Err(_) => findings.extend(fragments.iter()),
+    }
+    let mut out: Vec<AgentTaskGateFailedTest> = Vec::new();
+    for finding in findings {
+        let text = |key: &str| {
+            finding
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+        };
+        let Some(message) = text("message") else {
+            continue;
+        };
+        let location = match (text("file"), finding.get("line").and_then(|l| l.as_i64())) {
+            (Some(file), Some(line)) => Some(format!("{file}:{line}")),
+            (Some(file), None) => Some(file.to_string()),
+            _ => None,
+        };
+        let label = [
+            location.clone(),
+            text("tool").map(|tool| format!("[{tool}]")),
+            text("rule").map(str::to_string),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" ");
+        let id =
+            homeboy_core::redaction::redact_string(if label.is_empty() { message } else { &label });
+        let message = homeboy_core::redaction::redact_string(message);
+        let message = match message.char_indices().nth(TEST_FAILURE_MESSAGE_MAX_BYTES) {
+            Some((end, _)) => format!("{}…", &message[..end]),
+            None => message,
+        };
+        if out
+            .iter()
+            .any(|known| known.id == id && known.message == message)
+        {
+            continue;
+        }
+        out.push(AgentTaskGateFailedTest {
+            id,
+            file: location.unwrap_or_default(),
+            message,
+            output: String::new(),
+        });
+        if out.len() == TEST_FAILURE_DIGEST_MAX_TESTS {
+            break;
+        }
+    }
+    out
+}
+
+/// Retain a failed gate's lint findings on evidence produced elsewhere (a Lab
+/// runner's receipt, possibly from an older runner) from the full stdout the
+/// receipt carried back, so the controller-side record never depends on the
+/// runner having parsed them (#20313).
+pub(crate) fn backfill_lint_findings(evidence: &mut AgentTaskGateFailureEvidence, stdout: &str) {
+    if !evidence.failed_tests.is_empty()
+        || evidence.classification != AgentTaskGateFailureClassification::CandidateCode
+    {
+        return;
+    }
+    let findings = gate_lint_findings(stdout);
+    if findings.is_empty() {
+        return;
+    }
+    let listing = failed_tests_feedback(&findings);
+    evidence.summary = format!("{}\n{listing}", evidence.summary);
+    evidence.agent_feedback = format!(
+        "{} These findings failed; use their messages as the primary failure evidence.\n{listing}",
+        evidence.agent_feedback
+    );
+    evidence.failed_tests = findings;
+}
+
+/// Finding objects (`tool` + `message`) still whole inside a stdout whose
+/// head the gate capture cut, so the envelope no longer parses.
+fn tail_capped_findings(stdout: &str) -> Vec<serde_json::Value> {
+    let mut found = Vec::new();
+    let mut index = 0;
+    while let Some(offset) = stdout[index..].find('{') {
+        let start = index + offset;
+        let mut stream =
+            serde_json::Deserializer::from_str(&stdout[start..]).into_iter::<serde_json::Value>();
+        match stream.next() {
+            Some(Ok(value)) => {
+                index = start + stream.byte_offset().max(1);
+                let mut nested = Vec::new();
+                if value.get("findings").is_some() {
+                    collect_failed_lint_findings(&value, 0, &mut nested);
+                    found.extend(nested.into_iter().cloned());
+                } else if value.get("tool").is_some_and(serde_json::Value::is_string)
+                    && value
+                        .get("message")
+                        .is_some_and(serde_json::Value::is_string)
+                {
+                    found.push(value);
+                } else {
+                    // Descend: the object may hold findings deeper inside.
+                    index = start + 1;
+                }
+            }
+            _ => index = start + 1,
+        }
+        if found.len() >= 64 {
+            break;
+        }
+    }
+    found
+}
+
+/// Walk a Homeboy result for lint outputs (`findings` arrays beside a
+/// non-passing verdict), bounded in depth.
+fn collect_failed_lint_findings<'a>(
+    value: &'a serde_json::Value,
+    depth: usize,
+    out: &mut Vec<&'a serde_json::Value>,
+) {
+    if depth > 8 {
+        return;
+    }
+    match value {
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_failed_lint_findings(item, depth + 1, out);
+            }
+        }
+        serde_json::Value::Object(object) => {
+            if let Some(findings) = object
+                .get("findings")
+                .and_then(serde_json::Value::as_array)
+                .filter(|_| object.get("passed") != Some(&serde_json::Value::Bool(true)))
+            {
+                let new_fingerprints = object
+                    .get("baseline_comparison")
+                    .and_then(|comparison| comparison.get("new_items"))
+                    .and_then(serde_json::Value::as_array)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|item| item.get("fingerprint")?.as_str())
+                            .collect::<Vec<_>>()
+                    })
+                    .filter(|fingerprints| !fingerprints.is_empty());
+                out.extend(
+                    findings
+                        .iter()
+                        .filter(|finding| finding.get("message").is_some_and(|m| m.is_string()))
+                        .filter(
+                            |finding| match (&new_fingerprints, finding.get("fingerprint")) {
+                                (Some(new), Some(serde_json::Value::String(fingerprint))) => {
+                                    new.contains(&fingerprint.as_str())
+                                }
+                                _ => true,
+                            },
+                        ),
+                );
+                return;
+            }
+            for child in object.values() {
+                collect_failed_lint_findings(child, depth + 1, out);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Bounded agent-facing listing of failed tests.

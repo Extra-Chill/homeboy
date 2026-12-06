@@ -2092,3 +2092,54 @@ fn unresolvable_comparison_ref_is_an_environment_failure() {
         AgentTaskGateFailureClassification::CandidateCode
     );
 }
+
+/// A failed `homeboy review lint` gate keeps its structured findings (file,
+/// line, rule, message) as its failure entries, for the operator projections
+/// and the gate-fix prompt alike, even when the capture cut the envelope's
+/// head (Extra-Chill/homeboy#20313).
+#[test]
+fn review_lint_gate_evidence_retains_structured_findings() {
+    let command = "homeboy review lint data-machine --changed-since origin/main";
+    let stdout = review_lint_failure_stdout();
+    let evidence = gate_failure_evidence(command, 1, &stdout, "", None);
+    assert_eq!(
+        evidence.classification,
+        AgentTaskGateFailureClassification::CandidateCode
+    );
+    let ids = evidence
+        .failed_tests
+        .iter()
+        .map(|finding| finding.id.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        ids,
+        vec![
+            "assets/js/editor.js:12 [eslint] jsdoc/require-param",
+            "inc/Abilities/Flow.php:88 [phpcs] WordPress.Security.EscapeOutput.OutputNotEscaped",
+            "inc/Core/Steps.php:141 [phpstan] function.alreadyNarrowedType",
+        ]
+    );
+    assert_eq!(evidence.failed_tests[2].file, "inc/Core/Steps.php:141");
+    assert!(evidence.failed_tests[2]
+        .message
+        .contains("is_array() with array will always evaluate to true"));
+    assert!(evidence.agent_feedback.contains("These findings failed"));
+    assert!(evidence
+        .agent_feedback
+        .contains("Missing JSDoc @param \"props\" declaration."));
+    assert!(!evidence.summary.contains("passing component finding"));
+
+    // The capture keeps only the stdout tail; findings still whole survive.
+    let start = stdout.rfind("\"findings\": [\n      {").unwrap() + 14;
+    let capped = gate_failure_evidence(command, 1, &stdout[start..], "", None);
+    assert_eq!(capped.failed_tests.len(), 3, "{:?}", capped.failed_tests);
+    assert!(!capped
+        .failed_tests
+        .iter()
+        .any(|finding| finding.message.contains("passing component")));
+
+    // A plain failing command names no findings.
+    assert!(gate_failure_evidence("./verify", 1, "boom {", "", None)
+        .failed_tests
+        .is_empty());
+}
