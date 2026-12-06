@@ -138,13 +138,34 @@ pub(crate) fn validate_cook_request_with_provenance(
     validate_cook_request(args, provenance, cook_title_policy(args))
 }
 
-/// The static reviewer-safe gate rule (#15672). It is pure and local, so every
-/// submission applies it before any handoff, including `cook --detach`, whose
-/// detached child would otherwise fail after the handoff (#20235). The Cook
-/// spine enforces it too.
-pub(crate) fn validate_cook_reviewer_visible_gates(
-    args: &AgentTaskCookArgs,
-) -> homeboy::core::Result<()> {
+/// The static Cook gate rules: a finalizing Cook declares a deterministic gate,
+/// and every gate is reviewer-safe (#15672). They are pure and local, so every
+/// submission applies them before any handoff, including `cook --detach`, whose
+/// detached child would otherwise fail after the handoff (#20235, #20293). The
+/// Cook spine enforces the reviewer-safe rule too.
+pub(crate) fn validate_cook_static_gates(args: &AgentTaskCookArgs) -> homeboy::core::Result<()> {
+    validate_cook_has_deterministic_gate(args)?;
+    validate_cook_reviewer_visible_gates(args)
+}
+
+fn validate_cook_has_deterministic_gate(args: &AgentTaskCookArgs) -> homeboy::core::Result<()> {
+    if !args.gates.has_deterministic_gate() && !args.repro.is_declared() && !args.no_finalize {
+        return Err(homeboy::core::Error::validation_invalid_argument(
+            "verify",
+            "agent-task cook requires at least one deterministic --verify or --private-verify gate before it can commit, push, and open a PR",
+            None,
+            Some(vec![
+                "Provide a deterministic verification gate, e.g. --verify \"homeboy review test <component>\"."
+                    .to_string(),
+                "Use --no-finalize for a read-only Cook that will not commit, push, or open a PR."
+                    .to_string(),
+            ]),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_cook_reviewer_visible_gates(args: &AgentTaskCookArgs) -> homeboy::core::Result<()> {
     homeboy::agents::agent_task_service::validate_reviewer_visible_gates(
         &args.gates.visible_programs()?,
         None,
@@ -247,20 +268,7 @@ fn validate_cook_request(
         &dispatch.tasks,
         dispatch.core.tasks_json.as_deref(),
     )?;
-    if !args.gates.has_deterministic_gate() && !args.repro.is_declared() && !args.no_finalize {
-        return Err(homeboy::core::Error::validation_invalid_argument(
-            "verify",
-            "agent-task cook requires at least one deterministic --verify or --private-verify gate before it can commit, push, and open a PR",
-            None,
-            Some(vec![
-                "Provide a deterministic verification gate, e.g. --verify \"homeboy review test <component>\"."
-                    .to_string(),
-                "Use --no-finalize for a read-only Cook that will not commit, push, or open a PR."
-                    .to_string(),
-            ]),
-        ));
-    }
-    validate_cook_reviewer_visible_gates(args)?;
+    validate_cook_static_gates(args)?;
     // Resolve against the same filtered rotation policy that compilation uses,
     // while Cook is still in its no-side-effect validation phase.
     let configured_rotations =

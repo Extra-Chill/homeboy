@@ -887,7 +887,7 @@ pub(super) use super::run_execution::validate_cook_subjects;
 pub(crate) use super::run_execution::{precheck_cook_submission, prepare_cook_request};
 pub(crate) use super::run_execution::{run_cook, CookEntryContext};
 pub(crate) use super::run_execution::{
-    validate_cook_request_with_provenance, validate_cook_reviewer_visible_gates,
+    validate_cook_request_with_provenance, validate_cook_static_gates,
 };
 #[cfg(test)]
 pub(super) use super::run_preview::append_preview_lifecycle_replay_argv;

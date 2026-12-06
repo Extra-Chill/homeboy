@@ -1636,12 +1636,13 @@ impl CliRuntime {
             if let crate::commands::agent_task::AgentTaskCommand::Cook(cook) = &agent_task.command {
                 cook.export_lab_admission();
                 // `--detach` returns before admission, so it applies only the
-                // pure reviewer-safe gate rule here; its detached child runs
-                // the full validation (#20235).
+                // pure static gate rules here (a deterministic gate exists and
+                // every gate is reviewer-safe); its detached child runs the
+                // full validation (#20235, #20293).
                 let validation = if cook.preview {
                     Ok(())
                 } else if cook.detach {
-                    crate::commands::agent_task::run::validate_cook_reviewer_visible_gates(cook)
+                    crate::commands::agent_task::run::validate_cook_static_gates(cook)
                 } else {
                     crate::commands::agent_task::run::validate_cook_request_with_provenance(
                         cook,
@@ -6152,6 +6153,56 @@ mod tests {
             .expect("spawn Cook detach gate test")
             .join()
             .expect("Cook detach gate test");
+    }
+
+    /// #20293: `cook --detach` applies the deterministic-gate rule in the
+    /// submitting process, so a Cook with no `--verify` exits non-zero before
+    /// any handoff or durable Cook record exists.
+    #[test]
+    fn cook_detach_rejects_missing_gate_before_handoff() {
+        std::thread::Builder::new()
+            .name("cook-detach-missing-gate".to_string())
+            .stack_size(32 * 1024 * 1024)
+            .spawn(|| {
+                crate::test_support::with_isolated_home(|home| {
+                    let output = home.path().join("result.json");
+                    let exit = CliRuntime::new().run_from_args(argv(&[
+                        "homeboy",
+                        "--output",
+                        output.to_str().unwrap(),
+                        "agent-task",
+                        "cook",
+                        "--detach",
+                        "--backend",
+                        "fixture",
+                        "--prompt",
+                        "exercise the detached missing gate check",
+                        "--repo",
+                        "fixture",
+                        "--to-worktree",
+                        "fixture@task",
+                    ]));
+                    assert_eq!(exit, std::process::ExitCode::from(2));
+                    let result = std::fs::read_to_string(&output).expect("result");
+                    assert!(
+                        result.contains(
+                            "requires at least one deterministic --verify or --private-verify gate"
+                        ),
+                        "{result}"
+                    );
+                    assert!(!result.contains("handoff/v1"), "{result}");
+                    let store =
+                        homeboy::agents::agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()
+                            .expect("store");
+                    let records =
+                        homeboy::agents::agent_task_lifecycle::list_records_in_store(&store)
+                            .expect("records");
+                    assert!(records.is_empty(), "{records:?}");
+                });
+            })
+            .expect("spawn Cook detach missing gate test")
+            .join()
+            .expect("Cook detach missing gate test");
     }
 
     #[test]
