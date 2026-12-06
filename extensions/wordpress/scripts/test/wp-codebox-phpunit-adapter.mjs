@@ -19,12 +19,13 @@ import { configuredWpCodeboxPhpunitTimeoutSeconds } from '../lib/wp-codebox-phpu
 import { configuredWpCodeboxRuntimeCrashGraceSeconds, createWpCodeboxRuntimeCrashDetector } from '../lib/wp-codebox-runtime-crash.mjs';
 import { applyLocalWorkspaceDependenciesBeforePrepare } from '../lib/local-workspace-prepare.mjs';
 import { assertIsolatedDatabaseTarget } from '../lib/wordpress-database-isolation-guard.mjs';
+import { validateObjectSettings } from '../lib/wp-codebox-object-settings.mjs';
 
 import { createPhpunitSuiteResults, readPhpunitSuiteResults } from '../lib/phpunit-suite-results.mjs';
 
 const recordSuiteResults = createPhpunitSuiteResults(process.env.HOMEBOY_TEST_RESULTS_FILE);
 const require = createRequire(import.meta.url);
-const { preflightWpCodeboxCommand } = require('../../lib/wp-codebox-runtime-selection.js');
+const { formatWpCodeboxPreflightFailure, preflightWpCodeboxCommand } = require('../../lib/wp-codebox-runtime-selection.js');
 
 // Diagnostic codes that describe a managed runtime service which never became
 // usable, so nothing downstream of it could have run. `teardown-failed` is
@@ -48,6 +49,7 @@ const SCOPED_ZERO_TEST_CAUSES = new Set(['changed_file_filter_mismatch', 'change
 const MANAGED_DEFAULT_SUITE_TEST_DIRECTORY = 'tests';
 
 const settings = parseSettings(process.env.HOMEBOY_SETTINGS_JSON);
+validateObjectSettings(settings, 'wp_config_defines', 'bench_env', 'wp_codebox_database_service');
 // Fail closed before anything is prepared or installed: a DB target from the
 // host environment, bench_env, or wp_config_defines would install the test site
 // into that database instead of the one this runner provisions (#18886).
@@ -58,6 +60,7 @@ assertIsolatedDatabaseTarget({
 }, 'WordPress PHPUnit runner');
 const discoveryOnly = process.env.HOMEBOY_WORDPRESS_PHPUNIT_DISCOVERY_ONLY === '1';
 const phpunitTimeoutSeconds = configuredWpCodeboxPhpunitTimeoutSeconds(process.env, settings);
+const hostProcess = configuredHostProcess(settings);
 const runtimeCrashGraceSeconds = configuredWpCodeboxRuntimeCrashGraceSeconds(process.env, settings);
 const requestedComponentPath = required(process.env.HOMEBOY_COMPONENT_PATH, 'HOMEBOY_COMPONENT_PATH');
 const { componentPath, root, subpath, pluginSourceDirectory } = resolvePluginSource(requestedComponentPath, settings);
@@ -253,6 +256,10 @@ const options = clean({
   bootstrapMode: phpunitBootstrap.mode,
   projectBootstrap: phpunitBootstrap.projectBootstrap,
   multisite: discoveryOnly ? false : topology.multisite,
+  // Test runs already execute repository code natively on the runner
+  // (composer, npm, build steps), so PHP's exec()/proc_open() may reach the
+  // host shell there. Discovery only lists files and stays sandboxed.
+  hostProcess: discoveryOnly ? undefined : hostProcess,
   preloadFiles: managedPreloadFiles(phpunitBootstrap.mode, activeSuite.preloadFiles === null ? settings.wp_codebox_phpunit_preload_files : activeSuite.preloadFiles),
   mounts: [...canonicalMounts(settings.wp_codebox_phpunit_mounts), ...(managedDefaultSuiteMount ? [managedDefaultSuiteMount] : []), ...(!discoveryOnly ? [
     { source: harnessSource, target: '/wp-codebox-vendor', mode: 'readonly' },
@@ -264,7 +271,7 @@ Object.assign(options, phpunitAutoloadOptions(phpunitBootstrap.mode));
 try {
   const runtimePreflight = preflightWpCodeboxCommand(wpCodeboxCommand());
   if (!runtimePreflight.ready) {
-    throw new Error(`WP Codebox runtime preflight failed: ${runtimePreflight.reason}; required >=${runtimePreflight.required_version}, observed ${runtimePreflight.selected.version || 'unavailable'} at ${runtimePreflight.selected.path || 'no executable'}. Run homeboy extension setup wordpress.`);
+    throw new Error(formatWpCodeboxPreflightFailure(runtimePreflight, 'runtime'));
   }
   // Every other WordPress test backend announces itself (standalone-php,
   // node-test, package-script, and the core-dev wp-codebox runner). ca924281
@@ -668,7 +675,7 @@ function killChildGroup(child, signal) {
   }
 }
 function configuredSecretValues() {
-  const configured = settings.bench_env && typeof settings.bench_env === 'object' ? settings.bench_env : {};
+  const configured = settings.bench_env ?? {};
   const databaseSecretNames = databaseService?.secretEnv || [];
   return Object.entries({ ...process.env, ...configured })
     .filter(([name, value]) => typeof value === 'string' && value.length > 0 && (databaseSecretNames.includes(name) || (/(?:auth|cookie|credential|key|nonce|passw|secret|session|token)/i.test(name) && value.length >= 8)))
@@ -858,6 +865,15 @@ function parseSettings(value) {
   return parsed;
 }
 function json(value, fallback) { try { return value ? JSON.parse(value) : fallback; } catch { return fallback; } }
+// WP Codebox `runtime.hostProcess` for PHPUnit runs: `shell` (default) lets
+// PHP process functions run through the host shell; `none` keeps them sandboxed.
+function configuredHostProcess(configuration) {
+  const value = configuration.wp_codebox_host_process ?? 'shell';
+  if (value !== 'shell' && value !== 'none') {
+    throw new Error('wp_codebox_host_process must be "shell" or "none".');
+  }
+  return value;
+}
 function clean(value) { return Object.fromEntries(Object.entries(value).filter(([, entry]) => entry !== undefined && entry !== '' && !(Array.isArray(entry) && entry.length === 0))); }
 async function dependencyPaths(configuration, primarySources) {
   const configured = Array.isArray(configuration.validation_dependencies) ? configuration.validation_dependencies : [];
@@ -1126,11 +1142,8 @@ function suiteDeclaresFile(membership, relativeFile) {
 }
 function resolveDatabaseService(configuration, environment) {
   const value = configuration.wp_codebox_database_service;
-  if (value === undefined || value === null || (isObject(value) && Object.keys(value).length === 0)) {
+  if (value === undefined || Object.keys(value).length === 0) {
     return undefined;
-  }
-  if (!isObject(value)) {
-    throw new Error('wp_codebox_database_service must be an object');
   }
   const unknownKeys = Object.keys(value).filter((key) => !['provider', 'engine', 'allowed_hosts', 'secret_env'].includes(key));
   if (unknownKeys.length > 0) {
@@ -1207,7 +1220,7 @@ function resolveDatabaseService(configuration, environment) {
   }
   const secretEnv = [...new Set(Object.values(value.secret_env))];
   const allowedHosts = [...new Set(value.allowed_hosts.map((host) => host.toLowerCase()))];
-  const benchEnv = isObject(configuration.bench_env) ? configuration.bench_env : {};
+  const benchEnv = configuration.bench_env ?? {};
   const collisions = secretEnv.filter((name) => Object.hasOwn(benchEnv, name));
   if (collisions.length > 0) {
     throw new Error(`bench_env must not expose database service administration environment: ${collisions.join(', ')}`);

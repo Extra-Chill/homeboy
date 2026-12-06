@@ -59,7 +59,7 @@ impl DaemonServiceManager {
 /// delay must not become permission for a CLI to take over the store. Removing
 /// the daemon state directory explicitly resets this ownership declaration.
 pub(super) fn record_owner(manager: DaemonServiceManager) -> crate::error::Result<()> {
-    let path = super::state_path()?.with_file_name("service-manager-owner");
+    let path = crate::paths::daemon_state_file()?.with_file_name("service-manager-owner");
     std::fs::write(&path, manager.as_str()).map_err(|error| {
         crate::error::Error::internal_io(
             error.to_string(),
@@ -69,7 +69,7 @@ pub(super) fn record_owner(manager: DaemonServiceManager) -> crate::error::Resul
 }
 
 pub(super) fn refuse_managed_spawn() -> crate::error::Result<()> {
-    let path = super::state_path()?.with_file_name("service-manager-owner");
+    let path = crate::paths::daemon_state_file()?.with_file_name("service-manager-owner");
     match std::fs::read_to_string(&path) {
         Ok(manager) => Err(crate::error::Error::internal_unexpected(format!(
             "daemon is owned by service manager {}; Homeboy does not spawn its replacement",

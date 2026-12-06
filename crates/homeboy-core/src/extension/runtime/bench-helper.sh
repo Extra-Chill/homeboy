@@ -24,12 +24,12 @@ homeboy_bench_scenario_selected() {
     esac
 }
 
-# JSON shaping (artifact refs, responsiveness pings, and the BenchResults
+# JSON shaping (artifact refs and the BenchResults
 # envelope with its R-7 percentile metrics) runs in the running Homeboy binary,
 # exported to runners as HOMEBOY_RUNTIME_EXECUTABLE.
 homeboy_bench_runtime_json() {
     if [ -z "${HOMEBOY_RUNTIME_EXECUTABLE:-}" ]; then
-        echo "homeboy bench helper: HOMEBOY_RUNTIME_EXECUTABLE is required" >&2
+        echo "homeboy workload run --kind bench helper: HOMEBOY_RUNTIME_EXECUTABLE is required" >&2
         return 2
     fi
     "$HOMEBOY_RUNTIME_EXECUTABLE" __homeboy_runtime_json "$@"
@@ -37,17 +37,6 @@ homeboy_bench_runtime_json() {
 
 homeboy_bench_artifact_ref_json() {
     homeboy_bench_runtime_json bench-artifact-ref "${1:-}" "${2:-}" "${3:-}"
-}
-
-homeboy_bench_responsiveness_ping() {
-    local file="${HOMEBOY_BENCH_RESPONSIVENESS_FILE:-}"
-
-    [ -n "$file" ] || return 0
-    if [ -z "${__homeboy_bench_responsiveness_started_ms:-}" ]; then
-        __homeboy_bench_responsiveness_started_ms="$(homeboy_bench_runtime_json bench-now-ms)" || return 2
-    fi
-    homeboy_bench_runtime_json bench-responsiveness-ping "$file" \
-        "$__homeboy_bench_responsiveness_started_ms" "${1:-}"
 }
 
 homeboy_write_empty_bench_results() {

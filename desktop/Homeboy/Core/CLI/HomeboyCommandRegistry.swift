@@ -35,7 +35,6 @@ enum HomeboyCommandRegistry {
         "project pin rename",
         "project set",
         "project show",
-        "refactor rename",
         "release",
         "release changes",
         "release version show",
@@ -71,7 +70,7 @@ enum HomeboyCommandRegistry {
         "server set",
         "server show",
         "ssh",
-        "status",
+        "project status",
         "upgrade",
     ]
 

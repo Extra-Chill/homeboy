@@ -115,6 +115,7 @@ command -v "$NPM_BIN" >/dev/null 2>&1 || fail "npm executable not found on runne
 case "$NPM_BIN" in
     */*)
         NPM_DIR="$(cd "$(dirname "$NPM_BIN")" && pwd -P)" || fail "failed to resolve npm executable directory: $NPM_BIN"
+        NPM_BIN="$NPM_DIR/${NPM_BIN##*/}"
         PATH="$NPM_DIR:$PATH"
         export PATH
         ;;
@@ -183,11 +184,12 @@ git -C "$CANDIDATE_DIR" clean -ffdx --quiet || fail "failed to clean untracked b
 
 [ -f "$CANDIDATE_DIR/package-lock.json" ] || [ -f "$CANDIDATE_DIR/npm-shrinkwrap.json" ] || fail "WP Codebox source cache requires an npm lockfile (package-lock.json or npm-shrinkwrap.json) for deterministic npm ci: $SOURCE"
 
+# Run npm at the workspace root so it resolves the workspace lockfile correctly.
 echo "Installing WP Codebox dependencies..."
-"$NPM_BIN" --prefix "$CANDIDATE_DIR" ci --include=optional --no-fund --no-audit || fail "npm ci failed in $CANDIDATE_DIR"
+(cd "$CANDIDATE_DIR" && "$NPM_BIN" ci --include=optional --no-fund --no-audit) || fail "npm ci failed in $CANDIDATE_DIR"
 
 echo "Building WP Codebox packages..."
-"$NPM_BIN" --prefix "$CANDIDATE_DIR" run build || fail "npm run build failed in $CANDIDATE_DIR"
+(cd "$CANDIDATE_DIR" && "$NPM_BIN" run build) || fail "npm run build failed in $CANDIDATE_DIR"
 
 CLI="$CANDIDATE_DIR/packages/cli/dist/index.js"
 [ -x "$CLI" ] || fail "WP Codebox build did not produce executable CLI: $CLI"

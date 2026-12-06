@@ -459,6 +459,7 @@ fn agent_task_plan_config_linked_worktree_remains_git_backed_for_provider_start(
                 changed_since_base: None,
                 git_fetch_refs: Vec::new(),
                 snapshot_includes: Vec::new(),
+                exact_snapshot: false,
                 allow_dirty_lab_workspace: false,
                 validation_dependency_ids: None,
                 run_isolation_token: None,

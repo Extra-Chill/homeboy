@@ -8,9 +8,10 @@ use crate::resource_metrics::{
     MeasuredOutput,
 };
 use homeboy_core::job_cgroup::test_support::{
-    alive, assert_job_cgroups_removed, inside_delegated_scope, run_in_delegated_scope, survivors,
+    assert_job_cgroups_removed, inside_delegated_scope, run_in_delegated_scope, survivors,
     unique_sleep,
 };
+use homeboy_engine_primitives::command::process_is_running;
 use std::fs;
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
@@ -426,7 +427,10 @@ fn delegated_cancel_kills_escaped_descendants() {
     assert_eq!(output.metrics.isolation.as_deref(), Some("cgroup"));
     for path in [&session_pid, &orphan_pid] {
         let pid = ready(path).expect("descendant pid");
-        assert!(!alive(pid), "cancel left escaped descendant {pid}");
+        assert!(
+            !process_is_running(pid),
+            "cancel left escaped descendant {pid}"
+        );
     }
     assert_eq!(survivors(&sleep), Vec::<String>::new());
     assert!(

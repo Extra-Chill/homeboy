@@ -558,7 +558,7 @@ pub fn adopt_cook_candidate(
             super::cook_baseline::compare_gate_failures_to_verified_base(
                 &lifecycle_store.open_observation_initialized()?,
                 &mut promotion,
-                &options.gates.repro,
+                &options.gates,
                 &gate_root,
                 &candidate_base_sha,
                 options.gates.gate_timeout(),
@@ -780,32 +780,20 @@ pub fn adopt_cook_candidate(
         };
     }
     if feedback.status == AgentTaskCookLoopStatus::BaselineRed {
-        if promotion.finalization_eligible() {
-            // Continue directly to finalization below; this adoption already has
-            // durable baseline proof and must not spend another provider attempt.
-        } else {
-            let reason = super::cook_recovery::baseline_red_refusal(cook_id);
-            lifecycle_store.finish_candidate_adoption(
-                &record.run_id,
-                Some(reason.clone()),
-                false,
-            )?;
-            return Ok(stores.report(CookReportInput {
-                cook_id: cook_id.to_string(),
-                status: homeboy_core::cook_status::CookStatus::BaselineRed,
-                disposition: CookDisposition::Terminal,
-                attempts: vec![attempt],
-                finalization: None,
-                stop_reason: Some(reason),
-                exit_code: 1,
-                invocation_latest_run_id: Some(record.run_id.as_str()),
-            }));
-        }
+        let reason = super::cook_recovery::baseline_red_refusal(cook_id, &promotion);
+        lifecycle_store.finish_candidate_adoption(&record.run_id, Some(reason.clone()), false)?;
+        return Ok(stores.report(CookReportInput {
+            cook_id: cook_id.to_string(),
+            status: homeboy_core::cook_status::CookStatus::BaselineRed,
+            disposition: CookDisposition::Terminal,
+            attempts: vec![attempt],
+            finalization: None,
+            stop_reason: Some(reason),
+            exit_code: 1,
+            invocation_latest_run_id: Some(record.run_id.as_str()),
+        }));
     }
-    if feedback.status != AgentTaskCookLoopStatus::GreenCompleted
-        && !(feedback.status == AgentTaskCookLoopStatus::BaselineRed
-            && promotion.finalization_eligible())
-    {
+    if feedback.status != AgentTaskCookLoopStatus::GreenCompleted {
         // Name the verdict the feedback actually reached. Only a red declared
         // gate is a gate failure; green gates with another unmet requirement
         // must not be reported as failed verification (#9692).

@@ -1435,7 +1435,7 @@ mod tests {
             started_at: "2026-06-12T00:00:00Z".to_string(),
             finished_at: Some("2026-06-12T00:01:00Z".to_string()),
             status: "pass".to_string(),
-            command: Some("homeboy trace".to_string()),
+            command: Some("homeboy workload run --kind trace".to_string()),
             homeboy_version: Some("test-version".to_string()),
             ..Default::default()
         }

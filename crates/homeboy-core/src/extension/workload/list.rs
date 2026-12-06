@@ -9,7 +9,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::engine::run_dir::RunDir;
 use crate::error::{Error, Result};
-use crate::extension::invoke::{build_scenario_runner, ScenarioRunnerOptions};
+use crate::extension::invoke::{
+    build_scenario_runner, provision_declared_helpers, ScenarioRunnerOptions,
+};
 
 use super::env;
 use super::resolve::ResolvedWorkloadKind;
@@ -133,7 +135,7 @@ pub fn script_workloads(
     std::fs::create_dir_all(&artifact_dir).map_err(|error| {
         Error::internal_io(error.to_string(), Some(artifact_dir.display().to_string()))
     })?;
-    let runner = build_scenario_runner(ScenarioRunnerOptions {
+    let mut runner = build_scenario_runner(ScenarioRunnerOptions {
         execution_context: &resolved.extension,
         component: &resolved.context.component,
         path_override: Some(resolved.context.source_path.to_string_lossy().to_string()),
@@ -150,6 +152,9 @@ pub fn script_workloads(
     })?
     .env(env::KIND, &resolved.kind)
     .passthrough(false);
+    for helper in provision_declared_helpers(&resolved.config.runtime_helpers)? {
+        runner = runner.env(&helper.env_var, &helper.path);
+    }
     let output = runner.run()?;
     if !output.success {
         run_dir.finish(false);

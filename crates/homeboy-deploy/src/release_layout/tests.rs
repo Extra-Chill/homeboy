@@ -552,11 +552,11 @@ fn precondition_failure_falls_back_to_in_place_with_a_warning_and_evidence() {
     );
 }
 
-/// When a previously enabled layout later fails its precondition, the in-place
-/// flow replaces the managed symlink with a real directory and leaves the
-/// retained releases alone.
+/// A precondition that fails (for example a transient PHP-FPM connect error)
+/// while the target is already a managed release symlink must not run the
+/// in-place flow over it (#20288): the symlink flips to the new release.
 #[test]
-fn precondition_failure_after_layout_was_active_publishes_a_real_directory() {
+fn precondition_failure_over_a_managed_release_symlink_keeps_the_layout() {
     let fixture = Fixture::new();
     assert!(
         fixture
@@ -565,21 +565,42 @@ fn precondition_failure_after_layout_was_active_publishes_a_real_directory() {
     );
     let old = fixture.active_release();
 
-    let result = fixture.deploy("v2", &fixture.policy(Some(layout(Some("exit 1")))));
+    let result = fixture.deploy(
+        "v2",
+        &fixture.policy(Some(layout(Some(
+            "echo 'connect failed (Resource temporarily unavailable)'\nexit 1",
+        )))),
+    );
     assert!(result.success, "{:?}", result.error);
-    assert!(!result.warnings.is_empty());
-    assert!(!is_symlink(&fixture.target()));
+    assert!(
+        is_symlink(&fixture.target()),
+        "the managed symlink is never replaced by a real directory"
+    );
+    let new = fixture.active_release();
+    assert_ne!(new, old, "the symlink flips to the new release");
     assert_eq!(read(&fixture.target().join("main.txt")), "v2");
-    assert_eq!(fixture.releases(), vec![old.clone()]);
-    assert_eq!(
-        read(
-            &fixture
-                .release_base()
-                .join(&old)
-                .join(SLUG)
-                .join("main.txt")
-        ),
-        "v1"
+    assert_eq!(fixture.releases(), {
+        let mut both = vec![old.clone(), new.clone()];
+        both.sort();
+        both
+    });
+    assert!(
+        result
+            .warnings
+            .iter()
+            .any(|w| w.contains("precondition failed (exit 1)")
+                && w.contains("already a managed release symlink")
+                && w.contains("Resource temporarily unavailable")),
+        "{:?}",
+        result.warnings
+    );
+    assert!(
+        !result
+            .warnings
+            .iter()
+            .any(|w| w.contains("in-place exchange flow")),
+        "{:?}",
+        result.warnings
     );
 }
 

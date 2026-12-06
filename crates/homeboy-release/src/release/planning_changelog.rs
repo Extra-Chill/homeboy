@@ -195,7 +195,7 @@ fn read_changelog_for_release(
     changelog_path: &std::path::Path,
     dry_run: bool,
 ) -> Result<String> {
-    match homeboy_core::engine::local_files::local().read(changelog_path) {
+    match homeboy_core::engine::local_files::LocalFs::new().read(changelog_path) {
         Ok(content) => Ok(content),
         Err(err) if dry_run && is_file_not_found_error(&err) => {
             homeboy_core::log_status!(
@@ -257,10 +257,10 @@ pub(super) fn ensure_changelog_initialized(component: &Component, dry_run: bool)
     }
 
     if let Some(parent) = configured_path.parent() {
-        homeboy_core::engine::local_files::local().ensure_dir(parent)?;
+        homeboy_core::engine::local_files::LocalFs::new().ensure_dir(parent)?;
     }
 
-    homeboy_core::engine::local_files::local()
+    homeboy_core::engine::local_files::LocalFs::new()
         .write(&configured_path, changelog::INITIAL_CHANGELOG_CONTENT)?;
 
     // Stage the scaffold immediately. It is release-owned content that the

@@ -108,7 +108,7 @@ fn running_job(store: &JobStore, request: serde_json::Value) -> Uuid {
 /// A live, token-owned daemon whose build is older than this binary, with the
 /// given running jobs; returns its `daemon status`.
 fn stale_daemon_status(requests: &[serde_json::Value]) -> DaemonStatus {
-    let path = state_path().expect("state path");
+    let path = crate::paths::daemon_state_file().expect("state path");
     let _lock = acquire_daemon_owner_lock_at(&path, Duration::ZERO).expect("serve lock");
     let mut lease = write_state("127.0.0.1:31017".parse().unwrap(), None).expect("lease");
     lease.startup_token = "restart-safety-token".to_string();

@@ -136,8 +136,7 @@ These belong elsewhere, not in `/docs`:
 - CLAUDE.md / AGENTS.md (project root)
 - README.md (project root or component roots)
 - Build documentation (in code comments or separate dev docs)
-
-`docs/changelog.md` is the exception: it lives in `/docs` because `homeboy release` generates it. Never hand-edit it.
+- CHANGELOG.md (project root; `homeboy release` generates it and `homeboy release changelog` reads it, so never hand-edit it)
 
 ## Documentation Commands
 

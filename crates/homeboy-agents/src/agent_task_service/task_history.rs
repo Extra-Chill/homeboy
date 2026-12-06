@@ -361,7 +361,7 @@ pub fn is_github_pull_request_url(url: &str) -> bool {
     task_source_kind(url) == Some(TaskSourceKind::PullRequest)
 }
 
-fn matches_task_url(recorded: Option<&str>, query: &str) -> bool {
+pub(in crate::agent_task_service) fn matches_task_url(recorded: Option<&str>, query: &str) -> bool {
     recorded.is_some_and(|recorded| {
         recorded == query
             || (is_github_pull_request_url(query)
@@ -438,7 +438,9 @@ fn history_task_url(record: &AgentTaskRunRecord, recipes: &CookRecipeStore) -> O
     })
 }
 
-fn published_pr_url(record: &AgentTaskRunRecord) -> Option<String> {
+pub(in crate::agent_task_service) fn published_pr_url(
+    record: &AgentTaskRunRecord,
+) -> Option<String> {
     CookDelivery::from_run_metadata(&record.metadata)
         .and_then(|delivery| delivery.publication)
         .filter(|publication| publication.published)
@@ -665,7 +667,7 @@ mod tests {
 
     /// One cancel is terminal: a `candidate_recoverable` Cook whose
     /// continuation is claimed by a live owner stops holding its task URL
-    /// once its mission is fenced, and the claim is retired (#19738).
+    /// once its mission is fenced. The live claim remains until gate cleanup.
     #[test]
     fn fenced_continuing_cook_frees_its_task_url() {
         homeboy_core::test_support::with_isolated_home(|_| {
@@ -694,7 +696,8 @@ mod tests {
 
             admit(None).expect("a fenced Cook no longer holds its task URL");
             let record = store.read_record(cook).unwrap();
-            assert!(crate::agent_task_service::live_cook_continuation(&record).is_none());
+            let owner = crate::agent_task_service::live_cook_continuation(&record).unwrap();
+            assert!(owner.cancel_requested());
         });
     }
 

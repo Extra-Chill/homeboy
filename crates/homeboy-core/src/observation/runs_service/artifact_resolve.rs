@@ -16,11 +16,20 @@ pub fn resolve_artifact_for_run(
 ) -> Result<ArtifactRecord> {
     let run = require_run(store, run_id)?;
     crate::artifacts::index_remote_published_artifact_refs_for_run(store, &run.id)?;
-    let records = store.list_artifacts(&run.id)?;
-    select_artifact_record(&run.id, artifact_id, &records, |id| {
-        lookup_artifact_reference(&run.id, id)
+    resolve_recorded_artifact(store, &run.id, artifact_id)
+}
+
+/// Resolve already-recorded artifacts without indexing new references.
+pub fn resolve_recorded_artifact(
+    store: &ObservationStore,
+    run_id: &str,
+    artifact_id: &str,
+) -> Result<ArtifactRecord> {
+    let records = store.list_artifacts(run_id)?;
+    select_artifact_record(run_id, artifact_id, &records, |id| {
+        lookup_artifact_reference(run_id, id)
     })?
-    .ok_or_else(|| unknown_artifact_error(store, &run.id, artifact_id))
+    .ok_or_else(|| unknown_artifact_error(store, run_id, artifact_id))
 }
 
 fn selection_error(token: &str, message: impl Into<String>) -> Error {
@@ -535,16 +544,29 @@ fn unknown_artifact_error(store: &ObservationStore, run_id: &str, artifact_id: &
 
 /// Choose a named, absolute destination independently of storage filenames.
 fn artifact_output_path(artifact: &ArtifactRecord, output: Option<PathBuf>) -> Result<PathBuf> {
-    let name = artifact.metadata_json["name"]
-        .as_str()
-        .unwrap_or(&artifact.id);
-    // A recorded name is a label, never a directory or traversal instruction.
-    let name = Path::new(name)
-        .file_name()
-        .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| std::ffi::OsStr::new("artifact"));
-    let output = output.unwrap_or_else(|| PathBuf::from(name));
-    std::path::absolute(output).map_err(|error| Error::internal_io(error.to_string(), None))
+    if let Some(output) = output {
+        return std::path::absolute(output)
+            .map_err(|error| Error::internal_io(error.to_string(), None));
+    }
+    use crate::runner_download_cache::{
+        record_download_intent, resolve_runner_download_target, RunnerDownloadIntent,
+    };
+    let root = crate::paths::PathRoots::from_environment()?;
+    let target = resolve_runner_download_target(
+        root.artifacts(),
+        "controller",
+        &artifact.run_id,
+        artifact.metadata_json["name"].as_str(),
+        &artifact.id,
+    )?;
+    std::fs::create_dir_all(&target.cache_dir)
+        .map_err(|error| Error::internal_io(error.to_string(), None))?;
+    record_download_intent(
+        &target.cache_dir,
+        RunnerDownloadIntent::OperatorPull,
+        &artifact.id,
+    );
+    Ok(target.file_path)
 }
 
 /// Copy a recorded local file, returning its absolute destination.
@@ -599,9 +621,7 @@ pub fn copy_local_file_artifact(
             Some(format!("open artifact {}", source.display())),
         )
     })?;
-    let mut writer = File::create(&output).map_err(|e| {
-        Error::internal_io(e.to_string(), Some(format!("create {}", output.display())))
-    })?;
+    let mut writer = artifact_temp_file(&output)?;
     io::copy(&mut reader, &mut writer).map_err(|e| {
         Error::internal_io(
             e.to_string(),
@@ -618,10 +638,7 @@ pub fn copy_local_file_artifact(
     writer.flush().map_err(|e| {
         Error::internal_io(e.to_string(), Some(format!("flush {}", output.display())))
     })?;
-    writer.sync_all().map_err(|e| {
-        Error::internal_io(e.to_string(), Some(format!("sync {}", output.display())))
-    })?;
-    drop(writer);
+    persist_artifact(writer, &output)?;
     if !output.is_file() {
         return Err(Error::internal_io(
             format!(
@@ -650,9 +667,12 @@ pub fn download_remote_artifact(
     artifact: ArtifactRecord,
     output: Option<PathBuf>,
 ) -> Result<ArtifactFetchOutcome> {
-    let output = artifact_output_path(&artifact, output)?;
+    let output = output
+        .map(std::path::absolute)
+        .transpose()
+        .map_err(|error| Error::internal_io(error.to_string(), None))?;
     let download = runner_evidence::with_runner_evidence(|p| {
-        p.download_remote_artifact(&artifact.path, Some(output))
+        p.download_remote_artifact(&artifact.path, output)
     })?;
     Ok(ArtifactFetchOutcome {
         run_id: artifact.run_id,
@@ -672,6 +692,11 @@ pub fn download_public_artifact(
     artifact: ArtifactRecord,
     output: Option<PathBuf>,
 ) -> Result<ArtifactFetchOutcome> {
+    let mut response = open_public_artifact(&artifact)?;
+    write_public_artifact(artifact, output, &mut response)
+}
+
+pub fn open_public_artifact(artifact: &ArtifactRecord) -> Result<reqwest::blocking::Response> {
     let url = artifact
         .url
         .as_deref()
@@ -704,7 +729,7 @@ pub fn download_public_artifact(
         crate::http_probe::blocking_client(PUBLIC_ARTIFACT_FETCH_TIMEOUT).map_err(|err| {
             Error::internal_unexpected(format!("build public artifact client: {err}"))
         })?;
-    let mut response = client.get(parsed.clone()).send().map_err(|err| {
+    let response = client.get(parsed).send().map_err(|err| {
         Error::internal_unexpected(format!("fetch public artifact {}: {err}", artifact.id))
     })?;
     if !response.status().is_success() {
@@ -719,6 +744,14 @@ pub fn download_public_artifact(
             None,
         ));
     }
+    Ok(response)
+}
+
+fn write_public_artifact(
+    artifact: ArtifactRecord,
+    output: Option<PathBuf>,
+    response: &mut reqwest::blocking::Response,
+) -> Result<ArtifactFetchOutcome> {
     if response
         .content_length()
         .is_some_and(|size| size > MAX_PUBLIC_ARTIFACT_BYTES)
@@ -745,12 +778,7 @@ pub fn download_public_artifact(
             )
         })?;
     }
-    let mut writer = File::create(&output).map_err(|err| {
-        Error::internal_io(
-            err.to_string(),
-            Some(format!("create {}", output.display())),
-        )
-    })?;
+    let mut writer = artifact_temp_file(&output)?;
     let copied = io::copy(
         &mut response.by_ref().take(MAX_PUBLIC_ARTIFACT_BYTES + 1),
         &mut writer,
@@ -762,8 +790,6 @@ pub fn download_public_artifact(
         )
     })?;
     if copied > MAX_PUBLIC_ARTIFACT_BYTES {
-        drop(writer);
-        std::fs::remove_file(&output).ok();
         return Err(Error::validation_invalid_argument(
             "artifact_id",
             format!(
@@ -777,9 +803,7 @@ pub fn download_public_artifact(
     writer.flush().map_err(|err| {
         Error::internal_io(err.to_string(), Some(format!("flush {}", output.display())))
     })?;
-    writer.sync_all().map_err(|err| {
-        Error::internal_io(err.to_string(), Some(format!("sync {}", output.display())))
-    })?;
+    persist_artifact(writer, &output)?;
     Ok(ArtifactFetchOutcome {
         run_id: artifact.run_id,
         artifact_id: artifact.id,
@@ -794,6 +818,33 @@ pub fn download_public_artifact(
         sha256: artifact.sha256,
         artifact_ref: None,
     })
+}
+
+fn artifact_temp_file(output: &Path) -> Result<tempfile::NamedTempFile> {
+    tempfile::NamedTempFile::new_in(output.parent().unwrap_or_else(|| Path::new("/"))).map_err(
+        |error| {
+            Error::internal_io(
+                error.to_string(),
+                Some(format!("create temporary file for {}", output.display())),
+            )
+        },
+    )
+}
+
+fn persist_artifact(file: tempfile::NamedTempFile, output: &Path) -> Result<()> {
+    file.as_file().sync_all().map_err(|error| {
+        Error::internal_io(
+            error.to_string(),
+            Some(format!("sync {}", output.display())),
+        )
+    })?;
+    file.persist(output).map_err(|error| {
+        Error::internal_io(
+            error.error.to_string(),
+            Some(format!("write {}", output.display())),
+        )
+    })?;
+    Ok(())
 }
 
 /// Classify an artifact's storage so callers can decide between local

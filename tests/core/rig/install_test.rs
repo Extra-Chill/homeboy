@@ -556,9 +556,7 @@ mod install_flows {
             package.path().join("rigs/schema-bad/rig.json"),
             r#"{
             "id": "schema-bad",
-            "app_launcher": {
-                "platform": "macos"
-            }
+            "symlinks": [{ "link": "/tmp/schema-bad" }]
         }"#,
         )
         .expect("rig json");
@@ -710,7 +708,7 @@ mod install_flows {
         .expect("install");
         let rig = load(&test_config_root(), "lint-conflict").expect("load rig");
 
-        // Both `rig lint` and the full `rig check` surface the package lint failure.
+        // Both `rig check --static` and the full `rig check` surface the package lint failure.
         for (label, report) in [
             ("lint", run_lint(&rig).expect("lint report")),
             ("check", run_check(&rig).expect("check report")),

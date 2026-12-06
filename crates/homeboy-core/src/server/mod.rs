@@ -389,10 +389,7 @@ entity_crud!(Server; merge);
 pub fn find_by_host(host: &str) -> Option<Server> {
     list().ok()?.into_iter().find(|s| s.host == host)
 }
-
-pub fn key_path(id: &str) -> Result<std::path::PathBuf> {
-    paths::key(id)
-}
+pub use paths::key as key_path;
 
 pub fn set_identity_file(id: &str, identity_file: Option<String>) -> Result<Server> {
     let mut server = load(id)?;

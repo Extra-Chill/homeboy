@@ -12,39 +12,31 @@ use homeboy_core::rig_provider::{register_rig_provider, RigProvider};
 use homeboy_core::Result;
 use serde_json::{json, Value};
 
-/// Each provider method answers one HTTP request, which is one unit of work,
-/// so this is a boundary resolution rather than an ambient one (#7505). It is
-/// per-call: the provider is a long-lived singleton and capturing a root at
-/// registration would pin it to whatever home happened to be current then.
-fn config_root() -> Result<std::path::PathBuf> {
-    paths::homeboy()
-}
-
 struct RigProviderImpl;
 
 impl RigProvider for RigProviderImpl {
     fn rig_list_json(&self) -> Result<Value> {
-        Ok(json!(crate::list(&config_root()?)?))
+        Ok(json!(crate::list(&paths::homeboy()?)?))
     }
 
     fn rig_show_json(&self, id: &str) -> Result<Value> {
-        Ok(json!(crate::load(&config_root()?, id)?))
+        Ok(json!(crate::load(&paths::homeboy()?, id)?))
     }
 
     fn rig_check_json(&self, id: &str) -> Result<Value> {
-        let rig = crate::load(&config_root()?, id)?;
+        let rig = crate::load(&paths::homeboy()?, id)?;
         Ok(json!(crate::runner::run_check(&rig)?))
     }
 
     fn rig_ids(&self) -> Result<Vec<String>> {
-        Ok(crate::list(&config_root()?)?
+        Ok(crate::list(&paths::homeboy()?)?
             .into_iter()
             .map(|rig| rig.id)
             .collect())
     }
 
     fn resolve_rig_component_records(&self, rig_id: &str) -> Result<Vec<Component>> {
-        let spec = crate::load(&config_root()?, rig_id)?;
+        let spec = crate::load(&paths::homeboy()?, rig_id)?;
         let mut components = Vec::new();
         for (component_id, component_spec) in spec.components.iter() {
             let local_path = crate::expand::expand_vars(&spec, &component_spec.path);

@@ -67,10 +67,10 @@ install_wp_codebox() {
             return 1
         fi
         result="$(node - "${selection_module}" "${bin_path}" <<'NODE'
-const { preflightWpCodeboxCommand } = require(process.argv[2]);
+const { formatWpCodeboxPreflightFailure, preflightWpCodeboxCommand } = require(process.argv[2]);
 const result = preflightWpCodeboxCommand([process.argv[3]]);
 if (!result.ready) {
-  process.stdout.write(`WP Codebox ${result.reason}: required >=${result.required_version}, observed ${result.selected.version || 'unavailable'} at ${result.selected.path || 'no executable'}. Run ${result.remediation}.\n`);
+  process.stdout.write(`${formatWpCodeboxPreflightFailure(result)}\n`);
   process.exit(1);
 }
 NODE
@@ -118,6 +118,32 @@ NODE
 
     wp_codebox_authority_digest() {
         node -e 'const { createHash } = require("node:crypto"); process.stdout.write(createHash("sha256").update(process.argv[1]).digest("hex"));' "$1"
+    }
+
+    # The release artifact is hundreds of megabytes and GitHub's CDN can serve
+    # it slower than the setup timeout allows. Download into a partial file
+    # keyed by its authority so an interrupted transfer resumes rather than
+    # restarting, both within this setup and in the next one when the setup
+    # timeout ends this run first. A stall fails within a minute and resumes.
+    download_wp_codebox_release_artifact() {
+        local url="$1"
+        local destination="$2"
+        local partial
+        partial="${destination}.$(wp_codebox_authority_digest "${url}" | cut -c1-16).part"
+        find "$(dirname -- "${destination}")" -maxdepth 1 -name "$(basename -- "${destination}").*.part" ! -path "${partial}" -delete 2>/dev/null || true
+        local attempt=1
+        local status
+        while :; do
+            curl -fsSL --connect-timeout 20 --speed-limit 1024 --speed-time 60 -C - "${url}" -o "${partial}" && { mv -f "${partial}" "${destination}"; return 0; }
+            status=$?
+            if [ "${attempt}" -ge 5 ]; then
+                echo "WP Codebox artifact download failed after ${attempt} attempts (curl exit ${status}); the next setup resumes from ${partial}" >&2
+                return "${status}"
+            fi
+            echo "WP Codebox artifact download attempt ${attempt} failed (curl exit ${status}); resuming" >&2
+            attempt=$((attempt + 1))
+            sleep 2
+        done
     }
 
     # Whether WP Codebox publishes a prebuilt CLI tarball for this platform is a
@@ -518,7 +544,7 @@ NODE
         echo "Installing WP Codebox CLI from ${source_authority_label}..."
         mkdir -p "${install_root}" "${bin_dir}"
 
-        if command -v curl >/dev/null 2>&1 && curl -fsIL "${download_url}" >/dev/null 2>&1 && curl -fsSL "${download_url}" -o "${artifact_path}"; then
+        if command -v curl >/dev/null 2>&1 && curl -fsIL "${download_url}" >/dev/null 2>&1 && download_wp_codebox_release_artifact "${download_url}" "${artifact_path}"; then
             release_artifact_downloaded=1
             rm -rf "${extract_dir}"
             mkdir -p "${extract_dir}"

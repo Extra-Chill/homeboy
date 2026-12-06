@@ -231,12 +231,7 @@ pub(super) fn selected_gate_environment(
         }
         set_isolated_environment_variable(&mut report, &mut values, "HOME", home);
     } else if !policy.extension_inputs.is_empty() {
-        return Err(Error::validation_invalid_argument(
-            "gate_environment.extension_inputs",
-            "extension inputs require HOME isolation",
-            None,
-            None,
-        ));
+        return Err(extension_inputs_require_isolated_home());
     }
     if policy.isolate_xdg {
         let root = root.expect("isolated gate environment scratch root");
@@ -498,7 +493,8 @@ pub(super) fn materialize_extension_inputs(
     report: &mut AgentTaskGateEnvironment,
     home: &Path,
     inputs: &[AgentTaskGateExtensionInput],
-) -> Result<()> {
+) -> Result<bool> {
+    let (report_inputs, has_relative_symlinks) = inspect_extension_inputs(home, inputs)?;
     // Reused invocation roots must not retain files or links written by an earlier gate.
     let config = home.join(".config/homeboy");
     if !inputs.is_empty() {
@@ -521,22 +517,63 @@ pub(super) fn materialize_extension_inputs(
             })?;
         }
     }
+    let mut copied_assets = std::collections::BTreeSet::new();
+    for (input, source, extension_identity) in report_inputs {
+        let destination = home.join(&input.destination);
+        copy_extension_input(&source, &destination)?;
+        if extension_tree_identity(&destination)? != extension_identity {
+            return Err(Error::invalid_argument(
+                "gate_environment.extension_inputs",
+                "extension input changed during materialization",
+            ));
+        }
+        for asset in &input.shared_assets {
+            let target = home.join(&asset.destination);
+            if copied_assets.insert(target.clone()) {
+                copy_extension_input(Path::new(&asset.source), &target)?;
+            }
+            if extension_tree_identity(&target)? != asset.identity {
+                return Err(Error::invalid_argument(
+                    "gate_environment.extension_inputs",
+                    "shared asset changed during materialization",
+                ));
+            }
+        }
+        report.extension_inputs.push(input);
+    }
+    Ok(has_relative_symlinks)
+}
+
+pub(super) fn extension_inputs_require_isolated_home() -> Error {
+    Error::invalid_argument(
+        "gate_environment.extension_inputs",
+        "extension inputs require HOME isolation",
+    )
+}
+
+pub(super) fn validate_extension_input_id(id: &str) -> Result<()> {
+    if id.trim().is_empty() || id.contains(['/', '\\', ':']) || id == "." || id == ".." {
+        return Err(Error::invalid_argument(
+            "gate_environment.extension_inputs",
+            format!("extension input id '{id}' must be a non-empty path-free name"),
+        ));
+    }
+    Ok(())
+}
+
+type InspectedExtensionInput = (AgentTaskGateExtensionInputProvenance, PathBuf, String);
+
+pub(super) fn inspect_extension_inputs(
+    home: &Path,
+    inputs: &[AgentTaskGateExtensionInput],
+) -> Result<(Vec<InspectedExtensionInput>, bool)> {
     let extensions = home.join(".config/homeboy/extensions");
+    let mut inspected = Vec::new();
+    let mut has_relative_symlinks = false;
     let mut ids = std::collections::BTreeSet::new();
     let mut shared_targets: BTreeMap<PathBuf, String> = BTreeMap::new();
     for input in inputs {
-        if input.id.trim().is_empty()
-            || input.id.contains(['/', '\\'])
-            || input.id == "."
-            || input.id == ".."
-        {
-            return Err(Error::validation_invalid_argument(
-                "gate_environment.extension_inputs",
-                "extension input ids must be non-empty path-free names",
-                Some(input.id.clone()),
-                None,
-            ));
-        }
+        validate_extension_input_id(&input.id)?;
         if !ids.insert(&input.id) {
             return Err(Error::validation_invalid_argument(
                 "gate_environment.extension_inputs",
@@ -546,6 +583,9 @@ pub(super) fn materialize_extension_inputs(
             ));
         }
         let source = Path::new(&input.source);
+        if let Some(expected) = &input.sealed_manifest {
+            verify_sealed_extension_package(source, &input.id, expected)?;
+        }
         if !source.is_absolute() || !source.is_dir() {
             return Err(Error::validation_invalid_argument(
                 "gate_environment.extension_inputs",
@@ -557,7 +597,8 @@ pub(super) fn materialize_extension_inputs(
         let resolved_source = source
             .canonicalize()
             .map_err(|error| Error::internal_io(error.to_string(), Some(input.source.clone())))?;
-        let extension_identity = extension_tree_identity(&resolved_source)?;
+        let (extension_identity, has_links) = inspect_extension_tree(&resolved_source)?;
+        has_relative_symlinks |= has_links;
         let mut shared_assets = Vec::new();
         for (path, asset_source) in
             homeboy_core::extension::lifecycle::shared_assets_for_extension_source(source)
@@ -581,7 +622,8 @@ pub(super) fn materialize_extension_inputs(
                     Some(format!("resolve declared shared asset {path}")),
                 )
             })?;
-            let identity = extension_tree_identity(&asset_source)?;
+            let (identity, has_links) = inspect_extension_tree(&asset_source)?;
+            has_relative_symlinks |= has_links;
             if shared_targets.iter().any(|(existing, expected)| {
                 (target.starts_with(existing) || existing.starts_with(&target))
                     && (existing != &target || expected != &identity)
@@ -607,7 +649,7 @@ pub(super) fn materialize_extension_inputs(
         let identity = if shared_assets.is_empty() {
             extension_identity.clone()
         } else {
-            let mut hasher = homeboy_engine_primitives::content_hash::sha256_hasher();
+            let mut hasher = homeboy_engine_primitives::content_hash::Sha256::default();
             hasher.update(b"homeboy/gate-extension-closure/v1\0");
             hasher.update(extension_identity.as_bytes());
             for asset in &shared_assets {
@@ -632,26 +674,8 @@ pub(super) fn materialize_extension_inputs(
             ));
         }
         let destination = extensions.join(&input.id);
-        copy_extension_input(&resolved_source, &destination)?;
-        if extension_tree_identity(&destination)? != extension_identity {
-            return Err(Error::invalid_argument(
-                "gate_environment.extension_inputs",
-                "extension input changed during materialization",
-            ));
-        }
-        for asset in &shared_assets {
-            let target = home.join(&asset.destination);
-            copy_extension_input(Path::new(&asset.source), &target)?;
-            if extension_tree_identity(&target)? != asset.identity {
-                return Err(Error::invalid_argument(
-                    "gate_environment.extension_inputs",
-                    "shared asset changed during materialization",
-                ));
-            }
-        }
-        report
-            .extension_inputs
-            .push(AgentTaskGateExtensionInputProvenance {
+        inspected.push((
+            AgentTaskGateExtensionInputProvenance {
                 id: input.id.clone(),
                 source: input.source.clone(),
                 source_revision,
@@ -659,20 +683,105 @@ pub(super) fn materialize_extension_inputs(
                 shared_assets,
                 destination: destination
                     .strip_prefix(home)
-                    .unwrap_or(&destination)
+                    .expect("isolated extension destination")
                     .display()
                     .to_string(),
-            });
+            },
+            resolved_source,
+            extension_identity,
+        ));
+    }
+    Ok((inspected, has_relative_symlinks))
+}
+
+/// Record path, kind and content without following links. The manifest is
+/// diagnostic evidence; the existing closure identity remains authoritative.
+pub(super) fn sealed_extension_manifest(
+    root: &Path,
+) -> Result<BTreeMap<PathBuf, GateExtensionPackageEntry>> {
+    use homeboy_engine_primitives::content_hash::{sha256_file, sha256_hex};
+    use GateExtensionPackageEntry::{Directory, File, Symlink};
+
+    let mut manifest = BTreeMap::new();
+    let mut directories = vec![root.to_owned()];
+    while let Some(directory) = directories.pop() {
+        let io = |error: std::io::Error| {
+            Error::internal_io(error.to_string(), Some(directory.display().to_string()))
+        };
+        for entry in fs::read_dir(&directory).map_err(io)? {
+            let entry = entry.map_err(io)?;
+            let path = entry.path();
+            let kind = entry.file_type().map_err(io)?;
+            let value = if kind.is_dir() {
+                directories.push(path.clone());
+                Directory
+            } else if kind.is_file() {
+                File(sha256_file(&path).map_err(|error| {
+                    Error::internal_io(error.to_string(), Some(path.display().to_string()))
+                })?)
+            } else if kind.is_symlink() {
+                let target = fs::read_link(&path).map_err(io)?;
+                Symlink(sha256_hex(target.as_os_str().as_encoded_bytes()))
+            } else {
+                continue;
+            };
+            manifest.insert(
+                path.strip_prefix(root).expect("package entry").to_owned(),
+                value,
+            );
+        }
+    }
+    Ok(manifest)
+}
+
+fn verify_sealed_extension_package(
+    source: &Path,
+    id: &str,
+    expected: &BTreeMap<PathBuf, GateExtensionPackageEntry>,
+) -> Result<()> {
+    let package = source
+        .parent()
+        .filter(|parent| parent.is_absolute())
+        .ok_or_else(|| {
+            Error::invalid_argument(
+                "gate_environment.extension_inputs",
+                "sealed extension source requires an absolute package directory",
+            )
+        })?;
+    let actual = if package.exists() {
+        sealed_extension_manifest(package)?
+    } else {
+        BTreeMap::new()
+    };
+    if let Some(path) = expected
+        .keys()
+        .chain(actual.keys())
+        .filter(|path| expected.get(*path) != actual.get(*path))
+        .min()
+    {
+        let change = match (expected.get(path), actual.get(path)) {
+            (_, None) => "missing",
+            (None, _) => "extra",
+            _ => "changed",
+        };
+        let mut error = Error::validation_invalid_argument(
+            "gate_environment.extension_inputs",
+            format!("extension input no longer matches the candidate gate identity: {change} package path '{}'", path.display()),
+            Some(id.to_owned()),
+            None,
+        );
+        error.details["entry_path"] = serde_json::json!(path);
+        return Err(error);
     }
     Ok(())
 }
 
 pub(super) fn extension_tree_identity(source: &Path) -> Result<String> {
-    pub(super) fn visit(
-        root: &Path,
-        path: &Path,
-        files: &mut Vec<(String, Vec<u8>)>,
-    ) -> Result<()> {
+    inspect_extension_tree(source).map(|(identity, _)| identity)
+}
+
+fn inspect_extension_tree(source: &Path) -> Result<(String, bool)> {
+    fn visit(root: &Path, path: &Path, entries: &mut Vec<(PathBuf, bool, Vec<u8>)>) -> Result<()> {
         for entry in fs::read_dir(path).map_err(|error| {
             Error::internal_io(
                 error.to_string(),
@@ -684,22 +793,20 @@ pub(super) fn extension_tree_identity(source: &Path) -> Result<String> {
             let metadata = fs::symlink_metadata(&path).map_err(|error| {
                 Error::internal_io(error.to_string(), Some(path.display().to_string()))
             })?;
+            let relative = path.strip_prefix(root).expect("extension tree entry");
             if metadata.file_type().is_symlink() {
-                return Err(Error::validation_invalid_argument(
-                    "gate_environment.extension_inputs",
-                    "extension inputs cannot contain symlinks",
-                    Some(path.display().to_string()),
-                    None,
+                let target = extension_symlink_target(root, &path)?;
+                entries.push((
+                    relative.to_owned(),
+                    true,
+                    target.as_os_str().as_encoded_bytes().to_vec(),
                 ));
-            }
-            if metadata.is_dir() {
-                visit(root, &path, files)?;
+            } else if metadata.is_dir() {
+                visit(root, &path, entries)?;
             } else if metadata.is_file() {
-                files.push((
-                    path.strip_prefix(root)
-                        .unwrap_or(&path)
-                        .display()
-                        .to_string(),
+                entries.push((
+                    relative.to_owned(),
+                    false,
                     fs::read(&path).map_err(|error| {
                         Error::internal_io(error.to_string(), Some(path.display().to_string()))
                     })?,
@@ -709,16 +816,75 @@ pub(super) fn extension_tree_identity(source: &Path) -> Result<String> {
         Ok(())
     }
 
-    let mut files = Vec::new();
-    visit(source, source, &mut files)?;
-    files.sort_by(|left, right| left.0.cmp(&right.0));
-    let mut hasher = homeboy_engine_primitives::content_hash::sha256_hasher();
-    for (path, bytes) in files {
-        hasher.update(path.as_bytes());
-        hasher.update([0]);
+    let root = source.canonicalize().map_err(|error| {
+        Error::internal_io(error.to_string(), Some(source.display().to_string()))
+    })?;
+    let mut entries = Vec::new();
+    visit(&root, &root, &mut entries)?;
+    let has_links = entries.iter().any(|(_, is_link, _)| *is_link);
+    // Keep the historical digest and ordering for trees without symlinks.
+    let mut hasher = homeboy_engine_primitives::content_hash::Sha256::default();
+    if has_links {
+        entries.sort_by(|left, right| left.0.as_os_str().cmp(right.0.as_os_str()));
+        hasher.update(b"homeboy/gate-extension-tree/v2\0");
+    } else {
+        entries.sort_by(|left, right| left.0.to_string_lossy().cmp(&right.0.to_string_lossy()));
+    }
+    for (path, is_link, bytes) in entries {
+        if has_links {
+            let path = path.as_os_str().as_encoded_bytes();
+            hasher.update([u8::from(is_link)]);
+            hasher.update((path.len() as u64).to_be_bytes());
+            hasher.update(path);
+            hasher.update((bytes.len() as u64).to_be_bytes());
+        } else {
+            hasher.update(path.to_string_lossy().as_bytes());
+            hasher.update([0]);
+        }
         hasher.update(bytes);
     }
-    Ok(format!("sha256:{:x}", hasher.finalize()))
+    Ok((format!("sha256:{:x}", hasher.finalize()), has_links))
+}
+
+fn extension_symlink_target(root: &Path, path: &Path) -> Result<PathBuf> {
+    use std::path::Component;
+
+    let invalid = |problem: &str| {
+        Error::invalid_argument(
+            "gate_environment.extension_inputs",
+            format!("extension input symlink '{}': {problem}", path.display()),
+        )
+    };
+    let target = fs::read_link(path)
+        .map_err(|error| Error::internal_io(error.to_string(), Some(path.display().to_string())))?;
+    let mut resolved = path.parent().expect("extension link parent").to_owned();
+    for part in target.components() {
+        match part {
+            Component::Prefix(_) | Component::RootDir => {
+                return Err(invalid("target must be relative"));
+            }
+            Component::ParentDir => {
+                // Resolve the prefix before applying `..`, which acts on the
+                // referent of a directory symlink, not its containing directory.
+                resolved = resolved
+                    .canonicalize()
+                    .map_err(|_| invalid("target does not resolve"))?;
+                if !resolved.starts_with(root) || resolved == root {
+                    return Err(invalid("target escapes the input root"));
+                }
+                resolved.pop();
+            }
+            Component::Normal(name) => resolved.push(name),
+            Component::CurDir => {}
+        }
+    }
+    let resolved = path
+        .canonicalize()
+        .map_err(|_| invalid("target does not resolve"))?;
+    if !resolved.starts_with(root) {
+        return Err(invalid("target escapes the input root"));
+    }
+    Ok(target)
 }
 
 pub(super) fn copy_extension_input(source: &Path, destination: &Path) -> Result<()> {
@@ -726,12 +892,35 @@ pub(super) fn copy_extension_input(source: &Path, destination: &Path) -> Result<
     // exposed to the gate. The copy is gate-owned because file permissions do
     // not provide a portable immutable boundary (and privileged processes can
     // always change them).
-    homeboy_core::io::copy_tree::copy_tree(
-        source,
-        destination,
-        "gate.extension_input.copy",
-        homeboy_core::io::copy_tree::EntryPolicy::CopyRegularFilesOnly,
-    )
+    fn copy(root: &Path, source: &Path, destination: &Path) -> Result<()> {
+        let io_error = |error: std::io::Error| {
+            Error::internal_io(
+                error.to_string(),
+                Some(format!("copy extension input {}", source.display())),
+            )
+        };
+        fs::create_dir_all(destination).map_err(io_error)?;
+        for entry in fs::read_dir(source).map_err(io_error)? {
+            let entry = entry.map_err(io_error)?;
+            let source = entry.path();
+            let destination = destination.join(entry.file_name());
+            let kind = entry.file_type().map_err(io_error)?;
+            if kind.is_symlink() {
+                let target = extension_symlink_target(root, &source)?;
+                create_rust_cache_symlink(&target, &destination, source.is_dir())
+                    .map_err(io_error)?;
+            } else if kind.is_dir() {
+                copy(root, &source, &destination)?;
+            } else if kind.is_file() {
+                fs::copy(&source, &destination).map_err(io_error)?;
+            }
+        }
+        Ok(())
+    }
+    let root = source.canonicalize().map_err(|error| {
+        Error::internal_io(error.to_string(), Some(source.display().to_string()))
+    })?;
+    copy(&root, &root, destination)
 }
 
 pub(super) fn preserved_environment_value(source: &str) -> Result<String> {

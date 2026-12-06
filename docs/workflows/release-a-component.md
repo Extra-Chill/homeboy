@@ -81,5 +81,4 @@ Use these intentionally. They are recovery/operator paths, not the default relea
 - [release command](../commands/release.md)
 - [version command](../commands/version.md)
 - [changes command](../commands/changes.md)
-- [changelog command](../commands/changelog.md)
 - [review workflow](review-a-branch.md)

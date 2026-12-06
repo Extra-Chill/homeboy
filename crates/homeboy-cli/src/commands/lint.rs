@@ -36,6 +36,10 @@ pub struct LintArgs {
     #[command(flatten)]
     pub extension_override: ExtensionOverrideArgs,
 
+    /// Return after durable handoff even when stdout is a terminal.
+    #[arg(long)]
+    pub no_wait: bool,
+
     /// Show compact summary instead of full output
     #[arg(long)]
     pub summary: bool,
@@ -102,6 +106,7 @@ impl LintArgs {
             },
             release_readiness_source: None,
             extension_override: ExtensionOverrideArgs::default(),
+            no_wait: false,
             summary: false,
             file: None,
             glob: None,
@@ -399,7 +404,7 @@ impl WorkflowObservationAdapter<homeboy_core::extension::lint::LintRunWorkflowRe
     for LintObservationAdapter
 {
     fn start_record(&self) -> NewRunRecord {
-        NewRunRecord::builder("lint")
+        homeboy::core::observation::NewRunRecordBuilder::new("lint")
             .component_id(self.component_id.clone())
             .command(self.command.clone())
             .cwd_path(&self.source_path)

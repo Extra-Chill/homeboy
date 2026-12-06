@@ -72,7 +72,7 @@ pub fn plan_workspace_pull(
 
     if !allowed_roots
         .iter()
-        .any(|root| path_is_within_root(&remote_path, root))
+        .any(|root| homeboy_core::paths::remote_path_is_within_root(&remote_path, root))
     {
         return Err(Error::validation_invalid_argument(
             "remote_path",
@@ -232,10 +232,6 @@ fn allowed_runner_workspace_roots(runner: &Runner) -> Result<Vec<String>> {
         ));
     }
     Ok(roots)
-}
-
-fn path_is_within_root(path: &str, root: &str) -> bool {
-    homeboy_core::paths::remote_path_is_within_root(path, root)
 }
 
 fn join_remote_path(base: &str, include: &str) -> String {

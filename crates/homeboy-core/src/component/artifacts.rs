@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Component as PathComponent, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
@@ -142,7 +142,7 @@ fn resolve_component_declaration(
         (Some(path), None) => Ok(vec![ResolvedDeclaration {
             label: artifact.label.clone(),
             source: "component".to_string(),
-            relative_path: normalize_relative_artifact_path(path)?,
+            relative_path: parse_cleanup_artifact_path(path)?,
         }]),
         (None, Some(pattern)) => resolve_glob_declaration(&artifact.label, pattern, component_path),
         (Some(_), Some(_)) => Err(Error::validation_invalid_argument(
@@ -165,7 +165,7 @@ fn resolve_glob_declaration(
     pattern: &str,
     component_path: &Path,
 ) -> Result<Vec<ResolvedDeclaration>> {
-    let pattern = normalize_relative_artifact_path(pattern)?;
+    let pattern = parse_cleanup_artifact_path(pattern)?;
     let absolute_pattern = component_path.join(&pattern).display().to_string();
     let entries = glob::glob(&absolute_pattern).map_err(|error| {
         Error::validation_invalid_argument(
@@ -184,7 +184,7 @@ fn resolve_glob_declaration(
         declarations.push(ResolvedDeclaration {
             label: label.to_string(),
             source: "component".to_string(),
-            relative_path: normalize_relative_artifact_path(&relative.to_string_lossy())?,
+            relative_path: parse_cleanup_artifact_path(&relative.to_string_lossy())?,
         });
     }
 
@@ -203,7 +203,7 @@ fn manifest_cleanup_artifacts(component: &Component) -> Vec<ResolvedDeclaration>
     let mut declarations = Vec::new();
 
     for (provider_id, cleanup_path) in super::inventory::build_cleanup_paths(component) {
-        let Ok(relative_path) = normalize_relative_artifact_path(&cleanup_path) else {
+        let Ok(relative_path) = parse_cleanup_artifact_path(&cleanup_path) else {
             continue;
         };
         declarations.push(ResolvedDeclaration {
@@ -216,21 +216,10 @@ fn manifest_cleanup_artifacts(component: &Component) -> Vec<ResolvedDeclaration>
     declarations
 }
 
-fn normalize_relative_artifact_path(path: &str) -> Result<String> {
+fn parse_cleanup_artifact_path(path: &str) -> Result<String> {
     let trimmed = path.trim().trim_end_matches('/');
-    let relative = Path::new(trimmed);
-    if trimmed.is_empty() || relative.is_absolute() {
-        return Err(invalid_artifact_path(path));
-    }
-    if relative.components().any(|component| {
-        matches!(
-            component,
-            PathComponent::ParentDir | PathComponent::RootDir | PathComponent::Prefix(_)
-        )
-    }) {
-        return Err(invalid_artifact_path(path));
-    }
-    Ok(trimmed.to_string())
+    crate::paths::normalize_repo_path(trimmed, crate::paths::RepoPathPolicy::Strict)
+        .ok_or_else(|| invalid_artifact_path(path))
 }
 
 fn invalid_artifact_path(path: &str) -> Error {

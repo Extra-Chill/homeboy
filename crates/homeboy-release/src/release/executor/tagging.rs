@@ -5,6 +5,7 @@
 
 use homeboy_core::component::Component;
 use homeboy_core::error::{Error, Result};
+use homeboy_engine_primitives::text::short_sha;
 
 use super::super::types::{ReleaseState, ReleaseStepResult};
 use super::version_targets::collect_head_version_mismatches;
@@ -293,12 +294,6 @@ fn build_existing_tag_failure(
     tag_name: &str,
     tag_state: ReleaseTagState,
 ) -> ReleaseStepResult {
-    let short_sha = |commit: &str| commit[..8.min(commit.len())].to_string();
-    let tag_commit_label = |commit: Option<&str>| {
-        commit
-            .map(&short_sha)
-            .unwrap_or_else(|| "absent".to_string())
-    };
     let github_release_label = match tag_state.github_release {
         Some(true) => "exists".to_string(),
         Some(false) => "not found".to_string(),
@@ -308,8 +303,8 @@ fn build_existing_tag_failure(
         format!(
             "Release tag {} already exists before release mutation. Local tag: {}; origin tag: {}; GitHub Release: {}. Refusing to mutate changelog/version files or create a duplicate release commit.",
             tag_name,
-            tag_commit_label(tag_state.local_tag_commit.as_deref()),
-            tag_commit_label(tag_state.remote_tag_commit.as_deref()),
+            tag_state.local_tag_commit.as_deref().map(short_sha).unwrap_or("absent"),
+            tag_state.remote_tag_commit.as_deref().map(short_sha).unwrap_or("absent"),
             github_release_label,
         )
     } else {
@@ -317,8 +312,8 @@ fn build_existing_tag_failure(
             "Release tag {} already exists but does not point at HEAD ({}). Local tag: {}; origin tag: {}; GitHub Release: {}. Refusing to move or overwrite the tag.",
             tag_name,
             short_sha(&tag_state.head_commit),
-            tag_commit_label(tag_state.local_tag_commit.as_deref()),
-            tag_commit_label(tag_state.remote_tag_commit.as_deref()),
+            tag_state.local_tag_commit.as_deref().map(short_sha).unwrap_or("absent"),
+            tag_state.remote_tag_commit.as_deref().map(short_sha).unwrap_or("absent"),
             github_release_label,
         )
     };

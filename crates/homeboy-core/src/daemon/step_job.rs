@@ -62,6 +62,10 @@ pub const STEP_LOG_FILE: &str = "step.log";
 /// The exit status atomically recorded by the child wrapper, including when
 /// its supervising daemon has restarted.
 pub const STEP_EXIT_FILE: &str = "exit.json";
+/// `step_outcome` of a step whose child ended by a signal rather than an
+/// exit: the wrapper records every exit in [`STEP_EXIT_FILE`], so a child
+/// that left no record was killed (#19282).
+pub const STEP_OUTCOME_SIGNALED: &str = "terminated_by_signal";
 /// The step's exact usage from its job cgroup, read before the cgroup goes.
 const STEP_USAGE_FILE: &str = "usage.json";
 
@@ -195,6 +199,11 @@ pub struct StepJobRequest {
     /// child steps (which need that capacity), or a declared light step.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub waits_for_children: bool,
+    /// Controller orchestration for Lab-placed work: its heavy work runs on a
+    /// Lab runner, so daemon admission gives it a bounded reserved slot
+    /// instead of waiting on controller-host load (#20178).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub orchestration: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
     /// Absolute working directory of the child.
@@ -237,6 +246,7 @@ impl StepJobRequest {
             key: key.into(),
             program: launchable_step_program(&program.into()),
             waits_for_children: false,
+            orchestration: false,
             args,
             cwd: cwd.into(),
             env,
@@ -409,6 +419,9 @@ struct StepJobCheckpoint {
     child: Option<StepChild>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     exit_code: Option<i32>,
+    /// The signal that ended the child, when this daemon reaped it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    exit_signal: Option<i32>,
 }
 
 impl StepJobCheckpoint {
@@ -419,6 +432,7 @@ impl StepJobCheckpoint {
             phase: StepPhase::Waiting,
             child: None,
             exit_code: None,
+            exit_signal: None,
         }
     }
 
@@ -584,6 +598,7 @@ fn lab_wait_standing(
         "eta_kind": eta.map(|_| "upper_bound_from_declared_budgets"),
         "effective_budget": lab.map(|reply| reply["effective_budget"].clone()),
         "active_slots": lab.map(|reply| reply["active_slots"].clone()),
+        "cpus": lab.map(|reply| reply["cpus"].clone()),
         "load_average_1m": lab.map(|reply| reply["load_average_1m"].clone()),
     })
 }
@@ -850,6 +865,7 @@ impl ControllerJobDriver for StepJobDriver {
             "estimated_start_at": progress.get("estimated_start_at").cloned().unwrap_or(Value::Null),
             "effective_budget": progress.get("effective_budget").cloned().unwrap_or(Value::Null),
             "active_slots": progress.get("active_slots").cloned().unwrap_or(Value::Null),
+            "cpus": progress.get("cpus").cloned().unwrap_or(Value::Null),
             "load_average_1m": progress.get("load_average_1m").cloned().unwrap_or(Value::Null),
         }))
     }
@@ -870,6 +886,8 @@ impl ControllerJobDriver for StepJobDriver {
                 "diagnostic": controller_job_driver::public_io_diagnostic(error),
                 "exit_code": error.details.get("exit_code").cloned().unwrap_or(Value::Null),
                 "step_outcome": error.details.get("step_outcome").cloned().unwrap_or(Value::Null),
+                "exit_signal": error.details.get("exit_signal").cloned().unwrap_or(Value::Null),
+                "log_bytes": error.details.get("log_bytes").cloned().unwrap_or(Value::Null),
                 "wait_reason": error.details.get("wait_reason").cloned().unwrap_or(Value::Null),
                 "runner_id": error.details.get("runner_id").cloned().unwrap_or(Value::Null),
                 "step_child": error.details.get("step_child").cloned().unwrap_or(Value::Null),
@@ -1180,7 +1198,7 @@ fn run_step(mut checkpoint: StepJobCheckpoint, job: &ControllerJobHandle) -> Res
 
     let mut child_wait = step_child_wait(&checkpoint.request);
     loop {
-        if job.is_cancelled() {
+        if super::replacement_stop::cancellation_actionable(job.job()) {
             record_cgroup_usage(&job_id, cgroup.as_ref());
             let _ = stop_child(&child, cgroup.as_ref());
             let _ = process.wait();
@@ -1191,6 +1209,7 @@ fn run_step(mut checkpoint: StepJobCheckpoint, job: &ControllerJobHandle) -> Res
         match process.try_wait() {
             Ok(Some(status)) => {
                 checkpoint.exit_code = status.code();
+                checkpoint.exit_signal = std::os::unix::process::ExitStatusExt::signal(&status);
                 break;
             }
             Ok(None) => std::thread::sleep(SUPERVISE_POLL),
@@ -1233,12 +1252,34 @@ fn finish(job_id: &str, checkpoint: StepJobCheckpoint) -> Result<Value> {
             error.details["exit_code"] = json!(code);
             Err(error)
         }
-        None => {
-            let mut error = Error::internal_unexpected("step child exit status is unknown");
-            error.details["step_outcome"] = json!("exit_status_unknown");
-            Err(error)
-        }
+        None => Err(signaled_step_error(job_id, checkpoint.exit_signal)),
     }
+}
+
+/// A child that ended without an exit status was killed: by `signal` when
+/// this daemon reaped it, otherwise before its wrapper could record an exit
+/// (a daemon adopting a child cannot observe the signal). The error names
+/// the outcome and what the child wrote, so an empty log is explained.
+fn signaled_step_error(job_id: &str, signal: Option<i32>) -> Error {
+    let log_bytes = step_job_dir(job_id)
+        .ok()
+        .and_then(|dir| std::fs::metadata(dir.join(STEP_LOG_FILE)).ok())
+        .map(|metadata| metadata.len());
+    let killed = match signal {
+        Some(signal) => format!("step child was killed by signal {signal}"),
+        None => "step child was killed before it recorded an exit status (its process tree was \
+                 signalled, e.g. when the daemon that launched it stopped)"
+            .to_string(),
+    };
+    let output = match log_bytes {
+        Some(0) => "; it wrote no output",
+        _ => "",
+    };
+    let mut error = Error::internal_unexpected(format!("{killed}{output}"));
+    error.details["step_outcome"] = json!(STEP_OUTCOME_SIGNALED);
+    error.details["exit_signal"] = json!(signal);
+    error.details["log_bytes"] = json!(log_bytes);
+    error
 }
 
 /// The cause a failed step child reported (#16273). A Homeboy command child
@@ -1511,6 +1552,7 @@ fn await_wait_with(
                             "estimated_start_at": estimated_start.map(|at| at.to_rfc3339()),
                             "effective_budget": queue["effective_budget"],
                             "active_slots": queue["active_slots"],
+                            "cpus": queue["cpus"],
                             "load_average_1m": queue["load_average_1m"],
                             "priority": step_priority(request),
                             "next_attempt_at": (chrono::Utc::now()
@@ -1638,7 +1680,7 @@ fn supervise_adopted(
     job: &ControllerJobHandle,
 ) -> Result<()> {
     loop {
-        if job.is_cancelled() {
+        if super::replacement_stop::cancellation_actionable(job.job()) {
             return stop_child(child, cgroup);
         }
         match child_state(child) {
@@ -1839,6 +1881,7 @@ const STEP_JOB_REQUEST_FIELDS: &[&str] = &[
     "key",
     "program",
     "waits_for_children",
+    "orchestration",
     "args",
     "cwd",
     "env",
@@ -1975,6 +2018,7 @@ mod forward_compat_tests {
         let mut full = request().with_linked_durable_run_id("linked");
         full.root_durable_run_id = Some("root".to_string());
         full.waits_for_children = true;
+        full.orchestration = true;
         full.allows_terminal_linked_run = true;
         full.wait = StepWait {
             not_before: Some("2026-01-01T00:00:00Z".to_string()),
@@ -2645,7 +2689,9 @@ mod tests {
                 .trim()
                 .parse()
                 .unwrap();
-            assert!(crate::process::pid_is_running(grandchild));
+            assert!(homeboy_engine_primitives::command::process_is_running(
+                grandchild
+            ));
             crate::daemon::cancel_controller_job(
                 harness.job().unwrap().id,
                 "test cancellation",
@@ -2655,13 +2701,63 @@ mod tests {
             let job = harness.wait_until_terminal().unwrap();
             assert_eq!(job.status, crate::api_jobs::JobStatus::Cancelled);
             let deadline = Instant::now() + Duration::from_secs(10);
-            while crate::process::pid_is_running(grandchild) {
+            while homeboy_engine_primitives::command::process_is_running(grandchild) {
                 assert!(
                     Instant::now() < deadline,
                     "grandchild survived cancellation"
                 );
                 std::thread::sleep(Duration::from_millis(20));
             }
+        });
+    }
+
+    /// #20228: a daemon stopping for replacement never signals a step's tree,
+    /// even when it observes a cancellation; its successor acts on that.
+    #[test]
+    fn a_stopping_daemon_never_signals_its_running_step() {
+        with_isolated_home(|home| {
+            let marker = home.path().join("grandchild.pid");
+            let script = format!("sleep 60 & echo $! > {}; wait", marker.display());
+            let request = request(&script, EnvMaterializationPlan::default());
+            register_step_job_driver();
+            let lease = format!("stopping-lease-{}", uuid::Uuid::new_v4());
+            let harness = ControllerJobHarness::durable_queued(
+                Arc::new(StepJobDriver),
+                to_value(&request).unwrap(),
+                &home.path().join("step-jobs.sqlite"),
+                &lease,
+            )
+            .unwrap();
+            harness.start_via_controller_boundary().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !marker.exists() {
+                assert!(Instant::now() < deadline, "grandchild never started");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            let grandchild: u32 = std::fs::read_to_string(&marker)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+
+            super::super::replacement_stop::mark_lease_stopping(&lease);
+            crate::daemon::cancel_controller_job(
+                harness.job().unwrap().id,
+                "cancelled while the daemon stops",
+                harness.store(),
+            )
+            .unwrap();
+            std::thread::sleep(Duration::from_millis(500));
+            let stopping = homeboy_engine_primitives::command::process_is_running(grandchild);
+            let still_running = !harness.job().unwrap().status.is_terminal();
+
+            // The successor acts on the cancellation once it owns the step.
+            super::super::replacement_stop::clear_lease_stopping(&lease);
+            let job = harness.wait_until_terminal().unwrap();
+            assert!(stopping, "a stopping daemon signalled its step's tree");
+            assert!(still_running, "a stopping daemon settled its step");
+            assert_eq!(job.status, crate::api_jobs::JobStatus::Cancelled);
         });
     }
 
@@ -2681,8 +2777,9 @@ mod tests {
     #[ignore = "inner half of cancelling_a_step_kills_its_whole_cgroup_with_zero_survivors"]
     fn delegated_step_cancel_kills_detached_descendants() {
         use crate::job_cgroup::test_support::{
-            alive, assert_job_cgroups_removed, inside_delegated_scope, survivors, unique_sleep,
+            assert_job_cgroups_removed, inside_delegated_scope, survivors, unique_sleep,
         };
+        use homeboy_engine_primitives::command::process_is_running;
         if !inside_delegated_scope() {
             return;
         }
@@ -2732,7 +2829,10 @@ mod tests {
             let job = harness.wait_until_terminal().unwrap();
 
             assert_eq!(job.status, crate::api_jobs::JobStatus::Cancelled);
-            assert!(!alive(detached), "cancel left detached child {detached}");
+            assert!(
+                !process_is_running(detached),
+                "cancel left detached child {detached}"
+            );
             assert_eq!(survivors(&sleep), Vec::<String>::new());
             assert_job_cgroups_removed(jobs);
         });
@@ -2893,6 +2993,87 @@ mod tests {
         });
     }
 
+    /// A step whose wrapper is killed records how it ended, never "unknown"
+    /// (#19282): the reaping daemon names the signal, and an adopting daemon,
+    /// which cannot observe it, still reports the kill and the empty log.
+    #[test]
+    fn a_killed_step_wrapper_reports_its_signal_and_empty_log() {
+        with_isolated_home(|home| {
+            let kill_wrapper = "sleep 1; kill -9 $PPID";
+            let error_of = |store: &crate::api_jobs::JobStore| {
+                store.pending_step_terminal_deliveries().unwrap()[0]
+                    .error
+                    .clone()
+                    .expect("step error")
+            };
+
+            let harness = step_harness(
+                &request(kill_wrapper, EnvMaterializationPlan::default()),
+                home.path(),
+            );
+            harness.start_via_controller_boundary().unwrap();
+            let job = harness.wait_until_terminal().unwrap();
+            assert_eq!(job.status, crate::api_jobs::JobStatus::Failed);
+            let error = error_of(harness.store());
+            assert_eq!(
+                error["message"].as_str(),
+                Some("step child was killed by signal 9; it wrote no output")
+            );
+            assert_eq!(error["data"]["step_outcome"], STEP_OUTCOME_SIGNALED);
+            assert_eq!(error["data"]["exit_signal"], 9);
+
+            let path = home.path().join("adopted-step-jobs.sqlite");
+            let request = request(kill_wrapper, EnvMaterializationPlan::default());
+            let harness = ControllerJobHarness::durable(
+                Arc::new(StepJobDriver),
+                to_value(&request).unwrap(),
+                &path,
+                "original-lease",
+            )
+            .unwrap();
+            let dir = step_job_dir(&harness.handle().job_id()).unwrap();
+            std::fs::create_dir_all(&dir).unwrap();
+            let log = std::fs::File::create(dir.join(STEP_LOG_FILE)).unwrap();
+            let mut process = step_command(&request, &dir)
+                .stdout(Stdio::from(log.try_clone().unwrap()))
+                .stderr(Stdio::from(log))
+                .spawn()
+                .unwrap();
+            let mut checkpoint = StepJobCheckpoint::waiting(request);
+            checkpoint.phase = StepPhase::Running;
+            checkpoint.child = Some(StepChild {
+                pid: process.id(),
+                start_identity: crate::process::process_start_identity(process.id())
+                    .unwrap()
+                    .unwrap(),
+            });
+            harness
+                .handle()
+                .checkpoint(to_value(&checkpoint).unwrap())
+                .unwrap();
+            let restarted = harness.reopen(&path, "replacement-lease").unwrap();
+            let reaper = std::thread::spawn(move || process.wait());
+            restarted.recover_after_restart();
+            let job = restarted.wait_until_terminal().unwrap();
+            reaper.join().unwrap().unwrap();
+            assert_eq!(job.status, crate::api_jobs::JobStatus::Failed);
+            let error = error_of(restarted.store());
+            assert!(
+                error["message"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("step child was killed before it recorded an exit status"),
+                "{error}"
+            );
+            assert!(error["message"]
+                .as_str()
+                .unwrap()
+                .ends_with("; it wrote no output"));
+            assert_eq!(error["data"]["step_outcome"], STEP_OUTCOME_SIGNALED);
+            assert_eq!(error["data"]["log_bytes"], 0);
+        });
+    }
+
     #[test]
     fn execution_step_pressure_waits_in_daemon_admission_queue() {
         with_isolated_home(|home| {
@@ -2927,7 +3108,9 @@ mod tests {
             assert_eq!(
                 events
                     .iter()
-                    .filter(|event| event.message.as_deref() == Some("waiting on Lab capacity"))
+                    .filter(|event| event.message.as_deref().is_some_and(
+                        |message| message.starts_with("waiting on controller host capacity")
+                    ))
                     .count(),
                 1
             );
@@ -2940,6 +3123,120 @@ mod tests {
                 crate::api_jobs::JobStatus::Succeeded
             );
             assert!(marker.exists());
+        });
+    }
+
+    /// Controller-host load the issue observed: 3.0 load per CPU on the
+    /// load-average fallback, against the default 1.0/CPU budget.
+    const CONTROLLER_LOAD_SAMPLE: &str =
+        r#"{"cpu":30000,"load_fallback":true,"observed_load_per_cpu":30000,"logical_cpus":18}"#;
+
+    fn execution_step(script: &str, orchestration: bool) -> StepJobRequest {
+        let mut step = request(script, EnvMaterializationPlan::default());
+        step.terminal_consumer = "agent-task.execution-step".into();
+        step.orchestration = orchestration;
+        step
+    }
+
+    /// #20178: controller-host load admits a Lab-placed orchestration step on
+    /// a reserved slot, while heavy local work still waits. Its wait event and
+    /// the Cook status projection name the controller host, its observed load
+    /// and the threshold, not Lab capacity.
+    #[test]
+    fn controller_load_admits_lab_orchestration_and_defers_local_work() {
+        with_isolated_home(|home| {
+            let _pressure = crate::test_support::EnvVarGuard::set(
+                crate::runner_pressure::SAMPLE_ENV,
+                CONTROLLER_LOAD_SAMPLE,
+            );
+            let orchestrated = home.path().join("orchestrated");
+            let harness = step_harness(
+                &execution_step(&format!("touch {}", orchestrated.display()), true),
+                home.path(),
+            );
+            harness.start_via_controller_boundary().unwrap();
+            assert_eq!(
+                harness.wait_until_terminal().unwrap().status,
+                crate::api_jobs::JobStatus::Succeeded
+            );
+            assert!(orchestrated.exists(), "orchestration step ran under load");
+
+            let local_marker = home.path().join("local");
+            let local = execution_step(&format!("touch {}", local_marker.display()), false);
+            let job = harness.admit_keyed(local.submission().unwrap()).unwrap();
+            crate::daemon::start_controller_job(job.id, harness.store()).unwrap();
+            assert_eq!(
+                harness.store().get(job.id).unwrap().status,
+                crate::api_jobs::JobStatus::Queued
+            );
+            assert!(!local_marker.exists(), "heavy local work stays deferred");
+
+            let events = harness.store().events(job.id).unwrap();
+            let wait = events
+                .iter()
+                .find(|event| {
+                    event
+                        .data
+                        .as_ref()
+                        .is_some_and(|data| data["status"] == "pending_resource_admission")
+                })
+                .expect("pressure wait event");
+            let message = wait.message.as_deref().unwrap();
+            assert!(message.contains("controller host"), "{message}");
+            assert!(!message.contains("Lab"), "{message}");
+            let projection = harness
+                .store()
+                .step_admission_wait(&local.key)
+                .unwrap()
+                .expect("status projection names the step's admission wait");
+            for data in [wait.data.as_ref().unwrap(), &projection] {
+                assert_eq!(data["pending_admission_reason"], "pressure", "{data}");
+                assert_eq!(data["host"], "controller", "{data}");
+                assert_eq!(data["host_role"], "controller", "{data}");
+                assert_eq!(data["observed_load_per_cpu"], 3.0, "{data}");
+                assert_eq!(data["load_per_cpu_threshold"], 1.0, "{data}");
+                assert_eq!(data["message"], message, "{data}");
+            }
+            assert_eq!(projection["reason"], "pressure");
+            assert_eq!(projection["job_id"], json!(job.id));
+            harness.cancel_keyed(job.id, "test cleanup").unwrap();
+        });
+    }
+
+    /// The orchestration lane is bounded: once its reserved slots are busy, a
+    /// further orchestration step waits on controller-host load like any other.
+    #[test]
+    fn orchestration_lane_is_bounded_by_its_reserved_slots() {
+        with_isolated_home(|home| {
+            let _pressure = crate::test_support::EnvVarGuard::set(
+                crate::runner_pressure::SAMPLE_ENV,
+                CONTROLLER_LOAD_SAMPLE,
+            );
+            let first = execution_step("sleep 30", true);
+            let harness = step_harness(&first, home.path());
+            let mut jobs = vec![harness.job().unwrap().id];
+            for _ in 1..=crate::api_jobs::ORCHESTRATION_ADMISSION_SLOTS {
+                let step = execution_step("sleep 30", true);
+                jobs.push(harness.admit_keyed(step.submission().unwrap()).unwrap().id);
+            }
+            for id in &jobs {
+                crate::daemon::start_controller_job(*id, harness.store()).unwrap();
+            }
+            let statuses = jobs
+                .iter()
+                .map(|id| harness.store().get(*id).unwrap().status)
+                .collect::<Vec<_>>();
+            let (overflow, admitted) = statuses.split_last().unwrap();
+            assert!(
+                admitted
+                    .iter()
+                    .all(|status| *status == crate::api_jobs::JobStatus::Running),
+                "{statuses:?}"
+            );
+            assert_eq!(*overflow, crate::api_jobs::JobStatus::Queued);
+            for id in jobs {
+                harness.cancel_keyed(id, "test cleanup").unwrap();
+            }
         });
     }
 
@@ -3035,9 +3332,11 @@ mod tests {
     fn not_before_holds_the_spawn() {
         with_isolated_home(|home| {
             let marker = home.path().join("started");
-            let at = chrono::Utc::now() + chrono::Duration::milliseconds(800);
+            // Use a whole-second deadline to match the portable `date +%s`.
+            let deadline = chrono::Utc::now().timestamp() + 2;
+            let at = chrono::DateTime::from_timestamp(deadline, 0).unwrap();
             let request = request(
-                &format!("touch {}", marker.display()),
+                &format!("date +%s > {}", marker.display()),
                 EnvMaterializationPlan::default(),
             )
             .with_wait(StepWait {
@@ -3046,10 +3345,10 @@ mod tests {
             });
             let harness = step_harness(&request, home.path());
             harness.start_via_controller_boundary().unwrap();
-            std::thread::sleep(Duration::from_millis(300));
-            assert!(!marker.exists(), "child started before not_before");
             harness.wait_until_terminal().unwrap();
-            assert!(marker.exists());
+            let started = std::fs::read_to_string(marker).unwrap();
+            let started: i64 = started.trim().parse().unwrap();
+            assert!(started >= deadline, "child started before not_before");
         });
     }
 
@@ -3383,7 +3682,7 @@ mod tests {
                 step_child_authorization(&path, id, &child).unwrap(),
                 StepChildAuthorization::Authorized
             );
-            let before = crate::api_jobs::JobStore::store_generation_at_path(&path).unwrap();
+            let before = crate::api_jobs::sql_store::store_generation_at_path(&path).unwrap();
             let mut other_pid = child.clone();
             other_pid.pid = pid + 1;
             assert_eq!(
@@ -3391,7 +3690,7 @@ mod tests {
                 StepChildAuthorization::Inert
             );
             assert_eq!(
-                crate::api_jobs::JobStore::store_generation_at_path(&path).unwrap(),
+                crate::api_jobs::sql_store::store_generation_at_path(&path).unwrap(),
                 before,
                 "authorization must be read-only"
             );

@@ -78,7 +78,7 @@ fn idle_shutdown_preserves_active_durable_jobs_then_reaps_after_completion() {
     // Never expose a queued, lease-less fixture to startup recovery.
     let job = jobs.create_running("idle-lifetime-active-regression");
     thread::sleep(Duration::from_secs(5));
-    let alive_with_active_work = homeboy_core::process::pid_is_running(pid);
+    let alive_with_active_work = homeboy_engine_primitives::command::process_is_running(pid);
     let active_status = jobs.get(job.id).unwrap().status;
     jobs.cancel(job.id, "regression fixture finished").unwrap();
     assert!(
@@ -192,11 +192,11 @@ fn find_key<'a>(value: &'a serde_json::Value, key: &str) -> Option<&'a serde_jso
 
 fn wait_for_process_exit(pid: u32) {
     let deadline = Instant::now() + Duration::from_secs(30);
-    while homeboy_core::process::pid_is_running(pid) && Instant::now() < deadline {
+    while homeboy_engine_primitives::command::process_is_running(pid) && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(100));
     }
     assert!(
-        !homeboy_core::process::pid_is_running(pid),
+        !homeboy_engine_primitives::command::process_is_running(pid),
         "daemon lifecycle must reap pid {pid}"
     );
 }

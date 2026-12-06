@@ -432,7 +432,6 @@ fn timed_fallback_preserves_agent_task_target_for_the_verified_local_outcome() {
                 job_overrides: homeboy_core::lab_offload::LabJobOverrides::default(),
             },
             None,
-            Box::new(homeboy_core::lab_routing::NoopLabDispatchObserver),
         )
         .expect("timed local outcome");
 
@@ -495,10 +494,10 @@ fn lab_request_for<'a>(args: &'a [String], explicit_runner: bool) -> LabOffloadR
 #[test]
 fn lab_routing_refuses_commands_without_a_lab_contract() {
     for (argv, explicit_runner) in [
-        (["homeboy", "status"], false),
-        (["homeboy", "unsupported-command"], true),
+        (["homeboy", "project", "status"].as_slice(), false),
+        (["homeboy", "unsupported-command"].as_slice(), true),
     ] {
-        let args = argv.map(str::to_string);
+        let args: Vec<_> = argv.iter().map(ToString::to_string).collect();
         let Err(err) = execute_lab_offload(lab_request_for(&args, explicit_runner)) else {
             panic!("{argv:?} must not run locally under Lab routing");
         };
@@ -596,7 +595,7 @@ fn lab_stream_truncation_requires_an_out_of_band_structured_result() {
         .artifacts
         .push(homeboy_core::api_jobs::JobArtifactMetadata {
             id: "024b0a9c-d639-4662-a727-a3a6a2970701".to_string(),
-            name: Some("fuzz_results".to_string()),
+            name: Some("workload_result".to_string()),
             path: Some("/tmp/fuzz-results.json".to_string()),
             url: None,
             mime: Some("application/json".to_string()),
@@ -624,7 +623,7 @@ fn lab_stream_truncation_requires_an_out_of_band_structured_result() {
         }],
     };
     let mut fuzz_ref = truncated_runner_exec_output();
-    fuzz_ref.runner_result = Some(runner_result("fuzz_result_envelope"));
+    fuzz_ref.runner_result = Some(runner_result("workload_result"));
 
     for (label, output) in [
         ("fuzz artifact", fuzz_artifact),
@@ -647,7 +646,7 @@ fn lab_structured_output_never_dirties_the_synced_checkout() {
     let checkout = "/srv/runner/workspaces/homeboy-core";
     for input in [checkout, "/srv/runner/workspaces/homeboy-core/"] {
         assert_eq!(
-            remote_lab_artifact_dir(input),
+            homeboy_lab_contract::lab_workspace_artifact_dir(input),
             "/srv/runner/workspaces/homeboy-core-homeboy-artifacts"
         );
     }
@@ -726,7 +725,7 @@ fn lab_cannot_proceed_error_names_runner_workspace_ref_dependency_and_fix_comman
         hints
             .iter()
             .any(|hint| hint.contains("homeboy runner status homeboy-lab")
-                && hint.contains("homeboy deps install")),
+                && hint.contains("homeboy component deps install")),
         "missing concrete Homeboy fix command: {hints:?}"
     );
 }

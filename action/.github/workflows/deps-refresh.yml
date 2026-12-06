@@ -41,7 +41,8 @@ jobs:
     if: ${{ github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'release:') }}
     runs-on: ubuntu-latest
     outputs:
-      route: ${{ steps.classify.outputs.route }}
+      release: ${{ steps.classify.outputs.release }}
+      pr: ${{ steps.classify.outputs.pr }}
       action-sha: ${{ steps.action-sha.outputs.sha }}
     steps:
       - name: Generate GitHub App token
@@ -103,46 +104,15 @@ jobs:
       - name: Preview dependency refresh
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
-        run: homeboy deps stack refresh --dry-run > "$RUNNER_TEMP/deps-refresh.json"
+        run: homeboy component deps stack refresh --dry-run > "$RUNNER_TEMP/deps-refresh.json"
 
       - name: Classify and render dependency refresh
         id: classify
         run: python3 .homeboy-action/scripts/deps/classify-refresh.py "$RUNNER_TEMP/deps-refresh.json" homeboy.json "$RUNNER_TEMP/deps-refresh.md" >> "$GITHUB_OUTPUT"
 
-      - name: Apply reviewable dependency refresh
-        if: steps.classify.outputs.route == 'pr'
-        env:
-          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
-        run: |
-          set -euo pipefail
-          homeboy deps stack refresh > "$RUNNER_TEMP/deps-refresh-applied.json"
-          python3 .homeboy-action/scripts/deps/classify-refresh.py "$RUNNER_TEMP/deps-refresh-applied.json" homeboy.json "$RUNNER_TEMP/deps-refresh.md"
-
-      - name: Run consumer gates
-        id: gates
-        if: steps.classify.outputs.route == 'pr'
-        continue-on-error: true
-        uses: ./.homeboy-action
-        with:
-          commands: review lint,review test
-          scope: full
-          app-token: ${{ steps.app-token.outputs.token || '' }}
-
-      - name: Open or update dependency PR
-        if: steps.classify.outputs.route == 'pr'
-        env:
-          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
-          BASE_BRANCH: ${{ github.event.repository.default_branch }}
-          GATE_OUTCOME: ${{ steps.gates.outcome }}
-        run: bash .homeboy-action/scripts/deps/upsert-pr.sh
-
-      - name: Require passing gates
-        if: steps.classify.outputs.route == 'pr' && steps.gates.outcome != 'success'
-        run: exit 1
-
   release:
     needs: refresh
-    if: needs.refresh.outputs.route == 'release'
+    if: needs.refresh.outputs.release == 'true'
     # A local `./` path in a called workflow resolves in the caller's repo
     # ("workflow was not found"), so name this repo explicitly.
     uses: Extra-Chill/homeboy-action/.github/workflows/release.yml@v2
@@ -152,3 +122,71 @@ jobs:
       dispatch-repo: ${{ inputs.dispatch-repo }}
       dispatch-event: ${{ inputs.dispatch-event || 'component-released' }}
     secrets: inherit
+
+  # Breaking edges are reviewed on their own. This job starts from the
+  # default branch after any non-breaking release, so released edges are
+  # already current and the PR carries only what still needs review. If the
+  # release failed, the PR falls back to carrying every outstanding edge.
+  pr:
+    needs: [refresh, release]
+    if: ${{ always() && needs.refresh.result == 'success' && needs.refresh.outputs.pr == 'true' && needs.release.result != 'cancelled' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Generate GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        continue-on-error: true
+        with:
+          client-id: ${{ secrets.HOMEBOY_APP_ID }}
+          private-key: ${{ secrets.HOMEBOY_APP_PRIVATE_KEY }}
+
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+          persist-credentials: false
+          token: ${{ steps.app-token.outputs.token || github.token }}
+
+      - name: Check out resolved action revision
+        uses: actions/checkout@v6
+        with:
+          repository: Extra-Chill/homeboy-action
+          ref: ${{ needs.refresh.outputs.action-sha }}
+          path: .homeboy-action
+
+      - name: Exclude nested action checkout from the working tree
+        run: echo '.homeboy-action/' >> .git/info/exclude
+
+      - name: Prepare Homeboy and consumer environment
+        uses: ./.homeboy-action
+        with:
+          commands: ','
+          app-token: ${{ steps.app-token.outputs.token || '' }}
+
+      - name: Apply reviewable dependency refresh
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+        run: |
+          set -euo pipefail
+          homeboy component deps stack refresh > "$RUNNER_TEMP/deps-refresh-applied.json"
+          python3 .homeboy-action/scripts/deps/classify-refresh.py "$RUNNER_TEMP/deps-refresh-applied.json" homeboy.json "$RUNNER_TEMP/deps-refresh.md"
+
+      - name: Run consumer gates
+        id: gates
+        continue-on-error: true
+        uses: ./.homeboy-action
+        with:
+          commands: review lint,review test
+          scope: full
+          app-token: ${{ steps.app-token.outputs.token || '' }}
+
+      - name: Open or update dependency PR
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+          BASE_BRANCH: ${{ github.event.repository.default_branch }}
+          GATE_OUTCOME: ${{ steps.gates.outcome }}
+        run: bash .homeboy-action/scripts/deps/upsert-pr.sh
+
+      - name: Require passing gates
+        if: steps.gates.outcome != 'success'
+        run: exit 1

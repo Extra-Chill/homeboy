@@ -40,6 +40,7 @@ mod tests {
                 "superseded_by_active_cook",
                 State::Succeeded,
             ),
+            (Superseded, "superseded", State::Succeeded),
             (Validated, "validated", State::PartialFailure),
             (NoCandidate, "no_candidate", State::PartialFailure),
             (

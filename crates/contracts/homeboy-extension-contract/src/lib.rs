@@ -25,9 +25,7 @@
 //! detail resolvers. [`exec_context`] belongs here too: it is the environment
 //! contract an extension script reads at execution time.
 //!
-//! Modules reached only indirectly are still part of this surface. `fuzz_config`
 //! is glob-imported by [`manifest`], and `runtime_helper` is reached through
-//! `fuzz_config` and `workload_kind`. [`workload_kind`] (the extension-declared
 //! `workloads.<kind>` sections) is manifest schema; [`workload_result`] (the
 //! generic envelope every kind's runner writes) is an extension-produced
 //! result.
@@ -81,7 +79,6 @@ pub mod bench_diagnostics;
 pub mod bench_distribution;
 pub mod bench_gate;
 pub mod bench_metric_preset;
-pub mod bench_responsiveness;
 pub mod bench_result;
 pub mod bench_results;
 pub mod bench_stage;
@@ -101,7 +98,6 @@ pub use bench_diagnostics::{
 pub use bench_distribution::BenchRunDistribution;
 pub use bench_gate::{BenchGate, BenchGateOp, BenchGateResult};
 pub use bench_metric_preset::{BenchMetricPolicyPreset, BenchMetricPolicyPresetKind};
-pub use bench_responsiveness::{BenchFailureMemorySample, BenchResponsivenessSummary};
 pub use bench_result::{
     BenchChildCommandFailure, BenchMemory, BenchMetricPhase, BenchMetricPolicy, BenchMetrics,
     BenchNodeRuntime, BenchProvenance, BenchProvenanceLink, BenchRunExecution, BenchRunnerMetadata,
@@ -123,13 +119,7 @@ pub use test_results::{MainTestWorkflowResult, TestCommandOutput, TestRunWorkflo
 pub use test_workflow::{
     ChangeType, DriftReport, DriftedTest, ProductionChange, RawTestOutput, TestBaselineComparison,
 };
-pub use trace_parsing::{
-    TraceArtifact, TraceAssertion, TraceAssertionStatus, TraceCanonicalCheck,
-    TraceComponentsProvenance, TraceDependencyProvenance, TraceEvent, TraceEvidenceMetadata,
-    TraceGitProvenance, TraceList, TraceRuntimeAssetProvenance, TraceScenario, TraceSpanDefinition,
-    TraceSpanResult, TraceSpanStatus, TraceStatus, TraceTemporalAssertionDefinition,
-    TraceToolchainProvenance,
-};
+pub use trace_parsing::{TraceAssertion, TraceAssertionStatus};
 pub mod ci_config;
 pub mod ci_context;
 pub mod lint_result;
@@ -146,7 +136,6 @@ pub mod exec_context;
 pub mod extension_contract_producer;
 pub mod external_check_detail_resolver;
 pub mod external_storage_retention;
-pub mod fuzz_config;
 pub mod hook_event;
 pub mod manifest;
 pub mod manifest_action_config;
@@ -211,8 +200,6 @@ pub mod source_metadata_repair;
 pub mod test_drift;
 pub mod test_inventory_config;
 pub mod trace_config;
-pub mod trace_preview;
-pub mod trace_results;
 pub mod trace_spec;
 pub mod update_output;
 pub mod version;
@@ -236,7 +223,7 @@ pub use manifest_test_config::{TestPassthroughFilter, TestPassthroughFilterStrat
 pub use runner_contract::{
     phase_failure_category_from_exit_code, phase_status_from_exit_code, ExtensionPhaseTiming,
     PhaseFailure, PhaseFailureCategory, PhaseReport, PhaseStatus, RunnerStepFilter,
-    VerificationPhase, GENERIC_INFRASTRUCTURE_FAILURE_MARKERS,
+    VerificationPhase, GENERIC_INFRASTRUCTURE_FAILURE_MARKERS, PHASE_INFRASTRUCTURE_EXIT_CODE,
 };
 pub use runtime_helper::RuntimeHelperRequirement;
 pub use test_drift::TestDriftConfig;

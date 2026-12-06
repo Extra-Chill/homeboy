@@ -21,6 +21,7 @@
 
 use homeboy_core::git::run_git_trimmed;
 use homeboy_core::git::run_git_trimmed_with_env;
+use homeboy_engine_primitives::text::short_sha;
 
 use homeboy_lifecycle_contract::RunExecutionState;
 use std::path::{Path, PathBuf};
@@ -141,11 +142,6 @@ pub(crate) fn require_destination_free_of_live_cook(
     })))
 }
 
-/// Whether another process holds the Cook's driver lock.
-pub(crate) fn cook_driver_is_live(cook_id: &str) -> Result<bool> {
-    super::cook::cook_driver_is_live(cook_id)
-}
-
 /// Classify the destination's native lifecycle owner. Returns `None` unless
 /// the worktree is a registry-owned task worktree provisioned by a different
 /// Cook's run that is durably terminal and did not succeed, and whose Cook is
@@ -164,7 +160,7 @@ pub(crate) fn prior_failed_attempt_owner(
         return Ok(None);
     };
     if let Some(owner_cook) = owner_cook.as_deref() {
-        if cook_driver_is_live(owner_cook)? {
+        if super::cook::cook_driver_is_live(owner_cook)? {
             return Ok(None);
         }
     }
@@ -332,7 +328,7 @@ fn preserved_candidate_ref(prior_run_id: &str, commit: &str) -> String {
             }
         })
         .collect();
-    let short = &commit[..commit.len().min(12)];
+    let short = short_sha(commit);
     format!("{PRESERVED_CANDIDATE_REF_PREFIX}/{run}/{short}")
 }
 

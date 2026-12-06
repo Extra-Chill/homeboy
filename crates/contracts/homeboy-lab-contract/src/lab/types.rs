@@ -7,7 +7,6 @@ pub const LAB_CAPABILITY_PLAYWRIGHT: &str = "playwright";
 /// this one is satisfied by the execution pipeline's own parity gate rather than
 /// by probing a runner binary.
 pub const LAB_CAPABILITY_EXTENSION_PARITY: &str = "extension_parity";
-pub const LAB_TRACE_EXTRA_CAPABILITIES: &[&str] = &[LAB_CAPABILITY_PLAYWRIGHT];
 pub const LAB_NO_SECRET_ENV_SOURCES: &[LabSecretEnvSource] = &[];
 /// Runner identity retained by a child already executing on Lab. Unlike the
 /// controller transport marker, consumers must treat this as provenance only.
@@ -15,7 +14,6 @@ pub const LAB_EXECUTION_RUNNER_ID_ENV: &str = "HOMEBOY_LAB_EXECUTION_RUNNER_ID";
 pub const LAB_NO_EXTRA_CAPABILITIES: &[&str] = &[];
 pub const LAB_AGENT_TASK_SECRET_ENV_SOURCES: &[LabSecretEnvSource] =
     &[LabSecretEnvSource::AgentTask];
-pub const LAB_TRACE_SECRET_ENV_SOURCES: &[LabSecretEnvSource] = &[LabSecretEnvSource::Trace];
 /// `test` / `review test` declare the target component's extension-declared
 /// `test.secret_env` names so an offloaded Lab child can resolve them from the
 /// runner's own `secret_env` refs (#15938); values never cross from the
@@ -24,7 +22,7 @@ pub const LAB_COMPONENT_TEST_SECRET_ENV_SOURCES: &[LabSecretEnvSource] =
     &[LabSecretEnvSource::ComponentTest];
 pub const LAB_TUNNEL_SECRET_ENV_SOURCES: &[LabSecretEnvSource] = &[LabSecretEnvSource::Tunnel];
 pub const RIG_UP_LAB_UNSUPPORTED_REASON: &str = "Persistent `rig up` stays local because rig pipelines manage local services, leases, ports, and declared filesystem paths that the current single-workspace Lab snapshot cannot safely mirror. Disposable rigs (`lifecycle.mode: disposable`, no services) can run `rig up` on the Lab. For Lab/offloaded dependency preparation and verification, run `homeboy rig check <rig-id> --runner <runner-id>` or the rig's benchmark profile through `homeboy rig run <rig-id> --runner <runner-id>`.";
-pub const RIG_SOURCE_MANAGEMENT_LAB_UNSUPPORTED_REASON: &str = "rig source-management commands (`rig install`, `rig update`, and `rig sources`) manage the controller's local rig registry and may read arbitrary local package paths. They are not Lab-portable yet. Install or refresh the rig locally first, then run Lab-compatible verification with `homeboy rig check <rig-id> --runner <runner-id>` or `homeboy rig run <rig-id> --runner <runner-id>`.";
+pub const RIG_SOURCE_MANAGEMENT_LAB_UNSUPPORTED_REASON: &str = "rig source-management commands (`rig install` and its `list`, `update`, and `remove` subcommands) manage the controller's local rig registry and may read arbitrary local package paths. They are not Lab-portable yet. Install or refresh the rig locally first, then run Lab-compatible verification with `homeboy rig check <rig-id> --runner <runner-id>` or `homeboy rig run <rig-id> --runner <runner-id>`.";
 
 /// Whether a workload-declared capability is satisfied by a dedicated
 /// execution-pipeline gate instead of a runner tool probe.
@@ -49,8 +47,8 @@ pub struct LabRoutingPolicy {
     pub infer_source_path_tools: bool,
     /// Whether this command is a release gate whose routing fidelity matters
     /// for validating a release (lint/test/audit). When true, force-local
-    /// bypass and stale-runner local fallback fail closed under the
-    /// `/release_gate/local_hot` policy if a default Lab runner is configured.
+    /// stale-runner local fallback fails closed if a default Lab runner is
+    /// configured; only an explicit `--placement local` runs it locally.
     /// See issues #4603 / #4605.
     pub release_gate: bool,
     /// Whether the command requires extension parity between controller and
@@ -120,7 +118,6 @@ pub enum LabSecretEnvSource {
     /// `test.secret_env_projections`). Runner-deferred: the Lab runner
     /// resolves them from its own `secret_env` refs (#15938).
     ComponentTest,
-    Trace,
     Tunnel,
 }
 

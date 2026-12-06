@@ -12,8 +12,8 @@ use std::collections::BTreeMap;
 /// not mention either. Keyed by a `BTreeMap` so repeated flags serialize in a
 /// stable order.
 ///
-/// The surface is any string key: the seven `ExtensionCapability` labels
-/// (`build`, `lint`, `test`, `bench`, `fuzz`, `trace`, `deps`) plus the
+/// The surface is any string key: the `ExtensionCapability` labels
+/// (`build`, `lint`, `test`, `deps`), `workload.<kind>`, plus the
 /// non-enum surfaces (`remote_path`, `since_tag`, `provides.file_extensions`).
 /// Core deliberately does not validate the surface name here — the manifest
 /// declares far more contested surfaces than the enum knows about, and an

@@ -1,3 +1,4 @@
+use homeboy_engine_primitives::text::short_sha;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
@@ -270,6 +271,8 @@ pub struct AgentTaskReviewVerifiedBase {
     /// Commits the live base holds beyond `sha` at publication (#17610).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub behind_by: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reverified: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1608,13 +1611,20 @@ fn render_verification(dossier: &AgentTaskReviewDossier) -> Option<String> {
         .verified_base
         .as_ref()
         .map(|base| {
+            if let (Some(tip), Some(reverified)) = (&base.publication_sha, base.reverified) {
+                return format!(
+                    "Base `{}`: gated on `{}`, target now `{}`, re-verified: {}.",
+                    code(&base.branch), reviewer_commit(&base.sha), reviewer_commit(tip),
+                    if reverified { "yes" } else { "no" },
+                );
+            }
             let advanced = match base.publication_sha.as_deref() {
                 Some(observed) if observed != base.sha => match base.behind_by {
                     Some(count) => format!(
                         " advanced to `{}` (base_behind_by: {count}; rebase onto the current base before merging)",
-                        short_sha(observed)
+                        reviewer_commit(observed)
                     ),
-                    None => format!(" advanced to `{}`", short_sha(observed)),
+                    None => format!(" advanced to `{}`", reviewer_commit(observed)),
                 },
                 Some(_) => " unchanged".to_string(),
                 None => " (publication state not recorded)".to_string(),
@@ -1622,7 +1632,7 @@ fn render_verification(dossier: &AgentTaskReviewDossier) -> Option<String> {
             format!(
                 "Base `{}`@`{}`{advanced}.",
                 code(&base.branch),
-                short_sha(&base.sha)
+                reviewer_commit(&base.sha)
             )
         })
         .unwrap_or_default();
@@ -1721,7 +1731,7 @@ fn candidate_verdict(dossier: &AgentTaskReviewDossier) -> String {
     let on_candidate = dossier
         .verified_commands
         .first()
-        .map(|command| format!(" on `{}`", short_sha(&command.candidate_commit)))
+        .map(|command| format!(" on `{}`", reviewer_commit(&command.candidate_commit)))
         .unwrap_or_default();
     let commands = |programs: Vec<&str>| {
         let names = programs.into_iter().map(gate_command).collect::<Vec<_>>();
@@ -1803,7 +1813,7 @@ fn render_inherited_failure(
     dossier: &AgentTaskReviewDossier,
     failure: &AgentTaskReviewInheritedFailure,
 ) -> String {
-    let base_sha = short_sha(&failure.base_sha);
+    let base_sha = reviewer_commit(&failure.base_sha);
     let base = match dossier
         .verified_base
         .as_ref()
@@ -1909,12 +1919,12 @@ fn fenced_command(command: &str) -> String {
 }
 
 /// Abbreviate a full git object id; anything else is shown as recorded.
-fn short_sha(value: &str) -> String {
-    let value = code(value);
-    if value.len() > 12 && value.chars().all(|character| character.is_ascii_hexdigit()) {
-        value[..7].to_string()
+fn reviewer_commit(value: &str) -> String {
+    let safe = code(value);
+    if safe.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        short_sha(&safe).to_owned()
     } else {
-        value
+        safe
     }
 }
 
@@ -2296,11 +2306,16 @@ fn operator_only_reference_rule(value: &str) -> Option<&'static str> {
     {
         return Some(RULE_OPERATOR_URI);
     }
-    if lower.starts_with('/')
-        || lower.starts_with("~/")
-        || lower.contains("/users/")
-        || lower.contains("=/")
-        || lower.contains("=~/")
+    let portable_device = portable_device_path(value)
+        || value
+            .split_once('=')
+            .is_some_and(|(_, assigned)| portable_device_path(normalize_reviewer_token(assigned)));
+    if !portable_device
+        && (lower.starts_with('/')
+            || lower.starts_with("~/")
+            || lower.contains("/users/")
+            || lower.contains("=/")
+            || lower.contains("=~/"))
     {
         return Some(RULE_LOCAL_PATH);
     }
@@ -2337,6 +2352,17 @@ fn operator_only_reference_rule(value: &str) -> Option<&'static str> {
         || host.ends_with(".test")
         || host_ip_literal(host).is_some())
     .then_some(RULE_URL)
+}
+
+/// Device paths every supported runner provides, so a gate naming one (as a
+/// word or a redirect target) is portable rather than machine-local (#20235).
+fn portable_device_path(value: &str) -> bool {
+    matches!(
+        value,
+        "/dev/null" | "/dev/stdin" | "/dev/stdout" | "/dev/stderr"
+    ) || value
+        .strip_prefix("/dev/fd/")
+        .is_some_and(|fd| !fd.is_empty() && fd.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 fn is_internal_run_id(value: &str) -> bool {
@@ -3477,6 +3503,7 @@ mod tests {
             sha: base_sha.into(),
             publication_sha: None,
             behind_by: None,
+            reverified: None,
         });
         let body = render_review_dossier(&value, &default_profile());
         let verification = body
@@ -3484,9 +3511,9 @@ mod tests {
             .nth(1)
             .unwrap_or_else(|| panic!("no Verification section in {body}"));
         for expected in [
-            "Passed on `candidate-commit`; `homeboy review test homeboy` fails identically on base. Base `main`@`6229120` (publication state not recorded).",
+            "Passed on `candidate-commit`; `homeboy review test homeboy` fails identically on base. Base `main`@`6229120662bb` (publication state not recorded).",
             "- `cargo test connection`: passed (175/177), duration not recorded;",
-            "- `homeboy review test homeboy`: inherited, duration not recorded; 2 tests also fail on base `main`@`6229120`.",
+            "- `homeboy review test homeboy`: inherited, duration not recorded; 2 tests also fail on base `main`@`6229120662bb`.",
             "  - `status_purity::status_leaves_every_lifecycle_state_byte_identical`",
             "  - `cook_cargo_gates_skip_fmt_and_reuse_check_without_seeding`",
         ] {
@@ -3775,6 +3802,7 @@ mod tests {
             sha: "6229120662bb1f753d8e8657c391d4875a31273f".into(),
             publication_sha: Some("6229120662bb1f753d8e8657c391d4875a31273f".into()),
             behind_by: None,
+            reverified: None,
         });
         value
             .validate(&default_profile())
@@ -3792,7 +3820,7 @@ mod tests {
             }
             let rendered = render_review_dossier(&run, &default_profile());
             for fact in [
-                "All gates passed on `cf5ddd5`. Base `main`@`6229120` unchanged.",
+                "All gates passed on `cf5ddd58adab`. Base `main`@`6229120662bb` unchanged.",
                 "- `cargo fmt --all -- --check; out=$(cargo test",
                 "…`: passed (65/65), 1234 ms; [retained gate evidence](https://github.com/Extra-Chill/homeboy/actions/runs/123).",
                 "Implemented the guard and its regression test, under the direction of the Cook requester.",
@@ -3800,8 +3828,8 @@ mod tests {
                 "[retained gate evidence](https://github.com/Extra-Chill/homeboy/actions/runs/123)",
                 "After fix: 65 tests passed; before fix: repro failed.",
                 "65/65",
-                "cf5ddd5",
-                "6229120",
+                "cf5ddd58adab",
+                "6229120662bb",
                 "Closes #16247",
                 "anthropic-claude-opus-5-5",
                 "CI:",
@@ -4080,12 +4108,13 @@ mod tests {
             sha: inherited.base_sha.clone(),
             publication_sha: Some(inherited.base_sha.clone()),
             behind_by: None,
+            reverified: None,
         });
         value.verified_commands = vec![passed, unconfirmed];
 
         assert_eq!(
             section(&value),
-            "All gates passed on `565192a`. Base `main`@`6229120` unchanged.\n\n\
+            "All gates passed on `565192a00000`. Base `main`@`6229120662bb` unchanged.\n\n\
              - `cargo test -p widget`: passed (4/4), 1200 ms; [retained gate evidence](https://github.com/Extra-Chill/homeboy/actions/runs/1).\n\
              - `cargo fmt --all --check`: passed, 300 ms; [retained gate evidence](https://github.com/Extra-Chill/homeboy/actions/runs/1).\n\
              - CI: pending"
@@ -4094,10 +4123,10 @@ mod tests {
         value.inherited_failures = vec![inherited];
         assert_eq!(
             section(&value),
-            "Passed on `565192a`; `npm test` fails identically on base. Base `main`@`6229120` unchanged.\n\n\
+            "Passed on `565192a00000`; `npm test` fails identically on base. Base `main`@`6229120662bb` unchanged.\n\n\
              - `cargo test -p widget`: passed (4/4), 1200 ms; [retained gate evidence](https://github.com/Extra-Chill/homeboy/actions/runs/1).\n\
              - `cargo fmt --all --check`: passed, 300 ms; [retained gate evidence](https://github.com/Extra-Chill/homeboy/actions/runs/1).\n\
-             - `npm test`: inherited, 4500 ms; 1 test also fails on base `main`@`6229120`.\n  \
+             - `npm test`: inherited, 4500 ms; 1 test also fails on base `main`@`6229120662bb`.\n  \
              - `suite::flaky`\n\
              - CI: pending"
         );
@@ -4105,10 +4134,10 @@ mod tests {
         value.failed_gates = vec![failed];
         assert_eq!(
             section(&value),
-            "Failed on `565192a`: `cargo clippy` fails. Base `main`@`6229120` unchanged.\n\n\
+            "Failed on `565192a00000`: `cargo clippy` fails. Base `main`@`6229120662bb` unchanged.\n\n\
              - `cargo test -p widget`: passed (4/4), 1200 ms; [retained gate evidence](https://github.com/Extra-Chill/homeboy/actions/runs/1).\n\
              - `cargo fmt --all --check`: passed, 300 ms; [retained gate evidence](https://github.com/Extra-Chill/homeboy/actions/runs/1).\n\
-             - `npm test`: inherited, 4500 ms; 1 test also fails on base `main`@`6229120`.\n  \
+             - `npm test`: inherited, 4500 ms; 1 test also fails on base `main`@`6229120662bb`.\n  \
              - `suite::flaky`\n\
              - `cargo clippy`: failed, 800 ms.\n\n      \
              error: unused variable\n\
@@ -4127,13 +4156,14 @@ mod tests {
             sha: "6229120662bb1f753d8e8657c391d4875a31273f".into(),
             publication_sha: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()),
             behind_by: None,
+            reverified: None,
         });
         let body = render_review_dossier(&value, &default_profile());
         assert!(
-            body.contains("Base `main`@`6229120` advanced to `aaaaaaa`."),
+            body.contains("Base `main`@`6229120662bb` advanced to `aaaaaaaaaaaa`."),
             "{body}"
         );
-        assert_eq!(body.matches("6229120").count(), 1, "{body}");
+        assert_eq!(body.matches("6229120662bb").count(), 1, "{body}");
 
         if let Some(base) = value.verified_base.as_mut() {
             base.behind_by = Some(19);
@@ -4141,7 +4171,7 @@ mod tests {
         let body = render_review_dossier(&value, &default_profile());
         assert!(
             body.contains(
-                "Base `main`@`6229120` advanced to `aaaaaaa` (base_behind_by: 19; rebase onto the current base before merging)."
+                "Base `main`@`6229120662bb` advanced to `aaaaaaaaaaaa` (base_behind_by: 19; rebase onto the current base before merging)."
             ),
             "{body}"
         );
@@ -4479,6 +4509,44 @@ mod tests {
                 reviewer_safe_command(value).is_none(),
                 !reviewer_unsafe_tokens(value).is_empty(),
                 "predicate and report disagree for {value}"
+            );
+        }
+    }
+
+    /// #20235: standard device paths are portable on every runner, standalone
+    /// or as a redirect target; other absolute paths stay machine-local.
+    #[test]
+    fn reviewer_safe_command_accepts_portable_device_paths() {
+        for value in [
+            "cargo test > /dev/null",
+            "cargo test 2> /dev/stderr",
+            "cargo test &> /dev/null",
+            "bash check.sh < /dev/stdin",
+            "cargo test > /dev/stdout",
+            "bash check.sh /dev/fd/3",
+            "cargo test 2>/dev/null",
+            "cargo test --output=/dev/null",
+        ] {
+            assert!(
+                reviewer_unsafe_tokens(value).is_empty(),
+                "rejected {value}: {:?}",
+                reviewer_unsafe_tokens(value)
+            );
+            assert_eq!(reviewer_safe_command(value).as_deref(), Some(value));
+        }
+        for (value, token) in [
+            ("cat /dev/sda", "/dev/sda"),
+            ("cargo test > /dev/fd/x", "/dev/fd/x"),
+            ("cargo test > /dev/null/x", "/dev/null/x"),
+            ("bash /Users/x", "/Users/x"),
+        ] {
+            assert_eq!(
+                reviewer_unsafe_tokens(value),
+                vec![ReviewerUnsafeToken {
+                    token: token.into(),
+                    rule: RULE_LOCAL_PATH,
+                }],
+                "{value}"
             );
         }
     }

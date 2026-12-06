@@ -11,7 +11,6 @@ pub(crate) mod test_support;
 
 #[cfg(test)]
 mod artifact_index_tests;
-mod bench;
 mod bundle;
 #[cfg(test)]
 mod bundle_import_tests;
@@ -50,11 +49,20 @@ mod tests;
 mod types;
 mod watch;
 
+pub(super) fn run_contains_scenario(
+    run: &homeboy_core::observation::RunRecord,
+    scenario_id: &str,
+) -> bool {
+    homeboy_core::extension::workload::stored::WorkloadRunCases::of_run(run).contains(scenario_id)
+}
+
 use super::CmdResult;
 
 // Public command-layer API consumed by routing, raw/json output, rig, and bench.
+pub(crate) mod artifact_show;
 pub(crate) use dispatch::{global_runner_error, run, run_markdown, RunsMarkdown};
 pub use handlers::list_runs;
+pub(crate) use types::RunsArtifactShowArgs;
 pub use types::{RunsArgs, RunsOutput, HOSTED_BLUEPRINT_VIEWER};
 #[cfg(test)]
 pub(crate) use watch::poll_once_for_test;
@@ -90,17 +98,15 @@ pub(crate) fn attach_runner_artifact(
 pub(crate) use common::RunSummary;
 #[cfg(test)]
 pub(crate) use dossier::runs_dossier_in_store;
-use handlers::require_run;
 pub(crate) use handlers::run_summary;
 #[cfg(test)]
 pub(crate) use handlers::show_run_in_store;
-pub(crate) use hotspots::fuzz_hotspot_lines;
+use homeboy::core::observation::runs_service::require_run;
 #[cfg(test)]
 pub(crate) use types::RunsArtifactGetArgs;
 use types::DEFAULT_LIMIT;
 pub(crate) use types::{RunsListArgs, RunsListOutput};
 
-pub(super) use bench::{bench_numeric_metrics, run_contains_scenario};
 pub(crate) use resources::{cleanup_executor_evidence, ExecutorEvidenceCleanup};
 
 // Test-only helpers consumed by sibling test modules via `super::runs::*` / `super::*`.

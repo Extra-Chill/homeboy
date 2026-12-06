@@ -4,8 +4,8 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use homeboy::core::observation::{
-    ArtifactRecord, FindingListFilter, NewFindingRecord, NewTraceSpanRecord, ObservationStore,
-    RecordedHomeboyFinding, RunRecord, RunStatus, TraceSpanRecord,
+    ArtifactRecord, FindingListFilter, NewFindingRecord, ObservationStore, RecordedHomeboyFinding,
+    RunRecord, RunStatus, TraceSpanRecord,
 };
 use homeboy::test_support::with_isolated_home;
 use serde::Deserialize;
@@ -106,7 +106,7 @@ fn export_includes_findings_test_failures_and_trace_spans() {
             .expect("test failure");
         let span = store
             .record_trace_span(
-                NewTraceSpanRecord::builder(&run.id, "boot", "ok")
+                homeboy::core::observation::NewTraceSpanRecordBuilder::new(&run.id, "boot", "ok")
                     .duration_ms(Some(12.5))
                     .from_event(Some("start"))
                     .to_event(Some("ready"))
@@ -273,10 +273,12 @@ fn import_into_empty_db_and_reimport_is_idempotent() {
                 .expect("artifact record");
             store
                 .record_trace_span(
-                    NewTraceSpanRecord::builder(&run.id, "first", "ok")
-                        .duration_ms(Some(1.0))
-                        .to_event(Some("done"))
-                        .build(),
+                    homeboy::core::observation::NewTraceSpanRecordBuilder::new(
+                        &run.id, "first", "ok",
+                    )
+                    .duration_ms(Some(1.0))
+                    .to_event(Some("done"))
+                    .build(),
                 )
                 .expect("span");
             store

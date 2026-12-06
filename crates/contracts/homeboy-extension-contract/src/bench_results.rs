@@ -16,7 +16,6 @@ use homeboy_lifecycle_contract::LifecycleResultMetadata;
 use crate::BenchArtifact;
 use crate::BenchDiagnostic;
 use crate::BenchMetricPolicyPreset;
-use crate::BenchResponsivenessSummary;
 use crate::BenchRunDistribution;
 use crate::BenchStageEvidence;
 use crate::{BenchGate, BenchGateResult};
@@ -67,8 +66,6 @@ pub struct BenchResults {
     pub phase_summaries: Vec<BenchPhaseSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_classification: Option<BenchPhaseFailureClassification>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub responsiveness: Option<BenchResponsivenessSummary>,
     #[serde(
         default,
         deserialize_with = "deserialize_budget_findings",

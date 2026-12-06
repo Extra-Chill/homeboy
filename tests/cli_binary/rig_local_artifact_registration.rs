@@ -15,7 +15,7 @@ fn failed_nested_cli_registration_is_visible_to_runs_artifacts() {
     rig.pipeline.insert(
         "check".to_string(),
         vec![command_step(format!(
-            "mkdir -p {bundle}; printf '{{}}' > {bundle}/failure.json; {binary} rig artifact register --kind wp_codebox_bundle --path {bundle} >/dev/null || exit 24; exit 23",
+            "mkdir -p {bundle}; printf '{{}}' > {bundle}/failure.json; {binary} runs artifact register --kind wp_codebox_bundle --path {bundle} >/dev/null || exit 24; exit 23",
             bundle = bundle.display(),
             binary = binary.display(),
         ))],
@@ -129,7 +129,6 @@ fn rig_spec(id: &str) -> RigSpec {
         bench_profiles: HashMap::new(),
         bench_setting_presets: Default::default(),
         fuzz_profiles: HashMap::new(),
-        app_launcher: None,
     }
 }
 

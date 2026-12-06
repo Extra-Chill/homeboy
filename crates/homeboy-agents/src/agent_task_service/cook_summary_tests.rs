@@ -168,10 +168,10 @@ fn bench_gate_links_its_artifact_and_aggregate_summary() {
         "promotion": promotion("gate_failed", json!([{
             "id": "bench",
             "status": "failed",
-            "command": ["sh", "-c", "homeboy bench compare --cook-gate --base base-sha --head WORKTREE --path ."],
+            "command": ["sh", "-c", "homeboy workload compare --kind bench --cook-gate --base base-sha --head WORKTREE --path ."],
             "exit_code": 1,
             "bench_compare": {
-                "schema": homeboy_core::bench_compare::GATE_EVIDENCE_SCHEMA,
+                "schema": homeboy_core::extension::workload::corpus::GATE_EVIDENCE_SCHEMA,
                 "compare_id": "bench-compare-1",
                 "passed": false,
                 "fail_on": "new-blockers",
@@ -238,7 +238,7 @@ fn summary_lists_every_attempt_with_sha_gates_and_disposition() {
     assert_eq!(
         summary.attempts,
         vec![
-            "attempt 1: patch-1 · gates cargo-test=failed · superseded",
+            "attempt 1: patch-1 · gates cargo-test=failed · superseded (gate_failed)",
             "attempt 2: none · gates none · discarded",
             "attempt 3: patch-1 · gates cargo-test=succeeded · published",
         ]
@@ -306,4 +306,74 @@ fn summary_carries_the_cooks_terminal_notification_outcome() {
         summary.validate().expect("valid summary");
         assert_eq!(summary.notification.as_deref(), Some(line));
     }
+}
+
+/// `record` registered with a Cook that declared one gate and requested
+/// publication.
+fn declaring(mut record: AgentTaskRunRecord) -> AgentTaskRunRecord {
+    record.set_cook_declaration(Some(crate::agent_task_lifecycle::CookDeclaration {
+        gates: 1,
+        publication_requested: true,
+    }));
+    record
+}
+
+/// #20062: a Cook that declared a gate and requested publication, whose
+/// settled `succeeded` record carries no gate result and no publication, is
+/// not a success and never reads as "candidate verified".
+#[test]
+fn declared_gate_without_evidence_never_reads_succeeded_or_verified() {
+    let mut lost_promotion = promotion("applied", json!([]));
+    lost_promotion["provenance"]["resume_contract"] =
+        json!({ "gates": { "verify": [], "private_verify": [] } });
+    let mut no_promotion = record(
+        RunExecutionState::Succeeded,
+        json!({ "cook_id": "cook-gated" }),
+    );
+    no_promotion.candidate = Some(crate::agent_task::AgentTaskCandidate {
+        base_sha: "base".to_string(),
+        candidate_sha: "432244a4bfd3".to_string(),
+        tree_sha: "tree".to_string(),
+    });
+    let mut lost = delivery(json!({ "promotion": lost_promotion }));
+    lost["cook_id"] = json!("cook-gated");
+    for (record, class, names) in [
+        (
+            declaring(no_promotion),
+            "agent_task.gate_evidence_missing",
+            "missing gate evidence",
+        ),
+        (
+            declaring(record(RunExecutionState::Succeeded, lost)),
+            "agent_task.gate_declaration_lost",
+            "gate declaration lost",
+        ),
+    ] {
+        let state = CookRunState::of(&record);
+        assert_eq!(state.phase.as_str(), "candidate_recoverable", "{class}");
+        assert_eq!(state.unsettled_success.map(|u| u.class()), Some(class));
+        let summary = cook_summary(&record);
+        summary.validate().expect("valid summary");
+        assert_eq!(summary.status, "candidate_recoverable", "{class}");
+        assert!(summary.gates.is_empty(), "{class}");
+        let why = summary.why_no_pr.expect("why_no_pr");
+        assert!(!why.contains("verified;"), "{why}");
+        assert!(why.contains(names), "{why}");
+        assert!(why.contains("declared 1 gate"), "{why}");
+    }
+
+    // Every declared gate passed: the candidate is verified, but the
+    // requested publication never happened, so it is still not a success.
+    let mut verified = delivery(json!({
+        "promotion": promotion("applied", json!([{
+            "id": "cargo-test", "status": "succeeded", "command": ["cargo", "test"], "exit_code": 0
+        }])),
+    }));
+    verified["cook_id"] = json!("cook-gated");
+    let summary = cook_summary(&declaring(record(RunExecutionState::Succeeded, verified)));
+    assert_eq!(summary.status, "candidate_recoverable");
+    assert!(summary
+        .why_no_pr
+        .expect("why_no_pr")
+        .contains("requested publication was never attempted"));
 }

@@ -148,7 +148,12 @@ pub(super) fn pre_provider_retry(
     error: &Error,
     failure: &PreExecutionFailureDetails,
 ) -> PreProviderRetry {
-    if homeboy_runner_contract::find_resource_guard_stop(&error.details).is_some() {
+    if homeboy_runner_contract::find_resource_guard_stop(&error.details).is_some()
+        || (homeboy_core::substrate_wait::capacity_refusal(&error.details)
+            && error.details["substrate_waited_seconds"].is_number())
+    {
+        // The handoff already used the admission wait; do not give a full
+        // runner another deadline by replacing this attempt automatically.
         PreProviderRetry::Stop
     } else if transient_infrastructure_failure(error) {
         PreProviderRetry::Wait
@@ -333,12 +338,6 @@ pub(crate) fn intentional_no_change_from_aggregate(
         .filter(|declaration| declaration.schema == "homeboy/intentional-no-change/v1")
 }
 
-pub(super) fn request_requires_substantive_candidate(
-    request: &crate::agent_task::AgentTaskRequest,
-) -> bool {
-    crate::agent_task_cook_loop::request_requires_substantive_candidate(request)
-}
-
 pub(super) fn no_change_requires_substantive_candidate(
     declaration: &AgentTaskIntentionalNoChange,
     request: &crate::agent_task::AgentTaskRequest,
@@ -347,7 +346,7 @@ pub(super) fn no_change_requires_substantive_candidate(
         AgentTaskIntentionalNoChangeVerdict::AlreadySatisfied => false,
         AgentTaskIntentionalNoChangeVerdict::Blocked => true,
         AgentTaskIntentionalNoChangeVerdict::InvestigationOnly => {
-            request_requires_substantive_candidate(request)
+            crate::agent_task_cook_loop::request_requires_substantive_candidate(request)
         }
     }
 }

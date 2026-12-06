@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 /// hashed too, so every result is exactly 64 ASCII bytes, within all ID bounds.
 pub fn derived_control_plane_identity(namespace: &str, components: &[&str]) -> String {
     use sha2::Digest;
-    let mut hash = homeboy_engine_primitives::content_hash::sha256_hasher();
+    let mut hash = homeboy_engine_primitives::content_hash::Sha256::default();
     for component in std::iter::once(namespace).chain(components.iter().copied()) {
         hash.update((component.len() as u64).to_be_bytes());
         hash.update(component.as_bytes());

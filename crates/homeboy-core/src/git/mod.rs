@@ -20,6 +20,7 @@ mod github_pr_comments;
 mod pr_merge_when_green;
 pub use pr_merge_when_green::{pr_merge_when_green, MergeHold, MergeWhenGreenOutput};
 mod baseline_run;
+mod common_dir;
 mod github_types;
 mod operation_output;
 mod operations;
@@ -63,8 +64,8 @@ pub use commits::{
     extract_version_from_tag, find_version_commit_with_prefix,
     find_version_release_commit_with_prefix, matches_release_subject, release_commit_subject,
 };
+pub use common_dir::git_common_dir;
 pub use gh_client::{github_cli_env, retry_transient_github_failures, GhClient};
-pub use github::publication_repository;
 pub use github::push_markdown_body_file_arg;
 pub use github::{
     gh_probe_succeeds, github_token_from_env_or_gh, issue_close, issue_comment, issue_create,
@@ -76,6 +77,7 @@ pub use github::{
     IssueState, PrCreateOptions, PrEditOptions, PrFindOptions, PrMergeOptions, PrMergeReadiness,
     PrMergeabilityReconcileOptions, PrMergeabilityReconcileOutput, PrReadinessBlocker, PrState,
 };
+pub use github::{parse_pr_view, publication_repository, PrViewRecord};
 pub use github_pr_comments::{pr_comment, repo_comment, PrCommentMode, PrCommentOptions};
 pub use github_types::{
     GithubPrCheckRollup, GithubPrFleetItem, GithubPrFleetOutput, GithubPrFleetSummary,
@@ -193,7 +195,7 @@ fn validate_identities(
     scope: &str,
 ) -> crate::error::Result<GitIdentityProof> {
     let remote = git_config(path, &["config", "--get", "remote.origin.url"])?;
-    let host = remote_host(&remote).ok_or_else(|| {
+    let host = transport::remote_host(&remote).ok_or_else(|| {
         identity_error(
             "origin remote does not contain a usable hostname",
             json!({ "origin": remote, "remediation": [] }),
@@ -352,10 +354,6 @@ fn git_config(path: &str, args: &[&str]) -> crate::error::Result<String> {
     Ok(String::new())
 }
 
-fn remote_host(remote: &str) -> Option<String> {
-    transport::remote_host(remote)
-}
-
 fn identity_error(message: &str, details: serde_json::Value) -> crate::error::Error {
     crate::error::Error {
         code: crate::error::ErrorCode::ValidationInvalidArgument,
@@ -421,7 +419,7 @@ pub fn configure_identity(path: &str, identity: &GitIdentity) -> crate::error::R
 /// `*_unrestricted` behavior.
 pub fn resolve_host_identity_policy(path: &str) -> crate::error::Result<Option<GitIdentity>> {
     let remote = git_config(path, &["config", "--get", "remote.origin.url"])?;
-    let Some(host) = remote_host(&remote) else {
+    let Some(host) = transport::remote_host(&remote) else {
         return Ok(None);
     };
     let config = crate::defaults::load_config();

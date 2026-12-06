@@ -297,7 +297,6 @@ mod observation_health;
 pub use observation_health::RunnerObservationFailure;
 mod offload_changed_since;
 mod offload_metadata;
-mod origin_refs;
 mod progress;
 pub mod readonly_probe;
 mod remote_error;
@@ -467,7 +466,7 @@ pub use connection::{
 };
 pub(crate) use connection::{
     configured_runner_homeboy_build_identity, configured_runner_homeboy_handshake_evidence,
-    daemon_lab_handoff_capabilities, status_for_admission,
+    daemon_http_lab_handoff_capabilities, status_for_admission,
 };
 pub use connection::{
     install_runner_service, repoint_local_runner_service, runner_service_status,
@@ -484,6 +483,7 @@ mod upgrade_runners;
 pub use availability_provider::register as register_runner_availability_provider;
 pub use continuation_provider::register as register_runner_continuation_provider;
 pub use daemon_exec_driver::register as register_runner_daemon_exec_driver;
+pub use evidence::read_remote_artifact;
 pub use evidence::register_runner_evidence_provider;
 pub use evidence::runner_artifact_store_token;
 pub use evidence::runner_job_log_snapshot_for_session;
@@ -496,7 +496,8 @@ pub use evidence::{
 };
 pub(crate) use execution::exec_with_status_snapshot;
 pub use execution::{
-    daemon_api_get, daemon_api_post, ensure_runner_extension_parity, exec, exec_request,
+    cancel_attached_execs_on_interrupt, daemon_api_get, daemon_api_post,
+    ensure_runner_extension_parity, exec, exec_request,
     finish_scheduled_terminal_runner_exec_recovery, probe_extension_parity_from_show,
     promote_runner_exec_artifact_dirs_in_store, promote_runner_exec_artifacts_in_store,
     promote_runner_exec_summaries_in_store, promoted_output,
@@ -1178,7 +1179,7 @@ pub fn runner_readiness_repair_admitted(runner_id: &str) -> Result<bool> {
         && !candidate.stale_daemon
         && candidate.admission_fresh
         && candidate.active_jobs_available
-        && candidate.active_jobs == 0)
+        && candidate.is_idle())
 }
 
 /// Refresh a bounded set of connected-runner admission observations before a
@@ -1349,7 +1350,8 @@ fn lab_runner_admission_candidate(
         },
         admission_remediation: admission_warning
             .map(|warning| warning.safe_recovery_commands().join(" && ")),
-        active_jobs: status.active_job_count.max(status.active_jobs.len()),
+        active_jobs: status.capacity_held_job_count(),
+        queued_jobs: status.queued_job_count(),
         active_jobs_available: status.active_job_state == RunnerActiveJobState::Available,
         capabilities_ready,
     }
@@ -1545,7 +1547,11 @@ struct DefaultLabRunnerCandidate {
     admission_fresh: bool,
     admission_failure_reason: Option<String>,
     admission_remediation: Option<String>,
+    /// Slots held toward `capacity`: running jobs only (#19863).
     active_jobs: usize,
+    /// Live jobs still queued for a slot. They do not hold capacity, but a
+    /// runner with queued work is not idle.
+    queued_jobs: usize,
     active_jobs_available: bool,
     capabilities_ready: bool,
 }
@@ -1562,6 +1568,11 @@ struct DefaultLabRunnerReadiness {
 const UNVERIFIED_DAEMON_SELECTION_PENALTY: i32 = 50;
 
 impl DefaultLabRunnerCandidate {
+    /// No running job holds a slot and none is queued for one.
+    fn is_idle(&self) -> bool {
+        self.active_jobs == 0 && self.queued_jobs == 0
+    }
+
     fn has_stale_daemon(&self) -> bool {
         self.stale_daemon
             || (!self.admission_fresh
@@ -2353,7 +2364,7 @@ mod tests {
                 runtime_paths: None,
                 active_jobs: 0,
                 termination_evidence: None,
-                repair_plan: vec![crate::daemon_repair::action_step(
+                repair_plan: vec![homeboy_core::daemon::DaemonRepairStep::executable(
                     crate::daemon_repair::RUNNER_REFRESH_HOMEBOY,
                     crate::daemon_repair::refresh_homeboy_action_for_ref(
                         "homeboy-lab",
@@ -2417,6 +2428,7 @@ mod tests {
             admission_failure_reason: None,
             admission_remediation: None,
             active_jobs: 0,
+            queued_jobs: 0,
             active_jobs_available: true,
             capabilities_ready: true,
         }
@@ -2539,6 +2551,73 @@ mod tests {
         let rendered = serde_json::to_value(&status_view).unwrap();
         assert_eq!(rendered["accepts_jobs"], false);
         assert_eq!(rendered["reasons"], serde_json::json!(status_view.reasons));
+    }
+
+    fn daemon_job(job_id: &str, status: &str) -> homeboy_core::api_jobs::ActiveRunnerJobSummary {
+        serde_json::from_value(serde_json::json!({
+            "runner_id": "homeboy-lab", "job_id": job_id, "operation": "runner.exec",
+            "source": "runner-daemon", "kind": "runner.exec", "status": status,
+            "command": "fixture", "started_at_ms": 0, "elapsed_ms": 0
+        }))
+        .expect("active runner job fixture")
+    }
+
+    fn status_with_daemon_jobs(running: usize, queued: usize) -> RunnerStatusReport {
+        let mut status =
+            skewed_runner_status(homeboy_product_identity::product_version().to_string());
+        status.active_jobs = (0..running)
+            .map(|index| daemon_job(&format!("running-{index}"), "running"))
+            .chain((0..queued).map(|index| daemon_job(&format!("queued-{index}"), "queued")))
+            .collect();
+        status.active_job_count = running + queued;
+        status.active_job_state = RunnerActiveJobState::Available;
+        status
+    }
+
+    #[test]
+    fn queued_daemon_jobs_do_not_hold_capacity_slots() {
+        // #19863: 27 queued gate jobs behind 11 running ones reported
+        // "38 of 24 slots held" and refused every Cook with capacity_reached.
+        let status = status_with_daemon_jobs(1, 3);
+        let policy = test_policy(Some(2), false);
+
+        assert_eq!(status.capacity_held_job_count(), 1);
+        assert_eq!(status.queued_job_count(), 3);
+        let admission = runner_readiness_for_status(&status, &policy);
+        let snapshot =
+            runner_admission_snapshot_for_status(status, RunnerAdmissionReadiness::Policy(policy));
+
+        assert_eq!(admission.state, LabRunnerReadinessState::ConnectedReady);
+        assert!(!admission.reasons.contains(&"capacity_reached".to_string()));
+        assert_eq!(snapshot.summary.accepts_jobs, Some(true));
+        // The live count still includes queued jobs; held slots do not.
+        assert_eq!(snapshot.summary.active_job_count, Some(4));
+        assert_eq!(snapshot.summary.live_daemon_job_count, Some(4));
+        assert_eq!(snapshot.summary.held_slot_count, Some(1));
+        assert_eq!(snapshot.summary.queued_job_count, Some(3));
+    }
+
+    #[test]
+    fn running_daemon_jobs_at_the_limit_still_reach_capacity() {
+        let status = status_with_daemon_jobs(2, 3);
+        let policy = test_policy(Some(2), false);
+
+        let admission = runner_readiness_for_status(&status, &policy);
+        let snapshot =
+            runner_admission_snapshot_for_status(status, RunnerAdmissionReadiness::Policy(policy));
+
+        assert!(admission.available_runner_ids.is_empty());
+        assert!(admission.reasons.contains(&"capacity_reached".to_string()));
+        assert_eq!(snapshot.summary.accepts_jobs, Some(false));
+        assert_eq!(snapshot.summary.held_slot_count, Some(2));
+    }
+
+    #[test]
+    fn a_runner_with_only_queued_jobs_is_not_idle() {
+        let mut candidate = default_lab_candidate("homeboy-lab", true);
+        assert!(candidate.is_idle());
+        candidate.queued_jobs = 2;
+        assert!(!candidate.is_idle(), "queued work blocks idle repair");
     }
 
     #[test]

@@ -10,7 +10,7 @@ Reference pages are intentionally dense. If you are deciding what to run next, s
 - [Command concepts and workflows](../commands/index.md)
 - Runtime command index: `homeboy self docs commands/commands-index`
 - Exact command help: `homeboy <command> --help`
-- [Contract manifest command](../commands/contract.md)
+- [Contract manifest command](../commands/extension-contract.md)
 
 ## Configuration
 

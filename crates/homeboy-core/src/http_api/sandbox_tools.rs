@@ -55,7 +55,7 @@ const SANDBOX_TOOLS: &[SandboxToolDescriptor] = &[
     },
     SandboxToolDescriptor {
         id: "homeboy.bench",
-        command: "homeboy bench",
+        command: "homeboy workload run --kind bench",
         required_capability: "run:bench",
         risk: "bounded_local_run",
         runs_as_job: true,
@@ -73,35 +73,6 @@ const SANDBOX_TOOLS: &[SandboxToolDescriptor] = &[
             "regression_threshold",
             "ignore_default_baseline",
             "args",
-        ],
-    },
-    SandboxToolDescriptor {
-        id: "homeboy.fuzz",
-        command: "homeboy fuzz",
-        required_capability: "run:fuzz",
-        risk: "bounded_discovery_report",
-        runs_as_job: false,
-        allowed_arguments: &[
-            "subcommand",
-            "contract",
-            "list",
-            "plan",
-            "validate",
-            "report",
-            "replay",
-            "component",
-            "rig",
-            "extension",
-            "setting",
-            "workload",
-            "run_id",
-            "request_id",
-            "inventory",
-            "results_file",
-            "artifact",
-            "case_id",
-            "output_envelope",
-            "envelope_id",
         ],
     },
     SandboxToolDescriptor {
@@ -173,7 +144,7 @@ mod tests {
     use super::{all, get, kind};
 
     #[test]
-    fn only_job_tools_are_executable_and_fuzz_stays_report_only() {
+    fn only_job_tools_are_executable() {
         for tool in all() {
             assert_eq!(
                 kind(tool.id).is_ok(),
@@ -183,8 +154,6 @@ mod tests {
             );
         }
 
-        let fuzz = get("homeboy.fuzz").expect("fuzz descriptor");
-        assert!(!fuzz.allowed_arguments.contains(&"run"));
         assert!(get("homeboy.unknown").is_err());
     }
 }

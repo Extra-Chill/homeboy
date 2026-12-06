@@ -591,6 +591,9 @@ fn public_candidate_adoption_gate_progress_is_durable() {
         &crate::agent_task_gate::AgentTaskGateLiveStatus {
             visibility: crate::agent_task_gate::AgentTaskGateVisibility::Visible,
             reveal_policy: crate::agent_task_gate::AgentTaskGateRevealPolicy::FullEvidence,
+            runner_job_id: None,
+            lab_run_id: None,
+            admission_wait: None,
             elapsed_ms: 42,
             last_progress_ms_ago: Some(7),
             progress: Some(homeboy_engine_primitives::command::CommandProgress {
@@ -664,6 +667,9 @@ fn private_candidate_adoption_gate_progress_is_redacted_before_persistence() {
         &crate::agent_task_gate::AgentTaskGateLiveStatus {
             visibility: crate::agent_task_gate::AgentTaskGateVisibility::Private,
             reveal_policy: crate::agent_task_gate::AgentTaskGateRevealPolicy::SummaryOnly,
+            runner_job_id: None,
+            lab_run_id: None,
+            admission_wait: None,
             elapsed_ms: 42,
             last_progress_ms_ago: Some(7),
             progress: Some(homeboy_engine_primitives::command::CommandProgress {
@@ -1082,7 +1088,7 @@ fn terminal_lab_record_persists_from_inside_a_config_lock_section() {
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let _ = sender.send(homeboy_core::config::with_config_lock(|| {
-                store::write_record(&record)
+                test_lifecycle_store().write_record(&record)
             }));
         });
 
@@ -1221,7 +1227,7 @@ fn terminal_projection_keeps_prior_commit_when_interrupted_before_commit() {
         let snapshot = terminal_child_snapshot(&succeeded_aggregate(&test_plan()));
         store::fail_next_record_write_for_test();
 
-        reconcile_runner_job_snapshot(&mut record, &snapshot)
+        reconcile_runner_job_snapshot_in_store(&test_lifecycle_store(), &mut record, &snapshot)
             .expect_err("controller persistence failure is surfaced");
 
         assert_eq!(record, before);
@@ -1369,7 +1375,7 @@ fn transport_proxy_snapshot_reconciliation_advances_queued_lifecycle() {
     );
 
     let aggregate = succeeded_aggregate(&test_plan());
-    reconcile_transport_proxy_snapshot_in_store(
+    reconcile_runner_job_snapshot_in_store(
         &lifecycle_store,
         &mut record,
         &terminal_child_snapshot(&aggregate),
@@ -2070,7 +2076,7 @@ fn mark_running_reclaims_stale_running_record() {
     assert_eq!(
         running
             .run_owner(crate::agent_task_lifecycle::RunOwnerRole::Runner)
-            .map(|owner| owner.process.pid),
+            .and_then(|owner| owner.pid()),
         Some(std::process::id())
     );
 }
@@ -2137,8 +2143,12 @@ fn cancel_run_signals_live_running_record() {
         .expect("SIGKILL targets")
         .iter()
         .any(|pid| pid == &json!(descendant_pid)));
-    assert!(!homeboy_core::process::pid_is_running(owner_pid));
-    assert!(!homeboy_core::process::pid_is_running(descendant_pid));
+    assert!(!homeboy_engine_primitives::command::process_is_running(
+        owner_pid
+    ));
+    assert!(!homeboy_engine_primitives::command::process_is_running(
+        descendant_pid
+    ));
 }
 
 /// Older record schemas and malformed typed fields are not migrated: health

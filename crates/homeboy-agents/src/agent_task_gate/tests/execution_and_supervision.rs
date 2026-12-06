@@ -1062,7 +1062,7 @@ fn gate_dependency_hydration_records_one_phase_for_multiple_candidates() {
     )
     .unwrap();
     let timing_run = timing_store
-        .start_run(homeboy_core::observation::NewRunRecord::builder("test").build())
+        .start_run(homeboy_core::observation::NewRunRecordBuilder::new("test").build())
         .unwrap();
     let _timing = homeboy_core::observation::phase_context::for_run(&timing_store, &timing_run.id);
 
@@ -1345,7 +1345,7 @@ fn failed_durable_spawn_registration_reaps_the_isolated_gate_group() {
         .lock()
         .expect("child pid")
         .expect("durable registration received child pid");
-    assert!(!homeboy_core::process::pid_is_running(pid));
+    assert!(!homeboy_engine_primitives::command::process_is_running(pid));
 }
 
 /// Live heartbeats carry a bounded output tail; a private gate's tail is

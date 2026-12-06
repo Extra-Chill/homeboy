@@ -41,8 +41,8 @@ Otherwise Homeboy derives one from the run record and marks it `source: derived`
 so an authored assertion is never confused with a mechanical reading.
 
 ```bash
-homeboy contract show evidence-manifest
-homeboy contract validate homeboy/evidence-manifest/v1 --file manifest.json
+homeboy extension contract show evidence-manifest
+homeboy extension contract validate homeboy/evidence-manifest/v1 --file manifest.json
 ```
 
 ## Reviewer-Safe Evidence

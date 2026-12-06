@@ -28,13 +28,12 @@ the higher-level system model and core/extension boundary, see
 ### `HomeboyConfig`
 
 - `defaults` — Built-in install, version-discovery, deploy, and permission defaults.
-- `bench` — Benchmark execution policy.
+- `placement` — Whether workloads may run on this host. See [`PlacementConfig`](#placementconfig).
 - `lab` — Preferred runner and runner workspace retention policy.
 - `agent_task` — Default backend, secret sources, provider rotation policy, and optional independently signed acceptance verification for agent-task dispatch. `acceptance_verifier` uses controller-owned `trust: { kind: hmac_sha256, key_id, key_env }`; Homeboy removes `key_env` from the verifier subprocess, verifies its base64 HMAC-SHA-256 over the canonical verdict binding, and stores the signature plus key ID with the durable run record. `prompt_templates` holds the operator's per-purpose agent prompt templates; see [Agent-task prompt templates](prompt-templates.md).
-- `notifications` — Notification delivery policy for route-less completed operations.
+- `notifications` — Default notification transport for Cook route resolution and route-less completed operations.
 - `github_hosts` — Host-scoped environment for `gh` and remote-capable Git subprocesses, keyed by hostname. Component-level `github.hosts` entries override these global defaults. Git applies matching host proxy/env only to the child process so stored remotes and persistent Git config stay unchanged.
 - `settings` — Generic extension and executor settings, addressed through `/settings/...`.
-- `release_gate` — Routing safety policy for release-gate hot commands.
 - `artifact_root` — Optional directory where persisted run artifacts are copied. Override per command with `homeboy --artifact-root <dir>` or per process with `HOMEBOY_ARTIFACT_ROOT`.
 - `cargo_target_root` — Optional dedicated directory for reconstructable shared Cargo targets. `HOMEBOY_CARGO_TARGET_ROOT` overrides it for one process; the compatibility default is `<HOMEBOY_DATA_DIR>/cargo-targets`.
 - `retention` — Bounded cleanup policy shared by terminal-run evidence and runtime resources.
@@ -71,7 +70,7 @@ probes every root listed here.
 | Root | Default | Override | Holds |
 | --- | --- | --- | --- |
 | Config root | `~/.config/homeboy` (`%APPDATA%\homeboy` on Windows) | `HOME` / `APPDATA` only | `homeboy.json`, component/project/server/extension declarations, `daemon/`, `rigs/`, `runner-sessions/`, `backups/`, `agent-runtimes/`, `preview-ingress/routes/` |
-| Data root | `$XDG_DATA_HOME/homeboy`, else `~/.local/share/homeboy` (`%LOCALAPPDATA%\homeboy` on Windows) | `HOMEBOY_DATA_DIR` | `homeboy-v<schema>.sqlite` (one observation store per schema version; never migrated), `artifacts/`, `cargo-targets/`, `controller-scratch/`, `runtime/tmp/` |
+| Data root | `$XDG_DATA_HOME/homeboy`, else `~/.local/share/homeboy` (`%LOCALAPPDATA%\homeboy` on Windows) | `HOMEBOY_DATA_DIR` | `homeboy-v<schema>.sqlite` (one observation store per schema version; no cross-schema migration), `artifacts/`, `cargo-targets/`, `controller-scratch/`, `runtime/tmp/` |
 | Artifact root | `<data root>/artifacts` | `homeboy --artifact-root <dir>`, `HOMEBOY_ARTIFACT_ROOT`, or config `artifact_root` | Persisted run artifacts |
 | Shared Cargo target root | `<data root>/cargo-targets` | `HOMEBOY_CARGO_TARGET_ROOT` or config `cargo_target_root` | Reconstructable shared Cargo target directories |
 | Runtime temp root | `<data root>/runtime/tmp` | `HOMEBOY_RUNTIME_TMPDIR` | Per-workload scratch, exported to every child process as `TMPDIR`/`TMP`/`TEMP` |
@@ -91,9 +90,24 @@ to default resolution: if `HOMEBOY_RUNTIME_TMPDIR` is set, that root is the only
 one swept, and any residue under the config root is reported by
 `homeboy cleanup retained-storage`.
 
-### `BenchConfig`
+### `PlacementConfig`
 
-- `local_execution` — Local benchmark execution policy: `allowed` (default) or `denied`.
+- `local` — Whether workloads may run on this host: `allowed` (default) or `denied`.
+
+`/placement/local` is the single owner of local placement. When it is `denied`:
+
+- every workload (lint, test, build, bench, fuzz, trace, workload, review in every shape, agent-task Cook and its gates) resolves to Lab.
+- `--placement local` and `--placement lab-or-local` are refused.
+- Lab-provenance environment markers do not exempt a process running on this host.
+- if no Lab runner is ready, the command fails before spawning anything with `placement.local_denied_by_host`. The error names the policy source and points to `homeboy runner doctor <runner> --repair` / `homeboy runner connect <runner>`.
+
+Resolution order:
+
+1. The root-owned host policy file `/etc/homeboy/policy.json`, e.g. `{"placement": {"local": "denied"}}`. A file that exists but cannot be read or parsed fails closed to `denied`. `HOMEBOY_HOST_POLICY_PATH` names an additional policy file for tests; it cannot relax `/etc/homeboy/policy.json`.
+2. `homeboy.json` (`homeboy config set /placement/local '"denied"'`).
+3. The built-in default, `allowed`.
+
+`homeboy config set` and `config remove` refuse keys the host policy manages, and name the file in the error. `homeboy config show` and `homeboy self status` report the effective policy under `placement_policy` with its `source`. Observed runs record `placement: {requested, resolved, policy, policy_source}` in run metadata.
 
 ### `LabConfig`
 
@@ -118,7 +132,7 @@ own arguments.
 - `limit` — Maximum records inspected per cleanup invocation (default: 1000).
 - `controller_scratch_recovery_days` — Age after which a terminal run's controller scratch recovery directory (`<artifact_root>/controller-scratch-recovery/<run>`) is reclaimed by the `controller-scratch` cleanup category (default: 14). A run that is still active, or that still has a scratch lease on disk, keeps its recovery.
 - `release_artifact_max_count` — Maximum published versions retained per repository in the durable release artifact store (default: 5). The newest release of every repository is always retained regardless of this value.
-- `release_artifact_max_bytes` — Byte budget for retained release artifacts, per repository (default: 2 GiB). Applies alongside `release_artifact_max_count`; the stricter bound wins. A count alone cannot bound this store because per-release payloads span two orders of magnitude across repositories (#14223).
+- `release_artifact_max_bytes` — Byte budget for retained release artifacts, per repository (default: 2 GiB). Applies alongside `release_artifact_max_count`; the stricter bound wins. A count alone cannot bound this store because per-release payloads span two orders of magnitude across repositories.
 - `shared_store_days` — Age threshold for shared Cargo target stores.
 - `shared_store_max_bytes` — Byte budget for shared Cargo target stores.
 - `shared_store_lease_seconds` — Lease TTL that keeps an in-use shared Cargo target store alive.
@@ -139,7 +153,6 @@ persisted default that would silently apply to every future sweep.
 - `default_backend` — Optional default agent-task backend.
 - `secrets` — Secret sources keyed by secret name.
 - `rotation` — Global provider rotation policy. Per-plan `options.rotation` and per-task `metadata.provider_rotation` take precedence.
-- `local_execution` — Whether agent tasks may execute locally on this controller: `allowed` (default) or `denied`. When `denied`, any agent-task admission whose placement selects local execution (`--placement local`, or `lab-or-local` / `auto` falling back to local) is rejected before admission; `auto` never falls back to local. Runner-resident execution on a Lab runner is unaffected. Set with `homeboy config set /agent_task/local_execution denied`.
 
 ### `AgentTaskSecretSource`
 
@@ -153,7 +166,7 @@ persisted default that would silently apply to every future sweep.
 
 ### `NotificationConfig`
 
-- `default_transport` — Optional installed extension transport used only when a completed operation has no persisted route.
+- `default_transport` — Optional installed extension transport used when a completed operation has no persisted route. Cook and cook-batch also consult its resolver at launch when no explicit or propagated notification context is present.
 - `transport_env` — Non-secret environment every notification transport on this host runs with, whichever process delivers (CLI, local daemon, or runner service daemon). A variable the delivering process sets itself wins. Secret-looking keys are refused; pass secrets as `*_FILE` paths.
 
 ### `ResidentServiceConfig`
@@ -161,10 +174,6 @@ persisted default that would silently apply to every future sweep.
 - `id` — Stable service identifier used in upgrade result reporting.
 - `systemd_unit` — Unit restarted with `systemctl restart <unit>` when no explicit command is set.
 - `restart_command` — Explicit restart command, overriding the systemd default.
-
-### `ReleaseGateConfig`
-
-- `local_hot` — Policy for force-local or stale-runner fallback of release-gate hot commands: `fail_closed` (default) or `allowed`. `HOMEBOY_RELEASE_GATE_LOCAL_HOT` overrides this value for one process.
 
 ### `InstallMethodsConfig`
 

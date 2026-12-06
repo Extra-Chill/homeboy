@@ -3,6 +3,24 @@ use super::*;
 const RUNNER: &str = "homeboy-lab";
 
 fn heavy_gates(store: &JobStore, count: usize) -> Vec<Uuid> {
+    // As the Lab gate transport declares an unseen gate's default weight.
+    let weight = crate::lab_capacity::DEFAULT_GATE_CPU_WEIGHT.to_string();
+    weighted_gates(
+        store,
+        count,
+        &[(
+            crate::lab_capacity::LAB_GATE_CPU_WEIGHT_ENV,
+            weight.as_str(),
+        )],
+    )
+}
+
+fn weighted_gates(store: &JobStore, count: usize, env: &[(&str, &str)]) -> Vec<Uuid> {
+    let env = env
+        .iter()
+        .map(|(name, value)| (name.to_string(), Value::String(value.to_string())))
+        .collect::<serde_json::Map<_, _>>();
+    let first = store.inner.lock().unwrap().jobs.len() as u64;
     let ids = (0..count)
         .map(|_| {
             store
@@ -21,7 +39,7 @@ fn heavy_gates(store: &JobStore, count: usize) -> Vec<Uuid> {
             for (index, id) in ids.iter().enumerate() {
                 let stored = inner.jobs.get_mut(id).unwrap();
                 // Distinct arrival times make the FIFO order deterministic.
-                stored.job.created_at_ms = 1_000 + index as u64;
+                stored.job.created_at_ms = 1_000 + first + index as u64;
                 stored.job.runner_job_projection = Some(crate::api_jobs::RunnerJobProjection {
                     runner_id: RUNNER.into(),
                     command: "homeboy test".into(),
@@ -30,18 +48,14 @@ fn heavy_gates(store: &JobStore, count: usize) -> Vec<Uuid> {
                     kind: "runner.exec".into(),
                     lifecycle: None,
                 });
-                // As the Lab gate transport declares it when nothing overrides it.
                 stored.pending_execution_envelope = Some(
                     serde_json::from_value(serde_json::json!({
-                        "envelope_id": format!("gate-{index}"),
+                        "envelope_id": format!("gate-{id}"),
                         "dispatch": {
                             "runner_id": RUNNER,
                             "operation": "runner.exec",
                             "command": ["homeboy", "test"],
-                            "env": {
-                                crate::lab_capacity::LAB_GATE_CPU_WEIGHT_ENV:
-                                    crate::lab_capacity::DEFAULT_GATE_CPU_WEIGHT.to_string(),
-                            },
+                            "env": env,
                         },
                     }))
                     .unwrap(),
@@ -134,6 +148,86 @@ fn heavy_gates_reserve_cpu_weight_and_the_rest_wait_in_order() {
             r#"{"cpus":32,"load_average_1m":20.0}"#,
         );
         assert!(admit(&store, gates[5]));
+        std::env::remove_var(crate::lab_capacity::GATE_HOST_SAMPLE_ENV);
+    });
+}
+
+/// #20171: a gate measured at ~0.1 CPU is admitted beside four running 8-CPU
+/// gates, past queued heavy gates and a hot load, up to the light lane's cap;
+/// a gate measured at 8 CPUs still waits on `gate_cpu_weight`.
+#[test]
+fn lab_capacity_gate_weight_light_gate_admits_beside_heavy_gates_up_to_its_cap() {
+    crate::test_support::with_isolated_home(|home| {
+        std::env::remove_var("HOMEBOY_LAB_GATE_RESERVE");
+        std::env::remove_var(crate::lab_capacity::gate_weight::GATE_LIGHT_SLOTS_ENV);
+        let store = JobStore::open_without_reconciliation(
+            home.path().join(crate::paths::OBSERVATION_DB_FILENAME),
+        )
+        .unwrap();
+        let heavy = weighted_gates(
+            &store,
+            5,
+            &[
+                (crate::lab_capacity::LAB_GATE_CPU_WEIGHT_ENV, "8"),
+                (
+                    crate::lab_capacity::gate_weight::LAB_GATE_WEIGHT_SOURCE_ENV,
+                    "measured",
+                ),
+            ],
+        );
+        let light = weighted_gates(
+            &store,
+            3,
+            &[
+                (crate::lab_capacity::LAB_GATE_CPU_WEIGHT_ENV, "1"),
+                (
+                    crate::lab_capacity::gate_weight::LAB_GATE_WEIGHT_SOURCE_ENV,
+                    "measured",
+                ),
+                (crate::lab_capacity::gate_weight::LAB_GATE_LIGHT_ENV, "1"),
+            ],
+        );
+        let _workers = heavy
+            .iter()
+            .chain(&light)
+            .map(|id| LocalChildWorkerLiveness::register(&store, *id))
+            .collect::<Vec<_>>();
+        // Four heavy gates fill the runner's 32 CPUs, then the host runs hot.
+        std::env::set_var(
+            crate::lab_capacity::GATE_HOST_SAMPLE_ENV,
+            r#"{"cpus":32,"load_average_1m":4.0}"#,
+        );
+        for id in &heavy[..4] {
+            assert!(admit(&store, *id));
+        }
+        std::env::set_var(
+            crate::lab_capacity::GATE_HOST_SAMPLE_ENV,
+            r#"{"cpus":32,"load_average_1m":166.0}"#,
+        );
+        assert!(!admit(&store, heavy[4]));
+        assert_eq!(reason(&store, heavy[4]), "gate_cpu_weight");
+        let report = store.pending_admission_report(heavy[4]).unwrap();
+        assert_eq!(report["gate_weight"]["cpu_weight"], 8);
+        assert_eq!(report["gate_weight"]["weight_source"], "measured");
+
+        // Light gates admit beside them, despite the hot host and the queue.
+        assert!(admit(&store, light[0]));
+        assert!(admit(&store, light[1]));
+        assert!(!admit(&store, light[2]), "the light lane is bounded");
+        assert_eq!(reason(&store, light[2]), "gate_light_lane");
+        assert_eq!(
+            store.pending_admission_report(light[2]).unwrap()["gate_weight"]["light"],
+            true
+        );
+        let capacity = store.gate_capacity()["cpu_weight"].clone();
+        assert_eq!(capacity["reserved"], 32, "light gates hold no heavy weight");
+        assert_eq!(capacity["light_lane"]["active"], 2);
+        assert_eq!(capacity["light_lane"]["slots"], 2);
+
+        // A finished light gate frees its lane slot; heavy gates still wait.
+        store.fail(light[0], "gate finished").unwrap();
+        assert!(admit(&store, light[2]));
+        assert!(!admit(&store, heavy[4]));
         std::env::remove_var(crate::lab_capacity::GATE_HOST_SAMPLE_ENV);
     });
 }

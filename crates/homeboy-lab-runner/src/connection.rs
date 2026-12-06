@@ -57,7 +57,9 @@ use connection_daemon::{
 
 #[path = "connection_stop_transport_recovery.rs"]
 mod stop_transport_recovery;
-pub(crate) use stop_transport_recovery::{disconnect_with_session, recorded_session};
+#[cfg(test)]
+use stop_transport_recovery::disconnect_with_session;
+pub(crate) use stop_transport_recovery::recorded_session;
 
 #[path = "connection_dead_lease_attestation.rs"]
 mod dead_lease_attestation;
@@ -1771,12 +1773,6 @@ pub(crate) fn admission_probe_unavailable(probe: &str, error: impl std::fmt::Dis
     .with_hint("Retry Lab admission when the runner transport is available.")
 }
 
-pub(crate) fn daemon_lab_handoff_capabilities(
-    local_url: &str,
-) -> std::result::Result<(Vec<homeboy_lab_contract::LabCapabilityVersion>, Option<u32>), String> {
-    connection_daemon::daemon_http_lab_handoff_capabilities(local_url)
-}
-
 /// One `/version` body from the daemon currently serving this session.
 ///
 /// The daemon wraps every response in a `{"success", "data"}` envelope; this
@@ -2878,10 +2874,8 @@ pub fn statuses_indexed() -> Result<Vec<RunnerActiveJobsSnapshot>> {
 pub fn disconnect(runner_id: &str) -> Result<RunnerDisconnectReport> {
     stop_transport_recovery::disconnect_with_force(runner_id, false)
 }
-
-pub fn disconnect_local_recovery(runner_id: &str) -> Result<RunnerDisconnectReport> {
-    stop_transport_recovery::disconnect_local_recovery(runner_id)
-}
+pub(crate) use connection_daemon::daemon_http_lab_handoff_capabilities;
+pub use stop_transport_recovery::disconnect_local_recovery;
 
 #[cfg(test)]
 mod status_read_purity_tests {
@@ -2975,7 +2969,8 @@ pub use service::{
 };
 pub(crate) use service::{
     observe_local_service_units, observe_service_units, probe_runner_binary_version,
-    service_unit_name as runner_service_unit_name, ServiceUnitObservation,
+    service_daemon_active_jobs, service_unit_name as runner_service_unit_name,
+    ServiceUnitObservation,
 };
 use session_store::*;
 pub(crate) use session_store::{controller_id, read_session};

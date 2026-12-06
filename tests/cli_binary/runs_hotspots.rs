@@ -1,7 +1,7 @@
 use std::process::Command;
 use std::time::Duration;
 
-use homeboy::core::observation::{NewRunRecord, ObservationStore, RunStatus};
+use homeboy::core::observation::{ObservationStore, RunStatus};
 use homeboy::core::paths::OBSERVATION_DB_FILENAME;
 use homeboy_engine_primitives::phase_timing::PhaseTimer;
 use serde_json::{json, Value};
@@ -19,7 +19,7 @@ fn runs_hotspots_uses_one_cohort_for_every_section() {
         ("3.0.0", 300),
     ] {
         let mut run = store
-            .start_run(NewRunRecord::builder("agent-task").homeboy_version(version)
+            .start_run(homeboy::core::observation::NewRunRecordBuilder::new("agent-task").homeboy_version(version)
                 .metadata(json!({"agent_task_run": {"metadata": {"cook_delivery": {"delivery": {"publication": {"published": true}}}}}}))
                 .build()).unwrap();
         run.started_at = "2026-01-01T00:00:00Z".into();

@@ -65,23 +65,7 @@ const fs = require('fs');
 const [manifestPath, runnerPath] = process.argv.slice(2);
 const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
 const runner = fs.readFileSync(runnerPath, 'utf8');
-// Fuzz support is advertised by the top-level `fuzz` block, which is what
-// ExtensionManifest::has_fuzz reads. `provides.capabilities` is not a field any
-// manifest in this repository declares, so the previous assertion could never
-// pass — it went unnoticed because this smoke could not run at all.
-if (!manifest.fuzz) throw new Error('Node.js manifest does not advertise fuzz capability');
-if (manifest.fuzz?.extension_script !== 'scripts/fuzz/fuzz-runner.sh') throw new Error('fuzz runner path is not declared in nodejs.json');
-if (!manifest.fuzz?.capabilities?.includes('nodejs-fuzz-workload')) throw new Error('Node.js fuzz workload capability missing');
-if (!manifest.fuzz?.runtime_helpers?.some((helper) => helper.id === 'runtime-settings')) throw new Error('Node.js fuzz runner must declare the runtime-settings helper capability');
-for (const token of [
-  'HOMEBOY_FUZZ_RESULTS_FILE',
-  'HOMEBOY_FUZZ_WORKLOAD_PATH',
-  'HOMEBOY_FUZZ_ARTIFACTS_DIR',
-  'HOMEBOY_NODE_FUZZ_SCRIPT',
-  'HOMEBOY_NODE_FUZZ_COMMAND',
-]) {
-  if (!runner.includes(token)) throw new Error(`runner missing env contract token ${token}`);
-}
+
 NODE
 
 SCRIPT_PROJECT="$(make_project script-workload)"

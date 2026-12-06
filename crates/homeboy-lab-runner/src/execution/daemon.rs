@@ -21,9 +21,7 @@ use homeboy_runner_contract::{
     WORKSPACE_OWNER_LEASE_CAPABILITY,
 };
 
-use super::super::capabilities::{
-    runner_capability_snapshot_for_preflight, validate_runner_capability_preflight,
-};
+use super::super::capabilities::{validate_runner_capability_preflight, RunnerCapabilitySnapshot};
 use super::super::daemon_http_get::daemon_get;
 use super::super::evidence::{local_job_run_id, runner_exec_run_label};
 use super::super::evidence::{mirror_daemon_evidence, terminalize_mirrored_daemon_job};
@@ -34,6 +32,26 @@ use super::super::{Runner, RunnerCapabilityPreflight, RunnerJob, RunnerKind};
 use super::*;
 
 #[allow(clippy::too_many_arguments)]
+static CLIENT_INTERRUPT: std::sync::OnceLock<Arc<std::sync::atomic::AtomicBool>> =
+    std::sync::OnceLock::new();
+
+/// Make SIGINT/SIGTERM to this process cancel the attached runner jobs it is
+/// waiting on. Signal handling is process-wide and latches, so only a process
+/// whose entry point *is* an attached `runner exec` may opt in. Execs nested in
+/// a daemon-owned step, such as Cook's Lab dependency hydration, never do: their
+/// owner is the step, and the job's attached lease already cancels it if that
+/// process dies.
+pub fn cancel_attached_execs_on_interrupt() -> Result<()> {
+    if CLIENT_INTERRUPT.get().is_some() {
+        return Ok(());
+    }
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    homeboy_core::process::install_shutdown_handler(stop.clone(), "runner exec")?;
+    homeboy_core::process::install_terminate_handler(stop.clone())?;
+    let _ = CLIENT_INTERRUPT.set(stop);
+    Ok(())
+}
+
 pub(super) fn exec_via_daemon(
     runner: &Runner,
     local_url: &str,
@@ -57,18 +75,9 @@ pub(super) fn exec_via_daemon(
     accepted_daemon_identity: Option<String>,
     allow_concurrent: bool,
 ) -> Result<(RunnerExecOutput, i32)> {
-    static EXEC_STOP: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>> = Mutex::new(None);
-    let stop = if run_id_owns_generic_exec && !detach_after_handoff {
-        let mut installed = EXEC_STOP.lock().unwrap();
-        if installed.is_none() {
-            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            homeboy_core::process::install_shutdown_handler(stop.clone(), "runner exec")?;
-            homeboy_core::process::install_terminate_handler(stop.clone())?;
-            *installed = Some(stop);
-        }
-        installed.as_ref().unwrap().clone()
-    } else {
-        Arc::new(std::sync::atomic::AtomicBool::new(false))
+    let stop = match CLIENT_INTERRUPT.get() {
+        Some(stop) if !detach_after_handoff => stop.clone(),
+        _ => Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
     let run_id_owns_generic_exec = run_id_owns_generic_exec || run_id.is_none();
     let run_id = Some(run_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()));
@@ -1900,7 +1909,7 @@ pub(super) fn preflight_runner_capability_plan(
     // merely the runner's persisted configuration.
     let mut effective_runner = runner.clone();
     effective_runner.env = effective_capability_preflight_env(&runner.env, request_env);
-    let capabilities = runner_capability_snapshot_for_preflight(&effective_runner, preflight)?;
+    let capabilities = RunnerCapabilitySnapshot::from_runner_probe(&effective_runner, preflight)?;
     validate_runner_capability_preflight(&runner.id, preflight, &capabilities, request_env)
 }
 
@@ -1914,6 +1923,14 @@ fn effective_capability_preflight_env(
 }
 
 pub(super) fn fetch_daemon_job(client: &Client, local_url: &str, job_id: &str) -> Result<Job> {
+    read_daemon_job_with_admission(client, local_url, job_id).map(|(job, _)| job)
+}
+
+fn read_daemon_job_with_admission(
+    client: &Client,
+    local_url: &str,
+    job_id: &str,
+) -> Result<(Job, Value)> {
     let data = daemon_get(client, local_url, &format!("/jobs/{job_id}"))?;
     let body = canonical_daemon_body(&data, "daemon job response")?;
     let job: Job = serde_json::from_value(body["job"].clone()).map_err(|err| {
@@ -1921,7 +1938,7 @@ pub(super) fn fetch_daemon_job(client: &Client, local_url: &str, job_id: &str) -
     })?;
     validate_daemon_job_identity(job_id, &job)?;
     observe_exec_admission(client, local_url, &body, &job)?;
-    Ok(job)
+    Ok((job, body["admission"].clone()))
 }
 
 fn observe_exec_admission(client: &Client, endpoint: &str, body: &Value, job: &Job) -> Result<()> {
@@ -2094,6 +2111,12 @@ fn job_timestamp_ms_to_rfc3339(timestamp_ms: u64) -> String {
 /// control-plane flaps instead of failing the Cook (#4770, #17385). Lab
 /// tunnel flaps routinely outlast a minute; 15 minutes bounds a real outage.
 pub(super) const DAEMON_POLL_TRANSIENT_GRACE: Duration = Duration::from_secs(15 * 60);
+// The attached-exec owner renews over this same transport, so its lease must
+// outlast every outage the poller tolerates (#20221).
+const _: () = assert!(
+    DAEMON_POLL_TRANSIENT_GRACE.as_millis()
+        < homeboy_core::api_jobs::ATTACHED_EXEC_DEADLINE_MS as u128
+);
 pub(super) const DAEMON_POLL_RETRY_BACKOFF: Duration = Duration::from_millis(500);
 /// Ceiling for reattach backoff, so a long outage is probed every few seconds
 /// instead of twice a second for its whole duration.
@@ -2105,7 +2128,7 @@ const DAEMON_POLL_MAX_RETRY_BACKOFF: Duration = Duration::from_secs(5);
 const DAEMON_TERMINAL_WAIT_INITIAL_BACKOFF: Duration = Duration::from_millis(200);
 /// Ceiling for terminal-wait backoff, so a long-running job is polled at a
 /// steady low rate instead of 5 times a second for its whole duration.
-const DAEMON_TERMINAL_WAIT_MAX_BACKOFF: Duration = Duration::from_secs(5);
+pub(crate) const DAEMON_TERMINAL_WAIT_MAX_BACKOFF: Duration = Duration::from_secs(5);
 
 /// Renew well within both the attached-exec deadline and the longer
 /// queued-only owner deadline (#18601).
@@ -2266,7 +2289,9 @@ pub(crate) fn observe_daemon_job_until_terminal(
     budget: Duration,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<DaemonTerminalObservation> {
-    observe_daemon_job_until_terminal_with(runner_id, runner_job_id, budget, cancelled, &|_| Ok(()))
+    observe_daemon_job_until_terminal_with(runner_id, runner_job_id, budget, cancelled, &|_, _| {
+        Ok(())
+    })
 }
 
 /// Read one daemon job, once, through the runner's current transport. The
@@ -2297,7 +2322,7 @@ pub(crate) fn observe_daemon_job_until_terminal_with(
     runner_job_id: &str,
     budget: Duration,
     cancelled: &dyn Fn() -> bool,
-    on_status: &dyn Fn(&Job) -> Result<()>,
+    on_status: &dyn Fn(&Job, Option<&str>) -> Result<()>,
 ) -> Result<DaemonTerminalObservation> {
     let client = Client::builder()
         .no_proxy()
@@ -2326,11 +2351,19 @@ pub(crate) fn observe_daemon_job_until_terminal_with(
         budget,
         cancelled,
         |endpoint| {
-            let job = fetch_daemon_job(&client, endpoint, runner_job_id)?;
-            if job.status == JobStatus::Queued {
+            let (job, admission) =
+                read_daemon_job_with_admission(&client, endpoint, runner_job_id)?;
+            let waiting_for = if job.status == JobStatus::Queued {
                 queued_owner_heartbeat.beat(&client, endpoint, runner_job_id);
-            }
-            on_status(&job)?;
+                Some(
+                    admission["pending_admission_reason"]
+                        .as_str()
+                        .unwrap_or("runner_capacity"),
+                )
+            } else {
+                None
+            };
+            on_status(&job, waiting_for)?;
             if !job.status.is_terminal() {
                 if let Some(run_id) = job
                     .runner_job_projection
@@ -3275,7 +3308,10 @@ pub(crate) fn result_event_data(events: &[JobEvent]) -> Option<Value> {
 /// normal result event. Supply the equivalent non-success result locally so the
 /// shared terminal evidence path can project the authoritative job snapshot.
 pub(super) fn append_cancelled_result_if_absent(job: &Job, events: &mut Vec<JobEvent>) {
-    if job.status != JobStatus::Cancelled || result_event_data(events).is_some() {
+    let Some(reason) = cancellation_reason_line(job) else {
+        return;
+    };
+    if result_event_data(events).is_some() {
         return;
     }
     events.push(JobEvent {
@@ -3289,9 +3325,22 @@ pub(super) fn append_cancelled_result_if_absent(job: &Job, events: &mut Vec<JobE
         message: Some("runner job cancelled before producing a result".to_string()),
         data: Some(json!({
             "exit_code": 1,
-            "stderr": "runner job cancelled",
+            "stderr": reason,
         })),
     });
+}
+
+/// The operator-facing line naming why the runner cancelled `job`, or `None`
+/// when the job was not cancelled. A cancelled command must say who stopped
+/// it, not just that it stopped (#20221).
+pub(super) fn cancellation_reason_line(job: &Job) -> Option<String> {
+    (job.status == JobStatus::Cancelled).then(|| {
+        format!(
+            "runner job {} was cancelled: {}\n",
+            job.id,
+            job.stale_reason.as_deref().unwrap_or("no reason recorded")
+        )
+    })
 }
 
 pub(super) fn append_agent_task_lifecycle_workload_event(

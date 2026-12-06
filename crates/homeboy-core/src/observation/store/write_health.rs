@@ -84,7 +84,7 @@ mod tests {
             );
         }
         store
-            .start_run(NewRunRecord::builder("slow-writer").build())
+            .start_run(crate::observation::NewRunRecordBuilder::new("slow-writer").build())
             .unwrap();
         unsafe {
             rusqlite::ffi::sqlite3_commit_hook(
@@ -100,7 +100,7 @@ mod tests {
             .busy_timeout(std::time::Duration::ZERO)
             .unwrap();
         assert!(store
-            .start_run(NewRunRecord::builder("losing-writer").build())
+            .start_run(crate::observation::NewRunRecordBuilder::new("losing-writer").build())
             .is_err());
         blocker.execute_batch("ROLLBACK").unwrap();
         drop(store);
