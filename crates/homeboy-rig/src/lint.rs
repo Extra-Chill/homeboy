@@ -12,8 +12,6 @@ use super::pipeline::{PipelineOutcome, PipelineStepOutcome};
 use super::spec::RigSpec;
 use homeboy_core::error::{Error, Result};
 
-mod bench_presets;
-
 /// Structural, dependency, and generated directories the generic rig package lint never descends into.
 const STRUCTURAL_IGNORED_DIRECTORIES: &[&str] = &[
     ".claude",
@@ -100,7 +98,6 @@ pub(crate) fn run_package_lint_at_with_ignores(
                 unknown_field_failures,
                 component_env_failures,
                 contract_failures,
-                bench_presets::failures(&materialized.rigs),
             ]
             .concat(),
         ),
@@ -127,7 +124,6 @@ pub(crate) fn run_package_lint_at_with_ignores(
 const KNOWN_RIG_TOP_LEVEL_FIELDS: &[&str] = &[
     "bench",
     "bench_profiles",
-    "bench_setting_presets",
     "bench_workloads",
     "components",
     "description",
@@ -2583,46 +2579,6 @@ mod tests {
         let outcome = run_package_lint(&rig).expect("lint explicit rig package");
 
         assert_eq!(portability_step(&outcome).status, "pass", "{outcome:?}");
-    }
-
-    #[test]
-    fn package_lint_checks_bench_setting_presets() {
-        let temp = tempfile::tempdir().expect("package root");
-        fs::write(
-            temp.path().join("rig.json"),
-            serde_json::json!({
-                "id": "fixture",
-                "components": {"fixture": {
-                    "path": "${package.root}",
-                    "extensions": {"fixture-bench": {"settings": {"bench_env": {"LANE": "all"}}}}
-                }},
-                "bench": {"default_component": "fixture", "accepted_settings": ["namespace"]},
-                "bench_setting_presets": {
-                    "redundant": {"bench_env.LANE": "all"},
-                    "smoke": {"bench_env.LANE": "smoke", "namespace": "fixture"},
-                    "typo": {"bench_ennv.LANE": "smoke"}
-                }
-            })
-            .to_string(),
-        )
-        .expect("rig manifest");
-
-        let output = run_package_lint_at(temp.path()).expect("package lint");
-        let errors = output
-            .steps
-            .iter()
-            .filter_map(|step| step.error.as_deref())
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(
-            errors.contains("preset 'redundant' is redundant"),
-            "{errors}"
-        );
-        assert!(
-            errors.contains("preset 'typo' has unknown key 'bench_ennv.LANE'"),
-            "{errors}"
-        );
-        assert!(!errors.contains("preset 'smoke'"), "{errors}");
     }
 
     #[test]
