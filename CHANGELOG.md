@@ -4,6 +4,14 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.533.0] - 2026-12-06
+
+### Added
+- cook accepts repeated --repo for linked multi-component tasks
+
+### Fixed
+- never downgrade a managed release symlink on a failed release-layout precondition
+
 ## [0.532.0] - 2026-12-05
 
 ### Changed
