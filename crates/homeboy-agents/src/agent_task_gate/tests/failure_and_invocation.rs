@@ -99,6 +99,47 @@ fn unresolved_component_lint_base_is_unavailable_without_verdict() {
     );
     assert!(report.failure_evidence.is_none());
     assert_eq!(report.exit_code, 0);
+    let summary = HomeboyGateResult::from(report).summary;
+    assert!(
+        summary.contains(
+            "Lab gate did not execute: [validation.invalid_argument] gate.base: recorded Cook base 0000000000000000000000000000000000000000 is unavailable"
+        ),
+        "{summary}"
+    );
+}
+
+/// A lint base the shell computes at runtime is not a revision Homeboy can
+/// pre-resolve from the program text; the gate runs and resolves it (#20111).
+#[test]
+fn shell_expanded_component_lint_base_executes_the_gate() {
+    for command in [
+        "B=$(git merge-base origin/main HEAD); HOMEBOY_LINT_BASE=$B homeboy review lint x",
+        "HOMEBOY_LINT_BASE=`git merge-base origin/main HEAD` homeboy review lint x",
+    ] {
+        assert_eq!(
+            super::super::component_lint_base(command),
+            None,
+            "{command}"
+        );
+    }
+    assert_eq!(
+        super::super::component_lint_base("HOMEBOY_LINT_BASE=abc123 homeboy review lint x"),
+        Some("abc123")
+    );
+    let workspace = tempfile::tempdir().unwrap();
+    let report = super::super::run_gate_command_with_timeout(
+        workspace.path(),
+        1,
+        "B=unresolved; HOMEBOY_LINT_BASE=$B true",
+        super::super::AgentTaskGateVisibility::Visible,
+        super::super::AgentTaskGateRevealPolicy::FullEvidence,
+        workspace.path(),
+        std::time::Duration::from_secs(10),
+        &super::super::AgentTaskGateEnvironmentPolicy::default(),
+        &[],
+    )
+    .unwrap();
+    assert_eq!(report.status, super::super::AgentTaskGateStatus::Succeeded);
 }
 
 /// A bash-only gate program under dash dies on line 1 with exit 2 on the

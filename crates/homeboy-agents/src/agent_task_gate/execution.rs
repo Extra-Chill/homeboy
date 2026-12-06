@@ -405,12 +405,17 @@ pub(crate) fn cached_gate(
         .passed(index, visibility, reveal)
 }
 
+/// The literal revision a gate program pins with `HOMEBOY_LINT_BASE=<rev>`.
+/// A value that the shell expands at runtime (`$B`, `$(git merge-base ...)`,
+/// a backtick substitution) is not a revision Homeboy can resolve from the
+/// program text, so it is left to the gate to resolve (#20111).
 pub fn component_lint_base(command: &str) -> Option<&str> {
     command
         .split("HOMEBOY_LINT_BASE=")
         .nth(1)?
         .split_whitespace()
         .next()
+        .filter(|base| !base.contains(['$', '`']))
 }
 
 #[expect(
