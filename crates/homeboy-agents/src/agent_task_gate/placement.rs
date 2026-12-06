@@ -1345,6 +1345,9 @@ pub(super) fn dispatch(
     }
     let mut report = receipt.report;
     report.setup = setup_attempts;
+    if let Some(evidence) = report.failure_evidence.as_mut() {
+        backfill_lint_findings(evidence, &report.stdout);
+    }
     // The step is an in-memory compatibility view and is not on the wire.
     // Rebuild it from the verified terminal result, never its serde skip default.
     rebuild_terminal_step(&mut report);
@@ -4458,6 +4461,12 @@ mod tests {
             match mode {
                 // gate-execute exited 1 with a failed report its command never produced.
                 "causeless-exit" => receipt.report.status = AgentTaskGateStatus::Failed,
+                // A runner that predates structured lint findings.
+                "stale-runner" => {
+                    let evidence = receipt.report.failure_evidence.as_mut().unwrap();
+                    evidence.failed_tests.clear();
+                    evidence.agent_feedback = "Fix the gate.".to_string();
+                }
                 "unbound-receipt" => {
                     receipt.candidate = AgentTaskPromotionCandidate::NonGit {
                         disposition: "foreign".to_string(),
@@ -4500,6 +4509,45 @@ mod tests {
                 report.lab_receipt.as_ref().unwrap()["schema"],
                 LAB_GATE_RECEIPT_SCHEMA
             );
+        });
+    }
+
+    /// #20313: a Lab-offloaded lint gate's findings are retained on the
+    /// controller from the runner content the receipt carried back, even when
+    /// the runner itself did not parse them, and reach status, evidence and
+    /// the gate-fix excerpt with the exit code and output tail.
+    #[test]
+    fn lab_lint_gate_findings_are_retained_from_runner_content() {
+        homeboy_core::test_support::with_isolated_home(|_| {
+            let stdout = crate::agent_task_gate::review_lint_failure_stdout();
+            let script = format!("printf '%s' '{stdout}'; exit 1");
+            let (_, report) = tampered_dispatch(&script, "stale-runner");
+            assert_eq!(report.status, AgentTaskGateStatus::Failed);
+            assert_eq!(report.exit_code, 1);
+            let evidence = report.failure_evidence.as_ref().unwrap();
+            assert_eq!(evidence.failed_tests.len(), 3, "{evidence:?}");
+            assert!(evidence
+                .agent_feedback
+                .contains("inc/Core/Steps.php:141 [phpstan] function.alreadyNarrowedType"));
+
+            let gate = serde_json::to_value(&report).unwrap();
+            let promotion = serde_json::json!({"deterministic_gates": [gate.clone()]});
+            let failure =
+                crate::agent_task_service::gate_failure_projection(&promotion, None).unwrap();
+            assert_eq!(failure["exit_code"], 1);
+            assert_eq!(
+                failure["failed_tests"][0],
+                "assets/js/editor.js:12 [eslint] jsdoc/require-param"
+            );
+            let excerpt =
+                super::super::failure_excerpt::gate_failure_excerpt_from_value(&gate).unwrap();
+            assert!(excerpt.contains("exit code: 1"), "{excerpt}");
+            assert!(excerpt.contains("failed tests (3):"), "{excerpt}");
+            assert!(excerpt.contains(
+                "inc/Abilities/Flow.php:88 [phpcs] WordPress.Security.EscapeOutput.OutputNotEscaped"
+            ));
+            assert!(excerpt.contains("All output should be run through an escaping function."));
+            assert!(excerpt.contains("output tail:"), "{excerpt}");
         });
     }
 

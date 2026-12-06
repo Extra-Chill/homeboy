@@ -132,11 +132,26 @@ pub fn gate_failure_excerpt_from_value(gate: &Value) -> Option<String> {
         (None, None) => {}
     }
 
-    let failed_tests = gate
+    // A receipt whose runner did not parse its lint findings still carries
+    // the runner's stdout; read them from there (#20313).
+    let recovered = || {
+        let stdout = str_at(gate, "/stdout").or_else(|| str_at(gate, "/evidence/stdout"))?;
+        let findings = super::failure_evidence::gate_lint_findings(stdout);
+        (!findings.is_empty()).then(|| serde_json::to_value(findings).ok())?
+    };
+    let recovered_tests;
+    let failed_tests = match gate
         .pointer("/failure_evidence/failed_tests")
         .or_else(|| gate.pointer("/evidence/failure_evidence/failed_tests"))
         .and_then(Value::as_array)
-        .filter(|tests| !tests.is_empty());
+        .filter(|tests| !tests.is_empty())
+    {
+        Some(tests) => Some(tests),
+        None => {
+            recovered_tests = recovered();
+            recovered_tests.as_ref().and_then(Value::as_array)
+        }
+    };
     if let Some(tests) = failed_tests {
         lines.push(format!("failed tests ({}):", tests.len()));
         lines.push(bound_bytes(

@@ -2109,6 +2109,41 @@ fn default_gate_step() -> PlanStep {
         .build()
 }
 
+/// The captured stdout of a failed `homeboy review lint <component>
+/// --changed-since origin/main` (#20313): the command-result envelope of a
+/// lint whose ESLint, PHPCS and PHPStan producers reported findings, with a
+/// passing component envelope chained before it.
+#[cfg(test)]
+pub(crate) fn review_lint_failure_stdout() -> String {
+    let passing = serde_json::json!({"success": true, "data": {
+        "passed": true, "status": "passed", "component": "theme", "exit_code": 0,
+        "findings": [{"tool": "phpcs", "rule": "Generic.Ignored", "file": "ok.php", "line": 1,
+            "message": "passing component finding must not be retained"}]
+    }});
+    let failing = serde_json::json!({"success": false, "data": {
+        "passed": false, "status": "failed", "component": "data-machine", "exit_code": 1,
+        "phase": {"status": "failed", "summary": "lint failed"},
+        "failure": {"category": "findings", "summary": "9 lint findings"},
+        "findings": [
+            {"tool": "eslint", "rule": "jsdoc/require-param", "severity": "error",
+             "file": "assets/js/editor.js", "line": 12, "column": 3,
+             "message": "Missing JSDoc @param \"props\" declaration."},
+            {"tool": "phpcs", "rule": "WordPress.Security.EscapeOutput.OutputNotEscaped",
+             "severity": "warning", "file": "inc/Abilities/Flow.php", "line": 88,
+             "message": "All output should be run through an escaping function."},
+            {"tool": "phpstan", "rule": "function.alreadyNarrowedType", "severity": "error",
+             "file": "inc/Core/Steps.php", "line": 141,
+             "message": "Call to function is_array() with array will always evaluate to true."}
+        ],
+        "summary": {"total": 3}
+    }});
+    format!(
+        "{}\n{}\n",
+        serde_json::to_string_pretty(&passing).unwrap(),
+        serde_json::to_string_pretty(&failing).unwrap()
+    )
+}
+
 /// The captured output of a failed `homeboy review test` over a large suite
 /// (#18130): stdout is the tail-capped (64 KiB) sorted-key JSON result whose
 /// window holds only executed test ids, and stderr carries progress, the
