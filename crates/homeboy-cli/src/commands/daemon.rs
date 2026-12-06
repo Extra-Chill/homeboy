@@ -1167,6 +1167,9 @@ fn artifact_get(args: DaemonArtifactGetArgs) -> CmdResult<DaemonOutput> {
 }
 
 fn serve(addr: &str) -> CmdResult<DaemonOutput> {
+    // Before any thread spawns, so every daemon thread shares the capped
+    // glibc arenas (#20320).
+    daemon::allocator::cap_malloc_arenas();
     register_daemon_controller_job_providers();
     // First, before any job or child process (release prefetch spawns some):
     // a daemon whose unit names a delegated job tree unit prepares `jobs/`
