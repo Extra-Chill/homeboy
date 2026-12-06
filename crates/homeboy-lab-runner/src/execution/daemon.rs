@@ -1040,7 +1040,15 @@ pub(crate) fn reserve_daemon_admission(
         "/admissions",
         &payload,
         DaemonPostOptions::default(),
-    )?;
+    )
+    .map_err(|mut error| {
+        // Only `/exec` can start work. An unanswered reservation is safe to
+        // re-admit, even if the daemon recorded it before losing the reply.
+        // Unconsumed reservations expire on their own.
+        error.code = ErrorCode::RunnerLabTransportFailure;
+        error.details["substrate_wait"] = json!("runner_connect");
+        error
+    })?;
     let envelope: DaemonEnvelope = serde_json::from_str(&response.body).map_err(|err| {
         Error::internal_json(
             err.to_string(),
@@ -1227,8 +1235,11 @@ where
                     .remove(&key);
                 return Ok(reservation);
             }
-            // Capacity waits belong to durable scheduling, not reconnect recovery.
-            Err(error) if error.details["execution_step_disposition"] == "runner_ineligible" => {
+            // Let the outer admission wait resolve the current URL. Retrying
+            // a replaced forward here uses the same stale URL, then overwrites
+            // the wait disposition with a local recovery timeout (#18483).
+            // Capacity waits likewise belong to durable scheduling.
+            Err(error) if homeboy_core::substrate_wait::is_transient_error(&error) => {
                 return Err(error);
             }
             // A different admitted lease proves another daemon owns this endpoint.
@@ -1768,6 +1779,82 @@ mod admission_tests {
 
         assert_eq!(error.details["field"], "admission_response");
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
+
+    /// #18483: the runner's local forward was replaced, so `/admissions` on
+    /// the old loopback port refuses the connection. No work started; the
+    /// scheduler must wait and re-admit instead of failing the attempt.
+    #[test]
+    fn admission_transport_failure_retries_at_the_current_endpoint() {
+        let _home = homeboy_core::test_support::HomeGuard::new();
+        let runners = homeboy_core::paths::homeboy()
+            .expect("homeboy dir")
+            .join("runners");
+        std::fs::create_dir_all(&runners).expect("create runners dir");
+        std::fs::write(
+            runners.join("lab-local.json"),
+            r#"{"id": "lab-local", "kind": "local"}"#,
+        )
+        .expect("write runner config");
+        let old_forward = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let replaced_forward = old_forward.local_addr().expect("loopback address");
+        let daemon = tiny_http::Server::http("127.0.0.1:0").expect("replacement daemon");
+        drop(old_forward);
+        let current_url = format!("http://{}", daemon.server_addr());
+        let job_id = uuid::Uuid::new_v4();
+        let server = std::thread::spawn(move || {
+            let request = daemon
+                .recv_timeout(Duration::from_secs(15))
+                .expect("receive admission")
+                .expect("retried admission");
+            assert_eq!(request.method(), &tiny_http::Method::Post);
+            assert_eq!(request.url(), "/admissions");
+            let body = json!({"success": true, "data": {"body": {
+                "daemon_lease_id": "lease-b",
+                "job": {"id": job_id, "operation": "runner.exec", "status": "running",
+                        "created_at_ms": 1, "updated_at_ms": 1, "event_count": 0},
+                "admission_token": "token",
+                "admission_lease_protocol": 1,
+                "lease": {"renewable": true, "expires_at_ms": 9999999999999u64},
+            }}});
+            request
+                .respond(tiny_http::Response::from_string(body.to_string()))
+                .expect("admit reservation");
+        });
+        let mut attempts = 0;
+        let reservation = homeboy_core::substrate_wait::wait_through(
+            "Lab handoff",
+            Duration::from_secs(15),
+            || false,
+            |error, _| {
+                assert_eq!(error.code, ErrorCode::RunnerLabTransportFailure);
+                assert_eq!(error.retryable, Some(true));
+                assert_eq!(
+                    error.details["daemon_transport_error"]["path"],
+                    "/admissions"
+                );
+            },
+            || {
+                attempts += 1;
+                let (url, lease) = if attempts == 1 {
+                    (format!("http://{replaced_forward}"), "lease-a")
+                } else {
+                    (current_url.clone(), "lease-b")
+                };
+                reserve_daemon_admission_with_recovery(
+                    "lab-local",
+                    &url,
+                    "lab.staging-dispatch",
+                    lease,
+                    Some("run-a"),
+                    None,
+                )
+            },
+        )
+        .expect("admitted at the replacement endpoint without operator recovery");
+        assert_eq!(reservation.job_id(), job_id.to_string());
+        assert_eq!(attempts, 2);
+        server.join().expect("replacement daemon");
     }
 }
 
