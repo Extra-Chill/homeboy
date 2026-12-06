@@ -498,10 +498,9 @@ pub(super) fn execute_admitted_step_with(
     match step {
         agent_task_service::CookRecoveryStep::Regate => performer.regate(run_id, regate),
         agent_task_service::CookRecoveryStep::Continue { rearm } => {
-            if !rearm {
-                agent_task_service::prepare_admitted_recovery_continuation(run_id)?;
-            }
-            continuation(continuation_args(run_id, *rearm, overrides))
+            agent_task_service::perform_admitted_continuation(run_id, *rearm, || {
+                continuation(continuation_args(run_id, *rearm, overrides))
+            })
         }
         _ => Err(homeboy::core::Error::validation_invalid_argument(
             "recovery",
