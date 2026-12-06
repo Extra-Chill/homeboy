@@ -22,7 +22,6 @@ pub(super) fn reverify(
     original_commit: &str,
     lifecycle_store: &AgentTaskLifecycleStore,
 ) -> Result<AgentTaskReverifiedPublication> {
-    let gates = publication_gate_contract(promotion)?;
     let root = Path::new(&options.path);
     let tree = run_git_trimmed(
         root,
@@ -80,6 +79,9 @@ pub(super) fn reverify(
         });
         return Err(error);
     }
+    // Read only once the target is known to need the candidate: a target
+    // that already contains it settles as superseded without a gate replay.
+    let gates = publication_gate_contract(promotion)?;
     let store = lifecycle_store.open_observation_initialized()?;
     let dir = tempfile::tempdir().map_err(|error| Error::internal_io(error.to_string(), None))?;
     let path = dir.path().join("candidate");
