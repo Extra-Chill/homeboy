@@ -17,7 +17,9 @@ pub struct DeployArchiveInstallPolicy {
     pub after_switch_command: Option<String>,
     /// Opt-in versioned release directories with an atomic symlink flip.
     /// Absent means the in-place exchange flow (the default for every
-    /// extension that does not declare it).
+    /// extension that does not declare it). When present, the deploy never
+    /// falls back to the in-place flow: any reason the layout cannot be used
+    /// fails the component deploy and leaves the live target untouched.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release_layout: Option<DeployReleaseLayoutPolicy>,
 }
@@ -45,9 +47,9 @@ pub struct DeployReleaseLayoutPolicy {
     /// Retain any release deactivated less than this many minutes ago.
     #[serde(default = "default_keep_recent_minutes")]
     pub keep_recent_minutes: u32,
-    /// Remote command run before the layout is chosen. Exit 0 selects the
-    /// release layout; any other exit falls back to the in-place exchange
-    /// flow with a deploy warning carrying the command's output.
+    /// Remote command run before anything is published. Exit 0 lets the
+    /// release layout proceed; any other exit fails the component deploy with
+    /// an error carrying the command's output, and the target is unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub precondition_command: Option<String>,
 }
