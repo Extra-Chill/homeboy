@@ -49,10 +49,10 @@ so a request stays on one release.
 1. Stage and validate the archive exactly as in-place installs do: adjacent
    `mktemp -d`, root-name check, extraction.
 2. Run `release_layout.precondition_command` (when declared) in a subshell.
-   Its stdout and stderr are logged as install evidence. Exit 0 selects the
-   release layout. A nonzero exit selects the in-place flow and adds a
-   `Release layout precondition failed (exit N); …` entry, with the output
-   tail, to the component's `warnings`.
+   Its stdout and stderr are logged as install evidence. Exit 0 lets the
+   release layout proceed. A nonzero exit fails the component deploy with
+   `ERROR: release layout precondition failed (exit N); <target> is
+   unchanged: …`, carrying the output tail. Nothing is published.
 3. Move the staged tree to `<root>/<slug>/<id>/<slug>` and create a temp
    symlink `<parent>/.homeboy-link.<id>` beside the target.
 4. Publish:
@@ -64,17 +64,22 @@ so a request stays on one release.
      directory are swapped atomically with `mv -T --exchange` or
      `renameat2(RENAME_EXCHANGE)`. The old tree is then filed as release
      `<id>-migrated` and kept as the previous release. If no atomic exchange
-     exists on the host, Homeboy warns and uses the in-place flow; it never
-     opens a window where the target is missing.
+     exists on the host, the deploy fails and the directory is left as it
+     was; it never opens a window where the target is missing.
    - **No target (first install):** the temp symlink is renamed into place.
-   - **Anything else:** warning plus in-place fallback.
+   - **Anything else** (for example a regular file): the deploy fails and
+     the target is left as it was.
 5. If publishing fails, the target is untouched (the previous release stays
    active), the new release directory is removed, and the install fails.
+   An invalid `release_layout` configuration fails the same way before
+   anything is staged into a release.
 6. Run `after_switch_command` (best-effort, as before).
 7. Garbage-collect old releases (best-effort, see below).
 
-Whenever the in-place flow is used instead, any release directory prepared
-for this deploy is discarded.
+A component that declares `release_layout` never falls back to the in-place
+flow (#20290). Every failure exits non-zero with an `ERROR:` line, leaves the
+live target untouched, and discards any release directory prepared for this
+deploy.
 
 ## Garbage collection
 
@@ -122,7 +127,7 @@ client used for the inline opcache refresh, and it runs a tiny worker
 script inside FPM that reports `opcache=disabled`, `revalidate_path=on`, or
 `revalidate_path=off`. The precondition passes only when every socket
 reports `opcache=disabled` or `revalidate_path=on`. It fails closed, and the
-deploy falls back to the in-place flow, when:
+component deploy fails with the target unchanged, when:
 
 - any socket reports `revalidate_path=off` or gives an unrecognized answer;
 - a socket is unreachable;
@@ -146,8 +151,8 @@ every PHP-FPM pool that serves the site, then reload FPM:
 opcache.revalidate_path=1
 ```
 
-Until this is set, deploys keep working with the in-place flow and report the
-precondition failure in `warnings`.
+Until this is set, plugin deploys fail with the precondition output in the
+deploy error, and the live plugin stays on its current tree.
 
 ## Residual limits
 
@@ -161,8 +166,8 @@ precondition failure in `warnings`.
   worker. Those requests run the previous release consistently; they do not
   mix releases.
 - Hosts without `mv --exchange` (GNU coreutils < 9.5) and without python3
-  with glibc ≥ 2.28 cannot migrate a real directory atomically. They stay on
-  the in-place flow and record a warning.
-- Turning the layout off again (or a later precondition failure) makes the
-  in-place flow replace the managed symlink with a real directory. Retained
-  releases under `.homeboy-releases` are left for an operator to remove.
+  with glibc ≥ 2.28 cannot migrate a real directory atomically. Deploys to
+  such a target fail until the host gains one of the two mechanisms.
+- Turning the layout off again makes the in-place flow replace the managed
+  symlink with a real directory. Retained releases under `.homeboy-releases`
+  are left for an operator to remove.

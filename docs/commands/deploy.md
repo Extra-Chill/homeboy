@@ -341,12 +341,12 @@ target becomes a relative symlink flipped by a single `rename(2)`:
 
 An extension `precondition_command` decides whether the layout is safe on
 the target. When the precondition fails, or the layout cannot be used, the
-deploy uses the in-place exchange and records why in `warnings`:
+component deploy fails closed: it never falls back to the in-place exchange,
+the live target is left untouched, the staged release is discarded, and the
+error carries the reason:
 
-```json
-"warnings": [
-  "Release layout precondition failed (exit 1); installing with the in-place exchange flow instead: release precondition: /run/php/php8.4-fpm.sock: revalidate_path=off …"
-]
+```text
+ERROR: release layout precondition failed (exit 1); …/wp-content/plugins/my-plugin is unchanged: release precondition: /run/php/php8.4-fpm.sock: revalidate_path=off …
 ```
 
 The bundled WordPress extension enables the layout for plugins.
