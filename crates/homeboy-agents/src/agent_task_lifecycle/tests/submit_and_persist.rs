@@ -117,6 +117,7 @@ fn admitted_step_keeps_custody_after_launcher_exit_before_child_binding() {
             handoff.launcher = Some(ProcessOwner {
                 pid,
                 start_identity: Some(identity),
+                boot_id: None,
             });
             true
         })
@@ -173,6 +174,7 @@ fn detached_admission_expires_dead_launcher_even_before_fallback_deadline() {
             handoff.launcher = Some(ProcessOwner {
                 pid,
                 start_identity: Some(identity),
+                boot_id: None,
             });
             handoff.deadline = Some(chrono::Utc::now() + chrono::Duration::hours(1));
             true

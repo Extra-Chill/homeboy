@@ -199,7 +199,26 @@ fn status_by_id(args: StatusArgs) -> CmdResult<Value> {
 }
 
 fn status_once(args: StatusArgs) -> CmdResult<Value> {
+    // Status never waits on the lifecycle lock. A writer holding it may be
+    // about to change what this read returns, so the projection is the last
+    // committed one and names whose write it did not wait for (#20091).
+    let lock_holder = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()
+        .ok()
+        .and_then(|store| store.store_lock_holder());
     let (mut value, code) = status_without_feedback(args.clone())?;
+    if let Some(holder) = lock_holder {
+        value["staleness"] = json!({
+            "stale": true,
+            "reason": "lifecycle_store_locked",
+            "lock_holder_pid": holder.pid,
+            "lock_holder_operation": holder.operation,
+            "lock_held_since": holder.acquired_at,
+            "message": match holder.pid {
+                Some(pid) => format!("the lifecycle store is locked by pid {pid}; this is the last committed projection"),
+                None => "the lifecycle store is locked by an unrecorded holder; this is the last committed projection".to_string(),
+            },
+        });
+    }
     // CI receipts and recipe-only Cooks have no record to project (#18817).
     super::cook_summary::ensure(&mut value);
     let cook_id = bounded_exact_record(&args.run_id)

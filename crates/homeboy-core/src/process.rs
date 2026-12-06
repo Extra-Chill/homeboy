@@ -367,6 +367,59 @@ pub fn machine_identity() -> Option<String> {
     }
 }
 
+/// Identity of the current host boot. Every process recorded under another
+/// boot is gone, whatever process now holds its PID: PIDs restart after a
+/// reboot, so a recorded PID alone cannot prove its owner survived (#20091).
+/// Linux reads the kernel boot id; macOS reads `kern.boottime`. Unsupported
+/// platforms return `None`, which is no boot evidence either way.
+pub fn boot_id() -> Option<String> {
+    static BOOT_ID: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    BOOT_ID.get_or_init(read_boot_id).clone()
+}
+
+fn read_boot_id() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut boottime = libc::timeval {
+            tv_sec: 0,
+            tv_usec: 0,
+        };
+        let mut size = std::mem::size_of::<libc::timeval>();
+        let mut mib = [libc::CTL_KERN, libc::KERN_BOOTTIME];
+        let read = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as libc::c_uint,
+                (&mut boottime as *mut libc::timeval).cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        (read == 0 && boottime.tv_sec > 0)
+            .then(|| format!("boottime:{}.{:06}", boottime.tv_sec, boottime.tv_usec))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        None
+    }
+}
+
+/// Whether `recorded` names a host boot other than the current one. A missing
+/// recorded or current boot id is no evidence, so it never reads as stale.
+pub fn recorded_on_previous_boot(recorded: Option<&str>) -> bool {
+    recorded
+        .zip(boot_id())
+        .is_some_and(|(recorded, current)| recorded != current)
+}
+
 /// Best-effort identity of the host on which local process evidence is valid.
 /// Callers hash this value before persistence; it is a scope boundary, not an
 /// authentication credential.

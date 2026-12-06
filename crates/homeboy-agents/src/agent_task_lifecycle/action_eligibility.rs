@@ -743,6 +743,7 @@ mod tests {
                 let owner = ProcessOwner {
                     pid,
                     start_identity,
+                    boot_id: None,
                 };
                 assert_eq!(owner.liveness(), expected, "{label}");
                 assert!(persisted_claim_is_recoverable_for_test(owner), "{label}");
