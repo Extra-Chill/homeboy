@@ -135,9 +135,12 @@ pub(super) fn agent_task_resource_behavior(
         // it as a workload refused fleet recovery precisely when a hot
         // controller or a pressure-blocked Lab needed it (the #9428 failure).
         agent_task::AgentTaskCommand::Reconcile(_) => AgentTaskResourceBehavior::LocalControl,
-        // Cook-batch admits a workflow; batch-prepare plans it. Their
-        // children are ordinary Cooks with their own admission.
-        agent_task::AgentTaskCommand::Fanout(_) | agent_task::AgentTaskCommand::BatchPrepare(_) => {
+        // Cook-batch admits a workflow; batch-prepare plans it and
+        // batch-preflight hands its gate readiness checks to their runner.
+        // Their children are ordinary Cooks with their own admission.
+        agent_task::AgentTaskCommand::Fanout(_)
+        | agent_task::AgentTaskCommand::BatchPrepare(_)
+        | agent_task::AgentTaskCommand::BatchPreflight(_) => {
             AgentTaskResourceBehavior::LocalControl
         }
     })
@@ -154,15 +157,16 @@ pub(super) fn agent_task_resource_behavior(
 /// (neither `--dry-run` nor `--run-plan`) form: a coordinator dispatched to Lab
 /// times out before creating its local batch record/worktrees and strands the
 /// run (#8025).
-/// A cook-batch and its `batch-prepare` step are controller-local planning:
-/// the batch only admits a workflow, and its children are ordinary Cooks with
-/// their own admission.
+/// A cook-batch and its `batch-prepare` and `batch-preflight` steps are
+/// controller-local planning: the batch only admits a workflow, and its
+/// children are ordinary Cooks with their own admission.
 pub(super) fn is_controller_owned_fanout_coordination(command: &Commands) -> bool {
     matches!(
         command,
         Commands::AgentTask(agent_task::AgentTaskArgs {
             command: agent_task::AgentTaskCommand::Fanout(_)
-                | agent_task::AgentTaskCommand::BatchPrepare(_),
+                | agent_task::AgentTaskCommand::BatchPrepare(_)
+                | agent_task::AgentTaskCommand::BatchPreflight(_),
         })
     )
 }

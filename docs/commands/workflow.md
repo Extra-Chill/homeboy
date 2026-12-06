@@ -286,19 +286,22 @@ A daily cadence at 07:00 UTC. The `ci` step reads the latest `main` run; the `fi
 
 ### Example C: fan-out batch with a join gate
 
-This is the shape `homeboy agent-task fanout cook-batch --placement lab --repo homeboy-cook-scratch --verify 'test -f DONE' --max-concurrency 2 --join 2 ISSUE...` compiles to (abridged to two issues). `prepare` resolves the base once and transfers its commit to the Lab runner once; `cook` runs one Cook per child, two at a time, and succeeds when at least two children do.
+This is the shape `homeboy agent-task fanout cook-batch --placement lab --repo homeboy-cook-scratch --verify 'test -f DONE' --max-concurrency 2 --join 2 ISSUE...` compiles to (abridged to two issues). `preflight` runs the gate preflight once, after admission; `prepare` resolves the base once and transfers its commit to the Lab runner once; `cook` runs one Cook per child, two at a time, and succeeds when at least two children do.
 
 ```json
 {
   "schema": "homeboy/workflow/v1",
   "id": "cook-batch",
   "steps": [
+    { "id": "preflight",
+      "homeboy": ["agent-task", "batch-preflight", "--repo", "homeboy-cook-scratch",
+                  "--lab-runner", "homeboy-lab", "--verify", "test -f DONE"] },
     { "id": "prepare",
       "homeboy": ["agent-task", "batch-prepare", "--repo", "homeboy-cook-scratch", "--branch-prefix", "fix",
                   "--bundle-runner", "homeboy-lab",
                   "https://github.com/chubes4/homeboy-cook-scratch/issues/1",
                   "https://github.com/chubes4/homeboy-cook-scratch/issues/2"] },
-    { "id": "cook", "needs": ["prepare"],
+    { "id": "cook", "needs": ["preflight", "prepare"],
       "foreach": "{{steps.prepare.output/children}}", "max_parallel": 2,
       "join": { "min_succeeded": 2 },
       "cook": { "repo": "homeboy-cook-scratch", "task-url": "{{item.issue_url}}", "prompt": "{{item.prompt}}",

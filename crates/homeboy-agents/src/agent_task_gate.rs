@@ -2178,7 +2178,7 @@ use environment_setup::*;
 mod cargo_selection_admission;
 
 mod preflight;
-pub(crate) mod preflight_reuse;
+pub mod preflight_reuse;
 pub use preflight::preflight_gate_toolchains;
 #[cfg(test)]
 use preflight::preflight_verify_gate_options;
