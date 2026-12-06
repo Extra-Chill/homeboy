@@ -25,7 +25,9 @@ use homeboy_core::notification_payload::{
 };
 use homeboy_core::notification_route::{self, NotificationRoute};
 use homeboy_core::notify::{terminal_rejection_result, NotifyDelivery, NotifyEvent, NotifyOutcome};
-use homeboy_core::notify_outbox::{self, NotifyOnceMarker, NotifyOutboxDisposition};
+use homeboy_core::notify_outbox::{
+    self, NotifyOnceMarker, NotifyOutboxDispatch, NotifyOutboxDisposition,
+};
 use serde_json::{json, Map, Value};
 
 use crate::agent_task_service::AgentTaskCookReport;
@@ -133,11 +135,16 @@ pub fn cook_terminal_announced(cook_id: &str) -> bool {
 /// What a dispatch did to the exactly-once claim it held: the marker state
 /// that consumes it, or `None` when nothing durable exists and the claim must
 /// be released for a later observer. Only a transport-confirmed delivery is
-/// recorded as `delivered`; a durably queued event is `queued`.
-fn consumed_state(disposition: &NotifyOutboxDisposition) -> Option<&'static str> {
-    match disposition {
+/// recorded as `delivered`; a durably queued event is `queued`. A transport's
+/// intentional skip consumes a progress claim, but a skip must never hide a
+/// terminal outcome, so a skipped terminal event releases its claim.
+fn consumed_state(dispatch: &NotifyOutboxDispatch) -> Option<&'static str> {
+    match dispatch.disposition {
         NotifyOutboxDisposition::Delivered => Some("delivered"),
         NotifyOutboxDisposition::Queued { .. } => Some("queued"),
+        NotifyOutboxDisposition::Skipped => {
+            (!dispatch.outcome.event_kind.is_terminal()).then_some("skipped")
+        }
         NotifyOutboxDisposition::Dropped | NotifyOutboxDisposition::Rejected { .. } => None,
     }
 }
@@ -159,7 +166,7 @@ fn delivery_outcome(
             ..
         } => (
             Some(transport_id.clone()),
-            (!outcome.delivered).then_some(if outcome.unconfirmed() {
+            (!outcome.delivered && !outcome.skipped()).then_some(if outcome.unconfirmed() {
                 "transport_unconfirmed"
             } else if exit_code.is_some() {
                 "transport_rejected"
@@ -173,6 +180,8 @@ fn delivery_outcome(
     // operator's question is "will this arrive?", and the answer changed.
     let status = if outcome.delivered {
         "delivered"
+    } else if outcome.skipped() {
+        "skipped"
     } else if matches!(disposition, NotifyOutboxDisposition::Queued { .. }) {
         "queued"
     } else if matches!(disposition, NotifyOutboxDisposition::Rejected { .. }) {
@@ -196,6 +205,7 @@ fn delivery_outcome(
         "route_classification": if explicit_route { "explicit" } else { "default" },
         "status": status,
         "error_class": error_class,
+        "skip_reason": outcome.skip_reason(),
         "outbox_entry_id": outbox_entry_id,
         "transport_result": safe_transport_result(outcome.result.as_ref()),
         "rejection_reason": terminal_rejection_result(outcome.result.as_ref()).map(|rejection| rejection.reason_code),
@@ -209,6 +219,7 @@ fn safe_transport_result(result: Option<&Value>) -> Option<Value> {
     const KEYS: &[&str] = &[
         "schema",
         "status",
+        "reason",
         "attempts",
         "delivery_mode",
         "route_kind",
@@ -241,6 +252,13 @@ fn safe_transport_result(result: Option<&Value>) -> Option<Value> {
         if matches!(mode, "session" | "bot" | "webhook") {
             safe.insert("delivery_mode".to_string(), json!(mode));
         }
+    }
+    if let Some(reason) = object
+        .get("delivery")
+        .and_then(|delivery| delivery["reason"].as_str())
+        .filter(|reason| reason.len() <= 128)
+    {
+        safe.insert("reason".to_string(), json!(reason));
     }
     if let Some(receipt) = object.get("receipt").and_then(Value::as_object) {
         let receipt: Map<String, Value> = ["exit_code", "http_status"]
@@ -314,6 +332,13 @@ fn started_payload(
     .with_fact("Base", base)
     .with_fact("Provider", provider)
     .with_fact("Attempt budget", max_attempts.to_string());
+    // A Cook admitted without a task title is still named by its id, so the
+    // start never renders as a bare ` — started`.
+    let title = if title.trim().is_empty() {
+        cook_id
+    } else {
+        title
+    };
     payload.title = Some(terminal_work::work_title(component, title, "started"));
     payload
 }
@@ -384,7 +409,7 @@ pub(crate) fn cook_started(
             ),
         );
     }
-    match consumed_state(&dispatch.disposition) {
+    match consumed_state(&dispatch) {
         Some(state) => {
             let _ = lifecycle_store.confirm_cook_started_notification(cook_id, state);
         }
@@ -809,7 +834,7 @@ fn cook_terminal_in_store_with(
         &report.cook_id,
         persisted,
     );
-    match consumed_state(&dispatch.disposition) {
+    match consumed_state(&dispatch) {
         // Delivered, or durably queued: either way this cook's outcome will
         // reach its destination without another observer producing it. The
         // claim's exactly-once eligibility is consumed, which is precisely
@@ -950,7 +975,7 @@ fn cook_continuation_failed_with(
         .with_title(format!("cook needs attention — {cook_id}"))
         .with_payload(payload);
     let dispatch = notify_outbox::dispatch_with_outbox(&event, None);
-    match consumed_state(&dispatch.disposition) {
+    match consumed_state(&dispatch) {
         Some(state) => {
             let _ = lifecycle_store
                 .confirm_cook_continuation_failed_notification(cook_id, run_id, state);
@@ -1048,7 +1073,7 @@ pub fn run_reconciled(run_id: &str, state: &str, liveness: &str, reason: Option<
             RUN_RECONCILED_DELIVERED_BY,
         )),
     );
-    match consumed_state(&dispatch.disposition) {
+    match consumed_state(&dispatch) {
         Some(state) => {
             let _ = crate::agent_task_lifecycle::confirm_cook_terminal_notification_in_store(
                 &lifecycle_store,
