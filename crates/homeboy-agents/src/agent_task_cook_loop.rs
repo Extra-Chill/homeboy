@@ -1665,6 +1665,49 @@ mod tests {
             .contains(failing));
     }
 
+    /// #20313: the gate-fix attempt starts from the lint gate's findings and
+    /// its output tail, not from the bare gate command.
+    #[test]
+    fn review_lint_findings_reach_gate_fix_prompt() {
+        let stdout = crate::agent_task_gate::review_lint_failure_stdout();
+        let command = "homeboy review lint data-machine --changed-since origin/main";
+        let mut gate = failed_gate();
+        gate.exit_code = 1;
+        gate.failure_evidence = Some(crate::agent_task_gate::gate_failure_evidence(
+            command, 1, &stdout, "", None,
+        ));
+        gate.stdout = stdout;
+        gate.stderr = String::new();
+        let report = evaluate_cook_loop(AgentTaskCookLoopOptions {
+            source_request: source_request(),
+            promotion_report: promotion_report(
+                AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed),
+                vec![gate],
+            ),
+            attempt: 1,
+            max_attempts: 3,
+            source_run_id: Some("run-20313".to_string()),
+            current_diff: String::new(),
+            review_form: None,
+            metadata: Value::Null,
+        });
+        let request = report.follow_up_request.expect("follow-up request");
+        for needle in [
+            "assets/js/editor.js:12 [eslint] jsdoc/require-param",
+            "inc/Abilities/Flow.php:88 [phpcs] WordPress.Security.EscapeOutput.OutputNotEscaped",
+            "inc/Core/Steps.php:141 [phpstan] function.alreadyNarrowedType",
+            "Call to function is_array() with array will always evaluate to true.",
+            "exit code: 1",
+            "output tail:",
+        ] {
+            assert!(
+                request.instructions.contains(needle),
+                "{needle}: {}",
+                request.instructions
+            );
+        }
+    }
+
     #[test]
     fn red_gate_creates_follow_up_request_with_failure_evidence_and_diff() {
         let mut source = source_request();

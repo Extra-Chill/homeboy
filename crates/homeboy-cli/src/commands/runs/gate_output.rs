@@ -84,4 +84,63 @@ mod tests {
             assert!(evidence.contains("exit code: 7"));
         });
     }
+
+    /// #20313: a Lab lint gate receipt keeps its findings, exit code and
+    /// output tail in failure-only evidence, even when the runner recorded no
+    /// structured failures of its own.
+    #[test]
+    fn lab_lint_gate_receipt_findings_reach_failure_only_evidence() {
+        homeboy::test_support::with_isolated_home(|home| {
+            let _xdg = homeboy_core::test_support::EnvVarGuard::unset("XDG_DATA_HOME");
+            let store = ObservationStore::open_initialized().unwrap();
+            let run = store
+                .start_run(
+                    homeboy::core::observation::NewRunRecordBuilder::new("runner-exec").build(),
+                )
+                .unwrap();
+            let stdout = serde_json::to_string_pretty(&json!({"success": false, "data": {
+                "passed": false, "status": "failed", "component": "data-machine", "exit_code": 1,
+                "findings": [{"tool": "phpstan", "rule": "function.alreadyNarrowedType",
+                    "file": "inc/Core/Steps.php", "line": 141,
+                    "message": "Call to function is_array() with array will always evaluate to true."}]
+            }}))
+            .unwrap();
+            let receipt = json!({"report": {
+                "id": "gate-1", "status": "failed", "exit_code": 1,
+                "command": ["sh", "-c", "homeboy review lint data-machine --changed-since origin/main"],
+                "stdout": stdout, "stderr": "",
+                "failure_evidence": {"summary": "lint failed", "command": "homeboy review lint data-machine",
+                    "exit_code": 1, "agent_feedback": ""}
+            }});
+            let path = home.path().join("receipt.json");
+            std::fs::write(&path, receipt.to_string()).unwrap();
+            store
+                .record_artifact_with_metadata(
+                    &run.id,
+                    "admitted-lab-gate-receipt",
+                    &path,
+                    json!({"visibility":"public"}),
+                )
+                .unwrap();
+            let (evidence, _) = super::super::evidence::evidence_from_args(
+                &store,
+                super::super::cook::EvidenceArgs {
+                    run_id: run.id,
+                    kind: None,
+                    task: None,
+                    failure_only: true,
+                    full: false,
+                },
+            )
+            .unwrap();
+            let evidence = serde_json::to_value(evidence).unwrap().to_string();
+            assert!(
+                evidence.contains("inc/Core/Steps.php:141 [phpstan] function.alreadyNarrowedType"),
+                "{evidence}"
+            );
+            assert!(evidence.contains("will always evaluate to true"));
+            assert!(evidence.contains("exit code: 1"));
+            assert!(evidence.contains("output tail:"));
+        });
+    }
 }
