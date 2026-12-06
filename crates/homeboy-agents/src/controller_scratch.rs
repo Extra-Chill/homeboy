@@ -2797,14 +2797,10 @@ fn recover_authoritative_workspace_inner(
             .as_deref()
             .map_or_else(|| "HEAD".to_string(), |base| format!("{base}..HEAD"));
         let bundle_path = recovery_root.join("workspace.bundle");
+        let bundle_arg = bundle_path.display().to_string();
         git::run_git(
             &workspace,
-            &[
-                "bundle",
-                "create",
-                &bundle_path.display().to_string(),
-                &revisions,
-            ],
+            &git::bounded_pack_args(["bundle", "create", &bundle_arg, &revisions]),
             "git bundle create",
         )?;
         recovery["bundle"] = serde_json::json!({
