@@ -3284,16 +3284,54 @@ pub(super) fn run_pi_readiness_probe(
             .min(PROVIDER_READINESS_IO_DRAIN_TIMEOUT)
     };
     let stdout = receive_readiness_output(stdout, remaining());
-    let _ = receive_readiness_output(stderr, remaining());
+    let stderr = receive_readiness_output(stderr, remaining());
     cleanup.map_err(|e| e.to_string())?;
     let status = terminal?;
     let stdout = stdout?;
-    if !status.success() || stdout.truncated {
+    if !status.success() {
+        let stderr = stderr.map(|capture| capture.bytes).unwrap_or_default();
         return Err(PiReadinessProbeError::Interrupted(
-            "Pi readiness probe failed".into(),
+            pi_readiness_probe_failure(
+                program,
+                flag,
+                &status.to_string(),
+                &String::from_utf8_lossy(&stderr),
+            ),
         ));
     }
+    if stdout.truncated {
+        return Err(PiReadinessProbeError::Interrupted(format!(
+            "Pi readiness probe `{program} {flag}` output exceeded the readiness capture limit"
+        )));
+    }
     Ok(String::from_utf8_lossy(&stdout.bytes).into_owned())
+}
+
+/// Name the probe, its exit status, and the stderr line that explains it. A bare
+/// "probe failed" hid the actual cause of #20281 (a launcher that could not load
+/// its sibling module) behind every skipped provider route.
+pub(super) fn pi_readiness_probe_failure(
+    program: &str,
+    flag: &str,
+    status: &str,
+    stderr: &str,
+) -> String {
+    let lines = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>();
+    let detail = lines
+        .iter()
+        .find(|line| line.starts_with("Error") || line.contains("Error:"))
+        .or_else(|| lines.last())
+        .map(|line| line.chars().take(300).collect::<String>());
+    match detail {
+        Some(detail) => {
+            format!("Pi readiness probe `{program} {flag}` failed ({status}): {detail}")
+        }
+        None => format!("Pi readiness probe `{program} {flag}` failed ({status}) with no stderr"),
+    }
 }
 
 fn spawn_readiness_output_reader<R>(

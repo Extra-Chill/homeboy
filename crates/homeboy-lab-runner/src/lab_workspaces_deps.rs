@@ -57,8 +57,14 @@ pub(super) fn add_candidate_extra_workspace_with_git_fetch_refs(
     let (workspace_path, snapshot_includes) = if path.is_dir() {
         (containing_checkout_or_dir(path)?, Vec::new())
     } else if path.is_file() {
-        let workspace_path = containing_checkout_or_parent(path)?;
-        let snapshot_includes = provider_config_file_snapshot_includes(&workspace_path, path);
+        // Resolve symlinks before choosing what to sync. An installed CLI is
+        // commonly a relative symlink (`bin/pi -> ../lib/.../cli.js`); syncing
+        // the link's own parent ships a launcher without the siblings it loads,
+        // so every readiness probe on the runner fails (#20281). Path remapping
+        // already canonicalizes, so the runner path lands on the real target.
+        let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let workspace_path = containing_checkout_or_parent(&resolved)?;
+        let snapshot_includes = provider_config_file_snapshot_includes(&workspace_path, &resolved);
         (workspace_path, snapshot_includes)
     } else {
         return Ok(());

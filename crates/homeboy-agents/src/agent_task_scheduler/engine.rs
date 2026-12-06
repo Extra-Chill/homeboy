@@ -2329,6 +2329,46 @@ fn usage_cap_exhausted_outcome(
     outcome
 }
 
+/// Name every skipped route and the readiness evidence that skipped it. The
+/// generic "unavailable from cached readiness evidence" summary sent #20281's
+/// operator hunting for stale cache when each route had a fresh, specific
+/// failure (a Pi launcher that could not start on the runner).
+fn readiness_exhaustion_summary(skips: &[ProviderRouteEvidence]) -> String {
+    let routes = skips
+        .iter()
+        .map(|skip| {
+            format!(
+                "{}{} ({}: {})",
+                skip.backend,
+                skip.model
+                    .as_deref()
+                    .map(|model| format!(" {model}"))
+                    .unwrap_or_default(),
+                skip.state,
+                skip.reason,
+            )
+        })
+        .collect::<Vec<_>>();
+    if routes.is_empty() {
+        return "all configured provider routes were skipped before dispatch".to_string();
+    }
+    format!(
+        "all {} configured provider route(s) failed readiness before dispatch: {}",
+        routes.len(),
+        routes.join("; ")
+    )
+}
+
+/// The summary plus the first route's remediation, so the diagnostic says how
+/// to recover without a second lookup.
+fn readiness_exhaustion_message(skips: &[ProviderRouteEvidence]) -> String {
+    let summary = readiness_exhaustion_summary(skips);
+    match skips.iter().find_map(|skip| skip.remediation.as_deref()) {
+        Some(remediation) => format!("{summary}. Remediation: {remediation}"),
+        None => summary,
+    }
+}
+
 fn provider_readiness_exhausted_outcome(
     scheduled: &ScheduledTask,
     budget: &AgentTaskExecutionBudget,
@@ -2409,10 +2449,7 @@ fn provider_readiness_exhausted_outcome(
             route_diagnostic
                 .map(|(route, _)| route)
                 .map(|route| route.reason.clone())
-                .unwrap_or_else(|| {
-                    "all configured provider routes are unavailable from cached readiness evidence"
-                        .to_string()
-                }),
+                .unwrap_or_else(|| readiness_exhaustion_summary(&scheduled.readiness_skips)),
         ),
         failure_classification: Some(failure_classification),
         diagnostics: vec![AgentTaskDiagnostic {
@@ -2420,9 +2457,7 @@ fn provider_readiness_exhausted_outcome(
             message: route_diagnostic
                 .map(|(route, _)| route)
                 .map(|route| route.reason.clone())
-                .unwrap_or_else(|| {
-                    "all configured provider routes were skipped before dispatch".to_string()
-                }),
+                .unwrap_or_else(|| readiness_exhaustion_message(&scheduled.readiness_skips)),
             data: diagnostic_data,
         }],
         ..Default::default()
