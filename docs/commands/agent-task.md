@@ -566,6 +566,9 @@ The standard device paths `/dev/null`, `/dev/stdin`, `/dev/stdout`,
 `/dev/stderr` and `/dev/fd/<n>` exist on every runner, so they are accepted,
 standalone or as a redirect target (`cargo test > /dev/null`). Every
 submission applies this check before any handoff, including `cook --detach`.
+`cook --detach` also rejects a finalizing Cook with no deterministic
+`--verify`, `--private-verify` or repro gate before the handoff, so both static
+gate rules fail in the submitting process instead of in the detached child.
 
 Every admission path accepts this form, including detached unmaterialized
 admission: it snapshots the `--gate-env` value into the recorded admission
