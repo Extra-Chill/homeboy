@@ -1596,6 +1596,41 @@ fn recovery_step_in_flight(payload: &Value) -> bool {
     string_value(payload, &["recovery_step", "state"]) == Some("in_flight")
 }
 
+/// The typed command the last failed recovery step named as its way forward
+/// (an interrupted gate's `--reason` rerun, a base-red regate), which outranks
+/// a re-derived next action (#20291).
+pub(crate) fn failed_recovery_step_next_command(payload: &Value) -> Option<&str> {
+    let step = payload.get("recovery_step")?;
+    (string_value(step, &["state"]) == Some("failed"))
+        .then(|| string_value(step, &["failure", "details", "next_command"]))
+        .flatten()
+        .filter(|command| !command.trim().is_empty())
+}
+
+/// #20291: a failed recovery step's typed next command (an interrupted
+/// gate's `--reason` rerun) outranks the planner's bare `recover`.
+#[test]
+fn failed_recovery_step_next_command_outranks_projected_recovery() {
+    let command = "homeboy agent-task recover cook --regate --reason '<TEXT>'";
+    let mut payload = serde_json::json!({
+        "state": "candidate_recoverable",
+        "recovery": { "step": "regate", "command": "homeboy agent-task recover cook" },
+        "recovery_step": {
+            "step": "regate", "state": "failed",
+            "failure": {
+                "message": "rerunning interrupted gate execution requires --reason",
+                "details": { "next_command": command }
+            }
+        }
+    });
+    assert_eq!(control_plane_next_action(&payload, "cook"), command);
+    payload["recovery_step"]["state"] = serde_json::json!("superseded");
+    assert_eq!(
+        control_plane_next_action(&payload, "cook"),
+        "homeboy agent-task recover cook"
+    );
+}
+
 #[test]
 fn status_summary_names_a_failed_recovery_step_and_its_cause() {
     let lines = recovery_step_lines(&serde_json::json!({
@@ -1685,6 +1720,9 @@ pub(crate) fn control_plane_next_action(payload: &Value, run_id: &str) -> String
     // Render the canonical projection's live-owner phase, never infer it from artifacts.
     if recovery_step_in_flight(payload) {
         return format!("homeboy agent-task status {run_id} --watch");
+    }
+    if let Some(command) = failed_recovery_step_next_command(payload) {
+        return command.to_string();
     }
     if live_gate_verifying(payload)
         || (string_value(payload, &["state"]) == Some("running")

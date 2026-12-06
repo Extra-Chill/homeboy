@@ -630,10 +630,16 @@ impl AgentTaskPrFinalizationBackend for RealAgentTaskPrFinalizationBackend {
         super::ensure_published_on_remote(head, commit_sha, observed.as_deref())?;
         let verified_remote_sha = commit_sha.to_string();
 
-        run_git_trimmed(
-            Path::new(path),
-            &["update-ref", &format!("refs/heads/{head}"), commit_sha],
-        )?;
+        // A branch another worktree has checked out is that operator's: the
+        // remote holds the publication and its upstream ref names it, so the
+        // checkout only reads as behind rather than having its HEAD moved
+        // under its index (#20291).
+        if homeboy_core::worktree::branch_checked_out_elsewhere(Path::new(path), head)?.is_none() {
+            run_git_trimmed(
+                Path::new(path),
+                &["update-ref", &format!("refs/heads/{head}"), commit_sha],
+            )?;
+        }
         // HEAD is now the published merge; conclude the pending one.
         homeboy_core::git::record_pending_merge(Path::new(path), &[])?;
         let upstream_ref = format!("refs/remotes/{push_remote}/{head}");
@@ -1904,6 +1910,50 @@ mod remote_base_tests {
         assert_eq!(
             homeboy_test_support::git::output(&path, &["rev-parse", "HEAD"]),
             detached_at
+        );
+    }
+
+    /// #20291: recovery publishes to an existing PR branch that an operator
+    /// has checked out in another worktree of the same repository. The push
+    /// lands on the remote branch and the operator's worktree is not
+    /// silently rewritten.
+    #[test]
+    fn push_to_a_branch_checked_out_in_another_worktree_publishes() {
+        let (repo, _origin) = publication_repo();
+        let path = repo.path().to_str().unwrap().to_string();
+        git(repo.path(), &["push", "-u", "origin", "feature"]);
+        let pr_head = homeboy_test_support::git::output(&path, &["rev-parse", "feature"]);
+        std::fs::write(repo.path().join("recovered.txt"), "recovered").unwrap();
+        git(repo.path(), &["add", "recovered.txt"]);
+        git(repo.path(), &["commit", "-m", "recovered candidate"]);
+        let commit_sha = homeboy_test_support::git::output(&path, &["rev-parse", "HEAD"]);
+        git(repo.path(), &["reset", "--hard", &pr_head]);
+        git(repo.path(), &["checkout", "--detach", "main"]);
+        let operator = tempfile::tempdir().unwrap();
+        let operator_path = operator.path().join("pr");
+        git(
+            repo.path(),
+            &[
+                "worktree",
+                "add",
+                operator_path.to_str().unwrap(),
+                "feature",
+            ],
+        );
+
+        let tracking = RealAgentTaskPrFinalizationBackend
+            .push_branch(&path, &commit_sha, "feature")
+            .expect("a branch checked out in another worktree still publishes");
+
+        assert_eq!(tracking.verified_remote_sha, commit_sha);
+        assert_eq!(
+            homeboy_test_support::git::output(&path, &["rev-parse", "refs/remotes/origin/feature"]),
+            commit_sha
+        );
+        assert_eq!(
+            homeboy_test_support::git::output(&operator_path, &["status", "--porcelain"]),
+            "",
+            "the operator's worktree is left consistent"
         );
     }
 

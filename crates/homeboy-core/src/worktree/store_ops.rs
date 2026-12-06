@@ -1211,6 +1211,22 @@ fn branch_worktree_registrations(
     Ok(registrations)
 }
 
+/// A live worktree of the repository at `worktree`, other than `worktree`
+/// itself, that has `branch` checked out. Moving that branch's ref would
+/// rewrite the other checkout's HEAD under its index and files (#20291).
+pub fn branch_checked_out_elsewhere(worktree: &Path, branch: &str) -> Result<Option<PathBuf>> {
+    let toplevel = git::run_git(
+        worktree,
+        &["rev-parse", "--show-toplevel"],
+        "git rev-parse --show-toplevel",
+    )?;
+    let own = normalize_missing_path(Path::new(toplevel.trim()));
+    Ok(branch_worktree_registrations(worktree, branch)?
+        .into_iter()
+        .find(|registration| !registration.prunable && registration.path != own)
+        .map(|registration| registration.path))
+}
+
 /// Resolve the start point a task worktree should branch from.
 ///
 /// A declared base names the shared branch the work targets, but a local branch

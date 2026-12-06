@@ -685,6 +685,16 @@ pub fn recovery_step_projection(
         if let Some(path) = step_job::recorded_step_log_path(job_id) {
             details["evidence_path"] = json!(path.display().to_string());
         }
+        // The step's own typed way forward (an interrupted gate's `--reason`
+        // rerun, a base-red regate) outranks a generic next action (#20291).
+        if let Some(command) = terminal["error"]["details"]["next_command"]
+            .as_str()
+            .filter(|_| delivered)
+            .map(str::to_string)
+            .or_else(|| step_job::recorded_step_failure_next_command(job_id))
+        {
+            details["next_command"] = json!(command);
+        }
         json!({"code": "agent_task.recovery_step_failed", "message": message, "details": details})
     });
     // A long regate is not hung: its own log names the gate run in flight
