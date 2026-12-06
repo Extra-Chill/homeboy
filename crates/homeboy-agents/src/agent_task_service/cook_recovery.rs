@@ -69,6 +69,10 @@ pub enum CookRecoveryStep {
         blocker: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attempts: Vec<String>,
+        /// The command that changes the Cook's input, when the blocked step
+        /// named one; otherwise the Cook can only be cancelled (#20316).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next_command: Option<String>,
     },
     /// The attempt budget is spent; the operator must start a new Cook.
     FeedbackHandoff { command: String },
@@ -96,6 +100,11 @@ impl CookRecoveryStep {
     pub fn next_action(&self, prefix: &str, run_id: &str) -> CookRecoveryNextAction {
         let command = |args: &[&str]| super::cook_recovery_command_with_prefix(prefix, args);
         let (label, command) = match self {
+            Self::Blocked {
+                blocker,
+                next_command: Some(next),
+                ..
+            } => (format!("recovery made no progress: {blocker}"), next.clone()),
             Self::Blocked { blocker, .. } => (
                 format!("recovery made no progress: {blocker}; cancel this Cook"),
                 command(&["cancel", run_id]),
@@ -314,6 +323,7 @@ pub(crate) fn cook_recovery_step(inputs: &CookRecoveryInputs<'_>) -> CookRecover
                 repeated: previous.step.clone(),
                 blocker: previous.blocker.clone(),
                 attempts: previous.attempts.clone(),
+                next_command: previous.next_command.clone(),
             }
         }
         _ => step,
@@ -1253,6 +1263,7 @@ fn finish_without_step(mut report: CookRecoveryReport) -> (CookRecoveryReport, i
         repeated,
         blocker,
         attempts,
+        next_command,
     } = &report.step
     {
         if !attempts.is_empty() {
@@ -1274,6 +1285,21 @@ fn finish_without_step(mut report: CookRecoveryReport) -> (CookRecoveryReport, i
                     "blocker": blocker,
                     "attempts": attempts,
                     "operator_action": operator_action,
+                },
+            }));
+            return (report, 1);
+        }
+        if let Some(next_command) = next_command {
+            // The repeat would make no progress either; name the command
+            // that changes the Cook's input instead of `recover` (#20316).
+            report.failure = Some(serde_json::json!({
+                "code": CONTINUE_NO_PROGRESS_CODE,
+                "message": blocker,
+                "next_command": next_command,
+                "details": {
+                    "status": report.status,
+                    "run_id": report.run_id,
+                    "repeated_step": repeated,
                 },
             }));
             return (report, 1);
@@ -2294,6 +2320,186 @@ pub fn prepare_admitted_recovery_continuation(run_id: &str) -> Result<()> {
         .schedule_recovery_continuation(&plan.cook_id, run_id)
 }
 
+/// Failure code of an admitted `continue` step that ran neither a provider
+/// attempt nor the gates and left the Cook exactly as it found it (#20316).
+pub const CONTINUE_NO_PROGRESS_CODE: &str = "agent_task.recover_continue_no_progress";
+
+/// Why an admitted `continue` step could not make progress (#20316).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CookContinueNoProgressReason {
+    /// The Cook's attempt budget is spent, so no provider attempt can run.
+    AttemptBudgetExhausted,
+    /// Budget remains, but the Cook holds no new input for a provider attempt.
+    NoNewInput,
+}
+
+/// The durable facts a `continue` step changes when it makes progress: a new
+/// attempt, provider outcome, candidate, gate run, status or publication.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ContinuationProgress {
+    attempts: Vec<String>,
+    state: Option<String>,
+    status: Option<String>,
+    outcomes: usize,
+    candidate: Option<String>,
+    promotion: Option<String>,
+    published: bool,
+}
+
+fn continuation_progress(cook_id: &str, run_id: &str) -> ContinuationProgress {
+    let attempts = super::load_recipe(cook_id)
+        .map(|recipe| {
+            recipe
+                .attempts
+                .iter()
+                .map(|attempt| attempt.run_id.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    let observed = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()
+        .ok()
+        .and_then(|store| store.read_record_with_aggregate_bounded(run_id).ok());
+    let Some((record, aggregate)) = observed else {
+        return ContinuationProgress {
+            attempts,
+            state: None,
+            status: None,
+            outcomes: 0,
+            candidate: None,
+            promotion: None,
+            published: false,
+        };
+    };
+    ContinuationProgress {
+        attempts,
+        state: Some(format!("{:?}", record.state())),
+        status: Some(
+            agent_task_lifecycle::CookRunState::of(&record)
+                .status
+                .to_string(),
+        ),
+        outcomes: aggregate.map_or(0, |aggregate| aggregate.outcomes.len()),
+        candidate: record
+            .candidate
+            .as_ref()
+            .map(|candidate| candidate.candidate_sha.clone()),
+        promotion: super::cook_promotion::persisted_promotion_from_record(run_id, &record)
+            .ok()
+            .flatten()
+            .and_then(|promotion| serde_json::to_string(&promotion).ok())
+            .or_else(|| {
+                super::recorded_promotion_report(&record.metadata)
+                    .ok()
+                    .flatten()
+                    .map(|promotion| promotion.to_string())
+            }),
+        published: super::CookDelivery::from_run_metadata(&record.metadata)
+            .is_some_and(|delivery| delivery.published()),
+    }
+}
+
+/// Perform an admitted `continue` step through `continuation` and hold it to
+/// the progress it reports. A continuation that exits zero but ran neither a
+/// provider attempt nor the gates, and changed no candidate, status or
+/// publication, is not a success: it is refused with a typed reason and a
+/// next command that changes the Cook's input, and the planner stops naming
+/// the same `recover` (#20316).
+pub fn perform_admitted_continuation(
+    run_id: &str,
+    rearm: bool,
+    continuation: impl FnOnce() -> Result<(Value, i32)>,
+) -> Result<(Value, i32)> {
+    if !rearm {
+        prepare_admitted_recovery_continuation(run_id)?;
+    }
+    let cook_id = plan_cook_recovery(run_id).ok().map(|plan| plan.cook_id);
+    let before = cook_id
+        .as_deref()
+        .map(|cook_id| continuation_progress(cook_id, run_id));
+    let (value, exit_code) = continuation()?;
+    let (Some(cook_id), Some(before)) = (cook_id, before) else {
+        return Ok((value, exit_code));
+    };
+    if exit_code != 0 || continuation_progress(&cook_id, run_id) != before {
+        return Ok((value, exit_code));
+    }
+    Ok((continue_no_progress_refusal(&cook_id, run_id, value), 1))
+}
+
+/// The typed refusal of a `continue` step that made no progress, recorded as
+/// the Cook's no-progress marker so status names its next command.
+fn continue_no_progress_refusal(cook_id: &str, run_id: &str, mut value: Value) -> Value {
+    let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment().ok();
+    let recipe = super::load_recipe(cook_id).ok();
+    let record = agent_task_lifecycle::exact_record(run_id).ok();
+    let handoff = store
+        .as_ref()
+        .zip(recipe.as_ref())
+        .and_then(|(store, recipe)| feedback_budget_handoff(store, recipe));
+    let quoted = homeboy_core::error::posix_quote_arg(cook_id);
+    let (reason, next_command, remedy) = match handoff {
+        Some(command) => (
+            CookContinueNoProgressReason::AttemptBudgetExhausted,
+            command,
+            "the attempt budget is spent, so no provider attempt can run; write the fix instructions (including the failing gate output) to feedback.md and start a new Cook with them",
+        ),
+        None => (
+            CookContinueNoProgressReason::NoNewInput,
+            match record
+                .as_ref()
+                .and_then(crate::agent_task_feedback::candidate_sha)
+                .or_else(|| {
+                    record
+                        .as_ref()
+                        .and_then(|record| record.candidate.as_ref())
+                        .map(|candidate| candidate.candidate_sha.clone())
+                }) {
+                Some(candidate) => format!(
+                    "homeboy agent-task cook-feedback {quoted} --candidate {} --file feedback.md",
+                    homeboy_core::error::posix_quote_arg(&candidate)
+                ),
+                None => format!("homeboy agent-task diagnose {quoted}"),
+            },
+            "the Cook holds no new input for a provider attempt; submit feedback (for example the failing gate findings) and the next `recover` runs a provider attempt that consumes it",
+        ),
+    };
+    let message = format!(
+        "`continue` ran no provider attempt and no gates, and left the Cook's candidate and status unchanged: {remedy}. Next: `{next_command}`"
+    );
+    let failure = serde_json::json!({
+        "code": CONTINUE_NO_PROGRESS_CODE,
+        "message": message,
+        "reason": reason,
+        "next_command": next_command,
+        "details": { "cook_id": cook_id, "run_id": run_id },
+    });
+    if let Some(record) = record.as_ref() {
+        write_no_progress_marker(
+            cook_id,
+            &CookRecoveryNoProgress {
+                run_id: run_id.to_string(),
+                status: agent_task_lifecycle::CookRunState::of(record)
+                    .status
+                    .to_string(),
+                step: "resume".to_string(),
+                blocker: message,
+                environment: recovery_environment(),
+                fingerprint: None,
+                attempts: Vec::new(),
+                next_command: Some(next_command),
+            },
+        );
+    }
+    match value.as_object_mut() {
+        Some(object) => {
+            object.insert("failure".to_string(), failure);
+            value
+        }
+        None => serde_json::json!({ "result": value, "failure": failure }),
+    }
+}
+
 pub fn recover_cook(
     id: &str,
     request: CookRecoveryRequest,
@@ -3119,6 +3325,10 @@ pub(crate) struct CookRecoveryNoProgress {
     /// The attempts whose recovery reproduced that blocker.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attempts: Vec<String>,
+    /// The command that changes the Cook's input, when the step that made no
+    /// progress named one (#20316).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_command: Option<String>,
 }
 
 /// Failure code of a `recover` refused because recovery reproduced the
@@ -3294,6 +3504,7 @@ fn reproduced_blocker(
         environment: String::new(),
         fingerprint: Some(blocker.fingerprint),
         attempts,
+        next_command: None,
     })
 }
 
@@ -3443,13 +3654,34 @@ fn record_recovery_progress(
         environment: recovery_environment(),
         fingerprint: None,
         attempts: Vec::new(),
+        next_command: None,
     };
-    if let (Some(parent), Ok(bytes)) = (path.parent(), serde_json::to_vec_pretty(&marker)) {
+    write_marker_file(&path, &marker);
+}
+
+fn write_marker_file(path: &std::path::Path, marker: &CookRecoveryNoProgress) {
+    if let (Some(parent), Ok(bytes)) = (path.parent(), serde_json::to_vec_pretty(marker)) {
         let staged = path.with_extension("json.tmp");
         let _ = std::fs::create_dir_all(parent)
             .and_then(|()| std::fs::write(&staged, bytes))
-            .and_then(|()| std::fs::rename(&staged, &path));
+            .and_then(|()| std::fs::rename(&staged, path));
     }
+}
+
+/// Record `marker` as the no-progress marker of `cook_id`.
+fn write_no_progress_marker(cook_id: &str, marker: &CookRecoveryNoProgress) {
+    if let Ok(store) = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment() {
+        write_marker_file(&store.cook_dir(cook_id).join(NO_PROGRESS_MARKER), marker);
+    }
+}
+
+/// New operator feedback is new input: a step that made no progress before it
+/// may make progress now, so its no-progress marker no longer applies.
+pub(super) fn clear_no_progress_marker(
+    lifecycle_store: &agent_task_lifecycle::AgentTaskLifecycleStore,
+    cook_id: &str,
+) {
+    let _ = std::fs::remove_file(lifecycle_store.cook_dir(cook_id).join(NO_PROGRESS_MARKER));
 }
 
 /// Error code of the typed `store_busy` outcome of a bounded recovery or retry.

@@ -6541,6 +6541,165 @@ fn cook_recovery_operator_feedback_reaches_dispatch_and_survives_pre_execution_f
     }
 }
 
+/// #20316: an admitted `continue` that runs neither a provider attempt nor the
+/// gates is refused with a typed reason and a next command that is not the
+/// same `recover`; status stops naming `recover`, and operator feedback then
+/// lets the next `recover` run a provider attempt that consumes it.
+#[test]
+fn no_progress_continue_is_refused_and_feedback_runs_a_consuming_attempt() {
+    use crate::agent_task::AgentTaskOutcome;
+    use crate::agent_task_feedback::{CookFeedbackStore, FeedbackState};
+    use crate::agent_task_schedule::AgentTaskExecutionContext;
+    use crate::agent_task_service::{CookRecoveryPerformer, CookRecoveryReport, CookRecoveryStep};
+    struct FeedbackExecutor(Arc<AtomicUsize>);
+    impl AgentTaskExecutorAdapter for FeedbackExecutor {
+        fn execute(
+            &self,
+            request: AgentTaskRequest,
+            context: AgentTaskExecutionContext,
+        ) -> AgentTaskOutcome {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            assert!(request.instructions.contains("fix the failing gate"));
+            ImmediateSuccessExecutor.execute(request, context)
+        }
+    }
+    #[derive(Default)]
+    struct Recovery(AtomicUsize);
+    impl CookRecoveryPerformer for Recovery {
+        fn admit_step(
+            &self,
+            report: &CookRecoveryReport,
+            _: &crate::agent_task_service::CookRecoveryOverrides,
+        ) -> Result<Option<Value>> {
+            assert_eq!(report.step, CookRecoveryStep::Continue { rearm: false });
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(serde_json::json!({"status": "admitted"})))
+        }
+        fn preflight_continue_cook(&self, _: &str, _: bool) -> Result<(Value, i32)> {
+            unreachable!()
+        }
+        fn retry(&self, _: &str) -> Result<(Value, i32)> {
+            unreachable!()
+        }
+        fn reconcile(&self, _: &str) -> Result<(Value, i32)> {
+            unreachable!()
+        }
+        fn adopt(&self, _: &str, _: &str) -> Result<(Value, i32)> {
+            unreachable!()
+        }
+    }
+    homeboy_core::test_support::with_isolated_home(|home| {
+        let cook_id = "cook-continue-no-progress";
+        let options = batch_cook_options(cook_id, Arc::new(AcceptedDetachedAttemptDispatcher));
+        persist_initial_recipe(&options).unwrap();
+        super::super::materialize_initial_cook_attempt(&options).unwrap();
+        let run_id = options.identity.initial_run_id.clone();
+        seed_candidate_commit_aggregate(
+            &run_id,
+            &options.identity.initial_plan,
+            &home.path().join("candidate-repo"),
+        );
+        agent_task_lifecycle::rewrite_record_for_test(&run_id, |record| {
+            record.set_state_for_test(RunExecutionState::Failed);
+            record.lifecycle.execution.state = record.state().into();
+        })
+        .unwrap();
+        let performer = Recovery::default();
+        let recover = || {
+            crate::agent_task_service::recover_cook(cook_id, Default::default(), &performer)
+                .unwrap()
+        };
+
+        let (report, exit) = recover();
+        assert_eq!(exit, 0, "{report:#?}");
+        assert_eq!(report.status, "admitted");
+        // The admitted step's continuation returns success without running a
+        // provider or the gates: the no-op of #20316.
+        let (value, exit) =
+            crate::agent_task_service::perform_admitted_continuation(&report.run_id, false, || {
+                Ok((serde_json::json!({"status": "continued"}), 0))
+            })
+            .unwrap();
+        assert_eq!(exit, 1, "a no-progress continue never succeeds: {value:#}");
+        let failure = &value["failure"];
+        assert_eq!(
+            failure["code"],
+            crate::agent_task_service::CONTINUE_NO_PROGRESS_CODE
+        );
+        assert!(
+            matches!(
+                failure["reason"].as_str(),
+                Some("attempt_budget_exhausted" | "no_new_input")
+            ),
+            "{failure:#}"
+        );
+        let next = failure["next_command"].as_str().unwrap().to_string();
+        assert!(!next.contains("agent-task recover"), "{next}");
+
+        // Status names that command, not the `recover` that just no-oped.
+        let plan = crate::agent_task_service::plan_cook_recovery(cook_id).unwrap();
+        assert!(
+            matches!(&plan.step, CookRecoveryStep::Blocked { next_command: Some(command), .. } if *command == next),
+            "{plan:#?}"
+        );
+        assert_eq!(plan.step.next_action("homeboy", cook_id).command, next);
+        let (blocked, exit) = recover();
+        assert_eq!(exit, 1, "{blocked:#?}");
+        let failure = blocked.failure.as_ref().unwrap();
+        assert_eq!(
+            failure["code"],
+            crate::agent_task_service::CONTINUE_NO_PROGRESS_CODE
+        );
+        assert_eq!(failure["next_command"], next.as_str());
+        assert_eq!(performer.0.load(Ordering::SeqCst), 1, "not admitted again");
+
+        // Operator feedback is new input: the next recover admits a
+        // continuation that runs a provider attempt consuming it.
+        crate::agent_task_service::submit_cook_feedback(
+            crate::agent_task_service::CookFeedbackSubmission {
+                cook_id: cook_id.to_string(),
+                candidate: Some("reviewed-candidate".into()),
+                author: "operator".into(),
+                source: "cli".into(),
+                text: "fix the failing gate".into(),
+                idempotency_key: None,
+            },
+        )
+        .unwrap();
+        let (report, exit) = recover();
+        assert_eq!(exit, 0, "{report:#?}");
+        assert_eq!(report.status, "admitted");
+        let executions = Arc::new(AtomicUsize::new(0));
+        let (value, exit) =
+            crate::agent_task_service::perform_admitted_continuation(&report.run_id, false, || {
+                agent_task_lifecycle::rewrite_record_for_test(&report.run_id, |record| {
+                    record.set_state_for_test(RunExecutionState::Queued);
+                    record.lifecycle.execution.state = record.state().into();
+                })?;
+                run_loaded_plan_with_derived_cook_baseline(
+                    options.identity.initial_plan.clone(),
+                    Some(&report.run_id),
+                    Arc::new(FeedbackExecutor(executions.clone())),
+                    None,
+                    None,
+                )?;
+                Ok((serde_json::json!({"status": "continued"}), 0))
+            })
+            .unwrap();
+        assert_eq!(exit, 0, "{value:#}");
+        assert_eq!(executions.load(Ordering::SeqCst), 1);
+        let feedback = CookFeedbackStore::new(test_lifecycle_store().data_root())
+            .list(cook_id)
+            .unwrap();
+        assert!(
+            feedback
+                .iter()
+                .all(|item| item.state == FeedbackState::Consumed),
+            "{feedback:#?}"
+        );
+    });
+}
+
 #[test]
 fn recover_finalizes_the_candidate_of_a_child_whose_handoff_parent_was_cancelled() {
     use crate::agent_task_service::{CookRecoveryPerformer, CookRecoveryReport, CookRecoveryStep};

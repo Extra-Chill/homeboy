@@ -99,6 +99,11 @@ fn record_feedback(submission: CookFeedbackSubmission, queue: bool) -> Result<Va
         &text,
         &key,
     )?;
+    if created && queue {
+        // Operator feedback is the new input a no-progress `continue` asked
+        // for; the next recovery consumes it instead of staying blocked.
+        super::cook_recovery::clear_no_progress_marker(&lifecycle, cook_id);
+    }
     let mut result = receipt(&feedback, created);
     if feedback.state == FeedbackState::Pending {
         if queue {
