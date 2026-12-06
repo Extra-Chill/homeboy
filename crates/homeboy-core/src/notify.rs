@@ -610,6 +610,7 @@ fn run_transport_within(
 
     let mut command = Command::new(&program);
     command.args(&argv[1..]);
+    command.current_dir(transport_working_dir());
     for (name, value) in &config.transport_env {
         if std::env::var_os(name).is_none() {
             command.env(name, value);
@@ -696,6 +697,19 @@ fn run_transport_within(
 /// Parse a transport's structured result envelope. A transport that prints
 /// nothing, prints prose, or prints oversized output is not an error — it just
 /// contributes no structured result.
+/// The directory every transport runs from. A Cook continuation or daemon can
+/// outlive the worktree it started in, and a transport inheriting that deleted
+/// cwd crashes before it sends (Node's `process.cwd()` throws ENOENT), so
+/// transports never inherit the caller's cwd. They run from the Homeboy config
+/// root that holds the notify outbox, created if needed; the system temp dir
+/// is the fallback when no config root is reachable.
+fn transport_working_dir() -> std::path::PathBuf {
+    crate::paths::homeboy()
+        .ok()
+        .filter(|root| std::fs::create_dir_all(root).is_ok())
+        .unwrap_or_else(std::env::temp_dir)
+}
+
 fn parse_transport_result(stdout: &[u8]) -> Option<serde_json::Value> {
     if stdout.is_empty() || stdout.len() > TRANSPORT_OUTPUT_INSPECTION_LIMIT {
         return None;
@@ -1256,6 +1270,41 @@ mod tests {
                         .contains("returned no delivery confirmation"),
                 "{}",
                 refused.message
+            );
+        });
+    }
+
+    /// #20318: a Cook continuation outlived its worktree, so the transport
+    /// inherited a deleted cwd, crashed at startup, and every retry failed the
+    /// same way. Transports run from the config root instead.
+    #[cfg(unix)]
+    #[test]
+    fn transport_runs_from_the_config_root_when_the_caller_cwd_was_deleted() {
+        crate::test_support::with_isolated_home(|home| {
+            install_transport(
+                "cwd.transport",
+                vec![
+                    "sh",
+                    "-c",
+                    "cd . && printf '{\"status\":\"delivered\",\"cwd\":\"%s\"}' \"$(pwd -P)\"",
+                ],
+            );
+            let route = NotificationRoute::new("cwd.transport", "thread:42").unwrap();
+            let event = NotifyEvent::run_completed_with_route("run-1", "fail", Some(&route));
+
+            let deleted = home.path().join("deleted-worktree");
+            std::fs::create_dir_all(&deleted).unwrap();
+            let prior = std::env::current_dir().unwrap();
+            std::env::set_current_dir(&deleted).unwrap();
+            std::fs::remove_dir(&deleted).unwrap();
+            let outcome = dispatch(&event);
+            std::env::set_current_dir(prior).unwrap();
+
+            assert!(outcome.delivered, "{:?}", outcome.error);
+            let config_root = crate::paths::homeboy().unwrap().canonicalize().unwrap();
+            assert_eq!(
+                outcome.result.expect("transport result")["cwd"],
+                config_root.to_string_lossy().as_ref()
             );
         });
     }
