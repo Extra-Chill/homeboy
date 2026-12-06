@@ -520,7 +520,7 @@ pub(crate) fn archive_install_override(policy: &DeployArchiveInstallPolicy) -> D
     // versioned release directory and the target becomes a symlink flipped
     // by one rename(2) (first deploy over a real directory migrates it with
     // the same atomic exchange). See `release_layout.rs`. Any reason the
-    // layout cannot be used falls back to the in-place flow with a warning.
+    // layout cannot be used fails the deploy; it never falls back in place.
     let prelude = format!(
         "target=\"{{{{targetDir}}}}\" \
 && parent=\"{{{{targetParentDir}}}}\" \
@@ -590,14 +590,12 @@ fi \
         // In-place exchange only: the default for every policy that does
         // not opt in to the release layout.
         None => format!("{cleanup_helper}{prelude} && {in_place}\n{after_switch_block}"),
-        // Release layout (#18365): choose the layout (precondition), publish
-        // a new release by symlink flip or migration, or fall back to the
-        // in-place flow above. GC runs only after a successful flip.
+        // Release layout (#18365): publish a new release by symlink flip or
+        // migration, or fail closed (#20290). Never the in-place flow above.
+        // GC runs only after a successful flip.
         Some(layout) => format!(
             "{cleanup_helper}{prelude} || {{ echo 'ERROR: archive staging failed' && exit 1; }}\n\
-{decide}if [ \"$use_release\" != 1 ]; then\n{in_place}\nfi\n\
-{after_switch_block}\
-if [ \"$use_release\" = 1 ]; then\n{gc}fi",
+{decide}{after_switch_block}{gc}",
             decide = super::release_layout::decide_and_install(layout, &exchange_py),
             gc = super::release_layout::garbage_collect(layout),
         ),
