@@ -10,7 +10,7 @@
  * External dependencies
  */
 import { strict as assert } from 'node:assert';
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -45,7 +45,7 @@ if (args[0] === 'recipe' && args[1] === 'build') {
   if (process.env.CAPTURED_PRELOADS) {
     fs.appendFileSync(process.env.CAPTURED_PRELOADS, JSON.stringify(options.preloadFiles || []) + '\\n');
   }
-  fs.writeFileSync(args[args.indexOf('--output') + 1], '{"schema":"wp-codebox/workspace-recipe/v1"}');
+  fs.writeFileSync(args[args.indexOf('--output') + 1], JSON.stringify({ schema: 'wp-codebox/workspace-recipe/v1', bootstrapMode: options.bootstrapMode }));
   process.exit(0);
 }
 const artifactRoot = args[args.indexOf('--artifacts') + 1];
@@ -56,10 +56,13 @@ fs.writeFileSync(path.join(artifactRoot, 'latest-runtime.json'), JSON.stringify(
 // suite this invocation belongs to.
 const failing = process.env.FAILING_SUITE || '';
 const failed = failing !== '' && artifactRoot.endsWith(failing);
+const recipe = JSON.parse(fs.readFileSync(args[args.indexOf('--recipe') + 1], 'utf8'));
 fs.writeFileSync(path.join(runtime, 'files', 'phpunit', '.pg-test-result.txt'), [
-  'PLUGIN_DETECTED sample-plugin.php',
-  'PLUGIN_ACTIVATE sample-plugin/sample-plugin.php',
-  'PLUGIN_ACTIVATE_OK sample-plugin/sample-plugin.php stage=activation',
+  ...(recipe.bootstrapMode === 'project' ? ['STAGE_OK:project_bootstrap'] : [
+    'PLUGIN_DETECTED sample-plugin.php',
+    'PLUGIN_ACTIVATE sample-plugin/sample-plugin.php',
+    'PLUGIN_ACTIVATE_OK sample-plugin/sample-plugin.php stage=activation',
+  ]),
   'DISCOVERY: dirs=/wordpress/wp-content/plugins/sample-plugin/tests files=1 suffixes=Test.php prefixes=test- excludes=0 found=1',
   '',
 ].join('\\n'));
@@ -192,6 +195,33 @@ for (const [label, suites, expected] of [
   const preloads = (await readFile(capturedPreloads, 'utf8')).trim().split('\n').map((line) => JSON.parse(line));
   assert.deepEqual(preloads[0], ['/wp-codebox-wp-cli-bootstrap.php', '/shared/boot.php'], 'a suite without preload_files receives the managed WP-CLI API and inherits component files');
   assert.deepEqual(preloads[1], ['/wp-codebox-wp-cli-bootstrap.php', '/suite/beta-boot.php'], "a suite's own preload_files replace component files but retain the managed WP-CLI API");
+}
+
+// Auto mode can resolve differently for each suite. Exercise both orders so
+// neither the target's activation nor the managed mounts leak across recipes.
+await writeFile(path.join(component, 'tests/bootstrap.php'), "<?php\nrequire getenv('WP_TESTS_DIR') . '/includes/bootstrap.php';\n");
+await writeFile(path.join(component, 'phpunit-project.xml.dist'), '<phpunit bootstrap="tests/bootstrap.php"><testsuites><testsuite name="project"><directory>tests</directory></testsuite></testsuites></phpunit>\n');
+for (const modes of [['managed', 'project'], ['project', 'managed']]) {
+  const name = `mixed-${modes.join('-')}`;
+  const { run } = execute(name, {
+    wp_codebox_phpunit_bootstrap_mode: 'auto',
+    wp_codebox_phpunit_suites: modes.map((mode) => ({ name: mode, config: mode === 'managed' ? 'phpunit-alpha.xml.dist' : 'phpunit-project.xml.dist' })),
+  });
+  assert.equal(run.status, 0, `${run.stdout}\n${run.stderr}`);
+  const artifactRoot = path.join(root, `${name}-artifacts`);
+  const suiteArtifacts = await readdir(artifactRoot);
+  for (const mode of modes) {
+    const artifact = path.join(artifactRoot, suiteArtifacts.find((entry) => entry.endsWith(`.${mode}`)));
+    const options = JSON.parse(await readFile(path.join(artifact, 'wp-codebox-phpunit-recipe-options.json'), 'utf8'));
+    const diagnosis = JSON.parse(await readFile(path.join(artifact, 'runtime-fixture/files/phpunit-execution-diagnosis.json'), 'utf8'));
+    const managed = mode === 'managed';
+    assert.equal(options.bootstrapMode, mode);
+    assert.deepEqual(options.extra_plugins, [{ source: component, slug: 'sample-plugin', activate: managed }]);
+    assert.deepEqual(options.dependencyMounts, managed ? ['/wordpress/wp-content/plugins/sample-plugin'] : undefined);
+    assert.equal(diagnosis.activation.target_load_mode, managed ? 'recipe_activation' : 'project_bootstrap');
+    assert.equal(diagnosis.activation.target.activate, managed);
+    assert.equal(diagnosis.activation.target.activated, managed);
+  }
 }
 
 await rm(root, { recursive: true, force: true });
