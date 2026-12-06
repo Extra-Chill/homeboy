@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.535.4] - 2026-12-06
+
+### Fixed
+- bound controller memory for Cook gate bundling
+
 ## [0.535.3] - 2026-12-06
 
 ### Fixed
