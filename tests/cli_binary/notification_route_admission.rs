@@ -34,7 +34,12 @@ fn cook_preview_reports_default_resolver_match_and_missing_context() {
         ];
         for has_context in [true, false] {
             let mut preview = command(&home, &args);
-            preview.current_dir(repository.path()).env("PATH", &path);
+            let output_path = home.path().join("preview.json");
+            preview
+                .current_dir(repository.path())
+                .env("PATH", &path)
+                .arg("--output")
+                .arg(&output_path);
             if !has_context {
                 preview.env_remove("HOMEBOY_SESSION_THREAD_ID");
             }
@@ -46,7 +51,8 @@ fn cook_preview_reports_default_resolver_match_and_missing_context() {
             );
             fs::remove_file(&sentinel).expect("clear resolver sentinel");
             let result: serde_json::Value =
-                serde_json::from_slice(&output.stdout).expect("Cook preview JSON");
+                serde_json::from_slice(&fs::read(&output_path).expect("Cook preview output"))
+                    .expect("Cook preview JSON");
             if placement == "local" {
                 assert!(output.status.success(), "{result}\n{stderr}");
                 let resolution = &result["data"]["resolved"]["notification_resolution"];

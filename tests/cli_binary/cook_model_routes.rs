@@ -22,7 +22,7 @@ fn cook_preview_uses_cli_ack_policy_for_configured_and_outside_models() {
     );
     let primary = run_preview(&home, PRIMARY, true);
     assert_success(&primary, "configured primary");
-    assert_preview_model(&primary, PRIMARY);
+    assert_preview_model(&home, PRIMARY);
 
     let unconfirmed_alternative = run_preview(&home, ALTERNATIVE, false);
     assert!(
@@ -31,7 +31,7 @@ fn cook_preview_uses_cli_ack_policy_for_configured_and_outside_models() {
     );
     let alternative = run_preview(&home, ALTERNATIVE, true);
     assert_success(&alternative, "configured alternative");
-    assert_preview_model(&alternative, ALTERNATIVE);
+    assert_preview_model(&home, ALTERNATIVE);
 
     let outside = run_preview(&home, OUTSIDE, false);
     assert!(
@@ -52,7 +52,7 @@ fn cook_preview_uses_cli_ack_policy_for_configured_and_outside_models() {
 
     let acknowledged = run_preview(&home, OUTSIDE, true);
     assert_success(&acknowledged, "acknowledged outside model");
-    assert_preview_model(&acknowledged, OUTSIDE);
+    assert_preview_model(&home, OUTSIDE);
 }
 
 /// An unacknowledged configured rotation whose first entry fails provider
@@ -120,6 +120,11 @@ fn cook_preview_reports_the_readiness_bound_rotation_route() {
             "true",
             "--preview",
             "--no-finalize",
+            "--output",
+            home.path()
+                .join("preview.json")
+                .to_str()
+                .expect("output path"),
         ])
         .current_dir(&repo)
         .env("HOME", home.path())
@@ -131,7 +136,10 @@ fn cook_preview_reports_the_readiness_bound_rotation_route() {
         .expect("run isolated Cook preview");
     assert_success(&output, "readiness rotation preview");
 
-    let preview: Value = serde_json::from_slice(&output.stdout).expect("Cook preview JSON");
+    let preview: Value = serde_json::from_slice(
+        &std::fs::read(home.path().join("preview.json")).expect("Cook preview output"),
+    )
+    .expect("Cook preview JSON");
     assert_eq!(
         preview["data"]["resolved"]["provider"]["model"],
         READY_MODEL,
@@ -495,6 +503,8 @@ fn run_preview(home: &TempDir, model: &str, acknowledged: bool) -> Output {
         command.arg("--acknowledge-model-override");
     }
     command
+        .arg("--output")
+        .arg(preview_output_path(home))
         .env("PATH", super::fake_pi::offline_github(home.path()))
         .env("HOME", home.path())
         .env("XDG_CONFIG_HOME", home.path().join(".config"))
@@ -504,8 +514,16 @@ fn run_preview(home: &TempDir, model: &str, acknowledged: bool) -> Output {
         .expect("run isolated Cook preview")
 }
 
-fn assert_preview_model(output: &Output, model: &str) {
-    let preview: Value = serde_json::from_slice(&output.stdout).expect("Cook preview JSON");
+/// Preview stdout is the human plan; `--output` carries the JSON envelope.
+fn preview_output_path(home: &TempDir) -> PathBuf {
+    home.path().join("preview.json")
+}
+
+fn assert_preview_model(home: &TempDir, model: &str) {
+    let preview: Value = serde_json::from_slice(
+        &std::fs::read(preview_output_path(home)).expect("Cook preview output"),
+    )
+    .expect("Cook preview JSON");
     assert_eq!(
         preview["data"]["schema"],
         "homeboy/agent-task-cook-preview/v1"
