@@ -225,9 +225,22 @@ fn harvest_candidate_commit_with_bundle(
         let path = candidate_bundle_path(running)?;
         let path_arg = path.display().to_string();
         let exclude_base = format!("^{base}");
+        let _bundling =
+            crate::candidate_bundling::serialize_candidate_bundling().map_err(|error| {
+                HarvestError::ArtifactWrite {
+                    path: path.clone(),
+                    message: error.message,
+                }
+            })?;
         run_git_trimmed(
             root,
-            &["bundle", "create", &path_arg, &candidate_ref, &exclude_base],
+            &homeboy_core::git::bounded_pack_args([
+                "bundle",
+                "create",
+                &path_arg,
+                &candidate_ref,
+                &exclude_base,
+            ]),
         )?;
         let bytes = std::fs::read(&path).map_err(|error| HarvestError::ArtifactWrite {
             path: path.clone(),

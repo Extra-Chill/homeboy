@@ -295,10 +295,15 @@ struct CandidateMismatch {
 
 /// A private Git worktree holding exactly an admitted candidate, removed
 /// (with its worktree registration) when dropped.
+///
+/// The checkout holds the controller's candidate bundling step for its whole
+/// life, so concurrent gates materialize and bundle one at a time (#20319).
+/// Declared last, the step is released only after the checkout is removed.
 pub struct PinnedCandidateCheckout {
     repository: PathBuf,
     root: PathBuf,
     _scratch: tempfile::TempDir,
+    _bundling: crate::candidate_bundling::CandidateBundlingGuard,
 }
 
 impl PinnedCandidateCheckout {
@@ -394,6 +399,7 @@ impl LabGateRequest {
                 "Lab gate candidate has no recorded HEAD and tree",
             ));
         }
+        let bundling = crate::candidate_bundling::serialize_candidate_bundling()?;
         let scratch = tempfile::Builder::new()
             .prefix("homeboy-lab-gate-candidate-")
             .tempdir()
@@ -420,6 +426,7 @@ impl LabGateRequest {
             repository: cwd.to_path_buf(),
             root,
             _scratch: scratch,
+            _bundling: bundling,
         };
         homeboy_core::git::run_git(
             &checkout.root,
@@ -2393,6 +2400,41 @@ mod tests {
         fs::write(root.join("candidate.txt"), "candidate\n").unwrap();
         homeboy_test_support::git::run(root, &["add", "."]);
         homeboy_test_support::git::run(root, &["commit", "-qm", "candidate"]);
+    }
+
+    /// #20319: a parallel batch of gates materializes and bundles its pinned
+    /// candidates one at a time per controller, never simultaneously.
+    #[test]
+    fn parallel_gate_candidate_checkouts_serialize_bundling() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        homeboy_core::test_support::with_isolated_home(|_| {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            repository(root);
+            let request = request(root);
+            let active = AtomicUsize::new(0);
+            let peak = AtomicUsize::new(0);
+            let start = std::sync::Barrier::new(3);
+            std::thread::scope(|scope| {
+                let workers: Vec<_> = (0..3)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            start.wait();
+                            let checkout = request.pinned_candidate_checkout(root).unwrap();
+                            let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                            peak.fetch_max(now, Ordering::SeqCst);
+                            std::thread::sleep(std::time::Duration::from_millis(100));
+                            active.fetch_sub(1, Ordering::SeqCst);
+                            drop(checkout);
+                        })
+                    })
+                    .collect();
+                for worker in workers {
+                    worker.join().unwrap();
+                }
+            });
+            assert_eq!(peak.load(Ordering::SeqCst), 1);
+        });
     }
 
     fn request(root: &Path) -> LabGateRequest {
