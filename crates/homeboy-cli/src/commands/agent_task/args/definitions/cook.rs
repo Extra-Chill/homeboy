@@ -1913,7 +1913,8 @@ pub struct AgentTaskCookArgs {
     #[arg(long, hide = true)]
     pub attempt_plan: Option<String>,
     /// Resolve the Cook plan and validate static inputs without creating a run
-    /// or provisioning a worktree. Includes a replayable command.
+    /// or provisioning a worktree. Includes a replayable command. Prints the
+    /// human plan on stdout; `--output <path>` writes the JSON envelope.
     #[arg(long)]
     pub preview: bool,
     /// Return only the durable Cook ID.
