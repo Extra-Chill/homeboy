@@ -1670,6 +1670,14 @@ const PROCESS_TERMINATION_GRACE: Duration = Duration::from_millis(100);
 /// output pipes open. It is skipped when the parent cannot be probed (for
 /// example a parent owned by another user) and is reaped before a normal
 /// exit so the command's exit status is unchanged.
+///
+/// The watcher is stopped with SIGKILL, never a catchable signal. A forked
+/// subshell briefly inherits the wrapper's `TERM` trap until it resets its
+/// traps, and a SIGTERM landing in that window is recorded as a pending trap
+/// and then discarded (dash). The watcher then polled forever while the wrapper
+/// blocked in `wait`, so a fast-exiting command hung until the controller's
+/// deadline (#20352). SIGKILL cannot be caught or lost, and an in-flight
+/// `sleep` it orphans holds only /dev/null and exits on its own.
 pub(super) fn wrap_owned_remote_command(command: &str) -> String {
     // Bind the payload once. Embedding it separately in the setsid and Perl
     // branches doubled every remote command inside a single `exec` argv, and
@@ -1678,7 +1686,7 @@ pub(super) fn wrap_owned_remote_command(command: &str) -> String {
     // with `Argument list too long` before any branch ran. See #14304, and
     // #8855, #8951, #9009, #10492 for the same limit at other sites.
     format!(
-        "exec 3<&0 || {{ printf '%s\\n' 'Homeboy SSH execution could not preserve remote stdin.' >&2; exit 1; }}; __homeboy_remote_command={}; if command -v setsid >/dev/null 2>&1; then setsid sh -c \"$__homeboy_remote_command\" <&3 & elif command -v perl >/dev/null 2>&1; then perl -MPOSIX -e {} sh -c \"$__homeboy_remote_command\" <&3 & else printf '%s\\n' 'Homeboy SSH execution requires remote session authority (setsid or Perl POSIX).' >&2; exec 3<&-; exit 127; fi; __homeboy_remote_pid=$!; exec 3<&-; __homeboy_remote_cleanup() {{ kill -TERM -\"$__homeboy_remote_pid\" 2>/dev/null || true; __homeboy_remote_attempt=0; while kill -0 -\"$__homeboy_remote_pid\" 2>/dev/null && [ \"$__homeboy_remote_attempt\" -lt 10 ]; do sleep 0.01; __homeboy_remote_attempt=$((__homeboy_remote_attempt + 1)); done; kill -KILL -\"$__homeboy_remote_pid\" 2>/dev/null || true; }}; trap '__homeboy_remote_cleanup; exit 143' HUP INT TERM; __homeboy_session_ppid=$PPID; __homeboy_watcher_pid=; if kill -0 \"$__homeboy_session_ppid\" 2>/dev/null; then ( while kill -0 \"$__homeboy_session_ppid\" 2>/dev/null; do sleep 1; done; kill -TERM $$ 2>/dev/null ) </dev/null >/dev/null 2>&1 & __homeboy_watcher_pid=$!; fi; wait \"$__homeboy_remote_pid\"; __homeboy_remote_status=$?; if [ -n \"$__homeboy_watcher_pid\" ]; then kill \"$__homeboy_watcher_pid\" 2>/dev/null; wait \"$__homeboy_watcher_pid\" 2>/dev/null; fi; __homeboy_remote_cleanup; exit \"$__homeboy_remote_status\"",
+        "exec 3<&0 || {{ printf '%s\\n' 'Homeboy SSH execution could not preserve remote stdin.' >&2; exit 1; }}; __homeboy_remote_command={}; if command -v setsid >/dev/null 2>&1; then setsid sh -c \"$__homeboy_remote_command\" <&3 & elif command -v perl >/dev/null 2>&1; then perl -MPOSIX -e {} sh -c \"$__homeboy_remote_command\" <&3 & else printf '%s\\n' 'Homeboy SSH execution requires remote session authority (setsid or Perl POSIX).' >&2; exec 3<&-; exit 127; fi; __homeboy_remote_pid=$!; exec 3<&-; __homeboy_remote_cleanup() {{ kill -TERM -\"$__homeboy_remote_pid\" 2>/dev/null || true; __homeboy_remote_attempt=0; while kill -0 -\"$__homeboy_remote_pid\" 2>/dev/null && [ \"$__homeboy_remote_attempt\" -lt 10 ]; do sleep 0.01; __homeboy_remote_attempt=$((__homeboy_remote_attempt + 1)); done; kill -KILL -\"$__homeboy_remote_pid\" 2>/dev/null || true; }}; __homeboy_watcher_pid=; __homeboy_watcher_stop() {{ if [ -n \"$__homeboy_watcher_pid\" ]; then kill -KILL \"$__homeboy_watcher_pid\" 2>/dev/null; wait \"$__homeboy_watcher_pid\" 2>/dev/null; __homeboy_watcher_pid=; fi; }}; trap '__homeboy_watcher_stop; __homeboy_remote_cleanup; exit 143' HUP INT TERM; __homeboy_session_ppid=$PPID; if kill -0 \"$__homeboy_session_ppid\" 2>/dev/null; then ( while kill -0 \"$__homeboy_session_ppid\" 2>/dev/null; do sleep 1; done; kill -TERM $$ 2>/dev/null ) </dev/null >/dev/null 2>&1 & __homeboy_watcher_pid=$!; fi; wait \"$__homeboy_remote_pid\"; __homeboy_remote_status=$?; __homeboy_watcher_stop; __homeboy_remote_cleanup; exit \"$__homeboy_remote_status\"",
         posix_quote_arg(command),
         posix_quote_arg("POSIX::setsid() >= 0 or die \"setsid: $!\\n\"; exec @ARGV or die \"exec: $!\\n\";"),
     )
