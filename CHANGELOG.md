@@ -4,6 +4,15 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.536.0] - 2026-12-07
+
+### Changed
+- remove the Cook tracker-note feature
+
+### Fixed
+- show execution-step runner wait for running Cooks
+- kill remote commands when the controller session dies and honor SIGTERM on untimed execute paths
+
 ## [0.535.5] - 2026-12-06
 
 ### Fixed
