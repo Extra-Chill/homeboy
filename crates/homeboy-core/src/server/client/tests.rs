@@ -264,6 +264,116 @@ fn timed_remote_wrapper_with_idle_pipe_and_fast_exit_is_bounded() {
     );
 }
 
+/// The wrapper stops its session watcher right after a fast command exits,
+/// often before the forked watcher has reset the wrapper's inherited `TERM`
+/// trap. A catchable stop signal landing in that window was discarded, so the
+/// watcher kept polling and the wrapper hung in `wait` until the controller's
+/// deadline (#20352). Many concurrent fast exits hit that window reliably.
+#[cfg(unix)]
+#[test]
+fn concurrent_fast_exiting_owned_wrappers_all_complete() {
+    // Each in-flight wrapper holds several pipe descriptors in this shared
+    // test process, so the burst stays well under the common 1024-fd limit
+    // that every concurrently running test shares.
+    const WRAPPERS: usize = 16;
+    const ROUNDS: usize = 128;
+    // Release each round at once: the burst, not the total count, is what
+    // stretches the window between the watcher's fork and its trap reset.
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(WRAPPERS));
+    let runs: Vec<_> = (0..WRAPPERS)
+        .map(|_| {
+            let barrier = std::sync::Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                let mut failure = None;
+                for _ in 0..ROUNDS {
+                    let mut command = Command::new("sh");
+                    command
+                        .args(["-c", &wrap_owned_remote_command("exit 0")])
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped());
+                    crate::server::process_cleanup::configure_process_group_cleanup(&mut command);
+                    barrier.wait();
+                    let output = execute_command_with_stdin_source_timeout(
+                        command,
+                        StdinSource::Reader(Box::new(Cursor::new(Vec::new()))),
+                        Duration::from_secs(10),
+                    );
+                    if !output.success && failure.is_none() {
+                        failure = Some(output);
+                    }
+                }
+                failure
+            })
+        })
+        .collect();
+
+    for run in runs {
+        if let Some(output) = run.join().expect("wrapper run") {
+            panic!(
+                "a fast-exiting wrapper failed (timed_out={}, exit={}): {}",
+                output.timed_out, output.exit_code, output.stderr
+            );
+        }
+    }
+}
+
+/// Once the wrapper exits, nothing it started may still hold the output pipes:
+/// a surviving holder (for example the watcher's in-flight `sleep`) would keep
+/// the controller's readers from seeing EOF (#20352).
+#[cfg(target_os = "linux")]
+#[test]
+fn session_watcher_does_not_hold_the_output_pipes_after_exit() {
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::io::AsRawFd;
+
+    let mut command = Command::new("sh");
+    command
+        // Long enough for the watcher to be inside its `sleep` when stopped.
+        .args(["-c", &wrap_owned_remote_command("sleep 0.3; printf done")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    crate::server::process_cleanup::configure_process_group_cleanup(&mut command);
+    let mut child = command.spawn().expect("spawn wrapper");
+    let pipe_link = |fd: i32| {
+        let inode = std::fs::metadata(format!("/proc/self/fd/{fd}"))
+            .expect("pipe metadata")
+            .ino();
+        format!("pipe:[{inode}]")
+    };
+    let pipes = [
+        pipe_link(child.stdout.as_ref().expect("stdout").as_raw_fd()),
+        pipe_link(child.stderr.as_ref().expect("stderr").as_raw_fd()),
+    ];
+    let status = child.wait().expect("wrapper exits");
+    assert!(status.success());
+
+    let own_pid = std::process::id().to_string();
+    let mut holders = Vec::new();
+    for process in std::fs::read_dir("/proc").expect("procfs").flatten() {
+        let pid = process.file_name().to_string_lossy().into_owned();
+        if pid == own_pid || !pid.bytes().all(|byte| byte.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(fds) = std::fs::read_dir(process.path().join("fd")) else {
+            continue;
+        };
+        for fd in fds.flatten() {
+            if let Ok(target) = std::fs::read_link(fd.path()) {
+                if pipes.iter().any(|pipe| target.as_os_str() == pipe.as_str()) {
+                    holders.push(pid.clone());
+                }
+            }
+        }
+    }
+    let pgid = child.id() as libc::pid_t;
+    unsafe { libc::kill(-pgid, libc::SIGKILL) };
+    assert!(
+        holders.is_empty(),
+        "processes still hold the wrapper's output pipes after exit: {holders:?}"
+    );
+}
+
 #[test]
 fn piped_stdin_deadline_terminates_the_command_without_ssh() {
     let mut command = Command::new("sh");
