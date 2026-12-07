@@ -15,8 +15,8 @@ pub(in crate::commands::agent_task) use super::super::args::{
 pub(in crate::commands::agent_task) use super::super::run::CookContinueArgs;
 pub(in crate::commands::agent_task) use super::super::run::{
     retry, retry_with, run_cook, run_cook_continuation_with, run_loaded_plan,
-    run_recover_with_executor, run_submitted, run_submitted_with_executor,
-    validate_cook_request_with_provenance, validate_plan, CookEntryContext,
+    run_recover_with_executor, run_submitted, run_submitted_with_executor, validate_cook_admission,
+    validate_plan, CookEntryContext,
 };
 pub(in crate::commands::agent_task) use super::super::status::{
     cancel, diagnose, evidence, reconcile_run, status,

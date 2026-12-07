@@ -1812,9 +1812,8 @@ fn cook_fork_clone_upstream_remote_is_not_an_identity_conflict() {
             resolved.repository_identity.expect("identity")["remote_identity"],
             "git://github.com/fork-owner/two-factor"
         );
-        super::super::run::existing_cook_caller_workspace(&child_args())
-            .expect("detached handoff destination validation passes")
-            .expect("materialized destination");
+        super::super::run::validate_cook_admission(&mut child_args(), None)
+            .expect("detached handoff destination validation passes");
 
         // Without --repo the upstream remote is still not a second identity.
         assert_eq!(
@@ -1831,7 +1830,7 @@ fn cook_fork_clone_upstream_remote_is_not_an_identity_conflict() {
         register_component("wordpress-two-factor", base.path(), upstream);
         for error in [
             resolve_cook(cook(None)).expect_err("conflicting checkout"),
-            super::super::run::existing_cook_caller_workspace(&cook(None))
+            super::super::run::validate_cook_admission(&mut cook(None), None)
                 .expect_err("conflicting checkout"),
         ] {
             assert!(
@@ -2382,6 +2381,8 @@ fn cook_rejects_mismatched_cwd_and_destination() {
             "cook".to_string(),
             "--prompt".to_string(),
             "reject mismatch".to_string(),
+            "--repo".to_string(),
+            "mismatch-fixture".to_string(),
             "--cwd".to_string(),
             cwd.display().to_string(),
             "--to-worktree".to_string(),
@@ -2389,8 +2390,8 @@ fn cook_rejects_mismatched_cwd_and_destination() {
             "--no-finalize".to_string(),
         ]);
 
-        let error = super::super::run::provision_cook_destination(&args, None, false)
-            .expect_err("mismatched worktrees must fail");
+        let error = super::super::run::validate_cook_admission(&mut args.clone(), None)
+            .expect_err("mismatched worktrees must fail admission");
         assert_eq!(error.details["field"], "to_worktree");
         assert!(error
             .message

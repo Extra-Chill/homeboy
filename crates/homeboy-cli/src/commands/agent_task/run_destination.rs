@@ -67,8 +67,9 @@ pub(crate) fn provision_cook_destination(
         homeboy::core::worktree_provider::resolve_native_worktree_mutation_target(handle)?
             .map(|target| (target.path, target.source_kind))
     };
+    // Admission (`validate_cook_admission`) already judged an existing
+    // destination's worktree root and repository identity.
     if let Some((path, kind)) = existing {
-        validate_cook_worktree_root(&path, handle)?;
         let path = std::fs::canonicalize(&path).map_err(|error| {
             homeboy::core::Error::validation_invalid_argument(
                 "to_worktree",
@@ -77,12 +78,6 @@ pub(crate) fn provision_cook_destination(
                 None,
             )
         })?;
-        if preview || args.dispatch.cwd.is_some() {
-            validate_cook_destination_identity(args, &path)?;
-        }
-        if args.dispatch.cwd.is_some() {
-            validate_cook_cwd_destination_identity(&path, handle)?;
-        }
         if !preview {
             validate_cook_base_before_provisioning(args, repository)?;
         }
@@ -288,7 +283,7 @@ pub(crate) fn validate_logical_worktree_handle_path_relationship(
     ))
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct ResolvedCookRepository {
     pub(crate) component: homeboy::core::component::Component,
     pub(super) root: PathBuf,
@@ -335,9 +330,6 @@ pub(crate) fn resolve_cook_destination(
         // Check registry admission by exact filesystem identity, but never turn
         // the operator's checkout into a handle to be resolved again in replay.
         homeboy::core::worktree_provider::resolve_native_worktree_mutation_target_by_path(&path)?;
-        if let Some(destination) = args.to_worktree.as_deref() {
-            validate_cook_cwd_destination_identity(&path, destination)?;
-        }
         let path = path.display().to_string();
         args.dispatch.cwd = Some(path.clone());
         args.to_worktree = Some(path);

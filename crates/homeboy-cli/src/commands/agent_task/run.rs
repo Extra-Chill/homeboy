@@ -982,15 +982,13 @@ pub(super) use super::run_execution::resolve_dispatch_prompt;
 pub(super) use super::run_execution::resolved_dispatch_args_for_cook;
 pub(crate) use super::run_execution::snapshot_cook_prompt;
 pub(super) use super::run_execution::snapshot_cook_prompt_bounded;
+pub(crate) use super::run_execution::validate_cook_admission;
 pub(super) use super::run_execution::validate_cook_provider_execution_plan;
 pub(super) use super::run_execution::validate_cook_source_authority;
 #[cfg(test)]
 pub(super) use super::run_execution::validate_cook_subjects;
 pub(crate) use super::run_execution::{precheck_cook_submission, prepare_cook_request};
 pub(crate) use super::run_execution::{run_cook, CookEntryContext};
-pub(crate) use super::run_execution::{
-    validate_cook_request_with_provenance, validate_cook_reviewer_visible_gates,
-};
 #[cfg(test)]
 pub(super) use super::run_preview::append_preview_lifecycle_replay_argv;
 #[cfg(test)]
@@ -1068,6 +1066,7 @@ pub(super) use super::run_repository::cook_component_path_for_repository_name;
 #[allow(unused_imports)] // Preserve the existing run module path.
 pub(super) use super::run_repository::cook_repository_identities_for_workspace;
 pub(crate) use super::run_repository::cook_repository_names_for_selection;
+pub(super) use super::run_repository::cook_workspace_path;
 pub(super) use super::run_repository::derived_cook_branch;
 pub(super) use super::run_repository::durable_component_cwd;
 pub(crate) use super::run_repository::existing_cook_caller_workspace;
@@ -1079,13 +1078,16 @@ pub(crate) use super::run_repository::resolve_cook_repository;
 pub(super) use super::run_repository::validate_cook_destination_identity;
 #[allow(unused_imports)] // Preserve the existing run module path.
 pub(crate) use super::run_repository::validate_cook_repository_component_selection;
-pub(super) use super::run_repository::validate_cook_worktree_root;
 #[allow(unused_imports)] // Preserve the existing run module path.
 pub(super) use super::run_repository::CookRepositoryIdentity;
 
 #[cfg(test)]
 #[path = "run_preview_tests.rs"]
 mod preview_tests;
+
+#[cfg(test)]
+#[path = "run_admission_tests.rs"]
+mod admission_tests;
 
 #[cfg(test)]
 #[path = "run_cook_pull_request_ref_tests.rs"]

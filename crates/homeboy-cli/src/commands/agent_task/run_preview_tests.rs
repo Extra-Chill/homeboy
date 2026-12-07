@@ -70,7 +70,7 @@ impl AgentTaskExecutorAdapter for UnmaterializedPreviewExecutor {
     }
 }
 
-fn cook(argv: &[&str]) -> AgentTaskCookArgs {
+pub(super) fn cook(argv: &[&str]) -> AgentTaskCookArgs {
     let cli = Cli::try_parse_from(argv).expect("parse Cook preview");
     let Commands::AgentTask(agent_task) = cli.command else {
         panic!("agent-task command");
@@ -85,7 +85,7 @@ fn cook(argv: &[&str]) -> AgentTaskCookArgs {
 /// free space: the volume holding `root` reports ample capacity instead
 /// of whatever the machine running the suite has left, and the configured
 /// absolute reserve is waived. Capacity-specific tests declare their own.
-fn declare_preview_fixture_capacity(
+pub(super) fn declare_preview_fixture_capacity(
     root: &std::path::Path,
 ) -> homeboy::core::observation::disk_budget::test_seam::DiskCapacityFixtureGuard {
     let mut config = homeboy::core::defaults::load_config();
@@ -94,7 +94,7 @@ fn declare_preview_fixture_capacity(
     homeboy::core::observation::disk_budget::test_seam::ample_disk_capacity_for_test(root)
 }
 
-fn linked_preview_workspace() -> (tempfile::TempDir, std::path::PathBuf) {
+pub(super) fn linked_preview_workspace() -> (tempfile::TempDir, std::path::PathBuf) {
     let (repository, primary) = crate::test_support::shared_committed_git_repo_fixture("primary");
     let workspace = repository.path().join("task-worktree");
     crate::test_support::run_git_command(

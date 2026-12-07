@@ -1643,18 +1643,18 @@ impl CliRuntime {
         if let Commands::AgentTask(agent_task) = &cli.command {
             if let crate::commands::agent_task::AgentTaskCommand::Cook(cook) = &agent_task.command {
                 cook.export_lab_admission();
-                // `--detach` returns before admission, so it applies only the
-                // pure reviewer-safe gate rule here; its detached child runs
-                // the full validation (#20235).
+                // Synchronous and `--detach` submission run the one Cook
+                // admission validation before any handoff or lifecycle record,
+                // so a detached child cannot fail a check its parent passed
+                // (#20354). Preview runs the same validation while preparing.
                 let validation = if cook.preview {
                     Ok(())
-                } else if cook.detach {
-                    crate::commands::agent_task::run::validate_cook_reviewer_visible_gates(cook)
                 } else {
-                    crate::commands::agent_task::run::validate_cook_request_with_provenance(
-                        cook,
+                    crate::commands::agent_task::run::validate_cook_admission(
+                        &mut cook.as_ref().clone(),
                         Some(&command_provenance),
                     )
+                    .map(|_| ())
                 };
                 if let Err(err) = validation {
                     output_runtime::emit_json_result_for_identity(
@@ -5450,7 +5450,20 @@ mod tests {
                 + 1;
             primary_argv[destination] = repository.to_str().unwrap().to_string();
             let primary_cli = Cli::parse_from(&primary_argv);
-            assert!(CookStartupAdmission::establish(&primary_cli).is_err());
+            // The shared Cook admission validation rejects a primary checkout
+            // before startup admission can project it as a caller workspace.
+            let Commands::AgentTask(primary) = &primary_cli.command else {
+                unreachable!("agent-task command");
+            };
+            let crate::commands::agent_task::AgentTaskCommand::Cook(primary) = &primary.command
+            else {
+                unreachable!("Cook command");
+            };
+            assert!(crate::commands::agent_task::run::validate_cook_admission(
+                &mut primary.as_ref().clone(),
+                None
+            )
+            .is_err());
             assert!(
                 !homeboy::core::paths::observation_db().unwrap().exists(),
                 "unverified checkout must not create a caller owner"

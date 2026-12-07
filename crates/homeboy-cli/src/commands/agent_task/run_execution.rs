@@ -52,17 +52,12 @@ pub(crate) fn prepare_cook_request(
     // the same `--verify-file` program the runner later executes (#19524).
     args.gates.snapshot_file_inputs()?;
     args.repro.snapshot_file_inputs()?;
-    let repository = resolve_cook_repository(args);
-    let component = repository
-        .as_ref()
-        .ok()
-        .and_then(|repo| repo.as_ref())
-        .map(|repo| &repo.component);
     // Admission judges the operator's request, exactly as the CLI entry check
     // does, so preview and the real run share one verdict (#19773). Component
     // default gates are added afterwards and never satisfy the publication
     // gate requirement.
-    validate_cook_request(args, provenance, PrTitlePolicy::for_component(component))?;
+    let repository = validate_cook_admission(args, provenance)?;
+    let component = repository.as_ref().map(|repo| &repo.component);
     super::run_linked_components::validate_cook_workspace_placeholders(
         args,
         component.map(|component| component.id.as_str()),
@@ -80,17 +75,7 @@ pub(crate) fn prepare_cook_request(
     gates.validate_gate_environment_placement(cook_uses_lab)?;
     gates.select_extension_inputs()?;
     args.gates.gate_extension_inputs = gates.gate_environment.extension_inputs;
-    repository
-}
-
-/// The PR-title rule for the Cook's target component, resolved only when the
-/// operator supplied a subject to check.
-pub(super) fn cook_title_policy(args: &AgentTaskCookArgs) -> PrTitlePolicy {
-    if args.title.is_none() && args.commit_message.is_none() {
-        return PrTitlePolicy::Plain;
-    }
-    let repository = resolve_cook_repository(&mut args.clone()).ok().flatten();
-    PrTitlePolicy::for_component(repository.as_ref().map(|repo| &repo.component))
+    Ok(repository)
 }
 
 /// Validate operator-supplied publication subjects before Cook has side effects.
@@ -131,20 +116,50 @@ pub(super) fn validate_cook_subjects(
     Ok(())
 }
 
-pub(crate) fn validate_cook_request_with_provenance(
-    args: &AgentTaskCookArgs,
+/// The Cook admission validation (#20354): every static, pre-provisioning
+/// check that can reject a Cook. It covers the argument and gate rules
+/// (including test-gate inference), the repository/component identity, and
+/// the identity of an already materialized destination. Preview, synchronous
+/// submission, the `--detach` submitting process and the detached child all
+/// call this one function before any lifecycle record exists, so a Cook that
+/// passes here cannot fail later on any of these checks. It binds the resolved
+/// repository identity onto `args` and returns the resolved repository.
+pub(crate) fn validate_cook_admission(
+    args: &mut AgentTaskCookArgs,
     provenance: Option<&crate::cli_surface::CommandArgumentProvenance>,
-) -> homeboy::core::Result<()> {
-    validate_cook_request(args, provenance, cook_title_policy(args))
+) -> homeboy::core::Result<Option<ResolvedCookRepository>> {
+    let repository = resolve_cook_repository(args);
+    let component = repository
+        .as_ref()
+        .ok()
+        .and_then(|repo| repo.as_ref())
+        .map(|repo| &repo.component);
+    validate_cook_request(args, provenance, PrTitlePolicy::for_component(component))?;
+    let repository = repository?;
+    validate_existing_cook_destination(args)?;
+    Ok(repository)
 }
 
-/// The static reviewer-safe gate rule (#15672). It is pure and local, so every
-/// submission applies it before any handoff, including `cook --detach`, whose
-/// detached child would otherwise fail after the handoff (#20235). The Cook
-/// spine enforces it too.
-pub(crate) fn validate_cook_reviewer_visible_gates(
-    args: &AgentTaskCookArgs,
-) -> homeboy::core::Result<()> {
+/// An already materialized destination (`--cwd` or `--to-worktree`) must be a
+/// linked worktree of the selected repository, and a co-supplied `--cwd` and
+/// `--to-worktree` must name the same one. An unmaterialized handle is a
+/// provisioning request and is checked when the provider creates it.
+fn validate_existing_cook_destination(args: &AgentTaskCookArgs) -> homeboy::core::Result<()> {
+    let Some(destination) = args.dispatch.cwd.as_deref().or(args.to_worktree.as_deref()) else {
+        return Ok(());
+    };
+    let Some(path) = cook_workspace_path(destination)? else {
+        return Ok(());
+    };
+    validate_cook_destination_identity(args, &path)?;
+    if let (Some(_), Some(handle)) = (&args.dispatch.cwd, &args.to_worktree) {
+        validate_cook_cwd_destination_identity(&path, handle)?;
+    }
+    Ok(())
+}
+
+/// The static reviewer-safe gate rule (#15672). The Cook spine enforces it too.
+fn validate_cook_reviewer_visible_gates(args: &AgentTaskCookArgs) -> homeboy::core::Result<()> {
     homeboy::agents::agent_task_service::validate_reviewer_visible_gates(
         &args.gates.visible_programs()?,
         None,
@@ -447,7 +462,7 @@ pub(crate) fn preflight_cook_execution_request(
     snapshot_cook_prompt(&mut *args)?;
     args.gates.snapshot_file_inputs()?;
     args.repro.snapshot_file_inputs()?;
-    validate_cook_request_with_provenance(args, provenance)?;
+    validate_cook_admission(&mut args.clone(), provenance)?;
     confirm_model_override(args)?;
     Ok(())
 }
@@ -1096,9 +1111,6 @@ pub(crate) fn compile_cook_plan(
         return Err(homeboy::core::Error::internal_unexpected(
             "Cook destination provisioning did not return a task worktree path".to_string(),
         ));
-    }
-    if let Some(workspace) = requested_workspace.as_deref() {
-        validate_cook_destination_identity(args, Path::new(workspace))?;
     }
     let mut dispatch = resolved_dispatch_args_for_cook(args)?;
     // Provisioning makes an explicit --cwd authoritative, otherwise this is the
