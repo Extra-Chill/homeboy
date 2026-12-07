@@ -156,8 +156,10 @@ pub(super) fn lint_components_in_checkout(
 
 /// Resolve scope in the candidate workspace, not the controller checkout:
 /// before the provider runs there may be no changed paths to inspect. Snapshot
-/// registration paths into the gate so Lab does not need the controller registry.
-/// Both the diff pathspec and the lint path are relative to the repository root.
+/// registration paths and controller-only extension links (see
+/// [`gate_extension_overrides`]) into the gate so Lab does not need the
+/// controller registry. Both the diff pathspec and the lint path are relative
+/// to the repository root.
 pub(super) fn changed_component_lint_gate(
     components: &[homeboy::core::component::Component],
     base: &str,
@@ -166,6 +168,7 @@ pub(super) fn changed_component_lint_gate(
         return Ok(component_lint_gate(
             &component.id,
             &component_gate_cwd(component)?,
+            &gate_extension_overrides(component),
             base,
         ));
     }
@@ -175,7 +178,12 @@ pub(super) fn changed_component_lint_gate(
         gates.push(changed_path_guarded_gate(
             base,
             &path,
-            &component_lint_gate(&component.id, &path, base),
+            &component_lint_gate(
+                &component.id,
+                &path,
+                &gate_extension_overrides(component),
+                base,
+            ),
         ));
     }
     Ok(format!("( {} )", gates.join("; ")))
@@ -425,14 +433,48 @@ fn component_declares_capability(
 /// recorded base SHA before execution. Cook already
 /// placed this workspace, so the gate runs there instead of re-entering
 /// resource-policy placement from its sanitized gate home (#16517).
-pub(super) fn component_lint_gate(component_id: &str, component_cwd: &str, base: &str) -> String {
+pub(super) fn component_lint_gate(
+    component_id: &str,
+    component_cwd: &str,
+    extensions: &[String],
+    base: &str,
+) -> String {
+    let extension_args: String = extensions
+        .iter()
+        .map(|id| format!(" --extension {}", quote_args(&[id.clone()])))
+        .collect();
     format!(
-        "HOMEBOY_LINT_BASE={} homeboy --placement local review lint {} --path {} --changed-since {}",
+        "HOMEBOY_LINT_BASE={} homeboy --placement local review lint {} --path {}{} --changed-since {}",
         quote_args(&[base.to_string()]),
         quote_args(&[component_id.to_string()]),
         quote_args(&[component_cwd.to_string()]),
+        extension_args,
         quote_args(&[base.to_string()])
     )
+}
+
+/// Extension ids an injected component gate must carry as `--extension`
+/// overrides (#20333). The gate may run in a fresh checkout on a Lab runner
+/// whose registry lacks the component, so it resolves extensions only from
+/// the committed `homeboy.json`. When that file does not declare every
+/// extension the controller resolved (controller-only registration, or a
+/// git-excluded portable config), the gate names them all, because an
+/// override replaces the extension list. Empty when the checkout suffices.
+pub(super) fn gate_extension_overrides(
+    component: &homeboy::core::component::Component,
+) -> Vec<String> {
+    let mut ids: Vec<String> = component
+        .extensions
+        .as_ref()
+        .map(|extensions| extensions.keys().cloned().collect())
+        .unwrap_or_default();
+    ids.sort();
+    let tracked =
+        homeboy::core::component::tracked_portable_extension_ids(Path::new(&component.local_path));
+    if ids.iter().all(|id| tracked.contains(id)) {
+        return Vec::new();
+    }
+    ids
 }
 
 /// Cook starts gates at the repository root. Component defaults explicitly
