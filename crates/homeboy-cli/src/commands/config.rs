@@ -354,7 +354,9 @@ fn set(pointer: &str, value_str: &str, string: bool) -> CmdResult<ConfigOutput> 
     let round_trip = serde_json::to_value(&config).map_err(|e| {
         homeboy::core::Error::internal_unexpected(format!("Failed to serialize config: {}", e))
     })?;
-    if homeboy::core::config::get_json_pointer(&round_trip, &pointer)? != Some(&value) {
+    let stored = homeboy::core::config::get_json_pointer(&round_trip, &pointer)?;
+    // Empty values (`null`, `{}`, `[]`) serialize as absent on skip-if-empty fields.
+    if stored != Some(&value) && !(stored.is_none() && is_empty_value(&value)) {
         return Err(unknown_key_error(&known_json, &pointer));
     }
 
@@ -490,6 +492,15 @@ fn remove(pointer: &str) -> CmdResult<ConfigOutput> {
         },
         0,
     ))
+}
+
+fn is_empty_value(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::Object(map) => map.is_empty(),
+        Value::Array(items) => items.is_empty(),
+        _ => false,
+    }
 }
 
 fn unknown_key_error(config: &Value, pointer: &str) -> homeboy::core::Error {
@@ -809,6 +820,13 @@ mod tests {
                     "/notifications/default_transport",
                     Some(serde_json::json!("other")),
                 )),
+            },
+            Case {
+                name: "empty value on a skip-if-empty field is accepted",
+                op: Op::Set("/github_hosts", "{}"),
+                ok: true,
+                retired: None,
+                disk: Some(("/github_hosts", None)),
             },
             Case {
                 name: "known remove still works",
