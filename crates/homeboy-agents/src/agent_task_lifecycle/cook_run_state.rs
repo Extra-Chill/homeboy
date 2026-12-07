@@ -720,15 +720,21 @@ impl CookRunState {
             && !record.owner_process_is_running())
         .then(|| unsettled_success(record))
         .flatten();
+        // Unclaimed continuation work keeps a succeeded execution recoverable
+        // only while its candidate is unpublished. A published candidate has
+        // nothing left to recover: a terminal Lab result enqueues that work
+        // while the driver is still re-verifying a moved target and
+        // publishing, and the driver's own terminal read must not report its
+        // published Cook as `candidate_recoverable` (#20363).
+        let unpublished_continuation = execution_phase == CookRunPhase::Succeeded
+            && record.cook_continuation_work().is_some_and(|work| {
+                matches!(work.stage, super::CookContinuationStage::Pending { .. })
+                    || work.claim_abandoned()
+            })
+            && !delivery_published(record);
         let phase = if terminal && live_continuation {
             CookRunPhase::Continuing
-        } else if unsettled_success.is_some()
-            || (execution_phase == CookRunPhase::Succeeded
-                && record.cook_continuation_work().is_some_and(|work| {
-                    matches!(work.stage, super::CookContinuationStage::Pending { .. })
-                        || work.claim_abandoned()
-                }))
-        {
+        } else if unsettled_success.is_some() || unpublished_continuation {
             CookRunPhase::CandidateRecoverable
         } else {
             execution_phase

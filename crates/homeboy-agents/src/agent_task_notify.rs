@@ -466,15 +466,40 @@ fn terminal_payload(
     component: Option<&str>,
     exit_code: i32,
 ) -> NotifyPayload {
-    let metadata = terminal_work::metadata(report, component);
+    terminal_payload_with(report, component, exit_code, None)
+}
+
+/// The terminal payload once the Cook's task is known to be resolved outside
+/// it (#20363). A merged pull request or completed tracker is the Cook's
+/// work landing, so it announces `Completed`; a pull request closed without
+/// merging still needs attention, and names that closure as the stop reason.
+fn terminal_payload_with(
+    report: &AgentTaskCookReport,
+    component: Option<&str>,
+    exit_code: i32,
+    external: Option<&tracker::TrackerResolution>,
+) -> NotifyPayload {
+    let mut metadata = terminal_work::metadata(report, component);
     let cancelled = metadata.cancelled;
+    let resolved_externally =
+        !cancelled && matches!(external, Some(tracker::TrackerResolution::Completed { .. }));
+    if let Some(resolution) = external.filter(|_| resolved_externally) {
+        let url = resolution.url();
+        let how = if tracker::github_issue_ref(url).is_some() {
+            "is closed as completed"
+        } else {
+            "is merged"
+        };
+        metadata.resolve_externally(format!("task resolved outside Homeboy: {url} {how}"));
+    }
     let kind = if cancelled {
         NotifyEventKind::Cancelled
-    } else if exit_code == 0
-        && metadata.state.as_ref().map_or_else(
-            || report.completed_successfully(),
-            |state| state.phase == crate::agent_task_lifecycle::CookRunPhase::Succeeded,
-        )
+    } else if resolved_externally
+        || exit_code == 0
+            && metadata.state.as_ref().map_or_else(
+                || report.completed_successfully(),
+                |state| state.phase == crate::agent_task_lifecycle::CookRunPhase::Succeeded,
+            )
     {
         NotifyEventKind::Completed
     } else {
@@ -502,12 +527,14 @@ fn terminal_payload(
             .state
             .as_ref()
             .map(|state| format!("Cook stopped at {}", state.phase.as_str()));
+        let closed =
+            external.map(|resolution| format!("{} was closed outside Homeboy", resolution.url()));
         payload = payload.with_fact(
             "Stop reason",
             terminal_work::stop_reason(
-                report
-                    .stop_reason
+                closed
                     .as_deref()
+                    .or(report.stop_reason.as_deref())
                     .or(observed.as_deref())
                     .unwrap_or("Cook stopped before completion"),
             ),
@@ -731,8 +758,12 @@ pub(crate) fn cook_terminal_in_store(
     component: Option<&str>,
     exit_code: i32,
 ) {
+    let published_pr = report.finalization.as_ref().and_then(|finalization| {
+        let receipt = crate::agent_task_service::publication_receipt(finalization);
+        receipt.published.then_some(receipt.pr_url).flatten()
+    });
     cook_terminal_in_store_with(store, report, component, exit_code, |cook_id| {
-        tracker::resolved_tracker(store, cook_id)
+        tracker::resolved_externally(store, cook_id, published_pr.as_deref())
     });
 }
 
@@ -741,7 +772,7 @@ fn cook_terminal_in_store_with(
     report: &AgentTaskCookReport,
     component: Option<&str>,
     exit_code: i32,
-    resolved_tracker: impl FnOnce(&str) -> Option<String>,
+    resolved_tracker: impl FnOnce(&str) -> Option<tracker::TrackerResolution>,
 ) {
     // A live continuation owner still carries the attempt (waiting on CI,
     // consuming feedback), so the Cook has not stopped. Defer to the owner,
@@ -786,15 +817,20 @@ fn cook_terminal_in_store_with(
             let parent = lifecycle_store.read_record(&report.cook_id).ok()?;
             NotificationRoute::from_metadata(&parent.metadata)
         });
-    let payload = terminal_payload(report, component, exit_code);
-    // Suppress ambient alerts for resolved work (#15984), but honor an
-    // explicit subscription to this Cook's outcome regardless of its tracker.
-    if payload.kind == NotifyEventKind::NeedsAttention && route.is_none() {
-        if let Some(tracker) = resolved_tracker(&report.cook_id) {
+    let mut payload = terminal_payload(report, component, exit_code);
+    let mut resolved_externally = false;
+    // Reconcile a task resolved outside the Cook before choosing the kind
+    // (#20363). Suppress ambient alerts for resolved work (#15984), but
+    // announce it to an explicit subscription to this Cook's outcome.
+    let resolution = (payload.kind == NotifyEventKind::NeedsAttention)
+        .then(|| resolved_tracker(&report.cook_id))
+        .flatten();
+    if let Some(resolution) = resolution {
+        if route.is_none() {
             let _ = crate::agent_task_lifecycle::record_cook_terminal_notification_outcome_in_store(
                 &lifecycle_store,
                 &report.cook_id,
-                suppressed_outcome(&report.cook_id, payload.kind, &tracker),
+                suppressed_outcome(&report.cook_id, payload.kind, resolution.url()),
             );
             let _ = crate::agent_task_lifecycle::confirm_cook_terminal_notification_in_store(
                 &lifecycle_store,
@@ -804,9 +840,13 @@ fn cook_terminal_in_store_with(
             );
             return;
         }
+        payload = terminal_payload_with(report, component, exit_code, Some(&resolution));
+        resolved_externally = payload.kind == NotifyEventKind::Completed;
     }
     let status = if payload.kind == NotifyEventKind::Cancelled {
         "cancelled"
+    } else if resolved_externally {
+        homeboy_core::cook_status::CookStatus::Superseded.as_str()
     } else {
         report.status.as_str()
     };
@@ -926,7 +966,7 @@ fn cook_continuation_failed_with(
     cook_id: &str,
     run_id: &str,
     diagnostic: &str,
-    resolved_tracker: impl FnOnce(&str) -> Option<String>,
+    resolved_tracker: impl FnOnce(&str) -> Option<tracker::TrackerResolution>,
 ) {
     let Ok(lifecycle_store) =
         crate::agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()
