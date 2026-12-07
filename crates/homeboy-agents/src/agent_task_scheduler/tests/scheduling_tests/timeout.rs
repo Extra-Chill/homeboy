@@ -233,6 +233,43 @@ mod timeout_tests {
         });
     }
 
+    struct SlowFirstTaskExecutor;
+
+    impl AgentTaskExecutorAdapter for SlowFirstTaskExecutor {
+        fn execute(
+            &self,
+            request: AgentTaskRequest,
+            _context: AgentTaskExecutionContext,
+        ) -> AgentTaskOutcome {
+            if request.task_id == "task-1" {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            outcome(request.task_id, AgentTaskOutcomeStatus::Succeeded)
+        }
+    }
+
+    /// #19213: a task held in the scheduler queue for capacity past its
+    /// execution deadline has not executed, so it has not timed out. Its
+    /// deadline starts at spawn, not at enqueue.
+    #[test]
+    fn task_queued_for_capacity_past_its_deadline_has_not_timed_out() {
+        let scheduler = AgentTaskScheduler::new(Arc::new(SlowFirstTaskExecutor));
+        let mut plan = plan_with_tasks(2);
+        plan.options.max_concurrency = 1;
+        plan.tasks[1].limits.execution_deadline_unix_ms =
+            Some(crate::agent_task_timeout::now_unix_ms() + 100);
+
+        let aggregate = scheduler.run(plan);
+
+        let task_2 = aggregate
+            .outcomes
+            .iter()
+            .find(|outcome| outcome.task_id == "task-2")
+            .expect("task-2 outcome");
+        assert_eq!(task_2.status, AgentTaskOutcomeStatus::Succeeded);
+        assert_eq!(aggregate.status(), RunExecutionState::Succeeded);
+    }
+
     #[test]
     fn expired_execution_deadline_skips_materialization_and_provider_dispatch() {
         let executor = RecordingExecutor::new(HashMap::new(), Duration::ZERO);
@@ -280,9 +317,13 @@ mod timeout_tests {
             );
             let observed = observed.lock().expect("observed request");
             let limits = &observed[0].limits;
-            assert_eq!(
-                limits.execution_deadline_unix_ms,
-                Some(now.saturating_add(expected_budget))
+            // The deadline starts at spawn: it carries the budget forward by
+            // the (here negligible) time the task spent queued.
+            let deadline = limits.execution_deadline_unix_ms.expect("deadline");
+            assert!(
+                (now.saturating_add(expected_budget)..now.saturating_add(expected_budget + 1_000))
+                    .contains(&deadline),
+                "task budget {task_budget:?}: deadline {deadline}"
             );
             let timeout_ms = limits.timeout_ms.expect("resolved timeout");
             assert!(

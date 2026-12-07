@@ -101,7 +101,7 @@ pub(super) fn resolve_before_provisioning(
     receipt.error_code = Some(error.code.as_str().to_string());
     let record = lifecycle.read_record(run_id)?;
     if !matches!(decision.requested, Placement::Auto | Placement::LabOrLocal)
-        || homeboy_core::substrate_wait::capacity_refusal(&error.details)
+        || homeboy_core::admission_verdict::AdmissionVerdict::for_refusal(&error.details).is_wait()
         || !decision.permits_local_fallback()
         || runner.source != RunnerSelectionSource::Policy
         || !dispatcher.allows_preacceptance_fallback()
@@ -191,7 +191,8 @@ pub(super) fn prepare_through_admission(
     match result {
         Ok(()) => Ok(ControlFlow::Continue(())),
         Err(error)
-            if homeboy_core::substrate_wait::capacity_refusal(&error.details)
+            if homeboy_core::admission_verdict::AdmissionVerdict::for_refusal(&error.details)
+                .is_wait()
                 && !super::cook_spine::provider_lookup_cancelled(lifecycle, cook_id, run_id)
                 && agent_task_lifecycle::defer_cook_runtime_admission_in_store(
                     lifecycle, run_id, None,

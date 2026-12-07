@@ -701,9 +701,10 @@ impl LabGateAdmission {
         !self.accepts_jobs
             && !self.reasons.is_empty()
             && !matches!(self.freshness, LabGateFreshness::Refused(_))
-            && homeboy_core::substrate_wait::reasons_are_transient(
+            && homeboy_core::admission_verdict::AdmissionVerdict::for_reasons(
                 self.reasons.iter().map(String::as_str),
             )
+            .is_wait()
     }
 
     /// The typed admission refusal, naming the reasons and freshness state.

@@ -541,10 +541,15 @@ fn lab_gate_exec_options(
 /// written once, when the daemon first reports the job out of its queue,
 /// rather than at submission, so a client that never got capacity leaves no
 /// fence behind (#18042, the Lab half of #16283).
+///
+/// Gate elapsed time runs on the same boundary: it starts when the daemon
+/// spawns the job, never at submission, so a capacity or pressure wait in
+/// the runner queue is not gate time (#20227).
 struct GateJobStart<'a> {
     runner_id: &'a str,
     job_id: &'a str,
     admitted: std::cell::Cell<bool>,
+    clock: std::cell::RefCell<homeboy_core::execution_clock::ExecutionClock>,
 }
 
 impl<'a> GateJobStart<'a> {
@@ -553,7 +558,16 @@ impl<'a> GateJobStart<'a> {
             runner_id,
             job_id,
             admitted: std::cell::Cell::new(false),
+            clock: std::cell::RefCell::new(homeboy_core::execution_clock::ExecutionClock::queued()),
         }
+    }
+
+    /// Gate execution time through this observation, excluding every
+    /// interval the job spent queued for runner admission.
+    fn elapsed_through(&self, status: homeboy_core::api_jobs::JobStatus) -> std::time::Duration {
+        let mut clock = self.clock.borrow_mut();
+        clock.observe(status == homeboy_core::api_jobs::JobStatus::Queued);
+        clock.elapsed()
     }
 
     fn observe(
@@ -1173,7 +1187,6 @@ fn execute_owned(
             return Err(error);
         }
     }
-    let started = std::time::Instant::now();
     let last_heartbeat = std::cell::Cell::new(None::<std::time::Instant>);
     let heartbeat_error = std::cell::RefCell::new(None);
     let stop_requested = std::cell::Cell::new(false);
@@ -1181,6 +1194,7 @@ fn execute_owned(
     let previous_wait = std::cell::RefCell::new(None::<String>);
     let capacity_wait = std::cell::RefCell::new(None);
     let on_status = |job: &homeboy_core::api_jobs::Job, waiting_for: Option<&str>| -> Result<()> {
+        let elapsed = job_start.elapsed_through(job.status);
         if job.status == homeboy_core::api_jobs::JobStatus::Queued {
             capacity_wait.borrow_mut().get_or_insert_with(|| {
                 let phase = if request.preflight_only {
@@ -1206,7 +1220,7 @@ fn execute_owned(
                 let status = homeboy_agents::agent_task_gate::AgentTaskGateLiveStatus {
                     visibility: request.visibility,
                     reveal_policy: request.reveal_policy,
-                    elapsed_ms: started.elapsed().as_millis(),
+                    elapsed_ms: elapsed.as_millis(),
                     runner_job_id: Some(job_id.to_string()),
                     lab_run_id: Some(run_id.to_string()),
                     last_progress_ms_ago: None,
@@ -2011,6 +2025,31 @@ mod gate_job_start_tests {
     use homeboy_core::api_jobs::JobStatus;
     use homeboy_core::foreground_wait::{self, ForegroundWaitPolicy, WaitStop};
     use std::sync::{Arc, Mutex};
+
+    /// #20227: gate elapsed starts when the daemon spawns the job; the
+    /// capacity wait in the runner queue before it is not gate time.
+    #[test]
+    fn gate_elapsed_excludes_the_capacity_admission_wait() {
+        let start = GateJobStart::new("lab-a", "job-1");
+        assert_eq!(
+            start.elapsed_through(JobStatus::Queued),
+            std::time::Duration::ZERO
+        );
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        assert_eq!(
+            start.elapsed_through(JobStatus::Queued),
+            std::time::Duration::ZERO,
+            "a queued job has run for no time"
+        );
+        start.elapsed_through(JobStatus::Running);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let ran = start.elapsed_through(JobStatus::Running);
+        assert!(
+            ran >= std::time::Duration::from_millis(5)
+                && ran < std::time::Duration::from_millis(60),
+            "gate elapsed {ran:?} must exclude the 60ms admission wait"
+        );
+    }
 
     /// A job still queued for runner capacity reports what the client
     /// waits for and writes no start fence; the fence is written once, when

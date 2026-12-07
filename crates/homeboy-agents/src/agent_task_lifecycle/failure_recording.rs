@@ -1004,7 +1004,7 @@ pub(super) fn pre_execution_failure_classification(
         return AgentTaskFailureClassification::ExecutionFailed;
     }
     if error.retryable == Some(true)
-        || homeboy_core::substrate_wait::capacity_refusal(&error.details)
+        || homeboy_core::admission_verdict::AdmissionVerdict::for_refusal(&error.details).is_wait()
     {
         AgentTaskFailureClassification::Transient
     } else {
@@ -1018,7 +1018,7 @@ pub(super) fn pre_execution_failure_classification(
 /// prevents duplicate active attempts.
 pub(super) fn pre_execution_failure_is_retryable(error: &Error) -> bool {
     error.retryable == Some(true)
-        || homeboy_core::substrate_wait::capacity_refusal(&error.details)
+        || homeboy_core::admission_verdict::AdmissionVerdict::for_refusal(&error.details).is_wait()
         || is_controller_infrastructure_failure(error)
         || crate::agent_task_service::is_store_contention(error)
         || is_control_plane_event_collision(error)

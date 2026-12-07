@@ -9459,6 +9459,66 @@ fn pre_provider_retry_replaces_only_runner_side_losses() {
     }
 }
 
+/// #19858: a Lab runner still at capacity when Cook dispatch reaches it is a
+/// wait, not `invalid_input`. Even after the handoff spent its admission wait,
+/// the zero-execution attempt returns to resource admission instead of
+/// terminalizing, and spends no provider or recovery budget.
+#[test]
+fn dispatch_capacity_reached_returns_the_cook_to_resource_admission() {
+    for (name, reasons) in [
+        ("capacity", serde_json::json!(["capacity_reached"])),
+        (
+            "pressure",
+            serde_json::json!(["capacity_reached", "pressure"]),
+        ),
+    ] {
+        homeboy_core::test_support::with_isolated_home(|_| {
+            // The shape `lab_runner_availability_error` produced in
+            // `transport_dispatcher_prepare` after an admission wait.
+            let refusal = Error::new(
+                homeboy_core::ErrorCode::ValidationInvalidArgument,
+                "Invalid argument 'runner': Lab offload selected runner `fixture-lab` for `agent-task cook`, but that runner cannot accept jobs",
+                serde_json::json!({
+                    "field": "runner",
+                    "runner_availability": { "reasons": reasons },
+                    "substrate_waited_seconds": 1800,
+                }),
+            );
+            let cook_id = format!("cook-dispatch-capacity-{name}");
+            let dispatcher = Arc::new(TransientThenAcceptedDispatcher {
+                failures: Mutex::new(vec![refusal]),
+                dispatched_run_ids: Mutex::default(),
+            });
+            let mut options = batch_cook_options(&cook_id, dispatcher.clone());
+            options.provider_transport.provider_invocation =
+                Some(homeboy_core::command_invocation::CommandInvocation {
+                    argv: vec!["fixture-provider".to_string()],
+                    ..Default::default()
+                });
+            options.identity.initial_run_id = format!("{cook_id}-attempt-1");
+            options.retry_policy.max_attempts = 1;
+
+            let report = run_cook(CookContext::new(options, Arc::new(UnusedExecutor)))
+                .expect("cook reports");
+
+            assert_eq!(report.value.status.as_str(), "queued", "{name}");
+            assert_ne!(
+                report.value.terminal_failure_classification.as_deref(),
+                Some("invalid_input"),
+                "{name}"
+            );
+            let record = agent_task_lifecycle::exact_record(&format!("{cook_id}-attempt-1"))
+                .expect("durable attempt");
+            assert_eq!(record.state(), RunExecutionState::Queued, "{name}");
+            assert!(record.metadata["pre_execution_failure"].is_null(), "{name}");
+            assert_eq!(record.provider_executions_consumed(), 0, "{name}");
+            let scheduling = &record.metadata["execution_scheduling"];
+            assert_eq!(scheduling["recovery_failures"], 0, "{name}");
+            assert!(scheduling["current_intent_id"].is_string(), "{name}");
+        });
+    }
+}
+
 /// Regression for #15815: a first-attempt Cook with a dirty candidate gets a
 /// controller-owned baseline worktree that is handed to a detached dispatcher.
 /// Lab staging reads it after `dispatch_attempt` returns, so the baseline must
