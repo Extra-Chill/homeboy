@@ -415,7 +415,7 @@ fn status_without_ci(args: StatusArgs) -> CmdResult<Value> {
         }
         attach_lab_snapshot_failure_projection(&mut value, &record);
         let admission = agent_task_service::queued_admission(&record);
-        attach_lab_admission_wait(&mut value, admission.as_ref());
+        attach_lab_admission_wait(&mut value, &record, admission.as_ref());
         if let Some(wait) = admission
             .as_ref()
             .filter(|wait| !wait.live_driver && wait.liveness.is_reconcilable())

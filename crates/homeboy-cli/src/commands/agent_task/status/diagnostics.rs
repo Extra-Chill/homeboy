@@ -841,12 +841,20 @@ pub(super) fn attach_local_dispatch_wait(value: &mut Value, record: &AgentTaskRu
     }
 }
 
+/// The current execution step's runner wait is shown whatever the lifecycle
+/// state: a detached Cook is `running` while its step waits for runner
+/// eligibility (#20296). Driver ownership stays a queued-only observation.
 pub(super) fn attach_lab_admission_wait(
     value: &mut Value,
+    record: &AgentTaskRunRecord,
     admission: Option<&agent_task_service::QueuedAdmission>,
 ) {
-    if let Some(wait) = admission
-        .and_then(|admission| admission.wait.as_ref())
+    let step_wait = match admission {
+        Some(admission) => admission.wait.clone(),
+        None => agent_task_service::execution_step_wait(record),
+    };
+    if let Some(wait) = step_wait
+        .as_ref()
         .filter(|wait| wait["runner_eligible"].is_string())
     {
         value["execution_step_wait"] = wait.clone();

@@ -5131,6 +5131,82 @@ fn queued_diagnosis_and_recovery_agree_on_driver_ownership() {
     });
 }
 
+/// #20296: a detached Cook is `running` while its execution step waits for
+/// runner eligibility; status and diagnose still name that wait.
+#[test]
+fn running_cook_status_shows_execution_step_runner_wait() {
+    use homeboy::core::daemon::step_job::{StepJobDriver, StepJobRequest};
+    use homeboy::core::test_support::ControllerJobHarness;
+    with_temp_home(|| {
+        let cook_id = "cook-running-runner-wait";
+        let run_id = "cook-running-runner-wait-attempt-1";
+        let intent_id = format!("agent-task-exec:{run_id}:1:0");
+        persist_recipe_only_cook(cook_id, run_id);
+        agent_task_lifecycle::submit_plan(&test_plan(), Some(run_id)).unwrap();
+        agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
+            record.set_state_for_test(RunExecutionState::Running);
+            record.metadata["cook_id"] = json!(cook_id);
+            record.metadata["runner_id"] = json!("homeboy-lab");
+            record.metadata["execution_scheduling"] = json!({"current_intent_id": intent_id});
+        })
+        .unwrap();
+        let mut request = StepJobRequest::new(
+            intent_id.clone(),
+            "/bin/true",
+            Vec::new(),
+            "/",
+            Default::default(),
+            "agent-task",
+        );
+        request.wait.runner_eligible = Some("homeboy-lab".into());
+        let harness = ControllerJobHarness::durable(
+            Arc::new(StepJobDriver),
+            serde_json::to_value(&request).unwrap(),
+            &homeboy::core::paths::observation_db().unwrap(),
+            "running-runner-wait",
+        )
+        .unwrap();
+        harness
+            .handle()
+            .progress(json!({
+                "phase": "waiting", "runner_eligible": "homeboy-lab", "reason": "pressure",
+                "waiting_since": (chrono::Utc::now() - chrono::Duration::minutes(9)).to_rfc3339(),
+                "builds": {
+                    "pressure": {"io": 2400, "cpu": 100, "observed_load_per_cpu": 7300},
+                    "pressure_thresholds": {"io": 2000},
+                },
+            }))
+            .unwrap();
+        assert_eq!(
+            test_lifecycle_store().read_record(run_id).unwrap().state(),
+            RunExecutionState::Running
+        );
+
+        let (report, _) = status(StatusArgs {
+            run_id: run_id.into(),
+            exact: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let (diagnosis, _) = diagnose(DiagnoseArgs {
+            run_id: run_id.into(),
+            full: false,
+        })
+        .unwrap();
+        for (command, value) in [("status", &report), ("diagnose", &diagnosis)] {
+            assert_eq!(
+                value["waiting_for"], "runner_eligible",
+                "{command}: {value:#}"
+            );
+            let reason = value["reason"].as_str().unwrap_or_default();
+            assert!(
+                reason.starts_with("waiting for homeboy-lab: ") && reason.contains("pressure"),
+                "{command}: {value:#}"
+            );
+        }
+    });
+}
+
 #[test]
 fn diagnose_keeps_running_runner_ownership_as_observation_not_root_cause() {
     with_temp_home(|| {
