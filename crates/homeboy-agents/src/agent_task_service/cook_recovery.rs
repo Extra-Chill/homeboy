@@ -3371,6 +3371,7 @@ fn validate_step_inputs<'a>(
             plan.step = selected;
             Ok(None)
         }
+        CookRecoveryStep::Repair => Err(gate_failed_publication_refusal(&plan.run_id)),
         other => refuse(
             field,
             format!(
@@ -3380,6 +3381,30 @@ fn validate_step_inputs<'a>(
             ),
         ),
     }
+}
+
+/// A `gate_failed` candidate is judged by its deterministic gates, so free-text
+/// evidence cannot publish it. Name the candidate-bound paths that judge it
+/// without another provider attempt (#20366).
+fn gate_failed_publication_refusal(run_id: &str) -> Error {
+    let id = homeboy_core::error::posix_quote_arg(run_id);
+    let local = format!("homeboy agent-task recover {id} --regate --placement local");
+    let promotion =
+        format!("homeboy agent-task recover {id} --regate --promotion @FILE --reason '<TEXT>'");
+    let mut error = Error::validation_invalid_argument(
+        "publish",
+        format!(
+            "the Cook's candidate failed its deterministic gates (recovery step `repair`); \
+             `--evidence` and `--publish-partial` do not override failed gates. To judge this \
+             candidate without a provider attempt, re-run its recorded gates with `{local}` \
+             (or `--placement lab` when a different Lab runner is ready), or record \
+             candidate-bound proof with `{promotion}`"
+        ),
+        Some(run_id.to_string()),
+        Some(vec![local.clone(), promotion]),
+    );
+    error.details["next_command"] = serde_json::json!(local);
+    error
 }
 
 /// Overrides reserve a fresh provider attempt. They never combine with a
@@ -3929,6 +3954,39 @@ mod tests {
             failure["details"]["next_command"],
             "homeboy agent-task recover run-1"
         );
+    }
+
+    /// #20366: `--evidence` on a `gate_failed` Cook names the candidate-bound
+    /// regate paths instead of pointing back at plain `recover`.
+    #[test]
+    fn gate_failed_evidence_refusal_names_candidate_bound_regate_paths() {
+        let mut plan = CookRecoveryPlan {
+            cook_id: "cook-20366".to_string(),
+            run_id: "run-20366".to_string(),
+            status: "gate_failed".to_string(),
+            step: CookRecoveryStep::Repair,
+        };
+        let publish = CookPublishRequest {
+            evidence: Some("proof".to_string()),
+            ..CookPublishRequest::default()
+        };
+        let error = validate_step_inputs(&mut plan, &CookRecoveryOverrides::default(), &publish)
+            .expect_err("evidence cannot override failed gates");
+        assert_eq!(
+            error.details["next_command"],
+            "homeboy agent-task recover run-20366 --regate --placement local"
+        );
+        assert!(
+            error.message.contains("--regate --promotion @FILE"),
+            "{}",
+            error.message
+        );
+        assert!(
+            !error.message.contains("without these inputs first"),
+            "{}",
+            error.message
+        );
+        assert_eq!(plan.step, CookRecoveryStep::Repair);
     }
 
     /// #20304: publishing a gate-green candidate re-verifies it on a moved
