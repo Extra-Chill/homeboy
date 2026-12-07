@@ -1927,14 +1927,3 @@ homeboy agent-task finalize-pr ... \
   --external-usage-limitations 'No consumers outside indexed repositories were inspected.' \
   --external-usage-url 'https://github.com/Extra-Chill/homeboy/issues/9750'
 ```
-
-### Tracker notes
-
-A Cook that settles without publishing a pull request comments its final review
-form on the GitHub issue its `--task-url` names: summary, what changed, why it
-stopped (the form's `incomplete_reason`, else the delivery blocker), and the last
-gate's verdict, with an AI-assistance line naming the provider and model. The
-comment is keyed by cook id, so a later attempt of the same Cook rewrites it in
-place, and the next Cook on that task reads it as issue context. A published
-attempt posts nothing: its pull request is the record. `--no-tracker-note`
-opts out.

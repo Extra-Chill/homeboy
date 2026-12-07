@@ -1372,7 +1372,6 @@ mod tests {
             retry_policy: CookRetryPolicy { max_attempts: 1 },
             finalization: CookFinalization {
                 publish_incomplete_draft: false,
-                tracker_note: true,
                 no_finalize: true,
                 draft_pr: false,
                 base: "main".to_string(),

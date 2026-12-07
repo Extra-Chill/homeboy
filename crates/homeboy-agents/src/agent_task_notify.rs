@@ -731,7 +731,6 @@ pub(crate) fn cook_terminal_in_store(
     component: Option<&str>,
     exit_code: i32,
 ) {
-    tracker_note::post(store, &report.cook_id);
     cook_terminal_in_store_with(store, report, component, exit_code, |cook_id| {
         tracker::resolved_tracker(store, cook_id)
     });
@@ -1096,8 +1095,6 @@ mod terminal_work;
 
 #[path = "agent_task_notify_tracker.rs"]
 pub(crate) mod tracker;
-#[path = "agent_task_notify_tracker_note.rs"]
-mod tracker_note;
 
 #[cfg(test)]
 #[path = "agent_task_notify_tests.rs"]

@@ -74,7 +74,6 @@ fn promotion_recipe_reference_keeps_private_gates_out_of_review_commands() {
             retry_policy: homeboy::agents::agent_task_service::CookRetryPolicy { max_attempts: 1 },
             finalization: homeboy::agents::agent_task_service::CookFinalization {
                 publish_incomplete_draft: false,
-                tracker_note: true,
                 no_finalize: true,
                 draft_pr: false,
                 base: "main".to_string(),
