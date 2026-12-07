@@ -45,7 +45,7 @@ pub(crate) fn adopted_commit(
             options.dry_run,
         )?;
         if !recovered {
-            ensure_clean_source(worktree_path)?;
+            ensure_clean_source(worktree_path, &candidate)?;
         }
     }
     if options.candidate_ref.is_some() {
@@ -388,18 +388,41 @@ pub(crate) fn recover_candidate_destination(
     Ok(true)
 }
 
-fn ensure_clean_source(cwd: &Path) -> Result<()> {
-    let status =
-        homeboy_core::git::run_git(cwd, &["status", "--porcelain"], "inspect candidate commits")?;
-    if status.trim().is_empty() {
+/// A dirty source that recovery could not adopt is refused with the paths
+/// whose bytes differ from the candidate tree, so the operator sees exactly
+/// what stands between the checkout and the candidate. When the bytes already
+/// match, the refusal names the dirty paths instead.
+fn ensure_clean_source(cwd: &Path, candidate: &str) -> Result<()> {
+    let status = git_lines(cwd, &["status", "--porcelain", "--untracked-files=all"])?;
+    if status.is_empty() {
         return Ok(());
     }
-    Err(Error::validation_invalid_argument(
+    let observed = crate::agent_task_candidate_tree::workspace_tree(cwd)?;
+    let differing = git_lines(
+        cwd,
+        &[
+            "diff",
+            "--name-only",
+            &format!("{candidate}^{{tree}}"),
+            &observed,
+        ],
+    )?;
+    let (description, paths) = if differing.is_empty() {
+        ("dirty paths", status)
+    } else {
+        ("paths that differ from the candidate tree", differing)
+    };
+    let mut error = Error::validation_invalid_argument(
         "source_worktree",
-        "candidate source worktree is dirty; refusing to derive an ambiguous commit candidate",
+        format!(
+            "candidate source worktree is dirty; refusing to derive an ambiguous commit candidate; {description}: {}",
+            paths.join(", ")
+        ),
         Some(cwd.display().to_string()),
         None,
-    ))
+    );
+    error.details["paths"] = json!(paths);
+    Err(error)
 }
 
 pub(crate) fn resolve_candidate_revision(cwd: &Path, requested: &str) -> Result<String> {

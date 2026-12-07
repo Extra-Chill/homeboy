@@ -1552,6 +1552,13 @@ review <run-id>`, then run the emitted `agent-task recover <cook-id>
 commit through the recorded gates and finalization policy; it does not create or
 apply provider patch content.
 
+A promotion leaves the destination at the candidate commit (HEAD = candidate,
+clean index) once its gates have run, whatever their verdict. A destination
+that holds the exact candidate tree uncommitted on its recorded base is adopted
+by `--candidate-ref` with a mixed reset onto the candidate. Any other dirty
+source is refused, and the refusal lists the paths that differ from the
+candidate tree.
+
 ### Publication recovery
 
 When recovery selects `publish`, `recover`

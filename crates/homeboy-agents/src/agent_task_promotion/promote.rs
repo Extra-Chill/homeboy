@@ -1032,32 +1032,33 @@ fn promote_candidate(
     };
     let verified_base = if let Some(worktree_path) = applied_worktree_path.as_deref() {
         let verified_base = pre_apply_verified_base;
-        (
-            run_promotion_gates(
-                &options,
-                worktree_path,
-                post_apply
-                    .as_ref()
-                    .and_then(|report| report.provenance.get("candidate"))
-                    .filter(|candidate| !candidate.is_null())
-                    .cloned()
-                    .map(serde_json::from_value)
-                    .transpose()
-                    .map_err(|_| {
-                        Error::validation_invalid_argument(
-                            "promotion.provenance.candidate",
-                            "post-apply promotion candidate fingerprint is invalid",
-                            None,
-                            None,
-                        )
-                    })?
-                    .as_ref(),
-                outcome.candidate.as_ref(),
-                verified_base.as_ref().map(|base| base.sha.as_str()),
-                observation_store,
-            )?,
-            verified_base,
-        )
+        let gates = run_promotion_gates(
+            options,
+            worktree_path,
+            post_apply
+                .as_ref()
+                .and_then(|report| report.provenance.get("candidate"))
+                .filter(|candidate| !candidate.is_null())
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|_| {
+                    Error::validation_invalid_argument(
+                        "promotion.provenance.candidate",
+                        "post-apply promotion candidate fingerprint is invalid",
+                        None,
+                        None,
+                    )
+                })?
+                .as_ref(),
+            outcome.candidate.as_ref(),
+            verified_base.as_ref().map(|base| base.sha.as_str()),
+            observation_store,
+        )?;
+        // Every verdict leaves the candidate committed on the destination
+        // rather than staged on its base.
+        super::candidate_bundle::settle_candidate_destination(worktree_path, commit)?;
+        (gates, verified_base)
     } else {
         (PromotionGateRun::without_gates(options.dry_run), None)
     };

@@ -82,3 +82,43 @@ fn recovery_preserves_unrelated_dirty_bytes_and_dry_runs() {
     );
     drop(temp);
 }
+
+/// #20368: the candidate tree left uncommitted on its base is adopted by
+/// `--candidate-ref`; unrelated bytes make the refusal name what is in the way.
+#[test]
+fn adoption_of_an_uncommitted_candidate_names_the_paths_that_block_it() {
+    let _home = gate_home();
+    let (temp, repo, base, candidate) = adopted_commit_repo();
+    git(&repo, &["reset", "--mixed", &base]);
+    std::fs::write(repo.join("extra.txt"), "unrelated\n").unwrap();
+    let options = || {
+        adopted_commit_options(
+            &temp,
+            &repo,
+            base.clone(),
+            candidate.clone(),
+            VerifyGateOptions {
+                verify: vec!["true".into()],
+                ..Default::default()
+            },
+        )
+    };
+    let mut provider = FakePromotionWorkspaceProvider {
+        workspace_path: Some(repo.clone()),
+        ..Default::default()
+    };
+    let error = promote_with_provider(options(), &mut provider).unwrap_err();
+    assert!(error.message.contains("extra.txt"), "{error}");
+    assert!(!error.message.contains("lib.rs"), "{error}");
+    assert_eq!(error.details["paths"], serde_json::json!(["extra.txt"]));
+    assert_eq!(git_head(&repo, "HEAD"), base);
+    assert_eq!(
+        std::fs::read_to_string(repo.join("extra.txt")).unwrap(),
+        "unrelated\n"
+    );
+
+    std::fs::remove_file(repo.join("extra.txt")).unwrap();
+    let report = promote_with_provider(options(), &mut provider).unwrap();
+    assert_eq!(report.status, AgentTaskPromotionStatus::Applied);
+    assert_eq!(git_head(&repo, "HEAD"), candidate);
+}

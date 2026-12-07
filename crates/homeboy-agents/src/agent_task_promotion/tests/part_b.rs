@@ -445,8 +445,9 @@ fn promote_no_op_outcome_uses_audited_committed_candidate() {
     assert!(report.candidate.is_some());
     assert_eq!(report.provenance["candidate_commit"]["base_sha"], base);
     assert_eq!(report.provenance["candidate"]["kind"], "git");
+    assert_eq!(report.provenance["candidate"]["fingerprint"]["head"], base);
     assert_eq!(
-        report.provenance["candidate"]["fingerprint"]["head"],
+        report.provenance["candidate_commit"]["candidate_sha"],
         git_head(&repo, "HEAD")
     );
     assert_eq!(report.deterministic_gates.len(), 1);
@@ -1618,7 +1619,11 @@ fn promotion_runs_gates_in_the_destination_workspace() {
     assert!(homeboy_test_support::git::GitFixture::new(&workspace)
         .execute(&["status", "--porcelain"])
         .stdout
-        .starts_with(b"M  src/lib.rs"));
+        .is_empty());
+    assert_eq!(
+        report.provenance["candidate_commit"]["candidate_sha"],
+        git_head(&workspace, "HEAD")
+    );
     let checkout = report.deterministic_gates[0]
         .candidate_checkout
         .as_ref()

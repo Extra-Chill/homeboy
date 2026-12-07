@@ -191,7 +191,6 @@ fn fresh_candidate_without_patch_promotes_provider_commits_and_dirty_state_as_on
             workspace_path: Some(repo.into()),
             ..Default::default()
         };
-        let branch = git_head(repo, "HEAD");
         let mut checkpoint = None;
         let report = promote_with_provider_and_checkpoint_in_observation_store(
             request(repo, Some(candidate.clone())),
@@ -229,8 +228,7 @@ fn fresh_candidate_without_patch_promotes_provider_commits_and_dirty_state_as_on
             report.changed_files.join("\n"),
             String::from_utf8(diff.stdout).unwrap().trim()
         );
-        assert_eq!(git_head(repo, "HEAD"), branch);
-        assert_eq!(git_head(repo, "HEAD"), candidate.base_sha);
+        assert_eq!(git_head(repo, "HEAD"), candidate.candidate_sha);
         let branch = homeboy_test_support::git::GitFixture::new(repo).execute(&[
             "symbolic-ref",
             "--short",
@@ -242,7 +240,7 @@ fn fresh_candidate_without_patch_promotes_provider_commits_and_dirty_state_as_on
         );
         assert_eq!(
             report.provenance["safety_baseline"]["tree"],
-            git_head(repo, "HEAD^{tree}")
+            git_head(repo, &format!("{}^{{tree}}", candidate.base_sha))
         );
         assert_eq!(
             std::fs::read_to_string(repo.join("dirty")).unwrap(),
@@ -320,7 +318,7 @@ fn ignored_local_pr_head_is_preserved_and_aligned_but_unrelated_movement_is_refu
             super::super::AgentTaskPromotionStatus::Applied
         );
         assert_eq!(report.provenance["destination_head_alignment"], expected);
-        assert_eq!(git_head(repo, "HEAD"), remote);
+        assert_eq!(git_head(repo, "HEAD"), candidate.candidate_sha);
         assert_eq!(
             git_head(repo, "refs/homeboy/superseded/pr-head-test"),
             local
@@ -391,7 +389,7 @@ fn a_destination_ref_the_candidate_advanced_is_rewound_and_promoted() {
             report.provenance["destination_head_alignment"],
             json!({"from": provider_commit, "to": candidate.base_sha, "ref": "refs/homeboy/superseded/shared-ref"})
         );
-        assert_eq!(git_head(repo, "HEAD"), candidate.base_sha);
+        assert_eq!(git_head(repo, "HEAD"), candidate.candidate_sha);
         assert_eq!(write_tree(repo), candidate.tree_sha);
     });
 }
@@ -694,10 +692,11 @@ fn gate_feedback_applies_after_a_failed_gate_restores_its_workspace() {
                 store,
             );
             if preexisting_user_file {
-                assert!(result
-                    .unwrap_err()
-                    .to_string()
-                    .contains("candidate worktree differs"));
+                let error = result.unwrap_err().to_string();
+                assert!(
+                    error.contains("candidate destination must be clean"),
+                    "{error}"
+                );
                 assert_eq!(
                     std::fs::read_to_string(repo.join("user-file")).unwrap(),
                     "user bytes\n"
@@ -846,7 +845,7 @@ fn a_superseded_attempts_staged_candidate_is_snapshotted_and_released() {
             repo,
             &["update-ref", "refs/homeboy/candidates/attempt-1", &earlier],
         );
-        // The shape a promotion leaves: HEAD on the base, candidate staged.
+        // The shape an interrupted promotion leaves: HEAD on the base, candidate staged.
         git(repo, &["reset", "--soft", &candidate.base_sha]);
         assert_eq!(write_tree(repo), earlier_tree);
         let mut options = request(repo, Some(candidate.clone()));
@@ -876,7 +875,7 @@ fn a_superseded_attempts_staged_candidate_is_snapshotted_and_released() {
             git_head(repo, &format!("{reference}^{{tree}}")),
             earlier_tree
         );
-        assert_eq!(git_head(repo, "HEAD"), candidate.base_sha);
+        assert_eq!(git_head(repo, "HEAD"), candidate.candidate_sha);
         assert_eq!(write_tree(repo), candidate.tree_sha);
         assert!(!repo.join("earlier").exists());
         assert_eq!(
@@ -919,5 +918,41 @@ fn unattributed_destination_edits_refuse_promotion_and_name_the_snapshot() {
         assert_eq!(shown.stdout, b"keep me\n");
         assert_eq!(git_head(repo, "HEAD"), candidate.base_sha);
         assert!(!repo.join("dirty").exists());
+    });
+}
+
+/// #20368: a Lab-style candidate (present only as its pinned ref) whose gate
+/// fails still leaves the destination at the candidate commit, clean, so the
+/// operator never meets the candidate as uncommitted bytes on the base.
+#[test]
+fn failed_gates_leave_the_destination_committed_at_the_candidate() {
+    fixture(|repo, candidate, store| {
+        let mut provider = FakePromotionWorkspaceProvider {
+            run_verify_command: true,
+            workspace_path: Some(repo.into()),
+            ..Default::default()
+        };
+        let mut options = request(repo, Some(candidate.clone()));
+        options.gates.verify = vec!["test ! -f dirty".into()];
+        let report = promote_with_provider_and_checkpoint_in_observation_store(
+            options,
+            &mut provider,
+            &mut |_| Ok(()),
+            store,
+        )
+        .unwrap();
+        assert_eq!(
+            report.status,
+            AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed)
+        );
+        assert_eq!(git_head(repo, "HEAD"), candidate.candidate_sha);
+        let status = homeboy_test_support::git::GitFixture::new(repo).execute(&[
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+        ]);
+        assert!(status.status.success());
+        assert_eq!(String::from_utf8_lossy(&status.stdout), "");
+        assert!(homeboy_core::git::pending_merge(repo).unwrap().is_empty());
     });
 }
