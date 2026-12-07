@@ -249,6 +249,7 @@ pub struct RecoverArgs {
     }))]
     pub reason: Option<String>,
     /// Adopt this immutable commit through the recorded Cook recipe.
+    /// `--placement local|lab` places its adoption gates like `--regate`.
     #[arg(long, value_name = "SHA", conflicts_with_all = ["preflight", "regate", "timeout_ms", "backend", "selector", "model", "acknowledge_model_override"])]
     pub candidate_ref: Option<String>,
     /// Select the candidate's owning durable attempt.
@@ -363,8 +364,9 @@ pub struct RecoverArgs {
     /// checks it against the component's title policy.
     #[arg(long, value_name = "TITLE", conflicts_with_all = ["publish_partial", "evidence", "regate", "candidate_ref", "cancel_step"])]
     pub title: Option<String>,
-    /// The global `--placement`, projected onto this command: it places a
-    /// regate's gates.
+    /// The global `--placement`, projected onto this command: it places the
+    /// gates of a regate or `--candidate-ref` adoption. Any other step refuses
+    /// a placement its recorded gates would not honor.
     #[arg(skip)]
     pub placement: crate::cli_surface::Placement,
 }

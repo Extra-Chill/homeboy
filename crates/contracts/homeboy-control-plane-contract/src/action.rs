@@ -60,8 +60,9 @@ pub struct ControlPlaneRecoverParameters<G = Value, P = Value, R = Value> {
     /// Per-gate no-progress window for a `regate`; `0` disables it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate_no_progress_timeout_seconds: Option<u64>,
-    /// Operator-selected placement for a `regate`'s gates; omitted keeps the
-    /// recorded gate placement.
+    /// Operator-selected placement for the gates a `regate` or `candidate_ref`
+    /// adoption runs; omitted keeps the recorded gate placement. Any other
+    /// step refuses a placement its recorded gates would not honor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate_placement: Option<ControlPlaneGatePlacement>,
     /// Bound on each wait for Lab admission or runner capacity before a gate starts.

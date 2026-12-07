@@ -909,15 +909,7 @@ impl CookRegateInputs {
         if let Some(seconds) = self.gate_no_progress_timeout_seconds {
             recorded.gate_no_progress_timeout_seconds = seconds;
         }
-        match &self.placement {
-            Some(homeboy_control_plane_contract::ControlPlaneGatePlacement::Local) => {
-                recorded.gate_environment.lab_runner = None;
-            }
-            Some(homeboy_control_plane_contract::ControlPlaneGatePlacement::Lab { runner_id }) => {
-                recorded.gate_environment.lab_runner = Some(runner_id.clone());
-            }
-            None => {}
-        }
+        apply_gate_placement(&mut recorded, self.placement.as_ref());
         // A regate runs a plain lint gate in the same Cook-base differential
         // form admission resolves, whether the gate was replaced here or was
         // recorded before admission scoped it (#20317).
@@ -965,6 +957,69 @@ impl CookRegateInputs {
         }
         authorization
     }
+}
+
+/// Replace the gates' recorded placement with the operator's `--placement`
+/// (#19701, #20367). Regate and candidate adoption both place gates here.
+pub(crate) fn apply_gate_placement(
+    gates: &mut crate::agent_task_gate::VerifyGateOptions,
+    placement: Option<&homeboy_control_plane_contract::ControlPlaneGatePlacement>,
+) {
+    match placement {
+        Some(homeboy_control_plane_contract::ControlPlaneGatePlacement::Local) => {
+            gates.gate_environment.lab_runner = None;
+        }
+        Some(homeboy_control_plane_contract::ControlPlaneGatePlacement::Lab { runner_id }) => {
+            gates.gate_environment.lab_runner = Some(runner_id.clone());
+        }
+        None => {}
+    }
+}
+
+/// The `--placement` value that selects `placement`.
+fn placement_flag(placement: &homeboy_control_plane_contract::ControlPlaneGatePlacement) -> &str {
+    match placement {
+        homeboy_control_plane_contract::ControlPlaneGatePlacement::Local => "local",
+        homeboy_control_plane_contract::ControlPlaneGatePlacement::Lab { .. } => "lab",
+    }
+}
+
+/// Refuse an operator gate placement a non-regate step would not honor: its
+/// gates follow the recorded placement, so a different `--placement` would be
+/// dropped. A placement equal to the recorded one (or a run with no recipe,
+/// whose step places no recorded gates) is honored as is (#20367).
+fn refuse_unhonored_gate_placement(
+    plan: &CookRecoveryPlan,
+    placement: &homeboy_control_plane_contract::ControlPlaneGatePlacement,
+) -> Result<()> {
+    if plan.step == CookRecoveryStep::Regate {
+        return Ok(());
+    }
+    let Some(recorded) = regate_gate_placement(&plan.run_id, &CookRegateInputs::default())? else {
+        return Ok(());
+    };
+    if placement_flag(&recorded) == placement_flag(placement) {
+        return Ok(());
+    }
+    let flag = placement_flag(placement);
+    let cook_id = &plan.cook_id;
+    let next_command = match &plan.step {
+        CookRecoveryStep::Adopt { candidate_ref } => format!(
+            "homeboy --placement {flag} agent-task recover {cook_id} --candidate-ref {candidate_ref}"
+        ),
+        _ => format!("homeboy --placement {flag} agent-task recover {cook_id} --regate"),
+    };
+    let mut error = Error::validation_invalid_argument(
+        "placement",
+        format!(
+            "--placement {flag} cannot place this recovery step's gates: they follow the recorded {} placement. Re-run the candidate's gates there with `{next_command}`",
+            placement_flag(&recorded)
+        ),
+        Some(cook_id.clone()),
+        Some(vec![next_command.clone()]),
+    );
+    error.details["next_command"] = Value::from(next_command);
+    Err(error)
 }
 
 /// The placement a regate of `run_id` executes its gates on, from the same
@@ -1452,6 +1507,73 @@ pub const RECOVER_UNDECLARED_FAILURE_CODE: &str = "agent_task.recover_refused";
 /// carries a structured `failure` that names the run state, why recovery was
 /// refused, and the next command. A cause a handler already declared is kept;
 /// only missing fields are filled in. A zero exit is returned unchanged.
+/// The verdict of the gates a failed recovery ran, from the Cook report it
+/// returned (an adoption or regate): a message naming the outcome, the stop
+/// reason and each non-passing gate with its run and Lab job, plus those gates
+/// as structured details. `None` when the report carries no executed gates.
+fn performed_gate_verdict(report: &Value, run_state: &str) -> Option<(String, Value)> {
+    let attempts = report["attempts"].as_array()?;
+    let mut ran = false;
+    let mut failed = Vec::new();
+    for attempt in attempts {
+        let gates = attempt
+            .pointer("/promotion/deterministic_gates")
+            .and_then(Value::as_array);
+        for gate in gates.into_iter().flatten() {
+            ran = true;
+            if matches!(
+                gate["status"].as_str(),
+                Some("succeeded" | "skipped" | "accepted_inherited_failure")
+            ) {
+                continue;
+            }
+            failed.push(serde_json::json!({
+                "gate_id": gate["id"],
+                "status": gate["status"],
+                "exit_code": gate["exit_code"],
+                "run_id": attempt["run_id"],
+                "lab_job_id": gate.pointer("/lab_receipt/job_id"),
+            }));
+        }
+    }
+    if !ran {
+        return None;
+    }
+    let mut message = format!("`recover` ran gates and they ended `{run_state}`");
+    if let Some(reason) = report["stop_reason"]
+        .as_str()
+        .filter(|reason| !reason.trim().is_empty())
+    {
+        message.push_str(&format!(": {reason}"));
+    }
+    if !failed.is_empty() {
+        let named = failed
+            .iter()
+            .map(|gate| {
+                let mut text = format!(
+                    "`{}` {} (exit {}, run `{}`",
+                    gate["gate_id"].as_str().unwrap_or("gate"),
+                    gate["status"].as_str().unwrap_or("failed"),
+                    gate["exit_code"],
+                    gate["run_id"].as_str().unwrap_or_default(),
+                );
+                if let Some(job) = gate["lab_job_id"].as_str() {
+                    text.push_str(&format!(", Lab job `{job}`"));
+                }
+                text.push(')');
+                text
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        message.push_str(&format!(". Gates: {named}"));
+    }
+    message.push('.');
+    Some((message, Value::Array(failed)))
+}
+
+/// Failure code of a recovery whose gates ran and did not pass.
+const RECOVER_GATES_FAILED_CODE: &str = "agent_task.recover_gates_failed";
+
 pub fn ensure_recover_failure_contract(mut report: Value, exit_code: i32, id: &str) -> Value {
     if exit_code == 0 {
         return report;
@@ -1496,10 +1618,33 @@ pub fn ensure_recover_failure_contract(mut report: Value, exit_code: i32, id: &s
         .and_then(Value::as_str)
         .filter(|reason| !reason.trim().is_empty())
         .map(str::to_string);
+    let gate_verdict = performed_gate_verdict(&report, &run_state);
     if !report["failure"].is_object() {
         report["failure"] = serde_json::json!({});
     }
     let failure = &mut report["failure"];
+    // A recovery that ran gates reports their verdict, never a refusal that
+    // performed no step (#20367).
+    if let Some((message, failed_gates)) = gate_verdict {
+        if failure["message"]
+            .as_str()
+            .is_none_or(|message| message.trim().is_empty())
+        {
+            failure["message"] = Value::String(message);
+        }
+        if failed_gates
+            .as_array()
+            .is_some_and(|gates| !gates.is_empty())
+            && failure["code"]
+                .as_str()
+                .is_none_or(|code| code.trim().is_empty())
+        {
+            failure["code"] = Value::String(RECOVER_GATES_FAILED_CODE.to_string());
+        }
+        if failure["failed_gates"].is_null() {
+            failure["failed_gates"] = failed_gates;
+        }
+    }
     if failure["code"]
         .as_str()
         .is_none_or(|code| code.trim().is_empty())
@@ -2736,6 +2881,14 @@ fn plan_recovery_step(
         corrected_gates,
         publish,
     } = request;
+    let mut regate_inputs = regate_inputs;
+    // Without `regate`, an operator placement is checked against the planned
+    // step below instead of being refused or dropped here.
+    let operator_placement = if regate {
+        None
+    } else {
+        regate_inputs.placement.take()
+    };
     // Explicit operator inputs change what the step does, so they are never
     // a repeat of the previous recovery's step.
     let explicit_inputs =
@@ -3042,6 +3195,13 @@ fn plan_recovery_step(
                 },
                 0,
             )));
+        }
+    }
+    if let Some(placement) = &operator_placement {
+        refuse_unhonored_gate_placement(&plan, placement)?;
+        // A regate the planner chose on its own runs where the operator asked.
+        if plan.step == CookRecoveryStep::Regate {
+            regate_inputs.placement = operator_placement.clone();
         }
     }
     let continuation_title = validate_step_inputs(&mut plan, &overrides, &publish)?;

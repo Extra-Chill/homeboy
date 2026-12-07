@@ -140,6 +140,11 @@ pub struct AgentTaskCandidateAdoptionOptions<'a> {
     /// Model provenance supplied by the external preparer.
     pub ai_model: Option<String>,
     pub replace_interrupted: bool,
+    /// Operator-selected gate placement (`recover --candidate-ref
+    /// --placement local|lab`). It replaces the recorded placement, including
+    /// the Lab runner a Lab Cook's gates follow, and is recorded as operator
+    /// authority in the adoption provenance (#20367).
+    pub gate_placement: Option<homeboy_control_plane_contract::ControlPlaneGatePlacement>,
     /// Dispatcher reconstruction; defaults to none.
     pub reconstruct_dispatcher: Option<CookAdoptionDispatcherReconstructor<'a>>,
     /// Executor for remediation requested by deterministic feedback; defaults
@@ -165,6 +170,7 @@ pub fn adopt_cook_candidate(
         attempt,
         ai_model,
         replace_interrupted,
+        gate_placement,
         reconstruct_dispatcher,
         executor,
         backend,
@@ -212,6 +218,7 @@ pub fn adopt_cook_candidate(
     };
     let cook_id = &recipe.cook_id;
     let mut options = super::reconstruct_options_without_dispatcher(&recipe)?;
+    super::cook_recovery::apply_gate_placement(&mut options.gates, gate_placement.as_ref());
     let run_id = record.run_id.clone();
     let plan = lifecycle_store.read_controller_plan(&run_id)?;
     let recipe_attempt = recipe
@@ -590,6 +597,12 @@ pub fn adopt_cook_candidate(
         "ai_model": adoption_ai_model,
         "ai_model_source": ai_model_source,
     });
+    if let Some(placement) = &gate_placement {
+        promotion.provenance["adoption"]["gate_placement"] = serde_json::json!({
+            "placement": placement,
+            "authority": "operator",
+        });
+    }
     // Detailed results from this candidate supersede historical pending/deferred
     // compatibility state before feedback decides whether publication may run.
     promotion.normalize_gate_outcome();

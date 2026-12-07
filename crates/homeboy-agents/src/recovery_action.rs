@@ -58,7 +58,7 @@ impl CookRecoveryPerformer for ControlPlaneRecoveryPerformer {
         )
     }
     fn adopt(&self, id: &str, candidate: &str) -> Result<(Value, i32)> {
-        adopt(id, candidate, None, None, false)
+        adopt(id, candidate, None, None, false, None)
     }
 }
 fn action(
@@ -116,6 +116,7 @@ pub fn adopt(
     attempt: Option<u32>,
     model: Option<String>,
     replace_interrupted: bool,
+    gate_placement: Option<homeboy_control_plane_contract::ControlPlaneGatePlacement>,
 ) -> Result<(Value, i32)> {
     let result = service::adopt_cook_candidate(
         id,
@@ -124,6 +125,7 @@ pub fn adopt(
             attempt,
             ai_model: model,
             replace_interrupted,
+            gate_placement,
             reconstruct_dispatcher: Some(Box::new(|recipe: &Value| match DISPATCHER.get() {
                 Some(dispatcher) => dispatcher(recipe),
                 None => Ok(None),
@@ -145,8 +147,8 @@ pub fn execute(id: &str, parameters: RecoverParameters) -> Result<(Value, i32)> 
     let regate = parameters.regate;
     let (report, code) = match execute_step(id, parameters) {
         Err(error)
-            if regate
-                && error.details["field"] == "regate"
+            if ((regate && error.details["field"] == "regate")
+                || error.details["field"] == "placement")
                 && error.details["next_command"].is_string() =>
         {
             (
@@ -173,6 +175,7 @@ fn execute_step(id: &str, parameters: RecoverParameters) -> Result<(Value, i32)>
             parameters.attempt,
             parameters.adoption_model,
             parameters.replace_interrupted,
+            parameters.gate_placement,
         );
     }
     if !parameters.preflight {
@@ -197,10 +200,12 @@ fn execute_step(id: &str, parameters: RecoverParameters) -> Result<(Value, i32)>
         )
     } else {
         // Regate-only inputs reach the planner, which refuses them without
-        // `regate` rather than dropping them.
+        // `regate` rather than dropping them; a placement the planned step
+        // would not honor is refused there too (#20367).
         (
             parameters.corrected_gates,
             service::CookRegateInputs {
+                placement: parameters.gate_placement,
                 external_proof: parameters.external_proof,
                 interrupted_rerun_authorization: parameters.interrupted_rerun_authorization,
                 admission_timeout: parameters.admission_timeout,

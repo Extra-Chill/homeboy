@@ -115,7 +115,8 @@ pub(crate) fn run_with_placement(
         // control command never runs resource preflight, so a captured
         // resource-policy context cannot carry that decision.
         AgentTaskCommand::PlacementUpdate(update) => run::placement_update(update, placement),
-        // `--placement` places a regate's gates (#19701).
+        // `--placement` places the gates a regate or candidate adoption runs
+        // (#19701, #20367).
         AgentTaskCommand::Recover(mut recover_args) => {
             recover_args.placement = placement;
             recover::recover(recover_args)

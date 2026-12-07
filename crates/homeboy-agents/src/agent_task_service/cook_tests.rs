@@ -4858,6 +4858,85 @@ fn adoption_stops_unpublished_when_a_command_gate_also_fails_on_base() {
     }
 }
 
+/// #20367: `recover --candidate-ref --placement local` runs the adoption gates
+/// on this controller instead of the recorded Lab runner, and records the
+/// override as operator authority. When those gates fail, the recover failure
+/// names the gate outcome rather than a refusal that performed no step.
+#[test]
+fn recover_candidate_ref_runs_adoption_gates_on_the_operator_placement() {
+    use crate::agent_task_gate::placement;
+    struct RecordedLab;
+    impl placement::LabGateTransport for RecordedLab {
+        fn execute(
+            &self,
+            _: &std::path::Path,
+            _: &placement::LabGateRequest,
+            _: Option<&crate::agent_task_gate::GateSupervision>,
+        ) -> Result<placement::LabGateReceipt> {
+            panic!("locally placed adoption gates must not dispatch to the Lab runner")
+        }
+    }
+    struct Restore(Arc<dyn placement::LabGateTransport>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            placement::register_lab_gate_transport(self.0.clone());
+        }
+    }
+    for (case, verify, exit) in [
+        ("placed-green", "test \"$(cat lib.rs)\" = candidate", 0),
+        ("placed-red", "test \"$(cat lib.rs)\" = base", 1),
+    ] {
+        homeboy_core::test_support::with_isolated_home(|_| {
+            let mut fixture = CandidateAdoptionFixture::new(case, 1, 0, true, None);
+            fixture.options.gates.verify = vec![verify.to_string()];
+            fixture.options.gates.gate_environment.lab_runner = Some("recorded-lab".into());
+            persist_initial_recipe(&fixture.options).unwrap();
+            let _restore = Restore(placement::active_transport());
+            placement::register_lab_gate_transport(Arc::new(RecordedLab));
+
+            let (report, code) = crate::recovery_action::execute(
+                &fixture.cook_id,
+                serde_json::from_value(serde_json::json!({
+                    "candidate_ref": fixture.candidate,
+                    "adoption_model": "openai/gpt-5.6-terra",
+                    "gate_placement": {"kind": "local"},
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(code, exit, "{case}: {report:#}");
+            let promotion = &report["attempts"][0]["promotion"];
+            assert!(
+                promotion["deterministic_gates"][0]["environment"]["lab_runner"].is_null(),
+                "{case}: {promotion:#}"
+            );
+            if exit == 0 {
+                assert_eq!(
+                    promotion["provenance"]["adoption"]["gate_placement"],
+                    serde_json::json!({"placement": {"kind": "local"}, "authority": "operator"}),
+                    "{case}"
+                );
+                assert_eq!(report["status"], "green_no_finalize", "{case}: {report:#}");
+            } else {
+                let failure = &report["failure"];
+                let message = failure["message"].as_str().unwrap();
+                assert!(
+                    !message.contains("without performing a step"),
+                    "{case}: {message}"
+                );
+                assert!(message.contains("ran gates"), "{case}: {message}");
+                assert_eq!(failure["code"], "agent_task.recover_gates_failed", "{case}");
+                assert_eq!(failure["failed_gates"][0]["status"], "failed", "{case}");
+                assert_eq!(
+                    failure["failed_gates"][0]["run_id"],
+                    fixture.run_id.as_str(),
+                    "{case}"
+                );
+            }
+        });
+    }
+}
+
 /// #20317: a component already carries lint findings in a file the candidate
 /// touches. The operator declared a plain `homeboy review lint <component>`
 /// gate, which Cook resolves to the Cook-base differential form. A candidate
@@ -7852,6 +7931,23 @@ fn lab_pre_execution_retry_preserves_admitted_placement_and_accepts_projected_st
         assert_eq!(
             super::super::cook_recovery_placement_decision(&source),
             Some(decision.clone())
+        );
+        // #20367: a retry's gates follow the recorded Lab placement, so
+        // `--placement local` is refused up front, naming the regate that
+        // honors it, instead of being silently dropped.
+        let (refused, exit) = crate::recovery_action::execute(
+            &options.identity.cook_id,
+            serde_json::from_value(serde_json::json!({"gate_placement": {"kind": "local"}}))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(exit, 1, "{refused:#}");
+        assert_eq!(
+            refused["failure"]["next_command"],
+            format!(
+                "homeboy --placement local agent-task recover {} --regate",
+                options.identity.cook_id
+            )
         );
         let (recovery, exit) = crate::recovery_action::execute(
             &options.identity.cook_id,
