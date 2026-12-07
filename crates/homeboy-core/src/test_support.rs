@@ -2243,19 +2243,23 @@ mod tests {
             .and_then(Path::parent)
             .expect("workspace root");
         let runner = workspace.join("scripts/nextest-hermetic-test-environment.sh");
-        let started = Instant::now();
-        for _ in 0..4 {
+        // Bound each run on its own: a clean exit must never pay the
+        // one-second descendant-cleanup grace, but contention across several
+        // sequential spawns is not a regression.
+        for run in 0..4 {
+            let started = Instant::now();
             let status = Command::new("sh")
                 .arg(&runner)
                 .arg("true")
                 .status()
                 .expect("run hermetic test runner");
+            let elapsed = started.elapsed();
             assert!(status.success());
+            assert!(
+                elapsed < Duration::from_secs(1),
+                "clean run {run} took {elapsed:?}; a clean test process must not pay the one-second descendant cleanup grace period"
+            );
         }
-        assert!(
-            started.elapsed() < Duration::from_secs(1),
-            "clean test processes must not each pay the one-second descendant cleanup grace period"
-        );
     }
 
     /// The runner must hand the test a temp root it can execute from (#12345),

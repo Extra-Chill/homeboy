@@ -26,6 +26,14 @@ filter = 'test(public_continuation_resumes_terminal_child_while_real_sibling_pro
 threads-required = "num-cpus"
 slow-timeout = { period = "180s", terminate-after = 4 }
 
+# The fast-exiting wrapper burst spawns ~2,000 short-lived shell processes
+# (16 concurrent wrappers x 128 rounds). Reserve the runner so its process load
+# cannot push wall-clock-bounded tests (such as the hermetic runner grace-period
+# check) past their limits.
+[[profile.default.overrides]]
+filter = 'test(server::client::tests::concurrent_fast_exiting_owned_wrappers_all_complete)'
+threads-required = "num-cpus"
+
 [profile.ci]
 fail-fast = false
 slow-timeout = { period = "60s", terminate-after = 4 }
@@ -34,6 +42,14 @@ slow-timeout = { period = "60s", terminate-after = 4 }
 filter = 'test(public_continuation_resumes_terminal_child_while_real_sibling_provider_remains_live)'
 threads-required = "num-cpus"
 slow-timeout = { period = "180s", terminate-after = 4 }
+
+# The fast-exiting wrapper burst spawns ~2,000 short-lived shell processes
+# (16 concurrent wrappers x 128 rounds). Reserve the runner so its process load
+# cannot push wall-clock-bounded tests (such as the hermetic runner grace-period
+# check) past their limits.
+[[profile.ci.overrides]]
+filter = 'test(server::client::tests::concurrent_fast_exiting_owned_wrappers_all_complete)'
+threads-required = "num-cpus"
 
 [profile.quick]
 fail-fast = true
