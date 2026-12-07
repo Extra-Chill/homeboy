@@ -4,6 +4,14 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.536.4] - 2026-12-07
+
+### Fixed
+- track Lab gate output as progress and keep a live run in flight when its controller fails
+- keep the session watcher off the output pipes so fast-exit remote commands return promptly
+- admit Lab-placed controller steps against Lab capacity, not local host pressure
+- Lab capacity and pressure wait through one admission verdict; deadlines start at execution
+
 ## [0.536.3] - 2026-12-07
 
 ### Fixed
