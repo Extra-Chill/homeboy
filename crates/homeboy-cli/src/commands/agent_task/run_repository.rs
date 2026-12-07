@@ -892,9 +892,10 @@ pub(super) fn cook_workspace_path(value: &str) -> homeboy::core::Result<Option<P
     )
 }
 
-/// Publish an already materialized destination before runtime sealing. Reuse
-/// Cook's repository and linked-worktree validators; unresolved destinations
-/// remain pending until the normal provisioning owner materializes them.
+/// Project an already materialized destination before runtime sealing. Callers
+/// run `validate_cook_admission` first, which owns the destination identity
+/// verdict; unresolved destinations remain pending until the normal
+/// provisioning owner materializes them.
 pub(crate) fn existing_cook_caller_workspace(
     args: &AgentTaskCookArgs,
 ) -> homeboy::core::Result<Option<Value>> {
@@ -906,10 +907,6 @@ pub(crate) fn existing_cook_caller_workspace(
     };
     let mut resolved = args.clone();
     resolve_cook_repository(&mut resolved)?;
-    validate_cook_destination_identity(&resolved, &path)?;
-    if let (Some(_), Some(handle)) = (&args.dispatch.cwd, &args.to_worktree) {
-        validate_cook_cwd_destination_identity(&path, handle)?;
-    }
     Ok(Some(serde_json::json!({
         "repository": resolved.dispatch.repo.primary(),
         "working_directory": path,
@@ -977,7 +974,10 @@ pub(super) fn validate_cook_destination_identity(
     destination: &Path,
 ) -> homeboy::core::Result<()> {
     let identity = args.repository_identity.as_ref();
-    validate_cook_worktree_root(destination, &destination.display().to_string())?;
+    homeboy::core::worktree_provider::require_linked_worktree_mutation_path(
+        destination,
+        &destination.display().to_string(),
+    )?;
     let Some(expected) = identity
         .and_then(|identity| identity.get("remote_identity"))
         .and_then(Value::as_str)
@@ -998,14 +998,6 @@ pub(super) fn validate_cook_destination_identity(
             None,
         ))
     }
-}
-
-pub(super) fn validate_cook_worktree_root(
-    path: &Path,
-    reference: &str,
-) -> homeboy::core::Result<()> {
-    homeboy::core::worktree_provider::require_linked_worktree_mutation_path(path, reference)
-        .map(|_| ())
 }
 
 pub(super) fn repository_identity_error(

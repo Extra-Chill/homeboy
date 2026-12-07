@@ -287,7 +287,7 @@ fn local_preview_matches_live_prompt_validation() {
             "--no-finalize",
         ]);
 
-        let live = validate_cook_request_with_provenance(&args, None)
+        let live = validate_cook_admission(&mut args.clone(), None)
             .expect_err("live preflight rejects undeclared path");
         let preview = preview_cook(args, None).expect_err("preview rejects the same path");
         assert_eq!(preview.code, live.code);
@@ -983,7 +983,7 @@ fn cook_validation_rejects_mismatched_native_handles() {
                     "--no-finalize",
                 ]);
                 args.preview = preview;
-                let error = validate_cook_request_with_provenance(&args, None)
+                let error = validate_cook_admission(&mut args.clone(), None)
                     .expect_err("mismatched handle must fail before admission");
                 assert!(
                     error.message.contains("expected `homeboy@fix-17598`")

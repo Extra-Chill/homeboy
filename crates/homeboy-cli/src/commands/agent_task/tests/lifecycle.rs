@@ -2195,7 +2195,7 @@ fn goal_and_prompt_remain_a_valid_single_source_cook_shape() {
         "--no-finalize".to_string(),
     ]);
 
-    validate_cook_request_with_provenance(&args, None)
+    validate_cook_admission(&mut args.clone(), None)
         .expect("goal plus prompt is one valid Cook source");
 }
 
@@ -2216,12 +2216,12 @@ fn cook_preflight_scans_at_file_content_not_its_absolute_source_path() {
         "--no-finalize".to_string(),
     ]);
 
-    validate_cook_request_with_provenance(&args, None)
+    validate_cook_admission(&mut args.clone(), None)
         .expect("absolute @file source is not provider evidence");
 
     std::fs::write(file.path(), "Read /private/evidence.json before editing.\n")
         .expect("rewrite prompt");
-    let error = validate_cook_request_with_provenance(&args, None)
+    let error = validate_cook_admission(&mut args.clone(), None)
         .expect_err("absolute path in prompt content is evidence");
     assert_eq!(error.details["field"], "prompt");
     assert!(error.message.contains("undeclared absolute evidence path"));
@@ -2246,7 +2246,7 @@ fn cook_preflight_rejects_contradictory_retry_budget_with_corrected_command() {
         "1".to_string(),
     ]);
 
-    let error = validate_cook_request_with_provenance(&args, None)
+    let error = validate_cook_admission(&mut args.clone(), None)
         .expect_err("unfunded retry intent fails preflight");
     assert_eq!(error.details["field"], "max-provider-executions");
     assert!(
@@ -2297,7 +2297,7 @@ fn cook_preflight_rejects_execution_caps_that_remove_configured_rotations() {
             "1".to_string(),
         ]);
 
-        let error = validate_cook_request_with_provenance(&args, None)
+        let error = validate_cook_admission(&mut args.clone(), None)
             .expect_err("an execution cap cannot remove configured fallbacks");
         assert_eq!(error.details["field"], "max-provider-executions");
         assert!(error.message.contains("--max-provider-executions 3"));
@@ -7571,7 +7571,7 @@ fn cook_preflight_rejects_reviewer_unsafe_verify_file_and_names_the_token() {
         .snapshot_file_inputs()
         .expect("snapshot gate file");
 
-    let error = validate_cook_request_with_provenance(&args, None)
+    let error = validate_cook_admission(&mut args.clone(), None)
         .expect_err("unsafe public gate is rejected");
 
     assert_eq!(error.details["field"], "verification");
@@ -7591,7 +7591,7 @@ fn cook_preflight_rejects_reviewer_unsafe_verify_file_and_names_the_token() {
     args.gates
         .snapshot_file_inputs()
         .expect("snapshot clean gate file");
-    validate_cook_request_with_provenance(&args, None).expect("reviewer-safe gate is admitted");
+    validate_cook_admission(&mut args.clone(), None).expect("reviewer-safe gate is admitted");
 }
 
 #[test]
@@ -8073,11 +8073,9 @@ fn cook_without_gate_and_finalizing_reports_actionable_gate_error() {
             .expect("create linked worktree")
             .success());
 
-        let error = validate_cook_request_with_provenance(
-            &gate_requirement_cook_args(&target, false, false),
-            None,
-        )
-        .expect_err("finalizing cook without a gate is rejected");
+        let error =
+            validate_cook_admission(&mut gate_requirement_cook_args(&target, false, false), None)
+                .expect_err("finalizing cook without a gate is rejected");
 
         assert_eq!(error.details["field"], "verify");
         assert!(

@@ -351,7 +351,7 @@ pub(crate) fn run_with_cook_progress_and_provenance(
             }
             // Reject unsupported Cook source shapes before discovering a provider
             // or preparing the local/Lab execution route.
-            run::validate_cook_request_with_provenance(&cook_args, provenance)?;
+            run::validate_cook_admission(&mut cook_args.as_ref().clone(), provenance)?;
             run::run_cook(
                 *cook_args,
                 run::CookEntryContext {

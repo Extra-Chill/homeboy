@@ -1311,6 +1311,14 @@ owning admission request) or the actionable lock state.
 For the default handoff and `--wait`, see the [Cook workflow](../workflows/cook-a-change.md#1-start-from-the-issue).
 Runner-owned attempts and controller re-executions do not detach again.
 
+`--preview`, synchronous submission, `cook --detach` and the detached child all
+run one Cook admission validation: argument and gate rules (including the
+inferred test gate), repository/component identity, and the identity of an
+already materialized `--cwd`/`--to-worktree` destination. A Cook that preview
+accepts therefore passes these checks in the child too, and an invalid
+`cook --detach` exits non-zero with preview's error before it returns a task ID
+or writes a lifecycle record.
+
 Before a runner job is accepted, deferred source construction remains
 controller-owned. Status reports `source_materialization`, with checkpoint
 heartbeats during packaging and Git transport, rather than attributing a planned
