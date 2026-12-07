@@ -534,7 +534,10 @@ pub fn retryable_pre_execution_failure(record: &agent_task_lifecycle::AgentTaskR
         && (failure["retryable"] == Value::Bool(true)
             || failure["phase"] == "local_retry_supervisor"
             || (can_replace_pre_execution_attempt(record)
-                && homeboy_core::substrate_wait::capacity_refusal(&failure["details"])))
+                && homeboy_core::admission_verdict::AdmissionVerdict::for_refusal(
+                    &failure["details"],
+                )
+                .is_wait()))
 }
 
 #[derive(Debug)]

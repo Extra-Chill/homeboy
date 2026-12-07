@@ -1649,9 +1649,10 @@ fn plan_cook_recovery_with_probe_policy(id: &str, live_probes: bool) -> Result<C
 fn capacity_stopped_cook(record: &agent_task_lifecycle::AgentTaskRunRecord) -> bool {
     record.state() == homeboy_lifecycle_contract::RunExecutionState::Failed
         && record.metadata["cook_id"].is_string()
-        && homeboy_core::substrate_wait::capacity_refusal(
+        && homeboy_core::admission_verdict::AdmissionVerdict::for_refusal(
             &record.metadata["pre_execution_failure"]["details"],
         )
+        .is_wait()
 }
 
 /// A fenced mission still reaches a candidate it already produced: the
@@ -1842,9 +1843,10 @@ fn plan_cook_recovery_for_cook(id: &str, live_probes: bool) -> Result<CookRecove
     };
     let step = match step {
         CookRecoveryStep::None { reason }
-            if homeboy_core::substrate_wait::capacity_refusal(
+            if homeboy_core::admission_verdict::AdmissionVerdict::for_refusal(
                 &record.metadata["pre_execution_failure"]["details"],
-            ) =>
+            )
+            .is_wait() =>
         {
             CookRecoveryStep::none(format!(
                 "Lab runner capacity stopped this Cook before provider dispatch. {reason}"

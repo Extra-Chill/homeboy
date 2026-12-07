@@ -459,6 +459,7 @@ impl AgentTaskScheduler {
                     retry_attempts: Vec::new(),
                     task_base_sha: None,
                     adoption: None,
+                    queued_at: Some(std::time::Instant::now()),
                 }
             })
             .collect();
@@ -628,6 +629,15 @@ impl AgentTaskScheduler {
                     break;
                 };
                 let mut scheduled = queued.remove(next_index).expect("queued task");
+                if let Some(queued_at) = scheduled.queued_at.take() {
+                    let waited_ms =
+                        u64::try_from(queued_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    scheduled.request.limits.execution_deadline_unix_ms = scheduled
+                        .request
+                        .limits
+                        .execution_deadline_unix_ms
+                        .map(|deadline| deadline.saturating_add(waited_ms));
+                }
                 let execution_deadline_unix_ms =
                     scheduled.request.limits.execution_deadline_unix_ms;
                 if crate::agent_task_timeout::remaining_execution_deadline_ms(
@@ -1527,6 +1537,7 @@ impl AgentTaskScheduler {
                             retry_attempts,
                             task_base_sha: running_task.task_base_sha,
                             adoption: running_task.adoption,
+                            queued_at: None,
                         });
                         continue;
                     }
@@ -1645,6 +1656,7 @@ impl AgentTaskScheduler {
                                     retry_attempts: running_task.retry_attempts,
                                     task_base_sha: running_task.task_base_sha,
                                     adoption,
+                                    queued_at: None,
                                 });
                                 continue;
                             }
@@ -1969,6 +1981,11 @@ pub(super) struct ScheduledTask {
     /// Captured before the first provider execution and reused by every sibling.
     pub(super) task_base_sha: Option<String>,
     pub(super) adoption: Option<AgentTaskCandidateAdoption>,
+    /// When a first attempt entered the scheduler queue. Its execution
+    /// deadline starts at spawn, so the queued interval is returned to it
+    /// once, when it leaves the queue (#19213). Retries carry `None`: their
+    /// deadline already started at the first spawn.
+    pub(super) queued_at: Option<std::time::Instant>,
 }
 
 #[derive(Debug)]

@@ -1172,8 +1172,10 @@ pub(super) fn lab_runner_availability_error(
     // A refusal that only waiting can clear (capacity, unobserved jobs) is
     // retryable, so a wait that outlives its deadline records `Transient`
     // instead of `invalid_input` (#19733).
-    let transient =
-        homeboy_core::substrate_wait::reasons_are_transient(reasons.iter().map(String::as_str));
+    let transient = homeboy_core::admission_verdict::AdmissionVerdict::for_reasons(
+        reasons.iter().map(String::as_str),
+    )
+    .is_wait();
     let capacity = transient && reasons.iter().any(|reason| reason == "capacity_reached");
     let (code, headline) = if capacity {
         (ErrorCode::RunnerCapacityBusy, message.clone())

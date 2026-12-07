@@ -1966,6 +1966,24 @@ fn settle_failed_dispatch(
         {
             Some(record)
         }
+        // A busy or pressured runner still refusing the dispatch after its
+        // in-process admission wait is a wait, never a terminal failure
+        // (#19858): the zero-execution attempt returns to resource admission
+        // without spending provider or recovery budget.
+        _ if error.details.get("substrate_waited_seconds").is_some()
+            && homeboy_core::admission_verdict::AdmissionVerdict::for_refusal(&error.details)
+                .is_wait()
+            && !provider_lookup_cancelled(lifecycle_store, &cook_id, &run_id)
+            && agent_task_lifecycle::defer_cook_runtime_admission_in_store(
+                lifecycle_store,
+                &run_id,
+                None,
+            )? =>
+        {
+            return Ok(ControlFlow::Break(queued_for_runner_capacity(
+                stores, options,
+            )));
+        }
         _ => {
             // A queue claim marks the controller Running before any
             // provider receives work. Record its admission failure

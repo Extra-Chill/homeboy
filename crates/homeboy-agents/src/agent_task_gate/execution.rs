@@ -523,7 +523,6 @@ pub(super) fn run_gate_argv(
     let (permit, wait) = match homeboy_engine_primitives::phase_timing::PhaseTimer::current().time(
         "stage.local_gate_admission",
         || {
-            let started = std::time::Instant::now();
             let mut last = None::<(String, std::time::Instant)>;
             admission::acquire(
                 cwd,
@@ -542,7 +541,10 @@ pub(super) fn run_gate_argv(
                             (policy.on_heartbeat)(&AgentTaskGateLiveStatus {
                                 visibility,
                                 reveal_policy,
-                                elapsed_ms: started.elapsed().as_millis(),
+                                // Gate elapsed starts at spawn; an admission
+                                // wait is reported as the wait, never as gate
+                                // time (#20227).
+                                elapsed_ms: 0,
                                 admission_wait: Some(super::GateAdmissionWait {
                                     waiting_for: reason.to_owned(),
                                     next_check_at: chrono::Utc::now() + poll,

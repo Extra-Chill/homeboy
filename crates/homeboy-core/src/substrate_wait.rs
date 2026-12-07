@@ -9,6 +9,7 @@
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::admission_verdict::AdmissionVerdict;
 use crate::{Error, ErrorCode, Result};
 
 /// `RunnerAvailability` reasons that waiting can clear. Any other reason
@@ -35,18 +36,6 @@ const INITIAL_BACKOFF: Duration = if cfg!(test) {
 };
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 
-/// Whether every reason is one that waiting can clear.
-pub fn reasons_are_transient<'a>(reasons: impl IntoIterator<Item = &'a str>) -> bool {
-    let mut any = false;
-    for reason in reasons {
-        if !TRANSIENT_ADMISSION_REASONS.contains(&reason) {
-            return false;
-        }
-        any = true;
-    }
-    any
-}
-
 /// `RunnerAvailability` reasons for a configured runner that is down rather
 /// than busy. A fresh submission still refuses them at preflight, but work
 /// already admitted to the queue waits for the runner to return: an outage
@@ -56,7 +45,7 @@ pub const RUNNER_OUTAGE_REASONS: &[&str] = &["not_connected", "stale_daemon"];
 /// Whether admitted, queued work waits through this runner refusal instead
 /// of failing into recovery.
 pub fn admitted_work_waits_through(reason: &str) -> bool {
-    reasons_are_transient([reason]) || RUNNER_OUTAGE_REASONS.contains(&reason)
+    AdmissionVerdict::for_reasons([reason]).is_wait() || RUNNER_OUTAGE_REASONS.contains(&reason)
 }
 
 /// Reasons a runner reports when its controller tunnel is down. Waiting alone
@@ -163,25 +152,6 @@ pub fn claim_runner_reconnect_attempt(dir: &Path, runner: &str, now: SystemTime)
     Ok(true)
 }
 
-/// A busy runner, with no hard readiness blocker. Also recognizes the
-/// structured details persisted by older controllers under validation errors.
-pub fn capacity_refusal(details: &serde_json::Value) -> bool {
-    [
-        &details["runner_availability"]["reasons"],
-        &details["readiness_reasons"],
-    ]
-    .into_iter()
-    .filter_map(serde_json::Value::as_array)
-    .any(|reasons| {
-        reasons.iter().any(|reason| reason == "capacity_reached")
-            && reasons_are_transient(
-                reasons
-                    .iter()
-                    .map(|reason| reason.as_str().unwrap_or_default()),
-            )
-    })
-}
-
 /// Classify a refusal by its error code and structured details.
 pub fn is_transient_refusal(code: &str, details: &serde_json::Value) -> bool {
     // Admission already consumed its entire budget. An outer substrate wait
@@ -190,9 +160,9 @@ pub fn is_transient_refusal(code: &str, details: &serde_json::Value) -> bool {
         return false;
     }
     let reasons_transient = |value: &serde_json::Value| {
-        value
-            .as_array()
-            .is_some_and(|reasons| reasons_are_transient(reasons.iter().filter_map(|r| r.as_str())))
+        value.as_array().is_some_and(|reasons| {
+            AdmissionVerdict::for_reasons(reasons.iter().filter_map(|r| r.as_str())).is_wait()
+        })
     };
     matches!(
         ErrorCode::from_str(code),

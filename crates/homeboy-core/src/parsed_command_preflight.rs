@@ -6,6 +6,7 @@
 use serde::{Deserialize, Serialize};
 use std::sync::{OnceLock, RwLock};
 
+use crate::admission_verdict::AdmissionVerdict;
 use crate::resource_policy_context::ResourcePolicyContext;
 use homeboy_lab_contract::{
     EffectiveExecutionPlacement, ExecutionPlacementDecision, ExecutionPlacementFallback,
@@ -337,32 +338,6 @@ pub fn resolve_with_local_execution_policy(
                         .iter()
                         .any(|runner| Some(runner) == policy.selected_runner_id.as_ref())
             }));
-    if let Some(denial) = local_execution_denial.filter(|_| !selected_runner_admitted) {
-        let runner = policy.selected_runner_id.as_deref().or_else(|| {
-            policy.lab_readiness.as_ref().and_then(|readiness| {
-                readiness.selected_runner_id.as_deref().or_else(|| {
-                    (readiness.available_runner_ids.len() == 1)
-                        .then(|| readiness.available_runner_ids[0].as_str())
-                })
-            })
-        });
-        let reason = policy.lab_readiness.as_ref().map(|readiness| {
-            if readiness.reasons.is_empty() {
-                readiness.state.clone()
-            } else {
-                readiness.reasons.join("; ")
-            }
-        });
-        return Err(attach_readiness_evidence(
-            crate::placement_policy::local_denied_by_host_error(
-                denial,
-                "Lab is unavailable for this workload",
-                runner,
-                reason.as_deref(),
-            ),
-            policy.lab_readiness.as_ref(),
-        ));
-    }
     let preferred_runner_inadmissible = policy.selected_runner_id.is_some()
         && !selected_runner_admitted
         && !matches!(input.lab_route, LabRouteIntent::ReadPolling);
@@ -407,8 +382,39 @@ pub fn resolve_with_local_execution_policy(
     let split_awaits_lab_admission = !selected_runner_admitted
         && policy.lab_readiness.as_ref().is_some_and(|readiness| {
             (auto_split_placement_requires_lab || lab_required_split)
-                && lab_readiness_awaits_admission(readiness)
+                && AdmissionVerdict::for_lab_readiness(readiness).is_wait()
         });
+    // A host that denies local execution leaves Lab as the only route. A
+    // split-placement Cook whose Lab is busy waits in Lab admission like any
+    // other (#20297); only work that cannot queue reaches this refusal, and a
+    // busy Lab still reports itself as Lab capacity (`runner_capacity_error`
+    // in `attach_readiness_evidence`), never as a local-execution denial.
+    if let Some(denial) =
+        local_execution_denial.filter(|_| !selected_runner_admitted && !split_awaits_lab_admission)
+    {
+        let runner = policy.selected_runner_id.as_deref().or_else(|| {
+            policy.lab_readiness.as_ref().and_then(|readiness| {
+                readiness.selected_runner_id.as_deref().or_else(|| {
+                    (readiness.available_runner_ids.len() == 1)
+                        .then(|| readiness.available_runner_ids[0].as_str())
+                })
+            })
+        });
+        let reason = policy.lab_readiness.as_ref().and_then(|readiness| {
+            AdmissionVerdict::for_lab_readiness(readiness)
+                .reason()
+                .map(str::to_string)
+        });
+        return Err(attach_readiness_evidence(
+            crate::placement_policy::local_denied_by_host_error(
+                denial,
+                "Lab is unavailable for this workload",
+                runner,
+                reason.as_deref(),
+            ),
+            policy.lab_readiness.as_ref(),
+        ));
+    }
     let required = if matches!(input.placement, PlacementIntent::Lab)
         || matches!(
             input.runner,
@@ -688,23 +694,6 @@ fn lab_readiness_fallback_reason(readiness: &LabReadinessSnapshot) -> Option<Str
     Some(described.to_string())
 }
 
-/// Lab readiness states that queue an auto split-placement Cook for Lab
-/// admission instead of refusing it: the runner is connected but busy
-/// (`capacity_blocked`), momentarily ineligible (`connected_ineligible`), or
-/// its readiness is not observed yet. Each flaps with Lab load, so they share
-/// one queued path.
-/// Whether Lab readiness is a wait condition (busy, pressured, or unobserved)
-/// rather than a hard substrate refusal.
-pub fn lab_readiness_awaits_admission(readiness: &LabReadinessSnapshot) -> bool {
-    matches!(
-        readiness.state.as_str(),
-        "capacity_blocked" | "connected_ineligible" | READINESS_UNOBSERVED
-    ) && !readiness
-        .reasons
-        .iter()
-        .any(|reason| reason == "required_capabilities_unavailable")
-}
-
 /// Readiness state of a connected runner whose readiness evidence is missing,
 /// stale, or failed transiently. Admission waits and re-observes.
 pub const READINESS_UNOBSERVED: &str = "readiness_unobserved";
@@ -744,8 +733,14 @@ fn attach_readiness_evidence(
 
 /// A busy runner is temporarily unable to admit a workload, not invalid input.
 /// Queued work refused this way waits on the named runner without spending
-/// its recovery budget.
+/// its recovery budget. A `capacity_blocked` readiness — slots exhausted or
+/// host pressure — is always this wait (`AdmissionVerdict`).
 pub fn runner_capacity_error(readiness: &LabReadinessSnapshot) -> Option<crate::Error> {
+    if readiness.state != "capacity_blocked"
+        || !AdmissionVerdict::for_lab_readiness(readiness).is_wait()
+    {
+        return None;
+    }
     let details = serde_json::json!({
         "runner_id": readiness.selected_runner_id,
         "runner_eligible": readiness.selected_runner_id,
@@ -755,18 +750,18 @@ pub fn runner_capacity_error(readiness: &LabReadinessSnapshot) -> Option<crate::
         "readiness_reasons": readiness.reasons,
         "lab_readiness": readiness,
     });
-    crate::substrate_wait::capacity_refusal(&details).then(|| {
+    Some(
         crate::Error::new(
             crate::ErrorCode::RunnerCapacityBusy,
             format!(
-                "Lab runner `{}` is at capacity ({})",
+                "Lab runner `{}` is busy ({}); work waits for Lab admission",
                 readiness.selected_runner_id.as_deref().unwrap_or("unknown"),
                 readiness.reasons.join(", ")
             ),
             details,
         )
-        .with_retryable(true)
-    })
+        .with_retryable(true),
+    )
 }
 
 /// The refusal for an explicitly selected runner without admitted readiness.
@@ -957,7 +952,7 @@ impl ParsedCommandPreflightResult {
             && self
                 .lab_readiness
                 .as_ref()
-                .is_some_and(lab_readiness_awaits_admission)
+                .is_some_and(|readiness| AdmissionVerdict::for_lab_readiness(readiness).is_wait())
     }
 }
 

@@ -59,6 +59,7 @@ pub mod config;
 // Compatibility exports for existing `crate::<module>` consumers. Prefer the
 // facade modules above for new code so implementation files can move without
 // becoming accidental public API.
+pub mod admission_verdict;
 pub mod agent_task_secret_provider;
 pub use homeboy_lab_contract::agent_task_config;
 pub mod api_jobs;
@@ -104,6 +105,7 @@ pub(crate) mod component_install_provider;
 pub(crate) mod component_script_provider;
 pub mod evidence_manifest;
 pub mod execution;
+pub mod execution_clock;
 pub mod execution_contract;
 pub mod expand;
 pub mod extension;

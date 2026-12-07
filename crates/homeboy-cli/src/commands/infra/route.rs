@@ -2853,8 +2853,10 @@ fn fanout_batch_awaits_lab_admission(
                 command: crate::commands::agent_task::AgentTaskCommand::Fanout(_),
             })
         )
-        && readiness
-            .is_some_and(homeboy::core::parsed_command_preflight::lab_readiness_awaits_admission)
+        && readiness.is_some_and(|readiness| {
+            homeboy::core::admission_verdict::AdmissionVerdict::for_lab_readiness(readiness)
+                .is_wait()
+        })
 }
 
 fn split_placement_lab_runner_unavailable_error(

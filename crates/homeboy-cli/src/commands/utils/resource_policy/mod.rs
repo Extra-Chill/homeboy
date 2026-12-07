@@ -2029,6 +2029,86 @@ mod tests {
         });
     }
 
+    /// #20297: `cook --detach --placement lab` on a host whose policy denies
+    /// local execution, during a Lab pressure or capacity hold, queues for Lab
+    /// admission. It never fails as a local-execution denial; a hard Lab
+    /// refusal still fails and names the Lab condition.
+    #[test]
+    fn detached_lab_cook_queues_through_a_lab_capacity_hold_under_local_denial() {
+        use crate::commands::infra::route::{cook_admission_decision, CookAdmissionDecision};
+        use crate::core::parsed_command_preflight::*;
+        let denial = crate::core::placement_policy::EffectivePlacementPolicy {
+            pointer: crate::core::placement_policy::PLACEMENT_LOCAL_POINTER,
+            local: crate::core::placement_policy::LocalPlacement::Denied,
+            source: crate::core::placement_policy::PlacementPolicySource::HostPolicy {
+                path: "/etc/homeboy/policy.json".into(),
+            },
+        };
+        let cli = Cli::parse_from([
+            "homeboy",
+            "--placement",
+            "lab",
+            "agent-task",
+            "cook",
+            "--detach",
+            "--prompt",
+            "implement the fix",
+            "--to-worktree",
+            "homeboy@cook-routing",
+            "--verify",
+            "cargo test --locked",
+        ]);
+        let resolve = |state: &str, reasons: &[&str]| {
+            resolve_with_local_execution_policy(
+                Vec::new(),
+                parsed_command_preflight_input(&cli, &[]),
+                ParsedCommandPolicySnapshot {
+                    resource_admission_evidence: ResourceAdmissionEvidence::Unavailable,
+                    resource_policy: None,
+                    lab_readiness: Some(configured_lab(state, reasons)),
+                    selected_runner_id: None,
+                    generic_route: GenericRoutePolicySnapshot {
+                        command_supports_lab: false,
+                        automatic_authorized: false,
+                        selected_runner_id: None,
+                    },
+                    deferred_pressure_refusal: false,
+                    runner_admitted: false,
+                    auto_local_capacity_fallback: false,
+                },
+                Some(&denial),
+            )
+        };
+        for reasons in [
+            &["pressure"][..],
+            &["capacity_reached"],
+            &["capacity_reached", "pressure"],
+        ] {
+            let result = resolve("capacity_blocked", reasons)
+                .unwrap_or_else(|error| panic!("{reasons:?} must queue: {error:?}"));
+            assert!(result.queued_for_lab_admission(), "{reasons:?}");
+            let CookAdmissionDecision::Indeterminate { reason, .. } =
+                cook_admission_decision(&result)
+            else {
+                panic!("{reasons:?} must report queued Lab admission");
+            };
+            assert!(reason.starts_with("queued for Lab admission"), "{reason}");
+        }
+        let refusal = resolve("disconnected", &["not_connected"])
+            .expect_err("a disconnected Lab is a hard refusal");
+        assert!(
+            refusal.message.contains("Lab is unavailable"),
+            "{}",
+            refusal.message
+        );
+        assert!(
+            refusal.message.contains("not_connected"),
+            "{}",
+            refusal.message
+        );
+        assert!(!refusal.message.contains("pressure"), "{}", refusal.message);
+    }
+
     /// #17286: a configured but disconnected or stale Lab must never turn
     /// `--placement auto` Cook into controller execution. Preview and real
     /// admission reach the same typed refusal through one resolver.
