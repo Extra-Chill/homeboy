@@ -64,6 +64,13 @@ pub struct ConfigOutput {
     source: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     deleted: Option<bool>,
+    /// `config remove` dropped a key the typed config no longer knows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retired: Option<bool>,
+    /// Pointers present in `homeboy.json` that the normalized save dropped or
+    /// rewrote.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retired_keys: Option<Vec<String>>,
     /// Effective host placement policy and the layer it came from.
     #[serde(skip_serializing_if = "Option::is_none")]
     placement_policy: Option<Value>,
@@ -106,6 +113,8 @@ fn show(builtin: bool, pointer: Option<&str>) -> CmdResult<ConfigOutput> {
                 value: None,
                 source: None,
                 deleted: None,
+                retired: None,
+                retired_keys: None,
                 placement_policy: None,
             },
             0,
@@ -127,6 +136,8 @@ fn show(builtin: bool, pointer: Option<&str>) -> CmdResult<ConfigOutput> {
                 value: None,
                 source: None,
                 deleted: None,
+                retired: None,
+                retired_keys: None,
                 placement_policy: Some(serde_json::to_value(placement_policy)?),
             },
             0,
@@ -250,6 +261,8 @@ fn show_pointer(builtin: bool, pointer: &str) -> CmdResult<ConfigOutput> {
             value: Some(value),
             source: Some(source.to_string()),
             deleted: None,
+            retired: None,
+            retired_keys: None,
             placement_policy: None,
         },
         0,
@@ -322,6 +335,8 @@ fn set(pointer: &str, value_str: &str, string: bool) -> CmdResult<ConfigOutput> 
         homeboy::core::Error::internal_unexpected(format!("Failed to serialize config: {}", e))
     })?;
 
+    let known_json = config_json.clone();
+
     // Navigate to the pointer location and set the value
     homeboy::core::config::set_json_pointer(&mut config_json, &pointer, value.clone())?;
 
@@ -333,8 +348,20 @@ fn set(pointer: &str, value_str: &str, string: bool) -> CmdResult<ConfigOutput> 
             None,
         )
     })?;
+
+    // The typed model silently drops keys it does not know; refuse to report
+    // success for a value that would not be saved.
+    let round_trip = serde_json::to_value(&config).map_err(|e| {
+        homeboy::core::Error::internal_unexpected(format!("Failed to serialize config: {}", e))
+    })?;
+    if homeboy::core::config::get_json_pointer(&round_trip, &pointer)? != Some(&value) {
+        return Err(unknown_key_error(&known_json, &pointer));
+    }
+
+    let file_before = defaults::config_file_value("");
     // Save the config
     defaults::save_config(&config)?;
+    let retired_keys = dropped_file_keys(file_before.as_ref(), &round_trip, &pointer);
     let redacted_config = redacted_config_value(&config)?;
 
     Ok((
@@ -348,6 +375,8 @@ fn set(pointer: &str, value_str: &str, string: bool) -> CmdResult<ConfigOutput> 
             value: Some(value),
             source: None,
             deleted: None,
+            retired: None,
+            retired_keys,
             placement_policy: None,
         },
         0,
@@ -412,8 +441,21 @@ fn remove(pointer: &str) -> CmdResult<ConfigOutput> {
         homeboy::core::Error::internal_unexpected(format!("Failed to serialize config: {}", e))
     })?;
 
-    // Remove the value at the pointer
-    homeboy::core::config::remove_json_pointer(&mut config_json, &pointer)?;
+    let file_before = defaults::config_file_value("");
+
+    // Remove the value at the pointer. A key absent from the typed model but
+    // still present on disk is retired: the normalized save drops it.
+    let mut retired = false;
+    if let Err(error) = homeboy::core::config::remove_json_pointer(&mut config_json, &pointer) {
+        let on_disk = file_before
+            .as_ref()
+            .and_then(|file| homeboy::core::config::get_json_pointer(file, &pointer).ok()?)
+            .is_some();
+        if !on_disk {
+            return Err(error);
+        }
+        retired = true;
+    }
 
     // Convert back to HomeboyConfig
     config = serde_json::from_value(config_json).map_err(|e| {
@@ -425,6 +467,10 @@ fn remove(pointer: &str) -> CmdResult<ConfigOutput> {
     })?;
     // Save the config
     defaults::save_config(&config)?;
+    let saved = serde_json::to_value(&config).map_err(|e| {
+        homeboy::core::Error::internal_unexpected(format!("Failed to serialize config: {}", e))
+    })?;
+    let retired_keys = dropped_file_keys(file_before.as_ref(), &saved, &pointer);
     let redacted_config = redacted_config_value(&config)?;
 
     Ok((
@@ -438,10 +484,56 @@ fn remove(pointer: &str) -> CmdResult<ConfigOutput> {
             value: None,
             source: None,
             deleted: None,
+            retired: retired.then_some(true),
+            retired_keys,
             placement_policy: None,
         },
         0,
     ))
+}
+
+fn unknown_key_error(config: &Value, pointer: &str) -> homeboy::core::Error {
+    let suggestions = nearby_pointer_paths(config, pointer);
+    let mut error = homeboy::core::Error::validation_invalid_argument(
+        "pointer",
+        format!("Unknown config key {pointer}"),
+        None,
+        None,
+    );
+    if !suggestions.is_empty() {
+        error = error.with_hint(format!("Nearby valid paths: {}", suggestions.join(", ")));
+    }
+    error
+}
+
+/// Leaf pointers present in the on-disk file before a save but absent from
+/// the saved config, excluding the pointer the command itself targeted.
+fn dropped_file_keys(file: Option<&Value>, saved: &Value, target: &str) -> Option<Vec<String>> {
+    fn walk(
+        file: &Value,
+        saved: Option<&Value>,
+        prefix: &str,
+        target: &str,
+        out: &mut Vec<String>,
+    ) {
+        if prefix == target {
+            return;
+        }
+        match (file, saved) {
+            (Value::Object(file_map), Some(Value::Object(saved_map))) => {
+                for (key, value) in file_map {
+                    let child = format!("{prefix}/{}", escape_pointer_token(key));
+                    walk(value, saved_map.get(key), &child, target, out);
+                }
+            }
+            (_, Some(_)) => {}
+            (_, None) => out.push(prefix.to_string()),
+        }
+    }
+
+    let mut out = Vec::new();
+    walk(file?, Some(saved), "", target, &mut out);
+    (!out.is_empty()).then_some(out)
 }
 
 fn redacted_config_value(config: &defaults::HomeboyConfig) -> homeboy::core::Result<Value> {
@@ -479,6 +571,8 @@ fn reset() -> CmdResult<ConfigOutput> {
             value: None,
             source: None,
             deleted: Some(deleted),
+            retired: None,
+            retired_keys: None,
             placement_policy: None,
         },
         0,
@@ -500,6 +594,8 @@ fn path() -> CmdResult<ConfigOutput> {
             value: None,
             source: None,
             deleted: None,
+            retired: None,
+            retired_keys: None,
             placement_policy: None,
         },
         0,
@@ -662,6 +758,118 @@ mod tests {
             assert_eq!(builtin_only.source.as_deref(), Some("builtin"));
             assert_eq!(builtin_only.path, None);
         });
+    }
+
+    /// #20347: `set` and `remove` answer from the file, not only the typed
+    /// model — unknown keys are rejected and retired keys can be removed.
+    #[test]
+    fn set_and_remove_reject_unknown_keys_and_drop_retired_ones() {
+        enum Op {
+            Set(&'static str, &'static str),
+            Remove(&'static str),
+        }
+        struct Case {
+            name: &'static str,
+            op: Op,
+            ok: bool,
+            retired: Option<bool>,
+            // (pointer, expected value on disk; None = absent)
+            disk: Option<(&'static str, Option<Value>)>,
+        }
+        let initial =
+            r#"{"notifications":{"default_transport":"sample"},"zz_retired":{"key":true}}"#;
+        let cases = [
+            Case {
+                name: "unknown set fails and writes nothing",
+                op: Op::Set("/zz_test/key", "\"val\""),
+                ok: false,
+                retired: None,
+                disk: None,
+            },
+            Case {
+                name: "retired remove succeeds and drops the key",
+                op: Op::Remove("/zz_retired/key"),
+                ok: true,
+                retired: Some(true),
+                disk: Some(("/zz_retired", None)),
+            },
+            Case {
+                name: "absent remove is still not found",
+                op: Op::Remove("/zz_missing/key"),
+                ok: false,
+                retired: None,
+                disk: None,
+            },
+            Case {
+                name: "known set still works",
+                op: Op::Set("/notifications/default_transport", "\"other\""),
+                ok: true,
+                retired: None,
+                disk: Some((
+                    "/notifications/default_transport",
+                    Some(serde_json::json!("other")),
+                )),
+            },
+            Case {
+                name: "known remove still works",
+                op: Op::Remove("/notifications/default_transport"),
+                ok: true,
+                retired: None,
+                disk: Some(("/notifications/default_transport", None)),
+            },
+        ];
+
+        for case in cases {
+            homeboy::core::test_support::with_isolated_home(|home| {
+                let path = home.path().join(".config/homeboy/homeboy.json");
+                std::fs::create_dir_all(path.parent().expect("config parent")).expect("config dir");
+                std::fs::write(&path, initial).expect("config file");
+
+                let result = match case.op {
+                    Op::Set(pointer, value) => set(pointer, value, false),
+                    Op::Remove(pointer) => remove(pointer),
+                };
+                let on_disk = std::fs::read_to_string(&path).expect("read config");
+
+                match result {
+                    Ok((output, _)) => {
+                        assert!(case.ok, "{}: expected failure", case.name);
+                        assert_eq!(output.retired, case.retired, "{}", case.name);
+                        if case.ok && case.name.starts_with("known") {
+                            assert_eq!(
+                                output.retired_keys,
+                                Some(vec!["/zz_retired".to_string()]),
+                                "{}: save reports the retired key it dropped",
+                                case.name
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        assert!(!case.ok, "{}: unexpected error {error:?}", case.name);
+                        assert_eq!(on_disk, initial, "{}: file must be untouched", case.name);
+                        if let Op::Set(pointer, _) = case.op {
+                            assert!(
+                                error
+                                    .message
+                                    .contains(&format!("Unknown config key {pointer}")),
+                                "{}: {error:?}",
+                                case.name
+                            );
+                        }
+                    }
+                }
+
+                if let Some((pointer, expected)) = &case.disk {
+                    let file: Value = serde_json::from_str(&on_disk).expect("parse config");
+                    assert_eq!(
+                        file.pointer(pointer).cloned(),
+                        *expected,
+                        "{}: disk value at {pointer}",
+                        case.name
+                    );
+                }
+            });
+        }
     }
 
     /// #13635: an unscoped `config show` keeps the multi-line binary-upgrade
