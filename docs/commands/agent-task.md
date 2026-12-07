@@ -1463,7 +1463,14 @@ Cook's gates follow its attempt runner) unless the global
 controller and `--placement lab` on the ready Lab runner, and
 `lab-or-local` is refused. The recover report's `gate_placement` (and
 the human summary's `Gate placement:` line) names where the regate's
-gates run. `--regate` explicitly selects the newest candidate-bearing
+gates run. `recover --candidate-ref <sha>` places its adoption gates
+the same way, and the adopted promotion's provenance records the
+override as operator authority. Any other recovery step whose recorded
+gates run elsewhere refuses a `--placement` before doing any work and
+names `recover --regate --placement <p>` instead of dropping it. A
+recover that ran gates and failed reports their verdict (failed gates,
+their run and Lab job) as `agent_task.recover_gates_failed`.
+`--regate` explicitly selects the newest candidate-bearing
 attempt, even when a later attempt was cancelled; an exact attempt ID
 selects that candidate.
 
