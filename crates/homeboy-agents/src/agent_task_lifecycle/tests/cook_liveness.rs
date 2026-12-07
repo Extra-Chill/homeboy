@@ -196,6 +196,139 @@ fn terminal_continuation_distinguishes_pending_progress_and_stall() {
     }
 }
 
+fn heartbeat(
+    store: &AgentTaskLifecycleStore,
+    run_id: &str,
+    runner_job_id: Option<&str>,
+    queued: bool,
+) {
+    super::super::durable_progress::record_promotion_gate_heartbeat_in_store(
+        store,
+        run_id,
+        &crate::agent_task_gate::AgentTaskGateLiveStatus {
+            runner_job_id: runner_job_id.map(str::to_string),
+            admission_wait: queued.then(|| crate::agent_task_gate::GateAdmissionWait {
+                waiting_for: "queued_for_runner_capacity".into(),
+                next_check_at: chrono::Utc::now(),
+                cpu_weight: None,
+                weight_source: None,
+            }),
+            output_tail: "running".into(),
+            ..Default::default()
+        },
+    )
+    .expect("gate heartbeat");
+}
+
+/// #20227: a pass whose wall time passed the deadline only while it waited
+/// in the admission queue has spent no execution deadline, so neither the
+/// verdict nor its enforcer fences it.
+#[test]
+fn admission_queue_time_never_spends_the_continuation_deadline() {
+    let context = homeboy_core::test_support::HermeticTestContext::new();
+    let store = AgentTaskLifecycleStore::new(context.path_roots());
+    let run_id = "cook-queued-past-deadline";
+    gating_record(&store, run_id);
+    // Queued for runner capacity from one minute into the pass until now.
+    heartbeat(&store, run_id, Some("job-queued"), true);
+    let mut record = store.read_record(run_id).expect("record");
+    let wall = COOK_CONTINUATION_DEADLINE_SECONDS as i64 + 3600;
+    let started = chrono::Utc::now() - chrono::Duration::seconds(wall);
+    let progress = &mut record.metadata["promotion_progress"];
+    progress["started_at"] = json!(started.to_rfc3339());
+    progress["execution_clock"]["queued_since"] =
+        json!((started + chrono::Duration::seconds(60)).to_rfc3339());
+    store.write_record(&record).expect("aged queued pass");
+
+    let now = chrono::Utc::now();
+    assert!(cook_live_phase_at(&record, now)
+        .and_then(|live| live.continuation_elapsed_seconds)
+        .is_some_and(|elapsed| elapsed < 120));
+    assert!(cook_continuation_stall_at(&record, now).is_none());
+    assert!(enforce_cook_continuation_deadline_in_store(&store, run_id)
+        .expect("enforcer")
+        .is_none());
+
+    // Admission ends: the closed queued interval still never counts.
+    heartbeat(&store, run_id, Some("job-queued"), false);
+    let record = store.read_record(run_id).expect("record");
+    assert!(
+        record.metadata["promotion_progress"]["execution_clock"]["queued_seconds"]
+            .as_u64()
+            .is_some_and(|queued| queued as i64 >= wall - 120),
+        "{}",
+        record.metadata["promotion_progress"]
+    );
+    assert!(cook_continuation_stall_at(&record, chrono::Utc::now()).is_none());
+    assert!(record.metadata.get("cook_controller_failure").is_none());
+
+    // The same wall time spent executing is past the deadline.
+    let mut executing = record.clone();
+    executing.metadata["promotion_progress"]["execution_clock"] = json!({});
+    let stall = cook_continuation_stall_at(&executing, chrono::Utc::now()).expect("deadline");
+    assert_eq!(stall.reason, CookStallReason::DeadlineExceeded);
+}
+
+/// #20227: a gate whose runner job is replaced for the same attempt records
+/// one `gate_restarted` (attempt, old job -> new job, reason), and status
+/// shows the restart count and the last reason.
+#[test]
+fn replaced_gate_runner_job_records_one_gate_restart_status_shows() {
+    let context = homeboy_core::test_support::HermeticTestContext::new();
+    let store = AgentTaskLifecycleStore::new(context.path_roots());
+    let run_id = "cook-gate-restart";
+    gating_record(&store, run_id);
+    heartbeat(&store, run_id, Some("job-old"), false);
+    heartbeat(&store, run_id, Some("job-old"), false);
+    heartbeat(&store, run_id, Some("job-new"), true);
+    heartbeat(&store, run_id, Some("job-new"), false);
+
+    let record = store.read_record(run_id).expect("record");
+    let live = cook_live_phase_at(&record, chrono::Utc::now()).expect("live phase");
+    assert_eq!(live.gate_restart_count, Some(1));
+    let restart = live.last_gate_restart.clone().expect("last restart");
+    assert_eq!(restart["event"], "gate_restarted");
+    assert_eq!(restart["attempt"], 2);
+    assert_eq!(restart["old_runner_job_id"], "job-old");
+    assert_eq!(restart["new_runner_job_id"], "job-new");
+    assert_eq!(restart["reason"], "runner_job_replaced");
+    assert!(
+        live.summary.contains("gate restarted 1x") && live.summary.contains("job-old -> job-new"),
+        "{}",
+        live.summary
+    );
+    let events = logs_in_store(&store, run_id).expect("logs").events;
+    let restarts = events
+        .iter()
+        .filter(|event| event.kind == "gate.restarted")
+        .collect::<Vec<_>>();
+    assert_eq!(restarts.len(), 1, "{events:?}");
+    assert_eq!(
+        restarts[0].data["gate_restarted"]["new_runner_job_id"],
+        "job-new"
+    );
+
+    // The gate started again: its next job is a rerun of the same gate.
+    record_promotion_gate_start_in_store(
+        &store,
+        run_id,
+        "npm test",
+        PromotionGatePosition {
+            ordinal: Some(2),
+            total: 3,
+            base_replay: true,
+        },
+    )
+    .expect("gate restart");
+    heartbeat(&store, run_id, Some("job-third"), false);
+    let live = cook_live_phase_at(&store.read_record(run_id).unwrap(), chrono::Utc::now())
+        .expect("live phase");
+    assert_eq!(live.gate_restart_count, Some(2));
+    let restart = live.last_gate_restart.expect("last restart");
+    assert_eq!(restart["reason"], "gate_rerun");
+    assert_eq!(restart["attempt"], 3);
+}
+
 #[test]
 fn finished_promotion_has_no_live_gate_and_no_stall() {
     let context = homeboy_core::test_support::HermeticTestContext::new();

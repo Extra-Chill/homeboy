@@ -327,6 +327,9 @@ pub(super) fn compact_control_plane_status(value: Value) -> Value {
         "live_phase": bounded_control_plane_value(&value["live_phase"]),
         "recoverable": value.get("recoverable"),
     });
+    if let Some(stall) = value.get("continuation_stall") {
+        compact["continuation_stall"] = bounded_control_plane_value(stall);
+    }
     let telemetry_key = homeboy_lab_contract::LAB_HOST_TELEMETRY_KEY;
     if let Some(telemetry) = value
         .get(telemetry_key)

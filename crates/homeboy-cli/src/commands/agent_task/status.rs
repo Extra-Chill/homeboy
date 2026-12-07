@@ -499,6 +499,10 @@ fn attach_live_cook_observation(value: &mut Value, record: &AgentTaskRunRecord) 
     if let Some(phase) = agent_task_lifecycle::cook_live_phase(record) {
         value["live_phase"] = json!(phase);
     }
+    // The verdict the deadline enforcer acts on (#20227).
+    if let Some(stall) = agent_task_lifecycle::cook_continuation_stall(record) {
+        value["continuation_stall"] = json!(stall);
+    }
 }
 
 /// The latest admitted recovery step (for example `recover --regate`) and its

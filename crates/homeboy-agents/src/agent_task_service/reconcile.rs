@@ -510,6 +510,38 @@ pub(super) fn reconcile_stranded_terminal_cooks(
     Ok(())
 }
 
+/// Enforce the Cook continuation deadline on this sweep (#20227). The verdict
+/// is [`agent_task_lifecycle::cook_continuation_stall`], the one `status`,
+/// `diagnose` and `recover` read; the enforcer reads it and alone decides.
+/// One run that cannot be fenced does not stop the sweep.
+pub(super) fn enforce_cook_continuation_deadlines(store: &LifecycleStore) -> Result<()> {
+    for record in store.read_records()? {
+        // Only a Cook an owner still carries has a pass to enforce.
+        if agent_task_lifecycle::cook_live_phase(&record).is_none() {
+            continue;
+        }
+        match agent_task_lifecycle::enforce_cook_continuation_deadline_in_store(
+            store,
+            &record.run_id,
+        ) {
+            Ok(Some(stall)) => homeboy_core::log_status!(
+                "agent-task",
+                "Run {} fenced: {}",
+                record.run_id,
+                stall.message
+            ),
+            Ok(None) => {}
+            Err(error) => homeboy_core::log_status!(
+                "agent-task",
+                "Run {} continuation deadline enforcement failed: {}",
+                record.run_id,
+                error
+            ),
+        }
+    }
+    Ok(())
+}
+
 pub fn reconcile_stale_active_runs(dry_run: bool) -> Result<AgentTaskReconcileReport> {
     // One store for the whole sweep. Every run this classifies, expires, and
     // cancels is decided from a record read here; a decision taken against one
@@ -523,6 +555,7 @@ pub fn reconcile_stale_active_runs(dry_run: bool) -> Result<AgentTaskReconcileRe
     let report = discover_runs(AgentTaskDiscoveryFilter::Active)?;
 
     if !dry_run {
+        enforce_cook_continuation_deadlines(&lifecycle_store)?;
         reconcile_stranded_terminal_cooks(
             &lifecycle_store,
             super::cook_recipe::schedule_terminal_cook_continuation,

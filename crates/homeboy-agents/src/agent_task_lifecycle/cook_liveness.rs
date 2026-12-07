@@ -6,8 +6,10 @@
 //! controller phase change (`cook_progress`). [`cook_live_phase_at`] is the
 //! one projection of those records that `status`, `diagnose` and `recover`
 //! read, and [`cook_continuation_stall_at`] is the one stall decision: status
-//! reports it, diagnose names it as the root cause, and recover takes the
-//! continuation over when it holds.
+//! reports it, diagnose names it as the root cause, recover takes the
+//! continuation over when it holds, and the daemon sweep enforces it once the
+//! pass is past its execution deadline
+//! ([`enforce_cook_continuation_deadline_in_store`], #20227).
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -24,8 +26,9 @@ pub const COOK_CONTINUATION_STALL_SCHEMA: &str = "homeboy/cook-continuation-stal
 /// stays silent this long is already terminated by its own supervisor.
 pub const COOK_CONTINUATION_STALL_SECONDS: u64 = 5 * 60;
 
-/// The longest one publication/continuation pass may run, gates, retries and
-/// base replays included, before it is treated as stuck.
+/// The longest one publication/continuation pass may execute, gates, retries
+/// and base replays included, before it is fenced. Time the pass waits in an
+/// admission queue does not count (#20227).
 pub const COOK_CONTINUATION_DEADLINE_SECONDS: u64 = 3 * 60 * 60;
 
 /// The phase a running Cook is in, from its durable progress records.
@@ -75,6 +78,13 @@ pub struct CookLivePhase {
     /// The pre-agent base gate the Cook is on, when it is in base gating.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_gate: Option<super::CookBaseGate>,
+    /// Gate runner jobs replaced for this pass (#20227).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gate_restart_count: Option<u64>,
+    /// The latest `gate_restarted` record: attempt, old and new runner job,
+    /// and reason.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_gate_restart: Option<Value>,
 }
 
 /// Why a continuation reads as stalled.
@@ -162,6 +172,15 @@ pub fn cook_live_phase_at(
     let continuation_started_at = promotion
         .and_then(|progress| text(progress, "started_at"))
         .or_else(|| claim_progress.cloned());
+    // The pass deadline reads execution time: admission-queue intervals the
+    // promotion recorded never count (#20227).
+    let execution_clock: homeboy_core::execution_clock::RecordedExecutionClock = promotion
+        .and_then(|progress| serde_json::from_value(progress["execution_clock"].clone()).ok())
+        .unwrap_or_default();
+    let continuation_elapsed_seconds = continuation_started_at
+        .as_deref()
+        .and_then(parse)
+        .map(|started| execution_clock.elapsed_seconds(started, now));
     let last_progress_at = [promotion, cook]
         .into_iter()
         .flatten()
@@ -194,6 +213,19 @@ pub fn cook_live_phase_at(
             wait.waiting_for, wait.next_check_at
         ));
     }
+    let restarts = promotion
+        .map(|progress| &progress["gate_restarts"])
+        .filter(|restarts| restarts["count"].as_u64().unwrap_or(0) > 0);
+    let gate_restart_count = restarts.and_then(|restarts| restarts["count"].as_u64());
+    let last_gate_restart = restarts
+        .map(|restarts| restarts["last"].clone())
+        .filter(|last| !last.is_null());
+    if let (Some(count), Some(last)) = (gate_restart_count, &last_gate_restart) {
+        summary.push_str(&format!(
+            "; gate restarted {count}x, last: {}",
+            last["message"].as_str().unwrap_or("runner job replaced")
+        ));
+    }
     Some(CookLivePhase {
         schema: COOK_LIVE_PHASE_SCHEMA,
         phase,
@@ -202,7 +234,7 @@ pub fn cook_live_phase_at(
         gate_ordinal,
         gate_total,
         base_replay,
-        continuation_elapsed_seconds: seconds_since(continuation_started_at.as_deref(), now),
+        continuation_elapsed_seconds,
         continuation_started_at,
         phase_started_at,
         phase_elapsed_seconds,
@@ -227,6 +259,8 @@ pub fn cook_live_phase_at(
         continuation_retry_limit: continuation_owner
             .map(|_| crate::agent_task_service::MAX_CONTINUATION_RETRIES),
         base_gate,
+        gate_restart_count,
+        last_gate_restart,
     })
 }
 
@@ -249,12 +283,8 @@ pub fn cook_continuation_stall_at(
     {
         return None;
     }
+    // An exceeded deadline is enforced, so it outranks a quiet owner.
     let (reason, threshold_seconds) = if live
-        .idle_seconds
-        .is_some_and(|idle| idle > COOK_CONTINUATION_STALL_SECONDS)
-    {
-        (CookStallReason::NoProgress, COOK_CONTINUATION_STALL_SECONDS)
-    } else if live
         .continuation_elapsed_seconds
         .is_some_and(|elapsed| elapsed > COOK_CONTINUATION_DEADLINE_SECONDS)
     {
@@ -262,6 +292,11 @@ pub fn cook_continuation_stall_at(
             CookStallReason::DeadlineExceeded,
             COOK_CONTINUATION_DEADLINE_SECONDS,
         )
+    } else if live
+        .idle_seconds
+        .is_some_and(|idle| idle > COOK_CONTINUATION_STALL_SECONDS)
+    {
+        (CookStallReason::NoProgress, COOK_CONTINUATION_STALL_SECONDS)
     } else {
         return None;
     };
@@ -280,7 +315,7 @@ pub fn cook_continuation_stall_at(
             live.summary
         ),
         CookStallReason::DeadlineExceeded => format!(
-            "Cook continuation exceeded its {} deadline after {} while {}",
+            "Cook continuation exceeded its {} execution deadline after {} while {}",
             minutes(threshold_seconds),
             minutes(live.continuation_elapsed_seconds.unwrap_or_default()),
             live.summary
@@ -381,8 +416,70 @@ pub fn fence_stalled_cook_continuation_in_store(
     lifecycle_store: &super::AgentTaskLifecycleStore,
     run_id: &str,
 ) -> homeboy_core::Result<Option<CookContinuationStall>> {
+    fence_cook_continuation_in_store(lifecycle_store, run_id, "recover", |_| true)
+}
+
+/// Error code of the failure the deadline enforcer records.
+pub const COOK_DEADLINE_EXCEEDED_CODE: &str = "deadline_exceeded";
+
+/// The one enforcer of [`COOK_CONTINUATION_DEADLINE_SECONDS`] (#20227). When
+/// [`cook_continuation_stall_at`] reads `run_id` as past its execution
+/// deadline, fence its owner through the same path `recover` uses, fail the
+/// fenced continuation, and record a `deadline_exceeded` controller failure
+/// naming the one `recover` command. The candidate stays retained: recover
+/// rearms the failed continuation and resumes its delivery.
+pub fn enforce_cook_continuation_deadline_in_store(
+    lifecycle_store: &super::AgentTaskLifecycleStore,
+    run_id: &str,
+) -> homeboy_core::Result<Option<CookContinuationStall>> {
+    let Some(stall) = fence_cook_continuation_in_store(
+        lifecycle_store,
+        run_id,
+        "the deadline enforcer",
+        |stall| stall.reason == CookStallReason::DeadlineExceeded,
+    )?
+    else {
+        return Ok(None);
+    };
+    let failure = serde_json::json!({
+        "error_code": COOK_DEADLINE_EXCEEDED_CODE,
+        "message": stall.message,
+        "next_action": stall.next_action,
+        "candidate_retained": true,
+        "details": { "stall": stall },
+    });
     let record = lifecycle_store.read_record(run_id)?;
-    let Some(stall) = cook_continuation_stall(&record) else {
+    if record.cook_continuation_work().is_none() {
+        super::record_cook_controller_failure_in_store(lifecycle_store, run_id, &failure)?;
+        return Ok(Some(stall));
+    }
+    let diagnostic = format!("{COOK_DEADLINE_EXCEEDED_CODE}: {}", stall.message);
+    lifecycle_store.advance_cook_continuation(run_id, |record, continuation, _| {
+        if let Some(work) = continuation
+            .work
+            .as_mut()
+            .filter(|work| matches!(work.stage, super::CookContinuationStage::Claimed { .. }))
+        {
+            work.stage = super::CookContinuationStage::Failed {
+                diagnostic: diagnostic.clone(),
+            };
+        }
+        record
+            .ensure_metadata_object()
+            .insert("cook_controller_failure".to_string(), failure.clone());
+        true
+    })?;
+    Ok(Some(stall))
+}
+
+fn fence_cook_continuation_in_store(
+    lifecycle_store: &super::AgentTaskLifecycleStore,
+    run_id: &str,
+    fenced_by: &str,
+    enforce: impl FnOnce(&CookContinuationStall) -> bool,
+) -> homeboy_core::Result<Option<CookContinuationStall>> {
+    let record = lifecycle_store.read_record(run_id)?;
+    let Some(stall) = cook_continuation_stall(&record).filter(enforce) else {
         return Ok(None);
     };
     let owners = [
@@ -418,7 +515,7 @@ pub fn fence_stalled_cook_continuation_in_store(
         "terminal",
         None,
         Some(&format!(
-            "stalled continuation owner fenced by recover: {}",
+            "stalled continuation owner fenced by {fenced_by}: {}",
             stall.message
         )),
         None,
