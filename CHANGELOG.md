@@ -4,6 +4,15 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.536.2] - 2026-12-07
+
+### Fixed
+- mint fresh hydration runner-exec IDs when a prior pass is terminal
+- fast-forward an unmoved PR head instead of re-verifying against the moved base branch
+- carry controller-only component extensions into Cook's injected lint gate
+- print the human plan for cook --preview by default
+- don't treat extra non-configured remotes as a Cook repository identity conflict
+
 ## [0.536.1] - 2026-12-07
 
 ### Fixed
