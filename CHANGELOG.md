@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.536.1] - 2026-12-07
+
+### Fixed
+- reject unknown keys on set and remove retired keys from the file
+
 ## [0.536.0] - 2026-12-07
 
 ### Changed
