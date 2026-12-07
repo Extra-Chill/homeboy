@@ -3372,6 +3372,7 @@ fn validate_step_inputs<'a>(
             Ok(None)
         }
         CookRecoveryStep::Repair => Err(gate_failed_publication_refusal(&plan.run_id)),
+        CookRecoveryStep::BaselineRed { .. } => Err(baseline_red_publication_refusal(&plan.run_id)),
         other => refuse(
             field,
             format!(
@@ -3391,8 +3392,8 @@ fn gate_failed_publication_refusal(run_id: &str) -> Error {
     let local = format!("homeboy agent-task recover {id} --regate --placement local");
     let promotion =
         format!("homeboy agent-task recover {id} --regate --promotion @FILE --reason '<TEXT>'");
-    let mut error = Error::validation_invalid_argument(
-        "publish",
+    deterministic_gate_publication_refusal(
+        run_id,
         format!(
             "the Cook's candidate failed its deterministic gates (recovery step `repair`); \
              `--evidence` and `--publish-partial` do not override failed gates. To judge this \
@@ -3400,10 +3401,41 @@ fn gate_failed_publication_refusal(run_id: &str) -> Error {
              (or `--placement lab` when a different Lab runner is ready), or record \
              candidate-bound proof with `{promotion}`"
         ),
+        vec![local, promotion],
+    )
+}
+
+/// A `gate_baseline_red` candidate's recorded gates are red on base, so
+/// free-text evidence cannot publish it either. Name the replacement-gate
+/// regate on the existing candidate instead of a fresh Cook (#20366).
+fn baseline_red_publication_refusal(run_id: &str) -> Error {
+    deterministic_gate_publication_refusal(
+        run_id,
+        format!(
+            "the Cook's candidate has deterministic gates that are red on base (recovery step \
+             `regate`); `--evidence` and `--publish-partial` do not override base-red gates. \
+             To judge this candidate without a provider attempt, run {}",
+            baseline_red_next_steps(run_id)
+        ),
+        vec![baseline_red_regate_command(run_id)],
+    )
+}
+
+/// Refuse publication inputs on a candidate its deterministic gates judge;
+/// the first hint is the `next_command`.
+fn deterministic_gate_publication_refusal(
+    run_id: &str,
+    message: String,
+    hints: Vec<String>,
+) -> Error {
+    let next_command = hints.first().cloned();
+    let mut error = Error::validation_invalid_argument(
+        "publish",
+        message,
         Some(run_id.to_string()),
-        Some(vec![local.clone(), promotion]),
+        Some(hints),
     );
-    error.details["next_command"] = serde_json::json!(local);
+    error.details["next_command"] = serde_json::json!(next_command);
     error
 }
 
@@ -3956,37 +3988,57 @@ mod tests {
         );
     }
 
-    /// #20366: `--evidence` on a `gate_failed` Cook names the candidate-bound
-    /// regate paths instead of pointing back at plain `recover`.
+    /// #20366: publication inputs on a Cook its deterministic gates judge
+    /// name the candidate-bound regate paths instead of pointing back at
+    /// plain `recover`.
     #[test]
-    fn gate_failed_evidence_refusal_names_candidate_bound_regate_paths() {
-        let mut plan = CookRecoveryPlan {
-            cook_id: "cook-20366".to_string(),
-            run_id: "run-20366".to_string(),
-            status: "gate_failed".to_string(),
-            step: CookRecoveryStep::Repair,
-        };
-        let publish = CookPublishRequest {
-            evidence: Some("proof".to_string()),
-            ..CookPublishRequest::default()
-        };
-        let error = validate_step_inputs(&mut plan, &CookRecoveryOverrides::default(), &publish)
-            .expect_err("evidence cannot override failed gates");
-        assert_eq!(
-            error.details["next_command"],
-            "homeboy agent-task recover run-20366 --regate --placement local"
-        );
-        assert!(
-            error.message.contains("--regate --promotion @FILE"),
-            "{}",
-            error.message
-        );
-        assert!(
-            !error.message.contains("without these inputs first"),
-            "{}",
-            error.message
-        );
-        assert_eq!(plan.step, CookRecoveryStep::Repair);
+    fn gate_judged_evidence_refusal_names_candidate_bound_regate_paths() {
+        let cases = [
+            (
+                "gate_failed",
+                CookRecoveryStep::Repair,
+                "homeboy agent-task recover run-20366 --regate --placement local",
+                "--regate --promotion @FILE",
+            ),
+            (
+                "gate_baseline_red",
+                CookRecoveryStep::BaselineRed {
+                    reason: "gate_baseline_red".to_string(),
+                },
+                "homeboy agent-task recover run-20366 --regate --verify '<COMMAND>'",
+                "--regate --reason '<TEXT>'",
+            ),
+        ];
+        for (status, step, next_command, alternative) in cases {
+            let mut plan = CookRecoveryPlan {
+                cook_id: "cook-20366".to_string(),
+                run_id: "run-20366".to_string(),
+                status: status.to_string(),
+                step: step.clone(),
+            };
+            for publish in [
+                CookPublishRequest {
+                    evidence: Some("proof".to_string()),
+                    ..CookPublishRequest::default()
+                },
+                CookPublishRequest {
+                    partial: true,
+                    ..CookPublishRequest::default()
+                },
+            ] {
+                let error =
+                    validate_step_inputs(&mut plan, &CookRecoveryOverrides::default(), &publish)
+                        .expect_err("publication inputs cannot override deterministic gates");
+                assert_eq!(error.details["next_command"], next_command, "{status}");
+                assert!(error.message.contains(alternative), "{}", error.message);
+                assert!(
+                    !error.message.contains("without these inputs first"),
+                    "{}",
+                    error.message
+                );
+                assert_eq!(plan.step, step);
+            }
+        }
     }
 
     /// #20304: publishing a gate-green candidate re-verifies it on a moved
