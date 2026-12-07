@@ -440,6 +440,11 @@ pub fn ssh_host_key_rejected(text: &str) -> bool {
 
 /// Check if an SSH failure is a transient connection error worth retrying.
 pub fn is_transient_ssh_error(output: &CommandOutput) -> bool {
+    // A cancelled caller asked the run to stop; retrying would restart it.
+    if output.observation == super::CommandObservation::Cancelled {
+        return false;
+    }
+
     // An authentication denial also exits 255, and no amount of retrying
     // changes it: the host is waiting for an operator, not for another
     // connection attempt.

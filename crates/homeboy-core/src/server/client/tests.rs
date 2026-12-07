@@ -1157,3 +1157,169 @@ fn materialized_env_keeps_large_cook_payloads_off_the_probe_command() {
         "test payload must exceed argv safety margin"
     );
 }
+
+#[cfg(unix)]
+fn wait_for_path(path: &std::path::Path, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !path.exists() {
+        assert!(Instant::now() < deadline, "waiting for {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(unix)]
+fn read_pids(path: &std::path::Path) -> Vec<u32> {
+    std::fs::read_to_string(path)
+        .expect("recorded pids")
+        .split_whitespace()
+        .map(|pid| pid.parse().expect("numeric pid"))
+        .collect()
+}
+
+#[cfg(unix)]
+fn wait_until_gone(pids: &[u32], within: Duration) -> Vec<u32> {
+    let deadline = Instant::now() + within;
+    loop {
+        let survivors: Vec<u32> = pids
+            .iter()
+            .copied()
+            .filter(|pid| homeboy_engine_primitives::command::process_is_running(*pid))
+            .collect();
+        if survivors.is_empty() || Instant::now() >= deadline {
+            return survivors;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// A non-pty SSH session delivers no SIGHUP when the client dies: sshd exits
+/// and the wrapper is reparented. The wrapper must notice its session parent
+/// is gone and tear down the command group itself (#20343).
+#[cfg(unix)]
+#[test]
+fn owned_remote_wrapper_cleans_up_when_its_session_parent_is_killed() {
+    let fixture = tempfile::tempdir().expect("session fixture");
+    let wrapper_pid = fixture.path().join("wrapper.pid");
+    let payload_pids = fixture.path().join("payload.pids");
+    let wrapped = wrap_owned_remote_command(&format!(
+        "sleep 60 & printf '%s %s' \"$$\" \"$!\" > {staging}; mv {staging} {target}; wait",
+        staging =
+            crate::engine::shell::quote_path(&format!("{}.tmp", payload_pids.to_string_lossy())),
+        target = crate::engine::shell::quote_path(&payload_pids.to_string_lossy()),
+    ));
+    // The outer shell stands in for the sshd session that owns the wrapper.
+    let mut session = Command::new("sh")
+        .args([
+            "-c",
+            "sh -c \"$1\" & printf '%s' \"$!\" > \"$2\"; wait",
+            "sh",
+            &wrapped,
+            &wrapper_pid.to_string_lossy(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn session stand-in");
+
+    wait_for_path(&payload_pids, "remote payload readiness");
+    wait_for_path(&wrapper_pid, "wrapper pid");
+    let mut pids = read_pids(&payload_pids);
+    pids.extend(read_pids(&wrapper_pid));
+
+    session.kill().expect("SIGKILL session stand-in");
+    session.wait().expect("reap session stand-in");
+
+    let survivors = wait_until_gone(&pids, Duration::from_secs(5));
+    for pid in &survivors {
+        unsafe { libc::kill(*pid as libc::pid_t, libc::SIGKILL) };
+    }
+    assert!(
+        survivors.is_empty(),
+        "remote command outlived its SSH session: {survivors:?}"
+    );
+}
+
+/// SIGTERM to `homeboy ssh` (for example from `timeout`) must end the piped
+/// stdin execution promptly and reap the ssh child instead of waiting for the
+/// remote command to finish (#20343).
+#[cfg(unix)]
+#[test]
+fn sigterm_ends_piped_stdin_ssh_execution_and_reaps_the_child() {
+    const FIXTURE: &str = "HOMEBOY_TEST_SSH_PIPED_SIGTERM_DIR";
+    let Some(dir) = std::env::var_os(FIXTURE) else {
+        // The signal latch is process-wide, so send the real signal only in a
+        // fixture process running this test alone, with a fake `ssh` on PATH.
+        let fixture = tempfile::tempdir().expect("ssh fixture");
+        homeboy_test_support::write_executable(
+            &fixture.path().join("ssh"),
+            &format!(
+                "#!/bin/sh\nfor argument do remote_command=$argument; done\nprintf '%s' \"$$\" > \"${FIXTURE}/ssh.pid\"\nexec /bin/sh -c \"$remote_command\"\n"
+            ),
+            0o755,
+        )
+        .expect("write fake ssh");
+        let path = format!(
+            "{}:{}",
+            fixture.path().display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let (_, module) = module_path!().split_once("::").expect("test module path");
+        let test = format!("{module}::sigterm_ends_piped_stdin_ssh_execution_and_reaps_the_child");
+        let output = Command::new(std::env::current_exe().expect("test executable"))
+            .args(["--exact", &test])
+            .env(FIXTURE, fixture.path())
+            .env("PATH", path)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run isolated SIGTERM test");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "SIGTERM fixture failed: {stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    };
+
+    let dir = std::path::PathBuf::from(dir);
+    let ready = dir.join("ready");
+    let ready_wait = ready.clone();
+    let foreground_pid = unsafe { libc::getpid() };
+    let interrupter = std::thread::spawn(move || {
+        wait_for_path(&ready_wait, "remote command readiness");
+        assert_eq!(unsafe { libc::kill(foreground_pid, libc::SIGTERM) }, 0);
+    });
+    let client = SshClient {
+        host: "fixture.invalid".to_string(),
+        user: "tester".to_string(),
+        port: 22,
+        identity_file: None,
+        auth: None,
+        is_local: false,
+        env: HashMap::new(),
+    };
+
+    let started = Instant::now();
+    let output = client.execute_with_piped_stdin(&format!(
+        "printf '%s' \"$$\" > \"${FIXTURE}/payload.pid\"; : > \"${FIXTURE}/ready\"; sleep 20"
+    ));
+    let elapsed = started.elapsed();
+    interrupter.join().expect("interrupter");
+
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "SIGTERM did not end the execution promptly: {elapsed:?}"
+    );
+    assert_eq!(output.exit_code, 143, "{}", output.stderr);
+    assert!(!output.success);
+    assert_eq!(output.observation, CommandObservation::Cancelled);
+    assert!(output.stderr.contains("interrupted by signal 15"));
+    let mut pids = read_pids(&dir.join("ssh.pid"));
+    pids.extend(read_pids(&dir.join("payload.pid")));
+    assert_eq!(
+        wait_until_gone(&pids, Duration::from_secs(2)),
+        Vec::<u32>::new(),
+        "ssh child or remote command survived SIGTERM"
+    );
+}
