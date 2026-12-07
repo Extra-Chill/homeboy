@@ -63,9 +63,12 @@ pub(super) fn external_resolution(
     base: &str,
     promotion: Option<&AgentTaskPromotionReport>,
 ) -> Option<ExternalResolution> {
-    if let Some(url) = crate::agent_task_notify::tracker::resolved_tracker(lifecycle_store, cook_id)
+    if let Some(resolution) =
+        crate::agent_task_notify::tracker::resolved_tracker(lifecycle_store, cook_id)
     {
-        return Some(ExternalResolution::TrackerResolved { url });
+        return Some(ExternalResolution::TrackerResolved {
+            url: resolution.url().to_string(),
+        });
     }
     candidate_on_base(promotion?, base)
 }

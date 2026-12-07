@@ -73,11 +73,24 @@ pub(super) fn closed_as_completed(view: &Value) -> bool {
             .is_some_and(|reason| reason.eq_ignore_ascii_case("completed"))
 }
 
-/// `gh pr view --json state` says the pull request merged or was closed
-/// without merging. Either way nothing is left for the Cook to deliver to it
-/// (#20239).
-pub(super) fn merged_or_closed(view: &Value) -> bool {
-    matches!(view["state"].as_str(), Some("MERGED" | "CLOSED"))
+/// `gh pr view --json state` read as a thread state: merged is completed
+/// work, closed without merging is an external closure. Either way nothing is
+/// left for the Cook to deliver to it (#20239).
+pub(super) fn pull_request_state(view: &Value) -> ThreadState {
+    match view["state"].as_str() {
+        Some("MERGED") => ThreadState::Completed,
+        Some("CLOSED") => ThreadState::ClosedUnmerged,
+        _ => ThreadState::Open,
+    }
+}
+
+/// `gh issue view --json state,stateReason` read as a thread state.
+fn issue_state(view: &Value) -> ThreadState {
+    if closed_as_completed(view) {
+        ThreadState::Completed
+    } else {
+        ThreadState::Open
+    }
 }
 
 /// The kind of GitHub thread a tracker names, which decides what resolves it.
@@ -89,14 +102,43 @@ pub(crate) enum TrackerKind {
     PullRequest,
 }
 
-/// The tracker that resolves `source_refs`, when every GitHub issue among them
-/// is closed as completed and every GitHub pull request is merged or closed. `None` when
-/// there is no GitHub thread to ask or any of them is still open, closed
-/// without resolution, or unknown.
+/// What a tracker probe learned about one GitHub thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ThreadState {
+    /// Open, closed without resolution, or unknown.
+    Open,
+    /// An issue closed as completed, or a merged pull request.
+    Completed,
+    /// A pull request closed without merging.
+    ClosedUnmerged,
+}
+
+/// A Cook's task resolved outside it, as its trackers report it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TrackerResolution {
+    /// Every tracker is closed as completed or merged; `url` names one.
+    Completed { url: String },
+    /// Every tracker is closed, and the pull request at `url` closed without
+    /// merging.
+    ClosedUnmerged { url: String },
+}
+
+impl TrackerResolution {
+    pub(crate) fn url(&self) -> &str {
+        match self {
+            Self::Completed { url } | Self::ClosedUnmerged { url } => url,
+        }
+    }
+}
+
+/// The resolution of `source_refs`, when every GitHub issue among them is
+/// closed as completed and every GitHub pull request is merged or closed.
+/// `None` when there is no GitHub thread to ask or any of them is still open,
+/// closed without resolution, or unknown.
 pub(super) fn resolved_tracker_in(
     source_refs: &[String],
-    resolved: impl Fn(&GithubIssueRef, TrackerKind) -> bool,
-) -> Option<String> {
+    state: impl Fn(&GithubIssueRef, TrackerKind) -> ThreadState,
+) -> Option<TrackerResolution> {
     let threads: Vec<(&String, GithubIssueRef, TrackerKind)> = source_refs
         .iter()
         .filter_map(|source| {
@@ -109,10 +151,22 @@ pub(super) fn resolved_tracker_in(
         })
         .collect();
     let (first, _, _) = threads.first()?;
-    threads
-        .iter()
-        .all(|(_, thread, kind)| resolved(thread, *kind))
-        .then(|| (*first).clone())
+    let mut closed_unmerged = None;
+    for (source, thread, kind) in &threads {
+        match state(thread, *kind) {
+            ThreadState::Open => return None,
+            ThreadState::Completed => {}
+            ThreadState::ClosedUnmerged => {
+                closed_unmerged.get_or_insert_with(|| (*source).clone());
+            }
+        }
+    }
+    Some(match closed_unmerged {
+        Some(url) => TrackerResolution::ClosedUnmerged { url },
+        None => TrackerResolution::Completed {
+            url: (*first).clone(),
+        },
+    })
 }
 
 /// Production probe: the Cook's durable recipe names its trackers, and `gh`
@@ -121,17 +175,31 @@ pub(super) fn resolved_tracker_in(
 pub(crate) fn resolved_tracker(
     store: &crate::agent_task_lifecycle::AgentTaskLifecycleStore,
     cook_id: &str,
-) -> Option<String> {
+) -> Option<TrackerResolution> {
     let recipe = crate::agent_task_service::CookRecipeStore::new(store.roots().clone())
         .load_recipe(cook_id)
         .ok()?;
-    resolved_tracker_in(&recipe.source_refs, gh_thread_resolved)
+    resolved_tracker_in(&recipe.source_refs, gh_thread_state)
 }
 
-fn gh_thread_resolved(thread: &GithubIssueRef, kind: TrackerKind) -> bool {
-    let (command, fields, resolved): (&str, &str, fn(&Value) -> bool) = match kind {
-        TrackerKind::Issue => ("issue view", "state,stateReason", closed_as_completed),
-        TrackerKind::PullRequest => ("pr view", "state", merged_or_closed),
+/// The terminal announcement's question: the pull request the Cook published
+/// already merged, or else its trackers are resolved (#20363). A failed probe
+/// answers `None`, leaving the announcement as it was.
+pub(crate) fn resolved_externally(
+    store: &crate::agent_task_lifecycle::AgentTaskLifecycleStore,
+    cook_id: &str,
+    published_pr: Option<&str>,
+) -> Option<TrackerResolution> {
+    published_pr
+        .and_then(|url| resolved_tracker_in(&[url.to_string()], gh_thread_state))
+        .filter(|resolution| matches!(resolution, TrackerResolution::Completed { .. }))
+        .or_else(|| resolved_tracker(store, cook_id))
+}
+
+fn gh_thread_state(thread: &GithubIssueRef, kind: TrackerKind) -> ThreadState {
+    let (command, fields, state): (&str, &str, fn(&Value) -> ThreadState) = match kind {
+        TrackerKind::Issue => ("issue view", "state,stateReason", issue_state),
+        TrackerKind::PullRequest => ("pr view", "state", pull_request_state),
     };
     let command = format!(
         "gh {command} {} -R {}/{} --json {fields}",
@@ -143,8 +211,10 @@ fn gh_thread_resolved(thread: &GithubIssueRef, kind: TrackerKind) -> bool {
         None,
         PROBE_TIMEOUT,
     );
-    output.success
-        && serde_json::from_str::<Value>(&output.stdout).is_ok_and(|view| resolved(&view))
+    if !output.success {
+        return ThreadState::Open;
+    }
+    serde_json::from_str::<Value>(&output.stdout).map_or(ThreadState::Open, |view| state(&view))
 }
 
 #[cfg(test)]
@@ -200,27 +270,62 @@ mod tests {
         let b = "https://github.com/o/r/issues/2";
         let pr = "https://github.com/o/r/pull/3";
 
+        let done = |_: &GithubIssueRef, _| ThreadState::Completed;
+        let completed = |url: &str| {
+            Some(TrackerResolution::Completed {
+                url: url.to_string(),
+            })
+        };
         assert_eq!(
-            resolved_tracker_in(&refs(&[a, "notes.md"]), |_, _| true),
-            Some(a.to_string())
+            resolved_tracker_in(&refs(&[a, "notes.md"]), done),
+            completed(a)
         );
         assert_eq!(
-            resolved_tracker_in(&refs(&[a, b]), |issue, _| issue.number == 1),
+            resolved_tracker_in(&refs(&[a, b]), |issue, _| if issue.number == 1 {
+                ThreadState::Completed
+            } else {
+                ThreadState::Open
+            }),
             None
         );
-        // A pull request tracker is asked whether it merged.
+        // A pull request tracker is asked whether it merged or closed.
         assert_eq!(
-            resolved_tracker_in(&refs(&[pr]), |_, kind| kind == TrackerKind::PullRequest),
-            Some(pr.to_string())
+            resolved_tracker_in(
+                &refs(&[pr]),
+                |_, kind| if kind == TrackerKind::PullRequest {
+                    ThreadState::Completed
+                } else {
+                    ThreadState::Open
+                }
+            ),
+            completed(pr)
         );
-        assert_eq!(resolved_tracker_in(&refs(&["notes.md"]), |_, _| true), None);
-        assert_eq!(resolved_tracker_in(&[], |_, _| true), None);
+        assert_eq!(
+            resolved_tracker_in(&refs(&[a, pr]), |_, kind| match kind {
+                TrackerKind::Issue => ThreadState::Completed,
+                TrackerKind::PullRequest => ThreadState::ClosedUnmerged,
+            }),
+            Some(TrackerResolution::ClosedUnmerged {
+                url: pr.to_string()
+            })
+        );
+        assert_eq!(resolved_tracker_in(&refs(&["notes.md"]), done), None);
+        assert_eq!(resolved_tracker_in(&[], done), None);
     }
 
     #[test]
     fn a_merged_or_closed_pull_request_counts_as_resolution() {
-        assert!(merged_or_closed(&json!({"state": "MERGED"})));
-        assert!(merged_or_closed(&json!({"state": "CLOSED"})));
-        assert!(!merged_or_closed(&json!({"state": "OPEN"})));
+        assert_eq!(
+            pull_request_state(&json!({"state": "MERGED"})),
+            ThreadState::Completed
+        );
+        assert_eq!(
+            pull_request_state(&json!({"state": "CLOSED"})),
+            ThreadState::ClosedUnmerged
+        );
+        assert_eq!(
+            pull_request_state(&json!({"state": "OPEN"})),
+            ThreadState::Open
+        );
     }
 }

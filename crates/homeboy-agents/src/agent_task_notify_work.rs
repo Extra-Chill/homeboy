@@ -40,6 +40,17 @@ impl Work {
     }
 }
 
+impl Work {
+    /// Mark the task resolved outside the Cook, naming the evidence (#20363).
+    pub fn resolve_externally(&mut self, reason: String) {
+        if !self.superseded {
+            self.superseded = true;
+            self.facts
+                .insert(0, ("Resolved externally".to_string(), reason));
+        }
+    }
+}
+
 pub(super) fn metadata(report: &AgentTaskCookReport, component: Option<&str>) -> Work {
     let recipe = match &report.report_stores {
         Some((store, _)) => store.load_recipe(&report.cook_id).ok(),

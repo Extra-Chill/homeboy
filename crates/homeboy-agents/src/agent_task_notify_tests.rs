@@ -16,7 +16,7 @@ fn cook_terminal_with(
     report: &AgentTaskCookReport,
     component: Option<&str>,
     exit_code: i32,
-    resolved_tracker: impl FnOnce(&str) -> Option<String>,
+    resolved_tracker: impl FnOnce(&str) -> Option<tracker::TrackerResolution>,
 ) {
     let store = crate::agent_task_lifecycle::AgentTaskLifecycleStore::from_environment().unwrap();
     cook_terminal_in_store_with(&store, report, component, exit_code, resolved_tracker);
@@ -1318,7 +1318,8 @@ fn routed_stuck_finalization_shares_the_cooks_terminal_marker() {
 }
 
 #[test]
-fn routed_terminal_outcomes_enqueue_once_even_if_tracker_is_resolved() {
+fn routed_terminal_outcomes_enqueue_once_even_if_tracker_is_closed() {
+    let closed = "https://github.com/o/r/pull/7";
     for (status, exit, kind) in [
         ("green_no_finalize", 0, NotifyEventKind::Completed),
         ("provider_failure", 1, NotifyEventKind::NeedsAttention),
@@ -1331,7 +1332,11 @@ fn routed_terminal_outcomes_enqueue_once_even_if_tracker_is_resolved() {
             let mut report = report(status, None);
             report.stop_reason = Some(format!("blocker in {status}"));
             for _ in 0..2 {
-                cook_terminal_with(&report, None, exit, |_| Some("resolved tracker".into()));
+                cook_terminal_with(&report, None, exit, |_| {
+                    Some(tracker::TrackerResolution::ClosedUnmerged {
+                        url: closed.to_string(),
+                    })
+                });
             }
             let pending = notify_outbox::pending_entries();
             assert_eq!(pending.len(), 1, "{status}");
@@ -1340,10 +1345,10 @@ fn routed_terminal_outcomes_enqueue_once_even_if_tracker_is_resolved() {
             assert_eq!(event.kind, kind);
             if exit != 0 {
                 let payload = event.payload.as_ref().unwrap();
-                assert!(payload
-                    .facts
-                    .iter()
-                    .any(|fact| fact.value == format!("blocker in {status}")));
+                // The external closure, not the Cook's own blocker, is
+                // why it stopped (#20363).
+                assert!(payload.facts.iter().any(|fact| fact.label == "Stop reason"
+                    && fact.value == format!("{closed} was closed outside Homeboy")));
                 assert_eq!(
                     payload.actions[0].command,
                     "homeboy agent-task diagnose cook-abc"
@@ -1351,6 +1356,64 @@ fn routed_terminal_outcomes_enqueue_once_even_if_tracker_is_resolved() {
             }
         });
     }
+}
+
+/// A Cook whose published pull request merged outside it while its driver ran
+/// its final checks stopped at `candidate_recoverable`; its routed terminal
+/// announcement is `Completed`, never `needs_attention` (#20363).
+#[test]
+fn routed_candidate_recoverable_with_merged_pull_request_announces_completed() {
+    let merged = "https://github.com/o/r/pull/4343";
+    let finalization = serde_json::json!({
+        "status": "review_ready",
+        "pr_url": merged,
+        "pr_action": "created",
+    });
+    let mut candidate = report("candidate_recoverable", Some(finalization));
+    candidate.stop_reason = Some("Cook stopped at candidate_recoverable".to_string());
+
+    let payload = terminal_payload_with(
+        &candidate,
+        None,
+        1,
+        Some(&tracker::TrackerResolution::Completed {
+            url: merged.to_string(),
+        }),
+    );
+    assert_eq!(payload.kind, NotifyEventKind::Completed);
+    assert!(payload.actions.is_empty(), "{:?}", payload.actions);
+    assert!(payload
+        .facts
+        .iter()
+        .any(|fact| fact.label == "Resolved externally"
+            && fact.value == format!("task resolved outside Homeboy: {merged} is merged")));
+    assert!(!payload.facts.iter().any(|fact| fact.label == "Stop reason"));
+    assert!(payload.links.iter().any(|link| link.url == merged));
+
+    // Unresolved, the same report still needs attention.
+    let unresolved = terminal_payload(&candidate, None, 1);
+    assert_eq!(unresolved.kind, NotifyEventKind::NeedsAttention);
+    assert_eq!(unresolved.actions[0].label, "diagnose");
+
+    homeboy_core::test_support::with_isolated_home(|_| {
+        install_transport("extension", vec!["false"]);
+        seed_run_with_route("cook-abc", "request-thread");
+        cook_terminal_with(&candidate, None, 1, |_| {
+            Some(tracker::TrackerResolution::Completed {
+                url: merged.to_string(),
+            })
+        });
+        let pending = notify_outbox::pending_entries();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].event.kind, NotifyEventKind::Completed);
+        assert!(pending[0]
+            .event
+            .payload
+            .as_ref()
+            .unwrap()
+            .actions
+            .is_empty());
+    });
 }
 
 /// A Cook terminal outcome, whether delivered or suppressed for resolved work,
@@ -1370,7 +1433,9 @@ fn terminal_outcome_suppresses_continuation_alerts_across_attempts() {
             let store = test_lifecycle_store();
             let cook_id = "cook-abc";
 
-            cook_terminal_with(&report("durable_failure", None), None, 1, |_| tracker);
+            cook_terminal_with(&report("durable_failure", None), None, 1, |_| {
+                tracker.map(|url| tracker::TrackerResolution::Completed { url })
+            });
             assert_eq!(latest_delivery(cook_id)["status"], status);
             assert!(cook_terminal_announced(cook_id), "{status}");
             cook_continuation_failed(cook_id, "cook-abc-attempt-3", "failed");
@@ -1423,7 +1488,9 @@ fn needs_attention_for_a_resolved_tracker_is_recorded_but_not_delivered() {
 
         cook_terminal_with(&report("durable_failure", None), None, 1, |cook_id| {
             assert_eq!(cook_id, "cook-abc");
-            Some(tracker.to_string())
+            Some(tracker::TrackerResolution::Completed {
+                url: tracker.to_string(),
+            })
         });
 
         assert_eq!(deliveries(&marker), 0, "resolved work must not page anyone");
@@ -1469,7 +1536,9 @@ fn continuation_failure_for_a_resolved_tracker_is_not_delivered() {
         let (cook_id, run_id) = ("cook-resolved", "cook-resolved-attempt-1-abcd1234");
 
         cook_continuation_failed_with(cook_id, run_id, "internal.io_error", |_| {
-            Some("https://github.com/o/r/issues/628".to_string())
+            Some(tracker::TrackerResolution::Completed {
+                url: "https://github.com/o/r/issues/628".to_string(),
+            })
         });
 
         assert_eq!(deliveries(&marker), 0);
@@ -1633,6 +1702,102 @@ fn published_cook_announces_completed_with_the_publication_revision() {
                 "published cccccccccccc · verified against main@fef1e29be4c1"
             };
             assert_eq!(publication.map(|fact| fact.value.as_str()), Some(expected));
+        }
+    });
+}
+
+/// #20363: the base branch moved while the Cook gated, re-verification on the
+/// new target passed and the candidate published, while the terminal Lab
+/// result had already enqueued (unclaimed) continuation work. That Cook has
+/// succeeded: status reads `Succeeded` and it announces `Completed`. When
+/// re-verification failed, nothing published and it still needs attention.
+#[test]
+fn published_candidate_reverified_on_a_moved_target_announces_completed() {
+    use crate::agent_task_lifecycle::{
+        CookContinuation, CookContinuationStage, CookContinuationWork, CookRunPhase, CookRunState,
+    };
+    homeboy_core::test_support::with_isolated_home(|_| {
+        for reverified in [true, false] {
+            let finalization = serde_json::json!({
+                "status": "review_ready",
+                "pr_number": 20369,
+                "pr_url": "https://github.com/Extra-Chill/homeboy/pull/20369",
+                "normalized_gate_results": [{"id": "test", "name": "test", "kind": "command", "status": "passed"}],
+                "publication_intent": {"target": {"publication_base_reverified": true}},
+                "publication_proof": {
+                    "publication_sha": "0bfe11e54fb6312f04129cbfb2f55a623d44c62e",
+                    "target": {
+                        "base": "main",
+                        "verified_base_sha": "cc217f5466ecaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                        "publication_base_sha": "fb35b3532d0fbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                        "publication_base_reverified": true,
+                    }
+                },
+            });
+            let run_id = format!("run-moved-target-{reverified}");
+            let plan = crate::agent_task_scheduler::AgentTaskPlan::new("notify-plan", Vec::new());
+            crate::agent_task_lifecycle::submit_plan(&plan, Some(&run_id)).expect("run");
+            test_lifecycle_store()
+                .mutate_record(&run_id, |record| {
+                    record.set_state_for_test(
+                        homeboy_lifecycle_contract::RunExecutionState::Succeeded,
+                    );
+                    // The terminal Lab result's continuation, not yet claimed.
+                    record.set_cook_continuation_for_test(Some(CookContinuation {
+                        work: Some(CookContinuationWork {
+                            cook_id: "cook-abc".to_string(),
+                            stage: CookContinuationStage::Pending {
+                                next_attempt_at: None,
+                                diagnostic: None,
+                            },
+                            retries: 0,
+                            generation: 0,
+                        }),
+                        scheduler: None,
+                    }));
+                    if reverified {
+                        crate::agent_task_service::set_cook_delivery_artifact_for_test(
+                            &mut record.metadata,
+                            "/finalization",
+                            finalization.clone(),
+                        );
+                    }
+                    true
+                })
+                .expect("seed attempt");
+            let record = test_lifecycle_store().read_record(&run_id).unwrap();
+            let state = CookRunState::of(&record);
+
+            let (mut report, exit) = if reverified {
+                (report("review_ready", Some(finalization.clone())), 0)
+            } else {
+                let mut failed = report("candidate_recoverable", None);
+                failed.stop_reason = Some(
+                    "gated on cc217f5466ec, target now fb35b3532d0f, re-verified: no; gate test failed"
+                        .to_string(),
+                );
+                (failed, 1)
+            };
+            report.latest_run_id = Some(run_id);
+            let payload = terminal_payload(&report, None, exit);
+            if reverified {
+                assert_eq!(state.phase, CookRunPhase::Succeeded, "{state:?}");
+                assert_eq!(payload.kind, NotifyEventKind::Completed, "{payload:?}");
+                assert!(payload.actions.is_empty(), "{:?}", payload.actions);
+                assert!(payload.facts.iter().all(|fact| fact.label != "Stop reason"));
+                assert!(payload.facts.iter().any(|fact| fact.label == "Publication"
+                    && fact
+                        .value
+                        .ends_with("target now fb35b3532d0f, re-verified: yes")));
+            } else {
+                assert_eq!(state.phase, CookRunPhase::CandidateRecoverable, "{state:?}");
+                assert_eq!(payload.kind, NotifyEventKind::NeedsAttention);
+                assert!(payload
+                    .facts
+                    .iter()
+                    .any(|fact| fact.label == "Stop reason"
+                        && fact.value.contains("re-verified: no")));
+            }
         }
     });
 }
