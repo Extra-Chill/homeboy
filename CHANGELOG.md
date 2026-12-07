@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.536.3] - 2026-12-07
+
+### Fixed
+- run one Cook admission validation for preview, submit, --detach and the detached child
+
 ## [0.536.2] - 2026-12-07
 
 ### Fixed
