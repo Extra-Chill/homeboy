@@ -163,16 +163,50 @@ pub(crate) fn is_hydration_execution_run_id(parent_run_id: &str, candidate: &str
         .is_some_and(|suffix| suffix.starts_with(HYDRATION_RUN_SEGMENT))
 }
 
+/// Hands out hydration child run IDs for one hydration pass. A retry of the
+/// same parent hydrates again, so an index already spent by an earlier pass is
+/// terminal and cannot be resubmitted; the allocator skips past those.
+struct HydrationRunIds<'a> {
+    parent_run_id: Option<&'a str>,
+    next_index: usize,
+}
+
+impl<'a> HydrationRunIds<'a> {
+    fn new(parent_run_id: Option<&'a str>) -> Self {
+        Self {
+            parent_run_id,
+            next_index: 0,
+        }
+    }
+
+    fn next(&mut self) -> Result<Option<String>> {
+        let Some(parent_run_id) = self.parent_run_id else {
+            return Ok(None);
+        };
+        let store = homeboy_core::observation::ObservationStore::open_initialized()?;
+        loop {
+            let run_id = hydration_execution_run_id(parent_run_id, self.next_index);
+            self.next_index += 1;
+            let terminal = store.get_run(&run_id)?.is_some_and(|run| {
+                homeboy_core::observation::RunStatus::from_label(&run.status)
+                    .is_some_and(homeboy_core::observation::RunStatus::is_terminal)
+            });
+            if !terminal {
+                return Ok(Some(run_id));
+            }
+        }
+    }
+}
+
 fn hydration_runner_exec_options(
     command: Vec<String>,
     remote_path: &str,
-    parent_run_id: Option<&str>,
-    index: usize,
+    run_id: Option<String>,
 ) -> RunnerExecOptions {
     let mut options = RunnerExecOptions::raw_command(command)
         .with_cwd(remote_path)
         .without_evidence_mirror();
-    options.run_id = parent_run_id.map(|run_id| hydration_execution_run_id(run_id, index));
+    options.run_id = run_id;
     // Hydration children are generic runner executions, not agent-task handoffs.
     options.run_id_owns_generic_exec = options.run_id.is_some();
     options
@@ -301,16 +335,17 @@ fn hydrate_workspace(
         return Ok(output);
     }
     let runner = crate::load(runner_id)?;
+    let mut run_ids = HydrationRunIds::new(parent_run_id);
     if offline_only {
         let mut all_cached = true;
-        for (index, step) in plan.iter().enumerate() {
+        for step in &plan {
             let cwd = dependency_root(remote_path, step)?;
             let command = runner_hydration_command(&step.invocation)?;
             let Some(argv) = cache_command(&runner, step, &command, true)? else {
                 all_cached = false;
                 break;
             };
-            let options = hydration_runner_exec_options(argv, &cwd, parent_run_id, index);
+            let options = hydration_runner_exec_options(argv, &cwd, run_ids.next()?);
             if exec_hydration(runner_id, options)?.1 != 0 {
                 all_cached = false;
                 break;
@@ -359,7 +394,7 @@ fn hydrate_workspace(
     let source_root = deps::dependency_install_workspace_root(std::path::Path::new(local_path))?;
     let mut steps = Vec::new();
     let mut cache_hits = 0;
-    for (index, plan_step) in plan.iter().enumerate() {
+    for plan_step in &plan {
         let command = runner_hydration_command(&plan_step.invocation)?;
         let component_root = dependency_root(remote_path, plan_step)?;
         if let deps::DependencyInstallInvocation::Argv { argv } = &plan_step.invocation {
@@ -380,8 +415,7 @@ fn hydrate_workspace(
         let options = hydration_runner_exec_options(
             wrapped.unwrap_or_else(|| command.clone()),
             &component_root,
-            parent_run_id,
-            index,
+            run_ids.next()?,
         );
         let (output, exit_code) = exec_hydration(runner_id, options)?;
         let cache = if is_wrapped && output.stdout.lines().any(|line| line == CACHE_HIT_MARKER) {
@@ -1221,8 +1255,7 @@ mod tests {
         let options = hydration_runner_exec_options(
             vec!["fixture-tool".to_string(), "install".to_string()],
             "/runner/workspace",
-            Some("attempt-1"),
-            2,
+            Some(hydration_execution_run_id("attempt-1", 2)),
         );
         let child = options.run_id.expect("parent-scoped hydration run id");
 
@@ -1235,7 +1268,6 @@ mod tests {
                 vec!["fixture-tool".to_string()],
                 "/runner/workspace",
                 None,
-                0,
             )
             .run_id_owns_generic_exec
         );
@@ -1655,6 +1687,44 @@ mod tests {
                     .expect("provider command ran"),
                 "install\n--no-interaction\n--no-progress\n"
             );
+        });
+    }
+
+    /// A recovered retry hydrates the same parent again; the earlier pass left
+    /// `<parent>-lab-hydration-0` terminal, so each pass needs a fresh child ID.
+    #[test]
+    fn repeated_hydration_of_one_parent_mints_fresh_child_run_ids() {
+        crate::test_support::with_isolated_home(|_| {
+            let path_guard = FakeBinGuard::install("fixture-tool", "#!/bin/sh\nexit 0\n");
+            crate::create(&path_guard.local_runner_spec("lab-local"), false)
+                .expect("create local runner");
+            let project = tempfile::tempdir().expect("project tempdir");
+            let manifest = r#"{"id":"fixture-deps","deps":{
+                "provider": "declared-provider",
+                "commands": { "install": { "argv": ["fixture-tool", "install"] } }
+            }}"#;
+            std::fs::write(project.path().join("homeboy.json"), manifest).unwrap();
+            let path = project.path().display().to_string();
+            let parent = "retry-84efe344";
+            let store = homeboy_core::observation::ObservationStore::open_initialized().unwrap();
+
+            for pass in 0..3 {
+                let output = hydrate_lab_workspace_dependencies_for_run(
+                    "lab-local",
+                    &path,
+                    &path,
+                    Some(parent),
+                )
+                .unwrap_or_else(|error| panic!("hydration pass {pass}: {error}"));
+                assert_eq!(output.status, "hydrated");
+                // This pass used the next unspent child; the runner then
+                // settles it terminal, as a finished hydration job does.
+                let child = hydration_execution_run_id(parent, pass);
+                assert!(store.get_run(&child).unwrap().is_some(), "pass {pass}");
+                store
+                    .finish_run(&child, homeboy_core::observation::RunStatus::Fail, None)
+                    .unwrap();
+            }
         });
     }
 
