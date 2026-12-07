@@ -505,6 +505,15 @@ pub struct VerifyGateArgs {
     /// Missing inputs refuse admission without recording secret values.
     #[arg(long = "gate-requirements", value_name = "JSON", value_parser = parse_gate_requirements)]
     pub gate_requirements: Option<homeboy::agents::agent_task_gate::AgentTaskGateRequirements>,
+    /// Outbound endpoint the gates need, as `HOST[:PORT]` (port 443 by
+    /// default). Before a gate is dispatched, its placement is probed with a
+    /// bounded TCP connect to each endpoint; a Lab runner that cannot reach
+    /// one hands the gate to the controller under `auto`/`lab-or-local`, and
+    /// otherwise the gate ends `gate_environment_unavailable` without running.
+    /// Recorded in the gate policy and replayed by regate and adoption.
+    /// Repeatable.
+    #[arg(long = "gate-egress", value_name = "HOST[:PORT]")]
+    pub gate_egress: Vec<homeboy::agents::agent_task_gate::egress::GateEgressEndpoint>,
     /// Extra environment variable for gate commands, as `NAME=VALUE`. Repeatable.
     #[arg(long = "gate-env", value_name = "NAME=VALUE", value_parser = parse_gate_environment)]
     pub gate_environment: Vec<(String, String)>,
@@ -954,6 +963,15 @@ impl From<VerifyGateArgs> for VerifyGateOptions {
                     .into_iter()
                     .map(|(cpus, command)| (command, cpus))
                     .collect(),
+                egress: homeboy::agents::agent_task_gate::egress::GateEgressPolicy {
+                    endpoints: args
+                        .gate_egress
+                        .into_iter()
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .into_iter()
+                        .collect(),
+                    local_fallback: false,
+                },
             },
             gate_toolchains: args
                 .gate_toolchains
@@ -1263,6 +1281,7 @@ mod tests {
             ("gate-environment-mode", "replace"), ("gate-runner", "lab"),
             ("gate-requirements", r#"{"host_tools":["tool"],"secrets":["TOKEN"]}"#),
             ("gate-env", "NAME=with=equals"), ("gate-env-from", "CACHE=HOME/cache"),
+            ("gate-egress", "playground.wordpress.net:443"),
             ("gate-toolchain", "rustc"),
             ("gate-toolchain-spec", r#"{"command":"custom","probe_arguments":["probe"]}"#),
             ("gate-package-artifact", r#"{"id":"pkg","environment":{"name":"PKG"},"remediation":{}}"#),
@@ -1362,6 +1381,33 @@ mod tests {
         );
         let persisted = serde_json::to_string(&options).unwrap();
         assert!(persisted.contains("HOMEBOY_TEST_MISSING_GATE_SECRET_17592"));
+    }
+
+    #[test]
+    fn gate_egress_compiles_to_the_gate_policy_with_a_default_port() {
+        let options: VerifyGateOptions = TestCli::try_parse_from([
+            "homeboy",
+            "--gate-egress",
+            "playground.wordpress.net",
+            "--gate-egress",
+            "example.com:8080",
+        ])
+        .unwrap()
+        .gates
+        .into();
+        let endpoints = options
+            .gate_environment
+            .egress
+            .endpoints
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            endpoints,
+            ["example.com:8080", "playground.wordpress.net:443"]
+        );
+        assert!(!options.gate_environment.egress.local_fallback);
+        assert!(TestCli::try_parse_from(["homeboy", "--gate-egress", "host:notaport"]).is_err());
     }
 
     #[test]

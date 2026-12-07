@@ -915,6 +915,8 @@ impl CookRegateInputs {
             }
             Some(homeboy_control_plane_contract::ControlPlaneGatePlacement::Lab { runner_id }) => {
                 recorded.gate_environment.lab_runner = Some(runner_id.clone());
+                // An operator-selected runner is explicit: it never falls back.
+                recorded.gate_environment.egress.local_fallback = false;
             }
             None => {}
         }

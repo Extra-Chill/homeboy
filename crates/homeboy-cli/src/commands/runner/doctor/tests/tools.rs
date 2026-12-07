@@ -247,3 +247,44 @@ fn declared_extension_diagnostic_tools_are_grouped_by_extension() {
             .all(|spec| spec.check_id.starts_with("tool.declared.wordpress.")));
     });
 }
+
+/// #20365: doctor shows egress for a declared endpoint list.
+#[test]
+fn local_doctor_reports_declared_egress_reachability() {
+    let open = std::net::TcpListener::bind("127.0.0.1:0").expect("bind open endpoint");
+    let closed_port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let endpoint = |port: u16| homeboy::agents::agent_task_gate::egress::GateEgressEndpoint {
+        host: "127.0.0.1".to_string(),
+        port,
+    };
+    let (report, exit_code) = run_with_options(
+        "local",
+        RunnerDoctorOptions {
+            required_egress: vec![
+                endpoint(open.local_addr().unwrap().port()),
+                endpoint(closed_port),
+            ],
+            ..Default::default()
+        },
+    )
+    .expect("local doctor report");
+
+    assert_eq!(exit_code, 1);
+    let status = |port: u16| {
+        report
+            .checks
+            .iter()
+            .find(|check| check.id == format!("egress.127.0.0.1:{port}"))
+            .map(|check| check.status)
+            .expect("egress check")
+    };
+    assert_eq!(
+        status(open.local_addr().unwrap().port()),
+        RunnerDoctorStatus::Ok
+    );
+    assert_eq!(status(closed_port), RunnerDoctorStatus::Error);
+}

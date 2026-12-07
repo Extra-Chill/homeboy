@@ -571,6 +571,33 @@ homeboy review test --path .
 Other shell gates remain unvalidated during admission. Declare a `--gate-toolchain`
 when Homeboy must probe an external executable before provider dispatch.
 
+### Declared gate network egress
+
+A gate that needs an outbound endpoint (for example a browser test that loads
+a public host) declares it with `--gate-egress <host[:port]>` (repeatable; port
+443 by default):
+
+```sh
+homeboy agent-task cook --prompt @task.md \
+  --verify 'npx tsx --test tests/preview.browser.test.ts' \
+  --gate-egress playground.wordpress.net
+```
+
+Before each gate is dispatched, Homeboy probes every declared endpoint from the
+gate's placement with a bounded TCP connect: a Lab runner probes through a
+readiness job that runs no gate, and local placement probes on the controller.
+The probes are recorded in the gate report under `environment.egress`.
+
+A placement that cannot reach an endpoint never runs the gate. When the gate
+runner followed a Cook placed with `auto` or `lab-or-local`, the gate runs on
+the controller instead. Otherwise the gate ends `unavailable` and the Cook
+stops at `gate_environment_unavailable`, never at `gate_failed`, so no provider
+repair is planned; the stop reason names the runner and the endpoint, and the
+next command is `homeboy agent-task recover <cook> --regate --placement local`.
+The declaration is part of the Cook's gate policy, so regate and adoption
+replay it. Check a runner's egress ahead of time with
+`homeboy runner doctor <runner> --require-egress <host[:port]>`.
+
 ### Machine-local gate values
 
 Visible `--verify` gates must yield a reviewer-safe command, so a literal

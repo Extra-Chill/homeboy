@@ -449,6 +449,11 @@ tools as `tool.required.<command>` errors with install/setup remediation. This i
 generic: provider layers declare their own tools; Homeboy core only checks command
 availability.
 
+Pass one or more `--require-egress <host[:port]>` values (port 443 by default)
+to check that the runner reaches outbound endpoints a gate declares with
+`--gate-egress`. Doctor makes a bounded TCP connect to each one from the runner
+and reports `egress.<host>:<port>` as ok or as an error naming the endpoint.
+
 Programmatic runner execution can use the same generic boundary through
 `RunnerCapabilityPreflight.required_commands`. Those commands are checked before
 remote execution starts, alongside existing required tools, components, and

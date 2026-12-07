@@ -237,6 +237,12 @@ Replace or clear the whole environment map:
         #[arg(long = "require-tool")]
         required_tools: Vec<String>,
 
+        /// Outbound endpoint (`HOST[:PORT]`, port 443 by default) the runner
+        /// must reach with a bounded TCP connect, as a gate declares with
+        /// `--gate-egress`. Repeat for multiple endpoints.
+        #[arg(long = "require-egress", value_name = "HOST[:PORT]")]
+        required_egress: Vec<homeboy::agents::agent_task_gate::egress::GateEgressEndpoint>,
+
         /// Readiness scope. `lab-offload` adds Lab-specific binary, daemon, and provider readiness checks.
         #[arg(long, value_enum, default_value_t = RunnerDoctorScopeArg::General)]
         scope: RunnerDoctorScopeArg,

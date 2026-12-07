@@ -65,6 +65,31 @@ fn probe_details(probe: &ToolProbe) -> BTreeMap<String, String> {
     details
 }
 
+/// One declared egress endpoint's reachability from the runner.
+pub(crate) fn egress_check(
+    endpoint: &homeboy::agents::agent_task_gate::egress::GateEgressEndpoint,
+    reachable: bool,
+    error: Option<&str>,
+) -> RunnerCheck {
+    let id = format!("egress.{endpoint}");
+    let mut details = BTreeMap::new();
+    details.insert("endpoint".to_string(), endpoint.to_string());
+    if reachable {
+        return ok_with_details(id, format!("Runner reaches {endpoint}"), details);
+    }
+    if let Some(reason) = error {
+        details.insert("error".to_string(), reason.to_string());
+    }
+    self::error(
+        id,
+        format!("Runner cannot reach {endpoint}"),
+        Some(format!(
+            "Allow outbound TCP to {endpoint} in the runner's egress policy, or run gates that declare it with --placement local"
+        )),
+        details,
+    )
+}
+
 pub(crate) fn required_tool_check(command: &str, probe: &ToolProbe) -> RunnerCheck {
     let mut details = BTreeMap::new();
     details.insert("command".to_string(), command.to_string());

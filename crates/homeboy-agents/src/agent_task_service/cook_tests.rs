@@ -17602,6 +17602,42 @@ fn gate_environment_unavailable_stop_reason_names_the_non_execution_cause_and_ne
     assert!(!reason.contains("stayed red"));
 }
 
+/// #20365: a gate whose Lab runner cannot reach its declared egress never ran;
+/// the stop reason names the runner and the endpoint and re-gates locally.
+#[test]
+fn unreachable_gate_egress_stop_reason_names_the_endpoint_and_local_regate() {
+    let mut deferred = promotion("run-egress");
+    deferred.status = AgentTaskPromotionStatus::Gate(GateVerdict::GateEnvironmentUnavailable);
+    let error = crate::agent_task_gate::egress::unreachable_error(
+        "lab-1",
+        &[crate::agent_task_gate::egress::GateEgressProbe {
+            endpoint: "playground.wordpress.net".parse().unwrap(),
+            placement: "lab-1".to_string(),
+            reachable: false,
+            error: Some("No route to host".to_string()),
+            elapsed_ms: 3,
+        }],
+    );
+    deferred.deterministic_gates = vec![
+        crate::agent_task_gate::placement::gate_non_execution_report(
+            1,
+            crate::agent_task_gate::legacy_gate_argv("npx tsx --test browser.test.ts"),
+            crate::agent_task_gate::AgentTaskGateVisibility::Visible,
+            crate::agent_task_gate::AgentTaskGateRevealPolicy::FullEvidence,
+            &error,
+        ),
+    ];
+
+    let reason = super::gate_environment_unavailable_stop_reason(&deferred, "cook-20365");
+
+    assert!(reason.contains("Lab runner `lab-1`"), "{reason}");
+    assert!(reason.contains("playground.wordpress.net:443"), "{reason}");
+    assert!(
+        reason.contains("homeboy agent-task recover cook-20365 --regate --placement local"),
+        "{reason}"
+    );
+}
+
 /// #18554: a gate stopped by supervision even after its automatic re-gate is
 /// an infrastructure timeout: the stop reason names the gate and the limit,
 /// withholds the private command, and gives the re-gate step.
