@@ -13,6 +13,29 @@ pub(crate) fn take_discovery_paths_for_test() -> Vec<PathBuf> {
     DISCOVERY_PATHS.with(|paths| std::mem::take(&mut *paths.borrow_mut()))
 }
 
+/// Extension ids declared by the committed `homeboy.json` in `dir`, sorted.
+///
+/// A fresh checkout of the repository (for example a Lab gate workspace) sees
+/// only these; extensions linked through a git-excluded or untracked portable
+/// config, or through the controller registry alone, are absent there.
+pub fn tracked_portable_extension_ids(dir: &Path) -> Vec<String> {
+    if !crate::git::is_tracked_path(dir, "homeboy.json") {
+        return Vec::new();
+    }
+    let mut ids: Vec<String> = read_portable_config(dir)
+        .ok()
+        .flatten()
+        .and_then(|config| {
+            config
+                .get("extensions")
+                .and_then(Value::as_object)
+                .map(|extensions| extensions.keys().cloned().collect())
+        })
+        .unwrap_or_default();
+    ids.sort();
+    ids
+}
+
 /// Read a `homeboy.json` portable config from a repo directory.
 pub(crate) fn read_portable_config(repo_path: &Path) -> Result<Option<Value>> {
     let config_path = repo_path.join("homeboy.json");

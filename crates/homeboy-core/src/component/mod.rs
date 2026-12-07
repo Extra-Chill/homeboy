@@ -41,7 +41,7 @@ pub use model::{Component, ComponentLifecycle, ComponentManagedExecution};
 pub use mutations::{delete_safe, merge, rename};
 pub use portable::{
     discover_from_portable, infer_portable_component_id, mutate_portable, portable_json,
-    try_discover_from_portable, write_portable_config,
+    tracked_portable_extension_ids, try_discover_from_portable, write_portable_config,
 };
 pub use relationships::{associated_projects, projects_using, rename_component, shared_components};
 pub use remote_path::{
