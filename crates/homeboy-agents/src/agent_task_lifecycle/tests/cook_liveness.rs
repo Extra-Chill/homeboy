@@ -65,6 +65,48 @@ fn live_phase_names_the_running_gate_its_position_and_base_replay() {
     assert!(cook_continuation_stall_at(&record, now).is_none());
 }
 
+/// #20241: a long gate that keeps printing reads as active. Its durable
+/// heartbeat names the time since its last output line, not its elapsed time,
+/// and the continuation is not stalled however long the gate runs.
+#[test]
+fn chatty_long_gate_heartbeat_tracks_its_last_output_and_is_not_stalled() {
+    let context = homeboy_core::test_support::HermeticTestContext::new();
+    let store = AgentTaskLifecycleStore::new(context.path_roots());
+    let run_id = "cook-chatty-gate";
+    gating_record(&store, run_id);
+    let supervision = crate::agent_task_lifecycle::durable_progress_gate_supervision(
+        &store,
+        &crate::agent_task_gate::VerifyGateOptions::default(),
+        run_id,
+    );
+    let heartbeat =
+        |job: &str, last_progress_ms_ago| crate::agent_task_gate::AgentTaskGateLiveStatus {
+            elapsed_ms: 894_909,
+            runner_job_id: Some(job.into()),
+            last_progress_ms_ago,
+            ..Default::default()
+        };
+
+    (supervision.on_heartbeat)(&heartbeat("lab-job-1", Some(41_000))).expect("heartbeat");
+    let record = store.read_record(run_id).expect("record");
+    let now = progress_at(&record) + chrono::Duration::seconds(30);
+    let live = cook_live_phase_at(&record, now).expect("live phase");
+    assert_eq!(
+        live.last_progress.as_deref(),
+        Some("gate elapsed=894909ms last-progress=41000ms")
+    );
+    assert!(cook_continuation_stall_at(&record, now).is_none());
+
+    // A transport that has not observed output yet does not report the
+    // gate's elapsed time as its last progress.
+    (supervision.on_heartbeat)(&heartbeat("lab-job-2", None)).expect("new runner job persists");
+    let record = store.read_record(run_id).expect("record");
+    assert_eq!(
+        record.metadata["promotion_progress"]["detail"],
+        "gate elapsed=894909ms"
+    );
+}
+
 #[test]
 fn silent_live_owner_past_the_no_progress_window_is_a_stall_recover_takes_over() {
     let context = homeboy_core::test_support::HermeticTestContext::new();

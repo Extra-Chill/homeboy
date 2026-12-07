@@ -16018,6 +16018,71 @@ fn durable_controller_failure_reports_this_invocation_run_not_the_stale_cook_ind
     });
 }
 
+/// #20241: a controller that fails while another live process still gates
+/// the run reports the Cook in flight under that owner, not as a durable
+/// failure. Nothing terminal is recorded or announced, so a waiting workflow
+/// step keeps waiting. Once that owner is gone, the same failure is terminal.
+#[test]
+fn controller_failure_while_another_live_owner_gates_the_run_stays_in_flight() {
+    homeboy_core::test_support::with_isolated_home(|_| {
+        let cook_id = "cook-20241-live-owner";
+        let options = batch_cook_options(cook_id, Arc::new(AcceptedDetachedAttemptDispatcher));
+        persist_initial_recipe(&options).expect("persist durable recipe");
+        let run_id = options.identity.initial_run_id.clone();
+        agent_task_lifecycle::submit_plan(&options.identity.initial_plan, Some(&run_id))
+            .expect("materialize this invocation's run");
+        let lifecycle = test_lifecycle_store();
+        agent_task_lifecycle::record_promotion_gate_start_in_store(
+            &lifecycle,
+            &run_id,
+            "acceptance",
+            agent_task_lifecycle::PromotionGatePosition::default(),
+        )
+        .expect("gate start");
+        let mut gate_owner = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .expect("start the continuation's gate owner");
+        agent_task_lifecycle::rewrite_record_for_test(&run_id, |record| {
+            record.set_run_owner_for_test(agent_task_lifecycle::StoredRunOwner::for_test(
+                agent_task_lifecycle::RunOwnerRole::Promotion,
+                gate_owner.id(),
+                None,
+            ));
+        })
+        .expect("another process owns the gates");
+        let failure = || {
+            durable_cook_error_report(
+                &options,
+                Error::internal_unexpected("controller lost its gate observation"),
+            )
+            .expect("controller failure converts into the Cook result contract")
+        };
+
+        let report = failure();
+        assert_eq!(report.value.status, CookStatus::InFlight);
+        assert!(!report.value.disposition.is_terminal());
+        assert_eq!(report.exit_code, 0);
+        let stop_reason = report.value.stop_reason.as_deref().unwrap_or_default();
+        assert!(
+            stop_reason.contains(&format!("owner pid {}", gate_owner.id())),
+            "{stop_reason}"
+        );
+        let record = lifecycle.read_record(&run_id).expect("record");
+        assert!(
+            record.metadata.get("cook_controller_failure").is_none(),
+            "a live run carries no controller failure"
+        );
+
+        gate_owner.kill().expect("stop the gate owner");
+        gate_owner.wait().expect("reap the gate owner");
+        let report = failure();
+        assert_eq!(report.value.status, CookStatus::DurableFailure);
+        assert!(report.value.disposition.is_terminal());
+        assert_eq!(report.exit_code, 1);
+    });
+}
+
 /// #19411: a daemon kill interrupts the first execution step after the recipe
 /// is durable but before the attempt materializes. The replay then fails to
 /// materialize the lifecycle record. The Cook report must name the concrete

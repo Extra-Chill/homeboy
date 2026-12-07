@@ -1253,6 +1253,68 @@ mod tests {
         });
     }
 
+    /// #20241: a gating Cook whose owner process is gone reaches a terminal
+    /// state on the stale-run sweep, so `list --active` and duplicate
+    /// admission stop counting it.
+    #[test]
+    fn gating_cook_whose_owner_is_gone_terminalizes_and_leaves_active_discovery() {
+        with_isolated_home(|_| {
+            let store = test_lifecycle_store();
+            let cook_id = "cook-20241-owner-gone";
+            let plan = AgentTaskPlan::new("cook-20241-owner-gone", Vec::new());
+            agent_task_lifecycle::submit_plan(&plan, Some(cook_id)).expect("submit");
+            agent_task_lifecycle::mark_running(cook_id).expect("running");
+            agent_task_lifecycle::record_promotion_gate_start_in_store(
+                &store,
+                cook_id,
+                "acceptance",
+                agent_task_lifecycle::PromotionGatePosition::default(),
+            )
+            .expect("gate start");
+            let mut owner = std::process::Command::new("sleep")
+                .arg("60")
+                .spawn()
+                .expect("start the Cook's owner");
+            agent_task_lifecycle::rewrite_record_for_test(cook_id, |record| {
+                record.metadata["cook_id"] = serde_json::json!(cook_id);
+                for role in [
+                    agent_task_lifecycle::RunOwnerRole::Runner,
+                    agent_task_lifecycle::RunOwnerRole::Promotion,
+                ] {
+                    record.set_run_owner_for_test(agent_task_lifecycle::StoredRunOwner::for_test(
+                        role,
+                        owner.id(),
+                        None,
+                    ));
+                }
+            })
+            .expect("owner fixture");
+            owner.kill().expect("the owner dies");
+            owner.wait().expect("reap the owner");
+            let active = || {
+                super::super::cook_list::list_cooks(super::super::cook_list::CookListOptions {
+                    active: true,
+                    ..Default::default()
+                })
+                .expect("list active")
+                .count
+            };
+            assert_eq!(active(), 1, "the gating Cook is still listed");
+            assert!(super::super::cook_admission_key::in_flight_cook(&store, cook_id).is_none());
+
+            let report = reconcile_stale_active_runs(false).expect("stale-run sweep");
+
+            assert_eq!(report.reconciled, 1, "{report:?}");
+            assert!(store
+                .read_record(cook_id)
+                .expect("record")
+                .state()
+                .is_terminal());
+            assert_eq!(active(), 0, "a terminal Cook leaves `list --active`");
+            assert!(super::super::cook_admission_key::in_flight_cook(&store, cook_id).is_none());
+        });
+    }
+
     #[test]
     fn reconcile_item_failures_have_an_aggregate_cause() {
         let mut report = AgentTaskReconcileReport {

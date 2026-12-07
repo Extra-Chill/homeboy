@@ -1038,7 +1038,37 @@ pub(super) fn durable_cook_error_report_with_store(
                 })
             })
             .into_iter()
-            .collect();
+            .collect::<Vec<_>>();
+        // This controller failed, but another live process still carries the
+        // run (a continuation worker running its gates, say). The Cook has not
+        // stopped: report it in flight under that owner, with no terminal
+        // verdict, controller failure or announcement, so a waiting workflow
+        // step keeps waiting for the real outcome (#20241).
+        let carried_run = attempts
+            .last()
+            .map(|attempt| attempt.run_id.as_str())
+            .into_iter()
+            .chain([options.identity.initial_run_id.as_str()])
+            .find_map(|run_id| {
+                let record = lifecycle_store.read_record(run_id).ok()?;
+                agent_task_lifecycle::CookRunState::carried_by_another_process(&record)
+                    .map(|pid| (record.run_id, pid))
+            });
+        if let Some((run_id, owner_pid)) = carried_run {
+            return Ok(stores.report(CookReportInput {
+                cook_id: options.identity.cook_id.clone(),
+                status: homeboy_core::cook_status::CookStatus::InFlight,
+                disposition: CookDisposition::InFlight,
+                attempts,
+                finalization: None,
+                stop_reason: Some(format!(
+                    "this controller stopped ({}), but owner pid {owner_pid} still carries the run; watch with `homeboy agent-task status {run_id}`",
+                    error.message
+                )),
+                exit_code: 0,
+                invocation_latest_run_id: Some(&run_id),
+            }));
+        }
         let mut report = stores.report(CookReportInput {
             cook_id: options.identity.cook_id.clone(),
             status: homeboy_core::cook_status::CookStatus::DurableFailure,

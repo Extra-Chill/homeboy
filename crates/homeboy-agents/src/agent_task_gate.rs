@@ -1539,12 +1539,28 @@ pub struct AgentTaskGateLiveStatus {
     /// The `lab-gate-…` run that owns a Lab gate job, as `runs show` names it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lab_run_id: Option<String>,
+    /// Time since the gate's last output line or other liveness signal.
+    /// `None` when the transport has not observed any yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_progress_ms_ago: Option<u128>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress: Option<homeboy_engine_primitives::command::CommandProgress>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub output_tail: String,
+}
+
+impl AgentTaskGateLiveStatus {
+    /// The durable progress detail of one gate heartbeat:
+    /// `gate elapsed=<n>ms last-progress=<n>ms`. `last-progress` is measured
+    /// from the gate's last output, so a gate that keeps printing reads as
+    /// active however long it runs (#20241). An unobserved last output is
+    /// left out rather than reported as the gate's elapsed time.
+    pub fn progress_detail(&self) -> String {
+        match self.last_progress_ms_ago {
+            Some(ago) => format!("gate elapsed={}ms last-progress={ago}ms", self.elapsed_ms),
+            None => format!("gate elapsed={}ms", self.elapsed_ms),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

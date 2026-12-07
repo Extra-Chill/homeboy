@@ -438,11 +438,7 @@ pub fn adopt_cook_candidate(
                                 &run_id,
                                 "gate",
                                 None,
-                                Some(&format!(
-                                    "gate elapsed={}ms last-progress={}ms",
-                                    status.elapsed_ms,
-                                    status.last_progress_ms_ago.unwrap_or(status.elapsed_ms),
-                                )),
+                                Some(&status.progress_detail()),
                                 Some(&status.output_tail),
                             )
                         }

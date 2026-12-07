@@ -338,11 +338,7 @@ fn record_promotion_gate_heartbeat_in_store(
         run_id,
         "gate",
         None,
-        Some(&format!(
-            "gate elapsed={}ms last-progress={}ms",
-            status.elapsed_ms,
-            status.last_progress_ms_ago.unwrap_or(status.elapsed_ms)
-        )),
+        Some(&status.progress_detail()),
         Some(&status.output_tail),
         None,
         status.runner_job_id.as_deref(),
