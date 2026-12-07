@@ -250,6 +250,15 @@ pub fn report(
         }
     }
 
+    for endpoint in &options.required_egress {
+        let result = client.execute(&probes::remote_egress_probe_command(endpoint));
+        checks.push(checks::egress_check(
+            endpoint,
+            result.success,
+            (!result.success).then_some(result.stderr.trim()),
+        ));
+    }
+
     for command in normalized_required_tools(&options.required_tools) {
         let version_args = probes::required_tool_version_args(&command);
         let probe = probes::remote_tool_probe(client, &command, &version_args);

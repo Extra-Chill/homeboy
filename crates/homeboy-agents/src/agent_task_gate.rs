@@ -1,6 +1,7 @@
 mod admission;
 pub use admission::{lab_admission_owner, lab_parent_job_id};
 pub mod data_inputs;
+pub mod egress;
 pub mod execution_start;
 pub mod failure_excerpt;
 pub mod gate_weight;
@@ -406,6 +407,10 @@ pub struct AgentTaskGateEnvironmentPolicy {
     /// local and Lab admission (#20171).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub cpu_weights: BTreeMap<String, usize>,
+    /// Outbound endpoints the gates need (`--gate-egress`). Each gate's
+    /// placement is probed for them before dispatch (#20365).
+    #[serde(default, skip_serializing_if = "egress::GateEgressPolicy::is_empty")]
+    pub egress: egress::GateEgressPolicy,
 }
 
 impl AgentTaskGateEnvironmentPolicy {
@@ -544,6 +549,7 @@ impl Default for AgentTaskGateEnvironmentPolicy {
             data_inputs: Vec::new(),
             requirements: AgentTaskGateRequirements::default(),
             cpu_weights: BTreeMap::new(),
+            egress: egress::GateEgressPolicy::default(),
         }
     }
 }
@@ -1195,6 +1201,9 @@ pub struct AgentTaskGateEnvironment {
     pub rust_cache: Option<AgentTaskGateRustCacheEvidence>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cargo_target: Option<AgentTaskGateCargoTargetEvidence>,
+    /// Reachability of the declared gate egress from each probed placement.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub egress: Vec<egress::GateEgressProbe>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1345,6 +1354,7 @@ impl AgentTaskGateEnvironment {
             && self.admission_wait_ms.is_none()
             && self.host_pressure_start.is_none()
             && self.host_pressure_end.is_none()
+            && self.egress.is_empty()
     }
 
     pub fn replay_policy(&self) -> AgentTaskGateEnvironmentPolicy {
@@ -1390,6 +1400,16 @@ impl AgentTaskGateEnvironment {
                 .collect(),
             extension_sources: Vec::new(),
             named_extensions: Vec::new(),
+            egress: egress::GateEgressPolicy {
+                endpoints: self
+                    .egress
+                    .iter()
+                    .map(|probe| probe.endpoint.clone())
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .collect(),
+                local_fallback: false,
+            },
         }
     }
 }
@@ -1984,6 +2004,17 @@ impl AgentTaskGateReport {
             receipt["diagnostic"]["message"].as_str().unwrap_or("Lab dependency hydration failed"),
             serde_json::json!({"pre_execution_phase": "dependency_hydration", "artifact_ref": receipt["artifact_ref"]}),
         ).with_retryable(false))
+    }
+
+    /// Whether this gate did not run because its Lab runner cannot reach the
+    /// declared gate egress (#20365). Another placement may still reach it.
+    pub(crate) fn lab_egress_unreachable(&self) -> bool {
+        self.lab_receipt.as_ref().is_some_and(|receipt| {
+            receipt["stage"] == egress::EGRESS_ADMISSION_STAGE
+                && receipt["diagnostic"]["details"]["placement"]
+                    .as_str()
+                    .is_some_and(|placement| placement != "local")
+        })
     }
 
     /// Whether the gate environment failed before the command reached a

@@ -905,6 +905,7 @@ fn replacing_gate_environment_preserves_declared_variables_and_reports_policy() 
         named_extensions: Vec::new(),
         data_inputs: Vec::new(),
         requirements: AgentTaskGateRequirements::default(),
+        egress: Default::default(),
     };
     let report = run_gate_command_with_policy_and_runtime_tmpdir_and_environment(
         temp.path(),

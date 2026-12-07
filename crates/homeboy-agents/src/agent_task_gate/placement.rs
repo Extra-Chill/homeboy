@@ -1628,28 +1628,14 @@ pub(super) fn preflight(
     packages: &[AgentTaskGatePackageArtifactRequirement],
     timeout: Duration,
 ) -> Result<()> {
-    let required_environment_features = required_environment_features(environment)?;
-    preflight_environment_features(runner_id, &required_environment_features)?;
-    let candidate = candidate_fingerprint(&cwd.display().to_string())?;
-    let request = LabGateRequest {
-        schema: LabGateRequestSchema::V2,
-        preflight_only: true,
-        toolchains: toolchains.to_vec(),
-        runner_id: runner_id.to_string(),
-        candidate_subpath: candidate_subpath(cwd, &candidate)?,
-        candidate,
-        index: 0,
-        argv: vec![],
-        label: String::new(),
-        visibility: AgentTaskGateVisibility::Visible,
-        reveal_policy: AgentTaskGateRevealPolicy::FullEvidence,
-        environment: super::with_controller_extension_sources(environment, cwd),
-        required_environment_features,
-        package_artifacts: packages.to_vec(),
-        declared_plan: None,
-        timeout_seconds: timeout.as_secs().max(1),
-        no_progress_timeout_seconds: timeout.as_secs().max(1),
+    // Declared egress is probed per gate dispatch (`probe_egress`), where an
+    // unreachable runner can still route the gate; Cook admission does not
+    // refuse on it.
+    let environment = AgentTaskGateEnvironmentPolicy {
+        egress: Default::default(),
+        ..environment.clone()
     };
+    let request = readiness_request(cwd, runner_id, &environment, toolchains, packages, timeout)?;
     // A Cook retrying admission reuses the readiness it already proved (#20123).
     if super::preflight_reuse::reuse(&request)? {
         return Ok(());
@@ -1706,6 +1692,98 @@ pub(super) fn preflight(
 
 /// Called by the admitted runner command while its verified execution context
 /// still resolves against the runner-owned job store, before private HOME.
+/// A non-executing readiness job for `runner_id`.
+fn readiness_request(
+    cwd: &Path,
+    runner_id: &str,
+    environment: &AgentTaskGateEnvironmentPolicy,
+    toolchains: &[AgentTaskGateToolchainRequirement],
+    packages: &[AgentTaskGatePackageArtifactRequirement],
+    timeout: Duration,
+) -> Result<LabGateRequest> {
+    let required_environment_features = required_environment_features(environment)?;
+    preflight_environment_features(runner_id, &required_environment_features)?;
+    let candidate = candidate_fingerprint(&cwd.display().to_string())?;
+    Ok(LabGateRequest {
+        schema: LabGateRequestSchema::V2,
+        preflight_only: true,
+        toolchains: toolchains.to_vec(),
+        runner_id: runner_id.to_string(),
+        candidate_subpath: candidate_subpath(cwd, &candidate)?,
+        candidate,
+        index: 0,
+        argv: vec![],
+        label: String::new(),
+        visibility: AgentTaskGateVisibility::Visible,
+        reveal_policy: AgentTaskGateRevealPolicy::FullEvidence,
+        environment: super::with_controller_extension_sources(environment, cwd),
+        required_environment_features,
+        package_artifacts: packages.to_vec(),
+        declared_plan: None,
+        timeout_seconds: timeout.as_secs().max(1),
+        no_progress_timeout_seconds: timeout.as_secs().max(1),
+    })
+}
+
+/// Ask `runner_id` to probe the policy's declared egress through a readiness
+/// job that executes no gate. Returns the runner's probes when every endpoint
+/// is reachable, and the typed egress refusal when one is not (#20365).
+pub(super) fn probe_egress(
+    cwd: &Path,
+    runner_id: &str,
+    environment: &AgentTaskGateEnvironmentPolicy,
+    timeout: Duration,
+) -> Result<Vec<super::egress::GateEgressProbe>> {
+    let request = readiness_request(cwd, runner_id, environment, &[], &[], timeout)?;
+    let receipt = execute_through_substrate_waits(cwd, &request, None)
+        .map_err(|error| gate_execute_unavailable(error, "transport", None))?;
+    request.verify_receipt(&receipt)?;
+    let readiness = receipt.readiness.clone().unwrap_or_default();
+    if readiness["status"] == "ready" {
+        let probes: Vec<super::egress::GateEgressProbe> =
+            serde_json::from_value(readiness["egress"].clone()).unwrap_or_default();
+        let probed = environment.egress.endpoints.iter().all(|endpoint| {
+            probes
+                .iter()
+                .any(|probe| probe.reachable && &probe.endpoint == endpoint)
+        });
+        if probed {
+            return Ok(probes);
+        }
+        return Err(gate_execute_unavailable(
+            Error::new(
+                homeboy_core::ErrorCode::RunnerCapabilityMissing,
+                format!("Lab runner `{runner_id}` did not report the declared gate egress probes; upgrade the runner's Homeboy build"),
+                serde_json::json!({"artifact_ref": receipt.artifact_ref}),
+            )
+            .with_retryable(false),
+            super::egress::EGRESS_ADMISSION_STAGE,
+            None,
+        ));
+    }
+    let diagnostic = receipt
+        .report
+        .lab_receipt
+        .as_ref()
+        .and_then(|lab_receipt| lab_receipt.get("diagnostic"))
+        .cloned()
+        .unwrap_or_default();
+    let probes = super::egress::recorded_probes(&diagnostic["details"]);
+    if diagnostic["details"]["stage"] == super::egress::EGRESS_ADMISSION_STAGE && !probes.is_empty()
+    {
+        return Err(super::egress::unreachable_error(runner_id, &probes));
+    }
+    let cause = diagnostic["message"]
+        .as_str()
+        .map(|message| format!(": {message}"))
+        .unwrap_or_default();
+    Err(Error::new(
+        homeboy_core::ErrorCode::RunnerLabTransportFailure,
+        format!("runner did not return a ready egress readiness receipt{cause}"),
+        serde_json::json!({"gate_disposition":"unavailable", "stage":"readiness", "artifact_ref":receipt.artifact_ref, "diagnostic":diagnostic}),
+    ))
+}
+
 pub fn execute_admitted(request: LabGateRequest, cwd: &Path) -> Result<LabGateReceipt> {
     execute_admitted_with_resources(request, cwd, None)
 }
@@ -1927,25 +2005,30 @@ fn execute_with_context_and_resources(
         });
     }
     let setup_elapsed = budget.elapsed();
+    let mut egress_probes = Vec::new();
     let result = if request.preflight_only {
-        preflight_gate_toolchains_local(
-            cwd,
-            &environment,
-            &request.toolchains,
-            &request.package_artifacts,
-            Some(&invocation.context().tmp_dir),
-            supervision.timeout,
-            true,
-        )
-        .map(|()| {
-            AgentTaskGateReport::skipped(
-                format!("gate-{}", request.index),
-                vec![],
-                request.visibility,
-                request.reveal_policy,
-                "readiness-only",
-            )
-        })
+        super::egress::require_reachable(&environment.egress.endpoints, &request.runner_id)
+            .and_then(|probes| {
+                egress_probes = probes;
+                preflight_gate_toolchains_local(
+                    cwd,
+                    &environment,
+                    &request.toolchains,
+                    &request.package_artifacts,
+                    Some(&invocation.context().tmp_dir),
+                    supervision.timeout,
+                    true,
+                )
+            })
+            .map(|()| {
+                AgentTaskGateReport::skipped(
+                    format!("gate-{}", request.index),
+                    vec![],
+                    request.visibility,
+                    request.reveal_policy,
+                    "readiness-only",
+                )
+            })
     } else {
         let started = Instant::now();
         let writes_before = telemetry::write_bytes();
@@ -1987,7 +2070,7 @@ fn execute_with_context_and_resources(
         || (request.preflight_only && report.status == AgentTaskGateStatus::Skipped)),
     );
     let (mut report, readiness) = match result {
-        Ok(report) => (report, request.preflight_only.then(|| serde_json::json!({"schema":"homeboy/lab-gate-readiness/v1", "status":"ready", "executed_gate":false, "toolchains":request.toolchains}))),
+        Ok(report) => (report, request.preflight_only.then(|| serde_json::json!({"schema":"homeboy/lab-gate-readiness/v1", "status":"ready", "executed_gate":false, "toolchains":request.toolchains, "egress":egress_probes}))),
         Err(error) => {
             // Supervision can fail without a candidate verdict. Preserve the
             // cause, but give Cook the same retry contract as transport errors.

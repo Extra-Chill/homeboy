@@ -461,6 +461,76 @@ pub(super) fn run_gate_argv(
         .unwrap_or_else(|| {
             placement::declared_runner(command).map(|runner| runner.unwrap_or_default())
         })?;
+    // Declared egress is admitted before any gate job is dispatched: an
+    // unreachable placement either routes the gate to the controller or ends
+    // it unavailable, never as a verdict on the candidate (#20365).
+    let probe_timeout = execution
+        .timeout
+        .or_else(|| execution.supervision.map(|policy| policy.timeout))
+        .unwrap_or(Duration::from_secs(1800));
+    let (routed_runner, probes) =
+        match super::egress::admit(cwd, &runner_id, gate_environment, probe_timeout) {
+            super::egress::EgressAdmission::Proceed { runner_id, probes } => (runner_id, probes),
+            super::egress::EgressAdmission::Unavailable(error) => {
+                let mut report = placement::gate_non_execution_report(
+                    index,
+                    command_vec,
+                    visibility,
+                    reveal_policy,
+                    &error,
+                );
+                report.environment.egress = super::egress::recorded_probes(&error.details);
+                report.environment.lab_runner = (!runner_id.is_empty()).then_some(runner_id);
+                return Ok(report);
+            }
+        };
+    let rerouted;
+    let gate_environment = if routed_runner == runner_id {
+        gate_environment
+    } else {
+        rerouted = AgentTaskGateEnvironmentPolicy {
+            lab_runner: None,
+            ..gate_environment.clone()
+        };
+        &rerouted
+    };
+    let mut report = route_gate_argv(
+        cwd,
+        index,
+        command_vec,
+        command,
+        visibility,
+        reveal_policy,
+        execution,
+        gate_environment,
+        package_artifacts,
+        declared_plan,
+        routed_runner,
+    )?;
+    if !probes.is_empty() {
+        report.environment.egress = probes;
+    }
+    Ok(report)
+}
+
+/// Run an admitted gate on `runner_id`, or on the controller when it is empty.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shell and declared gates share one process executor"
+)]
+fn route_gate_argv(
+    cwd: &Path,
+    index: usize,
+    command_vec: Vec<String>,
+    command: &str,
+    visibility: AgentTaskGateVisibility,
+    reveal_policy: AgentTaskGateRevealPolicy,
+    execution: GateExecution<'_>,
+    gate_environment: &AgentTaskGateEnvironmentPolicy,
+    package_artifacts: &[AgentTaskGatePackageArtifactRequirement],
+    declared_plan: Option<&homeboy_engine_primitives::test_execution::TestExecutionPlan>,
+    runner_id: String,
+) -> Result<AgentTaskGateReport> {
     if !runner_id.is_empty() {
         // Call sites that do not thread explicit supervision (for example the
         // verified-base differential replays) still run inside the declared

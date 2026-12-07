@@ -923,3 +923,13 @@ fn browser_cache_candidates() -> Vec<PathBuf> {
     }
     candidates
 }
+
+/// A bounded TCP connect to `endpoint` from the remote runner. Bash's
+/// `/dev/tcp` needs no extra tool; `timeout` bounds the connect.
+pub(crate) fn remote_egress_probe_command(
+    endpoint: &homeboy::agents::agent_task_gate::egress::GateEgressEndpoint,
+) -> String {
+    let seconds = homeboy::agents::agent_task_gate::egress::EGRESS_PROBE_TIMEOUT.as_secs();
+    let script = format!(": </dev/tcp/{}/{}", endpoint.host, endpoint.port);
+    format!("timeout {seconds} bash -c {}", common::shell_word(&script))
+}

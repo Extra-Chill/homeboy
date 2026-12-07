@@ -1135,6 +1135,18 @@ pub(super) fn default_gate_lab_runner_from_attempt_dispatch(
         }
     }
     gates.gate_environment.lab_runner = Some(runner_id.to_string());
+    // A runner the Cook's own `auto`/`lab-or-local` placement chose may hand a
+    // gate whose declared egress it cannot reach to the controller (#20365).
+    gates.gate_environment.egress.local_fallback = attempt_dispatch
+        .pointer("/execution_placement_decision/requested")
+        .cloned()
+        .and_then(|requested| serde_json::from_value(requested).ok())
+        .is_some_and(|requested| {
+            matches!(
+                requested,
+                homeboy_lab_contract::Placement::Auto | homeboy_lab_contract::Placement::LabOrLocal
+            )
+        });
 }
 
 fn durable_attempt_dispatch(options: &CookRequest) -> Result<Value> {
@@ -5103,6 +5115,77 @@ mod tests {
                 options.gates.gate_environment.lab_runner.as_deref(),
                 expected,
                 "{dispatch} explicit={explicit_runner:?}"
+            );
+        }
+    }
+
+    /// #20365: declared gate egress survives the durable recipe, regate and
+    /// adoption (which reconstructs from the same recipe). A runner the
+    /// Cook's `auto`/`lab-or-local` placement chose may fall back locally; an
+    /// explicit Lab placement may not.
+    #[test]
+    fn declared_gate_egress_survives_recipe_regate_and_adoption() {
+        use homeboy_control_plane_contract::ControlPlaneGatePlacement;
+        use homeboy_lab_contract::Placement;
+        let endpoint = crate::agent_task_gate::egress::GateEgressEndpoint {
+            host: "playground.wordpress.net".to_string(),
+            port: 443,
+        };
+        for (requested, fallback) in [
+            (Placement::Auto, true),
+            (Placement::LabOrLocal, true),
+            (Placement::Lab, false),
+        ] {
+            let mut recipe = recipe();
+            recipe.promotion_transport["attempt_dispatch"] = serde_json::json!({
+                "kind": "lab",
+                "runner_id": "lab-fixture",
+                "execution_placement_decision": { "requested": requested },
+            });
+            recipe.gate_policy["gate_environment"] = serde_json::json!({
+                "egress": { "endpoints": [endpoint] },
+            });
+
+            let adopted =
+                reconstruct_options_without_dispatcher(&recipe).expect("recipe reconstructs");
+            let egress = &adopted.gates.gate_environment.egress;
+            assert_eq!(egress.endpoints, vec![endpoint.clone()]);
+            assert_eq!(egress.local_fallback, fallback, "{requested:?}");
+            let persisted = serde_json::to_value(&adopted.gates).unwrap();
+            assert_eq!(
+                persisted["gate_environment"]["egress"]["endpoints"][0]["host"],
+                "playground.wordpress.net"
+            );
+
+            let regate = super::super::cook_recovery::CookRegateInputs::default()
+                .recipe_gates(&recipe)
+                .expect("regate gates");
+            assert_eq!(regate.gate_environment.egress, *egress);
+
+            let explicit_lab = super::super::cook_recovery::CookRegateInputs {
+                placement: Some(ControlPlaneGatePlacement::Lab {
+                    runner_id: "lab-fixture".to_string(),
+                }),
+                ..Default::default()
+            }
+            .recipe_gates(&recipe)
+            .expect("regate on an explicit runner");
+            assert_eq!(
+                explicit_lab.gate_environment.egress.endpoints,
+                vec![endpoint.clone()]
+            );
+            assert!(!explicit_lab.gate_environment.egress.local_fallback);
+
+            let local = super::super::cook_recovery::CookRegateInputs {
+                placement: Some(ControlPlaneGatePlacement::Local),
+                ..Default::default()
+            }
+            .recipe_gates(&recipe)
+            .expect("regate locally");
+            assert_eq!(local.gate_environment.lab_runner, None);
+            assert_eq!(
+                local.gate_environment.egress.endpoints,
+                vec![endpoint.clone()]
             );
         }
     }

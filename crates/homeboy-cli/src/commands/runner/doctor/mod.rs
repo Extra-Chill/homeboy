@@ -35,6 +35,8 @@ pub struct RunnerDoctorOptions {
     pub path: Option<String>,
     pub extensions: Vec<String>,
     pub required_tools: Vec<String>,
+    /// Declared outbound endpoints to probe from the runner (`--require-egress`).
+    pub required_egress: Vec<homeboy::agents::agent_task_gate::egress::GateEgressEndpoint>,
     pub agent_backend: Option<String>,
     pub agent_selector: Option<String>,
     pub scope: RunnerDoctorScope,

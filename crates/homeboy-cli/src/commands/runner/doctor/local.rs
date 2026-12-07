@@ -148,6 +148,15 @@ pub fn report(
         tools.insert(spec.id.to_string(), probe);
     }
 
+    for probe in homeboy::agents::agent_task_gate::egress::probe(&options.required_egress, "local")
+    {
+        checks.push(checks::egress_check(
+            &probe.endpoint,
+            probe.reachable,
+            probe.error.as_deref(),
+        ));
+    }
+
     for command in normalized_required_tools(&options.required_tools) {
         let version_args = probes::required_tool_version_args(&command);
         let probe = probes::local_tool_probe(&command, &version_args);

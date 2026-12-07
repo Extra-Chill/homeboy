@@ -1802,10 +1802,9 @@ pub(super) fn gate_environment_unavailable_stop_reason(
     } else {
         causes.join("; ")
     };
-    if promotion
-        .finalization_blocking_gates()
-        .any(|gate| gate.lab_dependency_hydration_error().is_some())
-    {
+    if promotion.finalization_blocking_gates().any(|gate| {
+        gate.lab_dependency_hydration_error().is_some() || gate.lab_egress_unreachable()
+    }) {
         return format!(
             "{causes}. The candidate patch is preserved and unverified. To verify on a different environment, run `homeboy agent-task recover {} --regate --placement local`.",
             homeboy_core::error::posix_quote_arg(cook_id),
