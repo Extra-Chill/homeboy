@@ -205,20 +205,22 @@ The daemon `/capacity` response includes `gate_reserve.reserved_cpus`,
 
 ## Controller execution steps
 
-A Cook's execution step (`agent-task execution-step`) is admitted by the
-controller daemon against its own host's pressure, not a Lab runner's. Its
-`pending_resource_admission` event names that host: `host: controller`,
-`host_role: controller`, `observed_load_per_cpu`, `load_per_cpu_threshold`, and
-a message such as `waiting on controller host capacity: load 1.1944/CPU >
-1.00/CPU`. Direct runner jobs name their runner (`host_role: runner`) and keep
-the message `waiting on Lab capacity`. `agent-task status`, `diagnose` and
-`recover` report a queued step's wait as the Cook's current blocker.
+A daemon job is admitted against the resource where its heavy work runs. A
+Cook's execution step (`agent-task execution-step`) records that resource in
+its `execution_placement`: `lab` when the step waits for a Lab runner or a
+recovery step's gates run on the Lab, otherwise `local`. A Lab-placed step only
+orchestrates work the Lab admits, so controller CPU/load pressure never holds
+it; only the controller's memory guard applies. A locally placed step (for
+example a regate whose gates run on the controller) is admitted against the
+controller daemon's own host pressure.
 
-A recovery step for a Lab-placed Cook is orchestration: its heavy work runs on
-the runner. Up to two such steps run at once while the controller is over its
-load budget; only the memory guard still applies. Further orchestration steps,
-and recovery steps whose gates run on the controller, keep ordinary pressure
-admission.
+A held step's `pending_resource_admission` event names that host: `host:
+controller`, `host_role: controller`, `observed_load_per_cpu`,
+`load_per_cpu_threshold`, and a message such as `queued: held by controller
+pressure (observed load 1.19/CPU ≥ budget 1.00/CPU)`. Direct runner jobs name
+their runner (`host_role: runner`) in the same message shape. `agent-task
+status`, `diagnose` and `recover` report a held step as `queued` with that
+message as the Cook's current blocker, never as in flight.
 
 A client that waits on a queued job heartbeats it with `POST /jobs/:id/observe`
 about once a minute, or opts in at submission with the envelope metadata flag

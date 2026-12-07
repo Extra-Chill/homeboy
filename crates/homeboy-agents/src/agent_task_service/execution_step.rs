@@ -4,7 +4,7 @@ use homeboy_lifecycle_contract::RunExecutionState;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
-use homeboy_core::daemon::step_job::{self, StepJobRequest, StepWait};
+use homeboy_core::daemon::step_job::{self, StepJobRequest, StepPlacement, StepWait};
 use homeboy_core::observation::WorkIntent;
 use homeboy_core::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -356,7 +356,7 @@ pub(crate) fn prepare_execution_intent(
     env.public_env.retain(|name, _| {
         !crate::agent_task_gate::COOK_SUPERVISOR_PRIVATE_ENV_VARS.contains(&name.as_str())
     });
-    let step = StepJobRequest::new(
+    let mut step = StepJobRequest::new(
         &id,
         program,
         step_args(&id),
@@ -369,6 +369,12 @@ pub(crate) fn prepare_execution_intent(
         not_before: not_before.clone(),
         runner_eligible: runner.clone(),
     });
+    // A step that waits for a Lab runner orchestrates work placed there.
+    step.execution_placement = if runner.is_some() || (admission.is_some() && !local) {
+        StepPlacement::Lab
+    } else {
+        StepPlacement::Local
+    };
     let intent = ExecutionStepIntent {
         schema: SCHEMA.into(),
         intent_id: id.clone(),
@@ -433,16 +439,18 @@ pub fn admit_recovery_execution_step(
                 overrides: overrides.clone(),
                 regate: report.regate.clone().unwrap_or_default(),
             };
-            // A Lab-placed Cook's recovery step orchestrates work that runs on
-            // its runner, so controller-host load does not hold it beyond a
-            // bounded reserved slot (#20178). A regate whose gates run on this
-            // controller is heavy local work and keeps pressure admission.
-            let local_gates = report.step == super::CookRecoveryStep::Regate
-                && matches!(
-                    report.gate_placement,
-                    Some(homeboy_control_plane_contract::ControlPlaneGatePlacement::Local)
-                );
-            intent.step.orchestration = intent.runner.is_some() && !local_gates;
+            // The step's recorded gate placement is where its heavy work runs;
+            // daemon admission reads it from the step (#20206).
+            if let Some(gates) = &report.gate_placement {
+                intent.step.execution_placement = match gates {
+                    homeboy_control_plane_contract::ControlPlaneGatePlacement::Local => {
+                        StepPlacement::Local
+                    }
+                    homeboy_control_plane_contract::ControlPlaneGatePlacement::Lab { .. } => {
+                        StepPlacement::Lab
+                    }
+                };
+            }
             // Recovery's gate/continuation adapter owns its recorded transport.
             // Waiting on the terminal source's runner would discard this step.
             intent.runner = None;
@@ -703,10 +711,11 @@ pub fn recovery_step_projection(
         .then(|| recovery_step_progress(job_id))
         .flatten();
     // An in-flight step still queued in daemon admission is blocked there,
-    // not running (#20178).
+    // not running: it projects as `queued` with its recorded wait (#20206).
     let blocker = (state == "in_flight")
         .then(|| super::step_admission_wait(intent_id))
         .flatten();
+    let state = if blocker.is_some() { "queued" } else { state };
     Some(json!({
         "step": step,
         "intent_id": intent_id,

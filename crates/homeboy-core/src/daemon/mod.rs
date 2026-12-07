@@ -5390,7 +5390,13 @@ mod tests {
                 }
                 assert_eq!(store.get(id).unwrap().status, JobStatus::Queued);
                 let waiting = store.pending_admission_report(id).unwrap();
-                assert_eq!(waiting["message"], "waiting on Lab capacity");
+                assert!(
+                    waiting["message"]
+                        .as_str()
+                        .is_some_and(|message| message.starts_with("queued: held by ")
+                            && message.contains(" pressure (observed memory pressure ")),
+                    "{waiting}"
+                );
                 assert_eq!(waiting["load"]["memory"], 10000);
                 assert!(waiting["budget"].is_object());
                 id

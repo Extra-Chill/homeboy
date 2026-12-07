@@ -231,6 +231,24 @@ impl RunnerPressure {
         })
     }
 
+    /// The first dimension over budget as `observed X ≥ budget Y`, judged by
+    /// the same comparison as admission.
+    pub fn held_observation(&self, thresholds: &PressureThresholds) -> Option<String> {
+        let (dimension, value, limit) = self.exceeded(thresholds).next()?;
+        Some(if dimension == "load" {
+            format!(
+                "observed load {:.2}/CPU ≥ budget {:.2}/CPU",
+                f64::from(value) / 10_000.0,
+                f64::from(limit) / 100.0
+            )
+        } else {
+            format!(
+                "observed {dimension} pressure {:.2}% ≥ budget {limit}%",
+                f64::from(value) / 100.0
+            )
+        })
+    }
+
     /// Explain an observed pressure refusal using the same comparisons as
     /// admission. Do not infer a limit when the paired configuration is missing.
     pub fn refusal_summary(&self, thresholds: &PressureThresholds) -> Option<String> {
