@@ -371,6 +371,10 @@ impl AgentTaskPrFinalizationBackend for RealAgentTaskPrFinalizationBackend {
         Ok(Some(sha))
     }
 
+    fn publication_head_sha(&mut self, path: &str, head: &str) -> Result<Option<String>> {
+        remote_branch_head(path, head)
+    }
+
     fn publication_base_behind_by(
         &mut self,
         path: &str,

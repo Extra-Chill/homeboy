@@ -466,7 +466,7 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
             }
         }
     }
-    let publication_base_sha = backend.publication_base_sha(&options.path, &options.base)?;
+    let publication_base_sha = publication_target_sha(backend, &options, &head, &base.sha)?;
     let behind_by = match publication_base_sha.as_deref() {
         Some(live) if live == base.sha => Some(0),
         Some(live) if !base.sha.is_empty() => {
@@ -656,6 +656,28 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
 /// requested head is set up from that candidate whatever the worktree has
 /// checked out (#19702). Otherwise the candidate comes from the worktree, so
 /// the head must be the checked-out branch.
+/// The live tip of the branch the candidate publishes onto. A candidate cooked
+/// on an existing PR head stacks onto that head branch: while the head branch
+/// still sits on the gated base, publication is a fast-forward of it, however
+/// far the PR's base branch moved, so the target has not moved (#20338).
+/// Otherwise the target is the live base branch.
+fn publication_target_sha<B: AgentTaskPrFinalizationBackend + ?Sized>(
+    backend: &mut B,
+    options: &AgentTaskPrFinalizationOptions,
+    head: &str,
+    verified_base_sha: &str,
+) -> Result<Option<String>> {
+    if !verified_base_sha.is_empty()
+        && backend
+            .publication_head_sha(&options.path, head)?
+            .as_deref()
+            == Some(verified_base_sha)
+    {
+        return Ok(Some(verified_base_sha.to_string()));
+    }
+    backend.publication_base_sha(&options.path, &options.base)
+}
+
 fn publication_head<B: AgentTaskPrFinalizationBackend + ?Sized>(
     options: &AgentTaskPrFinalizationOptions,
     backend: &mut B,
