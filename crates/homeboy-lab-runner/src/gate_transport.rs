@@ -596,6 +596,35 @@ impl<'a> GateJobStart<'a> {
     }
 }
 
+/// When an admitted Lab gate job last showed output. The daemon stamps the
+/// job's `updated_at_ms` with every event it appends, each gate output line
+/// included, so a changed stamp is the gate's activity. The change is timed on
+/// this controller's clock, so runner clock skew cannot age it (#20241).
+#[derive(Default)]
+struct LabGateActivity {
+    last: std::cell::Cell<Option<(u64, std::time::Instant)>>,
+}
+
+impl LabGateActivity {
+    /// Time since the job's last observed activity. A job still queued for
+    /// capacity has produced no output yet.
+    fn last_progress_ms_ago(
+        &self,
+        job: &homeboy_core::api_jobs::Job,
+        now: std::time::Instant,
+    ) -> Option<u128> {
+        if job.status == homeboy_core::api_jobs::JobStatus::Queued {
+            return None;
+        }
+        let changed_at = match self.last.get() {
+            Some((stamp, at)) if stamp == job.updated_at_ms => at,
+            _ => now,
+        };
+        self.last.set(Some((job.updated_at_ms, changed_at)));
+        Some(now.saturating_duration_since(changed_at).as_millis())
+    }
+}
+
 /// The gate's supervisor cancelled it, or the foreground client running it
 /// was signalled or outlived its admission bound (#18042).
 fn gate_stop_requested(supervision: Option<&GateSupervision>) -> bool {
@@ -1193,6 +1222,7 @@ fn execute_owned(
     let job_start = GateJobStart::new(&request.runner_id, job_id);
     let previous_wait = std::cell::RefCell::new(None::<String>);
     let capacity_wait = std::cell::RefCell::new(None);
+    let activity = LabGateActivity::default();
     let on_status = |job: &homeboy_core::api_jobs::Job, waiting_for: Option<&str>| -> Result<()> {
         let elapsed = job_start.elapsed_through(job.status);
         if job.status == homeboy_core::api_jobs::JobStatus::Queued {
@@ -1209,6 +1239,7 @@ fn execute_owned(
         } else {
             drop(capacity_wait.borrow_mut().take());
         }
+        let last_progress_ms_ago = activity.last_progress_ms_ago(job, std::time::Instant::now());
         if let Some(policy) = supervision {
             if previous_wait.borrow().as_deref() != waiting_for
                 || last_heartbeat
@@ -1223,7 +1254,7 @@ fn execute_owned(
                     elapsed_ms: elapsed.as_millis(),
                     runner_job_id: Some(job_id.to_string()),
                     lab_run_id: Some(run_id.to_string()),
-                    last_progress_ms_ago: None,
+                    last_progress_ms_ago,
                     progress: None,
                     admission_wait: waiting_for.map(|reason| {
                         homeboy_agents::agent_task_gate::GateAdmissionWait {
@@ -2099,6 +2130,50 @@ mod gate_job_start_tests {
                     false,
                 ));
             },
+        );
+    }
+
+    /// #20241: a Lab gate's last progress is its last output, timed on the
+    /// controller's clock, not the time since the gate started.
+    #[test]
+    fn lab_gate_last_progress_is_the_age_of_its_last_output() {
+        let job = |status: &str, updated_at_ms: u64| -> homeboy_core::api_jobs::Job {
+            serde_json::from_value(serde_json::json!({
+                "id": uuid::Uuid::nil(),
+                "operation": "runner.exec",
+                "status": status,
+                "created_at_ms": 1,
+                "updated_at_ms": updated_at_ms,
+                "event_count": 0,
+            }))
+            .unwrap()
+        };
+        let activity = LabGateActivity::default();
+        let start = std::time::Instant::now();
+        let at = |seconds| start + std::time::Duration::from_secs(seconds);
+
+        assert_eq!(
+            activity.last_progress_ms_ago(&job("queued", 5), at(0)),
+            None
+        );
+        assert_eq!(
+            activity.last_progress_ms_ago(&job("running", 10), at(10)),
+            Some(0)
+        );
+        // No new output: the age grows.
+        assert_eq!(
+            activity.last_progress_ms_ago(&job("running", 10), at(70)),
+            Some(60_000)
+        );
+        // An output line restamps the job; the age restarts, however long
+        // the gate has run and whatever the runner's clock says.
+        assert_eq!(
+            activity.last_progress_ms_ago(&job("running", 3), at(900)),
+            Some(0)
+        );
+        assert_eq!(
+            activity.last_progress_ms_ago(&job("running", 3), at(941)),
+            Some(41_000)
         );
     }
 

@@ -767,6 +767,29 @@ impl CookRunState {
         self.phase.is_in_flight() || self.live_gate.is_some()
     }
 
+    /// The live process other than this one that still carries `record`'s
+    /// work: its continuation claim, the owner of its active promotion (gate)
+    /// progress, or the runner of its in-flight execution. A controller
+    /// leaving on its own error must not report such a run as stopped; that
+    /// owner decides the outcome (#20241).
+    pub(crate) fn carried_by_another_process(record: &AgentTaskRunRecord) -> Option<u32> {
+        let promoting = record.metadata["promotion_progress"]["active"] == true;
+        [
+            crate::agent_task_service::live_cook_continuation(record)
+                .and_then(super::CookContinuationWork::owner_pid),
+            promoting
+                .then(|| live_run_owner_pid(record, RunOwnerRole::Promotion))
+                .flatten(),
+            Self::of(record)
+                .is_provisional()
+                .then(|| live_run_owner_pid(record, RunOwnerRole::Runner))
+                .flatten(),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|pid| *pid != std::process::id())
+    }
+
     /// Only owned, in-flight work overrides settled candidate arbitration.
     pub(crate) fn is_live_attempt_in_store(
         store: &super::AgentTaskLifecycleStore,
