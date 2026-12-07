@@ -54,6 +54,8 @@ pub(super) struct MockBackend {
     added_paths: Vec<String>,
     resolved_base: Option<AgentTaskPrResolvedBase>,
     publication_base_sha: Option<String>,
+    /// The live tip of the publication head branch on its remote.
+    publication_head_sha: Option<String>,
     publication_base_behind_by: Option<u64>,
     candidate_base_sha: Option<String>,
     pr_lookup_complete: bool,
@@ -227,6 +229,10 @@ impl AgentTaskPrFinalizationBackend for MockBackend {
             return RealAgentTaskPrFinalizationBackend.publication_base_sha(_path, _base);
         }
         Ok(self.publication_base_sha.clone())
+    }
+
+    fn publication_head_sha(&mut self, _path: &str, _head: &str) -> Result<Option<String>> {
+        Ok(self.publication_head_sha.clone())
     }
 
     fn publication_base_behind_by(
@@ -1324,6 +1330,44 @@ fn moved_target_finalizes_after_green_reverification() {
         report.publication_intent.target.publication_base_reverified,
         Some(true)
     );
+}
+
+/// #20338: a candidate cooked on an existing PR head whose head branch has not
+/// moved fast-forwards that branch even though the PR's base branch moved. It
+/// is neither re-verified against the base branch nor reported as red gates.
+#[test]
+fn pr_head_candidate_fast_forwards_when_only_the_base_branch_moved() {
+    // Re-verification on the moved base branch would come back red.
+    let mut backend = moved_target_backend(HomeboyGateStatus::Failed, "tests failed");
+    backend.publication_head_sha = Some("verified-base".to_string());
+    let mut options = durable_options();
+    options.head = Some("pr-branch".to_string());
+    let report = finalize_pr_with_backend(options, &mut backend)
+        .expect("gated-green candidate on an unmoved PR head finalizes");
+    assert_eq!(backend.reverify_calls, 0);
+    assert!(backend.pushed);
+    assert_eq!(backend.pushed_commit_sha.as_deref(), Some("candidate-sha"));
+    assert_eq!(
+        report
+            .publication_intent
+            .target
+            .publication_base_sha
+            .as_deref(),
+        Some("verified-base")
+    );
+    assert_eq!(
+        report.publication_intent.target.publication_base_behind_by,
+        Some(0)
+    );
+
+    // Once the PR head itself moved, the target moved: re-verification runs.
+    let mut backend = moved_target_backend(HomeboyGateStatus::Failed, "tests failed");
+    backend.publication_head_sha = Some("someone-else-pushed".to_string());
+    let mut options = durable_options();
+    options.head = Some("pr-branch".to_string());
+    finalize_pr_with_backend(options, &mut backend).expect_err("red re-verification refuses");
+    assert_eq!(backend.reverify_calls, 1);
+    assert!(!backend.pushed);
 }
 
 /// #20304: a re-verification gate that never executed reached no verdict. The
