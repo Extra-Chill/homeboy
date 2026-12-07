@@ -45,6 +45,8 @@ homeboy config set [--string] <pointer> <value>
 
 By default, `<value>` is parsed as JSON so arrays, objects, booleans, numbers, and `null` keep their native types. Use JSON string quoting like `'"codex"'`, or pass `--string` when you want Homeboy to store the provided value as a literal string.
 
+A pointer the config model does not know fails with `Unknown config key <pointer>` and writes nothing. When the save drops or rewrites retired keys still present in `homeboy.json`, the output lists them in `retired_keys`.
+
 **Examples:**
 
 ```bash
@@ -73,6 +75,8 @@ homeboy config set /settings/wp_sample-runtime_provider codex --string
 ### `homeboy config remove`
 
 Remove a configuration value at a JSON pointer path.
+
+A pointer that the config model no longer knows but that is still in `homeboy.json` is a retired key: Homeboy saves the normalized config, which drops it, and reports `retired: true`. A pointer that is absent from both still fails with "Key not found".
 
 ```bash
 homeboy config remove <pointer>
