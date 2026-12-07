@@ -505,6 +505,28 @@ actor CLIBridge {
         return try response.decode(type)
     }
 
+    /// Executes a command with stdin input and decodes the JSON envelope it
+    /// writes to `--output`. For commands whose stdout is a human summary
+    /// (e.g. `agent-task cook --preview`).
+    func executeJSONOutputFileWithStdin<T: Decodable>(
+        _ args: [String],
+        stdin: String,
+        as type: T.Type,
+        timeout: TimeInterval = 30
+    ) async throws -> T {
+        let outputURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("homeboy-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: outputURL) }
+
+        let response = try await executeWithStdin(args + ["--output", outputURL.path], stdin: stdin, timeout: timeout)
+        guard let data = try? Data(contentsOf: outputURL) else {
+            throw CLIBridgeError.executionFailed(exitCode: response.exitCode, message: response.errorOutput)
+        }
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return try decoder.decode(type, from: data)
+    }
+
     /// Executes a command expecting a standard CLIResponse structure
     /// - Parameters:
     ///   - args: Arguments to pass to the CLI

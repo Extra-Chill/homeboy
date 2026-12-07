@@ -105,7 +105,7 @@ final class CookComposerViewModel: ObservableObject {
 
         let args = HomeboyCommandRegistry.arguments("agent-task cook", appending: form.buildArguments(includePreview: true))
         do {
-            let envelope = try await cli.executeJSONWithStdin(args, stdin: form.prompt, as: CookPreviewEnvelope.self)
+            let envelope = try await cli.executeJSONOutputFileWithStdin(args, stdin: form.prompt, as: CookPreviewEnvelope.self)
             if envelope.success, let data = envelope.data {
                 previewData = data
                 lastPreviewedArguments = form.buildArguments(includePreview: false)
