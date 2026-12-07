@@ -1455,6 +1455,14 @@ impl CliRuntime {
         };
         let mut cli = compiled.value;
         let command_provenance = compiled.provenance;
+        // A Cook preview is read by an operator: print its plan on stdout and
+        // leave the JSON envelope to `--output`. Like `--human`, this only
+        // changes how this process prints; nothing is added to `normalized`.
+        if matches!(&cli.command, Commands::AgentTask(args)
+            if matches!(&args.command, crate::commands::agent_task::AgentTaskCommand::Cook(cook) if cook.preview))
+        {
+            crate::commands::utils::response::set_human_output(true);
+        }
         // A durable snapshot has no placement or runner to resolve. Dispatch
         // before prefix resolution and preflight can perform additional reads.
         if matches!(&cli.command, Commands::AgentTask(args)

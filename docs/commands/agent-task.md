@@ -20,6 +20,11 @@ For submission, status, evidence, and publication examples, see the
 [Cook workflow](../workflows/cook-a-change.md). Use `--no-finalize` to stop
 before publication. Reworking a PR preserves its observed draft or ready state.
 
+`agent-task cook --preview` resolves the plan without creating a run and prints
+the human plan (placement, provider, model, destination, gates, replay) on
+stdout. `--output <path>` writes the full JSON command envelope; the preview's
+fields named below (`resolved.*`, `replay_argv`) are read from that file.
+
 ### Issue and repository resolution
 
 With `agent-task cook --task-url <GitHub issue URL>`, Cook reworks the issue's
@@ -227,10 +232,10 @@ To verify that an installed notification resolver receives the current bridge
 context without launching provider work, run the normal read-only Cook preview:
 
 ```bash
-homeboy agent-task cook --preview --repo <repo> --task-url <issue-url> --prompt "verify notification resolver context" --no-finalize
+homeboy --output preview.json agent-task cook --preview --repo <repo> --task-url <issue-url> --prompt "verify notification resolver context" --no-finalize
 ```
 
-Inspect `resolved.notification_resolution`: `resolver` proves the context selected
+Inspect `resolved.notification_resolution` in `preview.json`: `resolver` proves the context selected
 a route, while `route_less`, `resolver_transport`, and `missing_context` provide
 safe remediation without exposing the opaque destination. Detached route-less
 submissions emit the same diagnosis before durable handoff, and `agent-task
