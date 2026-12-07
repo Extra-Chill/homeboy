@@ -135,14 +135,192 @@ fn controller_pressure_deferred_step_is_the_cook_blocker_naming_the_controller()
             .blocker
             .expect("settled Cook still shows the step blocker");
         assert_eq!(blocker.reason.as_deref(), Some("pressure"));
-        assert!(
-            blocker
-                .message
-                .starts_with("waiting on controller host capacity: load 3.0000/CPU > 1.00/CPU"),
-            "{}",
-            blocker.message
+        assert_eq!(
+            blocker.message,
+            "queued: held by controller pressure (observed load 3.00/CPU ≥ budget 1.00/CPU)"
         );
         assert_eq!(resource.phase.as_deref(), Some("admission"));
+        harness
+            .cancel_keyed(harness.job().unwrap().id, "test cleanup")
+            .unwrap();
+    });
+}
+
+/// Controller load from #20206: 3.0 per CPU on the load-average fallback,
+/// against the default 1.0/CPU budget.
+const CONTROLLER_LOAD: &str =
+    r#"{"cpu":30000,"load_fallback":true,"observed_load_per_cpu":30000,"logical_cpus":18}"#;
+
+/// A regate report for `run_id` whose gates run where `gates` says.
+fn regate_report(
+    run_id: &str,
+    gates: homeboy_control_plane_contract::ControlPlaneGatePlacement,
+) -> CookRecoveryReport {
+    CookRecoveryReport {
+        schema: "homeboy/agent-task-cook-recovery/v1",
+        cook_id: run_id.into(),
+        run_id: run_id.into(),
+        status: "admitted".into(),
+        step: CookRecoveryStep::Regate,
+        preflight: false,
+        overrides: None,
+        regate: None,
+        gate_placement: Some(gates),
+        admission: None,
+        result: None,
+        failure: None,
+    }
+}
+
+/// Admit the regate step for `report` and hand its frozen step to `submit`,
+/// which returns the daemon job id it bound.
+fn admit_regate(
+    report: &CookRecoveryReport,
+    submit: impl Fn(&step_job::StepJobRequest) -> String + 'static,
+) {
+    with_recovery_step_submit_for_test(
+        move |intent| Ok(submit(&intent.step)),
+        || admit_recovery_execution_step(report, &CookRecoveryOverrides::default()),
+    )
+    .unwrap();
+}
+
+/// Replace `step`'s child with one that touches `marker`, keeping its
+/// recorded placement and identity.
+fn touching(mut step: step_job::StepJobRequest, marker: &Path) -> step_job::StepJobRequest {
+    step.program = "/bin/sh".into();
+    step.args = vec![
+        "-c".into(),
+        "touch \"$1\"".into(),
+        "sh".into(),
+        marker.display().to_string(),
+    ];
+    step.wait = Default::default();
+    step
+}
+
+/// #20206: a Cook execution step admitted to the Lab, and a `--placement lab`
+/// regate of a locally placed Cook, are admitted while controller load is
+/// over budget: their heavy work is admitted by the Lab, not this host.
+#[test]
+fn lab_placed_cook_and_regate_steps_are_admitted_under_controller_pressure() {
+    use homeboy_core::test_support::EnvVarGuard;
+    register_execution_step_hooks();
+    with_isolated_home(|home| {
+        let _sample = EnvVarGuard::set(homeboy_core::runner_pressure::SAMPLE_ENV, CONTROLLER_LOAD);
+        let store = test_lifecycle_store();
+        let cook = "cook-lab-pressure";
+        let mut binding = admission_binding(&home.path().join("cook-inputs"), cook, None);
+        binding["placement"] = serde_json::json!({"requested": "lab", "runner_ref": "lab-a"});
+        agent_task_lifecycle::record_unmaterialized_cook_admission_in_store(
+            &store, cook, binding, "queued", "test",
+        )
+        .unwrap();
+        let cook_step = current_intent(&store, cook).step;
+
+        let regate = "cook-regate-lab-pressure";
+        let binding = admission_binding(&home.path().join("regate-inputs"), regate, None);
+        agent_task_lifecycle::record_unmaterialized_cook_admission_in_store(
+            &store, regate, binding, "queued", "test",
+        )
+        .unwrap();
+        let captured = Arc::new(Mutex::new(None));
+        let slot = Arc::clone(&captured);
+        admit_regate(
+            &regate_report(
+                regate,
+                homeboy_control_plane_contract::ControlPlaneGatePlacement::Lab {
+                    runner_id: "lab-a".into(),
+                },
+            ),
+            move |step| {
+                *slot.lock().unwrap() = Some(step.clone());
+                "regate-lab-job".into()
+            },
+        );
+        let regate_step = captured.lock().unwrap().take().expect("regate step");
+
+        for (name, step) in [("cook", cook_step), ("regate", regate_step)] {
+            assert_eq!(
+                step.execution_placement,
+                step_job::StepPlacement::Lab,
+                "{name}"
+            );
+            let marker = home.path().join(format!("{name}-ran"));
+            let harness = ControllerJobHarness::durable_queued(
+                Arc::new(StepJobDriver),
+                serde_json::to_value(touching(step, &marker)).unwrap(),
+                &home.path().join(format!("{name}-jobs.sqlite")),
+                name,
+            )
+            .unwrap();
+            harness.start_via_controller_boundary().unwrap();
+            let _ = harness.wait_until_terminal();
+            assert!(marker.exists(), "{name} step was held by controller load");
+        }
+    });
+}
+
+/// #20206: a regate whose gates run on this controller is local work: it is
+/// held by controller load, and status projects it as `queued` with the
+/// recorded reason and observed load against the budget, not in flight.
+#[test]
+fn local_regate_held_by_controller_pressure_projects_as_queued() {
+    use homeboy_core::test_support::EnvVarGuard;
+    register_execution_step_hooks();
+    with_isolated_home(|home| {
+        let _sample = EnvVarGuard::set(homeboy_core::runner_pressure::SAMPLE_ENV, CONTROLLER_LOAD);
+        let store = test_lifecycle_store();
+        let run = "cook-regate-local-pressure";
+        let mut binding = admission_binding(&home.path().join("inputs"), run, None);
+        binding["placement"] = serde_json::json!({"requested": "lab", "runner_ref": "lab-a"});
+        agent_task_lifecycle::record_unmaterialized_cook_admission_in_store(
+            &store, run, binding, "queued", "test",
+        )
+        .unwrap();
+        let harness = Arc::new(Mutex::new(None));
+        let slot = Arc::clone(&harness);
+        admit_regate(
+            &regate_report(
+                run,
+                homeboy_control_plane_contract::ControlPlaneGatePlacement::Local,
+            ),
+            move |step| {
+                assert_eq!(step.execution_placement, step_job::StepPlacement::Local);
+                let marker = std::env::temp_dir().join(format!("never-{}", uuid::Uuid::new_v4()));
+                let mut step = touching(step.clone(), &marker);
+                step.wait = Default::default();
+                let job = ControllerJobHarness::durable_queued(
+                    Arc::new(StepJobDriver),
+                    serde_json::to_value(step).unwrap(),
+                    &homeboy_core::paths::observation_db().unwrap(),
+                    "regate-local",
+                )
+                .unwrap();
+                let id = job.job().unwrap().id.to_string();
+                *slot.lock().unwrap() = Some(job);
+                id
+            },
+        );
+        let harness = harness.lock().unwrap().take().expect("regate job");
+        harness.start_via_controller_boundary().unwrap();
+        assert_eq!(
+            harness.job().unwrap().status,
+            homeboy_core::api_jobs::JobStatus::Queued
+        );
+
+        let record = store.read_record(run).unwrap();
+        let projection = recovery_step_projection(&store, &record).expect("recovery step");
+        assert_eq!(projection["state"], "queued", "{projection}");
+        let blocker = &projection["blocker"];
+        assert_eq!(blocker["reason"], "pressure", "{blocker}");
+        assert_eq!(blocker["host"], "controller", "{blocker}");
+        assert_eq!(blocker["observed_load_per_cpu"], 3.0, "{blocker}");
+        assert_eq!(blocker["load_per_cpu_threshold"], 1.0, "{blocker}");
+        assert_eq!(
+            blocker["message"],
+            "queued: held by controller pressure (observed load 3.00/CPU ≥ budget 1.00/CPU)"
+        );
         harness
             .cancel_keyed(harness.job().unwrap().id, "test cleanup")
             .unwrap();

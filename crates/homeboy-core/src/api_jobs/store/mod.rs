@@ -31,8 +31,6 @@ use crate::runner_execution_envelope::PathMaterializationPlan;
 use crate::source_snapshot::SourceSnapshot;
 
 mod admission_host;
-#[cfg(test)]
-pub(crate) use admission_host::ORCHESTRATION_ADMISSION_SLOTS;
 mod controller_completion;
 #[cfg(test)]
 mod daemon_scope_tests;
@@ -3417,17 +3415,7 @@ impl JobStore {
         let reserve = crate::lab_capacity::gate_reserve(&crate::lab_capacity::allowed_cpus());
         let gate_host = crate::lab_capacity::GateHost::observe();
         let live_waiters = self.live_admission_waiters();
-        let (
-            thresholds,
-            class,
-            previous,
-            gate,
-            active,
-            weighted_wait,
-            orchestration_slot,
-            host,
-            light,
-        ) = {
+        let (thresholds, class, previous, gate, active, weighted_wait, profile, host, light) = {
             let inner = self.inner.lock().expect("job store mutex poisoned");
             let stored = self.read_stored_job(&inner, job_id, false)?;
             if stored.job.status != JobStatus::Queued {
@@ -3463,27 +3451,12 @@ impl JobStore {
                         .count()
                 },
                 Self::weighted_gate_wait(&inner, job_id, &gate_host, &live_waiters),
-                admission_host::is_orchestration(&stored)
-                    && self.orchestration_slot_free(&inner, job_id),
+                admission_host::AdmissionProfile::of(&stored),
                 admission_host::AdmissionHost::of(&stored),
                 Self::is_light_gate(&inner, job_id, &gate_host),
             )
         };
         let mut pressure = crate::runner_pressure::sample(&thresholds);
-        if let Ok(controller) = self.controller_job_state(job_id) {
-            if controller
-                .request
-                .pointer("/wait/runner_eligible")
-                .and_then(Value::as_str)
-                .is_some()
-            {
-                // The step supervisor owns remote admission, including its
-                // durable wait evidence and timeout. Local host pressure is
-                // not a proxy for the selected runner. Clear any pre-upgrade
-                // pending admission so the supervisor can take over.
-                pressure.admission_reason = None;
-            }
-        }
         if class.as_deref() == Some(crate::runner_pressure::READINESS_ADMISSION_CLASS) {
             // A readiness probe never runs the gate command: full gate slots,
             // CPU weight and bulk pressure never queue it (#20123).
@@ -3494,10 +3467,10 @@ impl JobStore {
             // waiting on; queueing it behind that pressure never converges
             // (#18376). Process capacity is still reserved by the caller.
             pressure.admission_reason = pressure.convergence_admission_reason(&thresholds);
-        } else if orchestration_slot {
-            // Orchestration for Lab-placed work takes a bounded reserved slot
-            // instead of waiting on controller-host load (#20178). The memory
-            // guard still holds.
+        } else if profile == admission_host::AdmissionProfile::LabOrchestration {
+            // A Lab-placed step's heavy work runs on the Lab, whose admission
+            // governs it; controller CPU/load never holds it (#20206). The
+            // memory guard still holds.
             pressure.admission_reason = pressure.convergence_admission_reason(&thresholds);
         } else if gate && !reserve.is_empty() {
             pressure.admission_reason = crate::lab_capacity::gate_admission_reason(
@@ -3703,7 +3676,7 @@ impl JobStore {
             "queue_length": queued.len(),
             "status": "pending_resource_admission",
             "pending_admission_reason": reason.map(String::as_str).or_else(|| reservation.map(|_| "reservation")),
-            "message": recorded("message").unwrap_or_else(|| host.default_message().into()),
+            "message": recorded("message").unwrap_or_else(|| host.default_message(reason.map(String::as_str)).into()),
             "host": host.id(),
             "host_role": host.role(),
             "observed_load_per_cpu": recorded("observed_load_per_cpu"),

@@ -1583,6 +1583,10 @@ fn recovery_step_lines(payload: &Value) -> Vec<String> {
         .map(|job| format!(" (job {job})"))
         .unwrap_or_default();
     let mut lines = vec![format!("Recovery step: {kind} {state}{job}")];
+    // A queued step names the admission wait recorded for it (#20206).
+    if let Some(message) = string_value(step, &["blocker", "message"]) {
+        lines.push(format!("Recovery step {kind} {message}"));
+    }
     if let Some(message) = string_value(step, &["failure", "message"]) {
         lines.push(format!(
             "Recovery step failure: {}",
@@ -1592,8 +1596,12 @@ fn recovery_step_lines(payload: &Value) -> Vec<String> {
     lines
 }
 
+/// An admitted step that has not finished: running, or queued in admission.
 fn recovery_step_in_flight(payload: &Value) -> bool {
-    string_value(payload, &["recovery_step", "state"]) == Some("in_flight")
+    matches!(
+        string_value(payload, &["recovery_step", "state"]),
+        Some("in_flight" | "queued")
+    )
 }
 
 /// The typed command the last failed recovery step named as its way forward
@@ -1658,6 +1666,34 @@ fn in_flight_recovery_step_points_next_at_watching_status() {
     assert_eq!(
         recovery_step_lines(&payload),
         vec!["Recovery step: regate in_flight (job job-1)".to_string()]
+    );
+}
+
+/// #20206: a recovery step held by controller pressure reports `queued` with
+/// its recorded admission wait, never "in flight", and next watches status.
+#[test]
+fn queued_recovery_step_held_by_pressure_reports_its_admission_wait() {
+    let message = "queued: held by controller pressure (observed load 1.44/CPU ≥ budget 1.00/CPU)";
+    let payload = serde_json::json!({
+        "state": "candidate_recoverable",
+        "recovery": { "step": "regate", "command": "homeboy agent-task recover run" },
+        "recovery_step": {
+            "step": "regate", "state": "queued", "job_id": "job-1",
+            "blocker": { "reason": "pressure", "host": "controller", "message": message }
+        },
+    });
+    let lines = recovery_step_lines(&payload);
+    assert_eq!(
+        lines,
+        vec![
+            "Recovery step: regate queued (job job-1)".to_string(),
+            format!("Recovery step regate {message}"),
+        ]
+    );
+    assert!(lines.iter().all(|line| !line.contains("in flight")));
+    assert_eq!(
+        control_plane_next_action(&payload, "run"),
+        "homeboy agent-task status run --watch"
     );
 }
 
