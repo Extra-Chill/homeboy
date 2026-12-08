@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.536.12] - 2026-12-08
+
+### Fixed
+- merge a green head that is behind when the merge is clean and files are disjoint
+
 ## [0.536.11] - 2026-12-08
 
 ### Fixed
