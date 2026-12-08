@@ -48,13 +48,10 @@ impl ProcessOwner {
     }
 
     pub(crate) fn observation(&self) -> ProcessIdentityState {
-        if homeboy_core::process::recorded_on_previous_boot(self.boot_id.as_deref()) {
-            return ProcessIdentityState::Dead;
-        }
-        homeboy_core::process::process_identity_state_with_start_identity(
+        homeboy_core::process::recorded_process_identity_state(
             self.pid,
-            None,
             self.start_identity.as_ref(),
+            self.boot_id.as_deref(),
         )
     }
 }

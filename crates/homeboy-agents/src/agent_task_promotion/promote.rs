@@ -2217,11 +2217,16 @@ pub(crate) fn verify_publication_candidate(
             run_id,
         ),
     );
-    let gates = with_gate_supervision(supervision, || {
-        crate::agent_task_gate::verdict::without_reuse(|| {
-            run_promotion_gates(&options, path, None, Some(candidate), None, store)
-        })
-    })?;
+    let gates = crate::agent_task_lifecycle::with_durable_promotion_progress(
+        lifecycle_store,
+        run_id,
+        supervision,
+        || {
+            crate::agent_task_gate::verdict::without_reuse(|| {
+                run_promotion_gates(&options, path, None, Some(candidate), None, store)
+            })
+        },
+    )?;
     let mut report = promotion.clone();
     report.candidate = Some(candidate.clone());
     report.deterministic_gates = gates.deterministic_gates;
@@ -3790,6 +3795,10 @@ mod lab_gate_binding_tests {
     }
 
     const ADMISSION_WAIT_RUNNER: &str = "identity-round-admission-wait";
+    const ADMISSION_WAIT_RUN: &str = "reverify-admission-wait";
+    static WAITING_RECORD: std::sync::Mutex<
+        Option<crate::agent_task_lifecycle::AgentTaskRunRecord>,
+    > = std::sync::Mutex::new(None);
 
     /// A Lab runner that holds the gate in its capacity queue, reporting the
     /// structured admission wait as the native transport does, then runs it.
@@ -3817,6 +3826,11 @@ mod lab_gate_binding_tests {
                     runner_job_id: Some("job-queued".to_string()),
                     ..Default::default()
                 })?;
+                // What status reads while the gate waits in the queue.
+                *WAITING_RECORD.lock().unwrap() = Some(
+                    crate::agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?
+                        .read_record(ADMISSION_WAIT_RUN)?,
+                );
                 // The runner, not this controller, spawns the admitted gate.
                 return self.0.execute(cwd, request, None);
             }
@@ -3904,11 +3918,20 @@ mod lab_gate_binding_tests {
         )));
         with_git_candidate(|repo, store| {
             let fixture =
-                ReverificationFixture::new(repo, "reverify-admission-wait", ADMISSION_WAIT_RUNNER);
+                ReverificationFixture::new(repo, ADMISSION_WAIT_RUN, ADMISSION_WAIT_RUNNER);
             fixture.verify(repo, store).unwrap();
 
-            let lifecycle_store = &fixture.lifecycle_store;
-            let record = lifecycle_store.read_record(fixture.run_id).unwrap();
+            // Re-verification ended, so its progress no longer reads live
+            // (#20411); the wait it recorded stays as evidence.
+            let ended = fixture.lifecycle_store.read_record(fixture.run_id).unwrap();
+            let progress = &ended.metadata["promotion_progress"];
+            assert_eq!(progress["active"], false, "{progress}");
+            assert_eq!(
+                progress["admission_wait"]["waiting_for"],
+                "queued_for_runner_capacity"
+            );
+
+            let record = WAITING_RECORD.lock().unwrap().take().expect("queued gate");
             let progress = &record.metadata["promotion_progress"];
             assert_eq!(
                 progress["admission_wait"]["waiting_for"], "queued_for_runner_capacity",

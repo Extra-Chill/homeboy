@@ -399,7 +399,9 @@ pub fn adopt_cook_candidate(
     let promotion =
         match reusable_applied_adoption_promotion(lifecycle_store, &record, &candidate_sha) {
             Some(promotion) => promotion,
-            None => crate::agent_task_promotion::with_gate_supervision(
+            None => agent_task_lifecycle::with_durable_promotion_progress(
+                lifecycle_store,
+                &record.run_id,
                 crate::agent_task_gate::GateSupervision {
                     timeout: options.gates.gate_timeout(),
                     no_progress_timeout: options.gates.gate_no_progress_timeout(),
