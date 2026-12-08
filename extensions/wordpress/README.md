@@ -293,6 +293,16 @@ adjustments. Text domain is auto-detected from the plugin header. When
 PHPCS reports auto-fixable findings, the runner surfaces a CTA showing
 the exact `homeboy review lint --fix` command to clean them up.
 
+Path refs in the shipped rulesets are `./`-prefixed, so PHPCS resolves them
+relative to the ruleset file. `phpcs --standard=/abs/path/to/phpcs.xml.dist`
+works from any cwd.
+
+When Lab is unavailable, lint the changed files locally with:
+
+```sh
+homeboy --placement local review lint <component> --changed-since origin/main
+```
+
 #### Shared ruleset for consumers
 
 [`rulesets/homeboy-wordpress-project.xml`](rulesets/homeboy-wordpress-project.xml)
