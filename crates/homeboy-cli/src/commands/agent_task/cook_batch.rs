@@ -1791,7 +1791,9 @@ mod tests {
             advance, Command, Event, FinishedStatus, InstanceState, StepResult, SubmissionKind,
         };
         let busy_lab = || crate::core::parsed_command_preflight::LabReadinessSnapshot {
-            state: "capacity_blocked".to_string(),
+            state: homeboy::runner::runners::LabRunnerReadinessState::CapacityBlocked
+                .as_str()
+                .to_string(),
             selected_runner_id: None,
             available_runner_ids: Vec::new(),
             reasons: vec!["capacity_reached".to_string()],

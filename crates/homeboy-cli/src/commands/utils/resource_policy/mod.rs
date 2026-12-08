@@ -1198,7 +1198,7 @@ mod tests {
                 DeferredWorkloadDecision::NotApplicable,
                 false,
                 None,
-                "capacity_blocked",
+                homeboy::runner::runners::LabRunnerReadinessState::CapacityBlocked.as_str(),
             ),
             (
                 "fallback",
@@ -1911,8 +1911,14 @@ mod tests {
             CookAdmissionDecision,
         };
         for (state, reasons) in [
-            ("capacity_blocked", &["pressure"][..]),
-            ("capacity_blocked", &["capacity_reached"][..]),
+            (
+                homeboy::runner::runners::LabRunnerReadinessState::CapacityBlocked.as_str(),
+                &["pressure"][..],
+            ),
+            (
+                homeboy::runner::runners::LabRunnerReadinessState::CapacityBlocked.as_str(),
+                &["capacity_reached"][..],
+            ),
             (
                 "connected_ineligible",
                 &["daemon_freshness_unavailable", "daemon_unverified"][..],
@@ -1975,7 +1981,10 @@ mod tests {
             ParsedCommandPolicySnapshot {
                 resource_admission_evidence: ResourceAdmissionEvidence::Unavailable,
                 resource_policy: None,
-                lab_readiness: Some(configured_lab("capacity_blocked", &["pressure"])),
+                lab_readiness: Some(configured_lab(
+                    homeboy::runner::runners::LabRunnerReadinessState::CapacityBlocked.as_str(),
+                    &["pressure"],
+                )),
                 selected_runner_id: runner.clone(),
                 generic_route: GenericRoutePolicySnapshot {
                     command_supports_lab: false,
@@ -2084,8 +2093,11 @@ mod tests {
             &["capacity_reached"],
             &["capacity_reached", "pressure"],
         ] {
-            let result = resolve("capacity_blocked", reasons)
-                .unwrap_or_else(|error| panic!("{reasons:?} must queue: {error:?}"));
+            let result = resolve(
+                homeboy::runner::runners::LabRunnerReadinessState::CapacityBlocked.as_str(),
+                reasons,
+            )
+            .unwrap_or_else(|error| panic!("{reasons:?} must queue: {error:?}"));
             assert!(result.queued_for_lab_admission(), "{reasons:?}");
             let CookAdmissionDecision::Indeterminate { reason, .. } =
                 cook_admission_decision(&result)

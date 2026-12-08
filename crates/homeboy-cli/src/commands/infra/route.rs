@@ -1,6 +1,7 @@
 use clap::Parser;
 use homeboy::agents::agent_task_lifecycle;
 use homeboy::cli_surface::{Cli, Commands};
+use homeboy::core::admission_verdict::AdmissionVerdict;
 use homeboy::core::command_execution_plan::CommandSourceMaterialization;
 use homeboy::core::component::{self, TargetSpec};
 use homeboy::core::git;
@@ -997,19 +998,7 @@ pub(crate) fn cook_admission_decision(
             .lab_readiness
             .as_ref()
             .expect("queued Lab admission carries readiness evidence");
-        let reasons = if readiness.reasons.is_empty() {
-            readiness.state.clone()
-        } else {
-            format!("{}: {}", readiness.state, readiness.reasons.join("; "))
-        };
-        return CookAdmissionDecision::Indeterminate {
-            reason: format!("queued for Lab admission ({reasons})"),
-            next_action: readiness
-                .remediation_commands
-                .first()
-                .cloned()
-                .unwrap_or_else(|| "homeboy runner status".to_string()),
-        };
+        return lab_readiness_decision(readiness, None);
     }
     if preflight.placement.selected == EffectiveExecutionPlacement::Local {
         if let ResourceAdmissionDecision::Rejected {
@@ -1040,38 +1029,48 @@ pub(crate) fn cook_admission_decision(
     let Some(runner) = preflight.placement.runner.as_ref() else {
         return CookAdmissionDecision::unchecked();
     };
+    let Some(readiness) = preflight.lab_readiness.as_ref() else {
+        return CookAdmissionDecision::unchecked();
+    };
+    // The persisted runner reconciliation is evidence for the next action
+    // only; the verdict owner decides admit, wait, or refuse.
     let runner_id = &runner.runner_id;
-    let snapshot = homeboy::runner::runners::persisted_status(runner_id)
-        .map(|status| {
-            homeboy::runner::runners::runner_admission_snapshot_for_status(
+    let reconciliation_action = homeboy::runner::runners::persisted_status(runner_id)
+        .ok()
+        .and_then(|status| {
+            let snapshot = homeboy::runner::runners::runner_admission_snapshot_for_status(
                 status,
                 homeboy::runner::runners::RunnerAdmissionReadiness::Observation,
+            );
+            crate::commands::runner::reconciliation_outcome(
+                runner_id,
+                &snapshot.status,
+                &snapshot.summary,
             )
-        })
-        .ok();
-    let ready = preflight.lab_readiness.as_ref().is_some_and(|r| {
-        r.state == "connected_ready"
-            && r.selected_runner_id.as_ref() == Some(runner_id)
-            && r.available_runner_ids.contains(runner_id)
-    });
-    if ready {
-        return CookAdmissionDecision::Admitted;
+            .next_action
+        });
+    lab_readiness_decision(readiness, reconciliation_action)
+}
+
+/// The Cook admission projection of a Lab readiness, derived only from
+/// [`AdmissionVerdict::for_lab_readiness`]: `Wait` is a queued (indeterminate)
+/// admission and `Refuse` is blocked.
+fn lab_readiness_decision(
+    readiness: &homeboy::core::parsed_command_preflight::LabReadinessSnapshot,
+    refusal_action: Option<String>,
+) -> CookAdmissionDecision {
+    let remediation = readiness.remediation_commands.first().cloned();
+    match AdmissionVerdict::for_lab_readiness(readiness) {
+        AdmissionVerdict::Admit => CookAdmissionDecision::Admitted,
+        AdmissionVerdict::Wait { reason } => CookAdmissionDecision::Indeterminate {
+            reason: format!("queued for Lab admission ({reason})"),
+            next_action: remediation.unwrap_or_else(|| "homeboy runner status".to_string()),
+        },
+        AdmissionVerdict::Refuse { reason } => CookAdmissionDecision::Blocked {
+            reason,
+            next_action: refusal_action.or(remediation),
+        },
     }
-    if let Some(snapshot) = snapshot {
-        let outcome = crate::commands::runner::reconciliation_outcome(
-            runner_id,
-            &snapshot.status,
-            &snapshot.summary,
-        );
-        if let Some(reason) = outcome.remaining_blocker {
-            return CookAdmissionDecision::Blocked {
-                reason,
-                next_action: outcome.next_action,
-            };
-        }
-        return CookAdmissionDecision::Admitted;
-    }
-    CookAdmissionDecision::unchecked()
 }
 
 fn admission_digest(value: impl AsRef<[u8]>) -> String {
@@ -2761,9 +2760,9 @@ fn execution_step_run_arguments(
 }
 
 /// Admission state and the reason it names for a Cook admitted before it
-/// materializes. A ready runner, or a healthy one at capacity, is waiting on
-/// scheduling or a slot, not unavailable: the durable admission is `queued`
-/// and replays through its execution step.
+/// materializes, derived from [`AdmissionVerdict::for_lab_readiness`]. A
+/// ready runner, or one the verdict says to wait on, is `queued` and replays
+/// through its execution step; a refused readiness is blocked.
 fn unmaterialized_admission_state(
     readiness: Option<&homeboy::core::parsed_command_preflight::LabReadinessSnapshot>,
 ) -> (&'static str, String) {
@@ -2777,21 +2776,26 @@ fn unmaterialized_admission_state(
             .unwrap_or(fallback)
     };
     let unavailable = || "no eligible Lab runner is currently available".to_string();
-    match readiness.map(|value| value.state.as_str()) {
-        Some("connected_ready") => (
+    let Some(readiness) = readiness else {
+        return ("blocked_runner_unavailable", unavailable());
+    };
+    match AdmissionVerdict::for_lab_readiness(readiness) {
+        AdmissionVerdict::Admit => (
             "queued",
             format!("admitted to {runner}; waiting for execution scheduling"),
         ),
-        Some("capacity_blocked") if readiness.is_some_and(is_pressure_only) => (
+        AdmissionVerdict::Wait { .. } if is_pressure_only(readiness) => (
             "queued",
             format!("{runner} is under host resource pressure; waiting for it to clear"),
         ),
-        Some("capacity_blocked") => (
+        AdmissionVerdict::Wait { reason } => (
             "queued",
-            reported(format!("{runner} is at capacity; waiting for a free slot")),
+            reported(format!("{runner} is not admitting yet ({reason}); waiting")),
         ),
-        Some("stale") => ("blocked_runner_stale", reported(unavailable())),
-        _ => ("blocked_runner_unavailable", reported(unavailable())),
+        AdmissionVerdict::Refuse { .. } if readiness.state == "stale" => {
+            ("blocked_runner_stale", reported(unavailable()))
+        }
+        AdmissionVerdict::Refuse { .. } => ("blocked_runner_unavailable", reported(unavailable())),
     }
 }
 
@@ -2800,7 +2804,7 @@ fn unmaterialized_admission_state(
 fn is_pressure_only(
     readiness: &homeboy::core::parsed_command_preflight::LabReadinessSnapshot,
 ) -> bool {
-    readiness.state == "capacity_blocked"
+    readiness.state == runners::LabRunnerReadinessState::CapacityBlocked.as_str()
         && readiness.reasons.iter().any(|reason| reason == "pressure")
         && !readiness
             .reasons
