@@ -12071,6 +12071,121 @@ fn persist_deferred_fixture(run_id: &str) {
         .unwrap();
 }
 
+/// #20397: two gates passed and the third never executed because the Lab
+/// transport was unavailable, so the candidate is `gate_environment_unavailable`.
+fn persist_lab_transport_unavailable_fixture(
+    run_id: &str,
+    target: &std::path::Path,
+) -> AgentTaskPromotionReport {
+    use crate::agent_task_gate::AgentTaskGateStatus;
+    let mut original = persisted_promotion_for_attempt(run_id).unwrap().unwrap();
+    let passed = |index| crate::agent_task_gate::run_gate_command(target, index, "true").unwrap();
+    let mut unavailable = passed(2);
+    unavailable.status = AgentTaskGateStatus::Unavailable;
+    unavailable.stdout.clear();
+    unavailable.failure_evidence = None;
+    unavailable.lab_receipt = Some(serde_json::json!({
+        "schema": crate::agent_task_gate::placement::LAB_GATE_DISPOSITION_SCHEMA,
+        "executed": false,
+        "diagnostic": {"code": "runner.lab_transport_failure", "stage": "admission"},
+    }));
+    original.deterministic_gates = vec![passed(0), passed(1), unavailable];
+    original.status = AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed);
+    original.normalize_gate_outcome();
+    assert_eq!(
+        original.status,
+        AgentTaskPromotionStatus::Gate(GateVerdict::GateEnvironmentUnavailable)
+    );
+    test_lifecycle_store()
+        .record_promotion(run_id, serde_json::to_value(&original).unwrap())
+        .unwrap();
+    original
+}
+
+/// #20397: a green `recover --regate` of all three gates is accepted as
+/// replacement proof and publishes the candidate in the same recovery.
+#[test]
+fn regate_after_lab_transport_failure_accepts_green_proof_and_publishes() {
+    use crate::agent_task_service::{recover_cook, CookRecoveryRequest, CookRegateInputs};
+    with_corrected_gate_failure(false, |options, target| {
+        let run_id = &options.identity.initial_run_id;
+        persist_lab_transport_unavailable_fixture(run_id, &target);
+
+        let (published, exit) = recover_cook(
+            run_id,
+            CookRecoveryRequest {
+                regate: true,
+                regate_inputs: CookRegateInputs {
+                    gates: Some(VerifyGateOptions {
+                        verify: vec![
+                            "test \"$(cat tracked.txt)\" = promoted".to_string(),
+                            "true".to_string(),
+                            "true".to_string(),
+                        ],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            &ReplacementOnlyRecoveryPerformer,
+        )
+        .unwrap();
+        assert_eq!(exit, 0, "{published:#?}");
+        assert!(published.failure.is_none(), "{published:#?}");
+        assert_eq!(
+            published.result.as_ref().unwrap()["published_run"],
+            run_id.as_str()
+        );
+        let promotion = persisted_promotion_for_attempt(run_id).unwrap().unwrap();
+        assert!(promotion.applied_with_passing_verdict(), "{promotion:#?}");
+        assert_eq!(promotion.deterministic_gates.len(), 3);
+        assert_eq!(
+            promotion.provenance["replacement_gate_proof"]["original_history"]["status"],
+            "gate_environment_unavailable"
+        );
+    });
+}
+
+/// #20397: while the regate's gates ran, the Cook's continuation re-verified
+/// the same candidate and recorded its green verdict. The regate's green
+/// 3/3 proof is accepted rather than refused as a proof for a candidate whose
+/// verification "did not fail, defer or stay incomplete", and the candidate's
+/// recorded verdict is what publication reads.
+#[test]
+fn replacement_proof_accepts_candidate_reverified_green_while_regate_ran() {
+    with_corrected_gate_failure(false, |options, target| {
+        let run_id = &options.identity.initial_run_id;
+        let original = persist_lab_transport_unavailable_fixture(run_id, &target);
+        let mut green = original.clone();
+        green.deterministic_gates = (0..3)
+            .map(|index| crate::agent_task_gate::run_gate_command(&target, index, "true").unwrap())
+            .collect();
+        green.normalize_gate_outcome();
+        assert_eq!(green.status, AgentTaskPromotionStatus::Applied);
+        // The concurrent continuation's resume persists its green verdict.
+        test_lifecycle_store()
+            .record_promotion(run_id, serde_json::to_value(&green).unwrap())
+            .unwrap();
+
+        let accepted = super::super::record_replacement_gate_proof(
+            run_id,
+            green.clone(),
+            crate::agent_task_service::ReplacementGateProofKind::Declared,
+            "operator regate after runner reconnect".to_string(),
+        )
+        .expect("a green proof of the same unjudged candidate is accepted");
+        assert!(accepted.applied_with_passing_verdict(), "{accepted:#?}");
+        let proof = crate::agent_task_service::candidate_proof(run_id)
+            .expect("the candidate is publishable without another gate pass");
+        assert_eq!(
+            proof.gates,
+            crate::agent_task_service::CandidateGateProof::Declared
+        );
+        assert!(proof.promotion.applied_with_passing_verdict());
+    });
+}
+
 #[test]
 fn recover_refuses_to_repeat_a_wall_clock_timeout_without_a_raised_budget() {
     use crate::agent_task_service::{recover_cook, CookRecoveryRequest, CookRegateInputs};

@@ -1149,6 +1149,20 @@ pub fn record_replacement_gate_proof(
             None,
         ));
     }
+    // While these replacement gates ran, the Cook's own continuation may have
+    // re-verified the same candidate whose gates never completed and recorded
+    // its green verdict (#20397). That persisted verdict already proves the
+    // candidate: accept it instead of refusing a second green proof, so the
+    // candidate publishes without another gate pass.
+    if original.applied_with_passing_verdict()
+        && original.source.run_id == replacement.source.run_id
+        && original.provenance.get("candidate_commit").is_some()
+        && original.provenance.get("candidate_commit")
+            == replacement.provenance.get("candidate_commit")
+        && replacement.finalization_eligible()
+    {
+        return Ok(original);
+    }
     if !original.status.applied_without_passing_verdict() {
         return Err(Error::validation_invalid_argument(
             "cook_delivery.artifacts.promotion.status",
