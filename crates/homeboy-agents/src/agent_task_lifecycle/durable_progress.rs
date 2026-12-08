@@ -252,18 +252,17 @@ pub fn record_promotion_progress_in_store(
 }
 
 /// Whether `record` is settled while its promotion progress still reads
-/// active although the promotion owner is dead or no longer recorded (#20411).
-/// Every progress write records its process as the promotion owner, so a
-/// settled run with no promotion owner has nothing carrying it either. Nothing carries that
+/// active although no live owner carries it (#20411): its promotion owner is
+/// dead or no longer recorded, and no live continuation claims it. Nothing carries that
 /// promotion any more, so its progress is closed: on the terminal transition
 /// that settles the run, and by the sweep that finds a settled run whose
 /// owner died later.
 pub(crate) fn orphaned_promotion_progress(record: &AgentTaskRunRecord) -> bool {
+    // The live-phase verdict owns "is anything carrying this": a live
+    // continuation claim, or a live promotion or runner owner.
     record.state().is_terminal()
         && record.metadata["promotion_progress"]["active"] == true
-        && record
-            .run_owner(super::RunOwnerRole::Promotion)
-            .is_none_or(|owner| owner.liveness() == super::run_owner::OwnerLiveness::Dead)
+        && super::cook_live_phase(record).is_some_and(|live| !live.owner_live)
 }
 
 /// Mark `record`'s active promotion progress ended with `detail`. Returns

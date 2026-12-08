@@ -168,8 +168,8 @@ fn repair_scheduler(
 
 /// Close the active promotion progress of a settled run whose promotion owner
 /// process is dead or not recorded. Every progress write records its process
-/// as the promotion owner, so a missing owner carries nothing. A live owner,
-/// or a run still queued or running, is left untouched.
+/// as the promotion owner, so a missing owner carries nothing. A live owner, a
+/// claimed continuation, or a run still queued or running, is left untouched.
 fn close_orphaned_promotion(store: &ObservationStore, metadata: &mut Value) -> Result<bool> {
     inline_reference(store, metadata)?;
     let Some(record) = metadata.get_mut("agent_task_run") else {
@@ -178,6 +178,7 @@ fn close_orphaned_promotion(store: &ObservationStore, metadata: &mut Value) -> R
     inline_reference(store, record)?;
     if matches!(record["state"].as_str(), Some("queued" | "running") | None)
         || record["metadata"]["promotion_progress"]["active"] != true
+        || record["cook_continuation"]["work"]["state"] == "claimed"
     {
         return Ok(false);
     }
