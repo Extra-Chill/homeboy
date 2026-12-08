@@ -430,11 +430,21 @@ impl WorkflowObservationAdapter<homeboy_core::extension::lint::LintRunWorkflowRe
         &self,
         workflow: &homeboy_core::extension::lint::LintRunWorkflowResult,
     ) -> serde_json::Value {
-        serde_json::json!({
+        // The lint verdict travels with the run record so `runs show` and
+        // `runs evidence` report the same failure as the lint envelope.
+        let failure = report::lint_failure_evidence(workflow);
+        let hints = failure.as_ref().and(workflow.hints.as_ref());
+        let mut metadata = serde_json::json!({
             "exit_code": workflow.exit_code,
             "finding_count": workflow.findings.as_ref().map(Vec::len).unwrap_or(0),
             "producer_summaries": workflow.producer_summaries,
-        })
+            "failure": failure,
+            "hints": hints,
+        });
+        if let Some(fields) = metadata.as_object_mut() {
+            fields.retain(|_, value| !value.is_null());
+        }
+        metadata
     }
 
     fn success_findings(

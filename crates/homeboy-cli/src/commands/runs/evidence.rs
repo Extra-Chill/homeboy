@@ -1366,6 +1366,65 @@ mod tests {
         });
     }
 
+    /// A failed lint run carries its verdict to `runs evidence` and `runs show`,
+    /// and `runs show` labels the run's status apart from the command's (#20401).
+    #[test]
+    fn lint_run_failure_reaches_evidence_and_show_summary() {
+        with_isolated_home(|_home| {
+            let store = test_store();
+            let summary = "1 lint finding(s) detected (first: includes/jetpack.php:53); \
+                           eslint unavailable: bootstrap failure: ESLint runner not found";
+            let run = store
+                .start_run(sample_run("lint", "plugin", "local", serde_json::json!({})))
+                .expect("run");
+            store
+                .finish_run(
+                    &run.id,
+                    RunStatus::Fail,
+                    Some(serde_json::json!({
+                        "exit_code": 1,
+                        "failure": {
+                            "phase": "lint",
+                            "category": "findings",
+                            "summary": summary,
+                            "findings": [{"tool": "phpstan", "location": "includes/jetpack.php:53"}],
+                            "unavailable_producers": [{
+                                "tool": "eslint",
+                                "status": "error",
+                                "reason": "bootstrap failure: ESLint runner not found"
+                            }]
+                        }
+                    })),
+                )
+                .expect("finish run");
+
+            let (output, _) = evidence(&run.id).expect("evidence");
+            let RunsOutput::Evidence(output) = output else {
+                panic!("expected evidence output");
+            };
+            assert_eq!(output.failure.error.as_deref(), Some(summary));
+            assert_eq!(output.failure.failure["findings"][0]["tool"], "phpstan");
+
+            let (show, _) =
+                super::super::handlers::show_run_in_store(&store, &run.id).expect("show");
+            let show = serde_json::to_value(show).expect("show serializes");
+            let rendered =
+                crate::commands::runs_summary::render_runs_show_summary(&show).expect("summary");
+            assert!(
+                rendered.starts_with("Run status: fail\nFailure summary:\n"),
+                "{rendered}"
+            );
+            assert!(
+                rendered.contains("first: includes/jetpack.php:53"),
+                "{rendered}"
+            );
+            assert!(
+                rendered.contains("  nested: bootstrap failure: ESLint runner not found"),
+                "{rendered}"
+            );
+        });
+    }
+
     #[test]
     fn diagnostic_continuations_keep_long_ids_and_urls_exact() {
         let long_id = "id".repeat(2_000);

@@ -5,8 +5,9 @@ use super::exit_code::{
     effective_lint_exit_code, normalize_empty_finding_exit_code, normalize_producer_exit_code,
 };
 use super::findings::{
-    build_lint_producer_summaries, build_lint_summary, filter_findings_to_scoped_files,
-    filter_lint_findings, mark_zero_finding_producers_passed, parse_lint_producer_summaries_file,
+    attach_unavailable_producer_reasons, build_lint_producer_summaries, build_lint_summary,
+    filter_findings_to_scoped_files, filter_lint_findings, mark_zero_finding_producers_passed,
+    parse_lint_producer_summaries_file, producer_unavailable,
 };
 use super::formatting::{extract_formatting_findings, self_check_output_is_harness_failure};
 use super::hints::build_autofix_hint;
@@ -31,6 +32,7 @@ struct LintRunEvidence {
     step: Option<String>,
     success: bool,
     exit_code: i32,
+    stderr: String,
 }
 
 struct ScopedLintOutput {
@@ -180,6 +182,7 @@ pub fn run_main_lint_workflow(
             step: None,
             success: output.success,
             exit_code: output.exit_code,
+            stderr: output.stderr.clone(),
         }];
         (output, evidence, Vec::new())
     };
@@ -231,6 +234,7 @@ pub fn run_main_lint_workflow(
         {
             mark_zero_finding_producers_passed(&mut route_producers);
         }
+        attach_unavailable_producer_reasons(&mut route_producers, &evidence.stderr);
         lint_findings.extend(route_findings);
         producer_summaries.extend(route_producers);
     }
@@ -296,22 +300,29 @@ pub fn run_main_lint_workflow(
         self_check_capture = Some(checks.capture);
     }
 
+    // Findings from any producer are a findings verdict on the code under
+    // review; a producer that failed to run is reported as unavailable next to
+    // them (`producer_unavailable`) rather than relabelling them.
+    let has_findings = !lint_findings.is_empty();
     let harness_error = lint_exit_code != 0
+        && !has_findings
         && self_check_output_is_harness_failure(output.exit_code, &output.stdout, &output.stderr);
-    let infrastructure_failure = producer_summaries.iter().any(|producer| {
-        producer.tool == "homeboy-extension-runner"
-            && producer.status == "error"
-            && producer.metadata.contains_key("failure")
-    });
+    // A missing measurement never lets the run pass.
     let hard_error = output.exit_code >= 2
         || harness_error
-        || producer_summaries
-            .iter()
-            .any(|producer| producer.status == "error");
+        || producer_summaries.iter().any(producer_unavailable);
+    // Infrastructure is the run category only when no producer yielded a finding.
+    let infrastructure_failure = hard_error && !has_findings;
+    if has_findings && lint_exit_code >= 2 {
+        lint_exit_code = 1;
+    }
 
-    // Invalid measurements cannot be recorded or compared as lint baselines.
+    // A run without findings and with a missing measurement cannot be compared,
+    // and a partial measurement is never recorded as a baseline. Findings from
+    // producers that ran are still compared against the base.
     let baseline_context = baseline_provenance(&args, scoped_plan.as_ref(), &producer_summaries);
-    let (baseline_comparison, baseline_exit_override, baseline_provenance) = if hard_error {
+    let skip_baseline = infrastructure_failure || (hard_error && args.baseline_flags.baseline);
+    let (baseline_comparison, baseline_exit_override, baseline_provenance) = if skip_baseline {
         (None, None, baseline_context)
     } else if args.changed_since.is_some()
         && !args.baseline_flags.baseline
@@ -567,6 +578,7 @@ fn run_scoped_lint_runs(
             step: run.step.clone(),
             success: output.success,
             exit_code: output.exit_code,
+            stderr: output.stderr.clone(),
         });
         extension_phase_timings.extend(output.extension_phase_timings);
         if !stdout.is_empty() && !stdout.ends_with('\n') {
@@ -903,7 +915,7 @@ pub(super) fn process_changed_since_baseline(
                 source_args,
                 &source_run_dir,
             )?;
-            if result.harness_error || result.infrastructure_failure || result.exit_code >= 2 {
+            if !usable_base_measurement(&result) {
                 eprintln!(
                     "[lint] Invalid changed-since baseline measurement for {} (exit {})",
                     owner_path.display(),
@@ -957,7 +969,7 @@ pub(super) fn process_changed_since_baseline(
             baseline_args,
             &baseline_run_dir,
         )?;
-        if result.harness_error || result.infrastructure_failure || result.exit_code >= 2 {
+        if !usable_base_measurement(&result) {
             eprintln!(
                 "[lint] Invalid changed-since baseline measurement for {} (exit {})",
                 baseline_component_path.display(),
@@ -1003,6 +1015,17 @@ pub(super) fn process_changed_since_baseline(
     );
     let exit_override = Some(if comparison.drift_increased { 1 } else { 0 });
     Ok((Some(comparison), exit_override, provenance))
+}
+
+/// A base measurement is usable when at least one producer ran: findings from
+/// producers that measured the base still separate pre-existing findings from
+/// new ones, even when another producer could not run there.
+fn usable_base_measurement(result: &LintRunWorkflowResult) -> bool {
+    !result.harness_error
+        && result
+            .producer_summaries
+            .iter()
+            .any(|producer| !producer_unavailable(producer))
 }
 
 fn prepare_comparison_dependencies(

@@ -512,7 +512,9 @@ fn render_run_detail(run: &Value) -> String {
     let status = string_value(run, &["status"]).unwrap_or("unknown");
 
     // Put terminal state and a supported next action ahead of run metadata.
-    let mut lines = vec![format!("Status: {status}")];
+    // Label it as the run's status: the command envelope carries its own
+    // `status` for the `runs show` invocation itself.
+    let mut lines = vec![format!("Run status: {status}")];
     // Execution location is an agent-task fact; other run kinds have none.
     if string_value(run, &["kind"]) == Some("agent_task") {
         lines.push(super::run_placement::line(run));
@@ -1115,7 +1117,7 @@ mod tests {
 
         let summary = render_runs_show_summary(&payload).expect("summary");
 
-        assert!(summary.starts_with("Status: pass\nRun bench-run-42 (bench)\n"));
+        assert!(summary.starts_with("Run status: pass\nRun bench-run-42 (bench)\n"));
         assert!(summary.contains("Component: homeboy\n"));
         assert!(summary.contains("Rig: rtc\n"));
         assert!(summary.contains("Component SHA: abcdef1234\n"));
@@ -1476,7 +1478,7 @@ mod tests {
             .find("Primary artifacts (1 of 1001):\n")
             .expect("primary artifacts");
 
-        assert!(summary.starts_with("Status: fail\nFailure summary:\n"));
+        assert!(summary.starts_with("Run status: fail\nFailure summary:\n"));
         assert!(failure_index < run_index);
         assert!(recovery_index < run_index);
         assert!(failure_index < artifact_index);
