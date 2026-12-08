@@ -4,6 +4,12 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.536.6] - 2026-12-08
+
+### Changed
+- one typed pending-resource-admission record
+- one blocking-reason label and pressure-over-capacity precedence
+
 ## [0.536.5] - 2026-12-08
 
 ### Changed
