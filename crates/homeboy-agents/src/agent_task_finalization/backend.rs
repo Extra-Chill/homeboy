@@ -375,14 +375,14 @@ impl AgentTaskPrFinalizationBackend for RealAgentTaskPrFinalizationBackend {
         remote_branch_head(path, head)
     }
 
-    fn publication_base_behind_by(
+    fn publication_divergence(
         &mut self,
         path: &str,
-        base: &str,
+        branch: &str,
         verified_base_sha: &str,
-        live_base_sha: &str,
-    ) -> Option<u64> {
-        if !is_git_object_id(verified_base_sha) || !is_git_object_id(live_base_sha) {
+        live_sha: &str,
+    ) -> Option<(u64, u64)> {
+        if !is_git_object_id(verified_base_sha) || !is_git_object_id(live_sha) {
             return None;
         }
         let present = |sha: &str| {
@@ -392,10 +392,10 @@ impl AgentTaskPrFinalizationBackend for RealAgentTaskPrFinalizationBackend {
             )
             .is_ok()
         };
-        if !present(live_base_sha) {
+        if !present(live_sha) {
             // The live tip was observed with ls-remote; materialize it into a
             // Homeboy-owned ref so its distance from the gated base is countable.
-            let reference = format!("refs/homeboy/finalization/live/{base}");
+            let reference = format!("refs/homeboy/finalization/live/{branch}");
             let fetched = homeboy_core::git::with_remote_tracking_authority_until(
                 Path::new(path),
                 "fetch live finalization base",
@@ -408,7 +408,7 @@ impl AgentTaskPrFinalizationBackend for RealAgentTaskPrFinalizationBackend {
                             "--no-tags",
                             "--no-write-fetch-head",
                             "origin",
-                            &format!("+refs/heads/{base}:{reference}"),
+                            &format!("+refs/heads/{branch}:{reference}"),
                         ],
                         "fetch live finalization base",
                         &[],
@@ -417,22 +417,25 @@ impl AgentTaskPrFinalizationBackend for RealAgentTaskPrFinalizationBackend {
                 },
             )
             .ok()?;
-            if !fetched.status.success() || !present(live_base_sha) {
+            if !fetched.status.success() || !present(live_sha) {
                 return None;
             }
         }
-        run_git_trimmed(
+        let counts = run_git_trimmed(
             Path::new(path),
             &[
                 "rev-list",
+                "--left-right",
                 "--count",
-                &format!("{verified_base_sha}..{live_base_sha}"),
+                &format!("{verified_base_sha}...{live_sha}"),
             ],
         )
-        .ok()?
-        .trim()
-        .parse()
-        .ok()
+        .ok()?;
+        let mut counts = counts.split_whitespace().map(str::parse);
+        match (counts.next(), counts.next()) {
+            (Some(Ok(ahead)), Some(Ok(behind))) => Some((ahead, behind)),
+            _ => None,
+        }
     }
 
     fn reverify_on_publication_base(
@@ -1427,14 +1430,17 @@ mod remote_base_tests {
             })
             .unwrap();
 
-            let path = repo.path().to_str().unwrap();
+            let mut options = super::super::tests::options();
+            options.path = repo.path().display().to_string();
             let expected = homeboy_test_support::git::head(origin.path());
-            assert_eq!(
-                RealAgentTaskPrFinalizationBackend
-                    .publication_base_sha(path, "main")
-                    .unwrap(),
-                Some(expected)
-            );
+            let target = super::super::target::observe_publication_target(
+                &mut RealAgentTaskPrFinalizationBackend,
+                &options,
+                "feature",
+                "",
+            )
+            .unwrap();
+            assert_eq!(target.live_sha, Some(expected));
         });
     }
 
@@ -1648,6 +1654,107 @@ mod remote_base_tests {
         assert_eq!(
             read(&["show", &format!("{published}:old.txt")]),
             "trunk restored dependency"
+        );
+    }
+
+    /// #20361: a Cook gated on an existing PR head whose head and base branch
+    /// both moved is re-verified on the live PR head, keeps it as the first
+    /// parent, and scopes its replayed gates from it, never from `main`.
+    #[test]
+    fn pr_head_cook_reverifies_on_the_moved_pr_head_not_the_base_branch() {
+        use super::super::tests::{
+            options, successful_gate_proof, successful_lifecycle, MockBackend,
+        };
+
+        let (repo, origin) = publication_repo();
+        let root = repo.path();
+        let read = |args: &[&str]| homeboy_test_support::git::output(root, args);
+        git(root, &["push", "origin", "feature"]);
+        let gated_head = read(&["rev-parse", "feature"]);
+        std::fs::write(root.join("cook.txt"), "cook").unwrap();
+        git(root, &["add", "cook.txt"]);
+        git(root, &["commit", "-m", "cook"]);
+        let candidate = crate::agent_task::AgentTaskCandidate {
+            base_sha: gated_head.clone(),
+            candidate_sha: read(&["rev-parse", "HEAD"]),
+            tree_sha: read(&["rev-parse", "HEAD^{tree}"]),
+        };
+
+        let other = tempfile::tempdir().unwrap();
+        git(
+            other.path(),
+            &["clone", origin.path().to_str().unwrap(), "."],
+        );
+        git(other.path(), &["config", "user.email", "test@example.com"]);
+        git(other.path(), &["config", "user.name", "Test"]);
+        for (branch, file) in [("feature", "pr.txt"), ("main", "main.txt")] {
+            git(other.path(), &["checkout", branch]);
+            std::fs::write(other.path().join(file), file).unwrap();
+            git(other.path(), &["add", file]);
+            git(other.path(), &["commit", "-m", file]);
+            git(other.path(), &["push", "origin", branch]);
+        }
+        let live_head = homeboy_test_support::git::output(origin.path(), &["rev-parse", "feature"]);
+
+        let scope = tempfile::tempdir().unwrap();
+        let scope_file = scope.path().join("changed-since");
+        let gate = format!(
+            "test -f pr.txt && test -f cook.txt && test ! -f main.txt && \
+             echo __HOMEBOY_COOK_BASE_SHA__ > {}",
+            scope_file.display()
+        );
+        let mut options = options();
+        options.path = root.display().to_string();
+        options.head = Some("feature".into());
+        options.manual_finalization = false;
+        options.verified_base_sha = Some(gated_head.clone());
+        options.candidate = Some(candidate.clone());
+        options.changed_files = vec!["cook.txt".into()];
+        let mut proof = successful_gate_proof();
+        proof.promotion.target.path = Some(options.path.clone());
+        proof.promotion.candidate = Some(candidate);
+        proof
+            .promotion
+            .changed_files
+            .clone_from(&options.changed_files);
+        proof.promotion.provenance["resume_contract"] = serde_json::json!({"gates": {
+            "verify": [gate], "hydrate_dependencies": false,
+        }});
+        let _home = homeboy_core::test_support::HomeGuard::new();
+        let store =
+            crate::agent_task_lifecycle::AgentTaskLifecycleStore::from_environment().unwrap();
+        store
+            .submit_plan_with_runtime_admission(
+                &crate::agent_task_scheduler::AgentTaskPlan::new("reverify", Vec::new()),
+                &options.run_id,
+                |_| Ok(serde_json::json!({})),
+            )
+            .unwrap();
+        let mut backend = MockBackend::default();
+        backend.real_git = true;
+        backend.lifecycle = Some(successful_lifecycle("openai/gpt-5.6-terra"));
+        backend.gate_proof = Some(proof);
+
+        let report = super::super::finalize_pr_with_backend(options, &mut backend, &store)
+            .expect("the candidate re-verified on the moved PR head publishes");
+        let target = report.publication_intent.target;
+        assert_eq!(
+            target.verified_base_sha.as_deref(),
+            Some(gated_head.as_str())
+        );
+        assert_eq!(
+            target.publication_base_sha.as_deref(),
+            Some(live_head.as_str())
+        );
+        assert_eq!(target.publication_base_behind_by, Some(1));
+        assert_eq!(target.publication_base_reverified, Some(true));
+        assert_eq!(report.changed_files, ["cook.txt"]);
+        let published = homeboy_test_support::git::output(origin.path(), &["rev-parse", "feature"]);
+        assert_eq!(read(&["rev-parse", &format!("{published}^1")]), live_head);
+        assert_eq!(
+            std::fs::read_to_string(&scope_file).unwrap().trim(),
+            live_head,
+            "the replayed lint gate is scoped from the PR head, not main"
         );
     }
 
@@ -1964,7 +2071,7 @@ mod remote_base_tests {
     /// #17610: a base advanced on origin after the candidate was gated is
     /// counted from the gated base, fetching the live tip it has never seen.
     #[test]
-    fn publication_base_behind_by_counts_commits_the_gated_base_lacks() {
+    fn publication_target_counts_commits_the_gated_base_lacks() {
         let (repo, origin) = publication_repo();
         let path = repo.path().to_str().unwrap();
         let verified = homeboy_test_support::git::output(path, &["rev-parse", "main"]);
@@ -1982,20 +2089,26 @@ mod remote_base_tests {
         }
         git(other.path(), &["push", "origin", "main"]);
 
-        let mut backend = RealAgentTaskPrFinalizationBackend;
-        let live = backend
-            .publication_base_sha(path, "main")
+        let mut options = super::super::tests::options();
+        options.path = path.to_string();
+        let observe = |verified: &str| {
+            super::super::target::observe_publication_target(
+                &mut RealAgentTaskPrFinalizationBackend,
+                &options,
+                "feature",
+                verified,
+            )
             .unwrap()
-            .expect("live base");
+        };
+        let target = observe(&verified);
+        assert_eq!(
+            target.kind,
+            super::super::target::PublicationTargetKind::BaseBranch
+        );
+        let live = target.live_sha.expect("live base");
         assert_ne!(live, verified);
-        assert_eq!(
-            backend.publication_base_behind_by(path, "main", &verified, &live),
-            Some(2)
-        );
-        assert_eq!(
-            backend.publication_base_behind_by(path, "main", &verified, &verified),
-            Some(0)
-        );
+        assert_eq!(target.behind_by, Some(2));
+        assert_eq!(observe(&live).behind_by, Some(0));
     }
 
     #[test]
