@@ -44,6 +44,7 @@ integration separate rather than duplicating notification behavior.
 homeboy runs list [--runner <runner-id>] [--kind bench|rig|trace|agent-task] [--component <id>] [--rig <id>] [--scenario <id>] [--status <status>] [--limit 20] [--include-active-runner-jobs]
 homeboy runs distribution --field <metadata.path> [--kind bench] [--component <id>] [--rig <id>] [--scenario <id>] [--status <status>] [--limit 20]
 homeboy runs latest-run [--kind bench|rig|trace|agent-task] [--component <id>] [--rig <id>] [--status <status>]
+homeboy runs find <query> [--limit 20] [--runner <runner-id>] [--json]
 homeboy runs compare [--kind bench] [--component <id>] [--rig <id>] [--scenario <id>] [--metric <name>] [--limit 20] [--format table|json]
 homeboy runs compare --kind bench --from-run <run-id> --to-run <run-id> [--metric <name>]
 homeboy runs compare --kind fuzz --from-run <run-id> --to-run <run-id>
@@ -93,6 +94,33 @@ is exclusive: intervals already owned by known work or another span ID are
 not counted again. CPU sums recorded span measurements, which can overlap;
 unmeasured CPU is shown as unrecorded, not zero. For large workflows, use
 `runs show <run-id> --output <path>` to save the full report.
+
+### Finding runs by handle
+
+`homeboy runs find <query>` resolves the handle you already hold to persisted
+runs, so you never need to grep artifact or workspace trees for it. The query
+can be:
+
+- a task or PR URL (`https://github.com/<owner>/<repo>/pull/<n>`, or `/issues/<n>`),
+  `<owner>/<repo>#<n>`, `<repo>#<n>`, or a bare PR/issue number;
+- a commit SHA prefix of at least four hex characters, matched against the
+  recorded base, head (candidate), and published SHAs and the run's `git_sha`;
+- a branch name, its worktree slug, or a `<repo>@<branch-slug>` worktree handle;
+- a fragment of a run, agent-task, Cook, plan, workflow, or runner job id.
+
+Matching reads only the observation store's run records, newest first, and
+stops after `--limit` matches (default 20, at most 200) or after scanning the
+newest 5,000 rows. Each match reports `id`, `kind`, `status`, `repo`,
+`task_url`, `head_sha`, `placement`, `created_at`, which readings of the query
+it `matched_by`, and the follow-up `commands.show` / `commands.artifacts`.
+`truncated: true` means more runs matched than the limit returned;
+`search.complete: false` means the row limit stopped the scan, so a miss is not
+proof of absence.
+
+`--runner <runner-id>` asks a connected runner daemon to run the same resolver
+over its own run index (`GET /runs/find`); its matches carry
+`placement: runner:<runner-id>` and runner-scoped follow-up commands. `--json`
+prints the full envelope instead of the compact summary.
 
 ### Writer contention diagnostics
 
