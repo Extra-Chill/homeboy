@@ -1628,15 +1628,7 @@ fn await_wait_with(
                 .as_ref()
                 .and_then(|result| result.as_ref().err())
             {
-                Some(reason) => (
-                    "admit.runner.wait",
-                    match reason.as_str() {
-                        "capacity_reached" | "capacity_unknown" => "capacity",
-                        "pressure" => "pressure",
-                        "not_connected" => "runner_connect",
-                        _ => "runner_eligibility",
-                    },
-                ),
+                Some(reason) => ("admit.runner.wait", runner_wait_label(reason)),
                 None => ("controller.queue.wait", "not_before"),
             };
             let label = (phase, reason);
@@ -1652,6 +1644,12 @@ fn await_wait_with(
         }
         sleep(delay);
     }
+}
+
+/// The blocking label of a step held by a runner eligibility reason.
+pub(crate) fn runner_wait_label(reason: &str) -> &'static str {
+    crate::admission_verdict::AdmissionVerdict::blocking_label(reason)
+        .unwrap_or("runner_eligibility")
 }
 
 fn resolve_secrets(secret_refs: &[EnvSecretRef]) -> Result<Vec<(String, String)>> {

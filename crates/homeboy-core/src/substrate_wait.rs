@@ -168,9 +168,8 @@ pub fn admission_blocking_reason(error: &Error) -> &'static str {
             .flatten()
             .filter_map(serde_json::Value::as_str),
     ) {
-        match reason {
-            "capacity" | "capacity_reached" | "capacity_unknown" => return "capacity",
-            "pressure" => {
+        match AdmissionVerdict::blocking_label(reason) {
+            Some("pressure") => {
                 let sample = &details["pressure"];
                 let thresholds = &sample["pressure_thresholds"];
                 let above = |metric: &str, limit: &str| {
@@ -191,8 +190,8 @@ pub fn admission_blocking_reason(error: &Error) -> &'static str {
                     "pressure"
                 };
             }
-            "lease" | "daemon_draining" => return "lease",
-            _ => {}
+            Some(label) => return label,
+            None => {}
         }
     }
     match details["substrate_wait"].as_str() {

@@ -187,9 +187,12 @@ pub fn admission_queue_blocker(record: &agent_task_lifecycle::AgentTaskRunRecord
         return None;
     }
     if let Some(mut wait) = execution_step_wait(record) {
-        wait["queue"] = json!(match wait["reason"].as_str() {
+        wait["queue"] = json!(match wait["reason"]
+            .as_str()
+            .and_then(homeboy_core::admission_verdict::AdmissionVerdict::blocking_label)
+        {
             Some("pressure") => "runner_pressure",
-            Some("capacity_reached" | "capacity_unknown") => "lab_capacity",
+            Some("capacity") => "lab_capacity",
             _ => "runner_eligibility",
         });
         if let Some(holders) = holders_summary(&wait["pressure_holders"]) {

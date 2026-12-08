@@ -103,8 +103,9 @@ fn runner_accepts_jobs_with(
     }
 }
 
-/// A refused readiness reports its first reason, except for a disconnected
-/// runner or a pressure refusal that would otherwise be masked by slot capacity.
+/// A refused readiness reports a disconnected runner first, otherwise the
+/// binding reason
+/// [`homeboy_core::admission_verdict::AdmissionVerdict::binding_reason`] picks.
 fn eligibility_from_readiness(readiness: RunnerReadiness) -> std::result::Result<(), String> {
     if readiness.accepting_jobs {
         return Ok(());
@@ -116,19 +117,13 @@ fn eligibility_from_readiness(readiness: RunnerReadiness) -> std::result::Result
     {
         return Err("not_connected".to_string());
     }
-    if readiness
-        .reasons
-        .first()
-        .is_some_and(|reason| reason == "capacity_reached")
-        && readiness.reasons.iter().any(|reason| reason == "pressure")
-    {
-        return Err("pressure".to_string());
-    }
-    Err(readiness
-        .reasons
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| format!("runner {} is not accepting jobs", readiness.runner_id)))
+    Err(
+        homeboy_core::admission_verdict::AdmissionVerdict::binding_reason(
+            readiness.reasons.iter().map(String::as_str),
+        )
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("runner {} is not accepting jobs", readiness.runner_id)),
+    )
 }
 
 /// Register the runner eligibility check with core. Called once at startup.
