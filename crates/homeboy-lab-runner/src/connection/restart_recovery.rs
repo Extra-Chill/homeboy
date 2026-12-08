@@ -475,7 +475,10 @@ mod tests {
                     let error = observed.expect_err("restart failure refuses old lease");
                     assert_eq!(error.details["kind"], "runner_restarting");
                     assert_eq!(error.retryable, Some(true));
-                    assert!(homeboy_core::substrate_wait::is_transient_error(&error));
+                    assert!(
+                        homeboy_core::admission_verdict::AdmissionVerdict::for_error(&error)
+                            .is_wait()
+                    );
                 } else {
                     assert_eq!(
                         observed

@@ -1365,7 +1365,7 @@ fn nonfresh_daemon_admission_error(
         Some(runner_id.to_string()),
         Some(vec![next_action.clone()]),
     )
-    .with_retryable(refusal.retryable());
+    .with_retryable(refusal.transient_reason().is_some());
     if let Some(details) = error.details.as_object_mut() {
         details.insert(
             "admission_refusal".to_string(),

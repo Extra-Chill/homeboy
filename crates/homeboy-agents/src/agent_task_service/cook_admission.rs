@@ -99,7 +99,8 @@ pub(super) fn transport_retry_available(
 /// refusals are the shared host's state, not this Cook's: they wait instead
 /// of consuming the retry budget (#17801).
 pub(super) fn transient_infrastructure_failure(error: &Error) -> bool {
-    homeboy_core::substrate_wait::is_transient_error(error) || super::is_store_contention(error)
+    homeboy_core::admission_verdict::AdmissionVerdict::for_error(error).is_wait()
+        || super::is_store_contention(error)
 }
 
 /// What the Cook does with a failure before provider start.

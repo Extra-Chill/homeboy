@@ -2745,10 +2745,14 @@ impl SubstrateWait {
     /// Sleep and return true when `error` is a transient substrate refusal
     /// still inside the wait deadline; false means the caller fails.
     fn defer(&mut self, error: &Error, cancellation: &LabStagingCancellationToken) -> bool {
-        use homeboy_core::substrate_wait::{is_transient_error, SUBSTRATE_WAIT_DEADLINE};
+        use homeboy_core::admission_verdict::AdmissionVerdict;
+        use homeboy_core::substrate_wait::SUBSTRATE_WAIT_DEADLINE;
         let started = *self.started.get_or_insert_with(std::time::Instant::now);
         let remaining = SUBSTRATE_WAIT_DEADLINE.saturating_sub(started.elapsed());
-        if cancellation.is_cancelled() || remaining.is_zero() || !is_transient_error(error) {
+        if cancellation.is_cancelled()
+            || remaining.is_zero()
+            || !AdmissionVerdict::for_error(error).is_wait()
+        {
             return false;
         }
         let backoff = self

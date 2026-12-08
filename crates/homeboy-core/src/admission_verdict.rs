@@ -9,6 +9,7 @@
 //! is [`AdmissionVerdict::Refuse`], and the reason names the runner condition.
 use crate::parsed_command_preflight::{LabReadinessSnapshot, READINESS_UNOBSERVED};
 use crate::substrate_wait::TRANSIENT_ADMISSION_REASONS;
+use crate::{Error, ErrorCode};
 
 /// Whether work that met a runner condition is admitted, waits, or fails.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,12 +73,25 @@ impl AdmissionVerdict {
         }
     }
 
-    /// The verdict for a recorded runner refusal, read from its structured
-    /// details only (never prose): `runner_availability.reasons`,
-    /// `readiness_reasons`, and the `admission_reason` a pressure or
-    /// capacity refusal states. A refusal that names no runner reason is not
-    /// a capacity condition and refuses.
-    pub fn for_refusal(details: &serde_json::Value) -> Self {
+    /// The verdict for a refusal, read from its error code and structured
+    /// details only (never prose). Its runner reasons —
+    /// `runner_availability.reasons`, `readiness_reasons`, and the
+    /// `admission_reason` a pressure, capacity, or reservation hold states —
+    /// decide first. A substrate condition that clears on re-observation
+    /// (a contended runtime promotion, an ineligible runner, unobserved
+    /// readiness, an admission timeout, a reconnecting or restarting runner,
+    /// a runner-state lock timeout, or a refusal that states `transient`)
+    /// waits. A promotion wait that already spent its budget, or a refusal
+    /// that names no runner reason or substrate condition, refuses.
+    pub fn for_refusal(code: &str, details: &serde_json::Value) -> Self {
+        let code = ErrorCode::from_str(code);
+        // Admission already consumed its entire budget. An outer wait must
+        // not silently start another promotion wait.
+        if code == Some(ErrorCode::RuntimePromotionWaitTimeout) {
+            return Self::Refuse {
+                reason: "runtime promotion wait timed out".to_string(),
+            };
+        }
         let reasons: Vec<&str> = [
             &details["runner_availability"]["reasons"],
             &details["readiness_reasons"],
@@ -86,14 +100,32 @@ impl AdmissionVerdict {
         .filter_map(serde_json::Value::as_array)
         .flatten()
         .filter_map(serde_json::Value::as_str)
-        .chain(details["admission_reason"].as_str())
+        // `reservation:<id>` names the holding reservation.
+        .chain(
+            details["admission_reason"]
+                .as_str()
+                .map(|reason| reason.split(':').next().unwrap_or(reason)),
+        )
         .collect();
-        match Self::for_reasons(reasons) {
-            Self::Admit => Self::Refuse {
+        let verdict = Self::for_reasons(reasons.iter().copied());
+        if verdict.is_wait() {
+            return verdict;
+        }
+        match (substrate_condition(code, details), verdict) {
+            (Some(condition), _) => Self::Wait {
+                reason: condition.to_string(),
+            },
+            (None, Self::Admit) => Self::Refuse {
                 reason: "no runner admission reason recorded".to_string(),
             },
-            verdict => verdict,
+            (None, verdict) => verdict,
         }
+    }
+
+    /// The verdict for an [`Error`] refusal: [`Self::for_refusal`] over its
+    /// code and details.
+    pub fn for_error(error: &Error) -> Self {
+        Self::for_refusal(error.code.as_str(), &error.details)
     }
 
     pub fn is_wait(&self) -> bool {
@@ -107,6 +139,38 @@ impl AdmissionVerdict {
             Self::Wait { reason } | Self::Refuse { reason } => Some(reason),
         }
     }
+}
+
+/// The substrate condition a refusal states that waiting clears without
+/// anyone acting on the runner, if any.
+fn substrate_condition(
+    code: Option<ErrorCode>,
+    details: &serde_json::Value,
+) -> Option<&'static str> {
+    if code == Some(ErrorCode::RuntimePromotionContended) {
+        return Some("runtime_promotion_contended");
+    }
+    if details["execution_step_disposition"] == "runner_ineligible" {
+        return Some("runner_ineligible");
+    }
+    if details["admission_wait"] == READINESS_UNOBSERVED {
+        return Some(READINESS_UNOBSERVED);
+    }
+    if details["daemon_transport_error"]["kind"] == "timeout" {
+        return Some("daemon_transport_timeout");
+    }
+    match details["substrate_wait"].as_str() {
+        Some("runner_connect") => return Some("runner_connect"),
+        Some("runner_restarting") => return Some("runner_restarting"),
+        _ => {}
+    }
+    if details["kind"] == "runner_state_lock_timeout" {
+        return Some("runner_state_lock_timeout");
+    }
+    // A Lab gate admission refusal states its own verdict: the submission
+    // re-check can see pressure return after the controller already waited
+    // it out (#18058).
+    (details["transient"] == true).then_some("transient")
 }
 
 #[cfg(test)]
@@ -137,11 +201,13 @@ mod tests {
                     .is_wait()
             );
             assert!(AdmissionVerdict::for_refusal(
+                "runner.capacity_busy",
                 &serde_json::json!({"runner_availability": {"reasons": reasons}})
             )
             .is_wait());
         }
         assert!(AdmissionVerdict::for_refusal(
+            "runner.capacity_busy",
             &serde_json::json!({"admission_reason": "pressure"})
         )
         .is_wait());
@@ -162,10 +228,152 @@ mod tests {
             AdmissionVerdict::for_lab_readiness(&readiness("disconnected", &[])),
             AdmissionVerdict::Refuse { .. }
         ));
-        assert!(!AdmissionVerdict::for_refusal(&serde_json::json!({})).is_wait());
+        assert!(!AdmissionVerdict::for_refusal(
+            "validation.invalid_argument",
+            &serde_json::json!({})
+        )
+        .is_wait());
         assert_eq!(
             AdmissionVerdict::for_reasons(std::iter::empty()),
             AdmissionVerdict::Admit
         );
+    }
+
+    /// #20379: every refusal shape either former classifier accepted
+    /// (`substrate_wait::is_transient_refusal` and the reason-only
+    /// `for_refusal`) gets one verdict, read from the error code and details.
+    #[test]
+    fn every_refusal_shape_gets_one_verdict() {
+        let mut reservation_hold =
+            crate::runner_pressure::RunnerPressure::default().admission_refusal();
+        reservation_hold.details["admission_reason"] = serde_json::json!("reservation:hold-1");
+        let mut dispatch_reservation =
+            crate::runner_pressure::RunnerPressure::default().admission_refusal();
+        dispatch_reservation.details["admission_reason"] = serde_json::json!("reservation");
+        dispatch_reservation.details["execution_step_disposition"] = serde_json::Value::Null;
+        let refusal =
+            |code: ErrorCode, details: serde_json::Value| Error::new(code, "refused", details);
+        let invalid = ErrorCode::ValidationInvalidArgument;
+        let cases = [
+            ("reservation hold", reservation_hold, true),
+            ("reservation reason alone", dispatch_reservation, true),
+            (
+                "pressure refusal",
+                crate::runner_pressure::RunnerPressure::default().admission_refusal(),
+                true,
+            ),
+            (
+                "promotion contended",
+                refusal(ErrorCode::RuntimePromotionContended, serde_json::json!({})),
+                true,
+            ),
+            (
+                "promotion wait timed out",
+                refusal(
+                    ErrorCode::RuntimePromotionWaitTimeout,
+                    serde_json::json!({"admission_reason": "pressure", "transient": true}),
+                ),
+                false,
+            ),
+            (
+                "runner ineligible",
+                refusal(
+                    invalid,
+                    serde_json::json!({"execution_step_disposition": "runner_ineligible"}),
+                ),
+                true,
+            ),
+            (
+                "readiness unobserved",
+                refusal(
+                    invalid,
+                    serde_json::json!({"admission_wait": READINESS_UNOBSERVED}),
+                ),
+                true,
+            ),
+            (
+                "admission timeout",
+                refusal(
+                    ErrorCode::InternalUnexpected,
+                    serde_json::json!({"daemon_transport_error": {"kind": "timeout"}}),
+                ),
+                true,
+            ),
+            (
+                "runner connect",
+                refusal(
+                    invalid,
+                    serde_json::json!({"substrate_wait": "runner_connect"}),
+                ),
+                true,
+            ),
+            (
+                "runner restarting",
+                refusal(
+                    invalid,
+                    serde_json::json!({"substrate_wait": "runner_restarting"}),
+                ),
+                true,
+            ),
+            (
+                "state lock timeout",
+                refusal(
+                    ErrorCode::InternalIoError,
+                    serde_json::json!({"kind": "runner_state_lock_timeout"}),
+                ),
+                true,
+            ),
+            (
+                "stated transient",
+                refusal(
+                    ErrorCode::RunnerLabTransportFailure,
+                    serde_json::json!({"reasons": ["pressure"], "transient": true}),
+                ),
+                true,
+            ),
+            (
+                "stated not transient",
+                refusal(
+                    ErrorCode::RunnerLabTransportFailure,
+                    serde_json::json!({"reasons": ["not_connected"], "transient": false}),
+                ),
+                false,
+            ),
+            (
+                "busy availability",
+                refusal(
+                    invalid,
+                    serde_json::json!({"runner_availability": {"reasons": ["capacity_reached", "pressure"]}}),
+                ),
+                true,
+            ),
+            (
+                "unverified readiness",
+                refusal(
+                    invalid,
+                    serde_json::json!({"readiness_reasons": ["daemon_freshness_unavailable", "daemon_unverified"]}),
+                ),
+                true,
+            ),
+            (
+                "hard availability",
+                refusal(
+                    invalid,
+                    serde_json::json!({"runner_availability": {"reasons": ["pressure", "not_connected"]}}),
+                ),
+                false,
+            ),
+            ("no reason", refusal(invalid, serde_json::json!({})), false),
+        ];
+        for (name, error, waits) in cases {
+            let verdict = AdmissionVerdict::for_error(&error);
+            assert_eq!(verdict.is_wait(), waits, "{name}: {verdict:?}");
+            assert!(verdict.reason().is_some(), "{name}: a refusal never admits");
+            assert_eq!(
+                AdmissionVerdict::for_refusal(error.code.as_str(), &error.details),
+                verdict,
+                "{name}"
+            );
+        }
     }
 }

@@ -2221,7 +2221,7 @@ mod public_error_tests {
         let refusal = admission.refusal("homeboy-lab", None);
         let public = lab_gate_public_error(&refusal, "homeboy://run/x/artifact/y".into());
 
-        assert!(homeboy_core::substrate_wait::is_transient_error(&public));
+        assert!(homeboy_core::admission_verdict::AdmissionVerdict::for_error(&public).is_wait());
     }
 
     #[test]

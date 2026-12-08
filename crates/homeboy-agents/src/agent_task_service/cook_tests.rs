@@ -9423,18 +9423,24 @@ fn pre_provider_retry_replaces_only_runner_side_losses() {
 
             let base = format!("{cook_id}-attempt-1");
             let run_ids = dispatcher.dispatched_run_ids.lock().unwrap().clone();
-            if matches!(name, "count-drift" | "cancelled-hydration") {
+            if name == "count-drift" {
+                // A transient refusal that outlasted its in-process substrate
+                // wait returns to resource admission (#20379).
+                assert_eq!(report.value.status.as_str(), "queued");
+                assert_eq!(run_ids, vec![base.clone()]);
+                let record = agent_task_lifecycle::exact_record(&base).unwrap();
+                assert!(record.metadata["pre_execution_failure"].is_null());
+                return;
+            }
+            if name == "cancelled-hydration" {
                 let record = agent_task_lifecycle::exact_record(&base).unwrap();
                 assert!(durable_transient_pre_execution_failure(&record));
-                if name == "cancelled-hydration" {
-                    let resource =
-                        crate::orchestration::project_record(&record, None, None).unwrap();
-                    assert_eq!(resource.phase.as_deref(), Some("pre_execution_failure"));
-                    let blocker = resource.blocker.expect("hydration cancellation blocker");
-                    assert_eq!(blocker.code.as_deref(), Some("runner.job_cancelled"));
-                    assert!(blocker.message.contains(stale_reason));
-                    assert!(!blocker.message.contains("exited"));
-                }
+                let resource = crate::orchestration::project_record(&record, None, None).unwrap();
+                assert_eq!(resource.phase.as_deref(), Some("pre_execution_failure"));
+                let blocker = resource.blocker.expect("hydration cancellation blocker");
+                assert_eq!(blocker.code.as_deref(), Some("runner.job_cancelled"));
+                assert!(blocker.message.contains(stale_reason));
+                assert!(!blocker.message.contains("exited"));
             }
             if expected == PreProviderRetry::Stop {
                 assert_eq!(
@@ -9462,28 +9468,41 @@ fn pre_provider_retry_replaces_only_runner_side_losses() {
 /// #19858: a Lab runner still at capacity when Cook dispatch reaches it is a
 /// wait, not `invalid_input`. Even after the handoff spent its admission wait,
 /// the zero-execution attempt returns to resource admission instead of
-/// terminalizing, and spends no provider or recovery budget.
+/// terminalizing, and spends no provider or recovery budget. A daemon
+/// reservation hold clears on its own the same way (#20379).
 #[test]
-fn dispatch_capacity_reached_returns_the_cook_to_resource_admission() {
-    for (name, reasons) in [
-        ("capacity", serde_json::json!(["capacity_reached"])),
+fn cook_spine_returns_dispatch_capacity_and_reservation_holds_to_resource_admission() {
+    // The shape `lab_runner_availability_error` produced in
+    // `transport_dispatcher_prepare` after an admission wait.
+    let availability_refusal = |reasons: Value| {
+        Error::new(
+            homeboy_core::ErrorCode::ValidationInvalidArgument,
+            "Invalid argument 'runner': Lab offload selected runner `fixture-lab` for `agent-task cook`, but that runner cannot accept jobs",
+            serde_json::json!({
+                "field": "runner",
+                "runner_availability": { "reasons": reasons },
+                "substrate_waited_seconds": 1800,
+            }),
+        )
+    };
+    // The runner daemon's reservation hold on admission.
+    let mut reservation_hold =
+        homeboy_core::runner_pressure::RunnerPressure::default().admission_refusal();
+    reservation_hold.details["reservation_id"] = serde_json::json!("hold-1");
+    reservation_hold.details["admission_reason"] = serde_json::json!("reservation:hold-1");
+    reservation_hold.details["substrate_waited_seconds"] = serde_json::json!(1800);
+    for (name, refusal) in [
+        (
+            "capacity",
+            availability_refusal(serde_json::json!(["capacity_reached"])),
+        ),
         (
             "pressure",
-            serde_json::json!(["capacity_reached", "pressure"]),
+            availability_refusal(serde_json::json!(["capacity_reached", "pressure"])),
         ),
+        ("reservation", reservation_hold),
     ] {
         homeboy_core::test_support::with_isolated_home(|_| {
-            // The shape `lab_runner_availability_error` produced in
-            // `transport_dispatcher_prepare` after an admission wait.
-            let refusal = Error::new(
-                homeboy_core::ErrorCode::ValidationInvalidArgument,
-                "Invalid argument 'runner': Lab offload selected runner `fixture-lab` for `agent-task cook`, but that runner cannot accept jobs",
-                serde_json::json!({
-                    "field": "runner",
-                    "runner_availability": { "reasons": reasons },
-                    "substrate_waited_seconds": 1800,
-                }),
-            );
             let cook_id = format!("cook-dispatch-capacity-{name}");
             let dispatcher = Arc::new(TransientThenAcceptedDispatcher {
                 failures: Mutex::new(vec![refusal]),
