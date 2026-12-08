@@ -4,6 +4,16 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.536.5] - 2026-12-08
+
+### Changed
+- one refusal classifier: AdmissionVerdict absorbs substrate_wait transient checks
+- derive Cook readiness projections from the admission verdict
+
+### Fixed
+- runner pressure is never a bounded runner wait
+- enforce the Cook continuation deadline through one owner and record gate restarts
+
 ## [0.536.4] - 2026-12-07
 
 ### Fixed
