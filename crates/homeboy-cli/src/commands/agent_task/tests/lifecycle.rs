@@ -2790,6 +2790,83 @@ fn cli_cook_converges_recipe_lifecycle_and_index_after_transient_first_write_fai
     });
 }
 
+/// #20227: `status`, `diagnose` and the deadline enforcer read one verdict
+/// for the same record, and once the enforcer acts that verdict is gone.
+#[test]
+fn status_diagnose_and_the_deadline_enforcer_share_one_verdict() {
+    with_temp_home(|| {
+        let cook = "deadline-verdict-cook";
+        let run = "deadline-verdict-attempt-1";
+        persist_recipe_only_cook(cook, run);
+        let recipes =
+            homeboy::agents::agent_task_service::CookRecipeStore::from_current_data_root().unwrap();
+        let plan = recipes.load_recipe(cook).unwrap().attempts[0].plan.clone();
+        agent_task_lifecycle::submit_plan(&plan, Some(run)).unwrap();
+        agent_task_lifecycle::record_cook_attempt_in_store(&test_lifecycle_store(), cook, 1, run)
+            .unwrap();
+        agent_task_lifecycle::rewrite_record_for_test(run, |record| {
+            record.set_state_for_test(RunExecutionState::CandidateRecoverable);
+            record.set_cook_continuation_for_test(Some(
+                agent_task_lifecycle::CookContinuation::claimed_by_this_process_for_test(cook),
+            ));
+            let now = chrono::Utc::now();
+            let started = now
+                - chrono::Duration::seconds(
+                    agent_task_lifecycle::COOK_CONTINUATION_DEADLINE_SECONDS as i64 + 600,
+                );
+            record.metadata["promotion_progress"] = json!({
+                "phase": "gate", "active": true,
+                "started_at": started.to_rfc3339(), "updated_at": now.to_rfc3339(),
+                "runner_job_id": "lab-gate-job"
+            });
+        })
+        .unwrap();
+        let read_status = || {
+            status(StatusArgs {
+                run_id: run.into(),
+                interval: "5s".into(),
+                timeout: "30m".into(),
+                ..Default::default()
+            })
+            .unwrap()
+            .0
+        };
+        let status_view = read_status();
+        let (diagnosis, _) = diagnose(DiagnoseArgs {
+            run_id: run.into(),
+            full: false,
+        })
+        .unwrap();
+        let enforced = agent_task_lifecycle::enforce_cook_continuation_deadline_in_store(
+            &test_lifecycle_store(),
+            run,
+        )
+        .unwrap()
+        .expect("enforcer verdict");
+        for observed in [
+            &status_view["continuation_stall"],
+            &diagnosis["continuation_stall"],
+        ] {
+            assert_eq!(observed["reason"], "deadline_exceeded", "{observed}");
+            assert_eq!(
+                observed["threshold_seconds"],
+                agent_task_lifecycle::COOK_CONTINUATION_DEADLINE_SECONDS
+            );
+            assert_eq!(observed["next_action"], enforced.next_action.as_str());
+        }
+        assert_eq!(
+            enforced.reason,
+            agent_task_lifecycle::CookStallReason::DeadlineExceeded
+        );
+        let record = test_lifecycle_store().read_record(run).unwrap();
+        assert_eq!(
+            record.metadata["cook_controller_failure"]["error_code"],
+            "deadline_exceeded"
+        );
+        assert!(read_status()["continuation_stall"].is_null());
+    });
+}
+
 /// Persist a Cook recipe whose single attempt never wrote its lifecycle
 /// record: the state Cook continuation (`agent-task recover`) materializes before provider work.
 fn persist_recipe_only_cook(cook_id: &str, run_id: &str) {

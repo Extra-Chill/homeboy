@@ -328,7 +328,7 @@ pub(crate) fn durable_progress_gate_supervision(
 }
 
 /// Record a gate heartbeat with its accepted Lab job, if any.
-fn record_promotion_gate_heartbeat_in_store(
+pub(crate) fn record_promotion_gate_heartbeat_in_store(
     store: &AgentTaskLifecycleStore,
     run_id: &str,
     status: &crate::agent_task_gate::AgentTaskGateLiveStatus,
@@ -380,6 +380,7 @@ fn write_promotion_progress_in_store(
     admission_wait: Option<&crate::agent_task_gate::GateAdmissionWait>,
 ) -> Result<()> {
     let output_tail = output_tail.map(bound_promotion_progress_output);
+    let mut gate_restarted = None;
     let record = lifecycle_store
         .advance_when(
             run_id,
@@ -438,6 +439,23 @@ fn write_promotion_progress_in_store(
                             .max(0) as u64
                     })
                     .unwrap_or(0);
+                // The pass deadline counts execution only: a heartbeat that
+                // waits for admission pauses the pass clock (#20227).
+                let mut execution_clock: homeboy_core::execution_clock::RecordedExecutionClock =
+                    previous
+                        .as_ref()
+                        .and_then(|progress| progress.get("execution_clock"))
+                        .and_then(|clock| serde_json::from_value(clock.clone()).ok())
+                        .unwrap_or_default();
+                execution_clock.observe(admission_wait.is_some(), chrono::Utc::now());
+                let (gate_job, restarts, restarted) = observe_gate_runner_job(
+                    previous.as_ref(),
+                    json!([gate, position]),
+                    gate_started,
+                    runner_job_id,
+                    &now,
+                );
+                gate_restarted = restarted;
                 let progress = json!({
                     "schema": "homeboy/agent-task-promotion-progress/v1",
                     "active": phase != "terminal",
@@ -453,6 +471,9 @@ fn write_promotion_progress_in_store(
                     "phase_started_at": phase_started_at,
                     "updated_at": now,
                     "elapsed_seconds": elapsed_seconds,
+                    "execution_clock": execution_clock,
+                    "gate_runner_job": gate_job,
+                    "gate_restarts": restarts,
                 });
                 record.metadata["promotion_progress"] = progress;
                 record.hand_run_owner_to_current_process(write, super::RunOwnerRole::Promotion);
@@ -496,17 +517,112 @@ fn write_promotion_progress_in_store(
             "output_tail": output_tail,
         }),
     )?;
-    let prepared = prepare_request(&run, &record, request)?;
-    lifecycle_store
-        .open_observation_initialized()?
-        .append_control_plane_event(
-            &run,
-            &prepared.request,
-            &prepared.idempotency_digest,
-            &prepared.request_digest,
-        )
-        .map_err(|error| Error::internal_unexpected(error.to_string()))?;
+    let mut requests = vec![request];
+    if let Some(restart) = gate_restarted {
+        requests.push(progress_request(
+            &format!(
+                "promotion\0{}\0gate.restarted\0{}",
+                record.run_id, restart["new_runner_job_id"]
+            ),
+            "gate.restarted",
+            "agent-task-promotion",
+            record.tasks.first().map(|task| task.task_id.as_str()),
+            None,
+            json!({
+                "state": ControlPlaneState::Running,
+                "message": restart["message"],
+                "gate_restarted": restart,
+            }),
+        )?);
+    }
+    let observation = lifecycle_store.open_observation_initialized()?;
+    for request in requests {
+        let prepared = prepare_request(&run, &record, request)?;
+        observation
+            .append_control_plane_event(
+                &run,
+                &prepared.request,
+                &prepared.idempotency_digest,
+                &prepared.request_digest,
+            )
+            .map_err(|error| Error::internal_unexpected(error.to_string()))?;
+    }
     Ok(())
+}
+
+/// The runner job carrying the current gate, and the one `gate_restarted`
+/// record when a different job replaces it for the same gate of the same
+/// pass (#20227). A gate is its command and its position, so a base replay
+/// is a different gate rather than a restart. Returns the job to carry, the
+/// pass's restart summary, and the restart this observation records.
+fn observe_gate_runner_job(
+    previous: Option<&Value>,
+    gate: Value,
+    gate_started: bool,
+    runner_job_id: Option<&str>,
+    now: &str,
+) -> (Value, Value, Option<Value>) {
+    let mut restarts = previous
+        .and_then(|progress| progress.get("gate_restarts"))
+        .filter(|restarts| restarts.is_object())
+        .cloned()
+        .unwrap_or_else(|| json!({ "count": 0 }));
+    let carried = previous
+        .and_then(|progress| progress.get("gate_runner_job"))
+        .filter(|job| job["gate"] == gate);
+    let old_job = carried.and_then(|job| job["job_id"].as_str());
+    let attempt = carried.and_then(|job| job["attempt"].as_u64()).unwrap_or(1);
+    let rerun =
+        carried.is_some_and(|job| job["rerun"] == true) || (carried.is_some() && gate_started);
+    let restarted = match (old_job, runner_job_id) {
+        (Some(old), Some(new)) if old != new => {
+            let (reason, cause) = if rerun {
+                (
+                    "gate_rerun",
+                    "the gate started again in the same promotion pass",
+                )
+            } else {
+                (
+                    "runner_job_replaced",
+                    "the runner job changed while the gate ran",
+                )
+            };
+            let label = gate[0].as_str().unwrap_or("deterministic gate");
+            Some(json!({
+                "event": "gate_restarted",
+                "attempt": attempt + 1,
+                "gate": gate[0],
+                "gate_position": gate[1],
+                "old_runner_job_id": old,
+                "new_runner_job_id": new,
+                "reason": reason,
+                "message": format!(
+                    "gate `{label}` restarted (attempt {}): runner job {old} -> {new}; {cause}",
+                    attempt + 1
+                ),
+                "at": now,
+            }))
+        }
+        _ => None,
+    };
+    if let Some(restart) = &restarted {
+        restarts["count"] = json!(restarts["count"].as_u64().unwrap_or(0) + 1);
+        restarts["last"] = restart.clone();
+    }
+    // `rerun` remembers a gate restart until the next job is observed.
+    let job = match (&restarted, runner_job_id.or(old_job)) {
+        (_, None) => json!({ "gate": gate, "attempt": attempt, "rerun": rerun }),
+        (Some(_), Some(job_id)) => {
+            json!({ "gate": gate, "job_id": job_id, "attempt": attempt + 1, "rerun": false })
+        }
+        (None, Some(job_id)) => json!({
+            "gate": gate,
+            "job_id": job_id,
+            "attempt": attempt,
+            "rerun": old_job.is_some() && rerun,
+        }),
+    };
+    (job, restarts, restarted)
 }
 
 /// Control-plane event data is bounded at 64 KiB. Gate subprocess capture is

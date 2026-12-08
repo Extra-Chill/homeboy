@@ -676,6 +676,101 @@ fn stalled_continuation_owner_is_fenced_so_recovery_takes_it_over() {
     });
 }
 
+/// #20227: the continuation deadline is enforced, not advisory. The daemon
+/// sweep fences a live owner whose pass outlived its execution deadline and
+/// settles the Cook recoverable with a `deadline_exceeded` failure that keeps
+/// the candidate and names the one `recover` command, which rearms it.
+#[test]
+fn live_owner_past_the_continuation_deadline_is_fenced_and_settles_recoverable() {
+    with_own_green_gates(|options, _| {
+        let (cook, run) = (&options.identity.cook_id, &options.identity.initial_run_id);
+        let recipes = CookRecipeStore::from_current_data_root().unwrap();
+        recipes.enqueue_terminal_continuation(cook, run).unwrap();
+        let _claim = recipes.claim_continuation_for(cook, run).unwrap().unwrap();
+        let store = test_lifecycle_store();
+        agent_task_lifecycle::record_promotion_gate_start_in_store(
+            &store,
+            run,
+            "npm test",
+            agent_task_lifecycle::PromotionGatePosition {
+                ordinal: Some(1),
+                total: 1,
+                base_replay: false,
+            },
+        )
+        .unwrap();
+        let mut live_owner = std::process::Command::new("sleep")
+            .arg("600")
+            .spawn()
+            .unwrap();
+        let started = (chrono::Utc::now()
+            - chrono::Duration::seconds(
+                agent_task_lifecycle::COOK_CONTINUATION_DEADLINE_SECONDS as i64 + 600,
+            ))
+        .to_rfc3339();
+        agent_task_lifecycle::rewrite_record_for_test(run, |record| {
+            let mut continuation = record.cook_continuation().cloned().unwrap();
+            if let Some(agent_task_lifecycle::CookContinuationStage::Claimed {
+                owner_pid, ..
+            }) = continuation.work.as_mut().map(|work| &mut work.stage)
+            {
+                *owner_pid = live_owner.id();
+            }
+            record.set_cook_continuation_for_test(Some(continuation));
+            // Still making progress: only the deadline is exceeded.
+            record.metadata["promotion_progress"]["started_at"] = serde_json::json!(started);
+            record.set_run_owner_for_test(agent_task_lifecycle::StoredRunOwner::for_test(
+                agent_task_lifecycle::RunOwnerRole::Promotion,
+                live_owner.id(),
+                None,
+            ));
+        })
+        .unwrap();
+        let before = store.read_record(run).unwrap();
+        assert!(before.candidate.is_some());
+        let verdict = agent_task_lifecycle::cook_continuation_stall(&before).expect("verdict");
+        assert_eq!(
+            verdict.reason,
+            agent_task_lifecycle::CookStallReason::DeadlineExceeded
+        );
+
+        crate::agent_task_service::reconcile::enforce_cook_continuation_deadlines(&store).unwrap();
+        // The fence may already have reaped its child.
+        let _ = live_owner.wait();
+
+        let record = store.read_record(run).unwrap();
+        assert_eq!(record.candidate, before.candidate, "candidate retained");
+        assert_eq!(record.metadata["promotion_progress"]["active"], false);
+        let failure = &record.metadata["cook_controller_failure"];
+        assert_eq!(failure["error_code"], "deadline_exceeded", "{failure}");
+        assert_eq!(failure["next_action"], verdict.next_action.as_str());
+        assert_eq!(failure["candidate_retained"], true);
+        assert!(matches!(
+            record.cook_continuation_work().map(|work| &work.stage),
+            Some(agent_task_lifecycle::CookContinuationStage::Failed { diagnostic })
+                if diagnostic.starts_with("deadline_exceeded: ")
+        ));
+        assert!(agent_task_lifecycle::cook_continuation_stall(&record).is_none());
+        // Recover resumes delivery of the retained, gated candidate.
+        let step = crate::agent_task_service::plan_cook_recovery(cook)
+            .unwrap()
+            .step;
+        assert!(
+            matches!(
+                step,
+                CookRecoveryStep::Publish | CookRecoveryStep::Continue { .. }
+            ),
+            "{step:?}"
+        );
+        // Enforcement is idempotent: a settled Cook has no deadline left.
+        assert!(
+            agent_task_lifecycle::enforce_cook_continuation_deadline_in_store(&store, run)
+                .unwrap()
+                .is_none()
+        );
+    });
+}
+
 /// #16441: a refused publication is deterministic, so a terminal continuation
 /// whose green, bound gates cannot publish ends there, naming the refusal,
 /// instead of scheduling another generation that re-runs the same gates.
