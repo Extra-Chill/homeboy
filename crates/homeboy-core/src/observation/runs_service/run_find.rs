@@ -338,8 +338,15 @@ impl RunFacts {
         shas.extend(run.git_sha.clone());
         shas.extend(strings(meta, &["/head_sha", "/base_sha"]));
 
-        let mut branches = prefixed(meta, AGENT_TASK_METADATA, &["/branch", "/worktree_branch"]);
-        branches.extend(strings(meta, &["/branch", "/worktree_branch"]));
+        // Cook records its branch as the finalization head.
+        let branches = prefixed(
+            meta,
+            AGENT_TASK_METADATA,
+            &[
+                "/cook_delivery/artifacts/finalization/head",
+                "/cook_delivery/artifacts/finalization/publication_intent/target/head",
+            ],
+        );
 
         let mut worktrees = array_field(
             meta,
@@ -608,7 +615,7 @@ mod tests {
                     },
                     "metadata": {
                         "runner_id": "homeboy-lab",
-                        "branch": "fix/3674-import",
+                        "cook_delivery": {"artifacts": {"finalization": {"head": "fix/3674-import"}}},
                         "activity_contexts": [{
                             "task_url": "https://github.com/Automattic/static-site-importer/pull/3674",
                             "repository": "Automattic/static-site-importer",
@@ -624,7 +631,6 @@ mod tests {
                     "run_id": "agent-task-0b9c-older",
                     "plan_id": "plan-other",
                     "metadata": {
-                        "branch": "feat/other",
                         "activity_contexts": [{
                             "task_url": "https://github.com/Extra-Chill/homeboy/issues/3674",
                             "repository": "Extra-Chill/homeboy",
@@ -700,8 +706,8 @@ mod tests {
                     Some(RunHandleKind::Branch),
                 ),
                 (
-                    "feat/other",
-                    &["agent-task-0b9c-older"],
+                    "fix/3674-import",
+                    &["agent-task-7f3e2a10-cook"],
                     Some(RunHandleKind::Branch),
                 ),
                 (
