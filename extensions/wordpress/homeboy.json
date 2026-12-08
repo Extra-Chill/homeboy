@@ -118,6 +118,7 @@
       "bash scripts/lint/php-fixers/fixer-test-harness-skip-smoke.sh",
       "bash tests/php-fixer-safety-smoke.sh",
       "bash scripts/lint/phpcs-config-selection-smoke.sh",
+      "bash scripts/lint/phpcs-ruleset-cwd-smoke.sh",
       "bash scripts/lint/phpcs-warnings-gate-smoke.sh",
       "bash scripts/test/parse-test-failures-sidecar-smoke.sh",
       "bash scripts/test/parse-test-failures-component-file-smoke.sh",

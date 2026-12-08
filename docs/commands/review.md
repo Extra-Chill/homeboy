@@ -191,6 +191,16 @@ scope and checks the configured changelog against that same list. The GitHub
 Action supplies the PR head for the diff, even when lint runs on a synthetic
 merge checkout. To check uncommitted edits, use `--changed-only` instead.
 
+When Lab is unavailable (no ready runner, or a Lab-routed run fails on
+infrastructure), run the same scoped check on this host:
+
+```sh
+homeboy --placement local review lint <component> --changed-since <ref>
+```
+
+This runs the component's linked lint extension locally against the files
+changed since `<ref>` (for example `origin/main`).
+
 Use `homeboy review lint <component> --baseline` to record the current lint
 findings. A complete `homeboy review lint <component> --ratchet` run can then
 shrink the matching saved baseline in `homeboy.json`, but only if at least one

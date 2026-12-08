@@ -9,7 +9,7 @@
         Running this extension's own lint against that file is what proves the
         shipped artifact actually works for consumers who reference it the same way.
     -->
-    <rule ref="rulesets/homeboy-wordpress-project.xml"/>
+    <rule ref="./rulesets/homeboy-wordpress-project.xml"/>
 
     <!--
         Custom homeboy-extensions sniffs (WP handbook rules not covered by WPCS).
@@ -17,7 +17,7 @@
         a specific error code via the snippet at the top of HomeboyWordPress/ruleset.xml
         in your project ruleset, or run on demand via the phpcs sniffs flag.
     -->
-    <rule ref="HomeboyWordPress">
+    <rule ref="./HomeboyWordPress">
         <severity>0</severity>
     </rule>
 
