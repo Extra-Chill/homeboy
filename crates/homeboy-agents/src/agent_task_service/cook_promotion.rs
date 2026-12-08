@@ -546,7 +546,9 @@ pub(crate) fn promote_attempt_in_store(
     let repository_integrity_evidence =
         admitted_repository_integrity_evidence(lifecycle_store, run_id)?;
     let observation_store = lifecycle_store.open_observation_initialized()?;
-    crate::agent_task_promotion::with_gate_supervision(
+    agent_task_lifecycle::with_durable_promotion_progress(
+        lifecycle_store,
+        run_id,
         cook_gate_supervision(lifecycle_store, options, run_id),
         || {
             promote_with_checkpoint_in_observation_store(
@@ -981,7 +983,9 @@ pub(crate) fn promote_or_load_attempt_in_store(
             })?;
             let source = persisted_promotion_source_in_store(lifecycle_store, &promotion, run_id)?;
             let observation_store = lifecycle_store.open_observation_initialized()?;
-            let resumed = crate::agent_task_promotion::with_gate_supervision(
+            let resumed = agent_task_lifecycle::with_durable_promotion_progress(
+                lifecycle_store,
+                run_id,
                 cook_gate_supervision(lifecycle_store, options, run_id),
                 || {
                     resume_promoted_patch_in_observation_store(

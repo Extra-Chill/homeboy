@@ -657,6 +657,13 @@ pub(crate) fn set_run_state(record: &mut AgentTaskRunRecord, state: RunExecution
     // migration path in `health.rs`.
     if state.is_terminal() {
         record.lifecycle.execution.finished_at = Some(timestamp.clone());
+        // Settling the run ends a promotion whose owner is gone (#20411).
+        if super::orphaned_promotion_progress(record) {
+            super::durable_progress::close_promotion_progress(
+                record,
+                "run settled; promotion owner is gone",
+            );
+        }
     }
     record.lifecycle.updated_at = Some(timestamp);
 }

@@ -482,6 +482,20 @@ pub fn process_identity_state(
     process_identity_state_with_start_identity(pid, expected_linux_starttime_ticks, None)
 }
 
+/// The state of a process recorded as `pid` with its start identity on host
+/// boot `boot_id`. An owner recorded on an earlier boot is dead whatever
+/// process now holds its PID (#20091).
+pub fn recorded_process_identity_state(
+    pid: u32,
+    start_identity: Option<&ProcessStartIdentity>,
+    boot_id: Option<&str>,
+) -> ProcessIdentityState {
+    if recorded_on_previous_boot(boot_id) {
+        return ProcessIdentityState::Dead;
+    }
+    process_identity_state_with_start_identity(pid, None, start_identity)
+}
+
 /// Check a persisted local process identity using the strongest available
 /// platform start evidence, including the Linux tick identity used by current callers.
 pub fn process_identity_state_with_start_identity(

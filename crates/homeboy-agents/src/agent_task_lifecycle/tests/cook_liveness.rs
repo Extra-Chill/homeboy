@@ -452,3 +452,159 @@ fn recover_takes_over_a_live_owner_that_only_waits_for_admission() {
         .expect("idempotent")
         .is_none());
 }
+
+/// A run that started executing, for a promotion to gate.
+fn running_run(store: &AgentTaskLifecycleStore, run_id: &str) {
+    store
+        .submit_plan_with_runtime_admission(&test_plan(), run_id, |_| Ok(json!({})))
+        .expect("submitted");
+    let mut record = store.read_record(run_id).expect("record");
+    set_run_state(
+        &mut record,
+        homeboy_lifecycle_contract::RunExecutionState::Running,
+    );
+    store.write_record(&record).expect("running");
+}
+
+fn settle(
+    store: &AgentTaskLifecycleStore,
+    run_id: &str,
+    outcome: homeboy_lifecycle_contract::RunExecutionState,
+) {
+    let record = store.read_record(run_id).expect("record");
+    store
+        .transition(
+            run_id,
+            record.revision,
+            AgentTaskTransition::Terminate {
+                outcome,
+                metadata: serde_json::Map::new(),
+            },
+        )
+        .expect("settle the run");
+}
+
+/// A process id nothing holds any more.
+fn dead_pid() -> u32 {
+    let mut child = std::process::Command::new("true")
+        .spawn()
+        .expect("spawn owner");
+    let pid = child.id();
+    child.wait().expect("reap owner");
+    pid
+}
+
+fn assert_promotion_ended(store: &AgentTaskLifecycleStore, run_id: &str) {
+    let record = store.read_record(run_id).expect("record");
+    assert_eq!(
+        record.metadata["promotion_progress"]["active"], false,
+        "{run_id}: {}",
+        record.metadata["promotion_progress"]
+    );
+    assert_eq!(record.metadata["promotion_progress"]["phase"], "terminal");
+    assert!(
+        cook_live_phase(&record).is_none(),
+        "{run_id}: {:?}",
+        cook_live_phase(&record)
+    );
+}
+
+/// #20411: however a promotion ends, passed, failed or cancelled, its durable
+/// progress stops reading active and the settled run has no live phase.
+#[test]
+fn ended_promotions_leave_no_active_progress_and_no_live_phase() {
+    use homeboy_lifecycle_contract::RunExecutionState;
+    let context = homeboy_core::test_support::HermeticTestContext::new();
+    let store = AgentTaskLifecycleStore::new(context.path_roots());
+    let gates = crate::agent_task_gate::VerifyGateOptions::default();
+    let stopped = |message: &str| {
+        Err(homeboy_core::Error::validation_invalid_argument(
+            "gate",
+            message.to_string(),
+            None,
+            None,
+        ))
+    };
+    for (run_id, outcome) in [
+        ("promotion-passed", Ok(())),
+        ("promotion-failed", stopped("gate `npm test` failed")),
+        (
+            "promotion-cancelled",
+            stopped("gate cancelled before launch"),
+        ),
+    ] {
+        running_run(&store, run_id);
+        settle(&store, run_id, RunExecutionState::Succeeded);
+        let passed = outcome.is_ok();
+        let result = crate::agent_task_lifecycle::with_durable_promotion_progress(
+            &store,
+            run_id,
+            crate::agent_task_lifecycle::durable_progress_gate_supervision(&store, &gates, run_id),
+            || {
+                let supervision =
+                    crate::agent_task_promotion::active_gate_supervision().expect("gate scope");
+                (supervision.on_spawn)(std::process::id(), "npm test")?;
+                let record = store.read_record(run_id)?;
+                assert_eq!(
+                    cook_live_phase(&record).map(|live| live.phase),
+                    Some("gating".to_string())
+                );
+                outcome
+            },
+        );
+        assert_eq!(result.is_ok(), passed, "{run_id}: {result:?}");
+        assert_promotion_ended(&store, run_id);
+    }
+}
+
+/// #20411: a promotion whose owner died is ended when its run settles, and
+/// on a run that had already settled, by the daemon's deadline sweep.
+#[test]
+fn settled_run_with_a_dead_promotion_owner_has_no_active_progress() {
+    use homeboy_lifecycle_contract::RunExecutionState;
+    let context = homeboy_core::test_support::HermeticTestContext::new();
+    let store = AgentTaskLifecycleStore::new(context.path_roots());
+    let gate_owned_by_the_dead = |run_id: &str| {
+        record_promotion_gate_start_in_store(
+            &store,
+            run_id,
+            "npm test",
+            PromotionGatePosition::default(),
+        )
+        .expect("gate start");
+        let mut record = store.read_record(run_id).expect("record");
+        record.set_run_owner_for_test(StoredRunOwner::for_test(
+            RunOwnerRole::Promotion,
+            dead_pid(),
+            None,
+        ));
+        store.write_record(&record).expect("dead owner");
+    };
+
+    // The run settles after its promotion owner died.
+    running_run(&store, "settles-after-owner-died");
+    gate_owned_by_the_dead("settles-after-owner-died");
+    settle(
+        &store,
+        "settles-after-owner-died",
+        RunExecutionState::Failed,
+    );
+    assert_promotion_ended(&store, "settles-after-owner-died");
+
+    // The owner dies after the run settled.
+    running_run(&store, "owner-died-after-settling");
+    settle(
+        &store,
+        "owner-died-after-settling",
+        RunExecutionState::Succeeded,
+    );
+    gate_owned_by_the_dead("owner-died-after-settling");
+    let record = store.read_record("owner-died-after-settling").unwrap();
+    assert!(cook_live_phase(&record).is_some_and(|live| !live.owner_live));
+    assert!(
+        enforce_cook_continuation_deadline_in_store(&store, "owner-died-after-settling")
+            .expect("sweep")
+            .is_none()
+    );
+    assert_promotion_ended(&store, "owner-died-after-settling");
+}

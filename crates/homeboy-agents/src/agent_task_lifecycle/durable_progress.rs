@@ -251,6 +251,86 @@ pub fn record_promotion_progress_in_store(
     )
 }
 
+/// Whether `record` is settled while its promotion progress still reads
+/// active although the promotion owner is dead (#20411). Nothing carries that
+/// promotion any more, so its progress is closed: on the terminal transition
+/// that settles the run, and by the sweep that finds a settled run whose
+/// owner died later.
+pub(crate) fn orphaned_promotion_progress(record: &AgentTaskRunRecord) -> bool {
+    record.state().is_terminal()
+        && record.metadata["promotion_progress"]["active"] == true
+        && record
+            .run_owner(super::RunOwnerRole::Promotion)
+            .is_some_and(|owner| owner.liveness() == super::run_owner::OwnerLiveness::Dead)
+}
+
+/// Mark `record`'s active promotion progress ended with `detail`. Returns
+/// whether it was active.
+pub(crate) fn close_promotion_progress(record: &mut AgentTaskRunRecord, detail: &str) -> bool {
+    let Some(progress) = record
+        .metadata
+        .get_mut("promotion_progress")
+        .filter(|progress| progress["active"] == true)
+    else {
+        return false;
+    };
+    let now = now_timestamp();
+    progress["active"] = json!(false);
+    progress["phase"] = json!("terminal");
+    progress["detail"] = json!(detail);
+    progress["last_progress"] = json!(detail);
+    progress["updated_at"] = json!(now);
+    true
+}
+
+/// Close `run_id`'s active promotion progress when `ended` holds for the
+/// stored record. Returns whether it closed anything.
+pub(crate) fn end_promotion_progress_in_store(
+    lifecycle_store: &AgentTaskLifecycleStore,
+    run_id: &str,
+    detail: &str,
+    ended: impl Fn(&AgentTaskRunRecord) -> bool,
+) -> Result<bool> {
+    let closed = lifecycle_store.advance_when(
+        run_id,
+        AgentTaskAdvance::PromotionProgress,
+        |record, _| {
+            if !ended(record) || !close_promotion_progress(record, detail) {
+                return false;
+            }
+            record.updated_at = Some(now_timestamp());
+            true
+        },
+    )?;
+    Ok(closed.is_some())
+}
+
+/// Run `operation` under `supervision`, whose callbacks record `run_id`'s
+/// durable promotion progress, and close that progress however the operation
+/// ends: passed, failed or cancelled (#20411). Progress another process took
+/// over since is left to that process.
+pub(crate) fn with_durable_promotion_progress<T>(
+    lifecycle_store: &AgentTaskLifecycleStore,
+    run_id: &str,
+    supervision: crate::agent_task_gate::GateSupervision,
+    operation: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let result = crate::agent_task_promotion::with_gate_supervision(supervision, operation);
+    let detail = match &result {
+        Ok(_) => "promotion gates finished".to_string(),
+        Err(error) => format!("promotion gates stopped: {}", error.message),
+    };
+    let closed = end_promotion_progress_in_store(lifecycle_store, run_id, &detail, |record| {
+        record
+            .run_owner(super::RunOwnerRole::Promotion)
+            .and_then(super::StoredRunOwner::pid)
+            == Some(std::process::id())
+    });
+    let value = result?;
+    closed?;
+    Ok(value)
+}
+
 /// How often a running gate's heartbeat reaches the lifecycle store. A
 /// durable heartbeat is liveness evidence read against
 /// [`super::cook_liveness::COOK_CONTINUATION_STALL_SECONDS`]; the gate
