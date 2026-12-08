@@ -106,7 +106,7 @@ pub fn durable_step_program() -> Result<PathBuf> {
     })
 }
 
-/// Runner convergence and pressure refusals have a bounded wait budget.
+/// Runner convergence refusals have a bounded wait budget.
 pub fn runner_wait_budget() -> Duration {
     Duration::from_secs(
         std::env::var("HOMEBOY_RUNNER_WAIT_BUDGET_SECONDS")
@@ -116,11 +116,10 @@ pub fn runner_wait_budget() -> Duration {
     )
 }
 
+/// Only a runner reason that waiting cannot clear exhausts the wait budget;
+/// busy, pressured, and outage reasons keep admitted work waiting (#20380).
 pub fn runner_wait_is_bounded(reason: &str) -> bool {
-    matches!(
-        reason,
-        "daemon_incompatible" | "daemon_not_fresh" | "stale_jobs" | "pressure"
-    )
+    !crate::substrate_wait::admitted_work_waits_through(reason)
 }
 
 /// The admission lane a step declared through its public environment.
@@ -1505,23 +1504,9 @@ fn await_wait_with(
                 if blocked_since.is_some_and(|since| now() + prior_elapsed >= since + budget)
                     && runner_wait_is_bounded(reason)
                 {
-                    let mut message =
-                        format!("runner {runner} eligibility wait budget exhausted: {reason}");
-                    if reason == "pressure" {
-                        let context = job.job().store().step_runner_wait(&request.key)?;
-                        if let Some(summary) = context.as_ref().and_then(|wait| {
-                            crate::runner_pressure::RunnerPressure::refusal_from_wait_context(
-                                &wait["builds"],
-                            )
-                        }) {
-                            message.push_str(&format!(" ({summary})"));
-                        }
-                        let runner = crate::error::posix_quote_arg(runner);
-                        message.push_str(&format!(
-                            "; inspect with `homeboy runner status {runner} --full` and recover the Cook once pressure clears, or resubmit with an explicitly authorized local placement"
-                        ));
-                    }
-                    let mut error = Error::internal_unexpected(message);
+                    let mut error = Error::internal_unexpected(format!(
+                        "runner {runner} eligibility wait budget exhausted: {reason}"
+                    ));
                     error.details["step_outcome"] = json!("runner_eligibility_timeout");
                     error.details["runner_id"] = json!(runner);
                     error.details["wait_reason"] = json!(reason);
@@ -2167,6 +2152,46 @@ mod tests {
                 "runner runner-a eligibility wait budget exhausted: daemon_incompatible"
             ));
             assert_eq!(elapsed.get(), RUNNER_WAIT_DEADLINE);
+        });
+    }
+
+    /// #20380: a busy or pressured runner is never a bounded wait; the step
+    /// keeps waiting past the budget and runs once the runner admits it.
+    #[test]
+    fn pressured_runner_wait_outlives_the_budget() {
+        with_isolated_home(|_| {
+            use std::cell::Cell;
+            use std::sync::atomic::{AtomicBool, Ordering};
+            for reason in ["pressure", "capacity_reached"] {
+                let mut request = request("true", Default::default());
+                request.wait.runner_eligible = Some("runner-a".into());
+                let harness =
+                    ControllerJobHarness::new(Arc::new(StepJobDriver), to_value(&request).unwrap())
+                        .unwrap();
+                let elapsed = Cell::new(Duration::ZERO);
+                let cleared = Arc::new(AtomicBool::new(false));
+                let probe_cleared = cleared.clone();
+                let admitted = await_wait_with(
+                    &request,
+                    &harness.handle(),
+                    Some(Arc::new(move |_| {
+                        if probe_cleared.load(Ordering::SeqCst) {
+                            Ok(())
+                        } else {
+                            Err(reason.to_string())
+                        }
+                    })),
+                    || elapsed.get(),
+                    |delay| {
+                        elapsed.set(elapsed.get() + delay);
+                        cleared.store(elapsed.get() > RUNNER_WAIT_DEADLINE * 3, Ordering::SeqCst);
+                    },
+                    |_| false,
+                )
+                .unwrap_or_else(|error| panic!("{reason} exhausted the wait: {error}"));
+                assert!(admitted, "{reason}");
+                assert!(elapsed.get() > RUNNER_WAIT_DEADLINE * 3, "{reason}");
+            }
         });
     }
 

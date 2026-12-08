@@ -1342,13 +1342,12 @@ spawn gate. Build/freshness refusals recommend
 `homeboy runner refresh-homeboy <runner> --reconnect` and include recorded builds
 when available. Stale jobs recommend runner reconciliation.
 
-`daemon_incompatible`, `daemon_not_fresh`, `stale_jobs`, and `pressure` waits fail
-with a typed `runner_eligibility_timeout` after ten minutes. Configure the
-controller daemon's `HOMEBOY_RUNNER_WAIT_BUDGET_SECONDS` to override that budget.
-Recorded wait time survives daemon adoption. A pressure timeout does not switch
-placement: inspect `homeboy runner status <runner> --full` and recover once
-pressure clears, or resubmit with local execution explicitly authorized. Slot
-capacity refusals are not subject to this budget.
+`daemon_incompatible`, `daemon_not_fresh`, `stale_jobs`, and any other refusal
+that waiting cannot clear fail with a typed `runner_eligibility_timeout` after ten
+minutes. Configure the controller daemon's `HOMEBOY_RUNNER_WAIT_BUDGET_SECONDS`
+to override that budget. Recorded wait time survives daemon adoption. Slot
+capacity, pressure, and runner outage refusals are not subject to this budget:
+the step keeps waiting until the runner admits it.
 
 ### Provider activity
 

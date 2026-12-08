@@ -447,10 +447,22 @@ mod tests {
     }
 
     /// #18549 holds: a runner outage is a wait for admitted work, never a
-    /// bounded wait that exhausts into recovery.
+    /// bounded wait that exhausts into recovery. #20380: neither is a busy or
+    /// pressured runner; only a convergence refusal exhausts.
     #[test]
     fn runner_outage_does_not_consume_recovery_budget() {
-        for reason in RUNNER_DISCONNECTED_REASONS {
+        for reason in ["daemon_incompatible", "daemon_not_fresh", "stale_jobs"] {
+            assert!(!admitted_work_waits_through(reason), "{reason}");
+            assert!(
+                crate::daemon::step_job::runner_wait_is_bounded(reason),
+                "{reason}"
+            );
+        }
+        for reason in RUNNER_DISCONNECTED_REASONS
+            .iter()
+            .chain(RUNNER_BUSY_REASONS)
+            .chain(RUNNER_OUTAGE_REASONS)
+        {
             assert!(admitted_work_waits_through(reason), "{reason}");
             assert!(
                 !crate::daemon::step_job::runner_wait_is_bounded(reason),

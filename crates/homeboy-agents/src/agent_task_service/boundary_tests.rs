@@ -65,7 +65,14 @@ fn agent_task_execution_wait_blockers_and_budget() {
                 .unwrap()
                 .to_string()
                 .contains(reason));
-            if step_job::runner_wait_is_bounded(reason) {
+            // #20380: busy and pressured runners wait; only convergence exhausts.
+            let bounded = step_job::runner_wait_is_bounded(reason);
+            assert_eq!(
+                bounded,
+                !matches!(reason, "capacity_reached" | "pressure"),
+                "{reason}"
+            );
+            if bounded {
                 let refusal = reason.to_string();
                 step_job::register_step_runner_eligibility(Arc::new(move |_| Err(refusal.clone())));
                 let resumed =
@@ -328,7 +335,7 @@ fn local_regate_held_by_controller_pressure_projects_as_queued() {
 }
 
 #[test]
-fn pressured_runner_admission_reports_wait_and_terminalizes_without_spawning() {
+fn pressured_runner_admission_reports_wait_and_outlives_the_budget() {
     use homeboy_core::runner_pressure::{self, PressureThresholds};
     use homeboy_core::test_support::EnvVarGuard;
     use serde_json::json;
@@ -338,7 +345,7 @@ fn pressured_runner_admission_reports_wait_and_terminalizes_without_spawning() {
             runner_pressure::SAMPLE_ENV,
             r#"{"cpu":7,"io":1905,"observed_load_per_cpu":4700}"#,
         );
-        let _budget = EnvVarGuard::set("HOMEBOY_RUNNER_WAIT_BUDGET_SECONDS", "5");
+        let _budget = EnvVarGuard::set("HOMEBOY_RUNNER_WAIT_BUDGET_SECONDS", "1");
         let limits = PressureThresholds {
             io: 10,
             ..Default::default()
@@ -400,23 +407,19 @@ fn pressured_runner_admission_reports_wait_and_terminalizes_without_spawning() {
         assert!(headline.ends_with('s'));
         println!("{headline}");
 
+        // #20380: pressure is never a bounded wait. Past the budget the step
+        // is still waiting, has not spawned, and was not timed out.
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(!harness.job().unwrap().status.is_terminal());
+        assert!(execution_step_wait(&store.read_record(subject).unwrap()).is_some());
+        assert!(!marker.exists());
+        harness
+            .cancel_via_controller_boundary("test cleanup")
+            .unwrap();
         assert_eq!(
             harness.wait_until_terminal().unwrap().status,
-            homeboy_core::api_jobs::JobStatus::Failed
+            homeboy_core::api_jobs::JobStatus::Cancelled
         );
-        harness.store().deliver_pending_step_terminals().unwrap();
-        let record = store.read_record(subject).unwrap();
-        assert_eq!(record.state(), RunExecutionState::Failed);
-        let failure = &record.metadata["execution_step_failure"];
-        assert_eq!(
-            failure["diagnostic"]["data"]["step_outcome"],
-            "runner_eligibility_timeout"
-        );
-        assert!(failure["message"]
-            .as_str()
-            .unwrap()
-            .contains("homeboy runner status pressured-fixture --full"));
-        assert!(execution_step_wait(&record).is_none());
         assert!(!marker.exists());
         step_job::register_step_runner_eligibility(Arc::new(|_| Ok(())));
     });
