@@ -82,6 +82,44 @@ const PENDING_UNMATERIALIZED_COOK_ADMISSION_QUERY: &str = r#"
     )
 "#;
 
+/// Agent-task rows that can still owe orchestration work, newest first.
+///
+/// The first branch walks the status index for queued and running rows. The
+/// second reads only the continuation stage and the promotion flag of settled
+/// rows inside SQLite, so a daemon sweep never decodes a settled record whose
+/// continuation was consumed or never owed (#20407). `?1` is a JSON array of
+/// the continuation stages to select; `?2` also selects rows with an active
+/// promotion; `?3` selects running rows.
+const AGENT_TASK_ORCHESTRATION_CANDIDATES_QUERY: &str = r#"
+    SELECT id, kind, component_id, started_at, finished_at, status, command, cwd,
+           homeboy_version, git_sha, rig_id, metadata_json
+    FROM (
+        SELECT * FROM runs
+        WHERE ?3 AND status = 'running' AND kind = 'agent-task'
+        UNION
+        SELECT * FROM runs
+        WHERE kind = 'agent-task'
+          AND (json_extract(metadata_json, '$.agent_task_run.cook_continuation.work.state')
+                   IN (SELECT value FROM json_each(?1))
+               OR (?2 AND json_type(metadata_json,
+                       '$.agent_task_run.metadata.promotion_progress.active') = 'true'))
+    )
+    ORDER BY started_at DESC, id DESC
+    LIMIT ?4
+"#;
+
+/// Which rows [`ObservationStore::list_agent_task_orchestration_candidates`]
+/// selects. Each field adds rows; none removes any.
+#[derive(Debug, Clone, Default)]
+pub struct AgentTaskOrchestrationCandidates<'a> {
+    /// Queued and running rows.
+    pub running: bool,
+    /// Rows whose Cook continuation work is in one of these stages.
+    pub continuation_states: &'a [&'a str],
+    /// Rows with an active promotion.
+    pub active_promotion: bool,
+}
+
 /// One run by its primary key.
 const GET_RUN_QUERY: &str = r#"
     SELECT id, kind, component_id, started_at, finished_at, status, command, cwd,
@@ -1960,6 +1998,31 @@ impl ObservationStore {
     }
 
     /// Retry-lineage siblings with an explicit truncation signal.
+    /// Agent-task rows that may still owe orchestration work, newest first,
+    /// without decoding settled history. The caller applies its own verdict to
+    /// every returned row; this only narrows the rows it has to read.
+    pub fn list_agent_task_orchestration_candidates(
+        &self,
+        select: &AgentTaskOrchestrationCandidates<'_>,
+        limit: usize,
+    ) -> Result<Vec<RunRecord>> {
+        let limit = i64::try_from(limit.clamp(1, MAX_RUN_PAGE_LIMIT as usize))
+            .expect("bounded run query limit");
+        let states = serde_json::to_string(select.continuation_states)
+            .map_err(|error| crate::Error::internal_json(error.to_string(), None))?;
+        let mut statement = self
+            .connection
+            .prepare_cached(AGENT_TASK_ORCHESTRATION_CANDIDATES_QUERY)
+            .map_err(sqlite_error("prepare agent-task orchestration candidates"))?;
+        let rows = statement
+            .query_map(
+                params![states, select.active_promotion, select.running, limit],
+                row_to_run_record,
+            )
+            .map_err(sqlite_error("query agent-task orchestration candidates"))?;
+        collect_rows(rows, "collect agent-task orchestration candidates")
+    }
+
     pub fn list_runs_by_retry_of_page(
         &self,
         kind: &str,

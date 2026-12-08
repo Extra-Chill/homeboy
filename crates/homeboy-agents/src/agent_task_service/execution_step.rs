@@ -528,7 +528,7 @@ fn open_recovery_step(
         intent_id: intent.intent_id,
         job_id: owner.map(|job| job.job_id.clone()),
         finished: owner.is_some_and(|job| {
-            job.ledger_liveness(store.observation_db_path()) == OwnerLiveness::Dead
+            job.ledger_liveness(store.job_ledger().as_ref()) == OwnerLiveness::Dead
         }),
     }))
 }

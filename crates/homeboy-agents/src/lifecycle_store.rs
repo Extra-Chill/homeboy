@@ -18,8 +18,8 @@ use super::{
 use crate::agent_task_scheduler::{AgentTaskAggregate, AgentTaskPlan};
 use homeboy_core::engine::local_files::write_json_file_owner_only as write_private_json;
 use homeboy_core::observation::{
-    ControlPlaneResourceProjection, ObservationStore, RunCursor as ObservationRunCursor,
-    RunListFilter, RunMetadataRevision, RunRecord, RunStatus,
+    AgentTaskOrchestrationCandidates, ControlPlaneResourceProjection, ObservationStore,
+    RunCursor as ObservationRunCursor, RunListFilter, RunMetadataRevision, RunRecord, RunStatus,
 };
 use homeboy_core::{build_identity, paths, Error, ErrorCode, Result};
 
@@ -153,6 +153,12 @@ impl AgentTaskLifecycleStore {
     /// path `ObservationStore::*_in_roots` opens for the same roots.
     pub fn observation_db_path(&self) -> PathBuf {
         paths::observation_db_in_root(self.roots.data())
+    }
+
+    /// One read-only handle on this store's daemon job ledger, for a pass
+    /// that checks several job owners. `None` when the ledger cannot be read.
+    pub(crate) fn job_ledger(&self) -> Option<homeboy_core::api_jobs::JobLedgerReader> {
+        homeboy_core::api_jobs::JobLedgerReader::open(&self.observation_db_path()).ok()
     }
 
     pub(crate) fn data_root(&self) -> PathBuf {
@@ -1093,6 +1099,38 @@ impl AgentTaskLifecycleStore {
         Ok((records, health))
     }
 
+    /// Records a Cook may still be live in: queued and running records,
+    /// records whose continuation is pending or claimed, and records with an
+    /// active promotion. A superset of every record
+    /// [`super::cook_live_phase`] can answer for; settled history is never
+    /// decoded (#20407).
+    pub fn read_live_cook_candidates(&self) -> Result<Vec<AgentTaskRunRecord>> {
+        self.read_orchestration_candidates(&AgentTaskOrchestrationCandidates {
+            running: true,
+            continuation_states: &["pending", "claimed"],
+            active_promotion: true,
+        })
+    }
+
+    /// Records whose Cook continuation work is pending, without decoding
+    /// records whose continuation was consumed or never owed (#20407).
+    pub fn read_pending_continuation_records(&self) -> Result<Vec<AgentTaskRunRecord>> {
+        self.read_orchestration_candidates(&AgentTaskOrchestrationCandidates {
+            continuation_states: &["pending"],
+            ..Default::default()
+        })
+    }
+
+    fn read_orchestration_candidates(
+        &self,
+        select: &AgentTaskOrchestrationCandidates<'_>,
+    ) -> Result<Vec<AgentTaskRunRecord>> {
+        let runs = self
+            .open_observation_readonly()?
+            .list_agent_task_orchestration_candidates(select, 1000)?;
+        Ok(records_with_health(runs)?.0)
+    }
+
     /// Read one immutable-keyset page of typed agent-task records without
     /// loading the full historical registry.
     pub(crate) fn read_record_page(
@@ -1942,6 +1980,21 @@ thread_local! {
     /// Observation-store opens on this thread, so a test can prove how many
     /// durable store reads a surface performs (#19789).
     static OBSERVATION_OPENS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Rows this thread decoded through [`records_with_health`], so a test can
+    /// prove a sweep reads only its candidates (#20407).
+    static RECORDS_DECODED: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Rows `operation` decoded through [`records_with_health`] on this thread.
+#[cfg(test)]
+pub(crate) fn records_decoded_during_for_test(operation: impl FnOnce()) -> usize {
+    let before = RECORDS_DECODED.with(Cell::get);
+    operation();
+    RECORDS_DECODED.with(Cell::get) - before
 }
 
 fn count_observation_open() {
@@ -2906,6 +2959,8 @@ fn records_with_health(
 ) -> Result<(Vec<AgentTaskRunRecord>, super::AgentTaskRecordHealthSummary)> {
     let mut health = super::AgentTaskRecordHealthSummary::healthy();
     let mut records = Vec::new();
+    #[cfg(test)]
+    RECORDS_DECODED.with(|decoded| decoded.set(decoded.get() + observation_runs.len()));
     for run in observation_runs {
         match super::health::diagnose_run(&run) {
             Ok(record) => {
