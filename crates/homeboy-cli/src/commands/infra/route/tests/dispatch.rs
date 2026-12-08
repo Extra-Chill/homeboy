@@ -3347,7 +3347,7 @@ fn unmaterialized_cook_admission_maps_runner_readiness_to_honest_states() {
         unmaterialized_admission_state(Some(&readiness("capacity_blocked", &[]))),
         (
             "queued",
-            "lab-a is at capacity; waiting for a free slot".to_string()
+            "lab-a is not admitting yet (capacity_blocked); waiting".to_string()
         )
     );
     // Host pressure with free slots is not "at capacity" (#18377).
@@ -3389,6 +3389,79 @@ fn unmaterialized_cook_admission_maps_runner_readiness_to_honest_states() {
         unmaterialized_admission_state(None),
         ("blocked_runner_unavailable", unavailable)
     );
+}
+
+/// #20378 (18.3d): the Cook preview admission, the unmaterialized detached
+/// admission status, and the verdict owner agree for every readiness state.
+/// `connected_ineligible` / `readiness_unobserved` wait, and a missing
+/// capability refuses even while the runner is `capacity_blocked`.
+#[test]
+fn cook_readiness_projections_agree_with_the_admission_verdict() {
+    use homeboy::core::admission_verdict::AdmissionVerdict;
+    use homeboy::core::parsed_command_preflight::{
+        captured_result, isolate_captured_result_for_test, LabReadinessSnapshot,
+        READINESS_UNOBSERVED,
+    };
+    crate::test_support::with_isolated_home(|_| {
+        let _scope = isolate_captured_result_for_test();
+        let cli = Cli::try_parse_from([
+            "homeboy",
+            "--placement",
+            "lab",
+            "agent-task",
+            "cook",
+            "--preview",
+        ])
+        .unwrap();
+        crate::cli_runtime::capture_admitted_runner_preflight_for_test(&cli, "lab-a");
+        let base = captured_result().expect("captured Lab preflight");
+        for (state, reasons) in [
+            ("connected_ready", &[][..]),
+            ("capacity_blocked", &[][..]),
+            ("capacity_blocked", &["pressure"][..]),
+            ("capacity_blocked", &["capacity_reached", "pressure"][..]),
+            (
+                "capacity_blocked",
+                &["required_capabilities_unavailable"][..],
+            ),
+            ("connected_ineligible", &["daemon_unverified"][..]),
+            (READINESS_UNOBSERVED, &["status_probe_timeout"][..]),
+            ("stale", &["lab-a admission is stale"][..]),
+            ("disconnected", &["not_connected"][..]),
+            ("absent", &[][..]),
+        ] {
+            let readiness = LabReadinessSnapshot {
+                state: state.to_string(),
+                selected_runner_id: Some("lab-a".to_string()),
+                available_runner_ids: vec!["lab-a".to_string()],
+                reasons: reasons.iter().map(|reason| reason.to_string()).collect(),
+                remediation_commands: Vec::new(),
+                repair_admitted_runner_ids: Vec::new(),
+            };
+            let mut result = base.clone();
+            result.lab_readiness = Some(readiness.clone());
+            let verdict = AdmissionVerdict::for_lab_readiness(&readiness);
+            let preview = cook_admission_decision(&result);
+            let (status, _) = unmaterialized_admission_state(Some(&readiness));
+            let agrees = match &verdict {
+                AdmissionVerdict::Admit => {
+                    preview == CookAdmissionDecision::Admitted && status == "queued"
+                }
+                AdmissionVerdict::Wait { .. } => {
+                    matches!(preview, CookAdmissionDecision::Indeterminate { .. })
+                        && status == "queued"
+                }
+                AdmissionVerdict::Refuse { .. } => {
+                    matches!(preview, CookAdmissionDecision::Blocked { .. })
+                        && status.starts_with("blocked_runner_")
+                }
+            };
+            assert!(
+                agrees,
+                "{state} {reasons:?}: verdict {verdict:?}, preview {preview:?}, status {status}"
+            );
+        }
+    });
 }
 
 #[test]

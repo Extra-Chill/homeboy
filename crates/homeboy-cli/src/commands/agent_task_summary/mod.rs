@@ -961,7 +961,7 @@ fn agent_task_capacity_names_the_admission_refusal_reason() {
         "lab_routes": [{
             "runner_id": "homeboy-lab", "active_slots": 11, "free_slots": 0,
             "effective_budget": 1,
-            "next_admission": {"refused": true, "readiness_state": "capacity_blocked", "reasons": ["pressure"]}
+            "next_admission": {"refused": true, "readiness_state": homeboy::runner::runners::LabRunnerReadinessState::CapacityBlocked.as_str(), "reasons": ["pressure"]}
         }]
     });
     let summary = render_capacity_summary(&payload).unwrap();
