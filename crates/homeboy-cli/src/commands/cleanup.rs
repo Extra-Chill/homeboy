@@ -4912,12 +4912,27 @@ fn remote_lab_workspace_categories(
     deadline: Option<SystemTime>,
 ) -> homeboy::core::Result<Vec<CleanupInventoryCategory>> {
     let mut categories = Vec::new();
-    for status in runner::statuses()? {
+    let deadline = deadline.map(|deadline| {
+        Instant::now()
+            + deadline
+                .duration_since(SystemTime::now())
+                .unwrap_or_default()
+    });
+    for configured in runner::list()? {
         // A runner not started this pass keeps its saved cursor, so stopping
         // here only defers it; starting it past the deadline would overrun.
-        if deadline.is_some_and(|deadline| SystemTime::now() >= deadline) {
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             break;
         }
+        // Connectivity is all this needs: the session projection, probed
+        // within the category deadline, not a full status that queries the
+        // runner daemon's jobs and freshness over the network.
+        let probe_deadline =
+            Instant::now() + homeboy::runner::readonly_probe::readonly_probe_timeout();
+        let status = runner::persisted_status_until(
+            &configured.id,
+            deadline.map_or(probe_deadline, |deadline| deadline.min(probe_deadline)),
+        )?;
         if !remote_workspace_cleanup_connected(&status) {
             categories.push(CleanupInventoryCategory {
                 category: "remote_lab_workspaces".to_string(),
@@ -4952,7 +4967,7 @@ fn remote_lab_workspace_categories(
         }
         let output = match prune_automatic_workspace_page(
             &status.runner_id,
-            workspace_prune_page_options(policy, apply, cursor, &status.runner_id),
+            workspace_prune_page_options(policy, apply, cursor, &status.runner_id, deadline),
         ) {
             Ok((output, _)) => output,
             Err(error) => {
@@ -4981,6 +4996,7 @@ fn workspace_prune_page_options(
     apply: bool,
     cursors: Option<&str>,
     runner_id: &str,
+    deadline: Option<Instant>,
 ) -> RunnerWorkspacePruneOptions {
     let cursor = cursors
         .and_then(|cursors| serde_json::from_str::<BTreeMap<String, String>>(cursors).ok())
@@ -4994,6 +5010,7 @@ fn workspace_prune_page_options(
         limit: policy.runner_workspace_page_limit,
         passes: CleanupPolicy::runner_workspace_passes(apply),
         cursor,
+        deadline,
         ..RunnerWorkspacePruneOptions::default()
     }
 }
@@ -7101,8 +7118,13 @@ mod tests {
                 let cursors = serde_json::to_string(pass.remote_workspace_cursors()).unwrap();
                 // The production per-runner body, minus the connection check
                 // a local test runner cannot pass.
-                let options =
-                    workspace_prune_page_options(policy, false, Some(&cursors), "cursor-test");
+                let options = workspace_prune_page_options(
+                    policy,
+                    false,
+                    Some(&cursors),
+                    "cursor-test",
+                    None,
+                );
                 let (page, _) = prune_automatic_workspace_page("cursor-test", options).unwrap();
                 let paths: Vec<String> = page
                     .candidates
@@ -7142,6 +7164,89 @@ mod tests {
             assert!(run_phase(&mut third).is_empty());
             third.finish("completed", None).unwrap();
             assert!(begin().remote_workspace_cursors().is_empty());
+        });
+    }
+
+    /// A daemon storage pass whose budget is spent removes one remote workspace,
+    /// persists its cursor, and the next pass resumes from it, instead of
+    /// draining the whole backlog past the pass deadline.
+    #[test]
+    fn daemon_storage_remote_workspace_pass_stops_at_its_deadline_and_resumes() {
+        homeboy::test_support::with_isolated_home(|root| {
+            use homeboy::core::config::ConfigEntity;
+            use homeboy::runner::runners::Runner;
+
+            const BACKLOG: usize = 4;
+            let roots = homeboy::core::paths::PathRoots::from_environment().unwrap();
+            let runner_root = root.path().join("runner-root");
+            let workspaces = runner_root.join("_lab_workspaces");
+            for index in 0..BACKLOG {
+                let name = format!("backlog-{index}");
+                let workspace = workspaces.join(&name);
+                std::fs::create_dir_all(&workspace).unwrap();
+                std::fs::write(workspace.join("file.txt"), "orphan\n").unwrap();
+                let state = workspaces.join(format!("{name}-homeboy-state"));
+                std::fs::create_dir_all(&state).unwrap();
+                std::fs::write(
+                    state.join("runner-workspace.json"),
+                    serde_json::json!({
+                        "schema": "homeboy/runner-workspace/v1",
+                        "local_path": root.path().join("missing-source"),
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+            }
+            std::fs::create_dir_all(Runner::config_dir_in_root(roots.config())).unwrap();
+            std::fs::write(Runner::config_path_in_root(roots.config(), "deadline-test"),
+                serde_json::json!({"id": "deadline-test", "kind": "local", "workspace_root": runner_root}).to_string()).unwrap();
+            let mut policy = cleanup::resolve_cleanup_policy(Default::default()).unwrap();
+            policy.runner_min_age_hours = 0;
+            let remaining = || {
+                (0..BACKLOG)
+                    .filter(|index| workspaces.join(format!("backlog-{index}")).exists())
+                    .count()
+            };
+            // The production per-runner body under a spent pass budget, minus
+            // the connection check a local test runner cannot pass.
+            let run_pass = || {
+                let mut pass = cleanup::begin_automatic_retention_pass(
+                    homeboy::core::observation::ObservationStore::open_initialized_for_lifecycle()
+                        .unwrap(),
+                    cleanup::AutomaticRetentionKind::DaemonStorage,
+                    SystemTime::now(),
+                )
+                .unwrap()
+                .unwrap();
+                let cursors = serde_json::to_string(pass.remote_workspace_cursors()).unwrap();
+                let started = Instant::now();
+                let options = workspace_prune_page_options(
+                    policy,
+                    true,
+                    Some(&cursors),
+                    "deadline-test",
+                    Some(Instant::now()),
+                );
+                let (page, _) = prune_automatic_workspace_page("deadline-test", options).unwrap();
+                assert!(started.elapsed() < Duration::from_secs(10));
+                let removed = page.removed.len();
+                save_remote_workspace_cursors(
+                    &mut pass,
+                    &[remote_workspace_category(page, true).unwrap()],
+                );
+                let saved = pass
+                    .remote_workspace_cursors()
+                    .contains_key("deadline-test");
+                pass.finish("partial", None).unwrap();
+                (removed, saved)
+            };
+
+            for pass in 1..=BACKLOG {
+                let (removed, saved) = run_pass();
+                assert_eq!(removed, 1, "pass {pass} overran its spent budget");
+                assert!(saved, "pass {pass} did not persist its resume cursor");
+                assert_eq!(remaining(), BACKLOG - pass);
+            }
         });
     }
 

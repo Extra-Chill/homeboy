@@ -117,6 +117,22 @@ const WORKSPACE_PRUNE_CONVERGENCE_SCHEMA: &str = "homeboy/workspace-prune-conver
 // working set instead of making every historical commit permanent runner state.
 const PREPARED_SOURCE_CACHE_MAX_ENTRIES: usize = 8;
 
+/// The walk budget for one prune page: the page budget, shortened by the
+/// caller's deadline. A spent budget still inspects one entry.
+fn prune_scan_budget(options: &RunnerWorkspacePruneOptions) -> Duration {
+    options
+        .deadline
+        .map_or(WORKSPACE_PRUNE_SCAN_BUDGET, |deadline| {
+            WORKSPACE_PRUNE_SCAN_BUDGET.min(deadline.saturating_duration_since(Instant::now()))
+        })
+}
+
+fn prune_deadline_spent(options: &RunnerWorkspacePruneOptions) -> bool {
+    options
+        .deadline
+        .is_some_and(|deadline| Instant::now() >= deadline)
+}
+
 /// The single workspace sync entry. The caller owns invocation control: pass
 /// `WorkspaceControl::default()` for an unbounded sync, or
 /// `WorkspaceControl::before(Some(deadline))` for runner-exec preparation.
@@ -1443,7 +1459,7 @@ fn prune_workspaces_for_runner(
     })?;
     validate_absolute_path("workspace_root", workspace_root)?;
     let lab_workspaces_root = format!("{}/_lab_workspaces", workspace_root.trim_end_matches('/'));
-    if options.apply {
+    if options.apply && !prune_deadline_spent(&options) {
         if runner.kind == RunnerKind::Local {
             prune_workspace_blobs(Path::new(workspace_root))?;
         } else {
@@ -1453,9 +1469,10 @@ fn prune_workspaces_for_runner(
                 posix_quote_arg(&binary),
                 posix_quote_arg(workspace_root)
             );
-            super::util::run_shell_command(
+            super::util::run_shell_command_before(
                 &super::util::shell_command_for_runner(runner, &command)?,
                 "prune workspace blob retention",
+                options.deadline,
             )?;
         }
     }
@@ -1539,11 +1556,16 @@ fn prune_workspaces_for_runner(
         convergence = Some(durable.convergence);
     }
     let started = Instant::now();
-    let remaining_candidates: Vec<RunnerWorkspacePruneEntry> = Vec::new();
+    let mut remaining_candidates: Vec<RunnerWorkspacePruneEntry> = Vec::new();
+    // Remote deletions this invocation attempted. The first always runs so a
+    // spent deadline still makes progress; each later one checks it first.
+    let mut attempted_deletions = 0usize;
+    let mut stopped_at_deadline = false;
     for pass in 0..passes {
         if options
             .max_wall_time_seconds
             .is_some_and(|seconds| started.elapsed() >= Duration::from_secs(seconds))
+            || (pass > 0 && prune_deadline_spent(&options))
         {
             break;
         }
@@ -1658,6 +1680,18 @@ fn prune_workspaces_for_runner(
                 candidate_entries.push(candidate);
                 continue;
             }
+            if stopped_at_deadline || (attempted_deletions > 0 && prune_deadline_spent(&options)) {
+                // Rescan this page next time: what this page removed is gone,
+                // so the rescan reaches exactly the candidates left here.
+                if !stopped_at_deadline {
+                    stopped_at_deadline = true;
+                    scan_complete = false;
+                    continuation_cursor = cursor_before.clone();
+                }
+                remaining_candidates.push(candidate);
+                continue;
+            }
+            attempted_deletions += 1;
             // The scan is only a snapshot. Recheck ownership at the destructive boundary.
             match revalidate_candidate_liveness(&runner, &candidate) {
                 Ok(liveness) if revalidated_candidate_is_deletable(&liveness) => {
@@ -1762,6 +1796,9 @@ fn prune_workspaces_for_runner(
                 continuation_cursor.clone(),
             )?;
         }
+        if stopped_at_deadline {
+            break;
+        }
     }
 
     let remaining_candidate_count = remaining_candidates.len();
@@ -1800,6 +1837,8 @@ fn prune_workspaces_for_runner(
         .is_some_and(|seconds| started.elapsed() >= Duration::from_secs(seconds))
     {
         "wall_time_budget"
+    } else if prune_deadline_spent(&options) {
+        "deadline"
     } else {
         "max_passes"
     };
@@ -1930,7 +1969,7 @@ fn prune_candidates_for_runner(
     limit: usize,
     cursor: Option<&str>,
 ) -> Result<PruneCandidateScan> {
-    let deadline = Instant::now() + WORKSPACE_PRUNE_SCAN_BUDGET;
+    let deadline = Instant::now() + prune_scan_budget(options);
     let min_age = options.min_age_hours.saturating_mul(3600);
     let workspace_path = Path::new(lab_workspaces_root);
     let workspace_root = workspace_path

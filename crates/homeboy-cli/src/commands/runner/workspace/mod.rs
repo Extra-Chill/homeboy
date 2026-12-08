@@ -314,6 +314,7 @@ pub(super) fn run(command: RunnerWorkspaceCommand) -> CmdResult<RunnerWorkspaceO
                 converge,
                 resume,
                 max_wall_time_seconds,
+                deadline: None,
             },
         )
         .map(|(output, exit_code)| (RunnerWorkspaceOutput::Prune(Box::new(output)), exit_code)),
