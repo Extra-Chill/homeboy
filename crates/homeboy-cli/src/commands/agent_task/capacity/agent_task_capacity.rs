@@ -210,7 +210,11 @@ fn lab_route_free_slots_follow_the_effective_admission_budget() {
     let pressured = LabAdmissionFacts {
         active_slots: Some(11),
         accepts_jobs: false,
-        readiness_state: Some("capacity_blocked".into()),
+        readiness_state: Some(
+            homeboy::runner::runners::LabRunnerReadinessState::CapacityBlocked
+                .as_str()
+                .into(),
+        ),
         reasons: vec!["pressure".into()],
         pressure: json!({"cpu": 1118}),
     };
@@ -225,7 +229,7 @@ fn lab_route_free_slots_follow_the_effective_admission_budget() {
     assert_eq!(route["next_admission"]["hold"]["constraint"], "pressure");
     assert_eq!(
         route["next_admission"]["readiness_state"],
-        "capacity_blocked"
+        homeboy::runner::runners::LabRunnerReadinessState::CapacityBlocked.as_str()
     );
     assert_eq!(route["next_admission"]["reasons"], json!(["pressure"]));
     assert_eq!(route["next_admission"]["pressure"]["cpu"], 1118);
@@ -234,7 +238,11 @@ fn lab_route_free_slots_follow_the_effective_admission_budget() {
     let measured = LabAdmissionFacts {
         active_slots: Some(4),
         accepts_jobs: false,
-        readiness_state: Some("capacity_blocked".into()),
+        readiness_state: Some(
+            homeboy::runner::runners::LabRunnerReadinessState::CapacityBlocked
+                .as_str()
+                .into(),
+        ),
         reasons: vec!["pressure".into()],
         pressure: json!({"io": 2500, "pressure_thresholds": {"cpu": 10, "io": 20, "memory": 5, "load_per_cpu": 100}}),
     };

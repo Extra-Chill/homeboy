@@ -5584,7 +5584,7 @@ mod tests {
         assert_eq!(blocked.state, State::CapacityBlocked);
         assert_eq!(
             diagnostic.refreshed_state.as_deref(),
-            Some("capacity_blocked")
+            Some(homeboy::runner::runners::LabRunnerReadinessState::CapacityBlocked.as_str())
         );
         assert_eq!(diagnostic.terminal_reason, "no_ready_capacity");
 
