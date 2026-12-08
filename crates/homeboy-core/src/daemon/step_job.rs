@@ -3284,7 +3284,7 @@ mod tests {
                     event
                         .data
                         .as_ref()
-                        .is_some_and(|data| data["status"] == "pending_resource_admission")
+                        .is_some_and(crate::pending_admission::PendingAdmission::is_pending)
                 })
                 .expect("pressure wait event");
             let message = wait.message.as_deref().unwrap();

@@ -10,6 +10,7 @@
 use serde_json::{json, Value};
 
 use super::StoredJob;
+use crate::pending_admission::PendingAdmission;
 use crate::runner_pressure::{PressureThresholds, RunnerPressure};
 
 /// Host id a controller job's pressure wait names.
@@ -66,11 +67,12 @@ impl AdmissionHost {
         thresholds: &PressureThresholds,
     ) -> Value {
         let summary = pressure.refusal_summary(thresholds);
-        json!({
-            "status": "pending_resource_admission",
-            "pending_admission_reason": reason,
+        let wait = PendingAdmission {
+            host: Some(self.id().to_string()),
+            ..PendingAdmission::held(reason)
+        };
+        wait.record(json!({
             "message": self.message(reason, pressure.held_observation(thresholds).as_deref()),
-            "host": self.id(),
             "host_role": self.role(),
             "observed_load_per_cpu": pressure
                 .observed_load_per_cpu
@@ -79,7 +81,7 @@ impl AdmissionHost {
             "pressure_summary": summary,
             "load": pressure,
             "budget": thresholds,
-        })
+        }))
     }
 
     /// The message a report shows before any wait event was recorded.

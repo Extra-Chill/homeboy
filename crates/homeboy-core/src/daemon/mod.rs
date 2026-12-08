@@ -502,9 +502,9 @@ impl LocalControllerJobClient {
             }
         };
         let pending_admission = payload
-            .and_then(|payload| payload.pointer("/admission/reason"))
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned);
+            .and_then(|payload| payload.get("admission"))
+            .and_then(crate::pending_admission::PendingAdmission::read)
+            .and_then(|wait| wait.reason);
         // Start through the serving lease too: the daemon that admitted the
         // job may be replaced before it starts.
         let job = self.start(&job.id.to_string())?;
@@ -8291,11 +8291,11 @@ fn daemon_draining_error() -> Error {
 /// The queued admission receipt callers see instead of a rejection.
 fn pending_admission_report(reason: Option<String>) -> serde_json::Value {
     match reason {
-        Some(reason) => json!({
-            "status": "pending_resource_admission",
-            "reason": reason,
-            "waiting_for": "daemon_replacement",
-        }),
+        Some(reason) => crate::pending_admission::PendingAdmission {
+            waiting_for: Some("daemon_replacement".to_string()),
+            ..crate::pending_admission::PendingAdmission::held(Some(reason))
+        }
+        .record(json!({})),
         None => json!({ "status": "admitted" }),
     }
 }

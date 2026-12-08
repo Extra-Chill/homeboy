@@ -99,7 +99,10 @@ fn admission_during_drain_queues_for_the_replacement_daemon_to_admit() {
             admitted["admission"]["status"],
             "pending_resource_admission"
         );
-        assert_eq!(admitted["admission"]["reason"], "daemon_draining");
+        assert_eq!(
+            admitted["admission"]["pending_admission_reason"],
+            "daemon_draining"
+        );
         let job_id = Uuid::parse_str(admitted["job"]["id"].as_str().unwrap()).unwrap();
         // The draining lease never starts it, and it does not hold the drain.
         let started = route_with_body(

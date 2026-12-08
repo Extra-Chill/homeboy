@@ -61,6 +61,7 @@ pub mod config;
 // becoming accidental public API.
 pub mod admission_verdict;
 pub mod agent_task_secret_provider;
+pub mod pending_admission;
 pub use homeboy_lab_contract::agent_task_config;
 pub mod api_jobs;
 pub mod artifact_address;

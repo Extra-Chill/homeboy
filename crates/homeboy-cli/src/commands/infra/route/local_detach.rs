@@ -468,16 +468,17 @@ fn intercept_local_detached_cook_once(
     }
     if let Some(reason) = submission.pending_admission {
         admission.release();
-        let envelope = json!({
+        let envelope = homeboy::core::pending_admission::PendingAdmission {
+            waiting_for: Some("daemon_replacement".to_string()),
+            ..homeboy::core::pending_admission::PendingAdmission::held(Some(reason))
+        }
+        .record(json!({
             "schema": HANDOFF_SCHEMA,
-            "status": "pending_resource_admission",
-            "reason": reason,
-            "waiting_for": "daemon_replacement",
             "cook_id": cook_id,
             "controller_job": { "state": "queued", "job_id": job_id },
             "status_command": format!("homeboy agent-task status {cook_id}"),
             "cancel_command": format!("homeboy agent-task cancel {cook_id}"),
-        });
+        }));
         print!("{}", finalize_handoff_envelope(&envelope, output_file)?);
         return Ok(Some(0));
     }

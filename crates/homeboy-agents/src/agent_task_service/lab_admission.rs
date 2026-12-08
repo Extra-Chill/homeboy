@@ -207,14 +207,14 @@ pub fn admission_queue_blocker(record: &agent_task_lifecycle::AgentTaskRunRecord
     if let Some(lab) = record
         .metadata
         .get("lab_admission_wait")
-        .filter(|wait| wait["status"] == "pending_resource_admission")
+        .and_then(homeboy_core::pending_admission::PendingAdmission::read)
     {
         let runner = record.runner_id();
         let context = runner
             .map(homeboy_core::daemon::step_job::step_runner_wait_context)
             .unwrap_or(Value::Null);
-        let blocker = lab["blocker"].as_str().unwrap_or("no admission slot");
-        let since = &lab["started_at"];
+        let blocker = lab.reason.as_deref().unwrap_or("no admission slot");
+        let since = &json!(lab.since);
         let headline = runner_wait_headline(runner.unwrap_or("the Lab runner"), blocker, since);
         // The driver retries admission in-process: it holds no Lab queue
         // position, so no ETA can be estimated.
@@ -490,7 +490,10 @@ pub(crate) fn queued_admission_in_store(
             record.runner_id().map(|runner_id| {
                 json!({
                     "runner_id": runner_id, "started_at": start, "deadline": deadline,
-                    "blocker": record.metadata.pointer("/lab_admission_wait/blocker")
+                    "blocker": record.metadata.get("lab_admission_wait")
+                        .and_then(homeboy_core::pending_admission::PendingAdmission::reason_of)
+                        .map(Value::from)
+                        .as_ref()
                         .or_else(|| record.metadata.get("pre_execution_failure"))
                         .or_else(|| record.metadata.get("runner_availability")),
                 })
