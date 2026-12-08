@@ -1129,6 +1129,89 @@ fn prune_workspaces_apply_passes_drain_until_empty() {
     });
 }
 
+/// A spent caller deadline stops the drain after one unit of progress, and the
+/// returned cursor resumes exactly where it stopped.
+#[test]
+fn prune_apply_stops_at_the_caller_deadline_and_resumes_from_its_cursor() {
+    crate::test_support::with_isolated_home(|_| {
+        let roots = homeboy_core::paths::PathRoots::from_environment().expect("roots");
+        const BACKLOG: usize = 6;
+        let runner_root = tempfile::tempdir().expect("runner root");
+        let workspaces_root = runner_root.path().join("_lab_workspaces");
+        for index in 0..BACKLOG {
+            write_orphan_workspace(&workspaces_root.join(format!("backlog-{index:02}")));
+        }
+        rooted_local_runner(&roots, "lab-local-prune-deadline", runner_root.path());
+        let remaining = || {
+            fs::read_dir(&workspaces_root)
+                .expect("workspaces")
+                .filter_map(Result::ok)
+                .filter(|entry| entry.file_name().to_string_lossy().starts_with("backlog-"))
+                .filter(|entry| !entry.file_name().to_string_lossy().ends_with("-state"))
+                .count()
+        };
+        let prune = |limit: usize, cursor: Option<String>| {
+            let started = Instant::now();
+            let (output, _) = prune_workspaces(
+                "lab-local-prune-deadline",
+                RunnerWorkspacePruneOptions {
+                    apply: true,
+                    min_age_hours: 0,
+                    limit,
+                    passes: 10,
+                    cursor,
+                    // Already spent: only the progress guarantee may run.
+                    deadline: Some(Instant::now()),
+                    ..RunnerWorkspacePruneOptions::default()
+                },
+            )
+            .expect("bounded prune");
+            assert!(started.elapsed() < Duration::from_secs(10));
+            output
+        };
+
+        // Each invocation makes one unit of progress, then the spent deadline
+        // stops the drain that would otherwise run all ten passes, and the next
+        // invocation resumes from the cursor this one returned.
+        let mut cursor = None;
+        let mut removed = Vec::new();
+        for pass in 1..=3 {
+            let output = prune(BACKLOG, cursor.take());
+            assert_eq!(output.removed.len(), 1, "{}", prune_diagnosis(&output));
+            assert!(!output.scan_complete);
+            assert!(output.has_more);
+            assert_eq!(remaining(), BACKLOG - pass);
+            cursor = Some(
+                output
+                    .continuation_cursor
+                    .clone()
+                    .expect("a pass stopped at its deadline keeps its cursor"),
+            );
+            assert!(
+                !removed.contains(&output.removed[0].remote_path),
+                "the next pass resumes past the last removal"
+            );
+            removed.push(output.removed[0].remote_path.clone());
+        }
+
+        // Without a deadline the same backlog drains in one invocation.
+        let (drained, _) = prune_workspaces(
+            "lab-local-prune-deadline",
+            RunnerWorkspacePruneOptions {
+                apply: true,
+                min_age_hours: 0,
+                limit: BACKLOG,
+                passes: 10,
+                ..RunnerWorkspacePruneOptions::default()
+            },
+        )
+        .expect("unbounded prune");
+        assert_eq!(drained.removed.len(), BACKLOG - 3);
+        assert!(drained.scan_complete);
+        assert_eq!(remaining(), 0);
+    });
+}
+
 #[test]
 fn prune_convergence_resumes_durable_receipts_across_more_than_twenty_pages() {
     crate::test_support::with_isolated_home(|_| {

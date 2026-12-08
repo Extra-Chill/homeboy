@@ -1502,12 +1502,18 @@ fn cleanup_runtime_tmp_root(
                 || owner.state == "succeeded"
                 || owner.scratch.is_some()
                 || age_expired;
-            let storage = if protection_reason.is_some()
-                || (!size_independent_candidate && !options.budget_spent())
+            // A protected entry's size is reported, never decided on, so a
+            // spent budget skips its walk instead of measuring every live tree
+            // left on the page.
+            let storage = if (protection_reason.is_some() || !size_independent_candidate)
+                && !options.budget_spent()
             {
                 path_storage_measure(&path)?
             } else {
-                if !size_independent_candidate && options.budget_spent() {
+                if protection_reason.is_none()
+                    && !size_independent_candidate
+                    && options.budget_spent()
+                {
                     managed_has_more = true;
                 }
                 StorageMeasure {

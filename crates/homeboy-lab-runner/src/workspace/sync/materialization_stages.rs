@@ -42,7 +42,7 @@ pub(super) fn scan(
         age = options.min_age_hours.saturating_mul(3600).min(i64::MAX as u64),
         legacy_age = options.min_age_hours.saturating_mul(3600).clamp(UNOWNED_ENTRY_MIN_AGE_SECONDS, i64::MAX as u64),
         apply = u8::from(options.apply),
-        budget = WORKSPACE_PRUNE_SCAN_BUDGET.as_secs(),
+        budget = prune_scan_budget(options).as_secs(),
         script = include_str!("materialization_stages.sh"),
     );
     // Use sh even when the SSH account's login shell rejects unmatched globs.
