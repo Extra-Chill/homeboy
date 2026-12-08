@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use crate::pending_admission::PendingAdmission;
 use fs4::fs_std::FileExt;
 use homeboy_lab_contract::lab::execution_envelope::lab_runner_workload_from_execution_envelope;
 use serde::{Deserialize, Serialize};
@@ -3332,7 +3333,10 @@ impl JobStore {
                 match crate::daemon::reservation::holding(holder) {
                     Ok(None) => {}
                     held => {
-                        let _ = job_handle.progress(serde_json::json!({"status": "pending_resource_admission", "reservation_id": held.ok().flatten()}));
+                        let _ = job_handle
+                            .progress(PendingAdmission::default().record(
+                                serde_json::json!({"reservation_id": held.ok().flatten()}),
+                            ));
                         thread::sleep(std::time::Duration::from_secs(1));
                         continue;
                     }
@@ -3649,7 +3653,7 @@ impl JobStore {
             .iter()
             .rev()
             .filter_map(|event| event.data.as_ref())
-            .find(|data| data["status"] == "pending_resource_admission");
+            .find(|data| PendingAdmission::is_pending(data));
         let mut queued = inner
             .jobs
             .values()
@@ -3669,15 +3673,20 @@ impl JobStore {
             .find_map(|data| data.get("reservation_id"));
         let host = admission_host::AdmissionHost::of(&stored);
         let recorded = |field: &str| latest.and_then(|data| data.get(field)).cloned();
-        Ok(serde_json::json!({
+        let wait = PendingAdmission {
+            host: Some(host.id().to_string()),
+            ..PendingAdmission::held(
+                reason
+                    .map(String::as_str)
+                    .or_else(|| reservation.map(|_| "reservation")),
+            )
+        };
+        Ok(wait.record(serde_json::json!({
             "blocker": reservation,
 
             "queue_position": position,
             "queue_length": queued.len(),
-            "status": "pending_resource_admission",
-            "pending_admission_reason": reason.map(String::as_str).or_else(|| reservation.map(|_| "reservation")),
             "message": recorded("message").unwrap_or_else(|| host.default_message(reason.map(String::as_str)).into()),
-            "host": host.id(),
             "host_role": host.role(),
             "observed_load_per_cpu": recorded("observed_load_per_cpu"),
             "load_per_cpu_threshold": recorded("load_per_cpu_threshold"),
@@ -3685,7 +3694,7 @@ impl JobStore {
             "load": recorded("load"),
             "budget": recorded("budget"),
             "gate_weight": Self::gate_weight_evidence(&stored, &crate::lab_capacity::GateHost::observe()),
-        }))
+        })))
     }
 
     /// The daemon admission wait holding the queued step job for an exact
@@ -3710,7 +3719,7 @@ impl JobStore {
                 event
                     .data
                     .as_ref()
-                    .is_some_and(|data| data["status"] == "pending_resource_admission")
+                    .is_some_and(PendingAdmission::is_pending)
             })
             .and_then(|event| chrono::DateTime::from_timestamp_millis(event.timestamp_ms as i64))
             .map(|time| time.to_rfc3339());

@@ -1216,9 +1216,8 @@ fn pressure_evidence_lines(lines: &mut Vec<String>, blocker: &Value, details: &V
 
     let reason = details["admission_reason"]
         .as_str()
-        .or_else(|| details["pending_admission_reason"].as_str())
         .or_else(|| pressure["admission_reason"].as_str())
-        .or_else(|| details["reason"].as_str())
+        .or_else(|| homeboy::core::pending_admission::PendingAdmission::reason_of(details))
         .or_else(|| blocker["code"].as_str());
     if let (Some("pressure"), Some(readings), Some(limits)) = (reason, readings, limits) {
         let mut exceeded = Vec::new();

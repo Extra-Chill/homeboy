@@ -85,15 +85,8 @@ pub(crate) fn runner_job_wait(job: &Job, events: &[JobEvent]) -> Option<String> 
         return None;
     }
     let admission = events.iter().rev().find_map(|event| {
-        let data = event.data.as_ref()?;
-        (data.get("status").and_then(serde_json::Value::as_str)
-            == Some("pending_resource_admission"))
-        .then(|| {
-            data.get("pending_admission_reason")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("capacity")
-                .to_string()
-        })
+        let wait = homeboy_core::pending_admission::PendingAdmission::read(event.data.as_ref()?)?;
+        Some(wait.reason.unwrap_or_else(|| "capacity".to_string()))
     });
     Some(match admission {
         Some(reason) => format!("Lab admission ({reason})"),

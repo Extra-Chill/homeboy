@@ -4923,8 +4923,9 @@ fn phase(record: &AgentTaskRunRecord) -> Option<String> {
     // A queued execution step, or one parked in `pending_resource_admission`,
     // is waiting on admission, not running gates (#18638).
     if !record.state().is_terminal()
-        && record.metadata["execution_scheduling"]["admission_wait"]["status"]
-            == "pending_resource_admission"
+        && homeboy_core::pending_admission::PendingAdmission::is_pending(
+            &record.metadata["execution_scheduling"]["admission_wait"],
+        )
     {
         return Some(ADMISSION_PHASE.to_string());
     }
@@ -10940,9 +10941,9 @@ mod tests {
         let mut parked = record(AGENT_TASK_RUN);
         parked.set_state_for_test(RunExecutionState::Running);
         crate::agent_task_lifecycle::record_execution_step_fixture(&mut parked, "cook");
-        parked.metadata["execution_scheduling"]["admission_wait"] = json!({
-            "status": "pending_resource_admission", "reason": "pressure",
-        });
+        parked.metadata["execution_scheduling"]["admission_wait"] =
+            homeboy_core::pending_admission::PendingAdmission::held(Some("pressure"))
+                .record(json!({}));
         let resource = project_record(&parked, None, None).expect("project parked step");
         assert_ne!(resource.state, ControlPlaneState::Succeeded);
         assert_eq!(resource.phase.as_deref(), Some("admission"));

@@ -1293,7 +1293,7 @@ fn report_unmaterialized_cook_admission(
     }
     let mut output = serde_json::json!({
         "schema": "homeboy/unmaterialized-cook-admission-result/v1",
-        "status": "pending_resource_admission",
+        "status": homeboy::core::pending_admission::PENDING_RESOURCE_ADMISSION,
         "admission_state": record
             .unmaterialized_admission()
             .map(|admission| admission.state.as_str()),

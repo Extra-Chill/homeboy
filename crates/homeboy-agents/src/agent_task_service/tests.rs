@@ -1026,7 +1026,7 @@ fn unobserved_readiness_requeues_until_the_bound_then_fails_with_evidence() {
             "pending_resource_admission"
         );
         assert_eq!(
-            scheduling["admission_wait"]["reason"],
+            scheduling["admission_wait"]["pending_admission_reason"],
             "readiness_unobserved"
         );
         assert_eq!(scheduling["admission_wait"]["consecutive_observations"], 1);

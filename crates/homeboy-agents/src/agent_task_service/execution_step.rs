@@ -1238,12 +1238,14 @@ pub(super) fn consume_execution_terminal_in_store(
         if readiness_unobserved {
             prepared.metadata["execution_scheduling"][READINESS_UNOBSERVED_OBSERVATIONS] =
                 json!(unobserved);
-            prepared.metadata["execution_scheduling"]["admission_wait"] = json!({
-                "status": "pending_resource_admission",
-                "reason": homeboy_core::parsed_command_preflight::READINESS_UNOBSERVED,
-                "consecutive_observations": unobserved,
-                "limit": EXECUTION_RECOVERY_LIMIT,
-            });
+            prepared.metadata["execution_scheduling"]["admission_wait"] =
+                homeboy_core::pending_admission::PendingAdmission::held(Some(
+                    homeboy_core::parsed_command_preflight::READINESS_UNOBSERVED,
+                ))
+                .record(json!({
+                    "consecutive_observations": unobserved,
+                    "limit": EXECUTION_RECOVERY_LIMIT,
+                }));
         } else if let Some(scheduling) = prepared.metadata["execution_scheduling"].as_object_mut() {
             scheduling.remove("admission_wait");
             scheduling.remove(READINESS_UNOBSERVED_OBSERVATIONS);

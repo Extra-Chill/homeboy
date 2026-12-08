@@ -14,6 +14,7 @@
 //! [`AgentTaskAdvance::AdmissionWaitTakeover`]: super::AgentTaskAdvance::AdmissionWaitTakeover
 
 use chrono::{DateTime, Utc};
+use homeboy_core::pending_admission::PendingAdmission;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -26,18 +27,14 @@ pub const ADMISSION_WAITING_OWNER_SCHEMA: &str = "homeboy/agent-task-admission-w
 /// run over from it.
 pub const ADMISSION_WAIT_TAKEOVER_SECONDS: u64 = 15 * 60;
 
-/// The `lab_admission_wait.status` an owner records while it waits.
-const PENDING_ADMISSION: &str = "pending_resource_admission";
-
 /// The `lab_admission_wait` entry the current process records while it waits
 /// for admission since `started_at`, refused with `blocker`.
 pub(crate) fn pending_admission_wait(started_at: &str, blocker: &str) -> serde_json::Value {
-    json!({
-        "status": PENDING_ADMISSION,
-        "started_at": started_at,
-        "blocker": blocker,
-        "owner": ProcessOwner::current(),
-    })
+    PendingAdmission {
+        since: Some(started_at.to_string()),
+        ..PendingAdmission::held(Some(blocker))
+    }
+    .record(json!({ "owner": ProcessOwner::current() }))
 }
 
 /// A live run owner that has only been waiting for admission.
@@ -93,11 +90,9 @@ pub(crate) fn admission_waiting_owner_at(
         return None;
     }
     let wait = record.metadata.get("lab_admission_wait")?;
-    if wait["status"] != PENDING_ADMISSION {
-        return None;
-    }
-    let waiting_since = wait["started_at"].as_str()?;
-    let started = DateTime::parse_from_rfc3339(waiting_since)
+    let pending = PendingAdmission::read(wait)?;
+    let waiting_since = pending.since?;
+    let started = DateTime::parse_from_rfc3339(&waiting_since)
         .ok()?
         .with_timezone(&Utc);
     let waited_seconds = (now - started).num_seconds().max(0) as u64;
@@ -112,10 +107,10 @@ pub(crate) fn admission_waiting_owner_at(
     Some(AdmissionWaitingOwner {
         schema: ADMISSION_WAITING_OWNER_SCHEMA.to_string(),
         owner_pid,
-        waiting_since: waiting_since.to_string(),
+        waiting_since,
         waited_seconds,
         threshold_seconds: ADMISSION_WAIT_TAKEOVER_SECONDS,
-        blocker: wait["blocker"].as_str().map(str::to_string),
+        blocker: pending.reason,
     })
 }
 
@@ -167,4 +162,36 @@ pub fn take_over_admission_waiting_owner_in_store(
         },
     )?;
     Ok(Some(owner))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use homeboy_lifecycle_contract::RunExecutionState;
+
+    #[test]
+    fn waiting_owner_reads_the_written_and_the_legacy_wait_record() {
+        let started = "2026-01-01T00:00:00Z";
+        let blocker = "runner homeboy-lab cannot accept jobs (capacity_reached)";
+        let legacy = json!({
+            "status": homeboy_core::pending_admission::PENDING_RESOURCE_ADMISSION,
+            "started_at": started, "blocker": blocker, "owner": ProcessOwner::current(),
+        });
+        let now = DateTime::parse_from_rfc3339("2026-01-01T01:15:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let owners = [pending_admission_wait(started, blocker), legacy].map(|wait| {
+            let mut record: AgentTaskRunRecord = serde_json::from_value(json!({
+                "schema": "homeboy/agent-task-run/v1", "run_id": "run", "plan_id": "plan",
+                "state": RunExecutionState::Queued, "submitted_at": started,
+                "plan_path": "/plan",
+            }))
+            .expect("record");
+            record.metadata = json!({ "lab_admission_wait": wait });
+            admission_waiting_owner_at(&record, now).expect("waiting owner")
+        });
+        assert_eq!(owners[0], owners[1]);
+        assert_eq!(owners[0].blocker.as_deref(), Some(blocker));
+        assert_eq!(owners[0].waiting_since, started);
+    }
 }
