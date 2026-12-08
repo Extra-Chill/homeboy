@@ -1971,8 +1971,7 @@ fn settle_failed_dispatch(
         // (#19858): the zero-execution attempt returns to resource admission
         // without spending provider or recovery budget.
         _ if error.details.get("substrate_waited_seconds").is_some()
-            && homeboy_core::admission_verdict::AdmissionVerdict::for_refusal(&error.details)
-                .is_wait()
+            && homeboy_core::admission_verdict::AdmissionVerdict::for_error(&error).is_wait()
             && !provider_lookup_cancelled(lifecycle_store, &cook_id, &run_id)
             && agent_task_lifecycle::defer_cook_runtime_admission_in_store(
                 lifecycle_store,

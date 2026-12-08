@@ -23,6 +23,8 @@ pub const TRANSIENT_ADMISSION_REASONS: &[&str] = &[
     "daemon_unverified",
     "active_jobs_unavailable",
     "active_jobs_not_queried",
+    // A runner reservation clears on its own when it expires or is released.
+    "reservation",
 ];
 
 /// How long queued work waits through transient substrate refusals before it
@@ -152,35 +154,6 @@ pub fn claim_runner_reconnect_attempt(dir: &Path, runner: &str, now: SystemTime)
     Ok(true)
 }
 
-/// Classify a refusal by its error code and structured details.
-pub fn is_transient_refusal(code: &str, details: &serde_json::Value) -> bool {
-    // Admission already consumed its entire budget. An outer substrate wait
-    // must not silently start another promotion wait.
-    if ErrorCode::from_str(code) == Some(ErrorCode::RuntimePromotionWaitTimeout) {
-        return false;
-    }
-    let reasons_transient = |value: &serde_json::Value| {
-        value.as_array().is_some_and(|reasons| {
-            AdmissionVerdict::for_reasons(reasons.iter().filter_map(|r| r.as_str())).is_wait()
-        })
-    };
-    matches!(
-        ErrorCode::from_str(code),
-        Some(ErrorCode::RuntimePromotionContended)
-    ) || details["execution_step_disposition"] == "runner_ineligible"
-        || details["admission_wait"] == crate::parsed_command_preflight::READINESS_UNOBSERVED
-        || details["daemon_transport_error"]["kind"] == "timeout"
-        || details["substrate_wait"] == "runner_connect"
-        || details["substrate_wait"] == "runner_restarting"
-        || details["kind"] == "runner_state_lock_timeout"
-        || reasons_transient(&details["runner_availability"]["reasons"])
-        || reasons_transient(&details["readiness_reasons"])
-        // A Lab gate admission refusal states its own verdict: the
-        // submission re-check can see pressure return after the controller
-        // already waited it out (#18058).
-        || details["transient"] == true
-}
-
 /// A bounded telemetry label from a structured refusal; never use error prose.
 pub fn admission_blocking_reason(error: &Error) -> &'static str {
     let details = &error.details;
@@ -238,12 +211,8 @@ pub fn admission_wait_guard(
         .with_blocking_reason(admission_blocking_reason(error))
 }
 
-pub fn is_transient_error(error: &Error) -> bool {
-    is_transient_refusal(error.code.as_str(), &error.details)
-}
-
-/// Run `attempt` until it succeeds, fails with a refusal that is not
-/// transient, `cancelled` reports true, or `deadline` passes. Backoff starts
+/// Run `attempt` until it succeeds, fails with a refusal that
+/// [`AdmissionVerdict::for_error`] does not wait on, `cancelled` reports true, or `deadline` passes. Backoff starts
 /// at 2s and is capped at 30s; `on_wait` runs before each sleep (progress,
 /// heartbeats). The final error records how long it waited.
 ///
@@ -269,7 +238,7 @@ pub fn wait_through<T>(
             Err(error) => error,
         };
         let remaining = deadline.saturating_sub(started.elapsed());
-        if !is_transient_error(&error) || remaining.is_zero() || cancelled() {
+        if !AdmissionVerdict::for_error(&error).is_wait() || remaining.is_zero() || cancelled() {
             return Err(record_wait(error, started.elapsed()));
         }
         crate::foreground_wait::waiting(crate::foreground_wait::WaitSubject::from_refusal(

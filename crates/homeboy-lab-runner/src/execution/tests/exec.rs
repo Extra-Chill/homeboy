@@ -795,7 +795,7 @@ fn nonfresh_daemon_admission_refusal_names_its_failing_check() {
         assert_eq!(error.retryable, Some(retryable), "{check}");
         // Queued work waits through exactly the retryable refusals.
         assert_eq!(
-            homeboy_core::substrate_wait::is_transient_error(&error),
+            homeboy_core::admission_verdict::AdmissionVerdict::for_error(&error).is_wait(),
             retryable,
             "{check}"
         );

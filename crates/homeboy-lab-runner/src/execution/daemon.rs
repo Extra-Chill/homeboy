@@ -1239,7 +1239,10 @@ where
             // a replaced forward here uses the same stale URL, then overwrites
             // the wait disposition with a local recovery timeout (#18483).
             // Capacity waits likewise belong to durable scheduling.
-            Err(error) if homeboy_core::substrate_wait::is_transient_error(&error) => {
+            Err(error)
+                if homeboy_core::admission_verdict::AdmissionVerdict::for_error(&error)
+                    .is_wait() =>
+            {
                 return Err(error);
             }
             // A different admitted lease proves another daemon owns this endpoint.

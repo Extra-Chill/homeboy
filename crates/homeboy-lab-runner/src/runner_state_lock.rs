@@ -367,7 +367,10 @@ mod tests {
                     assert!(error.message.contains("phase runner_state_mutation, held "));
                     assert_eq!(error.details["kind"], "runner_state_lock_timeout");
                     assert_eq!(error.retryable, Some(true));
-                    assert!(homeboy_core::substrate_wait::is_transient_error(&error));
+                    assert!(
+                        homeboy_core::admission_verdict::AdmissionVerdict::for_error(&error)
+                            .is_wait()
+                    );
                     assert!(error.message.contains("waiting for runner-state.lock"));
                     assert_eq!(error.details["owner_pid"], std::process::id());
                     assert_eq!(error.details["phase"], "runner_state_mutation");

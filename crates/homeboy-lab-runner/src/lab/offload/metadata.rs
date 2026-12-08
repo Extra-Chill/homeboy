@@ -492,16 +492,6 @@ impl LabRunnerAdmissionRefusal {
         }
     }
 
-    /// Whether the same request can succeed once a transient observation
-    /// settles, without anyone changing the daemon.
-    pub(crate) fn retryable(&self) -> bool {
-        match self {
-            Self::StaleDaemonUnverified { .. } => true,
-            Self::LeaseNotFresh { transient, .. } => *transient,
-            Self::StaleRuntimePaths { .. } | Self::VersionDrift { .. } => false,
-        }
-    }
-
     /// The substrate readiness reason a retryable refusal clears with, so
     /// queued work waits through it instead of terminalizing (#17776).
     pub(crate) fn transient_reason(&self) -> Option<&'static str> {

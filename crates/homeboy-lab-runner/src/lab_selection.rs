@@ -1796,12 +1796,12 @@ mod daemon_repair_step_tests {
         );
         assert_eq!(capacity.code, ErrorCode::RunnerCapacityBusy);
         assert_eq!(capacity.retryable, Some(true));
-        assert!(homeboy_core::substrate_wait::is_transient_error(&capacity));
+        assert!(homeboy_core::admission_verdict::AdmissionVerdict::for_error(&capacity).is_wait());
 
         for hard in [refusal(false, false, 0), refusal(true, true, 0)] {
             assert_eq!(hard.code, ErrorCode::ValidationInvalidArgument);
             assert_ne!(hard.retryable, Some(true), "{:?}", hard.details);
-            assert!(!homeboy_core::substrate_wait::is_transient_error(&hard));
+            assert!(!homeboy_core::admission_verdict::AdmissionVerdict::for_error(&hard).is_wait());
         }
         // A hard reason alongside capacity is still a hard refusal.
         assert_ne!(refusal(false, false, 2).retryable, Some(true));
