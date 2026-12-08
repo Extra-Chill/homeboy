@@ -814,7 +814,7 @@ mod tests {
                 let owner = record.daemon_run_owner(role).expect("stored daemon owner");
                 assert_eq!(owner.job_id, id.to_string(), "{role:?}");
                 assert_eq!(
-                    owner.ledger_liveness(store.observation_db_path()),
+                    owner.ledger_liveness(store.job_ledger().as_ref()),
                     expected,
                     "{role:?}"
                 );

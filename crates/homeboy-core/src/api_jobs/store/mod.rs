@@ -90,6 +90,34 @@ pub struct JobStore {
     durable_write_failures: Arc<AtomicU64>,
 }
 
+/// One read-only connection to the durable job ledger at a path, shared by
+/// every job a caller reads in one pass. Never loads the live mirror, opens a
+/// writer, or reads events. An uninitialized ledger has no jobs.
+pub struct JobLedgerReader {
+    path: PathBuf,
+    connection: Option<rusqlite::Connection>,
+}
+
+impl JobLedgerReader {
+    pub fn open(path: &Path) -> Result<Self> {
+        Ok(Self {
+            path: path.to_path_buf(),
+            connection: sql_store::open_sql_store_readonly(path)?,
+        })
+    }
+
+    /// Read one durable job.
+    pub fn job(&self, job_id: Uuid) -> Result<Option<Job>> {
+        let Some(connection) = self.connection.as_ref() else {
+            return Ok(None);
+        };
+        Ok(
+            sql_store::read_job_readonly(connection, &self.path, job_id, false)?
+                .map(|stored| stored.job),
+        )
+    }
+}
+
 impl JobStore {
     /// Inspect one exact controller driver generation. An active match blocks
     /// pruning rather than silently excluding work that could resume later.
@@ -925,18 +953,6 @@ impl JobStore {
     /// Never creates one.
     pub fn exists_at_path(path: &Path) -> bool {
         sql_store::sql_store_initialized(path).unwrap_or(false)
-    }
-
-    /// Read one durable job without loading the live mirror, opening a writer,
-    /// or reading events. An uninitialized ledger has no jobs.
-    pub fn job_at_path(path: &Path, job_id: Uuid) -> Result<Option<Job>> {
-        let Some(connection) = sql_store::open_sql_store_readonly(path)? else {
-            return Ok(None);
-        };
-        Ok(
-            sql_store::read_job_readonly(&connection, path, job_id, false)?
-                .map(|stored| stored.job),
-        )
     }
 
     /// Exact private controller authorization, read without migration or writes.

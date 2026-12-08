@@ -5280,9 +5280,9 @@ pub(crate) fn cook_failure_context_with_probe_policy(
                         .flat_map(|outcome| &outcome.diagnostics),
                 )
             });
-    let stranded_job = record
-        .as_ref()
-        .and_then(|record| super::cook_recipe::stranded_continuation_job(lifecycle_store, record));
+    let stranded_job = record.as_ref().and_then(|record| {
+        super::cook_recipe::stranded_continuation_job(lifecycle_store.job_ledger().as_ref(), record)
+    });
     let (phase, reason_code, diagnostic) = if let Some(job_id) = stranded_job.as_ref() {
         (
             "terminal_continuation".to_string(),

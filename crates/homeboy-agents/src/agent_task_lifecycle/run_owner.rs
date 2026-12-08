@@ -228,9 +228,15 @@ impl From<homeboy_core::api_jobs::JobStatus> for OwnerLiveness {
 }
 
 impl DaemonJobOwner {
-    pub(crate) fn ledger_liveness(&self, path: std::path::PathBuf) -> OwnerLiveness {
+    /// The job's liveness in `ledger`, which a caller opens once per pass
+    /// (see [`super::AgentTaskLifecycleStore::job_ledger`]). No ledger is
+    /// unverifiable evidence.
+    pub(crate) fn ledger_liveness(
+        &self,
+        ledger: Option<&homeboy_core::api_jobs::JobLedgerReader>,
+    ) -> OwnerLiveness {
         let status = self.job_id.parse().ok().and_then(|id| {
-            let job = homeboy_core::api_jobs::JobStore::job_at_path(&path, id).ok()??;
+            let job = ledger?.job(id).ok()??;
             self.lease_id
                 .as_ref()
                 .is_none_or(|lease| job.daemon_lease_id.as_ref() == Some(lease))
