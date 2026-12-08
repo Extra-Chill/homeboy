@@ -116,6 +116,7 @@ mod reconcile;
 mod run_lookup;
 mod runner_downloads;
 pub mod runner_evidence;
+mod terminal_file_state;
 mod terminal_retention;
 
 pub use artifact_links::*;
@@ -130,6 +131,9 @@ pub use runner_evidence::{
     has_runner_evidence_provider, mirrored_runner_job_identities,
     register_runner_evidence_provider, RemoteArtifactDownloadInfo, RunnerConnectionInfo,
     RunnerEvidenceProvider, StaleRunnerJobInfo,
+};
+pub use terminal_file_state::{
+    register_cook_retention_provider, CookRetentionProvider, TerminalRunFileStateSummary,
 };
 pub use terminal_retention::*;
 

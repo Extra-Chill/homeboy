@@ -11,6 +11,9 @@ use serde_json::{json, Value};
 use super::persisted_cleanup::{
     classify_persisted_artifact, persisted_artifact_path_from_record, symlink_metadata_if_exists,
 };
+use super::terminal_file_state::{
+    FileStateCursor, FileStateSweep, TerminalRunFileStateSummary, RUN_STATE_ROOT,
+};
 use super::{remove_persisted_artifact_bytes, PersistedArtifactCleanupRow};
 use crate::cleanup::path_usage::{measure_path, PathUsageOptions};
 use crate::error::posix_quote_arg;
@@ -37,6 +40,10 @@ struct RetentionCursor {
     age_policy: TerminalRunAgePolicy,
     limit: i64,
     after: Option<TerminalRunPosition>,
+    /// Set once the row walk finished and the pass moved on to the
+    /// file-backed state of released runs and Cooks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    file_state: Option<FileStateCursor>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -60,6 +67,8 @@ pub struct TerminalRunRetentionOutcome {
     pub candidate_run_ids: Vec<String>,
     pub artifact_cleanup: TerminalRunArtifactSummary,
     pub lifecycle_directories: Vec<TerminalRunLifecycleDirectory>,
+    /// Run and Cook directories whose owners retention already released.
+    pub file_state: TerminalRunFileStateSummary,
     pub skipped_run_ids: Vec<String>,
     pub removed_run_count: usize,
     pub estimated_bytes: u64,
@@ -110,6 +119,7 @@ fn load_cursor(options: &TerminalRunRetentionOptions, path: &Path) -> Result<Ret
             age_policy: options.age_policy,
             limit: options.limit.clamp(1, 1000),
             after: None,
+            file_state: None,
         },
         Some(RESUME_CURSOR) => {
             let raw = fs::read(path).map_err(|error| {
@@ -195,7 +205,12 @@ pub fn retain_terminal_runs(
     };
     let mut cursor = load_cursor(&options, &checkpoint_path)?;
     let cutoffs = cursor.age_policy.cutoffs(cursor_time(&cursor)?);
-    let mut page = store.terminal_run_page(&cutoffs, cursor.after.as_ref(), cursor.limit)?;
+    // A walk already past its rows resumes in the file-backed state.
+    let mut page = if cursor.file_state.is_some() {
+        Vec::new()
+    } else {
+        store.terminal_run_page(&cutoffs, cursor.after.as_ref(), cursor.limit)?
+    };
     let more = page.len() > cursor.limit as usize;
     page.truncate(cursor.limit as usize);
     let candidate_run_ids: Vec<_> = page.iter().map(|(key, _)| key.id.clone()).collect();
@@ -206,6 +221,7 @@ pub fn retain_terminal_runs(
         candidate_run_ids,
         artifact_cleanup: TerminalRunArtifactSummary::default(),
         lifecycle_directories: Vec::new(),
+        file_state: TerminalRunFileStateSummary::default(),
         skipped_run_ids: Vec::new(),
         removed_run_count: 0,
         estimated_bytes: 0,
@@ -242,13 +258,16 @@ pub fn retain_terminal_runs(
             .or_default()
             .push(artifact);
     }
-    let lifecycle_root = data_root.join("agent-task-runs");
+    let lifecycle_root = data_root.join(RUN_STATE_ROOT);
     let mut deleted = Vec::new();
     let mut processed = 0;
     for (index, (key, kind)) in page.iter().enumerate() {
-        if options
-            .deadline
-            .is_some_and(|deadline| SystemTime::now() >= deadline)
+        // The first run of a pass always proceeds, so a pass whose budget
+        // is already spent still makes progress.
+        if index > 0
+            && options
+                .deadline
+                .is_some_and(|deadline| SystemTime::now() >= deadline)
         {
             break;
         }
@@ -295,7 +314,33 @@ pub fn retain_terminal_runs(
             output.removed_run_count = store.delete_terminal_runs(&deleted)?;
         }
     }
-    if more || processed < page.len() {
+    let rows_pending = more || processed < page.len();
+    if !rows_pending {
+        progress(json!({"phase": "terminal_file_state"}));
+        let stale_before = cursor_time(&cursor)?
+            .checked_sub_signed(Duration::days(
+                cursor.age_policy.days_for_kind("agent-task"),
+            ))
+            .map(SystemTime::from)
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        let position = cursor
+            .file_state
+            .take()
+            .unwrap_or_else(FileStateCursor::start);
+        cursor.file_state = FileStateSweep {
+            store: &store,
+            data_root: &data_root,
+            worktree_owners: &worktree_owners,
+            stale_before,
+            apply: options.apply,
+            limit: cursor.limit as usize,
+            deadline: options.deadline,
+        }
+        .run(position, processed > 0, &mut output.file_state)?;
+        output.estimated_bytes += output.file_state.planned_size_bytes;
+        output.reclaimed_bytes += output.file_state.removed_size_bytes;
+    }
+    if rows_pending || cursor.file_state.is_some() {
         let next = encode_cursor(&cursor)?;
         output.continuation_command = Some(command(&next, options.apply));
         output.next_cursor = Some(next);

@@ -2670,9 +2670,12 @@ fn run_cleanup_category(
                         TERMINAL_RUNS_METADATA,
                         apply,
                         CleanupCategoryMetrics {
-                            candidate_count: output.candidate_run_ids.len(),
-                            applied_count: output.removed_run_count,
-                            skipped_count: output.skipped_run_ids.len(),
+                            candidate_count: output.candidate_run_ids.len()
+                                + output.file_state.planned_directory_count(),
+                            applied_count: output.removed_run_count
+                                + output.file_state.removed_directory_count,
+                            skipped_count: output.skipped_run_ids.len()
+                                + output.file_state.skipped_directory_count,
                             estimated_bytes: output.estimated_bytes,
                             reclaimed_bytes: output.reclaimed_bytes,
                         },

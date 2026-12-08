@@ -84,6 +84,8 @@ pub(crate) mod cook_pre_execution;
 mod cook_prior_candidate;
 mod cook_promotion;
 mod cook_recipe;
+mod cook_retention;
+pub use cook_retention::register_cook_retention;
 /// Repro gates that must fail on the Cook base and pass on the candidate.
 mod cook_repro;
 mod cook_self_review;
