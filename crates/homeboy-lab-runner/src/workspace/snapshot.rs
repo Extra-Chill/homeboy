@@ -1955,9 +1955,15 @@ pub(super) fn stream_snapshot_controlled(
                     continue;
                 }
                 let path = local_path.join(relative);
-                if entry.symlink_target.is_some() {
+                if let Some(target) = &entry.symlink_target {
+                    // Archive the link itself: a dereferenced copy breaks
+                    // relative shims such as `node_modules/.bin/*`.
+                    let mut header = tar::Header::new_gnu();
+                    header.set_entry_type(tar::EntryType::Symlink);
+                    header.set_mode(0o777);
+                    header.set_size(0);
                     archive
-                        .append_path_with_name(&path, relative)
+                        .append_link(&mut header, relative, target)
                         .map_err(|e| Error::internal_io(e.to_string(), None))?;
                     links.push(relative.to_path_buf());
                 } else if entry.kind == "file" {
