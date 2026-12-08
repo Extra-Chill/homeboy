@@ -4,6 +4,14 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.536.8] - 2026-12-08
+
+### Changed
+- select orchestration sweep candidates without decoding lifecycle history
+
+### Fixed
+- keep the daemon storage pass within its maintenance budget
+
 ## [0.536.7] - 2026-12-08
 
 ### Changed
