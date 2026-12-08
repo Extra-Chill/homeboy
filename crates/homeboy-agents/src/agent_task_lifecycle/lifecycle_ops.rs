@@ -7696,7 +7696,8 @@ pub(crate) fn record_cook_delivery_blocker_in_store(
         let mut delivery = crate::agent_task_service::CookDelivery::project(
             &draft.artifacts,
             draft.recorded.as_ref(),
-        )?;
+        )
+        .or_else(|| crate::agent_task_service::CookDelivery::before_promotion(&blocker))?;
         delivery.state = crate::agent_task_service::CookDeliveryState::Blocked;
         delivery.blocker = Some(blocker.clone());
         draft.recorded = Some(delivery);
