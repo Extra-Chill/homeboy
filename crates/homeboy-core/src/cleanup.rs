@@ -68,6 +68,7 @@ pub use release_artifacts::{
     ReleaseArtifactCleanupOutput, ReleaseArtifactRepo, ReleaseArtifactVersion, ReleaseVersionUsage,
     RELEASE_ARTIFACT_MIN_AGE_HOURS, RELEASE_ARTIFACT_STORE,
 };
+mod data_root_reclaim;
 mod self_artifacts;
 
 use extension_declarations::extension_artifact_declarations;
@@ -229,16 +230,21 @@ pub fn parse_artifact_cleanup_cursor(value: &str) -> Result<ArtifactCleanupCurso
     })
 }
 
-/// Reclaim idle, reconstructable worktree artifacts before managed work writes
-/// into `roots`, then require the configured free-space reserve to be present.
+/// Reclaim idle, reconstructable worktree artifacts and Homeboy's own
+/// data-root bytes before managed work writes into `roots`, then require the
+/// configured `retention.reconstructable_artifact_reserve_bytes` to remain
+/// free after the operation's `estimated_allocation_bytes`, when known.
 ///
-/// This deliberately delegates removal to the existing automatic owner: its
+/// This deliberately delegates removal to the existing automatic owners: their
 /// registry and process liveness checks remain the only authority for deciding
-/// whether an artifact is safe to remove. An unmeasurable filesystem is not
+/// whether bytes are safe to remove. An unmeasurable filesystem is not
 /// rejected; that is distinct from a measured reserve breach.
-pub fn admit_reconstructable_artifact_work(roots: Vec<PathBuf>) -> Result<()> {
+pub fn admit_reconstructable_artifact_work(
+    roots: Vec<PathBuf>,
+    estimated_allocation_bytes: Option<u64>,
+) -> Result<()> {
     let data_root = homeboy_paths::homeboy_data()?;
-    admit_reconstructable_artifact_work_in_root(&data_root, roots)
+    admit_reconstructable_artifact_work_in_root(&data_root, roots, estimated_allocation_bytes)
 }
 
 /// Read-only counterpart to worktree capacity admission, using the same probe
@@ -251,10 +257,7 @@ pub fn reconstructable_artifact_capacity_preview(root: &Path) -> serde_json::Val
         "managed worktree",
         "worktree capacity is not measurable on this platform",
     );
-    let reserve_bytes = crate::capacity::filesystem_relative_reserve_bytes(
-        retention.reconstructable_artifact_reserve_bytes,
-        budget.total_bytes,
-    );
+    let reserve_bytes = retention.reconstructable_artifact_reserve_bytes;
     let available_bytes = budget.available_bytes;
     let shortfall_bytes = available_bytes.map(|available| reserve_bytes.saturating_sub(available));
     let state = match (available_bytes, shortfall_bytes) {
@@ -331,31 +334,26 @@ fn capacity_probe_root(path: &Path) -> PathBuf {
 }
 
 /// [`admit_reconstructable_artifact_work`] against an explicitly injected data
-/// root, which is where the cross-process retention lock lives.
+/// root, which is where the cross-process retention lock lives and whose
+/// holdings a refusal reports.
 pub fn admit_reconstructable_artifact_work_in_root(
     data_root: &Path,
     roots: Vec<PathBuf>,
+    estimated_allocation_bytes: Option<u64>,
 ) -> Result<()> {
     let retention = crate::defaults::load_config().retention;
     let roots = existing_unique_roots(roots);
-    if roots.is_empty() || retention.reconstructable_artifact_reserve_bytes == 0 {
+    let reserve_bytes = retention.reconstructable_artifact_reserve_bytes;
+    if roots.is_empty() || reserve_bytes == 0 {
         return Ok(());
     }
+    // Free space after the operation must stay at or above the configured
+    // reserve: `available - estimate >= reserve`.
+    let required_bytes = reserve_bytes.saturating_add(estimated_allocation_bytes.unwrap_or(0));
 
     let pressured: Vec<_> = roots
         .iter()
-        .filter_map(|root| {
-            let reserve = crate::capacity::filesystem_relative_reserve_bytes(
-                retention.reconstructable_artifact_reserve_bytes,
-                disk_budget(
-                    &capacity_probe_root(root),
-                    "managed worktree",
-                    "worktree capacity is not measurable on this platform",
-                )
-                .total_bytes,
-            );
-            below_reconstructable_reserve(root, reserve).then_some((root, reserve))
-        })
+        .filter(|root| below_reconstructable_reserve(root, required_bytes))
         .collect();
     if pressured.is_empty() {
         return Ok(());
@@ -363,6 +361,8 @@ pub fn admit_reconstructable_artifact_work_in_root(
 
     // A busy owner is not treated as success: every caller still measures below
     // and deterministically admits or refuses from the current filesystem facts.
+    // Both passes share one automatic-retention budget.
+    let deadline = automatic_retention_deadline(&retention);
     let repository_roots = existing_unique_roots(
         roots
             .iter()
@@ -374,29 +374,44 @@ pub fn admit_reconstructable_artifact_work_in_root(
             data_root,
             &repository_roots,
             &retention,
-            automatic_retention_deadline(&retention),
+            deadline,
             None,
         )?;
     }
+    // Homeboy's own reconstructable data is reclaimable whether or not the
+    // work root is inside a Git repository (#20404).
+    data_root_reclaim::reclaim_data_root(&retention, deadline);
 
-    for (root, reserve_bytes) in pressured {
+    for root in pressured {
         let budget = disk_budget(
             &capacity_probe_root(root),
             "managed worktree",
             "worktree capacity is not measurable on this platform",
         );
-        if budget
+        if let Some(available_bytes) = budget
             .available_bytes
-            .is_some_and(|available| available < reserve_bytes)
+            .filter(|available| *available < required_bytes)
         {
             return Err(reconstructable_admission_error(
                 root,
-                budget.available_bytes,
-                reserve_bytes,
+                ReserveShortfall {
+                    available_bytes,
+                    reserve_bytes,
+                    estimated_allocation_bytes,
+                },
+                data_root,
             ));
         }
     }
     Ok(())
+}
+
+/// The measured facts behind one reconstructable-artifact refusal.
+struct ReserveShortfall {
+    available_bytes: u64,
+    /// The configured reserve this gate enforces, unscaled.
+    reserve_bytes: u64,
+    estimated_allocation_bytes: Option<u64>,
 }
 
 /// Deadline for one standalone automatic pass that is not a phase of a larger
@@ -485,10 +500,16 @@ fn below_reconstructable_reserve(root: &Path, reserve_bytes: u64) -> bool {
 
 fn reconstructable_admission_error(
     root: &Path,
-    available_bytes: Option<u64>,
-    reserve_bytes: u64,
+    shortfall: ReserveShortfall,
+    data_root: &Path,
 ) -> Error {
-    let available_bytes = available_bytes.expect("measured reserve breach has available bytes");
+    let ReserveShortfall {
+        available_bytes,
+        reserve_bytes,
+        estimated_allocation_bytes,
+    } = shortfall;
+    let required_bytes = reserve_bytes.saturating_add(estimated_allocation_bytes.unwrap_or(0));
+    let holdings = data_root_reclaim::DataRootHoldings::measure(data_root);
     let path = root.display().to_string();
     let repository_root = git_root(root)
         .ok()
@@ -554,7 +575,7 @@ fn reconstructable_admission_error(
         filesystem: path.clone(),
         available_bytes,
         reserve_bytes,
-        shortfall_bytes: reserve_bytes.saturating_sub(available_bytes),
+        shortfall_bytes: required_bytes.saturating_sub(available_bytes),
     })
     .with_action(inspect_action)
     .with_action(
@@ -572,7 +593,10 @@ fn reconstructable_admission_error(
     ))
     .with_hint("Inspect scoped rebuildable artifacts, then explicitly approve their removal if appropriate.")
     .with_hint(format!(
-        "The {reserve_bytes}-byte reserve comes from `retention.reconstructable_artifact_reserve_bytes`; inspect it with `homeboy config show retention` and change it with `homeboy config set /retention/reconstructable_artifact_reserve_bytes <bytes>`."
+        "The enforced {reserve_bytes}-byte reserve is `retention.reconstructable_artifact_reserve_bytes` from {} (20 GiB when unset); inspect it with `homeboy config show retention` and change it with `homeboy config set /retention/reconstructable_artifact_reserve_bytes <bytes>`.",
+        homeboy_paths::homeboy_json()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|_| "Homeboy config".to_string()),
     ))
     .with_hint("Shared Cargo targets are not worktree artifacts; inspect them with `homeboy cleanup --include shared-cargo-targets`.");
     // Linked worktrees with no task-worktree record hold whole checkouts that
@@ -588,11 +612,39 @@ fn reconstructable_admission_error(
         )),
         None => error,
     };
-    let error = if let Some(repository_root) = git_root(root).ok() {
+    let mut error = if let Ok(repository_root) = git_root(root) {
         orphan_inventory_hints(error, &repository_root)
     } else {
         error
     };
+    if let Some(estimate) = estimated_allocation_bytes {
+        error = error.with_hint(format!(
+            "This operation is estimated to allocate {estimate} bytes; admission requires available bytes minus that estimate to stay at or above the reserve."
+        ));
+    }
+    error.details["estimated_allocation_bytes"] = json!(estimated_allocation_bytes);
+    error.details["homeboy_data_root"] = json!(holdings);
+    // Homeboy's own data root is often the largest reclaimable holder on the
+    // volume; name it and the command that prunes it (#20404).
+    let error = error
+        .with_action(ExecutableAction::new(
+            "capacity.reserve.inspect_homeboy_retained_storage",
+            "explain storage Homeboy retains under its data root",
+            "homeboy",
+            ["cleanup", "retained-storage"],
+            ActionSafety::ReadOnly,
+        ))
+        .with_action(
+            ExecutableAction::new(
+                "capacity.reserve.prune_homeboy_data_root",
+                "remove Homeboy runtime temp, terminal runs and run artifacts past retention",
+                "homeboy",
+                data_root_reclaim::data_root_prune_args(),
+                ActionSafety::Mutating,
+            )
+            .requiring_confirmation("approve Homeboy data-root retention"),
+        )
+        .with_hint(holdings.hint());
     error.with_hint(UNRECORDED_WORKTREE_RECLAIM_HINT)
 }
 
@@ -1532,19 +1584,14 @@ fn collect_worktree_candidates_bounded(
 
         let pressure_eligible = automatic_policy.is_some_and(|policy| {
             let accounting_path = artifact_path.parent().unwrap_or(&worktree.path);
-            let budget = disk_budget(
-                accounting_path,
-                "reconstructable artifact",
-                "artifact capacity is not measurable on this platform",
-            );
-            let reserve = crate::capacity::filesystem_relative_reserve_bytes(
-                policy.reserve_bytes,
-                budget.total_bytes,
-            );
             policy.reserve_bytes > 0
-                && budget
-                    .available_bytes
-                    .is_some_and(|available| available < reserve)
+                && disk_budget(
+                    accounting_path,
+                    "reconstructable artifact",
+                    "artifact capacity is not measurable on this platform",
+                )
+                .available_bytes
+                .is_some_and(|available| available < policy.reserve_bytes)
         });
 
         // Under measured disk pressure, exact size and age are reporting details,
@@ -4322,7 +4369,15 @@ mod tests {
             )
             .unwrap();
             write_file(&worktree.join("target/debug/app"), "rebuildable output");
-            let error = reconstructable_admission_error(repo.path(), Some(1), 100);
+            let error = reconstructable_admission_error(
+                repo.path(),
+                ReserveShortfall {
+                    available_bytes: 1,
+                    reserve_bytes: 100,
+                    estimated_allocation_bytes: None,
+                },
+                &homeboy_paths::homeboy_data().expect("data root"),
+            );
             assert!(error
                 .hints
                 .iter()
@@ -4357,7 +4412,7 @@ mod tests {
             })
             .expect("save retention");
 
-            let error = admit_reconstructable_artifact_work(vec![repo.path().to_path_buf()])
+            let error = admit_reconstructable_artifact_work(vec![repo.path().to_path_buf()], None)
                 .expect_err("a measured reserve breach must refuse new managed work");
 
             assert_eq!(error.code.as_str(), "resource.capacity_reserve");
@@ -4410,32 +4465,58 @@ mod tests {
         });
     }
 
+    /// #20404: the configured reserve is the reserve (no hidden 10% floor),
+    /// the check is sized to the operation, and a true shortfall first prunes
+    /// Homeboy's own data root, even outside Git, then names what it holds.
     #[test]
-    fn pressure_admission_remeasures_non_repository_paths_without_worktree_retention() {
+    fn reconstructable_admission_enforces_configured_reserve_and_reports_homeboy_holdings() {
         crate::test_support::with_isolated_home(|_| {
             let build_root = tempfile::tempdir().expect("non-repository build root");
-            crate::defaults::save_config(&crate::defaults::HomeboyConfig {
-                retention: crate::defaults::RetentionConfig {
-                    reconstructable_artifact_reserve_bytes: u64::MAX,
+            let data_root = homeboy_paths::homeboy_data().expect("data root");
+            write_file(&data_root.join("artifacts/held.bin"), &"x".repeat(1 << 20));
+            let budget = disk_budget(build_root.path(), "test", "unmeasurable");
+            let (available, total) = (budget.available_bytes.unwrap(), budget.total_bytes.unwrap());
+            // Below free space and below 10% of the filesystem (and its cap).
+            let small_reserve = (available.min(total / 10).min(1 << 30) / 2).max(1);
+            for (reserve, estimate, admits) in [
+                (small_reserve, Some(4096), true),
+                (small_reserve, Some(u64::MAX), false),
+            ] {
+                crate::defaults::save_config(&crate::defaults::HomeboyConfig {
+                    retention: crate::defaults::RetentionConfig {
+                        reconstructable_artifact_reserve_bytes: reserve,
+                        ..Default::default()
+                    },
                     ..Default::default()
-                },
-                ..Default::default()
-            })
-            .expect("save retention");
+                })
+                .expect("save retention");
+                let preview = reconstructable_artifact_capacity_preview(build_root.path());
+                assert_eq!(preview["reserved_bytes"], reserve);
+                let expired = crate::engine::temp::allocate_scratch("t", "t", Duration::ZERO)
+                    .expect("expired scratch");
 
-            let error = admit_reconstructable_artifact_work(vec![build_root.path().to_path_buf()])
-                .expect_err("a measured reserve breach must still refuse non-repository work");
+                let result = admit_reconstructable_artifact_work_in_root(
+                    &data_root,
+                    vec![build_root.path().to_path_buf()],
+                    estimate,
+                );
 
-            assert_eq!(error.code.as_str(), "resource.capacity_reserve");
-            assert_eq!(error.details["reserve_bytes"], u64::MAX);
-            assert_eq!(
-                error.details["_homeboy_actions"][0]["args"],
-                json!(["cleanup", "--include", "repo-artifacts"])
-            );
-            assert_eq!(
-                error.details["_homeboy_actions"][2]["args"],
-                json!(["cleanup", "--include", "shared-cargo-targets"])
-            );
+                assert_eq!(result.is_ok(), admits, "{result:?}");
+                let Err(error) = result else { continue };
+                assert_eq!(error.code.as_str(), "resource.capacity_reserve");
+                assert_eq!(error.details["reserve_bytes"], reserve);
+                assert!(!Path::new(&expired.path).exists(), "data root pruned first");
+                let held = &error.details["homeboy_data_root"]["categories"];
+                assert!(held
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|row| row["name"] == "artifacts"
+                        && row["bytes"].as_u64().unwrap() >= 1 << 20));
+                assert!(error.hints.iter().any(|hint| hint.message.contains(
+                    "`homeboy --placement local cleanup --include runtime-tmp,terminal-runs,persisted-run-artifacts,orphaned-artifact-bytes --apply`"
+                )));
+            }
         });
     }
 
