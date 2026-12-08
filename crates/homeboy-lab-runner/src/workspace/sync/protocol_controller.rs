@@ -571,6 +571,7 @@ pub(super) fn invoke(
     let response = super::blobs::pipe(
         |writer| {
             let mut archive = tar::Builder::new(writer);
+            archive.follow_symlinks(false);
             if let Some((sources, missing)) = blobs {
                 let total: u64 = missing
                     .iter()
