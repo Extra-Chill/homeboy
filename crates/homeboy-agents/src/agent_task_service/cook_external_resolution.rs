@@ -70,8 +70,8 @@ pub(super) fn external_resolution(
     candidate_on_base(promotion?, base)
 }
 
-/// The candidate's changes are contained in the live tip of `base`: a merge
-/// of the candidate into that tip writes the tip's own tree.
+/// The candidate's changes are contained in the live tip of `base`: a
+/// replay of the candidate onto that tip writes the tip's own tree.
 fn candidate_on_base(
     promotion: &AgentTaskPromotionReport,
     base: &str,
@@ -107,24 +107,16 @@ fn candidate_on_base(
     let base_sha = crate::agent_task_promotion::capture_declared_base(path, Some(base))
         .ok()??
         .sha;
-    let base_tree = run_git_trimmed(path, &["rev-parse", &format!("{base_sha}^{{tree}}")]).ok()?;
-    let merged = run_git_trimmed(
-        path,
-        &[
-            "merge-tree",
-            "--write-tree",
-            &base_sha,
-            &candidate.candidate_sha,
-        ],
-    )
-    .ok()?;
-    (merged.lines().next() == Some(base_tree.as_str())).then(|| {
-        ExternalResolution::CandidateOnBase {
+    let replay =
+        homeboy_core::git::replay_onto(path, None, &base_sha, &candidate.candidate_sha).ok()?;
+    replay
+        .is_contained_in(path, &base_sha)
+        .ok()?
+        .then(|| ExternalResolution::CandidateOnBase {
             base: base.to_string(),
             base_sha,
             candidate_sha: candidate.candidate_sha.clone(),
-        }
-    })
+        })
 }
 
 /// The resolution a finalization error carries when re-verification found the

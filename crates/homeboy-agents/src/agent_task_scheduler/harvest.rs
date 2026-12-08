@@ -125,21 +125,27 @@ fn harvest_candidate_commit_with_bundle(
         .map(|attempt| attempt.base_ref.as_str())
         .filter(|start| !start.trim().is_empty());
     let mut harvested_from_source = false;
+    let mut replay_conflict = None;
     let root = if git_is_repository(attempt_root)? {
-        outcome.candidate = candidate_from_workspace_with_parent(
-            attempt_root,
-            base,
-            start,
-            run_id,
-            feedback.as_ref().map(|_| base),
-            commit,
+        outcome.candidate = keep_replay_conflict(
+            candidate_from_workspace_with_parent(
+                attempt_root,
+                base,
+                start,
+                run_id,
+                feedback.as_ref().map(|_| base),
+                commit,
+            ),
+            &mut replay_conflict,
         )?;
         attempt_root
     } else if let Some(source_root) = reaped_attempt_source_root(running, attempt_root)? {
         // The attempt checkout was reaped (#15980). Its committed change set
         // survives in the durable source workspace, so harvest it from there.
-        outcome.candidate =
-            candidate_from_committed_head(source_root, base, start, run_id, commit)?;
+        outcome.candidate = keep_replay_conflict(
+            candidate_from_committed_head(source_root, base, start, run_id, commit),
+            &mut replay_conflict,
+        )?;
         harvested_from_source = outcome.candidate.is_some();
         source_root
     } else {
@@ -158,12 +164,19 @@ fn harvest_candidate_commit_with_bundle(
         metadata.remove(crate::agent_task::HOMEBOY_EMPTY_ATTEMPT_VERIFIED_KEY);
     }
     let candidate_sha = candidate.candidate_sha.clone();
+    let candidate_base = candidate.base_sha.clone();
     // The commit is promotion authority, but callers still need durable,
     // inspectable patch evidence after the attempt checkout has been reaped.
     // Derive it from the immutable candidate, never a later worktree diff.
     let patch = homeboy_core::git::run_git_bytes_with_env(
         root,
-        &["diff", "--binary", "--full-index", base, &candidate_sha],
+        &[
+            "diff",
+            "--binary",
+            "--full-index",
+            &candidate_base,
+            &candidate_sha,
+        ],
         "read candidate patch",
         &[],
     )?;
@@ -184,25 +197,31 @@ fn harvest_candidate_commit_with_bundle(
         path: Some(patch_path.display().to_string()),
         size_bytes: Some(patch.len() as u64),
         sha256: Some(patch_sha256(&patch)),
-        metadata: serde_json::json!({ "candidate_sha": candidate_sha, "base_ref": base }),
+        metadata: serde_json::json!({ "candidate_sha": candidate_sha, "base_ref": candidate_base }),
         ..AgentTaskArtifact::default()
     });
     if !outcome.metadata.is_object() {
         outcome.metadata = serde_json::json!({});
     }
-    let HarvestHead { head, shape } = harvest_head(root, base, start)?;
-    match shape {
-        HeadShape::Rebased => {
-            outcome.metadata["candidate_harvest_shape"] = serde_json::json!("rebased_head_merged");
-            outcome.metadata["candidate_rebased_head_sha"] = serde_json::json!(head);
+    if replay_conflict.is_some() {
+        outcome.metadata["candidate_harvest_shape"] = serde_json::json!("upstream_replay_conflict");
+    } else {
+        let HarvestHead { head, shape } = harvest_head(root, base, start)?;
+        match shape {
+            HeadShape::Rebased => {
+                outcome.metadata["candidate_harvest_shape"] =
+                    serde_json::json!("rebased_head_merged");
+                outcome.metadata["candidate_rebased_head_sha"] = serde_json::json!(head);
+            }
+            // The run metadata key set only shrinks (#19285): the shape and the
+            // provider HEAD record the re-anchor without a new top-level key.
+            HeadShape::UpstreamAdvanced { .. } => {
+                outcome.metadata["candidate_harvest_shape"] =
+                    serde_json::json!("upstream_reanchored");
+                outcome.metadata["candidate_rebased_head_sha"] = serde_json::json!(head);
+            }
+            HeadShape::Descendant => {}
         }
-        // The run metadata key set only shrinks (#19285): the shape and the
-        // provider HEAD record the re-anchor without a new top-level key.
-        HeadShape::UpstreamAdvanced { .. } => {
-            outcome.metadata["candidate_harvest_shape"] = serde_json::json!("upstream_reanchored");
-            outcome.metadata["candidate_rebased_head_sha"] = serde_json::json!(head);
-        }
-        HeadShape::Descendant => {}
     }
     outcome.metadata["source_provenance"] = serde_json::json!(running.source_provenance);
     if let Some(feedback) = feedback {
@@ -259,7 +278,25 @@ fn harvest_candidate_commit_with_bundle(
             ..AgentTaskArtifact::default()
         });
     }
-    Ok(())
+    // The candidate and its evidence are kept; the conflict decides the outcome.
+    match replay_conflict {
+        Some(conflict) => Err(conflict),
+        None => Ok(()),
+    }
+}
+
+/// A replay conflict still harvests the agent's pinned commit as the
+/// candidate; the conflict is held back until its evidence is written.
+fn keep_replay_conflict(
+    harvested: Result<Option<crate::agent_task::AgentTaskCandidate>, HarvestError>,
+    conflict: &mut Option<HarvestError>,
+) -> Result<Option<crate::agent_task::AgentTaskCandidate>, HarvestError> {
+    if let Err(HarvestError::CandidateReplayConflict { candidate, .. }) = &harvested {
+        let kept = (**candidate).clone();
+        *conflict = harvested.err();
+        return Ok(Some(kept));
+    }
+    harvested
 }
 
 /// The durable source workspace that stands in for a reaped attempt
@@ -385,46 +422,41 @@ pub(crate) fn upstream_advance(
 }
 
 /// The tree of `onto` plus only the change `advance.tip..change` (#19697).
-/// A delta that does not apply cleanly is refused, never approximated.
+/// A delta that does not apply cleanly is refused, never approximated: the
+/// refusal carries the agent's own commit on its real starting commit
+/// `advance.tip`, so the work survives as a recoverable candidate (#20203).
 pub(crate) fn replay_agent_delta(
     root: &Path,
     advance: &UpstreamAdvance,
     onto: &str,
     change: &str,
 ) -> Result<String, HarvestError> {
-    let merge_base = format!("--merge-base={}", advance.tip);
-    let args = [
-        "merge-tree",
-        "--write-tree",
-        "--no-messages",
-        merge_base.as_str(),
-        onto,
-        change,
-    ];
-    let output = homeboy_core::git::run_git_output(root, &args, "inspect harvest workspace")
-        .map_err(|error| HarvestError::Git {
-            command: format!("git {}", args.join(" ")),
-            cwd: root.to_path_buf(),
-            message: error.to_string(),
-        })?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    match output.status.code() {
-        Some(0) => Ok(stdout.lines().next().unwrap_or_default().trim().to_string()),
-        Some(1) => Err(HarvestError::CandidateBaseAdvanced {
-            base: onto.to_string(),
-            head: change.to_string(),
-            upstream_commits: advance.commits.clone(),
-            reason: format!(
-                "the agent's change {}..{change} does not apply cleanly onto {onto}",
-                advance.tip
-            ),
+    let paths = match homeboy_core::git::replay_onto(root, Some(&advance.tip), onto, change)? {
+        homeboy_core::git::Replay::Clean { tree } => return Ok(tree),
+        homeboy_core::git::Replay::Conflict { paths } => paths,
+    };
+    let tree_sha = run_git_trimmed(root, &["rev-parse", &format!("{change}^{{tree}}")])?;
+    Err(HarvestError::CandidateReplayConflict {
+        onto: onto.to_string(),
+        upstream_commits: advance.commits.clone(),
+        paths,
+        candidate: Box::new(crate::agent_task::AgentTaskCandidate {
+            base_sha: advance.tip.clone(),
+            candidate_sha: change.to_string(),
+            tree_sha,
         }),
-        _ => Err(HarvestError::Git {
-            command: format!("git {}", args.join(" ")),
-            cwd: root.to_path_buf(),
-            message: String::from_utf8_lossy(&output.stderr).trim().to_string(),
-        }),
+    })
+}
+
+/// Pin the agent's own commit a replay conflict carries, so the refused
+/// candidate stays immutable and recoverable (#20203).
+fn pin_conflicted_candidate(root: &Path, run_id: &str, error: HarvestError) -> HarvestError {
+    if let HarvestError::CandidateReplayConflict { candidate, .. } = &error {
+        if let Err(pin) = pin_candidate_ref(root, run_id, &candidate.candidate_sha) {
+            return pin;
+        }
     }
+    error
 }
 
 /// Accept rewritten history only when it still shares history with the base.
@@ -502,7 +534,8 @@ fn candidate_from_committed_head(
     let HarvestHead { head, shape } = harvest_head(root, base, start)?;
     let tree = match &shape {
         HeadShape::UpstreamAdvanced { start, advance } => {
-            replay_agent_delta(root, advance, start, &head)?
+            replay_agent_delta(root, advance, start, &head)
+                .map_err(|error| pin_conflicted_candidate(root, run_id, error))?
         }
         _ => run_git_trimmed(root, &["rev-parse", &format!("{head}^{{tree}}")])?,
     };
@@ -632,7 +665,8 @@ fn candidate_from_workspace_with_parent(
                 &head,
                 None,
             )?;
-            replay_agent_delta(root, advance, start, &worktree)?
+            replay_agent_delta(root, advance, start, &worktree)
+                .map_err(|error| pin_conflicted_candidate(root, run_id, error))?
         }
         _ => worktree_tree,
     };
@@ -828,12 +862,21 @@ pub(crate) enum HarvestError {
         head: String,
     },
     /// HEAD carries upstream commits whose surrounding agent delta could not
-    /// be isolated or replayed onto the pinned base (#19697).
+    /// be isolated from them (#19697).
     CandidateBaseAdvanced {
         base: String,
         head: String,
         upstream_commits: Vec<String>,
         reason: String,
+    },
+    /// The agent's own delta conflicts with the pinned base `onto` at `paths`.
+    /// `candidate` is the agent's commit on its real starting commit, the
+    /// immutable candidate a rework starts from (#20203).
+    CandidateReplayConflict {
+        onto: String,
+        upstream_commits: Vec<String>,
+        paths: Vec<String>,
+        candidate: Box<crate::agent_task::AgentTaskCandidate>,
     },
     Git {
         command: String,
@@ -909,6 +952,15 @@ pub(super) fn committed_harvest_failure(
         });
         return outcome;
     }
+    if let HarvestError::CandidateReplayConflict {
+        onto,
+        upstream_commits,
+        paths,
+        candidate,
+    } = error
+    {
+        return replay_conflict_outcome(outcome, onto, upstream_commits, paths, *candidate);
+    }
     // Harvest is secondary evidence collection. If execution already failed and
     // there is no candidate to harvest, a Git/provenance inspection failure
     // must not replace the provider's actionable failure reason. Workspace
@@ -972,7 +1024,8 @@ pub(super) fn committed_harvest_failure(
             format!("refusing gate-feedback retry candidate baseline: {message}"),
             serde_json::json!({ "error": message }),
         ),
-        HarvestError::CandidateBaselineUnavailable { .. } => unreachable!("handled above"),
+        HarvestError::CandidateBaselineUnavailable { .. }
+        | HarvestError::CandidateReplayConflict { .. } => unreachable!("handled above"),
         HarvestError::WorkspaceBaseUnavailable { base, cwd, message } => (
             "agent_task.workspace_base_unavailable",
             format!("Cook workspace base {base} is unavailable: {message}. The provider did not run and no work was produced; retry with a new attempt."),
@@ -1002,6 +1055,45 @@ pub(super) fn committed_harvest_failure(
     });
     outcome
 }
+
+/// The agent's work conflicts with the pinned base: it stays a recoverable
+/// candidate, pinned on its real starting commit, with a `base_conflict`
+/// delivery blocker naming the conflict instead of a discarded failure
+/// (#20203).
+fn replay_conflict_outcome(
+    mut outcome: AgentTaskOutcome,
+    onto: String,
+    upstream_commits: Vec<String>,
+    paths: Vec<String>,
+    candidate: crate::agent_task::AgentTaskCandidate,
+) -> AgentTaskOutcome {
+    let message = format!(
+        "the agent's change {}..{} conflicts with the Cook base {onto} at {}; the candidate is kept on {} for rework",
+        candidate.base_sha,
+        candidate.candidate_sha,
+        paths.join(", "),
+        candidate.base_sha
+    );
+    outcome.status = AgentTaskOutcomeStatus::CandidateRecoverable;
+    outcome.failure_classification = None;
+    outcome.summary = Some(message.clone());
+    outcome.diagnostics.push(AgentTaskDiagnostic {
+        class: "agent_task.candidate_replay_conflict".to_string(),
+        message,
+        data: serde_json::json!({
+            "recoverable": true,
+            "delivery_blocker": crate::agent_task_service::CookDeliveryBlockerCode::BaseConflict.as_str(),
+            "base": onto,
+            "upstream_tip": candidate.base_sha,
+            "candidate": candidate.candidate_sha,
+            "paths": paths,
+            "upstream_commits": upstream_commits,
+        }),
+    });
+    outcome.candidate = Some(candidate);
+    outcome
+}
+
 #[cfg(test)]
 mod committed_harvest_tests {
     use super::*;
@@ -2751,15 +2843,50 @@ mod committed_harvest_tests {
             outcome.status = AgentTaskOutcomeStatus::Succeeded;
             let result = harvest_candidate_commit(&mut outcome, &running);
             if case == "conflict" {
-                let error = result.expect_err("an inseparable delta is refused");
-                let failed = committed_harvest_failure(outcome, error);
+                // #20203: a delta that conflicts with the pinned base is kept
+                // as a recoverable candidate on the agent's real starting
+                // commit, never discarded as a failure.
+                let error = result.expect_err("a conflicting delta is not re-anchored");
+                let recoverable = committed_harvest_failure(outcome, error);
                 assert_eq!(
-                    failed.diagnostics[0].class,
-                    "agent_task.candidate_base_advanced"
+                    recoverable.status,
+                    AgentTaskOutcomeStatus::CandidateRecoverable
+                );
+                let upstream_tip = git(&workspace, &["rev-parse", "origin/main"]);
+                let agent_head = git(&workspace, &["rev-parse", "HEAD"]);
+                let candidate = recoverable.candidate.clone().expect("kept candidate");
+                assert_eq!(candidate.base_sha, upstream_tip);
+                assert_eq!(candidate.candidate_sha, agent_head);
+                assert_eq!(
+                    git(
+                        &workspace,
+                        &["rev-parse", "refs/homeboy/candidates/reaped-harvest-test"]
+                    ),
+                    agent_head,
+                    "the agent's commit is pinned"
+                );
+                let diagnostic = recoverable.diagnostics.last().expect("diagnostic");
+                assert_eq!(diagnostic.class, "agent_task.candidate_replay_conflict");
+                assert_eq!(
+                    diagnostic.data["delivery_blocker"],
+                    crate::agent_task_service::CookDeliveryBlockerCode::BaseConflict.as_str()
                 );
                 assert_eq!(
-                    failed.diagnostics[0].data["upstream_commits"][0],
-                    git(&workspace, &["rev-parse", "origin/main"])
+                    diagnostic.data["paths"],
+                    serde_json::json!(["upstream.txt"])
+                );
+                assert_eq!(diagnostic.data["upstream_commits"][0], upstream_tip);
+                assert_eq!(
+                    recoverable.metadata["candidate_harvest_shape"],
+                    "upstream_replay_conflict"
+                );
+                let patch =
+                    std::fs::read_to_string(recoverable.artifacts[0].path.as_ref().unwrap())
+                        .unwrap();
+                assert!(patch.contains("upstream.txt"), "{patch}");
+                assert!(
+                    !patch.contains("new file"),
+                    "only the agent's delta: {patch}"
                 );
                 continue;
             }
