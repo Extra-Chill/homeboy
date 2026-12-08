@@ -2926,19 +2926,24 @@ fn cook_finalization_options_with_receipt(
 }
 
 /// Source relationships for the Cook PR: the task's source refs mapped against
-/// the GitHub repository the PR is published to.
+/// the GitHub repository the PR is published to, plus the closing directives
+/// in the requester's instructions. A task issue body closes only what it
+/// lists on an explicit `Cook-Closes:` marker line; closing phrases in its
+/// prose describe context, not this publication (#20433).
 fn cook_task_issue_relationships(
     source_refs: &[String],
     plan: &crate::agent_task_schedule::AgentTaskPlan,
     worktree: &Path,
 ) -> Vec<crate::agent_task_review_dossier::AgentTaskReviewIssueRelationship> {
     use crate::agent_task_review_dossier::{
-        explicit_task_closures, task_issue_relationship, AgentTaskReviewIssueRelationship,
+        explicit_task_closures, marked_task_closures, task_issue_relationship,
+        AgentTaskReviewIssueRelationship,
     };
 
     let destination =
         homeboy_core::git::publication_repository(None, &worktree.display().to_string()).ok();
-    let instructions = plan.tasks.iter().flat_map(|task| {
+    let destination = destination.as_ref();
+    let candidates = plan.tasks.iter().flat_map(|task| {
         let source = &task.inputs[crate::agent_task_prompt_template::HOMEBOY_CONTEXT_INPUT_KEY]
             [crate::agent_task_source_snapshot::TASK_SOURCE_INPUT_KEY];
         // A reworked PR's old body is not a task instruction. Use the
@@ -2948,16 +2953,18 @@ fn cook_task_issue_relationships(
         } else {
             source
         };
-        [Some(task.instructions.as_str()), issue["body"].as_str()]
-            .into_iter()
-            .flatten()
+        explicit_task_closures(&task.instructions, destination)
+            .chain(marked_task_closures(
+                issue["body"].as_str().unwrap_or_default(),
+                destination,
+            ))
+            .collect::<Vec<_>>()
     });
-    let candidates =
-        instructions
-            .flat_map(|text| explicit_task_closures(text, destination.as_ref()))
-            .chain(source_refs.iter().filter_map(|source_ref| {
-                task_issue_relationship(source_ref, destination.as_ref())
-            }));
+    let candidates = candidates.chain(
+        source_refs
+            .iter()
+            .filter_map(|source_ref| task_issue_relationship(source_ref, destination)),
+    );
     let mut relationships: Vec<AgentTaskReviewIssueRelationship> = Vec::new();
     for relationship in candidates {
         if !relationships
