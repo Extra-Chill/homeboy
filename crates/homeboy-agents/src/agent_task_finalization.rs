@@ -21,6 +21,7 @@ pub const AGENT_TASK_PUBLICATION_PROOF_SCHEMA: &str = "homeboy/agent-task-public
 
 mod backend;
 mod proof;
+mod publication_write;
 mod reverification;
 mod schemas;
 
