@@ -157,14 +157,28 @@ fn store_repair_closes_orphaned_promotion_progress_of_settled_runs() {
     let dead_pid = dead.id();
     dead.wait().unwrap();
     let cases = [
-        ("stale-succeeded", RunExecutionState::Succeeded, dead_pid),
-        ("stale-cancelled", RunExecutionState::Cancelled, dead_pid),
+        (
+            "stale-succeeded",
+            RunExecutionState::Succeeded,
+            Some(dead_pid),
+        ),
+        (
+            "stale-cancelled",
+            RunExecutionState::Cancelled,
+            Some(dead_pid),
+        ),
+        // Builds before run owners recorded none; nothing carries it.
+        (
+            "stale-unowned",
+            RunExecutionState::CandidateRecoverable,
+            None,
+        ),
         (
             "live-promotion",
             RunExecutionState::Succeeded,
-            std::process::id(),
+            Some(std::process::id()),
         ),
-        ("unsettled", RunExecutionState::Running, dead_pid),
+        ("unsettled", RunExecutionState::Running, Some(dead_pid)),
     ];
     for (run_id, state, owner) in cases {
         let mut attempt = record(&store, run_id, "keep");
@@ -175,14 +189,16 @@ fn store_repair_closes_orphaned_promotion_progress_of_settled_runs() {
             "gate": "npm test",
             "updated_at": "2026-11-28T00:00:00Z",
         });
-        attempt.set_run_owner_for_test(StoredRunOwner::for_test(
-            RunOwnerRole::Promotion,
-            owner,
-            homeboy_core::process::process_start_identity(owner)
-                .ok()
-                .flatten()
-                .filter(|_| owner == std::process::id()),
-        ));
+        if let Some(owner) = owner {
+            attempt.set_run_owner_for_test(StoredRunOwner::for_test(
+                RunOwnerRole::Promotion,
+                owner,
+                homeboy_core::process::process_start_identity(owner)
+                    .ok()
+                    .flatten()
+                    .filter(|_| owner == std::process::id()),
+            ));
+        }
         store.write_record(&attempt).unwrap();
     }
     // The store as builds before the repair left it.

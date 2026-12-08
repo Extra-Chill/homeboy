@@ -166,9 +166,10 @@ fn repair_scheduler(
     Ok(true)
 }
 
-/// Close the active promotion progress of a settled run whose recorded
-/// promotion owner process is dead. A live or unverifiable owner, or a run
-/// still queued or running, is left untouched.
+/// Close the active promotion progress of a settled run whose promotion owner
+/// process is dead or not recorded. Every progress write records its process
+/// as the promotion owner, so a missing owner carries nothing. A live owner,
+/// or a run still queued or running, is left untouched.
 fn close_orphaned_promotion(store: &ObservationStore, metadata: &mut Value) -> Result<bool> {
     inline_reference(store, metadata)?;
     let Some(record) = metadata.get_mut("agent_task_run") else {
@@ -180,24 +181,26 @@ fn close_orphaned_promotion(store: &ObservationStore, metadata: &mut Value) -> R
     {
         return Ok(false);
     }
-    let owner_dead = record["run_owners"]
+    let owner = record["run_owners"]
         .as_array()
-        .and_then(|owners| owners.iter().find(|owner| owner["role"] == "promotion"))
-        .and_then(|owner| {
-            let pid = u32::try_from(owner["pid"].as_u64()?).ok()?;
-            let start_identity =
-                serde_json::from_value::<ProcessStartIdentity>(owner["start_identity"].clone())
-                    .ok();
-            Some(matches!(
-                recorded_process_identity_state(
-                    pid,
-                    start_identity.as_ref(),
-                    owner["boot_id"].as_str()
-                ),
-                ProcessIdentityState::Dead | ProcessIdentityState::IdentityMismatch
-            ))
-        })
-        .unwrap_or(false);
+        .and_then(|owners| owners.iter().find(|owner| owner["role"] == "promotion"));
+    let owner_dead = owner.is_none()
+        || owner
+            .and_then(|owner| {
+                let pid = u32::try_from(owner["pid"].as_u64()?).ok()?;
+                let start_identity =
+                    serde_json::from_value::<ProcessStartIdentity>(owner["start_identity"].clone())
+                        .ok();
+                Some(matches!(
+                    recorded_process_identity_state(
+                        pid,
+                        start_identity.as_ref(),
+                        owner["boot_id"].as_str()
+                    ),
+                    ProcessIdentityState::Dead | ProcessIdentityState::IdentityMismatch
+                ))
+            })
+            .unwrap_or(false);
     if !owner_dead {
         return Ok(false);
     }
