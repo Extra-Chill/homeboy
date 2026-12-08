@@ -1,7 +1,10 @@
 //! `agent-task ship`: land one or more published Cook PRs. Unknown failures are never assumed flaky.
 use super::{args::CookFeedbackArgs, CmdResult};
+#[path = "landing_behind.rs"]
+mod behind;
 #[path = "landing_observations.rs"]
 mod observations;
+use behind::BehindLanding;
 use clap::Args;
 use homeboy::core::{Error, Result};
 use observations::{base_check_passed, observation_failures};
@@ -412,8 +415,25 @@ fn advance(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usi
         return repair(child, args, sha, "Landing found merge conflicts. Rebase onto the PR base, repair conflicts, rerun gates and update this same PR.");
     }
     // Refresh stale children even when they are still waiting for their turn
-    // or for CI. Never merge on checks earned against a stale base.
-    if behind {
+    // or for CI. A green head may merge behind its base only when protection
+    // allows it, the merge is clean and the base touched none of its files.
+    let decision = if !behind {
+        None
+    } else if may_merge && checks_green(&pr, &args.required_checks) {
+        let branch = pr["baseRefName"].as_str().unwrap_or_default();
+        Some(behind::decide(
+            behind::requires_up_to_date(&child.repo, branch, &pr["mergeStateStatus"]),
+            || behind::merge_evidence(&child.repo, base, sha),
+        ))
+    } else {
+        Some(BehindLanding::Update(
+            "head is behind its base and not ready to merge".into(),
+        ))
+    };
+    if decision == Some(BehindLanding::Repair) {
+        return repair(child, args, sha, "Landing found merge conflicts with the moved base. Rebase onto the PR base, repair conflicts, rerun gates and update this same PR.");
+    }
+    if let Some(BehindLanding::Update(reason)) = decision {
         if child.events.iter().any(|event| {
             event["action"] == "update"
                 && event["detail"]["sha"] == sha
@@ -429,7 +449,10 @@ fn advance(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usi
                 "stale_base: head {sha} is behind base {base} and the base update budget is exhausted"
             )));
         }
-        child.record("update", json!({"sha": sha, "base": base}))?;
+        child.record(
+            "update",
+            json!({"sha": sha, "base": base, "reason": reason}),
+        )?;
         gh(&["pr", "update-branch", &child.url])?;
         return Ok(());
     }
@@ -457,7 +480,7 @@ fn advance(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usi
         }
         child.record(
             "merge",
-            json!({"sha": sha, "method": args.method, "admin": args.admin}),
+            json!({"sha": sha, "method": args.method, "admin": args.admin, "behind_base": behind.then_some(base)}),
         )?;
         let method = format!("--{}", args.method);
         let mut flags = vec![
@@ -706,6 +729,17 @@ fn validate_head_with(
     Err(mismatch("publication ancestry exceeds 1000 commits"))
 }
 
+/// Every check is green and every required check is present.
+fn checks_green(pr: &Value, required: &[String]) -> bool {
+    let Some(checks) = pr["statusCheckRollup"].as_array() else {
+        return false;
+    };
+    !checks.is_empty()
+        && checks.iter().all(green)
+        && required
+            .iter()
+            .all(|name| checks.iter().any(|c| check_name(c) == name))
+}
 fn check_name(c: &Value) -> &str {
     c["name"]
         .as_str()
