@@ -4006,7 +4006,7 @@ fn is_interactive_shell() -> bool {
 
 fn normalize_runs_runner_options(cli: &mut Cli, normalized_args: &[String]) {
     if crate::commands::route::is_runs_list_runner_option(normalized_args)
-        || matches!(&cli.command, Commands::Runs(args) if args.is_artifacts())
+        || matches!(&cli.command, Commands::Runs(args) if args.is_artifacts() || args.is_find())
         || is_runs_artifact_get_runner_option(normalized_args)
         || matches!(&cli.command, Commands::Runs(args) if args.is_artifact_get())
     {

@@ -61,7 +61,7 @@ A useful headless UI can be built from this read/query surface:
   `GET /components/:id/changes` for source checkout selection
 - `GET /rigs`, `GET /rigs/:id`, and `POST /rigs/:id/check` for environment
   readiness
-- `GET /runs`, `GET /runs/:id`, `GET /runs/:id/artifacts`,
+- `GET /runs`, `GET /runs/find`, `GET /runs/:id`, `GET /runs/:id/artifacts`,
   `GET /runs/:id/artifacts/sync`, `GET /runs/:id/artifacts/:artifact_id`,
   `GET /runs/:id/artifacts/:artifact_id/content`, and `GET /runs/:id/findings`
   for persisted evidence

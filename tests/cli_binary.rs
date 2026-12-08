@@ -62,6 +62,8 @@ mod runner_job_list;
 mod runner_refresh_progress;
 #[path = "cli_binary/runner_set.rs"]
 mod runner_set;
+#[path = "cli_binary/runs_find.rs"]
+mod runs_find;
 #[path = "cli_binary/runs_hotspots.rs"]
 mod runs_hotspots;
 #[path = "cli_binary/runs_list_cook.rs"]

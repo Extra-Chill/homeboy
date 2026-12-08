@@ -24,6 +24,7 @@ mod dispatch;
 mod distribution;
 mod dossier;
 mod evidence;
+mod find;
 mod findings;
 mod friction;
 pub(crate) mod gate_output;
@@ -61,6 +62,7 @@ use super::CmdResult;
 // Public command-layer API consumed by routing, raw/json output, rig, and bench.
 pub(crate) mod artifact_show;
 pub(crate) use dispatch::{global_runner_error, run, run_markdown, RunsMarkdown};
+pub(crate) use find::render_summary as render_find_summary;
 pub use handlers::list_runs;
 pub(crate) use types::RunsArtifactShowArgs;
 pub use types::{RunsArgs, RunsOutput, HOSTED_BLUEPRINT_VIEWER};

@@ -278,6 +278,7 @@ pub(crate) fn run_command_output(
             let summarize_show = args.show_summary_eligible() && operator_output;
             let summarize_dossier = args.dossier_summary_eligible() && operator_output;
             let summarize_proof = args.proof_summary_eligible() && operator_output;
+            let summarize_find = args.find_summary_eligible() && operator_output;
             let result = dispatch(Commands::Runs(args), spec, placement);
             if summarize_show {
                 runs_show_command_run(result)
@@ -302,6 +303,8 @@ pub(crate) fn run_command_output(
                         super::runs_dossier_summary::render_runs_dossier_summary(payload)
                     } else if summarize_proof {
                         super::runs_proof_summary::render_runs_proof_summary(payload)
+                    } else if summarize_find {
+                        super::runs::render_find_summary(payload)
                     } else {
                         None
                     }
