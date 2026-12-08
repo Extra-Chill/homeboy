@@ -2,6 +2,7 @@
 
 use super::types::{LintRunWorkflowArgs, LintSummaryOutput, ScopedLintRun};
 use homeboy_core::finding::{FindingProducerSummary, FindingSource, HomeboyFinding};
+use homeboy_extension_contract::GENERIC_INFRASTRUCTURE_FAILURE_MARKERS;
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -96,6 +97,16 @@ pub(super) fn build_lint_producer_summaries(
         return declared_producers
             .into_iter()
             .map(|mut summary| {
+                // A producer the runner reports as failed while declaring no
+                // findings, in a run that exited with an infrastructure code,
+                // never measured anything: it is unavailable, not a finding.
+                if runner_exit_code >= 2
+                    && summary.status == "failed"
+                    && summary.finding_count == 0
+                    && !counts.contains_key(&summary.tool)
+                {
+                    summary.status = "error".to_string();
+                }
                 summary.finding_count = counts
                     .get(&summary.tool)
                     .copied()
@@ -136,7 +147,7 @@ pub(super) fn build_lint_producer_summaries(
     counts
         .into_iter()
         .map(|(tool, finding_count)| {
-            let status = if runner_exit_code >= 2 || (!runner_success && finding_count == 0) {
+            let status = if finding_count == 0 && (runner_exit_code >= 2 || !runner_success) {
                 "error"
             } else if finding_count > 0 {
                 "failed"
@@ -162,6 +173,59 @@ pub(super) fn build_lint_producer_summaries(
             summary
         })
         .collect()
+}
+
+/// Whether a producer failed to run and so yielded no usable measurement.
+pub(crate) fn producer_unavailable(summary: &FindingProducerSummary) -> bool {
+    summary.status == "error"
+}
+
+/// Record why each unavailable producer failed to run, from the runner's
+/// stderr: the last infrastructure-marker line naming the producer, else the
+/// last marker line, else the last stderr line. A reason the producer declared
+/// itself is kept.
+pub(super) fn attach_unavailable_producer_reasons(
+    producer_summaries: &mut [FindingProducerSummary],
+    stderr: &str,
+) {
+    const REASON_LIMIT: usize = 240;
+    let lines: Vec<&str> = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let marked = |line: &&&str| {
+        let line = line.to_ascii_lowercase();
+        GENERIC_INFRASTRUCTURE_FAILURE_MARKERS
+            .iter()
+            .any(|marker| line.contains(marker))
+    };
+    for summary in producer_summaries
+        .iter_mut()
+        .filter(|summary| producer_unavailable(summary))
+    {
+        if summary.metadata.contains_key("reason") {
+            continue;
+        }
+        let tool = summary.tool.to_ascii_lowercase();
+        let Some(reason) = lines
+            .iter()
+            .rev()
+            .filter(marked)
+            .find(|line| line.to_ascii_lowercase().contains(&tool))
+            .or_else(|| lines.iter().rev().find(marked))
+            .or_else(|| lines.last())
+        else {
+            continue;
+        };
+        let mut end = reason.len().min(REASON_LIMIT);
+        while !reason.is_char_boundary(end) {
+            end -= 1;
+        }
+        summary
+            .metadata
+            .insert("reason".to_string(), serde_json::json!(&reason[..end]));
+    }
 }
 
 pub(super) fn parse_lint_producer_summaries_file(

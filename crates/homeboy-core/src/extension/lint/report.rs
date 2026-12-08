@@ -16,7 +16,7 @@ use homeboy_extension_contract::{
 use super::baseline::{finding_fingerprint, BaselineComparison};
 use super::fix::LintFixRun;
 
-use super::run::{FormattingFindings, LintRunWorkflowResult};
+use super::run::{producer_unavailable, FormattingFindings, LintRunWorkflowResult};
 
 /// Build output from a main lint workflow result.
 pub fn from_main_workflow(result: LintRunWorkflowResult) -> (LintCommandOutput, i32) {
@@ -27,53 +27,8 @@ pub fn from_main_workflow_with_ci_context(
     result: LintRunWorkflowResult,
     ci_context: Option<CiContext>,
 ) -> (LintCommandOutput, i32) {
-    // Exit code should reflect the computed status, not just the extension's
-    // shell exit code. When findings exist but the extension exited 0, the
-    // process must still exit non-zero so CI treats it as a failure (#696).
-    // An infrastructure failure exits with the documented infrastructure code
-    // even when the runner itself exited 1, so callers never read it as a
-    // findings verdict on the code under review.
-    let exit_code = if result.infrastructure_failure || result.exit_code >= 2 {
-        PHASE_INFRASTRUCTURE_EXIT_CODE
-    } else if result.status == "failed" && result.exit_code == 0 {
-        1
-    } else {
-        result.exit_code
-    };
-    let finding_count = result
-        .findings
-        .as_ref()
-        .map(|findings| findings.len())
-        .unwrap_or(0);
+    let (exit_code, phase, failure) = lint_verdict(&result);
     let json_summary = result.summary.is_some();
-    let drift_summary =
-        if exit_code == 1 && !result.infrastructure_failure && result.formatting_findings.is_none()
-        {
-            result.baseline_comparison.as_ref().and_then(|comparison| {
-                baseline_drift_summary(comparison, result.findings.as_deref().unwrap_or_default())
-            })
-        } else {
-            None
-        };
-    let phase = lint_phase_report(
-        exit_code,
-        &result.status,
-        finding_count,
-        &result.producer_summaries,
-        result.infrastructure_failure,
-        drift_summary.as_deref(),
-    );
-    let failure = if exit_code == 0 {
-        None
-    } else {
-        Some(lint_phase_failure(
-            exit_code,
-            finding_count,
-            result.formatting_findings.as_ref(),
-            result.infrastructure_failure,
-            drift_summary.as_deref(),
-        ))
-    };
 
     (
         LintCommandOutput {
@@ -103,6 +58,165 @@ pub fn from_main_workflow_with_ci_context(
     )
 }
 
+/// Structured failure evidence for a lint run record: the phase failure, a
+/// bounded digest of the findings, and each producer that failed to run with
+/// its reason. `None` when the run passed.
+pub fn lint_failure_evidence(result: &LintRunWorkflowResult) -> Option<serde_json::Value> {
+    const DIGEST_LIMIT: usize = 5;
+    let (_, _, failure) = lint_verdict(result);
+    let failure = failure?;
+    let findings = result.findings.as_deref().unwrap_or_default();
+    let digest = findings
+        .iter()
+        .take(DIGEST_LIMIT)
+        .map(|finding| {
+            serde_json::json!({
+                "tool": finding.tool,
+                "location": finding_location(finding),
+                "rule": finding.rule,
+                "message": finding.message,
+            })
+        })
+        .collect::<Vec<_>>();
+    let unavailable = result
+        .producer_summaries
+        .iter()
+        .filter(|producer| producer_unavailable(producer))
+        .map(|producer| {
+            serde_json::json!({
+                "tool": producer.tool,
+                "status": producer.status,
+                "reason": producer_reason(producer),
+            })
+        })
+        .collect::<Vec<_>>();
+    Some(serde_json::json!({
+        "phase": failure.phase,
+        "category": failure.category,
+        "summary": failure.summary,
+        "finding_count": findings.len(),
+        "findings": digest,
+        "unavailable_producers": unavailable,
+    }))
+}
+
+/// The single lint verdict: process exit code, phase report, and failure.
+fn lint_verdict(result: &LintRunWorkflowResult) -> (i32, PhaseReport, Option<PhaseFailure>) {
+    // Exit code should reflect the computed status, not just the extension's
+    // shell exit code. When findings exist but the extension exited 0, the
+    // process must still exit non-zero so CI treats it as a failure (#696).
+    // An infrastructure failure exits with the documented infrastructure code
+    // even when the runner itself exited 1, so callers never read it as a
+    // findings verdict on the code under review.
+    let exit_code = if result.infrastructure_failure || result.exit_code >= 2 {
+        PHASE_INFRASTRUCTURE_EXIT_CODE
+    } else if result.status == "failed" && result.exit_code == 0 {
+        1
+    } else {
+        result.exit_code
+    };
+    let findings = result.findings.as_deref().unwrap_or_default();
+    let finding_count = findings.len();
+    let drift_summary =
+        if exit_code == 1 && !result.infrastructure_failure && result.formatting_findings.is_none()
+        {
+            result
+                .baseline_comparison
+                .as_ref()
+                .and_then(|comparison| baseline_drift_summary(comparison, findings))
+        } else {
+            None
+        };
+    let context = failure_context(
+        exit_code,
+        findings,
+        result.baseline_comparison.as_ref(),
+        &result.producer_summaries,
+        drift_summary.is_some(),
+    );
+    let phase = lint_phase_report(
+        exit_code,
+        &result.status,
+        finding_count,
+        &result.producer_summaries,
+        result.infrastructure_failure,
+        drift_summary.as_deref(),
+        &context,
+    );
+    let failure = (exit_code != 0).then(|| {
+        lint_phase_failure(
+            exit_code,
+            finding_count,
+            result.formatting_findings.as_ref(),
+            result.infrastructure_failure,
+            drift_summary.as_deref(),
+            &context,
+        )
+    });
+    (exit_code, phase, failure)
+}
+
+/// Suffix naming what a failed run found and what it could not measure: the
+/// first finding location, the split between new findings and findings
+/// already on the base, and each producer that failed to run with its reason.
+fn failure_context(
+    exit_code: i32,
+    findings: &[HomeboyFinding],
+    comparison: Option<&BaselineComparison>,
+    producer_summaries: &[FindingProducerSummary],
+    drift_summarized: bool,
+) -> String {
+    if exit_code == 0 {
+        return String::new();
+    }
+    // A drift summary already names the new findings and their location.
+    let mut details = Vec::new();
+    if let Some(location) = findings
+        .iter()
+        .find_map(finding_location)
+        .filter(|_| !drift_summarized)
+    {
+        details.push(format!("first: {location}"));
+    }
+    if let Some(comparison) = comparison.filter(|_| !findings.is_empty() && !drift_summarized) {
+        let new = comparison.new_items.len().min(findings.len());
+        details.push(format!(
+            "{new} new, {} already on base",
+            findings.len() - new
+        ));
+    }
+    let mut context = if details.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", details.join("; "))
+    };
+    for producer in producer_summaries
+        .iter()
+        .filter(|producer| producer_unavailable(producer))
+    {
+        context.push_str(&format!("; {} unavailable", producer.tool));
+        if let Some(reason) = producer_reason(producer) {
+            context.push_str(&format!(": {reason}"));
+        }
+    }
+    context
+}
+
+fn finding_location(finding: &HomeboyFinding) -> Option<String> {
+    let file = finding.location.file.as_deref()?;
+    Some(match finding.location.line.filter(|&line| line > 0) {
+        Some(line) => format!("{file}:{line}"),
+        None => file.to_owned(),
+    })
+}
+
+fn producer_reason(producer: &FindingProducerSummary) -> Option<&str> {
+    producer
+        .metadata
+        .get("reason")
+        .and_then(serde_json::Value::as_str)
+}
+
 fn baseline_drift_summary(
     comparison: &BaselineComparison,
     findings: &[HomeboyFinding],
@@ -124,14 +238,7 @@ fn baseline_drift_summary(
     } else {
         format!("baseline drift: {count} new lint findings")
     };
-    if let Some((file, line)) = matching_finding.and_then(|finding| {
-        let location = &finding.location;
-        location.file.as_deref().map(|file| (file, location.line))
-    }) {
-        let location = match line.filter(|&line| line > 0) {
-            Some(line) => format!("{file}:{line}"),
-            None => file.to_owned(),
-        };
+    if let Some(location) = matching_finding.and_then(finding_location) {
         let label = if count == 1 { "" } else { "e.g. " };
         summary.push_str(&format!(" ({label}{location})"));
     }
@@ -145,6 +252,7 @@ fn lint_phase_report(
     producer_summaries: &[FindingProducerSummary],
     infrastructure_failure: bool,
     drift_summary: Option<&str>,
+    context: &str,
 ) -> PhaseReport {
     PhaseReport {
         phase: VerificationPhase::Lint,
@@ -173,19 +281,19 @@ fn lint_phase_report(
                 )
             }
         } else if infrastructure_failure || exit_code >= 2 {
-            format!("lint phase infrastructure failure (exit {})", exit_code)
+            format!("lint phase infrastructure failure (exit {exit_code}){context}")
         } else if let Some(summary) = drift_summary {
-            summary.to_owned()
+            format!("{summary}{context}")
         } else if !producer_summaries.is_empty() {
             format!(
-                "lint phase failed with {} finding(s) across {}",
+                "lint phase failed with {} finding(s) across {}{context}",
                 finding_count,
                 producer_summary_label(producer_summaries)
             )
         } else if finding_count > 0 {
-            format!("lint phase reported {} finding(s)", finding_count)
+            format!("lint phase reported {finding_count} finding(s){context}")
         } else {
-            format!("lint phase {} (exit {})", status, exit_code)
+            format!("lint phase {status} (exit {exit_code}){context}")
         },
     }
 }
@@ -281,6 +389,7 @@ fn lint_phase_failure(
     formatting_findings: Option<&FormattingFindings>,
     infrastructure_failure: bool,
     drift_summary: Option<&str>,
+    context: &str,
 ) -> PhaseFailure {
     if let Some(formatting) = formatting_findings {
         let count = formatting.files.len();
@@ -303,15 +412,15 @@ fn lint_phase_failure(
         phase: VerificationPhase::Lint,
         summary: match category {
             PhaseFailureCategory::Infrastructure => {
-                format!("lint runner infrastructure failure (exit {})", exit_code)
+                format!("lint runner infrastructure failure (exit {exit_code}){context}")
             }
             PhaseFailureCategory::Findings => {
                 if let Some(summary) = drift_summary {
-                    summary.to_owned()
+                    format!("{summary}{context}")
                 } else if finding_count > 0 {
-                    format!("{} lint finding(s) detected", finding_count)
+                    format!("{finding_count} lint finding(s) detected{context}")
                 } else {
-                    format!("lint phase reported findings (exit {})", exit_code)
+                    format!("lint phase reported findings (exit {exit_code}){context}")
                 }
             }
         },
@@ -523,13 +632,13 @@ mod tests {
         );
         assert_eq!(
             output.phase.summary,
-            "lint phase infrastructure failure (exit 2)"
+            "lint phase infrastructure failure (exit 2); homeboy-extension-runner unavailable"
         );
         let failure = output.failure.expect("infrastructure failure");
         assert_eq!(failure.category, PhaseFailureCategory::Infrastructure);
         assert_eq!(
             failure.summary,
-            "lint runner infrastructure failure (exit 2)"
+            "lint runner infrastructure failure (exit 2); homeboy-extension-runner unavailable"
         );
     }
 }
