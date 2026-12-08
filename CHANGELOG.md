@@ -4,6 +4,14 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.536.7] - 2026-12-08
+
+### Changed
+- one observer of the publication target
+
+### Fixed
+- verify published delta equals the candidate delta and stop update-ref on the checked-out branch
+
 ## [0.536.6] - 2026-12-08
 
 ### Changed
