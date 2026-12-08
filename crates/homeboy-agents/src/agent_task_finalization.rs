@@ -1126,7 +1126,10 @@ pub(crate) fn validate_finalization_gates(gates: &[HomeboyGateResult]) -> Result
         .iter()
         // A gate that also fails on base does not verify the candidate (#19943).
         .filter(|gate| gate.status != HomeboyGateStatus::Passed)
-        .map(|gate| format!("{}={:?}", gate.name, gate.status))
+        .map(|gate| match gate.evidence["exit_code"].as_i64() {
+            Some(exit_code) => format!("{}={:?} (exit {exit_code})", gate.name, gate.status),
+            None => format!("{}={:?}", gate.name, gate.status),
+        })
         .collect();
     if !red.is_empty() {
         // A gate that never executed (its runner was unavailable) did not
@@ -1139,7 +1142,7 @@ pub(crate) fn validate_finalization_gates(gates: &[HomeboyGateResult]) -> Result
                     | HomeboyGateStatus::Blocked
             )
         });
-        return Err(Error::validation_invalid_argument(
+        let refusal = Error::validation_invalid_argument(
             "gate_results",
             format!(
                 "finalization requires green gates; red gates: {}",
@@ -1148,7 +1151,16 @@ pub(crate) fn validate_finalization_gates(gates: &[HomeboyGateResult]) -> Result
             None,
             None,
         )
-        .with_retryable(unexecuted));
+        .with_retryable(unexecuted);
+        // A gate that ran and failed is the Cook's gate verdict, not a
+        // controller fault: delivery ends the Cook as `gate_failed` (#20241).
+        if unexecuted {
+            return Err(refusal);
+        }
+        return Err(crate::agent_task_service::CookDeliveryBlockerCode::Gate(
+            GateVerdict::GateFailed,
+        )
+        .mark(refusal));
     }
     Ok(())
 }

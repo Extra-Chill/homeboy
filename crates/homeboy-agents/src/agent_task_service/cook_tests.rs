@@ -1688,6 +1688,63 @@ fn cook_root_waits_for_terminal_disposition_without_masking_attempt_state() {
     });
 }
 
+/// #20241: red gates on the last attempt end the Cook as `gate_failed`
+/// naming the gate and its exit code. Finalization is never called, the
+/// outcome is not a controller failure, and the Cook leaves `list --active`.
+#[test]
+fn red_gates_end_the_cook_gate_failed_without_finalizing_or_staying_active() {
+    homeboy_core::test_support::with_isolated_home(|_| {
+        let cook_id = "cook-20241-red-gates";
+        let run_id = "cook-20241-red-gates-attempt-1";
+        let (options, mut red) = seed_moving_base_attempt(cook_id, run_id);
+        red.gate_results = vec![homeboy_core::gate::HomeboyGateResult::new(
+            "gate-1",
+            "gate-1",
+            homeboy_core::gate::HomeboyGateKind::Command,
+            homeboy_core::gate::HomeboyGateStatus::Failed,
+        )
+        .evidence(serde_json::json!({ "exit_code": 101 }))];
+        let report = run_cook(CookContext {
+            side_effects: Some(CookSideEffects::for_test(
+                move |store, _, id| {
+                    store.record_promotion(id, serde_json::to_value(&red).unwrap())?;
+                    Ok(red.clone())
+                },
+                |_, _, _, _| panic!("red gates must never reach finalization"),
+            )),
+            ..CookContext::new(options, Arc::new(UnusedExecutor))
+        })
+        .expect("red gates are a Cook outcome, not a controller error");
+
+        assert_eq!(report.value.status.as_str(), "gate_failed", "{report:#?}");
+        assert_eq!(report.value.disposition, CookDisposition::Terminal);
+        assert_eq!(report.exit_code, 1);
+        let reason = report.value.stop_reason.as_deref().unwrap_or_default();
+        assert!(reason.contains("gate-1"), "{reason}");
+        assert!(reason.contains("exit 101"), "{reason}");
+        assert!(
+            !reason.contains("stopped after durable creation"),
+            "{reason}"
+        );
+
+        let lifecycle_store = test_lifecycle_store();
+        let attempt = lifecycle_store.read_record(run_id).unwrap();
+        assert!(attempt.metadata.get("cook_controller_failure").is_none());
+        assert!(attempt.state().is_terminal(), "{:?}", attempt.state());
+        assert!(cook_observation_in_store(&lifecycle_store, cook_id)
+            .unwrap()
+            .state()
+            .is_terminal());
+        let active =
+            super::super::cook_list::list_cooks(super::super::cook_list::CookListOptions {
+                active: true,
+                ..Default::default()
+            })
+            .expect("list active Cooks");
+        assert_eq!(active.count, 0, "a gate-failed Cook leaves `list --active`");
+    });
+}
+
 #[test]
 fn terminal_cook_recovery_settles_rows_and_one_span_in_both_directions() {
     homeboy_core::test_support::with_isolated_home(|_| {
