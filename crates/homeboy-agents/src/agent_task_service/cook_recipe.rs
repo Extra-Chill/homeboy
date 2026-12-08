@@ -2401,25 +2401,25 @@ fn update_continuation_work(
 
 /// A pending, unclaimed continuation whose scheduled job is no longer live.
 /// Observation only: never reconcile jobs from a status/diagnose read.
+/// `ledger` is the job ledger the caller opened once for its pass.
 pub(crate) fn stranded_continuation_job(
-    store: &agent_task_lifecycle::AgentTaskLifecycleStore,
+    ledger: Option<&homeboy_core::api_jobs::JobLedgerReader>,
     record: &agent_task_lifecycle::AgentTaskRunRecord,
 ) -> Option<String> {
-    let job = terminal_scheduler_job(store, record)?;
     (continuation_state(record.cook_continuation_work()) == CookContinuationState::Pending)
-        .then_some(job)
+        .then(|| terminal_scheduler_job(ledger, record))
+        .flatten()
 }
 
-/// The scheduled consumer job, when the job store reports it finished.
+/// The scheduled consumer job, when the job ledger reports it finished.
 fn terminal_scheduler_job(
-    store: &agent_task_lifecycle::AgentTaskLifecycleStore,
+    ledger: Option<&homeboy_core::api_jobs::JobLedgerReader>,
     record: &agent_task_lifecycle::AgentTaskRunRecord,
 ) -> Option<String> {
     use agent_task_lifecycle::run_owner::OwnerLiveness;
     let owner =
         record.daemon_run_owner(agent_task_lifecycle::RunOwnerRole::ContinuationScheduler)?;
-    (owner.ledger_liveness(store.observation_db_path()) == OwnerLiveness::Dead)
-        .then(|| owner.job_id.clone())
+    (owner.ledger_liveness(ledger) == OwnerLiveness::Dead).then(|| owner.job_id.clone())
 }
 
 /// Publish pending work for a terminal attempt with no continuation yet, or
@@ -2447,8 +2447,10 @@ fn enqueue_lifecycle_continuation(
         ));
     }
     reconstruct_missing_attempt_record(&lifecycle_store, &recipe, run_id)?;
-    let stranded_job =
-        terminal_scheduler_job(&lifecycle_store, &lifecycle_store.read_record(run_id)?);
+    let stranded_job = terminal_scheduler_job(
+        lifecycle_store.job_ledger().as_ref(),
+        &lifecycle_store.read_record(run_id)?,
+    );
     let mut enqueued = false;
     lifecycle_store.advance_cook_continuation(run_id, |record, continuation, write| {
         let role = agent_task_lifecycle::RunOwnerRole::ContinuationScheduler;

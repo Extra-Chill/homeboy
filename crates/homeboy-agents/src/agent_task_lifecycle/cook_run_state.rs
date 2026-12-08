@@ -797,7 +797,7 @@ impl CookRunState {
     ) -> bool {
         let state = Self::of(record);
         if crate::agent_task_service::recovery_step_owner(record).is_some_and(|owner| {
-            owner.ledger_liveness(store.observation_db_path()) == OwnerLiveness::Live
+            owner.ledger_liveness(store.job_ledger().as_ref()) == OwnerLiveness::Live
         }) {
             return true;
         }

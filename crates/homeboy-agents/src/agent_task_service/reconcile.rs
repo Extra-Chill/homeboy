@@ -492,13 +492,18 @@ fn reconciler_cancellation_provenance(
 /// periodic stale-run sweep must inspect them separately or a dead continuation
 /// job can remain pending forever. Only stranded pending work is rearmed;
 /// failed/exhausted work remains an explicit operator decision.
+///
+/// Only records whose continuation is pending are read, and every scheduler
+/// job is checked through one ledger handle, so a tick costs pending work, not
+/// lifecycle history (#20407).
 pub(super) fn reconcile_stranded_terminal_cooks(
     store: &LifecycleStore,
     mut schedule: impl FnMut(&serde_json::Value) -> Result<serde_json::Value>,
 ) -> Result<()> {
-    for record in store.read_records()? {
+    let ledger = store.job_ledger();
+    for record in store.read_pending_continuation_records()? {
         if record.state().is_terminal()
-            && super::cook_recipe::stranded_continuation_job(store, &record).is_some()
+            && super::cook_recipe::stranded_continuation_job(ledger.as_ref(), &record).is_some()
         {
             agent_task_lifecycle::reconcile_terminal_cook_provider_result_in_store(
                 store,
@@ -513,9 +518,10 @@ pub(super) fn reconcile_stranded_terminal_cooks(
 /// Enforce the Cook continuation deadline on this sweep (#20227). The verdict
 /// is [`agent_task_lifecycle::cook_continuation_stall`], the one `status`,
 /// `diagnose` and `recover` read; the enforcer reads it and alone decides.
-/// One run that cannot be fenced does not stop the sweep.
+/// One run that cannot be fenced does not stop the sweep. Only records a Cook
+/// can still be live in are read; settled history is skipped (#20407).
 pub(super) fn enforce_cook_continuation_deadlines(store: &LifecycleStore) -> Result<()> {
-    for record in store.read_records()? {
+    for record in store.read_live_cook_candidates()? {
         // Only a Cook an owner still carries has a pass to enforce.
         if agent_task_lifecycle::cook_live_phase(&record).is_none() {
             continue;
@@ -1378,6 +1384,78 @@ mod tests {
         );
         report.failed = 0;
         assert_eq!(report.failure_summary(), None);
+    }
+
+    /// The orchestration sweeps decode only records that can owe work: live
+    /// records and records whose continuation is pending or claimed. Settled
+    /// history — no continuation, or one consumed — is never read (#20407).
+    #[test]
+    fn orchestration_sweeps_decode_only_live_and_pending_records() {
+        use agent_task_lifecycle::{CookContinuation, CookContinuationStage, CookContinuationWork};
+        use homeboy_lifecycle_contract::RunExecutionState;
+
+        let continuation = |stage| CookContinuation {
+            work: Some(CookContinuationWork {
+                cook_id: "cook".to_string(),
+                stage,
+                retries: 0,
+                generation: 0,
+            }),
+            scheduler: None,
+        };
+        let settle = |run_id: &str, work: Option<CookContinuation>| {
+            let plan = AgentTaskPlan::new("orchestration-candidates-plan", Vec::new());
+            agent_task_lifecycle::submit_plan(&plan, Some(run_id)).expect("submitted");
+            agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
+                agent_task_lifecycle::set_run_state(record, RunExecutionState::Succeeded);
+                record.set_cook_continuation_for_test(work.clone());
+            })
+            .expect("settled");
+        };
+        with_isolated_home(|_| {
+            for index in 0..30 {
+                settle(&format!("settled-{index}"), None);
+                settle(
+                    &format!("consumed-{index}"),
+                    Some(continuation(CookContinuationStage::Completed)),
+                );
+            }
+            orphaned_running_run("live-run");
+            settle(
+                "pending-run",
+                Some(continuation(CookContinuationStage::Pending {
+                    next_attempt_at: None,
+                    diagnostic: None,
+                })),
+            );
+            let store = test_lifecycle_store();
+
+            let ids = |records: Vec<agent_task_lifecycle::AgentTaskRunRecord>| {
+                let mut ids: Vec<_> = records.into_iter().map(|record| record.run_id).collect();
+                ids.sort();
+                ids
+            };
+            assert_eq!(
+                ids(store.read_live_cook_candidates().unwrap()),
+                ["live-run", "pending-run"]
+            );
+            assert_eq!(
+                ids(store.read_pending_continuation_records().unwrap()),
+                ["pending-run"]
+            );
+
+            let decoded = agent_task_lifecycle::records_decoded_during_for_test(|| {
+                enforce_cook_continuation_deadlines(&store).unwrap();
+            });
+            assert_eq!(decoded, 2, "deadline sweep reads only live and pending");
+            let decoded = agent_task_lifecycle::records_decoded_during_for_test(|| {
+                reconcile_stranded_terminal_cooks(&store, |_| {
+                    panic!("no pending continuation here has a finished scheduler job")
+                })
+                .unwrap();
+            });
+            assert_eq!(decoded, 1, "stranded sweep reads only pending");
+        });
     }
 
     #[test]

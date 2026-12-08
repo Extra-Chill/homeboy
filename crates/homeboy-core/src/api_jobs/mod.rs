@@ -31,7 +31,7 @@ pub(crate) use store::ControllerJobSubmissionOutcome;
 pub(crate) use store::LocalChildStartDiscriminator;
 pub(crate) use store::LocalRunnerJob;
 pub(crate) use store::LocalRunnerJobRequest;
-pub use store::{JobHandle, JobRunner, JobStore, RecoveredTerminalJob};
+pub use store::{JobHandle, JobLedgerReader, JobRunner, JobStore, RecoveredTerminalJob};
 pub use summary::{active_runner_job_run_summary, active_runner_job_run_summary_if_durable};
 pub use types::{
     ActiveRunnerJobRunSummary, ActiveRunnerJobSummary, DaemonActiveJobRecoveryDisposition,
