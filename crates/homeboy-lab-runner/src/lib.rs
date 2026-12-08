@@ -36,6 +36,9 @@ mod capabilities;
 mod cli_resolver;
 #[cfg(test)]
 pub(crate) mod test_support;
+#[cfg(test)]
+#[global_allocator]
+static TEST_ALLOCATOR: test_support::ThreadHeap = test_support::ThreadHeap;
 pub use cli_resolver::{
     resolve_agent_task_dispatch, resolve_command_label, resolve_lab_runner_hint,
     set_agent_task_dispatch_resolver, set_command_label_resolver, set_gate_runner_resolver,

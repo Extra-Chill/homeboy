@@ -65,33 +65,39 @@ pub(crate) fn finish() {
     with_state(|state| *state = None);
 }
 
-/// Record the runner job the current step is waiting on. A no-op outside an
-/// upgrade's runner convergence.
-pub(crate) fn observe_runner_job(run_id: Option<&str>, job: &Job, events: &[JobEvent]) {
+/// Record the runner job the current step is waiting on, from the events read
+/// since the previous observation. A no-op outside an upgrade's runner
+/// convergence.
+pub(crate) fn observe_runner_job(run_id: Option<&str>, job: &Job, new_events: &[JobEvent]) {
     with_state(|state| {
         if let Some(state) = state.as_mut() {
             if let Some(run_id) = run_id {
                 state.run_id = Some(run_id.to_string());
             }
-            state.waiting_on = runner_job_wait(job, events);
+            state.waiting_on = runner_job_wait(job, new_events, state.waiting_on.take());
         }
     });
 }
 
-/// What a queued runner job waits on: daemon admission (with the reason the
-/// daemon recorded) or the plain job queue. Started jobs wait on nothing.
-pub(crate) fn runner_job_wait(job: &Job, events: &[JobEvent]) -> Option<String> {
+/// What a queued runner job waits on: daemon admission (with the latest reason
+/// the daemon recorded) or the plain job queue. Started jobs wait on nothing.
+/// The reason recorded by an earlier observation holds until a newer one.
+fn runner_job_wait(job: &Job, new_events: &[JobEvent], previous: Option<String>) -> Option<String> {
     if job.status != JobStatus::Queued {
         return None;
     }
-    let admission = events.iter().rev().find_map(|event| {
+    let admission = new_events.iter().rev().find_map(|event| {
         let wait = homeboy_core::pending_admission::PendingAdmission::read(event.data.as_ref()?)?;
-        Some(wait.reason.unwrap_or_else(|| "capacity".to_string()))
+        Some(format!(
+            "Lab admission ({})",
+            wait.reason.unwrap_or_else(|| "capacity".to_string())
+        ))
     });
-    Some(match admission {
-        Some(reason) => format!("Lab admission ({reason})"),
-        None => "runner job queue".to_string(),
-    })
+    Some(
+        admission
+            .or(previous)
+            .unwrap_or_else(|| "runner job queue".to_string()),
+    )
 }
 
 /// The heartbeat sample: the current step, with the live `refresh-homeboy`

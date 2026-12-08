@@ -90,3 +90,48 @@ pub(crate) fn direct_ssh_session(lease_id: &str) -> RunnerSession {
         last_seen_at: None,
     }
 }
+
+/// Heap bytes the current thread holds, counted by [`ThreadHeap`]. Each thread
+/// counts only what it allocates and frees, so parallel tests do not disturb
+/// each other's measurement.
+pub(crate) fn thread_heap_bytes() -> isize {
+    THREAD_HEAP_BYTES.with(std::cell::Cell::get)
+}
+
+thread_local! {
+    static THREAD_HEAP_BYTES: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+}
+
+/// The test binary's allocator: the system allocator, plus a per-thread count
+/// of live heap bytes for retained-memory assertions.
+pub(crate) struct ThreadHeap;
+
+impl ThreadHeap {
+    fn count(delta: isize) {
+        let _ = THREAD_HEAP_BYTES.try_with(|bytes| bytes.set(bytes.get() + delta));
+    }
+}
+
+// SAFETY: every call delegates to the system allocator unchanged; the counter
+// is a const-initialized thread-local `Cell`, which never allocates.
+unsafe impl std::alloc::GlobalAlloc for ThreadHeap {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        Self::count(layout.size() as isize);
+        std::alloc::System.alloc(layout)
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+        Self::count(-(layout.size() as isize));
+        std::alloc::System.dealloc(ptr, layout)
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+        Self::count(layout.size() as isize);
+        std::alloc::System.alloc_zeroed(layout)
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new_size: usize) -> *mut u8 {
+        Self::count(new_size as isize - layout.size() as isize);
+        std::alloc::System.realloc(ptr, layout, new_size)
+    }
+}
