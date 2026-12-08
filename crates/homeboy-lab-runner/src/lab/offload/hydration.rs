@@ -322,7 +322,7 @@ fn hydrate_workspace(
         for step in &plan {
             output.steps.push(LabWorkspaceHydrationStep {
                 provider_id: step.provider_id.clone(),
-                command: runner_hydration_command(&step.invocation)?,
+                command: hydration_step_command(&step.invocation),
                 package_root: Some(dependency_root(remote_path, step)?),
                 cache: Some(HydrationCacheStatus::Hit),
                 exit_code: 0,
@@ -413,7 +413,7 @@ fn hydrate_workspace(
         let wrapped = cache_command(&runner, plan_step, &command, false)?;
         let is_wrapped = wrapped.is_some();
         let options = hydration_runner_exec_options(
-            wrapped.unwrap_or_else(|| command.clone()),
+            wrapped.unwrap_or(command),
             &component_root,
             run_ids.next()?,
         );
@@ -428,7 +428,7 @@ fn hydrate_workspace(
         };
         let step = LabWorkspaceHydrationStep {
             provider_id: plan_step.provider_id.clone(),
-            command,
+            command: hydration_step_command(&plan_step.invocation),
             package_root: Some(component_root),
             cache: Some(cache),
             exit_code,
@@ -875,6 +875,28 @@ trap 'rmdir -- "$probe_dir"' EXIT
         .with_retryable(true));
     }
     Ok(())
+}
+
+/// The logical step recorded for operators: the provider argv with an
+/// extension entrypoint shown at its runner-local path, without the guard
+/// wrapper whose error text reads like a failure even when the step succeeds.
+fn hydration_step_command(invocation: &deps::DependencyInstallInvocation) -> Vec<String> {
+    match invocation {
+        deps::DependencyInstallInvocation::Argv { argv } => argv.clone(),
+        deps::DependencyInstallInvocation::ExtensionEntrypoint {
+            extension_id,
+            entrypoint,
+            argv,
+            entrypoint_index,
+        } => {
+            let mut command = argv.clone();
+            command.insert(
+                (*entrypoint_index).min(argv.len()),
+                format!("~/.config/homeboy/extensions/{extension_id}/{entrypoint}"),
+            );
+            command
+        }
+    }
 }
 
 /// Convert the controller-created declaration into runner-owned argv. Extension
@@ -2511,6 +2533,14 @@ esac
                 entrypoint_index: 1,
             };
 
+            assert_eq!(
+                hydration_step_command(&invocation),
+                [
+                    "sh".to_string(),
+                    format!("~/.config/homeboy/extensions/{extension_id}/{entrypoint}"),
+                    "install".to_string(),
+                ]
+            );
             let command = runner_hydration_command(&invocation).expect("runner command");
             assert!(!command
                 .join(" ")

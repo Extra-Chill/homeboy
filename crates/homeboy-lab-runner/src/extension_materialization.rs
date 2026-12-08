@@ -268,10 +268,18 @@ struct LabExtensionCacheBuild<'a> {
     shared_assets: &'a [(String, PathBuf, String)],
 }
 
-/// The cache key covers the extension and every shared asset it is hydrated
-/// beside, so a changed asset gets a fresh, re-verified build.
+/// Version of the cache entry layout the materializer produces. Bump it when
+/// entries built by an older materializer are wrong: v2 entries keep symlinks
+/// that v1 snapshot streaming flattened into copies of their targets.
+const LAB_EXTENSION_CACHE_FORMAT: &str = "lab-extension-cache-v2";
+
+/// The cache key covers the materializer format, the extension, and every
+/// shared asset it is hydrated beside, so a changed asset gets a fresh,
+/// re-verified build.
 fn lab_extension_cache_key(content_hash: &str, assets: &[(String, PathBuf, String)]) -> String {
     let mut hasher = homeboy_engine_primitives::content_hash::Sha256::default();
+    hasher.update(LAB_EXTENSION_CACHE_FORMAT.as_bytes());
+    hasher.update([0]);
     hasher.update(content_hash.as_bytes());
     for (path, _, hash) in assets {
         hasher.update([0]);
@@ -521,6 +529,12 @@ mod lab_job_overlay_tests {
             shared_assets: Vec::new(),
             isolated_home_paths: Vec::new(),
         }
+    }
+
+    #[test]
+    fn lab_extension_cache_key_rejects_v1_entries() {
+        let v1 = homeboy_engine_primitives::content_hash::sha256_hex(b"sha256:abc");
+        assert_ne!(lab_extension_cache_key("sha256:abc", &[]), v1);
     }
 
     #[test]

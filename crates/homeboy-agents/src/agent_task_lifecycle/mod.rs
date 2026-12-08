@@ -99,7 +99,10 @@ pub use cook_run_state::{
     CookRunStatus, LiveGateOwner, UnsettledSuccess, LIVE_GATE_HEARTBEAT_WINDOW_SECONDS,
 };
 pub use detached_handoff::*;
-pub(crate) use durable_progress::durable_progress_gate_supervision;
+pub(crate) use durable_progress::{
+    durable_progress_gate_supervision, end_promotion_progress_in_store,
+    orphaned_promotion_progress, with_durable_promotion_progress,
+};
 pub use durable_progress::{
     record_promotion_gate_start_in_store, record_promotion_progress_in_store, PromotionGatePosition,
 };

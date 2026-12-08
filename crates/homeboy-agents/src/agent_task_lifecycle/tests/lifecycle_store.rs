@@ -142,6 +142,104 @@ fn status_repairs_legacy_cook_schedulers_before_strict_decode() {
     assert_eq!(raw.get_run("queued").unwrap().unwrap(), migrated);
 }
 
+/// #20411: opening a store that builds before the fix left behind closes the
+/// promotion progress of settled runs whose promotion owner is dead, once,
+/// and leaves a live promotion and an unsettled run alone.
+#[test]
+fn store_repair_closes_orphaned_promotion_progress_of_settled_runs() {
+    use crate::agent_task_lifecycle::{cook_live_phase, RunOwnerRole, StoredRunOwner};
+    use rusqlite::{params, Connection};
+
+    let context = homeboy_core::test_support::HermeticTestContext::new();
+    let store = AgentTaskLifecycleStore::new(context.path_roots());
+    store.open_observation_initialized().unwrap();
+    let mut dead = std::process::Command::new("true").spawn().unwrap();
+    let dead_pid = dead.id();
+    dead.wait().unwrap();
+    let cases = [
+        (
+            "stale-succeeded",
+            RunExecutionState::Succeeded,
+            Some(dead_pid),
+        ),
+        (
+            "stale-cancelled",
+            RunExecutionState::Cancelled,
+            Some(dead_pid),
+        ),
+        // Builds before run owners recorded none; nothing carries it.
+        (
+            "stale-unowned",
+            RunExecutionState::CandidateRecoverable,
+            None,
+        ),
+        (
+            "live-promotion",
+            RunExecutionState::Succeeded,
+            Some(std::process::id()),
+        ),
+        ("unsettled", RunExecutionState::Running, Some(dead_pid)),
+    ];
+    for (run_id, state, owner) in cases {
+        let mut attempt = record(&store, run_id, "keep");
+        attempt.set_state_for_test(state);
+        attempt.metadata["promotion_progress"] = json!({
+            "active": true,
+            "phase": "gate",
+            "gate": "npm test",
+            "updated_at": "2026-11-28T00:00:00Z",
+        });
+        if let Some(owner) = owner {
+            attempt.set_run_owner_for_test(StoredRunOwner::for_test(
+                RunOwnerRole::Promotion,
+                owner,
+                homeboy_core::process::process_start_identity(owner)
+                    .ok()
+                    .flatten()
+                    .filter(|_| owner == std::process::id()),
+            ));
+        }
+        store.write_record(&attempt).unwrap();
+    }
+    // The store as builds before the repair left it.
+    let db = Connection::open(store.observation_db_path()).unwrap();
+    db.pragma_update(None, "user_version", 1).unwrap();
+    for (run_id, ..) in cases {
+        db.execute(
+            r#"UPDATE runs SET metadata_json = json_set(metadata_json,
+                '$.agent_task_run.metadata.promotion_progress.active', json('true')) WHERE id = ?1"#,
+            params![run_id],
+        )
+        .unwrap();
+    }
+
+    for (run_id, _, _) in cases {
+        let attempt = store.read_record(run_id).unwrap();
+        let progress = &attempt.metadata["promotion_progress"];
+        let repaired = run_id.starts_with("stale-");
+        assert_eq!(progress["active"], !repaired, "{run_id}: {progress}");
+        assert_eq!(progress["gate"], "npm test");
+        assert_eq!(attempt.metadata["store_marker"], "keep");
+        if repaired {
+            assert_eq!(progress["phase"], "terminal");
+            assert!(cook_live_phase(&attempt).is_none(), "{run_id}");
+        }
+    }
+    let version: i64 = db
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 2);
+    // The repair runs once: a later open leaves the rows as they are.
+    let live = store.read_record("live-promotion").unwrap();
+    let raw =
+        homeboy_core::observation::ObservationStore::open_readonly_in_roots(&context.path_roots())
+            .unwrap();
+    let unsettled = raw.get_run("unsettled").unwrap().unwrap();
+    store.open_observation_initialized().unwrap();
+    assert_eq!(store.read_record("live-promotion").unwrap(), live);
+    assert_eq!(raw.get_run("unsettled").unwrap().unwrap(), unsettled);
+}
+
 #[test]
 fn annotations_use_the_current_revision_and_only_commit_when_requested() {
     let context = homeboy_core::test_support::HermeticTestContext::new();

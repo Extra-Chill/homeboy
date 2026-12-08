@@ -4,6 +4,21 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.536.10] - 2026-12-08
+
+### Fixed
+- preserve symlinks in snapshot archives and rebuild flattened extension caches
+- enforce the configured reconstructable-artifact reserve and prune Homeboy's data root before refusing
+- report findings as findings when one producer fails to run
+- resolve phpcs.xml.dist refs relative to the ruleset file
+
+## [0.536.9] - 2026-12-08
+
+### Fixed
+- stop the attached Lab job wait from retaining and re-copying its event log
+- clear promotion_progress.active when a promotion ends or its run settles
+- accept green regate proof after lab transport failure
+
 ## [0.536.8] - 2026-12-08
 
 ### Changed

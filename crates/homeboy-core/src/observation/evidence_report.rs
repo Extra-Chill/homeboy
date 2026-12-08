@@ -948,8 +948,15 @@ fn artifact_size_bytes(artifact: &ArtifactRecord) -> u64 {
 pub fn evidence_failure_summary(run: &RunRecord) -> EvidenceFailureSummary {
     let metadata = &run.metadata_json;
     let exit_code = metadata.get("exit_code").and_then(|value| value.as_i64());
+    // A run that records a structured failure (for example a lint verdict)
+    // names it as the failure error when it carries no command error.
     let error = metadata
         .get("error")
+        .or_else(|| {
+            metadata
+                .get("failure")
+                .and_then(|failure| failure.get("summary"))
+        })
         .and_then(|value| value.as_str())
         .map(str::to_string);
     let mut hints = string_array(metadata.get("hints"));

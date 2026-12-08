@@ -2600,3 +2600,37 @@ fn snapshot_git_subdirectory_gate_candidate_verifies_at_repository_root() {
         );
     });
 }
+
+#[test]
+#[cfg(unix)]
+fn copy_snapshot_to_directory_preserves_relative_symlinks() {
+    crate::test_support::with_isolated_home(|_| {
+        let source = tempfile::tempdir().expect("source workspace");
+        let destination = tempfile::tempdir().expect("destination workspace");
+        fs::create_dir_all(source.path().join("node_modules/tool/bin")).expect("tool dir");
+        fs::create_dir_all(source.path().join("node_modules/.bin")).expect("bin dir");
+        fs::write(source.path().join("node_modules/tool/bin/tool.js"), "x\n").expect("tool");
+        let links = [
+            ("node_modules/.bin/tool", "../tool/bin/tool.js"),
+            ("node_modules/tool-link", "tool"),
+        ];
+        for (link, target) in links {
+            std::os::unix::fs::symlink(target, source.path().join(link)).expect("symlink");
+        }
+
+        copy_snapshot_to_directory(source.path(), destination.path(), &[]).expect("snapshot");
+
+        for (link, target) in links {
+            let path = destination.path().join(link);
+            assert!(
+                fs::symlink_metadata(&path).expect(link).is_symlink(),
+                "{link}"
+            );
+            assert_eq!(
+                fs::read_link(&path).expect(link),
+                Path::new(target),
+                "{link}"
+            );
+        }
+    });
+}

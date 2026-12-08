@@ -634,7 +634,7 @@ fn execute_uncached_build_component(
     // Every directly-owned component build reaches this executor, including
     // dependency and artifact-input rebuilds. Admit its declared reconstructable
     // output before either a pre-build hook or the build command can allocate.
-    homeboy_core::cleanup::admit_reconstructable_artifact_work(vec![validated_path.clone()])?;
+    homeboy_core::cleanup::admit_reconstructable_artifact_work(vec![validated_path.clone()], None)?;
 
     // Run pre-build script if extension provides one
     if let Some((exit_code, stderr)) = run_pre_build_scripts(build_context)? {
