@@ -982,6 +982,9 @@ fn register_startup_providers_after_reconcile(
     crate::commands::agent_task::history::register_task_history_resource();
     crate::commands::route::register_execution_orchestration();
     crate::agents::agent_task_service::register_controller_upgrade_admission_provider();
+    // Terminal-run retention prunes a Cook's directory only once the Cook
+    // layer says it settled.
+    crate::agents::agent_task_service::register_cook_retention();
     // New orchestration submissions share one versioned lifecycle driver.
     crate::agents::agent_task_service::register_work_job_driver();
     // A detached Cook is a daemon `step`: the daemon spawns it with the

@@ -60,6 +60,26 @@ reconsiders blocked runs. `removed_run_count` measures record compaction;
 `estimated_bytes` and `reclaimed_bytes` measure logical artifact and lifecycle
 bytes, not space released by SQLite or physical filesystem blocks.
 
+## Released run and Cook directories
+
+Once the rows are exhausted, the same pass walks the file-backed state of runs
+it has already released, in name order, within the page size and deadline:
+
+- `agent-task-runs/<run>/` is removed when the store has no row for it, no
+  active task worktree claims it, and the directory is older than the
+  agent-task retention window.
+- `agent-task-cooks/<cook>/` is removed when the directory is older than that
+  window and the Cook layer reports it settled: its recipe is readable, every
+  attempt it declares is gone from the store, it owns no live run or
+  continuation, and no controller holds its driver lock. Unreadable recipes
+  keep the directory.
+
+The walk position is part of the same cursor, so an existing backlog drains
+over successive passes. `file_state` in the output reports the planned and
+removed directory counts and bytes. The daemon storage pass runs this category
+on its maintenance cadence; a pass whose budget is already spent still removes
+one item and saves its cursor.
+
 ## Orphaned Artifact Bytes
 
 ```bash
