@@ -102,7 +102,16 @@ const AGENT_TASK_ORCHESTRATION_CANDIDATES_QUERY: &str = r#"
           AND (json_extract(metadata_json, '$.agent_task_run.cook_continuation.work.state')
                    IN (SELECT value FROM json_each(?1))
                OR (?2 AND json_type(metadata_json,
-                       '$.agent_task_run.metadata.promotion_progress.active') = 'true'))
+                       '$.agent_task_run.metadata.promotion_progress.active') = 'true')
+               -- A row over the metadata cap may hold any subtree on these
+               -- paths as an external payload; select it and let the caller's
+               -- verdict decide from the resolved record.
+               OR json_type(metadata_json, '$.metadata_payload') IS NOT NULL
+               OR json_type(metadata_json, '$.agent_task_run.metadata_payload') IS NOT NULL
+               OR json_type(metadata_json, '$.agent_task_run.cook_continuation.metadata_payload') IS NOT NULL
+               OR json_type(metadata_json, '$.agent_task_run.cook_continuation.work.metadata_payload') IS NOT NULL
+               OR json_type(metadata_json, '$.agent_task_run.metadata.metadata_payload') IS NOT NULL
+               OR json_type(metadata_json, '$.agent_task_run.metadata.promotion_progress.metadata_payload') IS NOT NULL)
     )
     ORDER BY started_at DESC, id DESC
     LIMIT ?4
@@ -1997,7 +2006,6 @@ impl ObservationStore {
         Ok(self.list_runs_by_retry_of_page(kind, retry_of, limit)?.runs)
     }
 
-    /// Retry-lineage siblings with an explicit truncation signal.
     /// Agent-task rows that may still owe orchestration work, newest first,
     /// without decoding settled history. The caller applies its own verdict to
     /// every returned row; this only narrows the rows it has to read.
@@ -2023,6 +2031,7 @@ impl ObservationStore {
         collect_rows(rows, "collect agent-task orchestration candidates")
     }
 
+    /// Retry-lineage siblings with an explicit truncation signal.
     pub fn list_runs_by_retry_of_page(
         &self,
         kind: &str,
