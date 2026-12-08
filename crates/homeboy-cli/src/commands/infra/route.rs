@@ -2784,7 +2784,7 @@ fn unmaterialized_admission_state(
             "queued",
             format!("admitted to {runner}; waiting for execution scheduling"),
         ),
-        AdmissionVerdict::Wait { .. } if is_pressure_only(readiness) => (
+        AdmissionVerdict::Wait { .. } if pressure_binds(readiness) => (
             "queued",
             format!("{runner} is under host resource pressure; waiting for it to clear"),
         ),
@@ -2799,17 +2799,14 @@ fn unmaterialized_admission_state(
     }
 }
 
-/// A `capacity_blocked` readiness whose only cause is host pressure: the
-/// runner still publishes free slots, so it is not at capacity (#18377).
-fn is_pressure_only(
+/// A `capacity_blocked` readiness whose binding reason is host pressure
+/// (#18377), as [`AdmissionVerdict::binding_reason`] decides.
+fn pressure_binds(
     readiness: &homeboy::core::parsed_command_preflight::LabReadinessSnapshot,
 ) -> bool {
     readiness.state == runners::LabRunnerReadinessState::CapacityBlocked.as_str()
-        && readiness.reasons.iter().any(|reason| reason == "pressure")
-        && !readiness
-            .reasons
-            .iter()
-            .any(|reason| reason == "capacity_reached")
+        && AdmissionVerdict::binding_reason(readiness.reasons.iter().map(String::as_str))
+            == Some("pressure")
 }
 
 /// The `runner_readiness` a queued Cook admission reports. Readiness labels
@@ -2820,7 +2817,7 @@ fn cook_runner_readiness_label(
     readiness: Option<&homeboy::core::parsed_command_preflight::LabReadinessSnapshot>,
 ) -> &str {
     match readiness {
-        Some(readiness) if is_pressure_only(readiness) => "pressure_blocked",
+        Some(readiness) if pressure_binds(readiness) => "pressure_blocked",
         Some(readiness) => readiness.state.as_str(),
         None => "absent",
     }

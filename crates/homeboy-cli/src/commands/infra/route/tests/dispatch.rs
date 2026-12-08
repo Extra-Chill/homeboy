@@ -3362,12 +3362,14 @@ fn unmaterialized_cook_admission_maps_runner_readiness_to_honest_states() {
         cook_runner_readiness_label(Some(&readiness("capacity_blocked", &["pressure"]))),
         "pressure_blocked"
     );
+    // Pressure binds over exhausted slots: it keeps refusing after a slot
+    // frees (#20378, 18.3c).
     assert_eq!(
         cook_runner_readiness_label(Some(&readiness(
             "capacity_blocked",
             &["capacity_reached", "pressure"]
         ))),
-        "capacity_blocked"
+        "pressure_blocked"
     );
     assert_eq!(
         cook_runner_readiness_label(Some(&readiness("connected_ready", &[]))),

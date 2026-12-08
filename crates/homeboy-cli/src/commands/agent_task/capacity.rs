@@ -288,9 +288,9 @@ fn lab_route_value(
     })
 }
 
-/// The constraint that refuses the next Lab admission. Pressure wins over
-/// slots because it keeps refusing after a slot frees; the detail carries the
-/// measured value against its threshold.
+/// The constraint that refuses the next Lab admission: the binding reason
+/// `AdmissionVerdict::binding_reason` picks. The detail carries the measured
+/// value against its threshold.
 fn lab_admission_hold(
     facts: &LabAdmissionFacts,
     reasons: &[String],
@@ -298,7 +298,12 @@ fn lab_admission_hold(
     active: Option<usize>,
 ) -> Value {
     let recheck = homeboy::core::runner_pressure::CAPACITY_RETRY_AFTER_SECONDS;
-    if reasons.iter().any(|reason| reason == "pressure") {
+    let binding = homeboy::core::admission_verdict::AdmissionVerdict::binding_reason(
+        reasons.iter().map(String::as_str),
+    );
+    let label =
+        binding.and_then(homeboy::core::admission_verdict::AdmissionVerdict::blocking_label);
+    if label == Some("pressure") {
         let detail = homeboy::core::runner_pressure::RunnerPressure::refusal_from_wait_context(
             &json!({ "pressure": facts.pressure }),
         )
@@ -310,7 +315,7 @@ fn lab_admission_hold(
             "recheck_seconds": recheck,
         });
     }
-    if reasons.iter().any(|reason| reason == "capacity_reached") {
+    if label == Some("capacity") {
         return json!({
             "constraint": "slots",
             "detail": format!(
@@ -325,7 +330,7 @@ fn lab_admission_hold(
     let state = facts.readiness_state.as_deref().unwrap_or("not_accepting");
     json!({
         "constraint": "readiness",
-        "detail": reasons.first().map_or(state.to_string(), |reason| format!("{state}: {reason}")),
+        "detail": binding.map_or(state.to_string(), |reason| format!("{state}: {reason}")),
         "clear_condition": "the runner reports connected_ready",
         "recheck_seconds": recheck,
     })

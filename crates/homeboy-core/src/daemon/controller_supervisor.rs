@@ -145,23 +145,8 @@ fn record_queue_wait(
     if duration == 0 {
         return Ok(());
     }
-    let reason = handle
-        .store()
-        .events(job.id)
-        .ok()
-        .and_then(|events| {
-            events
-                .iter()
-                .rev()
-                .filter_map(|event| event.data.as_ref())
-                .find_map(|data| match data["pending_admission_reason"].as_str()? {
-                    "daemon_draining" | "reservation" => Some("lease"),
-                    "capacity" | "capacity_reached" => Some("capacity"),
-                    "pressure" => Some("pressure"),
-                    _ => None,
-                })
-        })
-        .unwrap_or("controller_claim");
+    let events = handle.store().events(job.id).unwrap_or_default();
+    let reason = queue_wait_label(events.iter().rev().filter_map(|event| event.data.as_ref()));
     store.record_phase_spans(
         run_id,
         &format!("controller-queue:{}", job.id),
@@ -179,6 +164,19 @@ fn record_queue_wait(
             }],
         },
     )
+}
+
+/// The blocking label of a controller queue wait: the newest recorded
+/// pending admission reason [`AdmissionVerdict::blocking_label`] names, read
+/// from event data newest first.
+fn queue_wait_label<'a>(data: impl IntoIterator<Item = &'a serde_json::Value>) -> &'static str {
+    data.into_iter()
+        .find_map(|data| {
+            crate::admission_verdict::AdmissionVerdict::blocking_label(
+                data["pending_admission_reason"].as_str()?,
+            )
+        })
+        .unwrap_or("controller_claim")
 }
 
 /// Cancellation that lands before the job is prepared stops whatever work its
@@ -439,4 +437,64 @@ pub(super) fn persist_controller_failure(
     persist_controller_completion(job, false, || {
         job.fail_controller_error(message.clone(), data.clone())
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::queue_wait_label;
+    use crate::admission_verdict::AdmissionVerdict;
+    use crate::daemon::step_job::runner_wait_label;
+    use crate::substrate_wait::admission_blocking_reason;
+    use crate::{Error, ErrorCode};
+
+    /// #20378 (18.3c): the controller queue, a waiting step, and a substrate
+    /// wait label one admission reason the same way, from one owner.
+    #[test]
+    fn admission_reason_labels_agree_across_supervisor_step_job_and_substrate_wait() {
+        for (reason, label) in [
+            ("capacity", "capacity"),
+            ("capacity_reached", "capacity"),
+            ("capacity_unknown", "capacity"),
+            ("pressure", "pressure"),
+            ("reservation", "lease"),
+            ("reservation:hold-1", "lease"),
+            ("daemon_draining", "lease"),
+            ("not_connected", "runner_connect"),
+        ] {
+            assert_eq!(AdmissionVerdict::blocking_label(reason), Some(label));
+            assert_eq!(
+                queue_wait_label([&serde_json::json!({"pending_admission_reason": reason})]),
+                label,
+                "supervisor: {reason}"
+            );
+            assert_eq!(runner_wait_label(reason), label, "step_job: {reason}");
+            let refusal = Error::new(
+                ErrorCode::ValidationInvalidArgument,
+                "refused",
+                serde_json::json!({"admission_reason": reason}),
+            );
+            assert_eq!(
+                admission_blocking_reason(&refusal),
+                label,
+                "substrate_wait: {reason}"
+            );
+        }
+        // An unknown reason gets each site's own fallback.
+        assert_eq!(AdmissionVerdict::blocking_label("daemon_not_fresh"), None);
+        assert_eq!(
+            queue_wait_label([&serde_json::json!({"pending_admission_reason": "other"})]),
+            "controller_claim"
+        );
+        assert_eq!(runner_wait_label("daemon_not_fresh"), "runner_eligibility");
+        // Pressure binds over slots; a reason waiting cannot clear binds first.
+        assert_eq!(
+            AdmissionVerdict::binding_reason(["capacity_reached", "pressure"]),
+            Some("pressure")
+        );
+        assert_eq!(
+            AdmissionVerdict::binding_reason(["pressure", "daemon_not_fresh"]),
+            Some("daemon_not_fresh")
+        );
+        assert_eq!(AdmissionVerdict::binding_reason(std::iter::empty()), None);
+    }
 }

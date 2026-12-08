@@ -128,6 +128,42 @@ impl AdmissionVerdict {
         Self::for_refusal(error.code.as_str(), &error.details)
     }
 
+    /// The bounded wait/telemetry label for one admission reason, if it
+    /// names a known blocking kind. `reservation:<id>` names its holder.
+    /// Callers choose their own label for an unknown reason.
+    pub fn blocking_label(reason: &str) -> Option<&'static str> {
+        match reason.split(':').next().unwrap_or(reason) {
+            "capacity" | "capacity_reached" | "capacity_unknown" => Some("capacity"),
+            "pressure" => Some("pressure"),
+            "lease" | "daemon_draining" | "reservation" => Some("lease"),
+            "not_connected" => Some("runner_connect"),
+            _ => None,
+        }
+    }
+
+    /// The reason that binds a refusal set, so every reporter names the same
+    /// one. A reason waiting cannot clear binds first; then pressure, which
+    /// keeps refusing after a slot frees, wins over capacity; then any other
+    /// reason in the order given.
+    pub fn binding_reason<'a>(reasons: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+        let rank = |reason: &str| {
+            if !TRANSIENT_ADMISSION_REASONS.contains(&reason) {
+                0
+            } else {
+                match Self::blocking_label(reason) {
+                    Some("pressure") => 1,
+                    Some("capacity") => 2,
+                    _ => 3,
+                }
+            }
+        };
+        reasons
+            .into_iter()
+            .enumerate()
+            .min_by_key(|(index, reason)| (rank(reason), *index))
+            .map(|(_, reason)| reason)
+    }
+
     pub fn is_wait(&self) -> bool {
         matches!(self, Self::Wait { .. })
     }
