@@ -99,11 +99,13 @@ pub fn preflight_pr_with_backend<B: AgentTaskPrFinalizationBackend + ?Sized>(
     finalize_pr_with_backend_mode(options, backend, false, lifecycle_store, || Ok(()))
 }
 
+/// Read an existing PR's body and carry its issue relationships into the
+/// dossier. Returns the body so the update can keep it.
 fn reconcile_existing_pr_body<B: AgentTaskPrFinalizationBackend + ?Sized>(
     backend: &mut B,
     options: &mut AgentTaskPrFinalizationOptions,
     existing: &AgentTaskPrRef,
-) -> Result<()> {
+) -> Result<Option<String>> {
     let existing_body = backend.open_pr_body(
         options.component_id.as_deref(),
         &options.path,
@@ -114,7 +116,35 @@ fn reconcile_existing_pr_body<B: AgentTaskPrFinalizationBackend + ?Sized>(
         &existing.url,
         existing_body.as_deref().unwrap_or_default(),
     );
-    Ok(())
+    Ok(existing_body)
+}
+
+const MANAGED_BODY_START: &str = "<!-- homeboy:publication:start -->";
+const MANAGED_BODY_END: &str = "<!-- homeboy:publication:end -->";
+
+/// The PR body to write. Homeboy owns only its marked section: a section it
+/// wrote earlier is refreshed in place, and a body a person wrote is kept with
+/// the publication appended below it (#20431). An empty body, or one Homeboy
+/// rendered before the markers existed, is Homeboy's to replace.
+fn managed_pr_body(existing: Option<&str>, rendered: &str) -> String {
+    let section = format!("{MANAGED_BODY_START}\n{rendered}\n{MANAGED_BODY_END}");
+    let existing = existing.unwrap_or_default();
+    if let (Some(start), Some(end)) = (
+        existing.find(MANAGED_BODY_START),
+        existing.find(MANAGED_BODY_END),
+    ) {
+        if start < end {
+            return format!(
+                "{}{section}{}",
+                &existing[..start],
+                &existing[end + MANAGED_BODY_END.len()..]
+            );
+        }
+    }
+    if existing.trim().is_empty() || existing.contains("<a id=\"cook-run\"></a>") {
+        return section;
+    }
+    format!("{}\n\n{section}", existing.trim_end())
 }
 
 /// Update the body and title without changing the existing PR's review state.
@@ -214,6 +244,11 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
     lifecycle_store: &crate::agent_task_lifecycle::AgentTaskLifecycleStore,
     checkpoint: impl FnOnce() -> Result<()>,
 ) -> Result<AgentTaskPrFinalizationReport> {
+    // Everything before the commit: proof validation, base resolution, PR
+    // lookup and target observation. Without a span this time was invisible
+    // inside `publish.finalization` (#20431).
+    let prepare = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+        .into_guard("publish.finalization.prepare");
     if options.gate_failed_draft {
         if options.manual_finalization {
             return Err(Error::validation_invalid_argument(
@@ -449,6 +484,8 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
             durable_acceptance,
         ));
     }
+    let lookup = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+        .into_guard("publish.finalization.prepare.lookup_pr");
     let existing = backend.find_open_pr(
         options.component_id.as_deref(),
         &options.path,
@@ -467,7 +504,11 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
             }
         }
     }
-    let target = target::observe_publication_target(backend, &options, &head, &base.sha)?;
+    drop(lookup);
+    let target = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+        .time("publish.finalization.prepare.target", || {
+            target::observe_publication_target(backend, &options, &head, &base.sha)
+        })?;
     intent.target.publication_base_sha = target.live_sha.clone();
     intent.target.publication_base_behind_by = target.behind_by;
     if let Some(verified_base) = options.review_dossier.verified_base.as_mut() {
@@ -478,6 +519,7 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
         verified_base.behind_by = target.behind_by;
     }
     let dates = backend.candidate_dates(&options.path, &candidate.candidate_sha)?;
+    drop(prepare);
     let mut timing = homeboy_engine_primitives::phase_timing::PhaseTimer::current();
     let original_commit = timing.time("publish.finalization.commit", || {
         backend.publish_tree(
@@ -561,13 +603,17 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
             base.base_move = base_move;
         }
     }
-    if let Some(pr) = &existing {
-        reconcile_existing_pr_body(backend, &mut options, pr)?;
-    }
-    let body = render_review_dossier_for_worktree(
-        &options.review_dossier,
-        &options.review_profile,
-        std::path::Path::new(&options.path),
+    let existing_body = match &existing {
+        Some(pr) => reconcile_existing_pr_body(backend, &mut options, pr)?,
+        None => None,
+    };
+    let body = managed_pr_body(
+        existing_body.as_deref(),
+        &render_review_dossier_for_worktree(
+            &options.review_dossier,
+            &options.review_profile,
+            std::path::Path::new(&options.path),
+        ),
     );
     checkpoint()?;
     let commit_sha = published_sha.as_str();
@@ -610,11 +656,14 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
                 };
                 newly_created = false;
                 draft = adopted.is_draft;
-                reconcile_existing_pr_body(backend, &mut options, &adopted)?;
-                let body = render_review_dossier_for_worktree(
-                    &options.review_dossier,
-                    &options.review_profile,
-                    std::path::Path::new(&options.path),
+                let adopted_body = reconcile_existing_pr_body(backend, &mut options, &adopted)?;
+                let body = managed_pr_body(
+                    adopted_body.as_deref(),
+                    &render_review_dossier_for_worktree(
+                        &options.review_dossier,
+                        &options.review_profile,
+                        std::path::Path::new(&options.path),
+                    ),
                 );
                 update_existing_pr(backend, &options, &adopted, &body)
             }
