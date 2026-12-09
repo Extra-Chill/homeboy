@@ -791,14 +791,22 @@ fn create_with_store_unlocked(
         .iter()
         .filter(|registration| registration.path != desired_path)
     {
-        if registration.prunable && !registration.path.exists() {
-            if !remove_exact_stale_worktree_registration(&source_checkout, &registration.path)? {
-                return Err(branch_ownership_error(&options.branch, registration));
+        match branch_claimant(store_dir, &options.branch, registration)? {
+            BranchClaimant::Stale => {
+                if !remove_exact_stale_worktree_registration(&source_checkout, &registration.path)?
+                {
+                    return Err(branch_ownership_error(&options.branch, registration));
+                }
             }
-        } else {
-            let claimant =
-                reclaim_finalized_branch_claimant(store_dir, &options.branch, registration)?;
-            reclaimed_claimants.push(claimant);
+            BranchClaimant::Finished(record) => {
+                let claimant = reclaim_finalized_branch_claimant(
+                    store_dir,
+                    &options.branch,
+                    registration,
+                    *record,
+                )?;
+                reclaimed_claimants.push(claimant);
+            }
         }
         pruned_stale_claimant = true;
     }
@@ -1613,24 +1621,29 @@ pub(super) fn verify_create_record_identity(
     Ok(())
 }
 
-/// Remove the finished task worktree holding `branch` at another path, and
-/// return its evidence. "Finished" means its lifecycle owner recorded a
-/// terminal disposition and no live lease or claim still owns the workspace.
-///
-/// A clean, pushed claimant goes through the guarded finalized-removal path.
-/// Any other finished claimant holds residue from its terminal attempt (#20217
-/// class: staged gate edits, unpushed commits): its work is snapshotted under
-/// `refs/homeboy/preserved/` first, exactly like an orphan at admission
-/// (#20023), and the snapshot ref is recorded in the evidence.
-///
-/// Anything else holding the branch keeps refusing: an unrecorded checkout, a
-/// record whose owner has not recorded a terminal disposition, a live owner,
-/// or a live cwd.
-fn reclaim_finalized_branch_claimant(
+/// A Git worktree, other than the one creation would use, that holds a
+/// branch and does not refuse creation.
+enum BranchClaimant {
+    /// Its path is gone and Git reports it prunable: stale residue (#19787).
+    Stale,
+    /// A finished task worktree: its lifecycle owner recorded a terminal
+    /// disposition and no live lease or claim still owns the workspace.
+    Finished(Box<TaskWorktreeRecord>),
+}
+
+/// Judge one worktree holding `branch` at a path other than the one creation
+/// would use. Anything that is neither stale nor finished refuses creation:
+/// an unrecorded checkout, a record whose owner has not recorded a terminal
+/// disposition, or a live owner. Creation and its read-only plan both ask
+/// this, so a preview refuses exactly the claimants creation refuses.
+fn branch_claimant(
     store_dir: &Path,
     branch: &str,
     registration: &BranchWorktreeRegistration,
-) -> Result<WorktreeReclaimedClaimant> {
+) -> Result<BranchClaimant> {
+    if registration.prunable && !registration.path.exists() {
+        return Ok(BranchClaimant::Stale);
+    }
     let refusal = |reason: String| claimant_refusal(branch, registration, Some(reason));
     let (records, _) = scan_registry(store_dir)?;
     let Some(record) = records.into_iter().find(|record| {
@@ -1646,6 +1659,44 @@ fn reclaim_finalized_branch_claimant(
             record.id
         )));
     }
+    Ok(BranchClaimant::Finished(Box::new(record)))
+}
+
+/// Refuse a planned creation of `branch` at `desired_path` when another Git
+/// worktree holds the branch and creation would refuse it. Read-only.
+pub(super) fn refuse_claimed_branch(
+    store_dir: &Path,
+    source_checkout: &Path,
+    branch: &str,
+    desired_path: &Path,
+) -> Result<()> {
+    let desired_path = normalize_missing_path(desired_path);
+    for registration in branch_worktree_registrations(source_checkout, branch)?
+        .iter()
+        .filter(|registration| registration.path != desired_path)
+    {
+        branch_claimant(store_dir, branch, registration)?;
+    }
+    Ok(())
+}
+
+/// Remove the finished task worktree holding `branch` at another path, and
+/// return its evidence. `branch_claimant` judged it finished.
+///
+/// A clean, pushed claimant goes through the guarded finalized-removal path.
+/// Any other finished claimant holds residue from its terminal attempt (#20217
+/// class: staged gate edits, unpushed commits): its work is snapshotted under
+/// `refs/homeboy/preserved/` first, exactly like an orphan at admission
+/// (#20023), and the snapshot ref is recorded in the evidence.
+///
+/// A finished claimant still in use (a live cwd or build lock) keeps refusing.
+fn reclaim_finalized_branch_claimant(
+    store_dir: &Path,
+    branch: &str,
+    registration: &BranchWorktreeRegistration,
+    record: TaskWorktreeRecord,
+) -> Result<WorktreeReclaimedClaimant> {
+    let refusal = |reason: String| claimant_refusal(branch, registration, Some(reason));
     let remove = |record: &TaskWorktreeRecord, force: bool| {
         remove_with_store_unlocked_until(
             WorktreeRemoveOptions {
@@ -1696,12 +1747,18 @@ fn claimant_refusal(
         format!("registration={}", registration.status),
     ];
     tried.extend(reason);
-    Error::validation_invalid_argument(
+    let mut error = Error::validation_invalid_argument(
         "branch",
         "Declared branch is already claimed by another Git worktree path",
         Some(branch.to_string()),
         Some(tried),
-    )
+    );
+    error.details["branch_claim"] = serde_json::json!({
+        "branch": branch,
+        "owner_path": registration.path,
+        "registration": registration.status,
+    });
+    error
 }
 
 fn create_evidence(
