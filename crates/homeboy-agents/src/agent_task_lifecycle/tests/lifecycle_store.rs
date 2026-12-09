@@ -228,7 +228,7 @@ fn store_repair_closes_orphaned_promotion_progress_of_settled_runs() {
     let version: i64 = db
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 2);
+    assert_eq!(version, 3);
     // The repair runs once: a later open leaves the rows as they are.
     let live = store.read_record("live-promotion").unwrap();
     let raw =

@@ -1,8 +1,10 @@
 //! Repair v32 lifecycle payloads in place. Repair 1 rewrites the payloads
 //! written before #19981 removed `Scheduled`. Repair 2 closes the promotion
 //! progress of settled agent-task runs whose promotion owner is dead, which
-//! builds before #20411 left active forever. These are data repairs, not
-//! schema upgrades or lifecycle transitions.
+//! builds before #20411 left active forever. Repair 3 stamps `metadata.cook_id`
+//! on runs a Cook recipe declares, so a Cook attempt resolves its recipe
+//! without scanning every recipe (#16368). These are data repairs, not schema
+//! upgrades or lifecycle transitions.
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
@@ -15,7 +17,7 @@ use crate::{Error, Result};
 
 // The schema version lives in schema_migrations. Reserve user_version for
 // within-schema data repairs, which must commit with their rewritten rows.
-const REPAIRED_VERSION: i64 = 2;
+const REPAIRED_VERSION: i64 = 3;
 const OPERATION: &str = "repair legacy agent-task lifecycle payloads";
 
 pub(super) fn mark_repaired(connection: &Connection) -> Result<()> {
@@ -69,6 +71,29 @@ impl ObservationStore {
                     replacements.push((id, self.serialize_with_payloads(&metadata)?));
                 }
             }
+            for (id, cook_id) in recipe_attempt_owners(self)? {
+                let raw: Option<String> = tx
+                    .query_row(
+                        "SELECT metadata_json FROM runs WHERE id = ?1 AND kind = 'agent-task'",
+                        [&id],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(sqlite_error(OPERATION))?;
+                let Some(raw) = raw else { continue };
+                let staged = replacements
+                    .iter()
+                    .position(|(staged, _)| *staged == id)
+                    .map(|index| replacements.swap_remove(index).1);
+                let mut metadata: Value = serde_json::from_str(staged.as_deref().unwrap_or(&raw))
+                    .map_err(|error| {
+                    Error::internal_json(error.to_string(), Some(id.clone()))
+                })?;
+                let stamped = stamp_cook_id(self, &mut metadata, &cook_id)?;
+                if stamped || staged.is_some() {
+                    replacements.push((id, self.serialize_with_payloads(&metadata)?));
+                }
+            }
             for (id, metadata) in replacements {
                 tx.execute(
                     "UPDATE runs SET metadata_json = ?1 WHERE id = ?2",
@@ -89,6 +114,56 @@ fn inline_reference(store: &ObservationStore, value: &mut Value) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Every `run_id -> cook_id` that a durable Cook recipe declares. Unreadable
+/// recipes declare nothing.
+fn recipe_attempt_owners(store: &ObservationStore) -> Result<Vec<(String, String)>> {
+    let Some(root) = store.data_root().map(|root| root.join("agent-task-cooks")) else {
+        return Ok(Vec::new());
+    };
+    let Ok(entries) = std::fs::read_dir(&root) else {
+        return Ok(Vec::new());
+    };
+    let mut owners = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(raw) = std::fs::read_to_string(entry.path().join("recipe.json")) else {
+            continue;
+        };
+        let Ok(recipe) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let Some(cook_id) = recipe["cook_id"].as_str() else {
+            continue;
+        };
+        for attempt in recipe["attempts"].as_array().into_iter().flatten() {
+            if let Some(run_id) = attempt["run_id"].as_str() {
+                owners.push((run_id.to_string(), cook_id.to_string()));
+            }
+        }
+    }
+    Ok(owners)
+}
+
+/// Record the declaring Cook on a run whose record carries no `cook_id`.
+fn stamp_cook_id(store: &ObservationStore, metadata: &mut Value, cook_id: &str) -> Result<bool> {
+    inline_reference(store, metadata)?;
+    let Some(record) = metadata.get_mut("agent_task_run") else {
+        return Ok(false);
+    };
+    inline_reference(store, record)?;
+    let Some(record_metadata) = record.get_mut("metadata") else {
+        return Ok(false);
+    };
+    inline_reference(store, record_metadata)?;
+    let Some(record_metadata) = record_metadata.as_object_mut() else {
+        return Ok(false);
+    };
+    if record_metadata.contains_key("cook_id") {
+        return Ok(false);
+    }
+    record_metadata.insert("cook_id".into(), json!(cook_id));
+    Ok(true)
 }
 
 fn repair_scheduler(
