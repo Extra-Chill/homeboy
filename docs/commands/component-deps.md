@@ -12,12 +12,34 @@ homeboy component deps <COMMAND>
 
 - `status` — inspect dependency constraints and locked package versions
 - `install` — install dependencies through detected providers
+- `hydrate [component] [--path <path>]` — prepare a checkout's dependencies, restoring from the lockfile-keyed output cache when possible
 - `update` — update one package through its dependency provider
 - `stack status` — list declared dependency stack edges
 - `stack plan <upstream>` — plan downstream updates for a merged upstream component or repo
 - `stack apply <upstream> [--to <constraint>] [--dry-run]` — run declared update, post-update, and test commands in dependency order
 - `stack outdated [component]` — report declared edges against each source's newest release
 - `stack refresh [component] [--path <path>] [--dry-run] [--no-install]` — roll declared edges forward to each source's newest release
+
+## Preparing a dev worktree (`hydrate`)
+
+`homeboy component deps hydrate [component] --path <worktree>` is the way to
+give a fresh Git worktree its dependencies. It runs the same declared
+hydration pipeline Cook uses for Lab workspaces:
+
+- when the provider's lockfile-keyed output cache matches, the declared
+  outputs (`node_modules/`, `vendor/`) are copied into the worktree as real
+  directories;
+- otherwise the provider install runs and its outputs are saved to the cache,
+  so the next worktree of the same lockfile restores instead of reinstalling.
+
+The JSON output reports each provider's `result` (`restored_from_cache`,
+`installed`, or `already_ready`) and the total `elapsed_ms`; `--human` prints
+the same as a short summary. A failed provider install is a command error.
+
+Do not symlink `node_modules/` or `vendor/` from another checkout: the linked
+install follows that checkout's lockfile, not this worktree's, and can drift
+from it — producing failures (for example unresolved imports) that a real
+install does not have.
 
 ## Dependency Stacks
 
