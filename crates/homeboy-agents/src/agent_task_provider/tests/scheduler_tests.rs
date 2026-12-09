@@ -1886,33 +1886,48 @@ fn a_flat_rate_usage_limit_is_classified_rate_limited_and_carries_its_reset_time
     // #13644: "5-hour usage limit reached. Resets in 3hr 3min." (pi-go)
     // is not a generic rate-limit blip Homeboy should retry blindly — it is a
     // known, temporary cap with a computable reset time rotation can act on.
-    let fake = node_pi("failure('5-hour usage limit reached. Resets in 3hr 3min.');");
-    let request = fake.request("task-usage-cap");
-    let provider = fake.provider();
+    // `#20437`: the router reports pool exhaustion as a 401 naming its reset;
+    // that is temporary capacity, not an authentication failure.
+    for (label, message, exact_reset) in [
+        (
+            "pi-go",
+            "5-hour usage limit reached. Resets in 3hr 3min.",
+            None,
+        ),
+        (
+            "router-pools",
+            r#"401 {"type":"error","error":{"type":"authentication_error","message":"no usable account in pools shared for cook-heavy (openai-codex: 2 accounts, anthropic: 4 accounts; next reset 2026-12-09T02:14:33.098Z)"}}"#,
+            Some("2026-12-09T02:14:33.098Z"),
+        ),
+    ] {
+        let fake = node_pi(&format!(
+            "failure({});",
+            serde_json::to_string(message).unwrap()
+        ));
+        let request = fake.request(&format!("task-usage-cap-{label}"));
+        let provider = fake.provider();
 
-    let outcome = run_provider_command(&request, &provider, None);
+        let outcome = run_provider_command(&request, &provider, None);
 
-    assert_eq!(
-        outcome.failure_classification,
-        Some(AgentTaskFailureClassification::RateLimited)
-    );
-    let diagnostic = outcome
-        .diagnostics
-        .iter()
-        .find(|diagnostic| {
-            diagnostic.class
-                == crate::agent_task_provider::AGENT_TASK_PROVIDER_USAGE_CAP_DIAGNOSTIC_CLASS
-        })
-        .expect("usage-cap diagnostic naming the reset time");
-    let reset_at = diagnostic.data["reset_at"]
-        .as_str()
-        .expect("reset_at string")
-        .parse::<chrono::DateTime<chrono::Utc>>()
-        .expect("reset_at is a valid RFC3339 timestamp");
-    assert!(
-        reset_at > chrono::Utc::now(),
-        "the reported reset time must be in the future relative to when the cap was observed"
-    );
+        assert_eq!(
+            outcome.failure_classification,
+            Some(AgentTaskFailureClassification::RateLimited),
+            "{label}"
+        );
+        let reset_at = crate::agent_task_provider::reset_at_from_outcome(&outcome)
+            .unwrap_or_else(|| panic!("{label}: usage-cap diagnostic naming the reset time"));
+        match exact_reset {
+            Some(exact) => assert_eq!(
+                reset_at,
+                exact.parse::<chrono::DateTime<chrono::Utc>>().unwrap(),
+                "{label}"
+            ),
+            None => assert!(
+                reset_at > chrono::Utc::now(),
+                "the reported reset time must be in the future relative to when the cap was observed"
+            ),
+        }
+    }
 }
 
 #[test]

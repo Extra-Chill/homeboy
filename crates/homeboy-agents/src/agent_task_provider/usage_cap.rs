@@ -166,7 +166,8 @@ pub fn reset_at_from_outcome(outcome: &AgentTaskOutcome) -> Option<DateTime<Utc>
 fn usage_cap_phrase_regex() -> &'static Regex {
     static PATTERN: OnceLock<Regex> = OnceLock::new();
     PATTERN.get_or_init(|| {
-        Regex::new(r"(?i)usage[ _-]?(?:limit|cap)").expect("static usage-cap phrase regex")
+        Regex::new(r"(?i)usage[ _-]?(?:limit|cap)|no usable account")
+            .expect("static usage-cap phrase regex")
     })
 }
 
@@ -188,6 +189,16 @@ fn absolute_reset_regex() -> &'static Regex {
     })
 }
 
+fn rfc3339_reset_regex() -> &'static Regex {
+    static PATTERN: OnceLock<Regex> = OnceLock::new();
+    PATTERN.get_or_init(|| {
+        Regex::new(
+            r"(?i)next\s+reset\s+(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))",
+        )
+        .expect("static RFC 3339 reset regex")
+    })
+}
+
 /// Detect a usage-cap signature in provider output text and compute its reset
 /// time relative to `now`.
 ///
@@ -199,9 +210,16 @@ fn absolute_reset_regex() -> &'static Regex {
 /// - relative: "Resets in 3hr 3min."
 /// - absolute: "Resets at 2026-08-27 12:37:03." (treated as UTC; providers do
 ///   not consistently name a timezone in this text)
+/// - router pool exhaustion: "no usable account in pools ... next reset
+///   2026-12-09T02:14:33.098Z" (RFC 3339, `#20437`)
 pub fn detect_usage_cap(text: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
     if !usage_cap_phrase_regex().is_match(text) {
         return None;
+    }
+    if let Some(captures) = rfc3339_reset_regex().captures(text) {
+        return DateTime::parse_from_rfc3339(captures.get(1)?.as_str())
+            .ok()
+            .map(|reset_at| reset_at.with_timezone(&Utc));
     }
     if let Some(captures) = absolute_reset_regex().captures(text) {
         let raw = captures.get(1)?.as_str().replace(' ', "T");
@@ -247,6 +265,16 @@ mod tests {
                 "Usage limit reached for 5 hour. Resets at 2026-08-27 12:37:03.",
                 Some(at(12, 37, 3)),
             ),
+            (
+                r#"401 {"type":"error","error":{"type":"authentication_error","message":"no usable account in pools shared for cook-heavy (openai-codex: 2 accounts, anthropic: 4 accounts; next reset 2026-12-09T02:14:33.098Z)"}}"#,
+                Some(
+                    Utc.with_ymd_and_hms(2026, 12, 9, 2, 14, 33)
+                        .single()
+                        .unwrap()
+                        + chrono::Duration::milliseconds(98),
+                ),
+            ),
+            ("no usable account in pools shared for cook-heavy", None),
             ("429 too many requests, try again shortly", None),
             ("daily usage limit reached", None),
         ] {

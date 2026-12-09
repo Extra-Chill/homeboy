@@ -49,7 +49,11 @@ impl AgentTaskScheduleSupport {
         per_model_concurrency: &HashMap<String, usize>,
         resource_budget: &AgentTaskResourceBudget,
     ) -> Option<usize> {
+        let now = chrono::Utc::now();
         queued.iter().position(|task| {
+            if task.usage_cap_wait_until.is_some_and(|until| until > now) {
+                return false;
+            }
             // An existing workspace is mutable executor state. Keep one task at
             // a time in that directory so a commit range belongs to one task.
             if workspace_is_busy(task, running) {
