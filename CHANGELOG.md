@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.538.7] - 2026-12-09
+
+### Fixed
+- require conventional PR titles for components whose CI runs the release
+
 ## [0.538.6] - 2026-12-09
 
 ### Fixed
