@@ -4,6 +4,12 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.538.5] - 2026-12-09
+
+### Fixed
+- stage, verify, and atomically publish remote gate inputs
+- resolve --repo to the monorepo root when its packages share the remote
+
 ## [0.538.4] - 2026-12-09
 
 ### Fixed
