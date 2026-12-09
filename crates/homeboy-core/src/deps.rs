@@ -17,12 +17,17 @@ mod stack_source;
 mod stack_source_tests;
 mod submodules;
 pub(crate) mod tool_preflight;
+mod worktree_hydration;
 pub use submodules::{
     hydrate_git_submodules, SUBMODULE_HYDRATION_PROVIDER_ID, SUBMODULE_HYDRATION_TIMEOUT,
 };
 pub use tool_preflight::{
     is_nested_repository, missing_dependency_tools, DependencyToolVersionMismatch,
     MissingDependencyTool, PackageManagerVersionCheck,
+};
+pub use worktree_hydration::{
+    hydrate, hydrate_value, DependencyHydrateProvider, DependencyHydrateProviderResult,
+    DependencyHydrateResult,
 };
 #[path = "deps_provider.rs"]
 pub(crate) mod provider;
