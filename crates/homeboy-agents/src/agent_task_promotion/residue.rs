@@ -17,10 +17,13 @@ use serde_json::{json, Value};
 
 pub(crate) const SUPERSEDED_WORKTREE_REF_PREFIX: &str = "refs/homeboy/superseded-worktree";
 
+/// A Cook's own pinned candidate: `refs/homeboy/candidates/<cook>`.
+const COOK_CANDIDATE_REF_PREFIX: &str = "refs/homeboy/candidates/";
+
 /// Ref namespaces whose commits are candidates Homeboy itself produced or
 /// preserved. Their trees identify staged state as Homeboy's own.
 const HOMEBOY_CANDIDATE_REF_PREFIXES: &[&str] = &[
-    "refs/homeboy/candidates/",
+    COOK_CANDIDATE_REF_PREFIX,
     "refs/homeboy/preserved-candidates/",
     "refs/homeboy/superseded/",
     "refs/homeboy/superseded-worktree/",
@@ -78,38 +81,88 @@ pub(crate) fn release_homeboy_residue(
 /// The Homeboy ref whose tree the index exactly is, provided the working tree
 /// holds nothing beyond the index (no unstaged or untracked edits).
 fn homeboy_owned_index(repo: &Path, index_tree: &str) -> Result<Option<String>> {
-    let unstaged = run_git_trimmed(repo, &["diff", "--name-only"])?;
-    let untracked = run_git_trimmed(repo, &["ls-files", "--others", "--exclude-standard"])?;
-    if !unstaged.is_empty() || !untracked.is_empty() {
+    if !index_only(repo)? {
         return Ok(None);
     }
-    let refs = run_git_trimmed(
-        repo,
-        &[
-            "for-each-ref",
-            "--format=%(refname) %(objectname)",
-            "refs/homeboy/",
-        ],
-    )?;
-    for line in refs.lines() {
-        let Some((name, object)) = line.split_once(' ') else {
-            continue;
-        };
-        if !HOMEBOY_CANDIDATE_REF_PREFIXES
-            .iter()
-            .any(|prefix| name.starts_with(prefix))
-        {
-            continue;
-        }
-        if run_git_trimmed(repo, &["rev-parse", &format!("{object}^{{tree}}")])
-            .ok()
-            .as_deref()
-            == Some(index_tree)
-        {
-            return Ok(Some(name.to_string()));
+    homeboy_ref_with_tree(repo, index_tree)
+}
+
+/// Whether every change in the destination is staged: no unstaged or
+/// untracked edits sit beside the index.
+fn index_only(repo: &Path) -> Result<bool> {
+    let unstaged = run_git_trimmed(repo, &["diff", "--name-only"])?;
+    let untracked = run_git_trimmed(repo, &["ls-files", "--others", "--exclude-standard"])?;
+    Ok(unstaged.is_empty() && untracked.is_empty())
+}
+
+/// The Homeboy candidate ref whose commit tree is `tree`, preferring a Cook's
+/// own `refs/homeboy/candidates/<cook>` over preservation snapshots.
+fn homeboy_ref_with_tree(repo: &Path, tree: &str) -> Result<Option<String>> {
+    for prefix in HOMEBOY_CANDIDATE_REF_PREFIXES {
+        let refs = run_git_trimmed(
+            repo,
+            &["for-each-ref", "--format=%(refname) %(objectname)", prefix],
+        )?;
+        for line in refs.lines() {
+            let Some((name, object)) = line.split_once(' ') else {
+                continue;
+            };
+            if run_git_trimmed(repo, &["rev-parse", &format!("{object}^{{tree}}")])
+                .ok()
+                .as_deref()
+                == Some(tree)
+            {
+                return Ok(Some(name.to_string()));
+            }
         }
     }
     Ok(None)
+}
+
+/// The Homeboy candidate a dirty destination holds: the ref whose tree is the
+/// destination tree, and the Cook that ref belongs to when it is a Cook's own
+/// candidate ref. Recovery names it instead of a bare tree mismatch (#20458).
+pub(crate) fn destination_left_by(
+    repo: &Path,
+    destination_tree: &str,
+) -> Option<super::promote::CandidateLeftBy> {
+    let candidate_ref = homeboy_ref_with_tree(repo, destination_tree).ok()??;
+    Some(super::promote::CandidateLeftBy {
+        cook_id: candidate_ref
+            .strip_prefix(COOK_CANDIDATE_REF_PREFIX)
+            .map(str::to_string),
+        candidate_ref,
+    })
+}
+
+/// A Cook that ends without publishing leaves its candidate staged on the
+/// branch head, while its candidate ref already keeps that work. Restore the
+/// destination to the branch head so the leftovers cannot block another
+/// Cook on the same branch (#20458). Only a destination whose changes are all
+/// staged and exactly this Cook's pinned candidate tree is reset; anything
+/// else is left untouched. Returns whether the destination was restored.
+pub(crate) fn restore_unpublished_cook_destination(repo: &Path, cook: &str) -> Result<bool> {
+    let dirty = run_git_trimmed(repo, &["status", "--porcelain", "--untracked-files=all"])?;
+    if dirty.is_empty() || !index_only(repo)? {
+        return Ok(false);
+    }
+    let reference = format!("{}{cook}", COOK_CANDIDATE_REF_PREFIX);
+    let Ok(candidate_tree) = run_git_trimmed(
+        repo,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{reference}^{{tree}}"),
+        ],
+    ) else {
+        return Ok(false);
+    };
+    if run_git_trimmed(repo, &["write-tree"])? != candidate_tree {
+        return Ok(false);
+    }
+    run_git_trimmed(repo, &["reset", "--hard", "--quiet", "HEAD"])?;
+    Ok(true)
 }
 
 /// Record index, working tree and untracked files as one commit on `head`,

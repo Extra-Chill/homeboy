@@ -323,7 +323,7 @@ fn resume_promoted_patch_internal(
         None => capture_gate_verified_base(target_path, options.base_ref.as_deref())?,
     };
     let commit = outcome.candidate.as_ref().expect("admitted candidate");
-    prepare_resume_destination(&options, target_path, previous, &outcome, commit)?;
+    prepare_resume_destination(&options, target_path, previous, commit)?;
     let run = || {
         run_promotion_gates(
             &options,
@@ -462,6 +462,7 @@ pub(crate) fn validate_candidate_commit(
             candidate_sha: candidate.candidate_sha.clone(),
             candidate_tree: tree,
             destination_tree: candidate.tree_sha.clone(),
+            left_by: None,
         }
         .into());
     }
@@ -601,16 +602,17 @@ fn prepare_resume_destination(
     options: &AgentTaskPromotionRequest,
     target_path: &Path,
     previous: &Value,
-    outcome: &AgentTaskOutcome,
     commit: &crate::agent_task::AgentTaskCandidate,
 ) -> Result<()> {
-    // An applied checkpoint normally needs no materialization. A rebased
-    // PR continuation may instead find its destination back at the clean PR
-    // head it started from. Reapply only from that exact recorded base, not
-    // from a destination that contains edits or moved to another branch.
+    // An applied checkpoint normally needs no materialization. A destination
+    // can instead be back at the clean branch head the candidate was staged
+    // on: a rebased PR continuation restarts from it, and a Cook that ended
+    // without publishing restores it (#20458). Reapply only from that exact
+    // recorded base, not from a destination that contains edits or moved to
+    // another branch.
     let mut destination_tree = crate::agent_task_candidate_tree::workspace_tree(target_path)?;
     if destination_tree != commit.tree_sha
-        && can_reapply_rebased_pr_candidate(options, target_path, previous, outcome, commit)
+        && can_reapply_candidate_at_base(options, target_path, previous, commit)
         && run_git_trimmed(target_path, &["rev-parse", "HEAD^{tree}"])? == destination_tree
     {
         super::destination::check_run(target_path, options.source_run_id.as_deref())?;
@@ -622,29 +624,26 @@ fn prepare_resume_destination(
         destination_tree = crate::agent_task_candidate_tree::workspace_tree(target_path)?;
     }
     if destination_tree != commit.tree_sha {
+        let left_by = super::residue::destination_left_by(target_path, &destination_tree);
         return Err(CandidateTreeMismatch {
             candidate_sha: commit.candidate_sha.clone(),
             candidate_tree: commit.tree_sha.clone(),
             destination_tree,
+            left_by,
         }
         .into_resume_error());
     }
     Ok(())
 }
 
-fn can_reapply_rebased_pr_candidate(
+fn can_reapply_candidate_at_base(
     options: &AgentTaskPromotionRequest,
     path: &Path,
     previous: &Value,
-    outcome: &AgentTaskOutcome,
     candidate: &crate::agent_task::AgentTaskCandidate,
 ) -> bool {
     let base = candidate.base_sha.as_str();
-    let pr_head = &outcome.metadata["source_provenance"]["cook_pr_head_resolution"];
     if options.dry_run
-        || outcome.metadata["candidate_harvest_shape"] != "rebased_head_merged"
-        || pr_head["source"] != "fetched_remote_pr_head"
-        || pr_head["remote_head"].as_str() != Some(base)
         || previous.pointer("/target/head").and_then(Value::as_str) != Some(base)
         || previous
             .pointer("/provenance/candidate/fingerprint/tree")
@@ -4321,6 +4320,17 @@ pub struct CandidateTreeMismatch {
     pub candidate_sha: String,
     pub candidate_tree: String,
     pub destination_tree: String,
+    /// The Homeboy candidate the destination holds instead, when its tree is
+    /// one (#20458).
+    pub left_by: Option<CandidateLeftBy>,
+}
+
+/// The candidate ref whose tree a mismatched destination holds, and the Cook
+/// that ref belongs to when it is a Cook's own candidate ref.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct CandidateLeftBy {
+    pub cook_id: Option<String>,
+    pub candidate_ref: String,
 }
 
 impl std::fmt::Display for CandidateTreeMismatch {
@@ -4329,7 +4339,22 @@ impl std::fmt::Display for CandidateTreeMismatch {
             formatter,
             "harvested candidate {} has tree {}, but the promotion destination tree is {}",
             self.candidate_sha, self.candidate_tree, self.destination_tree
-        )
+        )?;
+        if let Some(left_by) = &self.left_by {
+            match &left_by.cook_id {
+                Some(cook) => write!(
+                    formatter,
+                    "; the destination holds Cook {cook}'s changes, kept at {}",
+                    left_by.candidate_ref
+                )?,
+                None => write!(
+                    formatter,
+                    "; the destination holds the Homeboy candidate kept at {}",
+                    left_by.candidate_ref
+                )?,
+            }
+        }
+        Ok(())
     }
 }
 
@@ -4349,6 +4374,7 @@ impl CandidateTreeMismatch {
                 "candidate_sha": self.candidate_sha,
                 "candidate_tree": self.candidate_tree,
                 "destination_tree": self.destination_tree,
+                "left_by": self.left_by,
                 "recovery": { "action": "replace_checkpoint" },
             }),
         )
@@ -4367,6 +4393,7 @@ impl From<CandidateTreeMismatch> for Error {
                 "candidate_sha": mismatch.candidate_sha,
                 "candidate_tree": mismatch.candidate_tree,
                 "destination_tree": mismatch.destination_tree,
+                "left_by": mismatch.left_by,
             }),
         )
         .with_source(mismatch)
@@ -4447,6 +4474,7 @@ impl CandidateGateCheckout {
                     candidate_sha: committed.candidate_sha.clone(),
                     candidate_tree: committed.tree_sha.clone(),
                     destination_tree: fingerprint.tree.clone(),
+                    left_by: None,
                 }
                 .into())
             }
