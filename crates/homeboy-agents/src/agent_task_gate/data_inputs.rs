@@ -48,7 +48,7 @@ pub fn inspect(path: &Path) -> Result<(String, u64, bool)> {
         depth: usize,
         count: &mut usize,
         size: &mut u64,
-        records: &mut Vec<(String, String)>,
+        records: &mut Vec<(String, String, u64)>,
     ) -> Result<()> {
         *count += 1;
         if *count > 65_536 || depth > 24 {
@@ -77,16 +77,10 @@ pub fn inspect(path: &Path) -> Result<(String, u64, bool)> {
                 .to_str()
                 .ok_or_else(|| invalid("input path must be UTF-8"))?
                 .to_string();
-            if !homeboy_engine_primitives::content_hash::is_safe_evidence_relative_path(&relative) {
-                return Err(invalid("unsafe input path"));
-            }
             records.push((
-                relative.clone(),
-                directory_evidence_entry_record(
-                    &relative,
-                    &format!("sha256:{}", sha256_file(path)?),
-                    meta.len(),
-                ),
+                relative,
+                format!("sha256:{}", sha256_file(path)?),
+                meta.len(),
             ));
         } else {
             return Err(invalid(
@@ -111,11 +105,32 @@ pub fn inspect(path: &Path) -> Result<(String, u64, bool)> {
         return Err(invalid("input must be a regular file or directory"));
     }
     let mut records = Vec::new();
-    let mut size = 0;
-    walk(path, path, 0, &mut 0, &mut size, &mut records)?;
+    walk(path, path, 0, &mut 0, &mut 0, &mut records)?;
+    tree_identity(records)
+}
+
+/// The identity of a directory snapshot from its regular-file records
+/// (relative path, `sha256:<hex>`, size). The one owner of the tree digest
+/// rule, whether the files were walked here or listed on a remote runner.
+fn tree_identity(mut records: Vec<(String, String, u64)>) -> Result<(String, u64, bool)> {
+    if records.len() > 65_536 {
+        return Err(invalid("input exceeds entry or depth limit"));
+    }
+    let mut size = 0u64;
+    for (relative, _, bytes) in &records {
+        if !homeboy_engine_primitives::content_hash::is_safe_evidence_relative_path(relative) {
+            return Err(invalid("unsafe input path"));
+        }
+        size = size
+            .checked_add(*bytes)
+            .filter(|size| *size <= MAX_BYTES)
+            .ok_or_else(|| invalid("input exceeds 1 GiB"))?;
+    }
     records.sort_by(|a, b| a.0.cmp(&b.0));
     Ok((
-        directory_evidence_tree_digest(records.iter().map(|r| &r.1)),
+        directory_evidence_tree_digest(records.iter().map(|(relative, digest, bytes)| {
+            directory_evidence_entry_record(relative, digest, *bytes)
+        })),
         size,
         true,
     ))
@@ -195,7 +210,20 @@ impl GateInput {
             .join("input"))
     }
     pub fn verify(&self, path: &Path) -> Result<()> {
-        if inspect(path)? != (self.digest.clone(), self.size_bytes, self.directory) {
+        self.verify_identity(inspect(path)?)
+    }
+    /// Verify a snapshot observed where it lives (a remote runner) from its
+    /// regular-file records: relative path, `sha256:<hex>`, and size. A file
+    /// input is one record with an empty relative path.
+    pub fn verify_records(&self, records: Vec<(String, String, u64)>) -> Result<()> {
+        let identity = match records.as_slice() {
+            [(relative, digest, size)] if relative.is_empty() => (digest.clone(), *size, false),
+            _ => tree_identity(records)?,
+        };
+        self.verify_identity(identity)
+    }
+    fn verify_identity(&self, identity: (String, u64, bool)) -> Result<()> {
+        if identity != (self.digest.clone(), self.size_bytes, self.directory) {
             return Err(invalid("input snapshot digest mismatch"));
         }
         Ok(())
