@@ -411,10 +411,13 @@ pub enum PrTitlePolicy {
 
 impl PrTitlePolicy {
     /// A configured `changelog_target` declares Homeboy's release-generated
-    /// changelog policy: entries come from conventional-commit subjects.
-    /// Without that policy, titles follow the repository's own style.
+    /// changelog policy, and a CI-owned release runs Homeboy's release
+    /// workflow: both derive the bump from conventional-commit subjects.
+    /// Without either policy, titles follow the repository's own style.
     pub fn for_component(component: Option<&homeboy_core::component::Component>) -> Self {
-        if component.is_some_and(|component| component.changelog_target.is_some()) {
+        if component.is_some_and(|component| {
+            component.changelog_target.is_some() || component.release.ci_owns_release()
+        }) {
             Self::ConventionalCommit
         } else {
             Self::Plain

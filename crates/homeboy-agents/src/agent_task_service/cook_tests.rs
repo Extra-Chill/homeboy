@@ -15094,6 +15094,63 @@ fn cook_promotion_finalization_resolves_review_profile_via_recorded_component_id
     });
 }
 
+/// #20471: a component whose CI runs Homeboy's release derives the bump from
+/// commit subjects, so a declared title with no type prefix never reaches the
+/// publisher unchanged; publication stops for `recover --title`, as recovery
+/// itself would.
+#[test]
+fn ci_released_component_never_publishes_a_title_without_a_type_prefix() {
+    homeboy_core::test_support::with_isolated_home(|home| {
+        let checkout = tempfile::tempdir().expect("checkout");
+        homeboy_core::test_support::run_git_fixture_command(checkout.path(), &["init", "-q"]);
+        let registrations = home.path().join(".config/homeboy/components");
+        std::fs::create_dir_all(&registrations).expect("component registrations");
+        std::fs::write(
+            registrations.join("ci-released.json"),
+            serde_json::json!({
+                "local_path": checkout.path(),
+                "remote_url": "https://github.com/example/ci-released.git",
+                "release": { "owner": "ci" },
+            })
+            .to_string(),
+        )
+        .expect("register component");
+
+        let cook_id = "cook-20471";
+        let run_id = "cook-20471-attempt-1";
+        let mut options = batch_cook_options(cook_id, Arc::new(AcceptedDetachedAttemptDispatcher));
+        options.identity.initial_run_id = run_id.to_string();
+        options.identity.initial_plan.tasks[0].executor.model = Some("fixture-model".to_string());
+        options.finalization.title = String::new();
+        options.gates.gate_environment.admitted_component_id = Some("ci-released".to_string());
+        options.finalization.no_finalize = false;
+        project_initial_finalizing_review_form_contract(&mut options)
+            .expect("project review-form contract");
+        persist_initial_recipe(&options).expect("persist recipe");
+        agent_task_lifecycle::submit_plan(&options.identity.initial_plan, Some(run_id))
+            .expect("submit run");
+        let mut aggregate = review_form_aggregate(&options.identity.initial_plan);
+        let prose = "Fold wrappers by geometry alone when their rules are compiled";
+        aggregate.outcomes[0].outputs["review_form"]["pr_title"] = prose.into();
+        agent_task_lifecycle::record_run_aggregate(
+            run_id,
+            &options.identity.initial_plan,
+            &aggregate,
+        )
+        .unwrap();
+        let promotion = promotion_with_existing_path(run_id, checkout.path());
+
+        let error = cook_finalization_options(&options, run_id, &promotion, Vec::new())
+            .expect_err("a title without a type prefix is not published");
+        assert_eq!(error.details["field"], "title");
+        assert!(
+            error.message.contains("recover <ID> --title"),
+            "{}",
+            error.message
+        );
+    });
+}
+
 #[test]
 fn cook_publishes_task_worktree_that_predates_controller_manifest() {
     homeboy_core::test_support::with_isolated_home(|_| {
