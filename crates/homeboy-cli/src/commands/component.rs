@@ -1283,6 +1283,133 @@ mod tests {
         ));
     }
 
+    /// Two fresh worktrees of one commit: the first installs and saves its
+    /// outputs, the second restores real directories from the lockfile cache.
+    #[cfg(unix)]
+    #[test]
+    fn component_deps_hydrate_installs_once_then_restores_worktree_from_cache() {
+        crate::test_support::with_isolated_home(|home| {
+            let adapters = home
+                .path()
+                .join(".config/homeboy/extensions/dependency-adapters");
+            fs::create_dir_all(&adapters).unwrap();
+            let bin = tempfile::tempdir().unwrap();
+            let installs = bin.path().join("installs");
+            let installer = bin.path().join("fixture-install");
+            homeboy_test_support::write_executable(
+                &installer,
+                &format!(
+                    "#!/bin/sh\nif test \"$1\" = --version; then echo 1.0.0; exit 0; fi\nmkdir -p deps_out && echo dep > deps_out/dep && echo install >> {}\n",
+                    installs.display()
+                ),
+                0o755,
+            )
+            .unwrap();
+            fs::write(
+                adapters.join("index.json"),
+                r#"{"schema":"homeboy-extension/dependency-adapter-index/v1",
+                    "manifests":[{"id":"fixture-deps","ecosystem":"fixture","path":"fixture-deps.json"}]}"#,
+            )
+            .unwrap();
+            fs::write(
+                adapters.join("fixture-deps.json"),
+                serde_json::json!({
+                    "schema": "homeboy-extension/dependency-adapter-manifest/v1",
+                    "id": "fixture-deps",
+                    "version": 1,
+                    "ecosystem": "fixture",
+                    "project_signals": {"root_files": ["fixture.json"]},
+                    "lockfile_priority": ["fixture.lock"],
+                    "package_managers": [{
+                        "id": "fixture-pm",
+                        "selection": {"priority": 1, "default": true, "files": ["fixture.lock"]},
+                        "commands": {"install": {"command": installer.display().to_string()}},
+                        "outputs": [{"path": "deps_out", "kind": "directory"}]
+                    }]
+                })
+                .to_string(),
+            )
+            .unwrap();
+
+            let root = tempfile::tempdir().unwrap();
+            let primary = root.path().join("primary");
+            fs::create_dir_all(&primary).unwrap();
+            let git = |args: &[&str]| {
+                let output = homeboy_test_support::git::GitFixture::new(&primary)
+                    .try_execute(&args)
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            };
+            git(&["init", "-q"]);
+            fs::write(primary.join("homeboy.json"), r#"{"id":"fixture-app"}"#).unwrap();
+            fs::write(primary.join("fixture.json"), "{}").unwrap();
+            fs::write(primary.join("fixture.lock"), "lock-v1").unwrap();
+            git(&["add", "."]);
+            git(&[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-qm",
+                "init",
+            ]);
+
+            let hydrate = |name: &str| {
+                let worktree = root.path().join(name);
+                git(&[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "--detach",
+                    worktree.to_str().unwrap(),
+                ]);
+                let cli = TestCli::try_parse_from([
+                    "component",
+                    "deps",
+                    "hydrate",
+                    "--path",
+                    worktree.to_str().unwrap(),
+                ])
+                .unwrap();
+                let (value, code) = run(cli.component).expect("deps hydrate");
+                assert_eq!(code, 0);
+                assert!(value["elapsed_ms"].is_u64(), "{value}");
+                (value, worktree)
+            };
+            let install_count = || fs::read_to_string(&installs).unwrap().lines().count();
+
+            let (first, _) = hydrate("first");
+            assert_eq!(first["providers"][0]["result"], "installed", "{first}");
+            assert!(first["summary"]
+                .as_str()
+                .unwrap()
+                .contains("fixture-pm: installed"));
+            assert_eq!(install_count(), 1);
+
+            let (second, worktree) = hydrate("second");
+            assert_eq!(
+                second["providers"][0]["result"], "restored_from_cache",
+                "{second}"
+            );
+            assert!(second["summary"]
+                .as_str()
+                .unwrap()
+                .contains("fixture-pm: restored from cache"));
+            assert_eq!(install_count(), 1, "the second worktree did not reinstall");
+            let outputs = fs::symlink_metadata(worktree.join("deps_out")).unwrap();
+            assert!(outputs.is_dir() && !outputs.file_type().is_symlink());
+            assert_eq!(
+                fs::read_to_string(worktree.join("deps_out/dep")).unwrap(),
+                "dep\n"
+            );
+        });
+    }
+
     #[test]
     fn empty_component_list_emits_entities_array() {
         crate::test_support::with_isolated_home(|_| {

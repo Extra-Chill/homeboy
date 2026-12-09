@@ -422,29 +422,24 @@ impl CookRecipeStore {
     /// The recipe of the Cook that owns attempt `run_id`, read from that one
     /// Cook. The owner is the run record's `metadata.cook_id`, else the Cook
     /// encoded in a structural `{cook_id}-attempt-{n}-{suffix}` id. The recipe
-    /// must still declare the attempt. An attempt whose own identity names no
-    /// declaring Cook (an unstamped non-structural id, or one with no record
-    /// yet) is still linked only by its recipe, so it falls back to the scan.
+    /// must still declare the attempt. The recipe writers stamp the owner on
+    /// every attempt they declare, so a run that names no declaring Cook
+    /// belongs to none.
     pub fn load_recipe_for_attempt(&self, run_id: &str) -> Result<Option<AgentTaskCookRecipe>> {
-        if let Some(recipe) = self.load_recipe_for_owned_attempt(run_id)? {
-            return Ok(Some(recipe));
-        }
-        load_recipe_for_attempt_from(&self.recipe_root(), run_id)
-    }
-
-    fn load_recipe_for_owned_attempt(&self, run_id: &str) -> Result<Option<AgentTaskCookRecipe>> {
-        let Some(cook_id) = self
+        let stamped = self
             .lifecycle_store()
             .read_record(run_id)
             .ok()
-            .and_then(|record| record.metadata["cook_id"].as_str().map(str::to_string))
-            .or_else(|| {
-                agent_task_lifecycle::canonical_control_plane_identities_for_run(run_id, None)
-                    .ok()
-                    .flatten()
-                    .map(|identities| identities.mission.as_str().to_string())
-            })
-            .filter(|cook_id| self.recipe_exists(cook_id))
+            .and_then(|record| record.metadata["cook_id"].as_str().map(str::to_string));
+        let structural =
+            agent_task_lifecycle::canonical_control_plane_identities_for_run(run_id, None)
+                .ok()
+                .flatten()
+                .map(|identities| identities.mission.as_str().to_string());
+        let Some(cook_id) = stamped
+            .into_iter()
+            .chain(structural)
+            .find(|cook_id| self.recipe_exists(cook_id))
         else {
             return Ok(None);
         };
@@ -1761,7 +1756,19 @@ pub(crate) fn record_recipe_attempt_with_lineage_in_store(
     recipe.sensitive_mappings.dedup();
     validate_recipe(&recipe)?;
     store.persist_recipe(&recipe)?;
+    stamp_attempt_owner(store, cook_id, run_id)?;
     Ok(recipe)
+}
+
+/// The Cook that declares attempt `run_id` owns it. A record that already
+/// exists carries that owner now; one created later gets it from
+/// `record_cook_attempt`.
+fn stamp_attempt_owner(store: &CookRecipeStore, cook_id: &str, run_id: &str) -> Result<()> {
+    let lifecycle = store.lifecycle_store();
+    if !lifecycle.record_exists(run_id)? {
+        return Ok(());
+    }
+    lifecycle.record_metadata_value(run_id, "cook_id", Value::String(cook_id.to_string()))
 }
 
 fn record_recipe_attempt_replacement_in_store_with_plan(
@@ -1823,6 +1830,7 @@ fn record_recipe_attempt_replacement_in_store_with_plan(
     recipe.sensitive_mappings = canonical_sensitive_mappings(&recipe.attempts)?;
     validate_recipe(&recipe)?;
     store.persist_recipe(&recipe)?;
+    stamp_attempt_owner(store, cook_id, replacement_run_id)?;
     Ok(recipe)
 }
 
@@ -1948,75 +1956,6 @@ pub fn cook_attempt_gate_dependency_scopes(
     serde_json::from_value::<crate::agent_task_gate::VerifyGateOptions>(recipe.gate_policy)
         .ok()?
         .dependency_scopes(repository_root)
-}
-
-fn load_recipe_for_attempt_from(
-    root: &std::path::Path,
-    run_id: &str,
-) -> Result<Option<AgentTaskCookRecipe>> {
-    if !root.exists() {
-        return Ok(None);
-    }
-
-    let mut matches = Vec::new();
-    for entry in fs::read_dir(root)
-        .map_err(|error| Error::internal_io(error.to_string(), Some(root.display().to_string())))?
-    {
-        let path = entry
-            .map_err(|error| {
-                Error::internal_io(error.to_string(), Some(root.display().to_string()))
-            })?
-            .path()
-            .join("recipe.json");
-        if !path.exists() {
-            continue;
-        }
-        #[cfg(test)]
-        RECIPE_READS.with(|reads| reads.set(reads.get() + 1));
-        let raw = fs::read_to_string(&path).map_err(|error| {
-            Error::internal_io(error.to_string(), Some(path.display().to_string()))
-        })?;
-        // Only the recipes that declare this run are decoded strictly. One
-        // unrelated recipe from an older schema must not block every lookup.
-        if !recipe_declares_attempt(&raw, run_id) {
-            continue;
-        }
-        let mut recipe: AgentTaskCookRecipe = serde_json::from_str(&raw).map_err(|error| {
-            Error::validation_invalid_argument(
-                "cook_recipe",
-                format!("malformed durable cook recipe: {error}"),
-                Some(path.display().to_string()),
-                None,
-            )
-        })?;
-        normalize_sensitive_mapping_projection(&mut recipe)?;
-        validate_recipe(&recipe)?;
-        matches.push(recipe);
-    }
-
-    match matches.len() {
-        0 => Ok(None),
-        1 => Ok(matches.pop()),
-        _ => Err(Error::validation_invalid_argument(
-            "run_or_cook_id",
-            "durable run id is declared by multiple cook recipes; inspect the recipe records before adoption",
-            Some(run_id.to_string()),
-            None,
-        )),
-    }
-}
-
-/// Whether a raw recipe lists `run_id` among its attempts. Unparseable JSON
-/// declares nothing.
-fn recipe_declares_attempt(raw: &str, run_id: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(raw)
-        .ok()
-        .and_then(|value| value.get("attempts")?.as_array().cloned())
-        .is_some_and(|attempts| {
-            attempts
-                .iter()
-                .any(|attempt| attempt.get("run_id").and_then(|id| id.as_str()) == Some(run_id))
-        })
 }
 
 /// Prove that a lifecycle record is the exact attempt frozen by a Cook recipe.
@@ -5036,38 +4975,6 @@ mod tests {
             loaded.sensitive_mappings,
             ["AI_PROVIDER_PI_OPENAI_ACCESS", "TEST_TOKEN"]
         );
-        assert_eq!(
-            load_recipe_for_attempt_from(&store.recipe_root(), &loaded.attempts[0].run_id)
-                .expect("scan")
-                .expect("found")
-                .sensitive_mappings,
-            loaded.sensitive_mappings
-        );
-    }
-
-    /// An unrelated recipe written by an older schema must not stop the
-    /// attempt scan from finding the recipe that declares the run.
-    #[test]
-    fn attempt_scan_skips_unrelated_recipes_it_cannot_decode() {
-        let temp = tempfile::tempdir().unwrap();
-        let store = CookRecipeStore::from_data_root(temp.path().to_path_buf());
-        let mut wanted = recipe();
-        wanted.cook_id = "wanted".into();
-        store.persist_recipe(&wanted).expect("wanted recipe");
-        let legacy = store.recipe_path("legacy");
-        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
-        std::fs::write(
-            &legacy,
-            r#"{"cook_id":"legacy","attempts":[{"run_id":"other","lineage":{"kind":"review_form"}}]}"#,
-        )
-        .unwrap();
-
-        let run_id = &wanted.attempts[0].run_id;
-        let found = load_recipe_for_attempt_from(&store.recipe_root(), run_id)
-            .expect("scan")
-            .expect("found");
-        assert_eq!(found.cook_id, "wanted");
-        assert!(load_recipe_for_attempt_from(&store.recipe_root(), "other").is_err());
     }
 
     #[test]
@@ -6837,10 +6744,6 @@ mod tests {
             let lifecycle_store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()
                 .expect("lifecycle store");
             let (_, plan) = persist_recipe_run(&store, &lifecycle_store);
-            crate::agent_task_lifecycle::rewrite_record_for_test("run", |record| {
-                record.ensure_metadata_object().remove("cook_id");
-            })
-            .unwrap();
             let aggregate = succeeded_aggregate(&plan);
             crate::agent_task_lifecycle::record_run_aggregate("run", &plan, &aggregate).unwrap();
             let executions = AtomicUsize::new(0);

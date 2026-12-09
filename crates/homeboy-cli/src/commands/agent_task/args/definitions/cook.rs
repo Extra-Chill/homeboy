@@ -1272,72 +1272,80 @@ mod tests {
             ("self-review", "fixture-reviewer"),
         ].into_iter().collect::<BTreeMap<_, _>>();
         let command = CookOptionValues::augment_args(clap::Command::new("shared"));
-        for cargo_target in ["gate-shared-cargo-target", "no-gate-shared-cargo-target"] {
-            let mut argv = vec!["--repo".to_string(), "scratch".to_string()];
-            for arg in command.get_arguments() {
-                let long = arg.get_long().unwrap();
-                if matches!(
-                    long,
-                    "gate-shared-cargo-target" | "no-gate-shared-cargo-target"
-                ) && long != cargo_target
-                {
-                    continue;
-                }
-                argv.push(format!("--{long}"));
-                if arg.get_action().takes_values() {
-                    argv.push(
-                        options
-                            .get(long)
-                            .expect("fixture for every shared value")
-                            .to_string(),
-                    );
-                    if matches!(long, "verify" | "private-verify" | "gate-toolchain") {
-                        argv.extend([format!("--{long}"), options[long].to_string()]);
+        // Gate inputs are admitted into the data root that HOME selects, once
+        // at compile and again when checking the child. Hold the shared
+        // environment lock so a concurrent test cannot swap HOME in between.
+        crate::test_support::with_isolated_home(|_| {
+            for cargo_target in ["gate-shared-cargo-target", "no-gate-shared-cargo-target"] {
+                let mut argv = vec!["--repo".to_string(), "scratch".to_string()];
+                for arg in command.get_arguments() {
+                    let long = arg.get_long().unwrap();
+                    if matches!(
+                        long,
+                        "gate-shared-cargo-target" | "no-gate-shared-cargo-target"
+                    ) && long != cargo_target
+                    {
+                        continue;
                     }
-                }
-            }
-            argv.push("https://github.com/Extra-Chill/homeboy/issues/16214".into());
-            let args = parse(&argv.iter().map(String::as_str).collect::<Vec<_>>());
-            let definition = compile(&args, Placement::Auto, None).unwrap();
-            crate::commands::workflow::validate(&definition).unwrap();
-            let child = definition.steps[2].cook.as_ref().unwrap();
-            let mut argv = vec!["homeboy".to_string(), "agent-task".into(), "cook".into()];
-            for (key, value) in child {
-                match value {
-                    Value::Bool(true) => argv.push(format!("--{key}")),
-                    Value::String(value) => argv.extend([format!("--{key}"), value.clone()]),
-                    Value::Array(values) => {
-                        for value in values {
-                            argv.extend([format!("--{key}"), value.as_str().unwrap().to_string()]);
+                    argv.push(format!("--{long}"));
+                    if arg.get_action().takes_values() {
+                        argv.push(
+                            options
+                                .get(long)
+                                .expect("fixture for every shared value")
+                                .to_string(),
+                        );
+                        if matches!(long, "verify" | "private-verify" | "gate-toolchain") {
+                            argv.extend([format!("--{long}"), options[long].to_string()]);
                         }
                     }
-                    _ => panic!("unexpected child value: {value}"),
                 }
+                argv.push("https://github.com/Extra-Chill/homeboy/issues/16214".into());
+                let args = parse(&argv.iter().map(String::as_str).collect::<Vec<_>>());
+                let definition = compile(&args, Placement::Auto, None).unwrap();
+                crate::commands::workflow::validate(&definition).unwrap();
+                let child = definition.steps[2].cook.as_ref().unwrap();
+                let mut argv = vec!["homeboy".to_string(), "agent-task".into(), "cook".into()];
+                for (key, value) in child {
+                    match value {
+                        Value::Bool(true) => argv.push(format!("--{key}")),
+                        Value::String(value) => argv.extend([format!("--{key}"), value.clone()]),
+                        Value::Array(values) => {
+                            for value in values {
+                                argv.extend([
+                                    format!("--{key}"),
+                                    value.as_str().unwrap().to_string(),
+                                ]);
+                            }
+                        }
+                        _ => panic!("unexpected child value: {value}"),
+                    }
+                }
+                let cli = Cli::try_parse_from(argv).unwrap();
+                let Commands::AgentTask(task) = cli.command else {
+                    panic!("agent-task")
+                };
+                let AgentTaskCommand::Cook(cook) = task.command else {
+                    panic!("Cook")
+                };
+                let mut expected = args.cook.values.clone();
+                let mut input_policy = AgentTaskGateEnvironmentPolicy {
+                    data_inputs: expected.gates.gate_inputs.clone(),
+                    ..Default::default()
+                };
+                homeboy::agents::agent_task_gate::data_inputs::admit(
+                    &mut input_policy,
+                    &homeboy::agents::agent_task_gate::data_inputs::store_root().unwrap(),
+                )
+                .unwrap();
+                expected.gates.gate_inputs = input_policy.data_inputs;
+                assert_eq!(cook.dispatch.cook.values, expected);
+                assert_eq!(
+                    cook.dispatch.cook.child_flags().unwrap(),
+                    args.cook.child_flags().unwrap()
+                );
             }
-            let cli = Cli::try_parse_from(argv).unwrap();
-            let Commands::AgentTask(task) = cli.command else {
-                panic!("agent-task")
-            };
-            let AgentTaskCommand::Cook(cook) = task.command else {
-                panic!("Cook")
-            };
-            let mut expected = args.cook.values.clone();
-            let mut input_policy = AgentTaskGateEnvironmentPolicy {
-                data_inputs: expected.gates.gate_inputs.clone(),
-                ..Default::default()
-            };
-            homeboy::agents::agent_task_gate::data_inputs::admit(
-                &mut input_policy,
-                &homeboy::agents::agent_task_gate::data_inputs::store_root().unwrap(),
-            )
-            .unwrap();
-            expected.gates.gate_inputs = input_policy.data_inputs;
-            assert_eq!(cook.dispatch.cook.values, expected);
-            assert_eq!(
-                cook.dispatch.cook.child_flags().unwrap(),
-                args.cook.child_flags().unwrap()
-            );
-        }
+        });
     }
 
     #[test]
@@ -1991,8 +1999,10 @@ pub struct AgentTaskCookArgs {
     /// Head branch to push and open the PR from. With an issue task URL, Cook
     /// reworks its single open linked PR, otherwise derives a fresh branch;
     /// several open linked PRs require an explicit PR URL. The chosen route is
-    /// reported as cook_issue_resolution. An explicit head must match PR rework.
-    /// This or --task-url is required when --to-worktree is omitted.
+    /// reported as cook_issue_resolution. With a PR task URL, omitting --head
+    /// or passing the PR's head reworks the PR; any other head starts a fresh
+    /// branch from the resolved base with the PR as context. This or
+    /// --task-url is required when --to-worktree is omitted.
     #[arg(long, value_name = "BRANCH")]
     pub head: Option<String>,
     /// Title for the finalized pull request. Defaults to a title derived from

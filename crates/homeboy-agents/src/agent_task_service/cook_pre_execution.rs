@@ -1419,7 +1419,7 @@ mod tests {
         let left_lifecycle_store = AgentTaskLifecycleStore::new(left_context.path_roots());
         let right_lifecycle_store = AgentTaskLifecycleStore::new(right_context.path_roots());
         let cook_id = "same-recovery-cook";
-        let run_id = "same-recovery-run";
+        let run_id = "same-recovery-cook-attempt-1-0c0ffee5";
         let barrier = Arc::new(Barrier::new(2));
         let mut left_plan = plan("left-recovery-plan", "left");
         left_plan.metadata = serde_json::json!({ "store": "left" });
@@ -1853,12 +1853,44 @@ mod tests {
             lifecycle_store.read_record(legacy.1).unwrap().metadata["cook_id"],
             legacy.0
         );
-        // A run its own identity cannot place is linked only by recipe
-        // membership, so it is still found (or refused) by the recipe scan.
+        // Declaring an attempt whose record already exists stamps its owner,
+        // so a non-structural id resolves without any scan.
+        let declared = "retry-declared";
+        lifecycle_store
+            .submit_plan_with_runtime_admission(&plan(stamped.0, "lookup"), declared, |_| {
+                Ok(serde_json::json!({}))
+            })
+            .expect("submit declared attempt");
+        recipe_store
+            .record_recipe_retry_attempt(
+                stamped.0,
+                2,
+                declared,
+                &plan(stamped.0, "lookup"),
+                stamped.1,
+            )
+            .expect("declare attempt");
+        super::super::cook_recipe::RECIPE_READS.with(|reads| reads.set(0));
+        let found = recipe_store
+            .load_recipe_for_attempt(declared)
+            .expect("lookup")
+            .expect("owning recipe");
+        assert_eq!(found.cook_id, stamped.0);
+        assert_eq!(
+            super::super::cook_recipe::RECIPE_READS.with(|reads| reads.get()),
+            1
+        );
+        // A run its own identity cannot place belongs to no Cook, and finding
+        // that out reads no recipe.
+        super::super::cook_recipe::RECIPE_READS.with(|reads| reads.set(0));
         assert!(recipe_store
             .load_recipe_for_attempt("unowned-run")
             .expect("lookup")
             .is_none());
+        assert_eq!(
+            super::super::cook_recipe::RECIPE_READS.with(|reads| reads.get()),
+            0
+        );
     }
 
     #[test]

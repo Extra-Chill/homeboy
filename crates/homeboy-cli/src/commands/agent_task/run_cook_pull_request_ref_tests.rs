@@ -137,9 +137,30 @@ fn cook_pr_refs_resolve_for_linked_worktree_and_repo_preview_with_fake_gh() {
             Some(linked.clone())
         );
 
+        let preview_destination = |extra: &[&str]| {
+            let mut input = parse(extra);
+            match crate::commands::agent_task::run::resolve_cook_repository(&mut input) {
+                Ok(repository) => crate::commands::agent_task::run::resolve_cook_destination(
+                    input,
+                    repository.as_ref(),
+                )
+                .and_then(|args| {
+                    crate::commands::agent_task::run::provision_cook_destination(
+                        &args,
+                        repository.as_ref(),
+                        true,
+                    )
+                    .map(|provision| (args, provision))
+                }),
+                Err(error) => Err(error),
+            }
+        };
+        // #20442: the PR head branch is checked out in another worktree, so
+        // preview refuses PR rework and names the URL, branch and path.
+        let held_by = std::fs::canonicalize(&linked).unwrap();
         for extra in [
-            vec![],
-            vec![
+            &[][..],
+            &[
                 "--head",
                 "feature",
                 "--base",
@@ -148,25 +169,52 @@ fn cook_pr_refs_resolve_for_linked_worktree_and_repo_preview_with_fake_gh() {
                 "repository@feature",
             ],
         ] {
-            let (resolved, preview) = {
-                let mut input = parse(&extra);
-                match crate::commands::agent_task::run::resolve_cook_repository(&mut input) {
-                    Ok(repository) => crate::commands::agent_task::run::resolve_cook_destination(
-                        input,
-                        repository.as_ref(),
-                    )
-                    .and_then(|args| {
-                        crate::commands::agent_task::run::provision_cook_destination(
-                            &args,
-                            repository.as_ref(),
-                            true,
-                        )
-                        .map(|provision| (args, provision))
-                    }),
-                    Err(error) => Err(error),
-                }
-            }
-            .expect("preview PR destination");
+            let error = preview_destination(extra).expect_err("claimed PR head is refused");
+            let expected = format!(
+                "https://github.com/example/repo/pull/1895 is a pull request, so Cook reworks its branch feature, which is checked out at {}. Pass an issue URL, or a fresh --head <branch> to start a new branch with the PR as context.",
+                held_by.display()
+            );
+            assert_eq!(error.message, expected, "{error:?}");
+            // Admission, which `--detach` runs before returning a task id,
+            // refuses the same way.
+            let mut admission = parse(extra);
+            admission.preview = false;
+            admission.gates.verify = vec!["true".to_string()];
+            let error =
+                crate::commands::agent_task::run::validate_cook_admission(&mut admission, None)
+                    .expect_err("admission refuses the claimed PR head");
+            assert_eq!(error.message, expected, "{error:?}");
+        }
+        // A --head other than the PR head starts a fresh branch with the PR
+        // as context.
+        let (resolved, preview) =
+            preview_destination(&["--head", "fresh/branch"]).expect("fresh branch preview");
+        assert_eq!(preview["action"], "planned_create", "{preview}");
+        assert_eq!(preview["handle"], "repository@fresh-branch");
+        assert_eq!(preview["branch"], "fresh/branch");
+        assert_eq!(preview["intent"]["base"], "release");
+        assert_eq!(resolved.head.as_deref(), Some("fresh/branch"));
+        assert_eq!(
+            resolved.dispatch.task_url.as_deref(),
+            Some("https://github.com/example/repo/pull/1895")
+        );
+        let route = resolved.issue_resolution.as_ref().expect("route");
+        assert_eq!(route["route"], "fresh_branch_pr_context");
+        assert_eq!(route["pr_url"], "https://github.com/example/repo/pull/1895");
+        // Once the PR head is free, PR rework provisions it.
+        run_git(&["-C", linked.to_str().unwrap(), "checkout", "-q", "--detach"]);
+        for extra in [
+            &[][..],
+            &[
+                "--head",
+                "feature",
+                "--base",
+                "release",
+                "--to-worktree",
+                "repository@feature",
+            ],
+        ] {
+            let (resolved, preview) = preview_destination(extra).expect("preview PR destination");
             assert_eq!(preview["action"], "planned_create");
             assert_eq!(preview["handle"], "repository@feature");
             assert_eq!(preview["intent"]["base"], "release");
@@ -175,6 +223,7 @@ fn cook_pr_refs_resolve_for_linked_worktree_and_repo_preview_with_fake_gh() {
             assert_eq!(resolved.base.as_deref(), Some("release"));
             assert_eq!(resolved.head.as_deref(), Some("feature"));
         }
+        run_git(&["-C", linked.to_str().unwrap(), "checkout", "-q", "feature"]);
         run_git(&["branch", "fix/issue-7-repo"]);
         run_git(&[
             "remote",
@@ -279,7 +328,7 @@ fn cook_pr_refs_resolve_for_linked_worktree_and_repo_preview_with_fake_gh() {
         super::resolve_cook_pull_request(&mut adopted).expect("existing PR head checkout");
         assert_eq!(adopted.to_worktree.as_deref(), Some("repository@existing"));
         assert_eq!(adopted.head.as_deref(), Some("feature"));
-        for extra in [vec!["--head", "other"], vec!["--base", "other"]] {
+        for extra in [vec!["--head", "feature", "--base", "other"]] {
             let error = {
                 let mut input = parse(&extra);
                 match crate::commands::agent_task::run::resolve_cook_repository(&mut input) {
@@ -320,6 +369,7 @@ fn cook_pr_refs_resolve_for_linked_worktree_and_repo_preview_with_fake_gh() {
         // Issue #20271: the Cook's workspace for the PR head was retired. A
         // PR-URL Cook re-materializes a fresh checkout of the PR head on the
         // same handle instead of refusing the retired record.
+        run_git(&["-C", linked.to_str().unwrap(), "checkout", "-q", "--detach"]);
         let origin = root.path().join("origin.git");
         run_git(&["init", "-q", "--bare", origin.to_str().unwrap()]);
         run_git(&["remote", "set-url", "origin", origin.to_str().unwrap()]);

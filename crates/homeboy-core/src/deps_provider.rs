@@ -649,11 +649,18 @@ impl AdapterDependencyProvider {
         let script = manager.after_restore_script.as_deref()?;
         let manifest: serde_json::Value =
             serde_json::from_slice(&fs::read(root.join("package.json")).ok()?).ok()?;
-        if manager.id != "yarn" || !yarn_berry(root) || !manifest["scripts"][script].is_string() {
+        if !manifest["scripts"][script].is_string() {
             return None;
         }
+        // A restore skips the root lifecycle scripts the install ran, so rerun
+        // the declared one (for example a postinstall that downloads assets).
+        let program = match manager.id.as_str() {
+            "yarn" if yarn_berry(root) => "yarn",
+            "npm" => "npm",
+            _ => return None,
+        };
         Some(DependencyProviderCommand::new(
-            "yarn",
+            program,
             vec!["run".to_owned(), script.to_owned()],
             root.clone(),
         ))
@@ -662,8 +669,9 @@ impl AdapterDependencyProvider {
     fn cache_layout(&self) -> Result<(Vec<DependencyInstallOutput>, Vec<PathBuf>)> {
         let mut outputs = self.install_outputs()?;
         let mut key_files = self.adapter.cache_key_files();
-        if self.adapter.package_manager().id == "yarn" {
-            let root = &self.adapter.install_path;
+        let manager = self.adapter.package_manager().id.as_str();
+        let root = &self.adapter.install_path;
+        if manager == "yarn" {
             // PnP may refer to an external archive store and cannot use the
             // node_modules layout.
             if yarn_berry(root) {
@@ -676,23 +684,27 @@ impl AdapterDependencyProvider {
                     kind: DependencyInstallOutputKind::File,
                 });
             }
-            if !key_files.is_empty() {
-                let workspace = yarn_workspace_cache_inputs(root);
-                let assets = yarn_cache_assets(root);
-                if let (Some(workspace), Some(assets)) = (workspace, assets) {
-                    key_files.extend(assets);
-                    key_files.extend(
-                        workspace
-                            .iter()
-                            .map(|dir| root.join(dir).join("package.json")),
-                    );
-                    outputs.extend(workspace.iter().map(|dir| DependencyInstallOutput {
-                        path: dir.join("node_modules").display().to_string(),
-                        kind: DependencyInstallOutputKind::OptionalDirectory,
-                    }));
-                } else {
-                    key_files.clear();
-                }
+        }
+        if matches!(manager, "yarn" | "npm") && !key_files.is_empty() {
+            let workspace = package_json_workspace_cache_inputs(root);
+            let assets = if manager == "yarn" {
+                yarn_cache_assets(root)
+            } else {
+                Some(Vec::new())
+            };
+            if let (Some(workspace), Some(assets)) = (workspace, assets) {
+                key_files.extend(assets);
+                key_files.extend(
+                    workspace
+                        .iter()
+                        .map(|dir| root.join(dir).join("package.json")),
+                );
+                outputs.extend(workspace.iter().map(|dir| DependencyInstallOutput {
+                    path: dir.join("node_modules").display().to_string(),
+                    kind: DependencyInstallOutputKind::OptionalDirectory,
+                }));
+            } else {
+                key_files.clear();
             }
         }
         Ok((outputs, key_files))
@@ -925,11 +937,12 @@ impl InstalledDependencyAdapter {
     /// and only plannable when this holds.
     /// The declared lockfiles and project manifests present in the install
     /// root. None without a lockfile (an unlocked install is not determined by
-    /// file contents) or for a multi-package workspace, whose members get
-    /// install outputs the adapter does not declare.
+    /// file contents) or for a pnpm workspace, whose members get install
+    /// outputs the adapter does not declare. npm and yarn `package.json`
+    /// workspaces add their member manifests and outputs in `cache_layout`.
     fn cache_key_files(&self) -> Vec<PathBuf> {
         if !self.has_declared_lockfile()
-            || (self.package_manager().id != "yarn"
+            || (!matches!(self.package_manager().id.as_str(), "yarn" | "npm")
                 && declares_workspace_members(&self.install_path))
         {
             return Vec::new();
@@ -1219,7 +1232,7 @@ fn yarn_cache_assets(root: &Path) -> Option<Vec<PathBuf>> {
 /// Workspace members can have their own unhoisted node_modules. Include their
 /// manifests in the identity and preserve any such trees, not just the root.
 /// Unrecognized workspace patterns opt out rather than caching half an install.
-fn yarn_workspace_cache_inputs(root: &Path) -> Option<Vec<PathBuf>> {
+fn package_json_workspace_cache_inputs(root: &Path) -> Option<Vec<PathBuf>> {
     let manifest: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(root.join("package.json")).ok()?).ok()?;
     let Some(workspaces) = manifest.get("workspaces") else {
