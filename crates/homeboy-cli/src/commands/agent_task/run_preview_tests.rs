@@ -370,8 +370,8 @@ fn cook_repository_resolution_git_spawn_child() {
         let count = calls.lines().count();
         eprintln!("Cook preview git spawns: {count}\n{calls}");
         assert!(
-                count <= 10,
-                "expected at most ten git spawns including source history preflight, got {count}:\n{calls}"
+                count <= 11,
+                "expected at most eleven git spawns including source history preflight and the claimed-branch check, got {count}:\n{calls}"
             );
         assert_eq!(
             calls

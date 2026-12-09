@@ -53,6 +53,18 @@ longer exists on the remote, or lives in a deleted repository, is refused with
 `reason: pr_head_missing`; a head in another repository this Cook cannot push
 to is refused with `reason: pr_head_not_pushable`.
 
+A PR-URL Cook reworks the PR's head branch, so that branch must be free. When
+another worktree has it checked out, `--preview`, `--detach` submission and
+synchronous admission all refuse before a task ID is returned, naming the URL,
+the branch and the path holding it. To work from a PR without reworking it (for
+example, splitting a spike PR into smaller ones), pass `--head <branch>` naming
+a branch other than the PR head: Cook starts that fresh branch from the
+resolved base and keeps the PR as context. The prompt carries the PR, the new
+PR body relates to it rather than closing anything, and
+`cook_issue_resolution` (and the preview's `Route:` line) reports
+`fresh_branch_pr_context`, shown as "fresh branch, PR as context". Omitting
+`--head`, or passing the PR's own head, keeps PR rework.
+
 `--repo` accepts a registered component slug (`blocks-engine`), a local
 checkout path (`~/Developer/blocks-engine`, or any clone whose remote matches a
 registered component), or a GitHub `owner/repo` (`Extra-Chill/blocks-engine`);
@@ -73,8 +85,9 @@ which is the `--repo` order. The finalization evidence records that order
 under `linked_pull_requests.merge_order`
 (`homeboy/agent-task-linked-publication/v1`). Cook does not merge them in that
 order automatically yet (#20277).
-Output plan metadata `cook_issue_resolution` reports `pr_rework` or
-`fresh_branch` and the issue/PR URLs or chosen head. GitHub lookup failures
+Output plan metadata `cook_issue_resolution` reports `pr_rework`,
+`fresh_branch` or `fresh_branch_pr_context` and the issue/PR URLs or chosen
+head. GitHub lookup failures
 stop resolution rather than guessing.
 
 ### Idempotent Admission

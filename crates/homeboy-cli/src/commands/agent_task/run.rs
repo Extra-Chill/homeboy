@@ -939,6 +939,7 @@ pub(super) use super::run_destination::cook_pull_request_refs;
 #[allow(unused_imports)] // Preserve the existing run module path.
 pub(crate) use super::run_destination::corrected_cook_base_replay_argv;
 pub(crate) use super::run_destination::preflight_cook_source_history;
+pub(super) use super::run_destination::preflight_pull_request_branch_claim;
 pub(super) use super::run_destination::project_preview_dirty_admission;
 pub(crate) use super::run_destination::provision_cook_destination;
 pub(crate) use super::run_destination::resolve_cook_destination;

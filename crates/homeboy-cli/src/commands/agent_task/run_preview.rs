@@ -748,6 +748,7 @@ pub(super) fn cook_preview_resolved_request(args: &AgentTaskCookArgs, placement:
             "topology": null,
         },
         "head": args.head,
+        "issue_resolution": args.issue_resolution,
         "placement": placement,
         "workspace": null,
         "provider": null,

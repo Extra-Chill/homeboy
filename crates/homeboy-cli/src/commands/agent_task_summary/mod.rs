@@ -735,6 +735,21 @@ fn render_cook_summary(payload: &Value) -> Option<String> {
     Some(finish(lines))
 }
 
+/// The task route a Cook preview resolved (`cook_issue_resolution`).
+fn cook_preview_route(resolved: &Value) -> Option<String> {
+    let resolution = resolved.get("issue_resolution")?;
+    let route = match resolution.get("route")?.as_str()? {
+        "pr_rework" => "PR rework",
+        "fresh_branch" => "fresh branch",
+        "fresh_branch_pr_context" => "fresh branch, PR as context",
+        other => other,
+    };
+    Some(match resolution.get("pr_url").and_then(Value::as_str) {
+        Some(pr) => format!("{route} ({pr})"),
+        None => route.to_string(),
+    })
+}
+
 fn render_cook_preview_summary(payload: &Value) -> Option<String> {
     let resolved = payload.get("resolved")?;
     let requested_placement = resolved
@@ -822,8 +837,13 @@ fn render_cook_preview_summary(payload: &Value) -> Option<String> {
         format!("Provider: {provider}"),
         format!("Model: {model}"),
         format!("Destination: {destination}"),
-        format!("Gates: {public_gates} public, {private_gates} private"),
     ];
+    if let Some(route) = cook_preview_route(resolved) {
+        lines.push(format!("Route: {route}"));
+    }
+    lines.push(format!(
+        "Gates: {public_gates} public, {private_gates} private"
+    ));
     if let Some(entries) = resolved.pointer("/gates/entries").and_then(Value::as_array) {
         for gate in entries {
             let Some(source) = gate["source"].as_str() else {
@@ -2365,6 +2385,31 @@ mod tests {
         assert_eq!(
             render_agent_task_summary(AgentTaskSummaryKind::Cook, &payload),
             Some("Cook preview\nPlacement: local\nProvider: fixture\nModel: test-model\nDestination: /tmp/worktree\nGates: 1 public, 2 private\nReplay: homeboy agent-task cook --backend fixture\n".to_string())
+        );
+    }
+
+    #[test]
+    fn cook_preview_summary_names_a_fresh_branch_with_pr_context_route() {
+        let payload = json!({
+            "schema": "homeboy/agent-task-cook-preview/v1",
+            "resolved": {
+                "placement": { "requested": "local" },
+                "workspace": { "path": "/tmp/worktree" },
+                "issue_resolution": {
+                    "route": "fresh_branch_pr_context",
+                    "pr_url": "https://github.com/example/repo/pull/7",
+                },
+            },
+            "replay_argv": ["homeboy"],
+        });
+
+        let summary = render_agent_task_summary(AgentTaskSummaryKind::Cook, &payload)
+            .expect("cook preview summary");
+        assert!(
+            summary.contains(
+                "Destination: /tmp/worktree\nRoute: fresh branch, PR as context (https://github.com/example/repo/pull/7)\n"
+            ),
+            "{summary}"
         );
     }
 
