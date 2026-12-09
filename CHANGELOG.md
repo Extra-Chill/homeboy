@@ -4,6 +4,12 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.536.14] - 2026-12-09
+
+### Fixed
+- stop treating closing phrases in task issue prose as Cook PR closing directives
+- resolve a Cook attempt's recipe directly instead of scanning every recipe
+
 ## [0.536.13] - 2026-12-08
 
 ### Fixed
