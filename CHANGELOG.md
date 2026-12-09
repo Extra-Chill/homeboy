@@ -4,6 +4,14 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.537.0] - 2026-12-09
+
+### Added
+- print a past Cook's replay command from its admitted argv
+
+### Fixed
+- name the missing Cook argument and refuse undestined --detach synchronously
+
 ## [0.536.16] - 2026-12-09
 
 ### Fixed
