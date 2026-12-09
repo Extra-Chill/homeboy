@@ -11,6 +11,13 @@ fn finalized_receipt_fixture(
     use homeboy_lifecycle_contract::RunExecutionState;
 
     let (context, lifecycle_store) = cook_fixture(cook_id, run_id, |lifecycle_store, _| {
+        homeboy::agents::agent_task_lifecycle::record_cook_attempt_in_store(
+            lifecycle_store,
+            cook_id,
+            1,
+            run_id,
+        )
+        .expect("bind attempt to Cook");
         lifecycle_store
             .mutate_record(run_id, |record| {
                 record.set_state_for_test(RunExecutionState::Succeeded);
