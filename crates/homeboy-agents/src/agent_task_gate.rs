@@ -406,6 +406,40 @@ pub struct AgentTaskGateEnvironmentPolicy {
     /// local and Lab admission (#20171).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub cpu_weights: BTreeMap<String, usize>,
+    /// The Cook base the gate checkout carries as `origin/<branch>` (#16888).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_ref: Option<AgentTaskGateBaseRef>,
+}
+
+/// The Cook's base branch and the commit its gates diff against. Every gate
+/// host writes it into the gate checkout as `refs/remotes/origin/<branch>`, so
+/// a gate naming `origin/<branch>` resolves identically on local, Lab, and
+/// reverse runners without a network fetch (#16888).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentTaskGateBaseRef {
+    pub branch: String,
+    pub sha: String,
+}
+
+impl AgentTaskGateBaseRef {
+    /// Create `refs/remotes/origin/<branch>` at the base commit when the
+    /// checkout lacks it. An existing ref is the remote's own observation and
+    /// is never rewritten; a checkout without the base commit is left as is.
+    pub fn materialize(&self, checkout: &std::path::Path) {
+        let git = |args: &[&str]| {
+            homeboy_core::git::run_git_output(checkout, args, "materialize gate base ref")
+                .is_ok_and(|output| output.status.success())
+        };
+        if git(&["cat-file", "-e", &format!("{}^{{commit}}", self.sha)]) {
+            // The empty old value makes update-ref create-only.
+            git(&[
+                "update-ref",
+                &format!("refs/remotes/origin/{}", self.branch),
+                &self.sha,
+                "",
+            ]);
+        }
+    }
 }
 
 impl AgentTaskGateEnvironmentPolicy {
@@ -544,6 +578,7 @@ impl Default for AgentTaskGateEnvironmentPolicy {
             data_inputs: Vec::new(),
             requirements: AgentTaskGateRequirements::default(),
             cpu_weights: BTreeMap::new(),
+            base_ref: None,
         }
     }
 }
@@ -1195,6 +1230,9 @@ pub struct AgentTaskGateEnvironment {
     pub rust_cache: Option<AgentTaskGateRustCacheEvidence>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cargo_target: Option<AgentTaskGateCargoTargetEvidence>,
+    /// The base ref the gate checkout carried; base replays carry it too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_ref: Option<AgentTaskGateBaseRef>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1377,6 +1415,7 @@ impl AgentTaskGateEnvironment {
             admitted_component_id: None,
             component_cwd: self.component_cwd.clone(),
             cpu_weights: BTreeMap::new(),
+            base_ref: self.base_ref.clone(),
             data_inputs: self.data_inputs.clone(),
             extension_inputs: self
                 .extension_inputs

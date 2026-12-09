@@ -890,6 +890,7 @@ fn replacing_gate_environment_preserves_declared_variables_and_reports_policy() 
         timeout_source: None,
         lab_runner: None,
         cpu_weights: BTreeMap::new(),
+        base_ref: None,
         mode: AgentTaskGateEnvironmentMode::Replace,
         variables: BTreeMap::from([("DECLARED_INPUT".to_string(), "kept".to_string())]),
         preserve: BTreeMap::new(),
@@ -1950,4 +1951,53 @@ fn bench_gate_report_carries_compare_evidence_and_is_not_base_explainable() {
 
     let plain = run_gate_command(temp.path(), 2, "cat evidence.txt >&2").expect("plain gate");
     assert_eq!(plain.bench_compare, None, "only bench gates carry evidence");
+}
+
+/// A gate checkout without `origin/<base>` (a Lab materialization) carries the
+/// Cook base there, so a CI-style `origin/main...HEAD` gate resolves; the base
+/// replay of that gate carries it too (#16888).
+#[cfg(unix)]
+#[test]
+fn gate_checkout_carries_the_cook_base_as_origin_ref() {
+    let worktree = tempfile::tempdir().expect("worktree");
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(worktree.path())
+            .output()
+            .expect("git");
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    };
+    git(&["init", "--quiet"]);
+    git(&["config", "user.email", "fixture@example.test"]);
+    git(&["config", "user.name", "Fixture"]);
+    std::fs::write(worktree.path().join("README.md"), "base\n").unwrap();
+    git(&["add", "README.md"]);
+    git(&["commit", "--quiet", "-m", "base"]);
+    let base = git(&["rev-parse", "HEAD"]);
+    std::fs::write(worktree.path().join("README.md"), "candidate\n").unwrap();
+    git(&["commit", "--quiet", "-am", "candidate"]);
+    let policy = AgentTaskGateEnvironmentPolicy {
+        base_ref: Some(AgentTaskGateBaseRef {
+            branch: "main".to_string(),
+            sha: base.clone(),
+        }),
+        ..Default::default()
+    };
+    let command = "test \"$(git diff --name-only origin/main...HEAD)\" = README.md";
+    let report = run_gate_command_with_policy_and_runtime_tmpdir_and_environment(
+        worktree.path(),
+        1,
+        command,
+        AgentTaskGateVisibility::Visible,
+        AgentTaskGateRevealPolicy::FullEvidence,
+        Some(worktree.path()),
+        &policy,
+        &[],
+    )
+    .expect("gate report");
+    assert_eq!(report.status, AgentTaskGateStatus::Succeeded, "{report:?}");
+    assert_eq!(git(&["rev-parse", "refs/remotes/origin/main"]), base);
+    assert_eq!(report.environment.replay_policy().base_ref, policy.base_ref);
 }

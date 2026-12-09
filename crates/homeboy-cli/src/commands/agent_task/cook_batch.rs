@@ -380,6 +380,9 @@ pub(super) fn compile(
     if let Some(runner) = bundle_runner {
         preflight.extend(["--lab-runner".to_string(), runner.to_string()]);
     }
+    if let Some(base) = &args.base {
+        preflight.extend(["--base".to_string(), base.clone()]);
+    }
     preflight.extend(flag_argv(&cook)?);
     cook.extend([
         ("repo".into(), json!(args.repo)),
@@ -721,12 +724,37 @@ pub(super) fn batch_preflight(args: AgentTaskBatchPreflightArgs) -> CmdResult<Va
         homeboy::agents::agent_task_gate::preflight_reuse::enter_cook_scope(instance, None)
     });
     super::run::preflight_resolved_cook_gates(&mut gates, Path::new(&workspace))?;
+    // Run the shared gates on the batch base once, before fan-out, so no child
+    // spends provider time on a gate that is already red there (#16888).
+    let resolution = resolve_default_branch(
+        DefaultBranchRequest {
+            explicit_base: args.base.as_deref(),
+            explicit_from: None,
+            workspace: None,
+            component: Some(&workspace),
+            destination: None,
+            remote_url: None,
+        },
+        None,
+    )?;
+    let _ = homeboy_core::git::run_git_trimmed(
+        &workspace,
+        &["fetch", "--quiet", "origin", &resolution.base],
+    );
+    let base_sha = super::run_preview::check_gates_base_sha(&workspace, &resolution.base)?;
+    let base_check = super::run_preview::check_cook_gates_on_base(
+        &workspace,
+        &gates,
+        &resolution.base,
+        &base_sha,
+    )?;
     Ok((
         json!({
             "schema": BATCH_PREFLIGHT_SCHEMA,
             "status": "passed",
             "component": component,
             "lab_runner": gates.gate_environment.lab_runner,
+            "base_check": base_check,
         }),
         0,
     ))

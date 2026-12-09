@@ -148,6 +148,7 @@ pub(super) fn selected_gate_environment(
     let mut report = AgentTaskGateEnvironment {
         component_cwd: policy.component_cwd.clone(),
         mode: policy.mode,
+        base_ref: policy.base_ref.clone(),
         ..AgentTaskGateEnvironment::default()
     };
     let mut values = policy.variables.clone();

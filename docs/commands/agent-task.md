@@ -25,6 +25,13 @@ the human plan (placement, provider, model, destination, gates, replay) on
 stdout. `--output <path>` writes the full JSON command envelope; the preview's
 fields named below (`resolved.*`, `replay_argv`) are read from that file.
 
+`--preview --check-gates` also runs the declared gates once on the resolved
+base, in a throwaway checkout, before any provider work. Repro and bench gates
+are skipped, as they are expected to differ on base. A gate that is red on base
+fails the preview with `gate <id> is red on base <sha>: <last error line>`;
+otherwise the plan reports `Base gates: N green on <base> (<sha>)` with the
+check's duration (`resolved.gates.base_check`).
+
 ### Issue and repository resolution
 
 With `agent-task cook --task-url <GitHub issue URL>`, Cook reworks the issue's
@@ -41,9 +48,12 @@ or `pr_closed`, respectively, without starting the pending provider attempt.
 If the PR already has a publishing Cook in this
 installation, `cook` refuses before admission and prints the command to submit
 feedback to that Cook. Use that command instead of creating a second Cook on
-the same branch. Cook refuses stacked PRs (PRs targeting a non-default
-branch) during destination preflight. After the parent branch is merged,
-retarget the PR to the repository's default branch on GitHub and rerun Cook.
+the same branch. A stacked PR (one targeting another slice branch rather than
+the default branch) is reworked on its own base: Cook fetches that base from
+origin, builds and gates the candidate on it, pushes to the PR head, and leaves
+the PR's base unchanged. Preview's route line names it, for example
+`Route: rework PR #42 on base slice/foo`. An explicit `--base` or `--head` that
+disagrees with the PR is refused, naming both branches.
 
 When the task worktree for the PR head was already retired, a PR-URL Cook
 re-materializes a fresh checkout of the PR's current head on the same handle
@@ -404,7 +414,9 @@ the submission.
 - **`preflight`** runs `homeboy agent-task batch-preflight`: the gate preflight
   a single Cook runs at admission, once for the batch and on the children's Lab
   runner. A passing Lab readiness check is reused for 30 minutes within the
-  instance. A gate that cannot run fails this step, visible in
+  instance. It then runs the shared gates once on the batch base (`--base`, or
+  the repository default branch), as `cook --preview --check-gates` does. A gate
+  that cannot run, or is red on base, fails this step, visible in
   `homeboy runs show <instance>`, and no child Cook starts.
 - **`prepare`** runs `homeboy agent-task batch-prepare`. It resolves the base
   branch and its commit once, names each child's branch
@@ -722,6 +734,13 @@ for file in src/*.rs; do
   cargo fmt --check -- "$file"
 done
 ```
+
+Every gate checkout carries `refs/remotes/origin/<base>` at the Cook's base
+commit (for a reworked PR, its own base). Each gate host writes the ref
+locally, without a fetch, whenever the checkout contains that commit. Gates written the way CI writes them, such as
+`git diff origin/<base>...HEAD` or `--changed-since origin/<base>`, resolve the
+same everywhere; `__HOMEBOY_COOK_BASE_SHA__` names the same commit. A checkout
+whose `origin/<base>` already exists keeps it.
 
 Relative paths resolve from the directory where the `homeboy` controller command
 starts, not from the destination worktree. Quote inline gates with single quotes

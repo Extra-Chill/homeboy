@@ -2480,25 +2480,40 @@ fn run_promotion_gates_inner(
     // Generated gates are templates until the immutable candidate is harvested.
     // Never resolve a moving remote branch in the executable gate.
     let mut bound_options = options.clone();
-    if options
+    let base_branch = options
+        .base_ref
+        .as_deref()
+        .map(str::trim)
+        .filter(|branch| !branch.is_empty());
+    let binds_placeholder = options
         .gates
         .verify
         .iter()
         .chain(&options.gates.private_verify)
-        .any(|command| command.contains("__HOMEBOY_COOK_BASE_SHA__"))
-    {
-        // A candidate rebased onto a newer target tip diffs from its current
-        // merge base, so picked-up trunk commits are not candidate edits
-        // (#18861).
-        let base = committed_candidate
-            .map(|candidate| {
-                crate::agent_task_service::rebased_gate_base(
-                    worktree_path,
-                    &candidate.base_sha,
-                    &candidate.candidate_sha,
-                    options.base_ref.as_deref(),
-                )
-            })
+        .any(|command| command.contains("__HOMEBOY_COOK_BASE_SHA__"));
+    // A candidate rebased onto a newer target tip diffs from its current
+    // merge base, so picked-up trunk commits are not candidate edits
+    // (#18861). The placeholder and `origin/<base>` name this one commit.
+    let gate_base = committed_candidate
+        .filter(|_| binds_placeholder || base_branch.is_some())
+        .map(|candidate| {
+            crate::agent_task_service::rebased_gate_base(
+                worktree_path,
+                &candidate.base_sha,
+                &candidate.candidate_sha,
+                options.base_ref.as_deref(),
+            )
+        });
+    if let (Some(branch), Some(sha)) = (base_branch, gate_base.as_ref()) {
+        bound_options.gates.gate_environment.base_ref =
+            Some(crate::agent_task_gate::AgentTaskGateBaseRef {
+                branch: branch.to_string(),
+                sha: sha.clone(),
+            });
+    }
+    if binds_placeholder {
+        let base = gate_base
+            .clone()
             .unwrap_or_else(|| "unresolved-cook-base".to_string());
         for command in bound_options
             .gates

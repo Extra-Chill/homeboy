@@ -179,11 +179,39 @@ fn cook_batch_admits_its_instance_before_gate_preflight() {
 
 #[cfg(unix)]
 #[test]
-fn cook_refuses_stacked_pr_at_preflight() {
+fn cook_previews_stacked_pr_on_its_own_base() {
     let home = tempfile::tempdir().expect("home");
     let repository = tempfile::tempdir().expect("repository");
     let repo = repository.path().join("fixture");
     initialize_git_repository(&repo);
+    // The stack lives on origin: main <- feature/parent <- feature/child.
+    let origin = repository.path().join("origin.git");
+    let origin_path = origin.to_str().unwrap();
+    for args in [
+        vec!["init", "--quiet", "--bare", origin_path],
+        vec![
+            "-C",
+            repo.to_str().unwrap(),
+            "remote",
+            "add",
+            "origin",
+            origin_path,
+        ],
+        vec!["-C", repo.to_str().unwrap(), "branch", "feature/parent"],
+        vec!["-C", repo.to_str().unwrap(), "branch", "feature/child"],
+        vec![
+            "-C",
+            repo.to_str().unwrap(),
+            "push",
+            "--quiet",
+            "origin",
+            "--all",
+        ],
+        vec!["-C", repo.to_str().unwrap(), "fetch", "--quiet", "origin"],
+    ] {
+        let output = Command::new("git").args(&args).output().expect("git");
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+    }
     let path = super::fake_pi::install(home.path(), "test model");
     homeboy_test_support::write_executable(
         &home.path().join("bin/gh"),
@@ -198,7 +226,9 @@ esac
     )
     .expect("fake GitHub CLI");
 
-    for preview in [true, false] {
+    // A stacked PR is reworked on its own base; an explicit --base naming
+    // another branch is refused with both names (#20477).
+    for base in [None, Some("main")] {
         let mut command = Command::new(homeboy_bin());
         command
             .current_dir(&repo)
@@ -219,35 +249,107 @@ esac
                 "--prompt",
                 "Update the child PR",
                 "--no-finalize",
+                "--preview",
             ]);
-        // Preview stdout is the human summary; its hints live in the
-        // `--output` envelope.
-        let output_path = home.path().join("preview.json");
-        if preview {
-            command.arg("--preview").arg("--output").arg(&output_path);
+        if let Some(base) = base {
+            command.args(["--base", base]);
         }
-        let output = command.output().expect("run Cook");
-        let envelope = if preview {
-            std::fs::read_to_string(&output_path).expect("preview output")
-        } else {
-            String::new()
-        };
+        let output = command.output().expect("run Cook preview");
         let text = format!(
-            "{}{}{envelope}",
+            "{}{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
-        assert!(!output.status.success(), "preview={preview}: {text}");
-        assert!(
-            text.contains("PR targets branch feature/parent, not the default branch"),
-            "preview={preview}: {text}"
-        );
-        assert!(
-            text.contains("retarget the PR to main"),
-            "preview={preview}: {text}"
-        );
-        assert!(!text.contains("rev-parse"), "preview={preview}: {text}");
+        if base.is_some() {
+            assert!(!output.status.success(), "{text}");
+            assert!(
+                text.contains("--base main does not match pull request https://github.com/example/fixture/pull/42's base feature/parent"),
+                "{text}"
+            );
+        } else {
+            assert!(output.status.success(), "{text}");
+            assert!(
+                text.contains("Route: rework PR #42 on base feature/parent"),
+                "{text}"
+            );
+            assert!(!text.contains("not the default branch"), "{text}");
+        }
     }
+}
+
+/// `--preview --check-gates` runs the declared gates on the resolved base
+/// before any provider work, and a gate red there fails the preview (#16888).
+#[cfg(unix)]
+#[test]
+fn check_gates_preview_fails_on_a_gate_red_on_base() {
+    let home = tempfile::tempdir().expect("home");
+    let repository = tempfile::tempdir().expect("repository");
+    let repo = repository.path().join("fixture");
+    initialize_git_repository(&repo);
+    let base = String::from_utf8(
+        Command::new("git")
+            .args(["-C", repo.to_str().unwrap(), "rev-parse", "HEAD"])
+            .output()
+            .expect("git rev-parse")
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+    let path = super::fake_pi::install(home.path(), "test model");
+    let preview = |gate: &str| {
+        Command::new(homeboy_bin())
+            .current_dir(&repo)
+            .env("PATH", &path)
+            .env("HOME", home.path())
+            .env("XDG_CONFIG_HOME", home.path().join(".config"))
+            .env("XDG_DATA_HOME", home.path().join(".local/share"))
+            .env("HOMEBOY_NO_UPDATE_CHECK", "1")
+            .args([
+                "--placement",
+                "local",
+                "agent-task",
+                "cook",
+                "--repo",
+                repo.to_str().unwrap(),
+                "--base",
+                "main",
+                "--head",
+                "fix/check-gates",
+                "--prompt",
+                "Change the fixture",
+                "--no-finalize",
+                "--verify",
+                gate,
+                "--preview",
+                "--check-gates",
+            ])
+            .output()
+            .expect("run Cook preview")
+    };
+    let text = |output: &std::process::Output| {
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    };
+
+    let red = preview("echo 'fixture is broken' >&2; false");
+    assert!(!red.status.success(), "{}", text(&red));
+    assert!(
+        text(&red).contains(&format!("is red on base {base}: fixture is broken")),
+        "{}",
+        text(&red)
+    );
+
+    let green = preview("test -f README.md");
+    assert!(green.status.success(), "{}", text(&green));
+    assert!(
+        text(&green).contains(&format!("Base gates: 1 green on main ({base})")),
+        "{}",
+        text(&green)
+    );
 }
 
 #[test]

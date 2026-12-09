@@ -738,13 +738,24 @@ fn render_cook_summary(payload: &Value) -> Option<String> {
 /// The task route a Cook preview resolved (`cook_issue_resolution`).
 fn cook_preview_route(resolved: &Value) -> Option<String> {
     let resolution = resolved.get("issue_resolution")?;
+    let pr = resolution.get("pr_url").and_then(Value::as_str);
+    // A rework names the base it is built and gated on, which a stacked PR's
+    // own base sets (#20477).
+    if let (Some("pr_rework"), Some(number), Some(base)) = (
+        resolution.get("route").and_then(Value::as_str),
+        pr.and_then(|pr| pr.rsplit_once("/pull/"))
+            .map(|(_, number)| number.trim_end_matches('/')),
+        resolved.get("base").and_then(Value::as_str),
+    ) {
+        return Some(format!("rework PR #{number} on base {base}"));
+    }
     let route = match resolution.get("route")?.as_str()? {
         "pr_rework" => "PR rework",
         "fresh_branch" => "fresh branch",
         "fresh_branch_pr_context" => "fresh branch, PR as context",
         other => other,
     };
-    Some(match resolution.get("pr_url").and_then(Value::as_str) {
+    Some(match pr {
         Some(pr) => format!("{route} ({pr})"),
         None => route.to_string(),
     })
@@ -860,6 +871,15 @@ fn render_cook_preview_summary(payload: &Value) -> Option<String> {
                 program.replace('\r', "\\r").replace('\n', "\\n")
             ));
         }
+    }
+    if let Some(check) = resolved.pointer("/gates/base_check") {
+        lines.push(format!(
+            "Base gates: {} green on {} ({}) in {}ms",
+            check["gates"].as_array().map_or(0, Vec::len),
+            check["base"].as_str().unwrap_or("base"),
+            check["base_sha"].as_str().unwrap_or("unresolved"),
+            check["duration_ms"].as_u64().unwrap_or(0)
+        ));
     }
     if let Some(skipped) = resolved
         .pointer("/gates/skipped_component_defaults")
