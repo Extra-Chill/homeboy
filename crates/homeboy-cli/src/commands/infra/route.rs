@@ -1331,7 +1331,7 @@ const COOK_ADMISSION_INPUTS_SCHEMA: &str = "homeboy/cook-admission-inputs/v1";
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-struct CookAdmissionInputs {
+pub(crate) struct CookAdmissionInputs {
     schema: String,
     cook_id: String,
     argv: Vec<String>,
@@ -1341,7 +1341,7 @@ struct CookAdmissionInputs {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-struct CookAdmissionInputRef {
+pub(crate) struct CookAdmissionInputRef {
     kind: String,
     path: String,
     sha256: String,
@@ -1350,7 +1350,7 @@ struct CookAdmissionInputRef {
 }
 
 #[cfg(test)]
-fn build_cook_admission_inputs(
+pub(crate) fn build_cook_admission_inputs(
     normalized_args: &[String],
     cook_id: &str,
     notification: Option<&homeboy::core::notification_route::NotificationRoute>,

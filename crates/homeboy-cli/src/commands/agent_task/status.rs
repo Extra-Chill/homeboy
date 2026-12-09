@@ -445,6 +445,7 @@ fn status_without_ci(args: StatusArgs) -> CmdResult<Value> {
         attach_local_dispatch_wait(&mut value, &record);
         attach_pre_provider_wait(&mut value, &record);
         attach_runner_heartbeat(&mut value, &record);
+        attach_admission_replay(&mut value, &record);
     }
     attach_promotion_replay(&mut value, &target.run_id, &args.run_id);
     if value["action_eligibility"]["actions"]
@@ -471,6 +472,29 @@ fn status_without_ci(args: StatusArgs) -> CmdResult<Value> {
         value = compact_control_plane_status(value);
     }
     Ok((value, exit_code))
+}
+
+/// The command the Cook was admitted with, rebuilt from its recorded
+/// admission argv (#20445) and redacted like the preview replay. An attempt
+/// reads its Cook's admission. Without an admitted argv, `replay_unavailable`
+/// says why.
+fn attach_admission_replay(value: &mut Value, record: &AgentTaskRunRecord) {
+    let cook = record
+        .metadata
+        .get("cook_id")
+        .and_then(Value::as_str)
+        .filter(|cook_id| *cook_id != record.run_id)
+        .and_then(|cook_id| bounded_exact_record(cook_id).ok());
+    match agent_task_lifecycle::cook_admission_replay_argv(cook.as_ref().unwrap_or(record)) {
+        Ok(argv) => {
+            let replay = super::run_preview::redact_preview_replay_argv(argv);
+            value["replay_argv"] = json!(replay.argv);
+            if !replay.requires.is_empty() {
+                value["replay_requires"] = json!(replay.requires);
+            }
+        }
+        Err(reason) => value["replay_unavailable"] = json!(reason),
+    }
 }
 
 /// A settled Cook's outcome is its decisive attempt's: the attempt candidate

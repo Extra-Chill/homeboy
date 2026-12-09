@@ -404,7 +404,14 @@ pub(super) fn compact_control_plane_status(value: Value) -> Value {
         }
     }
     // Self-bounded at their source (#19838), so carried whole for `--human`.
-    for key in ["gate_failures", "dependency_hydration_steps"] {
+    // The admission replay is bounded by the preview replay budget (#20445).
+    for key in [
+        "gate_failures",
+        "dependency_hydration_steps",
+        "replay_argv",
+        "replay_requires",
+        "replay_unavailable",
+    ] {
         if let Some(items) = value.get(key) {
             compact[key] = items.clone();
         }

@@ -698,7 +698,8 @@ mod runner_enrichment_tests {
 }
 
 pub(crate) fn show_run_in_store(store: &ObservationStore, run_id: &str) -> CmdResult<RunsOutput> {
-    let run = runs_service::require_run(store, run_id)?;
+    let run = runs_service::require_run(store, run_id)
+        .map_err(|error| suggest_agent_task_status(error, run_id))?;
     runs_service::reconcile_owned_stale_running_run(store, &run)?;
     let run = run_detail(store, run_id)?;
     let actionable = actionable_for_run_detail(&run);
@@ -710,6 +711,33 @@ pub(crate) fn show_run_in_store(store: &ObservationStore, run_id: &str) -> CmdRe
         }),
         0,
     ))
+}
+
+/// An agent-task Cook is read through `agent-task status`, not the
+/// observation store, so a missing agent-task run points there first (#20445).
+fn suggest_agent_task_status(mut error: Error, run_id: &str) -> Error {
+    let is_agent_task = run_id.starts_with("agent-task-")
+        || homeboy::agents::agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()
+            .and_then(|store| {
+                homeboy::agents::agent_task_lifecycle::exact_record_bounded_in_store(&store, run_id)
+            })
+            .is_ok();
+    if !is_agent_task || !error.message.contains("run record not found") {
+        return error;
+    }
+    let hint = Value::String(format!(
+        "This is an agent-task run; inspect it with `homeboy agent-task status {}`.",
+        shell_arg(run_id)
+    ));
+    if let Some(details) = error.details.as_object_mut() {
+        match details.get_mut("tried").and_then(Value::as_array_mut) {
+            Some(tried) => tried.insert(0, hint),
+            None => {
+                details.insert("tried".to_string(), Value::Array(vec![hint]));
+            }
+        }
+    }
+    error
 }
 
 #[cfg(test)]
