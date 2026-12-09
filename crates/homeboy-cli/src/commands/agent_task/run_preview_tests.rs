@@ -183,6 +183,97 @@ fn agent_task_component_preflight_materializes_repository_not_invocation_cwd() {
     });
 }
 
+/// #20440: an unregistered local checkout gates from that checkout, never
+/// from the invocation directory, and its replay (`--detach`, queued Lab
+/// admission) re-resolves the same checkout instead of a bare repository name.
+#[test]
+fn unregistered_checkout_preflight_and_replay_gate_the_checkout_not_invocation_cwd() {
+    crate::test_support::with_isolated_home(|_| {
+        let (_fixture, checkout) =
+            crate::test_support::shared_committed_git_repo_fixture("docs-agent");
+        let checkout_arg = checkout.display().to_string();
+        let mut args = cook(&[
+            "homeboy",
+            "agent-task",
+            "cook",
+            "--repo",
+            &checkout_arg,
+            "--task-url",
+            "https://github.com/example/docs-agent/issues/1",
+            "--prompt",
+            "x",
+            "--verify-file",
+            "vda.sh",
+        ]);
+        resolve_cook_repository(&mut args).unwrap();
+        assert_eq!(args.dispatch.repo.primary(), Some("docs-agent"));
+        assert_eq!(cook_gate_preflight_workspace(&args).unwrap(), checkout);
+
+        let replay = cook_replay_argv(&args);
+        assert!(replay
+            .windows(2)
+            .any(|pair| pair == ["--repo", checkout_arg.as_str()]));
+        let mut rewritten = vec![
+            "homeboy".to_string(),
+            "--repo".to_string(),
+            "docs-agent".to_string(),
+        ];
+        rewrite_cook_identity_replay_argv(&mut rewritten, &args);
+        assert_eq!(rewritten[2], checkout_arg);
+
+        let replay = replay.iter().map(String::as_str).collect::<Vec<_>>();
+        let mut replayed = cook(&replay);
+        resolve_cook_repository(&mut replayed).unwrap();
+        assert_eq!(cook_gate_preflight_workspace(&replayed).unwrap(), checkout);
+    });
+}
+
+/// #20440: an unregistered `owner/name` with no checkout is refused at
+/// admission naming the repository and how to provide it, instead of
+/// fingerprinting the unrelated invocation directory into a Lab
+/// gate-candidate error. Its replay keeps the remote it was requested by.
+#[test]
+fn unregistered_remote_repository_without_checkout_is_refused_at_admission() {
+    crate::test_support::with_isolated_home(|_| {
+        let mut args = cook(&[
+            "homeboy",
+            "agent-task",
+            "cook",
+            "--repo",
+            "Automattic/docs-agent",
+            "--task-url",
+            "https://github.com/Automattic/docs-agent/issues/1",
+            "--prompt",
+            "x",
+            "--verify-file",
+            "vda.sh",
+        ]);
+        resolve_cook_repository(&mut args).unwrap();
+        let remote = "https://github.com/Automattic/docs-agent.git";
+        assert_eq!(
+            args.repository_identity.as_ref().unwrap()["remote_url"],
+            remote
+        );
+        let error = cook_gate_preflight_workspace(&args)
+            .expect_err("the invocation directory is not a docs-agent checkout");
+        assert_eq!(error.code.as_str(), "validation.invalid_argument");
+        assert_eq!(error.details["field"], "repo");
+        assert!(error.message.contains(remote), "{}", error.message);
+        assert!(error.message.contains("--repo <checkout path>"));
+        assert!(!error.message.contains("gate.candidate"));
+
+        let replay = cook_replay_argv(&args);
+        assert!(replay.windows(2).any(|pair| pair == ["--repo", remote]));
+        let replay = replay.iter().map(String::as_str).collect::<Vec<_>>();
+        let mut replayed = cook(&replay);
+        resolve_cook_repository(&mut replayed).unwrap();
+        assert_eq!(
+            replayed.repository_identity.as_ref().unwrap()["remote_url"],
+            remote
+        );
+    });
+}
+
 #[cfg(unix)]
 #[test]
 #[ignore = "isolated PATH and CWD owned by parent test"]

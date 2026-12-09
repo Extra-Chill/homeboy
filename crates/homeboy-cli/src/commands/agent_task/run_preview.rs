@@ -358,11 +358,68 @@ pub(super) fn cook_gate_preflight_workspace(
             .transpose()?
             .flatten(),
     };
-    match workspace {
-        Some(workspace) => Ok(workspace),
-        None => std::env::current_dir()
-            .map_err(|error| homeboy::core::Error::internal_io(error.to_string(), None)),
+    // A destination that already exists is a checkout of the repository too.
+    let workspace = match workspace {
+        Some(workspace) => Some(workspace),
+        None => args
+            .to_worktree
+            .as_deref()
+            .map(cook_workspace_path)
+            .transpose()?
+            .flatten(),
+    };
+    if let Some(workspace) = workspace {
+        return Ok(workspace);
     }
+    let invocation = std::env::current_dir()
+        .map_err(|error| homeboy::core::Error::internal_io(error.to_string(), None))?;
+    let Some(repo) = args.dispatch.repo.primary() else {
+        return Ok(invocation);
+    };
+    // The invocation directory gates only when it is a checkout of the
+    // requested repository. Any other directory would fingerprint unrelated
+    // (or non-Git) content and fail later as a gate-candidate error (#20440).
+    if invocation_checks_out_repository(&invocation, repo) {
+        return Ok(invocation);
+    }
+    Err(unresolved_cook_checkout_error(args, repo, &invocation))
+}
+
+fn invocation_checks_out_repository(invocation: &Path, repo: &str) -> bool {
+    let Some(root) = homeboy::core::git::repo_root(invocation) else {
+        return false;
+    };
+    let wanted = normalize_repository_name(repo);
+    let named = |name: &str| !name.is_empty() && normalize_repository_name(name) == wanted;
+    homeboy::core::git::remote_origin_url(&root).is_some_and(|remote| named(&remote))
+        || root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(named)
+}
+
+fn unresolved_cook_checkout_error(
+    args: &AgentTaskCookArgs,
+    repo: &str,
+    invocation: &Path,
+) -> homeboy::core::Error {
+    let requested = args
+        .repository_identity
+        .as_ref()
+        .and_then(|identity| identity["remote_url"].as_str())
+        .unwrap_or(repo);
+    homeboy::core::Error::validation_invalid_argument(
+        "repo",
+        format!(
+            "no local checkout or registered component resolves `--repo {requested}`, and the invocation directory `{}` is not a checkout of it; clone it and pass `--repo <checkout path>`, or register it as a component",
+            invocation.display()
+        ),
+        Some(requested.to_string()),
+        Some(vec![
+            format!("git clone {requested} <checkout path>"),
+            "homeboy agent-task cook --repo <checkout path> ...".to_string(),
+        ]),
+    )
 }
 
 pub(super) fn preflight_resolved_cook_gates(
@@ -891,8 +948,8 @@ pub(crate) fn cook_replay_argv(args: &AgentTaskCookArgs) -> Vec<String> {
     if let Some(goal) = &args.goal {
         argv.extend(["--goal".to_string(), goal.clone()]);
     }
-    if let Some(repo) = args.dispatch.repo.primary() {
-        argv.extend(["--repo".to_string(), repo.to_string()]);
+    if let Some(repo) = cook_replay_repository(args) {
+        argv.extend(["--repo".to_string(), repo]);
     }
     for repo in args.dispatch.repo.linked() {
         argv.extend(["--repo".to_string(), repo.clone()]);
@@ -979,6 +1036,7 @@ pub(crate) fn rewrite_cook_identity_replay_argv(
     replay: &mut Vec<String>,
     args: &AgentTaskCookArgs,
 ) {
+    let primary = cook_replay_repository(args);
     let mut saw_repo = false;
     let mut saw_component = false;
     let mut index = 0;
@@ -990,11 +1048,9 @@ pub(crate) fn rewrite_cook_identity_replay_argv(
         // Only the first --repo is the primary identity; linked components
         // keep their declared selectors.
         if replay[index] == "--repo" {
-            if let (false, Some(repo), Some(value)) = (
-                saw_repo,
-                args.dispatch.repo.primary(),
-                replay.get_mut(index + 1),
-            ) {
+            if let (false, Some(repo), Some(value)) =
+                (saw_repo, primary.as_deref(), replay.get_mut(index + 1))
+            {
                 *value = repo.to_string();
                 saw_repo = true;
             }
@@ -1002,7 +1058,7 @@ pub(crate) fn rewrite_cook_identity_replay_argv(
             continue;
         }
         if !saw_repo && replay[index].starts_with("--repo=") {
-            if let Some(repo) = args.dispatch.repo.primary() {
+            if let Some(repo) = primary.as_deref() {
                 replay[index] = format!("--repo={repo}");
                 saw_repo = true;
             }
@@ -1024,7 +1080,7 @@ pub(crate) fn rewrite_cook_identity_replay_argv(
         index += 1;
     }
     if !saw_repo {
-        if let Some(repo) = args.dispatch.repo.primary() {
+        if let Some(repo) = primary.as_deref() {
             replay.extend(["--repo".to_string(), repo.to_string()]);
         }
     }
