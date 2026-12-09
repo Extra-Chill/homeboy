@@ -742,7 +742,9 @@ pub(super) fn explain_pull_request_branch_claim(
 
 /// Admission's claimed-branch check for PR rework (#20442): `--detach` returns
 /// its task id before provisioning, so refuse a PR head branch held by another
-/// worktree here, with the same judgment provisioning applies.
+/// worktree here, with the same judgment provisioning applies. Lab placement
+/// is checked too: the controller provisions the destination in its own
+/// checkout for both placements.
 pub(super) fn preflight_pull_request_branch_claim(
     args: &AgentTaskCookArgs,
     repository: Option<&ResolvedCookRepository>,
@@ -750,9 +752,6 @@ pub(super) fn preflight_pull_request_branch_claim(
     if reworks_task_pull_request(args).is_none()
         || args.dispatch.cwd.is_some()
         || args.dispatch.workspace.is_some()
-        || homeboy::core::parsed_command_preflight::captured_result().is_some_and(|result| {
-            result.placement.selected != homeboy_lab_contract::EffectiveExecutionPlacement::Local
-        })
     {
         return Ok(());
     }
