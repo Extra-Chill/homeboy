@@ -683,26 +683,63 @@ pub(super) fn cook_components_for_repository_name(
         &repository_name,
     );
     if !primary_matches.is_empty() {
-        if primary_matches.len() > 1 {
-            return Err(repository_component_identity_ambiguity_error(
-                repository_name,
-                &primary_matches,
-            ));
-        }
-        let selected = &primary_matches[0];
+        let selected = select_single_repository_component(repository_name, primary_matches)?;
         return Ok(cook_registered_component_by_id(&selected.id)?
             .into_iter()
             .collect());
     }
     let components = homeboy::core::component::inventory::registered_base()?;
     let matches = cook_components_matching_repository_name(components, &repository_name);
-    if matches.len() > 1 {
-        return Err(repository_component_identity_ambiguity_error(
+    if matches.is_empty() {
+        return Ok(matches);
+    }
+    Ok(vec![select_single_repository_component(
+        repository_name,
+        matches,
+    )?])
+}
+
+/// Choose the one component a repository-level name selects. Several matches
+/// are ambiguous unless they all live in one checkout and exactly one of them
+/// is that checkout's Git toplevel: packages inside a monorepo are not
+/// competing repository identities, so the root component owns the name.
+fn select_single_repository_component(
+    repository_name: String,
+    mut matches: Vec<homeboy::core::component::Component>,
+) -> homeboy::core::Result<homeboy::core::component::Component> {
+    if matches.len() == 1 {
+        return Ok(matches.remove(0));
+    }
+    match repository_root_component_index(&matches) {
+        Some(index) => Ok(matches.swap_remove(index)),
+        None => Err(repository_component_identity_ambiguity_error(
             repository_name,
             &matches,
-        ));
+        )),
     }
-    Ok(matches)
+}
+
+fn repository_root_component_index(
+    components: &[homeboy::core::component::Component],
+) -> Option<usize> {
+    let mut shared_root: Option<PathBuf> = None;
+    let mut root_index = None;
+    for (index, component) in components.iter().enumerate() {
+        let path = Path::new(&component.local_path).canonicalize().ok()?;
+        let root = homeboy::core::git::repo_root(&path)?.canonicalize().ok()?;
+        match &shared_root {
+            Some(shared) if *shared != root => return None,
+            Some(_) => {}
+            None => shared_root = Some(root.clone()),
+        }
+        if path == root {
+            if root_index.is_some() {
+                return None;
+            }
+            root_index = Some(index);
+        }
+    }
+    root_index
 }
 
 pub(super) fn cook_repository_not_registered_error(

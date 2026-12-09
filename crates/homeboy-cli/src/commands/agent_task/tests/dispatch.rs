@@ -3778,6 +3778,66 @@ fn cook_admits_a_project_attached_component_whose_repository_was_renamed() {
 }
 
 #[test]
+fn cook_repo_name_selects_monorepo_root_over_its_package_components() {
+    // #20463: a monorepo root and a package inside it share one remote. The
+    // repository-level name selects the root; separate checkouts stay ambiguous.
+    let resolve = |repo: &str| {
+        let mut input = cook_args_from_cli(
+            [
+                "homeboy",
+                "agent-task",
+                "cook",
+                "--prompt",
+                "implement the fix",
+                "--repo",
+                repo,
+                "--no-finalize",
+            ]
+            .map(str::to_string)
+            .to_vec(),
+        );
+        crate::commands::agent_task::run::resolve_cook_repository(&mut input).map(|_| input)
+    };
+    let remote = "https://github.com/example/blocks-engine.git";
+    with_isolated_home(|_| {
+        let monorepo = tempfile::tempdir().expect("monorepo checkout");
+        init_runtime_component_checkout(monorepo.path());
+        add_remote(monorepo.path(), "origin", remote);
+        let package = monorepo.path().join("php-transformer");
+        std::fs::create_dir_all(&package).expect("package dir");
+        register_component("php-transformer", &package, remote);
+        register_component("blocks-engine-monorepo", monorepo.path(), remote);
+
+        for repo in ["blocks-engine", "example/blocks-engine"] {
+            let admitted = resolve(repo).expect("repository name selects the monorepo root");
+            assert_eq!(
+                admitted.component.as_deref(),
+                Some("blocks-engine-monorepo")
+            );
+        }
+    });
+    with_isolated_home(|_| {
+        let first = tempfile::tempdir().expect("first checkout");
+        let second = tempfile::tempdir().expect("second checkout");
+        for (id, checkout) in [("first", &first), ("second", &second)] {
+            init_runtime_component_checkout(checkout.path());
+            add_remote(checkout.path(), "origin", remote);
+            register_component(id, checkout.path(), remote);
+        }
+
+        let Err(error) = resolve("blocks-engine") else {
+            panic!("separate checkouts of one remote stay ambiguous");
+        };
+        assert!(
+            error
+                .message
+                .contains("matches multiple configured component identities"),
+            "{error:?}"
+        );
+    });
+}
+
+#[test]
 fn cook_discovery_limit_one_keeps_list_filters_and_newest_order() {
     with_isolated_home(|_| {
         persist_discovery_record("filtered-old", "fix/newest", RunExecutionState::Queued);
