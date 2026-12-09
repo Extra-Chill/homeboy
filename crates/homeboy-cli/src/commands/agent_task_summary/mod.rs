@@ -1065,10 +1065,10 @@ fn local_pressure_hold_summary_names_the_winning_constraint() {
 #[test]
 fn agent_task_status_names_missing_arguments() {
     let payload = serde_json::json!({"schema": "homeboy/control-plane-run/v1", "run": "run", "state": "failed",
-        "blocker": {"message": "Missing required argument", "code": "validation.missing_argument", "details": {"args": ["prompt", "component"]}}});
+        "blocker": {"message": "Missing required argument: prompt; component", "code": "validation.missing_argument", "details": {"args": ["prompt", "component"]}}});
     assert!(render_status_summary(&payload)
         .unwrap()
-        .contains("Missing required argument: prompt, component"));
+        .contains("Missing required argument: prompt; component"));
 }
 
 fn compact_status_text(text: &str, limit: usize) -> String {
@@ -1426,20 +1426,7 @@ fn render_status_summary(payload: &Value) -> Option<String> {
         }
     }
     if let Some(blocker) = string_value(payload, &["blocker", "message"]) {
-        let args = payload
-            .pointer("/blocker/details/args")
-            .and_then(Value::as_array)
-            .map(|args| {
-                args.iter()
-                    .filter_map(Value::as_str)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            });
-        let full = match args.filter(|args| !args.is_empty()) {
-            Some(args) => format!("{blocker}: {args}"),
-            None => blocker.to_string(),
-        };
-        let blocker = compact_status_text(&full, 240);
+        let blocker = compact_status_text(blocker, 240);
         if let Some(code) = string_value(payload, &["blocker", "code"])
             .filter(|code| code.starts_with("resource_guard."))
         {

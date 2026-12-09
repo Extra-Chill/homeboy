@@ -1992,6 +1992,7 @@ pub struct AgentTaskCookArgs {
     /// reworks its single open linked PR, otherwise derives a fresh branch;
     /// several open linked PRs require an explicit PR URL. The chosen route is
     /// reported as cook_issue_resolution. An explicit head must match PR rework.
+    /// This or --task-url is required when --to-worktree is omitted.
     #[arg(long, value_name = "BRANCH")]
     pub head: Option<String>,
     /// Title for the finalized pull request. Defaults to a title derived from

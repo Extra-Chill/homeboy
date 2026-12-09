@@ -314,6 +314,26 @@ pub(crate) fn resolve_cook_destination_with_component_lint_gate(
     Ok(args)
 }
 
+/// The destination inputs a Cook needs before anything is admitted: an
+/// explicit `--cwd`/`--to-worktree`, or `--task-url`/`--head` to derive one.
+/// `--repo` can come from the task URL, so destination resolution checks it. Admission (including `--detach` submission) and destination
+/// resolution both ask this, so a request that can never resolve a destination
+/// is refused before it gets a task ID.
+pub(crate) fn validate_cook_destination_inputs(
+    args: &AgentTaskCookArgs,
+) -> homeboy::core::Result<()> {
+    if args.dispatch.cwd.is_some() || args.to_worktree.is_some() {
+        return Ok(());
+    }
+    if args.dispatch.task_url.is_none() && args.head.is_none() {
+        return Err(homeboy::core::Error::validation_missing_argument(vec![
+            "--task-url <url> or --head <branch> is required when --to-worktree is omitted"
+                .to_string(),
+        ]));
+    }
+    Ok(())
+}
+
 pub(crate) fn resolve_cook_destination(
     mut args: AgentTaskCookArgs,
     repository: Option<&ResolvedCookRepository>,
@@ -363,6 +383,9 @@ pub(crate) fn resolve_cook_destination(
         resolve_cook_base(&mut args, repository)?;
         return Ok(args);
     }
+    validate_cook_destination_inputs(&args)?;
+    // The repository can come from the task URL, which issue resolution has
+    // applied by now, so it is checked here rather than at admission.
     let repo = args.dispatch.repo.primary().ok_or_else(|| {
         homeboy::core::Error::validation_missing_argument(vec![
             "--repo <repo> is required when --to-worktree is omitted".to_string(),
@@ -374,12 +397,6 @@ pub(crate) fn resolve_cook_destination(
         .task_url
         .as_deref()
         .map(normalize_cook_task_url);
-    if task_url.is_none() && args.head.is_none() {
-        return Err(homeboy::core::Error::validation_missing_argument(vec![
-            "--task-url <url> or --head <branch> is required when --to-worktree is omitted"
-                .to_string(),
-        ]));
-    }
     args.dispatch.task_url = task_url.clone();
     // Resolve the requested branch before task discovery. An explicit --head is
     // authoritative through candidate reuse, provisioning, and finalization.
