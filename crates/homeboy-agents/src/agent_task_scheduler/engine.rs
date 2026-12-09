@@ -460,6 +460,7 @@ impl AgentTaskScheduler {
                     task_base_sha: None,
                     adoption: None,
                     queued_at: Some(std::time::Instant::now()),
+                    usage_cap_wait_until: None,
                 }
             })
             .collect();
@@ -581,6 +582,14 @@ impl AgentTaskScheduler {
                     &plan.options.per_model_concurrency,
                     &plan.options.resource_budget,
                 ) else {
+                    if let Some(wait) = earliest_usage_cap_wait(&queued) {
+                        if running.is_empty() {
+                            // Only cancellation can arrive while nothing runs;
+                            // the loop head acts on it.
+                            let _ = rx.recv_timeout(wait);
+                        }
+                        break;
+                    }
                     if running.is_empty() {
                         if let Some(task) = queued.pop_front() {
                             let task_units =
@@ -676,6 +685,36 @@ impl AgentTaskScheduler {
                             skip.reset_at.to_rfc3339(),
                         )),
                     ));
+                }
+                // Every usable route is capped: wait for its known reset when
+                // that lies inside the task's deadline instead of failing.
+                let capped_reset_at = match rotation_policy_for_skip {
+                    Some(_) => usage_cap_skips
+                        .last()
+                        .filter(|skip| skip.exhausted)
+                        .map(|skip| skip.reset_at),
+                    None => usage_caps.active(
+                        &self
+                            .executor
+                            .provider_route_capacity_key(&scheduled.request),
+                        chrono::Utc::now(),
+                    ),
+                };
+                if let Some(reset_at) = capped_reset_at.filter(|reset_at| {
+                    usage_cap_reset_within_deadline(*reset_at, execution_deadline_unix_ms)
+                }) {
+                    events.push(event(
+                        &scheduled.request.task_id,
+                        ControlPlaneState::Queued,
+                        scheduled.attempt,
+                        Some(format!(
+                            "every usable provider route is usage capped; waiting for reset at {}",
+                            reset_at.to_rfc3339()
+                        )),
+                    ));
+                    scheduled.usage_cap_wait_until = Some(reset_at);
+                    queued.push_back(scheduled);
+                    continue;
                 }
                 if usage_cap_skips.last().is_some_and(|skip| skip.exhausted) {
                     let outcome = usage_cap_exhausted_outcome(
@@ -1172,6 +1211,7 @@ impl AgentTaskScheduler {
                         Duration::from_millis(ms).saturating_sub(task.started_at.elapsed())
                     })
                 })
+                .chain(earliest_usage_cap_wait(&queued))
                 .min();
             match wait_timeout.map_or_else(
                 || rx.recv().map_err(|_| None),
@@ -1477,7 +1517,22 @@ impl AgentTaskScheduler {
                             )
                         )
                         && outcome.outcome_candidate().is_none();
-                    if (retry_allowed || stall_rerun)
+                    // A capped route with a known reset inside the deadline is
+                    // temporary capacity: requeue it free and hold it queued
+                    // until that reset (`#20437`).
+                    let usage_cap_wait_until = crate::agent_task_provider::reset_at_from_outcome(
+                        &outcome,
+                    )
+                    .filter(|reset_at| {
+                        !rotation_takes_over
+                            && outcome.outcome_candidate().is_none()
+                            && usage_cap_reset_within_deadline(
+                                *reset_at,
+                                running_task.execution_deadline_unix_ms,
+                            )
+                    });
+                    let usage_cap_wait = usage_cap_wait_until.is_some();
+                    if (retry_allowed || stall_rerun || usage_cap_wait)
                         && outcome.status != AgentTaskOutcomeStatus::CandidateRecoverable
                     {
                         let timeout_compaction = matches!(
@@ -1501,7 +1556,9 @@ impl AgentTaskScheduler {
                             authorization,
                         );
                         let mut retry_evidence = retry_attempt_evidence(&outcome, &running_task);
-                        if stall_rerun {
+                        if usage_cap_wait {
+                            retry_evidence[USAGE_CAP_WAIT] = true.into();
+                        } else if stall_rerun {
                             retry_evidence[STALL_RERUN] = true.into();
                         } else {
                             retry_budget_used += 1;
@@ -1521,7 +1578,13 @@ impl AgentTaskScheduler {
                             &request.task_id,
                             ControlPlaneState::Queued,
                             next_attempt,
-                            Some("retry queued".to_string()),
+                            Some(match usage_cap_wait_until {
+                                Some(reset_at) => format!(
+                                    "provider usage capped; retry queued, waiting for reset at {}",
+                                    reset_at.to_rfc3339()
+                                ),
+                                None => "retry queued".to_string(),
+                            }),
                         ));
                         queued.push_back(ScheduledTask {
                             workspace_key: AgentTaskScheduleSupport::workspace_key(&request),
@@ -1538,6 +1601,7 @@ impl AgentTaskScheduler {
                             task_base_sha: running_task.task_base_sha,
                             adoption: running_task.adoption,
                             queued_at: None,
+                            usage_cap_wait_until,
                         });
                         continue;
                     }
@@ -1657,6 +1721,7 @@ impl AgentTaskScheduler {
                                     task_base_sha: running_task.task_base_sha,
                                     adoption,
                                     queued_at: None,
+                                    usage_cap_wait_until: None,
                                 });
                                 continue;
                             }
@@ -1986,6 +2051,9 @@ pub(super) struct ScheduledTask {
     /// once, when it leaves the queue (#19213). Retries carry `None`: their
     /// deadline already started at the first spawn.
     pub(super) queued_at: Option<std::time::Instant>,
+    /// Every route this task may use is capped; it stays queued until this
+    /// known reset, which lies inside its execution deadline (`#20437`).
+    pub(super) usage_cap_wait_until: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 #[derive(Debug)]
@@ -2071,11 +2139,38 @@ pub(super) fn artifact_root_for_running(running: &RunningTask) -> Result<PathBuf
 /// limit gets.
 const STALL_RERUN: &str = "stall_rerun";
 
+/// Marks a requeue that waits out a known usage-cap reset; free like a stall
+/// re-run.
+const USAGE_CAP_WAIT: &str = "usage_cap_wait";
+
+/// Requeues the plan did not pay for: stall re-runs and usage-cap waits.
 fn stall_reruns(retry_attempts: &[serde_json::Value]) -> u32 {
     retry_attempts
         .iter()
-        .filter(|attempt| attempt[STALL_RERUN] == true)
+        .filter(|attempt| attempt[STALL_RERUN] == true || attempt[USAGE_CAP_WAIT] == true)
         .count() as u32
+}
+
+/// Whether a capped route may wait for its reset: only when the reset lands
+/// before the task's execution deadline, so the wait never outlives the task.
+fn usage_cap_reset_within_deadline(
+    reset_at: chrono::DateTime<chrono::Utc>,
+    execution_deadline_unix_ms: Option<u64>,
+) -> bool {
+    execution_deadline_unix_ms.is_some_and(|deadline| {
+        u64::try_from(reset_at.timestamp_millis()).is_ok_and(|reset_ms| reset_ms < deadline)
+    })
+}
+
+/// Time until the earliest queued usage-cap reset, if any task is waiting.
+fn earliest_usage_cap_wait(queued: &VecDeque<ScheduledTask>) -> Option<Duration> {
+    let now = chrono::Utc::now();
+    queued
+        .iter()
+        .filter_map(|task| task.usage_cap_wait_until)
+        .filter(|until| *until > now)
+        .min()
+        .map(|until| (until - now).to_std().unwrap_or_default())
 }
 
 fn retry_attempt_evidence(outcome: &AgentTaskOutcome, running: &RunningTask) -> serde_json::Value {

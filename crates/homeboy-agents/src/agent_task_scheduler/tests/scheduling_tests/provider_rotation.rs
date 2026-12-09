@@ -2106,4 +2106,73 @@ mod provider_rotation_tests {
                     .is_some_and(|message| message.contains("provider usage cap active"))
         }));
     }
+
+    #[test]
+    fn a_single_route_cook_capped_with_a_known_reset_waits_and_redispatches() {
+        // `#20437`: the router reports exhausted pools with the instant
+        // capacity returns. A Cook whose only route is capped must wait for
+        // that reset inside its deadline and dispatch again, not end Failed.
+        struct RouterPoolsExecutor {
+            dispatched_at: Arc<Mutex<Vec<chrono::DateTime<chrono::Utc>>>>,
+            reset_at: chrono::DateTime<chrono::Utc>,
+        }
+
+        impl AgentTaskExecutorAdapter for RouterPoolsExecutor {
+            fn execute(
+                &self,
+                request: AgentTaskRequest,
+                _context: AgentTaskExecutionContext,
+            ) -> AgentTaskOutcome {
+                let now = chrono::Utc::now();
+                self.dispatched_at.lock().expect("dispatches").push(now);
+                if now >= self.reset_at {
+                    return outcome(request.task_id, AgentTaskOutcomeStatus::Succeeded);
+                }
+                let message = format!(
+                    "no usable account in pools shared for cook-heavy (anthropic: 4 accounts; next reset {})",
+                    self.reset_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+                );
+                let reset_at = crate::agent_task_provider::detect_usage_cap(&message, now)
+                    .expect("router pool exhaustion is a usage cap");
+                let mut result = outcome(request.task_id, AgentTaskOutcomeStatus::ProviderError);
+                result.failure_classification = Some(AgentTaskFailureClassification::RateLimited);
+                result.diagnostics.push(AgentTaskDiagnostic {
+                    class:
+                        crate::agent_task_provider::AGENT_TASK_PROVIDER_USAGE_CAP_DIAGNOSTIC_CLASS
+                            .to_string(),
+                    message,
+                    data: json!({ "reset_at": reset_at.to_rfc3339() }),
+                });
+                result
+            }
+        }
+
+        let dispatched_at = Arc::new(Mutex::new(Vec::new()));
+        let reset_at = chrono::Utc::now() + chrono::Duration::milliseconds(1_500);
+        let scheduler = AgentTaskScheduler::new(Arc::new(RouterPoolsExecutor {
+            dispatched_at: Arc::clone(&dispatched_at),
+            reset_at,
+        }));
+        let mut plan = plan_with_tasks(1);
+        plan.tasks[0].limits.execution_deadline_unix_ms =
+            Some(crate::agent_task_timeout::now_unix_ms() + 60_000);
+
+        let aggregate = scheduler.run(plan);
+
+        assert_eq!(aggregate.status(), RunExecutionState::Succeeded);
+        let dispatched_at = dispatched_at.lock().expect("dispatches");
+        assert_eq!(
+            dispatched_at.len(),
+            2,
+            "one capped attempt, one after reset"
+        );
+        assert!(
+            dispatched_at[1] >= reset_at,
+            "re-dispatched only after reset"
+        );
+        assert!(aggregate.events.iter().any(|event| event
+            .message
+            .as_deref()
+            .is_some_and(|message| message.contains("waiting for reset"))));
+    }
 }

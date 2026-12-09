@@ -431,7 +431,7 @@ fn classify_transient_provider_outcome(outcome: &mut AgentTaskOutcome) {
     if classify_provider_http_failure(outcome) {
         return;
     }
-    if outcome_text_is_rate_limited(outcome) {
+    if outcome_text_is_rate_limited(outcome) || outcome_usage_cap_reset(outcome).is_some() {
         outcome.failure_classification = Some(AgentTaskFailureClassification::RateLimited);
         annotate_usage_cap(outcome);
         return;
@@ -484,7 +484,13 @@ fn classify_provider_http_failure(outcome: &mut AgentTaskOutcome) -> bool {
     let Some((status, body)) = outcome_provider_http_status(outcome) else {
         return false;
     };
-    let classification = provider_http_failure_classification(status);
+    // A capacity signature with a known reset is a usage cap whatever status
+    // carried it: the router reports pool exhaustion as 401 (`#20437`).
+    let classification = if outcome_usage_cap_reset(outcome).is_some() {
+        AgentTaskFailureClassification::RateLimited
+    } else {
+        provider_http_failure_classification(status)
+    };
     let retryable = classification != AgentTaskFailureClassification::ProviderRequestRejected;
     let redacted = redact_provider_http_body(&body);
     let truncated = redacted.len() > PROVIDER_HTTP_BODY_LIMIT_BYTES;
@@ -622,19 +628,7 @@ pub(super) fn provider_http_status(text: &str) -> Option<u16> {
 /// generic rate-limit failure without a recognizable usage-cap reset stays a
 /// plain `RateLimited` classification, unchanged.
 fn annotate_usage_cap(outcome: &mut AgentTaskOutcome) {
-    let now = chrono::Utc::now();
-    let reset_at = outcome
-        .summary
-        .as_deref()
-        .and_then(|text| super::usage_cap::detect_usage_cap(text, now))
-        .or_else(|| {
-            outcome.diagnostics.iter().find_map(|diagnostic| {
-                super::usage_cap::detect_usage_cap(&diagnostic.message, now).or_else(|| {
-                    super::usage_cap::detect_usage_cap(&diagnostic.data.to_string(), now)
-                })
-            })
-        });
-    let Some(reset_at) = reset_at else {
+    let Some(reset_at) = outcome_usage_cap_reset(outcome) else {
         return;
     };
     push_unique_diagnostic(
@@ -646,6 +640,22 @@ fn annotate_usage_cap(outcome: &mut AgentTaskOutcome) {
         ),
         json!({ "reset_at": reset_at.to_rfc3339() }),
     );
+}
+
+/// The usage-cap reset time named anywhere in the outcome text, if any.
+fn outcome_usage_cap_reset(outcome: &AgentTaskOutcome) -> Option<chrono::DateTime<chrono::Utc>> {
+    let now = chrono::Utc::now();
+    outcome
+        .summary
+        .as_deref()
+        .and_then(|text| super::usage_cap::detect_usage_cap(text, now))
+        .or_else(|| {
+            outcome.diagnostics.iter().find_map(|diagnostic| {
+                super::usage_cap::detect_usage_cap(&diagnostic.message, now).or_else(|| {
+                    super::usage_cap::detect_usage_cap(&diagnostic.data.to_string(), now)
+                })
+            })
+        })
 }
 
 fn outcome_text_is_rate_limited(outcome: &AgentTaskOutcome) -> bool {
