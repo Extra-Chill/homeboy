@@ -4,6 +4,17 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.538.0] - 2026-12-09
+
+### Added
+- add `component deps hydrate` to prepare a worktree from the lockfile-keyed output cache
+
+### Changed
+- resolve Cook attempt recipes by owner only, drop the directory scan
+
+### Fixed
+- warn when caller gates skip a component's default_verify_gates
+
 ## [0.537.0] - 2026-12-09
 
 ### Added
