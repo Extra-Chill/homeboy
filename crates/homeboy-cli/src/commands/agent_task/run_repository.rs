@@ -91,6 +91,32 @@ pub(crate) fn resolve_cook_repo_selector(raw: &str) -> homeboy::core::Result<Str
     }
 }
 
+/// The remote an unregistered, unmaterialized `--repo` names: a remote URL as
+/// given, or the GitHub repository an `owner/repo` selector names (#20440).
+fn unregistered_repository_remote_url(repo: &str) -> Option<String> {
+    if let Some((owner, name)) = cook_owner_repo_selector(repo) {
+        return Some(format!("https://github.com/{owner}/{name}.git"));
+    }
+    canonical_remote_identity(repo).map(|_| repo.to_string())
+}
+
+/// The `--repo` selector a replayed Cook resolves to this same repository. A
+/// registered repository replays its resolved name; an unregistered one
+/// replays the checkout path or remote it was requested by, because its
+/// normalized name alone resolves to no checkout (#20440).
+pub(crate) fn cook_replay_repository(args: &AgentTaskCookArgs) -> Option<String> {
+    let identity = args.repository_identity.as_ref();
+    identity
+        .filter(|identity| identity["component_registered"] == false)
+        .and_then(|identity| {
+            identity["repository_path"]
+                .as_str()
+                .or_else(|| identity["remote_url"].as_str())
+        })
+        .or(args.dispatch.repo.primary())
+        .map(str::to_string)
+}
+
 /// `owner/repo` with two non-empty GitHub name segments.
 fn cook_owner_repo_selector(value: &str) -> Option<(&str, &str)> {
     let (owner, repo) = value.split_once('/')?;
@@ -437,8 +463,12 @@ pub(super) fn bind_cook_repository_identity_from_config(
     if let Some(remote) = remote_identity {
         identity["remote_identity"] = Value::String(remote);
     }
-    if component.is_none() && Path::new(&repo).is_dir() {
-        identity["repository_path"] = Value::String(repo);
+    if component.is_none() {
+        if Path::new(&repo).is_dir() {
+            identity["repository_path"] = Value::String(repo);
+        } else if let Some(remote_url) = unregistered_repository_remote_url(&repo) {
+            identity["remote_url"] = Value::String(remote_url);
+        }
     }
     args.dispatch.repo.set_primary(repository_name);
     args.component = component_id;

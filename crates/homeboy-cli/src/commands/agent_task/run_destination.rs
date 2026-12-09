@@ -433,7 +433,21 @@ pub(super) fn resolve_cook_base(
         .as_deref()
         .or(args.dispatch.cwd.as_deref())
         .map(Path::new);
-    let component = repository.map(|repo| Path::new(&repo.component.local_path));
+    let identity_text = |key: &str| {
+        args.repository_identity
+            .as_ref()
+            .and_then(|identity| identity.get(key))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    };
+    // An unregistered local checkout is the repository's own evidence, and an
+    // unregistered `owner/name` still has a remote that names its default
+    // branch (#20440).
+    let repository_path = identity_text("repository_path");
+    let remote_url = identity_text("remote_url");
+    let component = repository
+        .map(|repo| Path::new(&repo.component.local_path))
+        .or(repository_path.as_deref().map(Path::new));
     let destination = match args.to_worktree.as_deref() {
         Some(path) if Path::new(path).is_dir() => Some(PathBuf::from(path)),
         Some(handle) => {
@@ -460,6 +474,7 @@ pub(super) fn resolve_cook_base(
                 workspace,
                 component,
                 destination,
+                remote_url: remote_url.as_deref(),
             },
             repository.map(|repo| {
                 (

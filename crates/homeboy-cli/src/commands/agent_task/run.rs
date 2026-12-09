@@ -1063,6 +1063,7 @@ pub(crate) use super::run_provider_evidence::AdmittedProviderEvidenceSource;
 pub(crate) use super::run_repository::canonical_remote_identity;
 pub(super) use super::run_repository::cook_component_id;
 pub(super) use super::run_repository::cook_component_path_for_repository_name;
+pub(crate) use super::run_repository::cook_replay_repository;
 #[allow(unused_imports)] // Preserve the existing run module path.
 pub(super) use super::run_repository::cook_repository_identities_for_workspace;
 pub(crate) use super::run_repository::cook_repository_names_for_selection;

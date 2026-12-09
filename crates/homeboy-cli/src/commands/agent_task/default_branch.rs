@@ -24,6 +24,10 @@ pub(crate) struct DefaultBranchRequest<'a> {
     pub workspace: Option<&'a Path>,
     pub component: Option<&'a Path>,
     pub destination: Option<&'a Path>,
+    /// The remote of a repository with no local checkout yet (an unregistered
+    /// `--repo owner/name`). Its live HEAD symref is the default branch when
+    /// no local evidence resolves one (#20440).
+    pub remote_url: Option<&'a str>,
 }
 
 pub(crate) fn resolve_default_branch(
@@ -113,7 +117,17 @@ pub(crate) fn resolve_default_branch(
                 break;
             }
         }
-        resolved.ok_or_else(missing_default_branch_error)?
+        match resolved {
+            Some(resolved) => resolved,
+            None => {
+                let base = request
+                    .remote_url
+                    .and_then(|url| remote_url_default_branch(url, started))
+                    .ok_or_else(missing_default_branch_error)?;
+                let from = format!("origin/{base}");
+                (None, base, from, "remote_symref")
+            }
+        }
     };
 
     if base.is_empty() {
@@ -170,7 +184,35 @@ pub(crate) fn resolve_default_branch(
             "workspace_upstream",
             "repository_metadata",
             "remote_head",
+            "remote_symref",
         ],
+    })
+}
+
+/// The default branch a remote advertises through its live `HEAD` symref
+/// (`git ls-remote --symref <url> HEAD`), read without a local checkout. An
+/// unreachable or slow remote is no evidence: the caller asks for `--base`.
+fn remote_url_default_branch(url: &str, started: Instant) -> Option<String> {
+    let output = bounded_git_read(
+        &std::env::temp_dir(),
+        &["ls-remote", "--symref", url, "HEAD"],
+        "remote default branch",
+        started,
+    )
+    .ok()
+    .flatten()?;
+    parse_symref_head(&output)
+}
+
+/// `ref: refs/heads/<branch>\tHEAD` from `git ls-remote --symref` output.
+fn parse_symref_head(output: &str) -> Option<String> {
+    output.lines().find_map(|line| {
+        let (reference, name) = line.strip_prefix("ref:")?.trim().split_once('\t')?;
+        (name.trim() == "HEAD")
+            .then(|| reference.trim().strip_prefix("refs/heads/"))
+            .flatten()
+            .filter(|branch| !branch.is_empty())
+            .map(str::to_string)
     })
 }
 
@@ -303,6 +345,7 @@ mod tests {
                     workspace: None,
                     component: Some(&checkout),
                     destination: None,
+                    remote_url: None,
                 },
                 None,
             )
@@ -326,6 +369,7 @@ mod tests {
                 workspace: None,
                 component: Some(&checkout),
                 destination: None,
+                remote_url: None,
             },
             None,
         )
@@ -343,6 +387,7 @@ mod tests {
                 workspace: None,
                 component: Some(&checkout),
                 destination: None,
+                remote_url: None,
             },
             None,
         )
@@ -357,6 +402,7 @@ mod tests {
                 workspace: None,
                 component: Some(&checkout),
                 destination: None,
+                remote_url: None,
             },
             None,
         )
@@ -374,11 +420,51 @@ mod tests {
                 workspace: None,
                 component: Some(fixture.path()),
                 destination: None,
+                remote_url: None,
             },
             None,
         )
         .expect_err("missing evidence must not guess a base");
         assert!(error.to_string().contains("--base"));
+    }
+
+    /// #20440: an unregistered `--repo owner/name` has no local checkout, so
+    /// the remote's live HEAD symref names its default branch before Cook
+    /// demands `--base`. Without a reachable remote it still fails closed.
+    #[test]
+    fn unregistered_repository_infers_default_branch_from_its_remote() {
+        let (fixture, _checkout) = default_branch_checkout("trunk");
+        let remote = fixture.path().join("remote.git");
+        let no_checkout = tempfile::tempdir().expect("non-git invocation directory");
+        let request = |remote_url| DefaultBranchRequest {
+            explicit_base: None,
+            explicit_from: None,
+            workspace: None,
+            component: Some(no_checkout.path()),
+            destination: None,
+            remote_url,
+        };
+
+        let resolution = resolve_default_branch(request(remote.to_str()), None)
+            .expect("remote HEAD names the default branch");
+        assert_eq!(resolution.base, "trunk");
+        assert_eq!(resolution.from, "origin/trunk");
+        assert_eq!(resolution.source, "remote_symref");
+        assert!(resolution.sha.is_none());
+
+        let missing = fixture.path().join("missing.git");
+        let error = resolve_default_branch(request(missing.to_str()), None)
+            .expect_err("an unreachable remote is no evidence");
+        assert!(error.to_string().contains("--base"));
+    }
+
+    #[test]
+    fn parses_only_the_head_symref_branch() {
+        assert_eq!(
+            parse_symref_head("ref: refs/heads/main\tHEAD\nabc123\tHEAD\n").as_deref(),
+            Some("main")
+        );
+        assert_eq!(parse_symref_head("abc123\tHEAD\n"), None);
     }
 
     #[test]
@@ -394,6 +480,7 @@ mod tests {
                 workspace: None,
                 component: Some(&component),
                 destination: None,
+                remote_url: None,
             },
             None,
         )
@@ -456,6 +543,7 @@ mod tests {
                 workspace: None,
                 component: Some(&checkout),
                 destination: None,
+                remote_url: None,
             },
             None,
         )
@@ -526,6 +614,7 @@ mod tests {
                 workspace: None,
                 component: Some(&checkout),
                 destination: None,
+                remote_url: None,
             },
             None,
         )

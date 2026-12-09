@@ -361,6 +361,38 @@ fn candidate_materialization_fault(
     .with_retryable(true)
 }
 
+/// Error detail naming the disposition of a non-Git candidate a Lab gate
+/// refused. The refusal is a Cook admission/configuration error: the same
+/// workspace refuses identically on every replay, so recovery classifies it as
+/// not recoverable instead of relaunching into it (#20440).
+pub const NON_GIT_GATE_CANDIDATE_DETAIL: &str = "non_git_gate_candidate";
+
+/// The one refusal for a Lab gate whose candidate is not a Git checkout.
+pub(crate) fn non_git_gate_candidate(
+    candidate: &AgentTaskPromotionCandidate,
+    workspace: Option<&Path>,
+) -> Error {
+    let disposition = match candidate {
+        AgentTaskPromotionCandidate::NonGit { disposition } => disposition.as_str(),
+        AgentTaskPromotionCandidate::Git { .. } => "git",
+    };
+    let location = workspace.map_or_else(
+        || "the gate workspace".to_string(),
+        |path| format!("`{}`", path.display()),
+    );
+    let mut error = Error::validation_invalid_argument(
+        "gate.candidate",
+        format!(
+            "Lab gates materialize only Git candidates; {location} is not a Git checkout ({disposition}). Run the Cook against the repository's checkout: clone it and pass `--repo <checkout path>`, or register it as a component"
+        ),
+        workspace.map(|path| path.display().to_string()),
+        None,
+    )
+    .with_retryable(false);
+    error.details[NON_GIT_GATE_CANDIDATE_DETAIL] = serde_json::json!(disposition);
+    error
+}
+
 impl LabGateRequest {
     pub fn identity(&self) -> Result<String> {
         serde_json::to_vec(self)
@@ -388,10 +420,7 @@ impl LabGateRequest {
     /// candidate gates from its subpath inside it (#17235).
     pub fn pinned_candidate_checkout(&self, cwd: &Path) -> Result<PinnedCandidateCheckout> {
         let AgentTaskPromotionCandidate::Git { fingerprint } = &self.candidate else {
-            return Err(Error::invalid_argument(
-                "gate.candidate",
-                "Lab gates materialize only Git candidates",
-            ));
+            return Err(non_git_gate_candidate(&self.candidate, None));
         };
         if fingerprint.head.is_empty() || fingerprint.tree.is_empty() {
             return Err(Error::invalid_argument(
@@ -496,10 +525,7 @@ impl LabGateRequest {
             }
             _ => {
                 return Ok(Some(CandidateMismatch {
-                    error: Error::invalid_argument(
-                        "gate.candidate",
-                        "Lab gates materialize only Git candidates",
-                    ),
+                    error: non_git_gate_candidate(&self.candidate, None),
                     mutation: None,
                 }))
             }
@@ -1631,6 +1657,11 @@ pub(super) fn preflight(
     let required_environment_features = required_environment_features(environment)?;
     preflight_environment_features(runner_id, &required_environment_features)?;
     let candidate = candidate_fingerprint(&cwd.display().to_string())?;
+    // A non-Git workspace can never be materialized: refuse it at admission,
+    // naming the workspace, before any transport round trip (#20440).
+    if !matches!(candidate, AgentTaskPromotionCandidate::Git { .. }) {
+        return Err(non_git_gate_candidate(&candidate, Some(cwd)));
+    }
     let request = LabGateRequest {
         schema: LabGateRequestSchema::V2,
         preflight_only: true,
@@ -4630,6 +4661,47 @@ mod tests {
             assert_eq!(failure["code"], "dependency_step_failed");
             assert_eq!(failure["details"]["stage"], "dependency_setup");
             assert!(!failure["message"].as_str().unwrap().is_empty());
+        });
+    }
+
+    /// #20440: Lab preflight from a non-Git directory (for example a Cook
+    /// whose repository resolved to the controller's invocation directory) is
+    /// refused at admission, naming the workspace, and carries the marker
+    /// recovery reads to classify it as not recoverable. Neither a transport
+    /// round trip nor a runner is needed to reach that verdict.
+    #[test]
+    fn lab_preflight_refuses_a_non_git_workspace_as_typed_admission_error() {
+        homeboy_core::test_support::with_isolated_home(|_| {
+            let workspace = tempfile::tempdir().unwrap();
+            let error = preflight(
+                workspace.path(),
+                "unreachable-runner",
+                &AgentTaskGateEnvironmentPolicy::default(),
+                &[],
+                &[],
+                Duration::from_secs(30),
+            )
+            .expect_err("a non-Git workspace cannot be gated in the Lab");
+            assert_eq!(error.code.as_str(), "validation.invalid_argument");
+            assert_eq!(error.retryable, Some(false));
+            assert_eq!(error.details["field"], "gate.candidate");
+            assert_eq!(
+                error.details[NON_GIT_GATE_CANDIDATE_DETAIL],
+                "not_a_git_worktree"
+            );
+            assert!(error
+                .message
+                .contains(&workspace.path().display().to_string()));
+            assert!(error.message.contains("--repo <checkout path>"));
+
+            let pinned = request(workspace.path())
+                .pinned_candidate_checkout(workspace.path())
+                .err()
+                .expect("a non-Git candidate cannot be pinned");
+            assert_eq!(
+                pinned.details[NON_GIT_GATE_CANDIDATE_DETAIL],
+                "not_a_git_worktree"
+            );
         });
     }
 }
