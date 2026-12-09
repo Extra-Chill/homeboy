@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.538.1] - 2026-12-09
+
+### Fixed
+- refuse a claimed PR head before detaching; allow a fresh branch with the PR as context
+
 ## [0.538.0] - 2026-12-09
 
 ### Added
