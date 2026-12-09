@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.536.15] - 2026-12-09
+
+### Fixed
+- wait for a known usage-cap reset instead of failing the Cook
+
 ## [0.536.14] - 2026-12-09
 
 ### Fixed
