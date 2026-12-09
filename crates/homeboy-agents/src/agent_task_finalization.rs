@@ -1113,6 +1113,36 @@ fn inherit_promotion_gates(
     Ok(())
 }
 
+/// Error detail holding the bounded output of each red gate a finalization
+/// refusal names.
+pub(crate) const RED_GATE_OUTPUT_KEY: &str = "red_gate_output";
+
+/// The bounded failure excerpt of every red gate, in gate order.
+fn red_gate_output(gates: &[HomeboyGateResult]) -> Vec<serde_json::Value> {
+    gates
+        .iter()
+        .filter(|gate| gate.status != HomeboyGateStatus::Passed)
+        .filter_map(|gate| {
+            let value = serde_json::to_value(gate).ok()?;
+            let output =
+                crate::agent_task_gate::failure_excerpt::gate_failure_excerpt_from_value(&value)?;
+            Some(json!({ "gate": gate.name, "output": output }))
+        })
+        .collect()
+}
+
+/// The red gates' output a finalization refusal retained, joined for a
+/// delivery blocker.
+pub(crate) fn red_gate_output_of(error: &Error) -> Option<String> {
+    let output = error.details[RED_GATE_OUTPUT_KEY]
+        .as_array()?
+        .iter()
+        .filter_map(|gate| gate["output"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    (!output.is_empty()).then_some(output)
+}
+
 pub(crate) fn validate_finalization_gates(gates: &[HomeboyGateResult]) -> Result<()> {
     if gates.is_empty() {
         return Err(Error::validation_invalid_argument(
@@ -1142,7 +1172,7 @@ pub(crate) fn validate_finalization_gates(gates: &[HomeboyGateResult]) -> Result
                     | HomeboyGateStatus::Blocked
             )
         });
-        let refusal = Error::validation_invalid_argument(
+        let mut refusal = Error::validation_invalid_argument(
             "gate_results",
             format!(
                 "finalization requires green gates; red gates: {}",
@@ -1152,6 +1182,9 @@ pub(crate) fn validate_finalization_gates(gates: &[HomeboyGateResult]) -> Result
             None,
         )
         .with_retryable(unexecuted);
+        // The refusal keeps each red gate's own output: a re-verification's
+        // gate run is not recorded anywhere else (#20461).
+        refusal.details[RED_GATE_OUTPUT_KEY] = json!(red_gate_output(gates));
         // A gate that ran and failed is the Cook's gate verdict, not a
         // controller fault: delivery ends the Cook as `gate_failed` (#20241).
         if unexecuted {

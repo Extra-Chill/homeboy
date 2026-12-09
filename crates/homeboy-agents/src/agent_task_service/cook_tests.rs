@@ -1704,7 +1704,10 @@ fn red_gates_end_the_cook_gate_failed_without_finalizing_or_staying_active() {
             homeboy_core::gate::HomeboyGateKind::Command,
             homeboy_core::gate::HomeboyGateStatus::Failed,
         )
-        .evidence(serde_json::json!({ "exit_code": 101 }))];
+        .evidence(serde_json::json!({
+            "exit_code": 101,
+            "stderr": "thread 'runner::session' panicked at src/runner.rs:7",
+        }))];
         let report = run_cook(CookContext {
             side_effects: Some(CookSideEffects::for_test(
                 move |store, _, id| {
@@ -1730,6 +1733,17 @@ fn red_gates_end_the_cook_gate_failed_without_finalizing_or_staying_active() {
 
         let lifecycle_store = test_lifecycle_store();
         let attempt = lifecycle_store.read_record(run_id).unwrap();
+        // The refusal keeps the red gate's output for review (#20461).
+        let blocker = crate::agent_task_service::CookDelivery::from_run_metadata(&attempt.metadata)
+            .and_then(|delivery| delivery.blocker)
+            .expect("gate_failed blocker");
+        assert!(
+            blocker
+                .output
+                .as_deref()
+                .is_some_and(|output| output.contains("panicked at src/runner.rs:7")),
+            "{blocker:#?}"
+        );
         assert!(attempt.metadata.get("cook_controller_failure").is_none());
         assert!(attempt.state().is_terminal(), "{:?}", attempt.state());
         assert!(cook_observation_in_store(&lifecycle_store, cook_id)
@@ -12211,6 +12225,95 @@ fn regate_after_lab_transport_failure_accepts_green_proof_and_publishes() {
             promotion.provenance["replacement_gate_proof"]["original_history"]["status"],
             "gate_environment_unavailable"
         );
+    });
+}
+
+/// #20461: a declared gate fails, and `recover --regate --reason` reruns it
+/// green while the Cook's own pass still holds the first run's red report.
+/// That pass's finalization publishes the regate's verdict instead of ending
+/// the Cook `gate_failed` on the first run's red gate.
+#[test]
+fn failed_gate_then_green_regate_publishes() {
+    use crate::agent_task_service::{recover_cook, CookRecoveryRequest, CookRegateInputs};
+    with_corrected_gate_failure(false, |options, target| {
+        let run_id = &options.identity.initial_run_id;
+        // An ignored path: creating it repairs the gate without changing the
+        // candidate tree.
+        let marker = target.join("target/runner-repaired");
+        let flaky = "test -f target/runner-repaired".to_string();
+        let recipes = CookRecipeStore::from_current_data_root().unwrap();
+        let mut recipe = recipes.load_recipe(&options.identity.cook_id).unwrap();
+        recipe.gate_policy["verify"] = serde_json::json!([flaky]);
+        recipes.persist_recipe(&recipe).unwrap();
+        let mut failed = persisted_promotion_for_attempt(run_id).unwrap().unwrap();
+        failed.deterministic_gates =
+            vec![crate::agent_task_gate::run_gate_command(&target, 0, &flaky).unwrap()];
+        failed.normalize_gate_outcome();
+        assert_eq!(
+            failed.status,
+            AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed)
+        );
+        test_lifecycle_store()
+            .record_promotion(run_id, serde_json::to_value(&failed).unwrap())
+            .unwrap();
+
+        std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        std::fs::write(&marker, "").unwrap();
+        let (regated, exit) = recover_cook(
+            run_id,
+            CookRecoveryRequest {
+                regate: true,
+                regate_inputs: CookRegateInputs {
+                    interrupted_rerun_authorization: Some("runner repaired".to_string()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            &ReplacementOnlyRecoveryPerformer,
+        )
+        .unwrap();
+        assert_eq!(exit, 0, "{regated:#?}");
+        assert!(persisted_promotion_for_attempt(run_id)
+            .unwrap()
+            .unwrap()
+            .applied_with_passing_verdict());
+
+        let finalized = std::cell::RefCell::new(Vec::new());
+        let mut side_effects = CookSideEffects::for_test(
+            |_, _, _| unreachable!("publication does not promote"),
+            |_, _, _, promotion| {
+                finalized.borrow_mut().push(promotion.clone());
+                Ok(serde_json::json!({
+                    "status": "review_ready",
+                    "pr_number": 20461,
+                    "pr_url": "https://github.com/Extra-Chill/homeboy/pull/20461",
+                }))
+            },
+        );
+        let recipes = CookRecipeStore::from_current_data_root().unwrap();
+        let mut attempts = Vec::new();
+        let report = super::super::cook_delivery::ensure_published(
+            &mut super::super::cook_delivery::CookDeliveryContext {
+                store: &recipes,
+                lifecycle_store: &test_lifecycle_store(),
+                options: &options,
+                side_effects: &mut side_effects,
+                observer: None,
+                cook_id: &options.identity.cook_id,
+                run_id,
+                attempt: 1,
+                attempts: &mut attempts,
+            },
+            failed,
+        )
+        .expect("finalization");
+
+        assert_eq!(report.exit_code, 0, "{:#?}", report.value);
+        assert_eq!(report.value.status, CookStatus::ReviewReady);
+        drop(side_effects);
+        let finalized = finalized.into_inner();
+        assert_eq!(finalized.len(), 1, "the candidate publishes once");
+        assert!(finalized[0].finalization_eligible(), "{:#?}", finalized[0]);
     });
 }
 
