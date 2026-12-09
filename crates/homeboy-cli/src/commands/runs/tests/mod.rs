@@ -2365,3 +2365,60 @@ fn missing_and_mismatched_run_ids_return_clear_errors() {
         assert!(mismatch.message.contains("not `bench`"));
     });
 }
+
+/// #20474: the `homeboy://run/<run>/artifact/<id>` URI a failure message
+/// prints retrieves the artifact through `get-handle` and `get`, and a URI
+/// naming another run resolves nothing.
+#[test]
+fn artifact_uri_retrieves_through_get_handle_and_get() {
+    use clap::Parser;
+    with_isolated_home(|home| {
+        let store = test_store();
+        let run = store
+            .start_run(sample_run("lab", "homeboy", "studio", Value::Null))
+            .unwrap();
+        let source = home.path().join("diagnostic.json");
+        std::fs::write(&source, br#"{"code":"dependency_step_failed"}"#).unwrap();
+        let artifact = store
+            .record_artifact(&run.id, "lab-gate-diagnostic", &source)
+            .unwrap();
+        let uri = homeboy::core::artifact_ref::artifact_uri(&run.id, &artifact.id);
+        let fetch = |argv: &[&str]| {
+            let cli = crate::cli_surface::Cli::try_parse_from(argv).expect("parse runs command");
+            let crate::cli_surface::Commands::Runs(args) = cli.command else {
+                unreachable!()
+            };
+            super::run(args)
+        };
+
+        for (index, command) in ["get-handle", "get"].into_iter().enumerate() {
+            let destination = home.path().join(format!("retrieved-{index}.json"));
+            let destination_arg = destination.display().to_string();
+            let (output, exit_code) = fetch(&[
+                "homeboy",
+                "runs",
+                "artifact",
+                command,
+                &uri,
+                "-o",
+                &destination_arg,
+            ])
+            .unwrap_or_else(|error| panic!("{command} resolves the artifact URI: {error}"));
+            assert_eq!(exit_code, 0);
+            let RunsOutput::ArtifactGet(output) = output else {
+                panic!("artifact get output")
+            };
+            assert_eq!(output.artifact_id, artifact.id);
+            assert_eq!(
+                std::fs::read(&destination).unwrap(),
+                br#"{"code":"dependency_step_failed"}"#
+            );
+        }
+
+        let foreign = homeboy::core::artifact_ref::artifact_uri("another-run", &artifact.id);
+        let error = fetch(&["homeboy", "runs", "artifact", "get-handle", &foreign])
+            .err()
+            .expect("a URI naming another run resolves nothing");
+        assert!(error.message.contains("artifact handle was not found"));
+    });
+}

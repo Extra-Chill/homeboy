@@ -303,6 +303,21 @@ pub fn artifact_uri(run_id: &str, artifact_id: &str) -> String {
     )
 }
 
+/// The `(run_id, artifact_id)` an [`artifact_uri`] names, or `None` for any
+/// other shape. The inverse of [`artifact_uri`].
+pub fn parse_artifact_uri(uri: &str) -> Option<(String, String)> {
+    use homeboy_engine_primitives::artifact_ref_scheme::decode_uri_component_strict;
+    let (run, artifact) = uri
+        .strip_prefix(HOMEBOY_REF_SCHEME)?
+        .strip_prefix("run/")?
+        .split_once("/artifact/")?;
+    let decode = |value: &str| {
+        let value = decode_uri_component_strict(value)?;
+        (!value.is_empty()).then_some(value)
+    };
+    Some((decode(run)?, decode(artifact)?))
+}
+
 /// Build an [`ArtifactRef`] from an observation [`ArtifactRecord`].
 pub fn artifact_ref_from_record(artifact: &ArtifactRecord) -> ArtifactRef {
     ArtifactRef {

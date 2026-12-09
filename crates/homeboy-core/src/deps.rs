@@ -180,15 +180,86 @@ pub struct DependencyHydrationOutcome {
     pub missing_outputs: Vec<String>,
 }
 
+/// Errno names a package manager prints when it cannot reach the network.
+const NETWORK_ERRNOS: [&str; 7] = [
+    "ETIMEDOUT",
+    "ESOCKETTIMEDOUT",
+    "ENETUNREACH",
+    "EHOSTUNREACH",
+    "ECONNRESET",
+    "ECONNREFUSED",
+    "EAI_AGAIN",
+];
+
 impl DependencyHydrationOutcome {
-    /// Whether Homeboy's supervision stopped the install, rather than the
-    /// install exiting on its own. Only watchdog stops are worth retrying.
-    pub fn stopped_by_watchdog(&self) -> bool {
+    /// Whether another try can succeed: Homeboy's watchdog stopped the
+    /// install, or the install exited after failing to reach the network.
+    /// An install that exited on its own for any other reason fails the same
+    /// way again.
+    pub fn is_transient(&self) -> bool {
         matches!(
             self.termination,
             DependencyHydrationTermination::NoProgress | DependencyHydrationTermination::TimedOut
-        )
+        ) || self.network_failure()
     }
+
+    /// Whether the install exited because it could not reach the network.
+    pub fn network_failure(&self) -> bool {
+        self.termination == DependencyHydrationTermination::ExitFailure
+            && self
+                .stderr
+                .lines()
+                .chain(self.stdout.lines())
+                .any(is_network_error_line)
+    }
+
+    /// The `(stream, line)` that best explains the failure: a network error,
+    /// else the last error line, else the last meaningful line. Warnings and
+    /// npm's exit/path/command headers never explain a failure.
+    pub fn failure_line(&self) -> Option<(&'static str, &str)> {
+        let streams = [("stderr", &self.stderr), ("stdout", &self.stdout)];
+        let preferences: [fn(&str) -> bool; 3] = [is_network_error_line, is_error_line, |_| true];
+        preferences.into_iter().find_map(|prefers| {
+            streams.iter().find_map(|(stream, text)| {
+                text.lines()
+                    .rev()
+                    .map(str::trim)
+                    .filter(|line| explains_failure(line))
+                    .find(|line| prefers(line))
+                    .map(|line| (*stream, line))
+            })
+        })
+    }
+}
+
+fn is_network_error_line(line: &str) -> bool {
+    NETWORK_ERRNOS.iter().any(|errno| line.contains(errno))
+}
+
+fn is_error_line(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    line.contains("ERR_")
+        || line.contains("Error:")
+        || lower.starts_with("error")
+        || lower.contains(" error")
+}
+
+fn explains_failure(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    let npm_body = lower
+        .strip_prefix("npm error ")
+        .or_else(|| lower.strip_prefix("npm err! "));
+    !line.is_empty()
+        && !lower.starts_with("npm warn")
+        && !lower.starts_with("warning")
+        && !line.contains("DeprecationWarning")
+        && !line.contains("--trace-deprecation")
+        && !line.contains("--trace-warnings")
+        && !npm_body.is_some_and(|body| {
+            ["code ", "path ", "command ", "a complete log"]
+                .iter()
+                .any(|header| body.starts_with(header))
+        })
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -2141,6 +2212,58 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
+
+    /// #20474: an install that exits on a network errno is transient, and its
+    /// network line explains it; any other exit failure stays permanent.
+    #[test]
+    fn network_exit_failure_is_transient_and_names_the_network_line() {
+        let failed = |stderr: &str| {
+            hydration_outcome(
+                "workspace",
+                ".",
+                "npm".to_string(),
+                vec!["npm".to_string(), "ci".to_string()],
+                String::new(),
+                "install exited with code Some(1): npm ci".to_string(),
+                DependencyHydrationTermination::ExitFailure,
+                DependencyHydrationStatus::Failed,
+                Some(1),
+                String::new(),
+                stderr.to_string(),
+            )
+        };
+        let network = failed(
+            "npm warn deprecated glob@7.2.3: Old versions of glob are not supported\n\
+             npm error code 1\n\
+             npm error path /workspace\n\
+             npm error command failed\n\
+             npm error Error: connect ETIMEDOUT 66.6.42.251:443\n\
+             npm error A complete log of this run can be found in: /tmp/log",
+        );
+        assert!(network.network_failure());
+        assert!(network.is_transient());
+        assert_eq!(
+            network.failure_line(),
+            Some((
+                "stderr",
+                "npm error Error: connect ETIMEDOUT 66.6.42.251:443"
+            ))
+        );
+
+        let lockfile = failed(
+            "npm warn deprecated glob@7.2.3: Old versions of glob are not supported\n\
+             npm error code EUSAGE\n\
+             npm error `npm ci` can only install with an existing package-lock.json",
+        );
+        assert!(!lockfile.is_transient());
+        assert_eq!(
+            lockfile.failure_line(),
+            Some((
+                "stderr",
+                "npm error `npm ci` can only install with an existing package-lock.json"
+            ))
+        );
+    }
 
     fn write_builtin_dependency_adapters(home: &Path) {
         let root = home.join(".config/homeboy/extensions/dependency-adapters");

@@ -1,5 +1,4 @@
 //! Explain gate setup failures from the controller's retained diagnostic.
-use homeboy::core::execution_contract::decode_uri_component_strict;
 use homeboy::core::observation::ObservationStore;
 use serde_json::{json, Value};
 
@@ -61,15 +60,9 @@ fn diagnostic_outcome(diagnostic: &Value) -> Option<&Value> {
 }
 
 fn read_diagnostic(reference: &str) -> Option<Value> {
-    let (run, id) = reference
-        .strip_prefix("homeboy://run/")?
-        .split_once("/artifact/")?;
-    let run = decode_uri_component_strict(run)?;
-    let id = decode_uri_component_strict(id)?;
     let store = ObservationStore::open_readonly().ok()?;
-    let artifact = store.get_artifact(&id).ok()??;
-    if artifact.run_id != run
-        || artifact.artifact_type != "file"
+    let artifact = store.get_artifact_for_handle(reference).ok()??;
+    if artifact.artifact_type != "file"
         || !matches!(
             artifact.kind.as_str(),
             "lab-gate-diagnostic" | "admitted-lab-gate-receipt"

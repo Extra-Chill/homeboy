@@ -1495,8 +1495,16 @@ impl ObservationStore {
         })
     }
 
+    /// Resolve an opaque `ah_...` handle, or the canonical
+    /// `homeboy://run/<run>/artifact/<id>` URI failure messages print. Both are
+    /// exact: the URI's artifact must belong to the run it names.
     pub fn get_artifact_for_handle(&self, handle: &str) -> Result<Option<ArtifactRecord>> {
         validate_required("artifact_handle", handle)?;
+        if let Some((run_id, artifact_id)) = crate::artifact_ref::parse_artifact_uri(handle) {
+            return Ok(self
+                .get_artifact(&artifact_id)?
+                .filter(|artifact| artifact.run_id == run_id));
+        }
         if handle.len() != 67
             || !handle.starts_with("ah_")
             || !handle[3..].bytes().all(|byte| byte.is_ascii_hexdigit())

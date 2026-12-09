@@ -59,8 +59,9 @@ homeboy runs refs [--kind bench] [--component <id>] [--rig <id>] [--status <stat
 homeboy runs artifact attach <run-id> --runner <runner-id> --path <runner-path> --name <artifact-name>
 homeboy runs artifact register --kind <kind> --path <file-or-directory> [--schema <format-id>]
 homeboy runs artifact get <run-id> <artifact-id-or-name> [--runner <runner-id>] [--to <path>]
+homeboy runs artifact get <homeboy://run/<run-id>/artifact/<artifact-id>> [--to <path>]
 homeboy runs artifact show <run-id> <artifact-id-or-name> [--tail N | --grep PATTERN]
-homeboy runs artifact get-handle <opaque-handle> [--to <path>]
+homeboy runs artifact get-handle <opaque-handle-or-artifact-uri> [--to <path>]
 homeboy runs artifact preview-handle <opaque-handle> [--port <port>]
 homeboy runs artifact postprocess [OPTIONS] <PLAN>
 homeboy runs artifact cleanup-downloads [--runner <runner-id>] [--run-id <run-id>] [--apply]
@@ -196,7 +197,10 @@ selects the destination file. Without it, the file goes under Homeboy's download
 cache (`<artifact-root>/runner/<runner-id>/<run-id>`, with `controller` for local
 and public artifacts), not in the current directory. These operator pulls are
 retained by `cleanup-downloads`. JSON reports the absolute `output_path`.
-The same destination flags apply to `get-handle`.
+The same destination flags apply to `get-handle`. Both `get` and `get-handle`
+also accept the `homeboy://run/<run-id>/artifact/<artifact-id>` URI that failure
+messages print as their diagnostic; the artifact must belong to the run the URI
+names.
 `--output <file>` is reserved for the global structured JSON result, not artifact
 bytes; replace the former artifact `--output` spelling with `--to` or `-o`.
 Both files can be requested together, but an explicit artifact destination must

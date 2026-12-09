@@ -1332,8 +1332,21 @@ pub(crate) fn artifact_get(
 
 fn artifact_get_inner(
     store: &ObservationStore,
-    args: RunsArtifactGetArgs,
+    mut args: RunsArtifactGetArgs,
 ) -> CmdResult<RunsOutput> {
+    if args.artifact_id.is_empty() {
+        let (run_id, artifact_id) = homeboy::core::artifact_ref::parse_artifact_uri(&args.run_id)
+            .ok_or_else(|| {
+            Error::validation_invalid_argument(
+                "artifact_id",
+                "pass an artifact id, or one homeboy://run/<run-id>/artifact/<artifact-id> URI",
+                Some(args.run_id.clone()),
+                None,
+            )
+        })?;
+        args.run_id = run_id;
+        args.artifact_id = artifact_id;
+    }
     if let Some(runner_id) = args.runner.clone() {
         return remote::runner_artifact_get(&runner_id, args);
     }
@@ -1342,8 +1355,8 @@ fn artifact_get_inner(
     artifact_get_resolved(artifact, args.output)
 }
 
-/// Handle lookup is deliberately exact: it has no run-id, name, ordinal, or
-/// fuzzy token fallback. The unique handle index scopes the resolved artifact
+/// Handle lookup is deliberately exact: it accepts the opaque handle or the
+/// canonical artifact URI, with no name, ordinal, or fuzzy token fallback. The unique handle index scopes the resolved artifact
 /// to its durable owner before any byte access happens.
 fn artifact_get_handle(
     store: &ObservationStore,
