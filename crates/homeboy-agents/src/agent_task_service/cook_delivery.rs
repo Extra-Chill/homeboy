@@ -1306,6 +1306,44 @@ impl<'a> CookDeliveryContext<'a, '_> {
         .map(Some)
     }
 
+    /// Finalize `promotion`. Red gates never reach the finalizer: the
+    /// finalization gate rule is asked first, and its gate-failed refusal
+    /// (also returned by finalization itself, e.g. after re-verifying on a
+    /// moved target) ends the Cook as `gate_failed` naming the gate (#20241).
+    fn finalize(
+        &mut self,
+        promotion: &AgentTaskPromotionReport,
+    ) -> Result<CookDeliveryStep<Value>> {
+        let refusal =
+            crate::agent_task_finalization::validate_finalization_gates(&promotion.gate_results)
+                .err()
+                .filter(|refusal| {
+                    CookDeliveryBlockerCode::of_error(refusal)
+                        == Some(CookDeliveryBlockerCode::Gate(GateVerdict::GateFailed))
+                });
+        let error = match refusal {
+            Some(refusal) => refusal,
+            None => match (self.side_effects).finalize(
+                self.lifecycle_store,
+                self.options,
+                self.run_id,
+                promotion,
+            ) {
+                Ok(finalization) => return Ok(ControlFlow::Continue(finalization)),
+                Err(error) => error,
+            },
+        };
+        if let Some(report) = self.supersede_if_target_contains(&error)? {
+            return Ok(ControlFlow::Break(report));
+        }
+        // A refusal is decided from durable facts the next pass reads
+        // unchanged: stop on it instead of re-running gates (#16441).
+        match CookDeliveryBlockerCode::of_error(&error) {
+            Some(code) => self.blocked(code, error.message, Vec::new()),
+            None => Err(error),
+        }
+    }
+
     /// Record why delivery stopped in the delivery record and end the Cook
     /// with it. Nothing is queued: the blocker names what must change first.
     fn blocked<T>(
@@ -1325,7 +1363,11 @@ impl<'a> CookDeliveryContext<'a, '_> {
         };
         let stop_reason = format!("{}: {}", code.as_str(), blocker.message);
         (self.lifecycle_store).record_cook_delivery_blocker(self.run_id, blocker)?;
-        let status = CookStatus::Blocked;
+        // A gate verdict ends the Cook under that verdict (`gate_failed`).
+        let status = match code {
+            CookDeliveryBlockerCode::Gate(verdict) => CookStatus::Gate(verdict),
+            _ => CookStatus::Blocked,
+        };
         Ok(ControlFlow::Break(self.report(
             status,
             None,
@@ -1628,9 +1670,9 @@ pub(super) fn ensure_published(
         ));
     }
     ctx.progress("finalization", None)?;
-    let finalized = (ctx.side_effects).finalize(lifecycle_store, options, run_id, &promotion);
-    let finalization = match finalized {
-        Ok(finalization) => finalization,
+    let finalization = match ctx.finalize(&promotion) {
+        Ok(ControlFlow::Continue(finalization)) => finalization,
+        Ok(ControlFlow::Break(report)) => return Ok(report),
         Err(error) if error.message.contains("awaiting_acceptance") => {
             return Ok(ctx.report(
                 CookStatus::AwaitingAcceptance,
@@ -1651,19 +1693,7 @@ pub(super) fn ensure_published(
                 1,
             ));
         }
-        Err(error) => {
-            if let Some(report) = ctx.supersede_if_target_contains(&error)? {
-                return Ok(report);
-            }
-            // A refusal is decided from durable facts the next pass reads
-            // unchanged: stop on it instead of re-running gates (#16441).
-            let Some(code) = CookDeliveryBlockerCode::of_error(&error) else {
-                return Err(error);
-            };
-            let ControlFlow::Break(report) =
-                ctx.blocked::<std::convert::Infallible>(code, error.message, Vec::new())?;
-            return Ok(report);
-        }
+        Err(error) => return Err(error),
     };
     let (final_status, published) = publication_status(&finalization);
     let stop_reason = (final_status == CookStatus::Gate(GateVerdict::NoChanges)).then_some(
@@ -1683,17 +1713,10 @@ pub(super) fn publish_accepted(
     stop_reason: Option<&str>,
 ) -> Result<AgentTaskRunResult<AgentTaskCookReport>> {
     ctx.progress("finalization", Some(detail))?;
-    let (lifecycle_store, options, run_id) = (ctx.lifecycle_store, ctx.options, ctx.run_id);
-    let finalization =
-        match (ctx.side_effects).finalize(lifecycle_store, options, run_id, promotion) {
-            Ok(finalization) => finalization,
-            Err(error) => {
-                return match ctx.supersede_if_target_contains(&error)? {
-                    Some(report) => Ok(report),
-                    None => Err(error),
-                };
-            }
-        };
+    let finalization = match ctx.finalize(promotion)? {
+        ControlFlow::Continue(finalization) => finalization,
+        ControlFlow::Break(report) => return Ok(report),
+    };
     let (final_status, published) = publication_status(&finalization);
     let status = published_status
         .filter(|_| published)

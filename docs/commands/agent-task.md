@@ -175,11 +175,19 @@ why.
 
 ### Cook PR bodies
 
-Cook renders an explicit `Closes`, `Fixes`, or `Resolves` directive from the
-operator prompt or task instructions as `Closes #N`. Use `#N` or a GitHub
-issue URL for the destination repository. Without a directive, Cook uses
-`Refs #N` for a same-repository issue unless it proved the task. A closing
-directive changes the wording, not the PR's draft state.
+A Cook PR closes its task issue (the source ref) and any issue the operator
+prompt or task instructions direct it to close. Cook renders an explicit
+`Closes`, `Fixes`, or `Resolves` directive from the prompt or instructions as
+`Closes #N`. Use `#N` or a GitHub issue URL for the destination repository.
+Without a directive, Cook uses `Refs #N` for a same-repository task issue
+unless it proved the task. A closing directive changes the wording, not the
+PR's draft state.
+
+Closing phrases in the task issue's body are not directives: prose such as
+"PR #10 fixes #7" describes the issue's context and closes nothing. An issue
+that should close others when its Cook PR merges (for example an umbrella
+issue) lists them on a marker line in its body, such as `Cook-Closes: #7, #8`.
+Each `#N` or same-repository issue URL on that line renders as `Closes #N`.
 
 When the destination has a PR template, Cook omits sections it did not fill,
 including prompts, HTML comments, and unchecked boxes. The review form can

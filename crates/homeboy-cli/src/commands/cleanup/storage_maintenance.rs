@@ -1,6 +1,6 @@
 //! Per-attempt storage the daemon reclaims on its maintenance cadence (#18420).
 //!
-//! Every runner attempt leaves a path behind in one of three categories. Each
+//! Every runner attempt leaves a path behind in one of these categories. Each
 //! already has a cleanup implementation and a retention policy in
 //! `homeboy cleanup`; this pass runs that same planner over exactly those
 //! categories with `--apply` and default retention, inside the daemon's
@@ -30,11 +30,15 @@ use super::{
 /// another host, so a slow runner can only spend the budget nothing after it
 /// needs.
 ///
+/// Terminal runs carry each finished attempt's run directory and, once every
+/// attempt is gone, its Cook directory (#20430).
+///
 /// Task worktrees are operator work: like automatic retention, the daemon
 /// never reclaims them unattended.
-pub(super) const DAEMON_MAINTENANCE_CATEGORIES: [CleanupCategoryArg; 3] = [
+pub(super) const DAEMON_MAINTENANCE_CATEGORIES: [CleanupCategoryArg; 4] = [
     CleanupCategoryArg::ControllerScratch,
     CleanupCategoryArg::RuntimeTmp,
+    CleanupCategoryArg::TerminalRuns,
     CleanupCategoryArg::RemoteLabWorkspaces,
 ];
 
@@ -225,6 +229,7 @@ mod tests {
         for category in [
             CleanupCategoryArg::ControllerScratch,
             CleanupCategoryArg::RuntimeTmp,
+            CleanupCategoryArg::TerminalRuns,
             // Needs a connected runner to exercise end to end; its presence in
             // the plan is what puts `_lab_workspaces/*` on the cadence.
             CleanupCategoryArg::RemoteLabWorkspaces,
@@ -237,9 +242,9 @@ mod tests {
                 cleanup_category_metadata(category).category
             ));
         }
-        assert_eq!(DAEMON_MAINTENANCE_CATEGORIES.len(), 3);
+        assert_eq!(DAEMON_MAINTENANCE_CATEGORIES.len(), 4);
         assert!(!DAEMON_MAINTENANCE_CATEGORIES.contains(&CleanupCategoryArg::TaskWorktrees));
-        assert!(!reclaimed_by_daemon("terminal_runs"));
+        assert!(!reclaimed_by_daemon("task_worktrees"));
     }
 
     #[test]
@@ -406,6 +411,173 @@ mod tests {
                 live_tmp.path().join("payload").exists(),
                 "live runtime temp root was reclaimed"
             );
+        });
+    }
+
+    /// Persist a Cook recipe declaring one attempt, as Cook admission does.
+    fn persist_cook(cook_id: &str, attempt_run_id: &str) {
+        use homeboy::agents::agent_task_service as service;
+        let plan = homeboy::agents::agent_task_scheduler::AgentTaskPlan::new(
+            "retention-cook-plan",
+            vec![serde_json::from_value(serde_json::json!({
+                "task_id": "provider",
+                "executor": { "backend": "fixture", "model": "fixture-model" },
+                "instructions": "retention fixture"
+            }))
+            .unwrap()],
+        );
+        service::persist_initial_recipe(&service::CookRequest {
+            identity: service::CookIdentity {
+                cook_id: cook_id.to_string(),
+                initial_run_id: attempt_run_id.to_string(),
+                initial_plan: plan,
+            },
+            workspace: service::CookWorkspace {
+                to_worktree: "fixture@retention".to_string(),
+                source_worktree_path: None,
+                task_base_sha: None,
+                source_refs: Vec::new(),
+            },
+            provider_transport: service::CookProviderTransport {
+                provider_invocation: None,
+                attempt_dispatcher: None,
+            },
+            gates: Default::default(),
+            retry_policy: service::CookRetryPolicy { max_attempts: 1 },
+            finalization: service::CookFinalization {
+                publish_incomplete_draft: false,
+                no_finalize: true,
+                draft_pr: false,
+                base: "main".to_string(),
+                head: None,
+                title: "Retention Cook".to_string(),
+                commit_message: "Retention Cook".to_string(),
+                protected_branches: Vec::new(),
+            },
+            harvest_context:
+                homeboy::agents::agent_task_scheduler::HarvestExecutionContext::from_current_process()
+                    .unwrap(),
+        })
+        .unwrap();
+    }
+
+    fn age_directory(path: &std::path::Path) {
+        std::fs::File::open(path)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(60 * 86_400))
+            .unwrap();
+    }
+
+    /// Terminal-run retention releases the file-backed state of the runs it
+    /// deletes, of runs whose rows are already gone, and of Cooks whose
+    /// attempts are all gone (#20430). Live, recent and unsettled state stays,
+    /// and a spent budget stops after one removal with a saved cursor.
+    #[test]
+    fn terminal_run_retention_prunes_released_run_and_cook_directories() {
+        use fs4::fs_std::FileExt;
+        use homeboy::core::observation::runs_service;
+
+        homeboy::test_support::with_isolated_home(|_| {
+            homeboy::agents::agent_task_service::register_cook_retention();
+            let data = homeboy::core::paths::homeboy_data().unwrap();
+            let runs = data.join("agent-task-runs");
+            let cooks = data.join("agent-task-cooks");
+            let store = homeboy::core::observation::ObservationStore::open_initialized().unwrap();
+            let new_run = || {
+                store
+                    .start_run(
+                        homeboy::core::observation::NewRunRecordBuilder::new("agent-task").build(),
+                    )
+                    .unwrap()
+            };
+            let expired = new_run();
+            let recent = new_run();
+            let live = new_run();
+            for run in [&expired, &recent] {
+                store
+                    .finish_run(&run.id, homeboy::core::observation::RunStatus::Pass, None)
+                    .unwrap();
+            }
+            let db = rusqlite::Connection::open(store.status().unwrap().path).unwrap();
+            db.execute(
+                "UPDATE runs SET finished_at = '2000-01-01T00:00:00Z' WHERE id = ?1",
+                [&expired.id],
+            )
+            .unwrap();
+            drop(db);
+
+            persist_cook("cook-settled", "cook-settled-attempt-1");
+            persist_cook("cook-unsettled", &live.id);
+            persist_cook("cook-recent", "cook-recent-attempt-1");
+            persist_cook("cook-driven", "cook-driven-attempt-1");
+            let driver = std::fs::File::create(cooks.join("cook-driven/driver.lock")).unwrap();
+            driver.lock_exclusive().unwrap();
+
+            for name in [
+                expired.id.as_str(),
+                recent.id.as_str(),
+                live.id.as_str(),
+                "orphan-old",
+                "orphan-recent",
+            ] {
+                std::fs::create_dir_all(runs.join(name)).unwrap();
+                std::fs::write(runs.join(name).join("plan.json"), "{}").unwrap();
+            }
+            for name in [
+                expired.id.as_str(),
+                recent.id.as_str(),
+                live.id.as_str(),
+                "orphan-old",
+            ] {
+                age_directory(&runs.join(name));
+            }
+            for name in ["cook-settled", "cook-unsettled", "cook-driven"] {
+                age_directory(&cooks.join(name));
+            }
+
+            let spent_pass = |cursor| {
+                runs_service::retain_terminal_runs(
+                    runs_service::TerminalRunRetentionOptions {
+                        apply: true,
+                        age_policy: homeboy::core::observation::TerminalRunAgePolicy::configured(
+                            30,
+                        ),
+                        limit: 1000,
+                        cursor,
+                        deadline: Some(SystemTime::now()),
+                    },
+                    |_| {},
+                )
+                .unwrap()
+            };
+            // The first spent pass deletes the expired run, then stops.
+            let first = spent_pass(None);
+            assert_eq!(first.removed_run_count, 1);
+            assert_eq!(first.file_state.removed_directory_count, 0);
+            assert!(!runs.join(&expired.id).exists());
+            // The resumed spent pass removes one released directory, then stops.
+            let second = spent_pass(Some(first.next_cursor.expect("saved cursor")));
+            assert_eq!(second.removed_run_count, 0);
+            assert_eq!(second.file_state.removed_directory_count, 1);
+            assert!(second.next_cursor.is_some(), "spent pass saved no cursor");
+            assert!(!runs.join("orphan-old").exists());
+            assert!(cooks.join("cook-settled").exists());
+
+            // The daemon pass drains the rest.
+            register_storage_maintenance();
+            homeboy::core::daemon::storage_maintenance::with_provider(|provider| {
+                provider.reclaim(Instant::now() + Duration::from_secs(60))
+            })
+            .expect("maintenance pass");
+
+            assert!(!cooks.join("cook-settled").exists(), "settled Cook kept");
+            for kept in [&recent.id, &live.id, &"orphan-recent".to_string()] {
+                assert!(runs.join(kept).exists(), "run directory {kept} removed");
+            }
+            for kept in ["cook-unsettled", "cook-recent", "cook-driven"] {
+                assert!(cooks.join(kept).exists(), "Cook directory {kept} removed");
+            }
+            drop(driver);
         });
     }
 }

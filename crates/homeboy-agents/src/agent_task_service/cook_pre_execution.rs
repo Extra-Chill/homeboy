@@ -134,8 +134,10 @@ impl<'a> CookExecutionPreparation<'a> {
         admit_runtime: impl FnOnce(&str) -> Result<Value>,
         reconcile_reserved_cancellation: impl FnOnce(&str) -> Result<()>,
     ) -> Result<agent_task_lifecycle::AgentTaskRunRecord> {
-        self.recover_with_runtime(
-            run_id,
+        let recipe = self.recipe_store.load_recipe(cook_id)?;
+        self.recover_attempt_with_runtime(
+            recipe,
+            run_id.to_string(),
             admission_status,
             execution_runner_id,
             admit_runtime,
@@ -180,6 +182,25 @@ impl<'a> CookExecutionPreparation<'a> {
         } else {
             cook_or_attempt_id.to_string()
         };
+        self.recover_attempt_with_runtime(
+            recipe,
+            run_id,
+            admission_status,
+            execution_runner_id,
+            admit_runtime,
+            reconcile_reserved_cancellation,
+        )
+    }
+
+    fn recover_attempt_with_runtime(
+        &self,
+        recipe: super::AgentTaskCookRecipe,
+        run_id: String,
+        admission_status: AdmissionStatus<'_>,
+        execution_runner_id: Option<String>,
+        admit_runtime: impl FnOnce(&str) -> Result<Value>,
+        reconcile_reserved_cancellation: impl FnOnce(&str) -> Result<()>,
+    ) -> Result<Option<agent_task_lifecycle::AgentTaskRunRecord>> {
         let attempt = recipe
             .attempts
             .iter()
@@ -1779,6 +1800,65 @@ mod tests {
                 expected_plan
             );
         }
+    }
+
+    /// #16368: an attempt resolves its Cook from its own identity and reads
+    /// only that Cook's recipe, whether it is a control-plane retry stamped
+    /// with `cook_id`, a legacy `retry-<uuid>` the store repair stamps from its
+    /// recipe, or a structural run id that has no record yet.
+    #[test]
+    fn attempt_recipe_lookup_reads_only_the_owning_recipe() {
+        let context = homeboy_core::test_support::HermeticTestContext::new();
+        let recipe_store = CookRecipeStore::new(context.path_roots());
+        let lifecycle_store = AgentTaskLifecycleStore::new(context.path_roots());
+        let legacy = ("legacy-cook", "retry-6a1f1f0e-legacy");
+        let stamped = ("stamped-cook", "retry-9b2c2a1d-stamped");
+        let structural = ("structural-cook", "structural-cook-attempt-1-abcd1234");
+        for (cook_id, run_id) in [legacy, stamped, structural] {
+            recipe_store
+                .persist_recipe(&recipe(cook_id, run_id, plan(cook_id, "lookup")))
+                .expect("persist recipe");
+        }
+        for (cook_id, run_id) in [legacy, stamped] {
+            lifecycle_store
+                .submit_plan_with_runtime_admission(&plan(cook_id, "lookup"), run_id, |_| {
+                    Ok(serde_json::json!({}))
+                })
+                .expect("submit attempt");
+        }
+        lifecycle_store
+            .record_metadata_value(stamped.1, "cook_id", serde_json::json!(stamped.0))
+            .expect("stamp control-plane retry");
+        assert!(lifecycle_store.read_record(legacy.1).unwrap().metadata["cook_id"].is_null());
+        // The store as builds before the Cook-owner repair left it.
+        rusqlite::Connection::open(lifecycle_store.observation_db_path())
+            .unwrap()
+            .pragma_update(None, "user_version", 2)
+            .unwrap();
+
+        for (cook_id, run_id) in [legacy, stamped, structural] {
+            super::super::cook_recipe::RECIPE_READS.with(|reads| reads.set(0));
+            let found = recipe_store
+                .load_recipe_for_attempt(run_id)
+                .expect("lookup")
+                .expect("owning recipe");
+            assert_eq!(found.cook_id, cook_id);
+            assert_eq!(
+                super::super::cook_recipe::RECIPE_READS.with(|reads| reads.get()),
+                1,
+                "{run_id}"
+            );
+        }
+        assert_eq!(
+            lifecycle_store.read_record(legacy.1).unwrap().metadata["cook_id"],
+            legacy.0
+        );
+        // A run its own identity cannot place is linked only by recipe
+        // membership, so it is still found (or refused) by the recipe scan.
+        assert!(recipe_store
+            .load_recipe_for_attempt("unowned-run")
+            .expect("lookup")
+            .is_none());
     }
 
     #[test]

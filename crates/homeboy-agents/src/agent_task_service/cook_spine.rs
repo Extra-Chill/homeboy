@@ -1363,6 +1363,7 @@ pub(super) fn run_cook_spine(
                             .filter_map(|task| task.workspace.root.as_ref())
                             .map(PathBuf::from)
                             .collect(),
+                        None,
                     )
                     .map_err(|error| {
                         with_pre_execution_phase(error, "worktree_capacity_admission")

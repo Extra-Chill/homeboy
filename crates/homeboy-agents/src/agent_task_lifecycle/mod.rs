@@ -99,7 +99,10 @@ pub use cook_run_state::{
     CookRunStatus, LiveGateOwner, UnsettledSuccess, LIVE_GATE_HEARTBEAT_WINDOW_SECONDS,
 };
 pub use detached_handoff::*;
-pub(crate) use durable_progress::durable_progress_gate_supervision;
+pub(crate) use durable_progress::{
+    durable_progress_gate_supervision, end_promotion_progress_in_store,
+    orphaned_promotion_progress, with_durable_promotion_progress,
+};
 pub use durable_progress::{
     record_promotion_gate_start_in_store, record_promotion_progress_in_store, PromotionGatePosition,
 };
@@ -119,6 +122,8 @@ pub use lifecycle_record_ops::cook_attempt_run_id;
 pub use lifecycle_runner_projection::*;
 #[cfg(any(test, feature = "test-support"))]
 pub use lifecycle_store::observation_opens_for_test;
+#[cfg(test)]
+pub(crate) use lifecycle_store::records_decoded_during_for_test;
 pub(crate) use lifecycle_store::{snapshot_from_run, AgentTaskRecordPageRecord, SealedWrite};
 pub use lifecycle_store::{AgentTaskLifecycleStore, RecordMutation};
 pub use lifecycle_transport_proxy::*;

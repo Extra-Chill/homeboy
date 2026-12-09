@@ -2520,8 +2520,11 @@ pub fn task_issue_relationship(
     Some(relationship)
 }
 
-/// Extract closing directives from an admitted prompt or task body. URLs must
-/// resolve to issues in the publication repository; bare `#N` is local.
+/// Extract closing directives from the requester's prompt or task
+/// instructions. URLs must resolve to issues in the publication repository;
+/// bare `#N` is local. Task issue bodies are not scanned here: their prose
+/// describes context, not this publication (#20433). See
+/// [`marked_task_closures`].
 pub(crate) fn explicit_task_closures<'a>(
     instructions: &'a str,
     destination: Option<&'a homeboy_core::git::release_download::GitHubRepo>,
@@ -2532,21 +2535,54 @@ pub(crate) fn explicit_task_closures<'a>(
     });
     CLOSING
         .captures_iter(instructions)
-        .filter_map(move |captures| {
-            let target = captures[1].trim_end_matches(['.', ',', ';', ':']);
-            if target.starts_with('#') {
-                return Some(AgentTaskReviewIssueRelationship {
-                    kind: AgentTaskReviewIssueRelationshipKind::Closes,
-                    reference: target.to_string(),
-                    explicit_close: true,
-                });
-            }
-            let mut relationship = task_issue_relationship(target, destination)?;
-            (relationship.kind == AgentTaskReviewIssueRelationshipKind::Closes).then(|| {
-                relationship.explicit_close = true;
-                relationship
-            })
+        .filter_map(move |captures| explicit_closure(&captures[1], destination))
+}
+
+/// Extract closing directives a task issue body declares with the explicit
+/// `Cook-Closes:` marker line, e.g. `Cook-Closes: #7, #8` on an umbrella
+/// issue. Free prose in the body never closes anything.
+pub(crate) fn marked_task_closures<'a>(
+    body: &'a str,
+    destination: Option<&'a homeboy_core::git::release_download::GitHubRepo>,
+) -> impl Iterator<Item = AgentTaskReviewIssueRelationship> + 'a {
+    static MARKER: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"(?im)^[ \t]*cook-closes:[ \t]*(.+)$").expect("valid closing marker regex")
+    });
+    MARKER
+        .captures_iter(body)
+        .flat_map(|captures| {
+            captures
+                .get(1)
+                .map(|targets| targets.as_str())
+                .unwrap_or_default()
+                .split([',', ' ', '\t'])
+                .filter(|target| !target.is_empty())
+                .collect::<Vec<_>>()
         })
+        .filter_map(move |target| explicit_closure(target, destination))
+}
+
+fn explicit_closure(
+    target: &str,
+    destination: Option<&homeboy_core::git::release_download::GitHubRepo>,
+) -> Option<AgentTaskReviewIssueRelationship> {
+    let target = target
+        .trim_matches('`')
+        .trim_end_matches(['.', ',', ';', ':']);
+    if let Some(digits) = target.strip_prefix('#') {
+        return (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())).then(|| {
+            AgentTaskReviewIssueRelationship {
+                kind: AgentTaskReviewIssueRelationshipKind::Closes,
+                reference: target.to_string(),
+                explicit_close: true,
+            }
+        });
+    }
+    let mut relationship = task_issue_relationship(target, destination)?;
+    (relationship.kind == AgentTaskReviewIssueRelationshipKind::Closes).then(|| {
+        relationship.explicit_close = true;
+        relationship
+    })
 }
 
 /// Reconcile source relationships with the PR being updated. Its own source

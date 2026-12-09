@@ -29,6 +29,13 @@ This distinction matters because code findings should fail CI differently from
 broken tooling. Composed workflows can stop early on infrastructure failures and
 still report normal findings as actionable code work.
 
+Findings take precedence over a partial tooling failure. When a lint run has
+findings from any producer and another producer failed to run, the run exits
+`1` with category `findings`; the failed producer is listed with status `error`
+and its reason (`metadata.reason`) next to the findings, and the run never
+passes. Exit `2` is reserved for runs that produced no findings and could not
+measure everything.
+
 ## Structured output
 
 Primitive command output should include a phase report:

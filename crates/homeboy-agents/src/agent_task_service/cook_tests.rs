@@ -1688,6 +1688,63 @@ fn cook_root_waits_for_terminal_disposition_without_masking_attempt_state() {
     });
 }
 
+/// #20241: red gates on the last attempt end the Cook as `gate_failed`
+/// naming the gate and its exit code. Finalization is never called, the
+/// outcome is not a controller failure, and the Cook leaves `list --active`.
+#[test]
+fn red_gates_end_the_cook_gate_failed_without_finalizing_or_staying_active() {
+    homeboy_core::test_support::with_isolated_home(|_| {
+        let cook_id = "cook-20241-red-gates";
+        let run_id = "cook-20241-red-gates-attempt-1";
+        let (options, mut red) = seed_moving_base_attempt(cook_id, run_id);
+        red.gate_results = vec![homeboy_core::gate::HomeboyGateResult::new(
+            "gate-1",
+            "gate-1",
+            homeboy_core::gate::HomeboyGateKind::Command,
+            homeboy_core::gate::HomeboyGateStatus::Failed,
+        )
+        .evidence(serde_json::json!({ "exit_code": 101 }))];
+        let report = run_cook(CookContext {
+            side_effects: Some(CookSideEffects::for_test(
+                move |store, _, id| {
+                    store.record_promotion(id, serde_json::to_value(&red).unwrap())?;
+                    Ok(red.clone())
+                },
+                |_, _, _, _| panic!("red gates must never reach finalization"),
+            )),
+            ..CookContext::new(options, Arc::new(UnusedExecutor))
+        })
+        .expect("red gates are a Cook outcome, not a controller error");
+
+        assert_eq!(report.value.status.as_str(), "gate_failed", "{report:#?}");
+        assert_eq!(report.value.disposition, CookDisposition::Terminal);
+        assert_eq!(report.exit_code, 1);
+        let reason = report.value.stop_reason.as_deref().unwrap_or_default();
+        assert!(reason.contains("gate-1"), "{reason}");
+        assert!(reason.contains("exit 101"), "{reason}");
+        assert!(
+            !reason.contains("stopped after durable creation"),
+            "{reason}"
+        );
+
+        let lifecycle_store = test_lifecycle_store();
+        let attempt = lifecycle_store.read_record(run_id).unwrap();
+        assert!(attempt.metadata.get("cook_controller_failure").is_none());
+        assert!(attempt.state().is_terminal(), "{:?}", attempt.state());
+        assert!(cook_observation_in_store(&lifecycle_store, cook_id)
+            .unwrap()
+            .state()
+            .is_terminal());
+        let active =
+            super::super::cook_list::list_cooks(super::super::cook_list::CookListOptions {
+                active: true,
+                ..Default::default()
+            })
+            .expect("list active Cooks");
+        assert_eq!(active.count, 0, "a gate-failed Cook leaves `list --active`");
+    });
+}
+
 #[test]
 fn terminal_cook_recovery_settles_rows_and_one_span_in_both_directions() {
     homeboy_core::test_support::with_isolated_home(|_| {
@@ -12071,6 +12128,121 @@ fn persist_deferred_fixture(run_id: &str) {
         .unwrap();
 }
 
+/// #20397: two gates passed and the third never executed because the Lab
+/// transport was unavailable, so the candidate is `gate_environment_unavailable`.
+fn persist_lab_transport_unavailable_fixture(
+    run_id: &str,
+    target: &std::path::Path,
+) -> AgentTaskPromotionReport {
+    use crate::agent_task_gate::AgentTaskGateStatus;
+    let mut original = persisted_promotion_for_attempt(run_id).unwrap().unwrap();
+    let passed = |index| crate::agent_task_gate::run_gate_command(target, index, "true").unwrap();
+    let mut unavailable = passed(2);
+    unavailable.status = AgentTaskGateStatus::Unavailable;
+    unavailable.stdout.clear();
+    unavailable.failure_evidence = None;
+    unavailable.lab_receipt = Some(serde_json::json!({
+        "schema": crate::agent_task_gate::placement::LAB_GATE_DISPOSITION_SCHEMA,
+        "executed": false,
+        "diagnostic": {"code": "runner.lab_transport_failure", "stage": "admission"},
+    }));
+    original.deterministic_gates = vec![passed(0), passed(1), unavailable];
+    original.status = AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed);
+    original.normalize_gate_outcome();
+    assert_eq!(
+        original.status,
+        AgentTaskPromotionStatus::Gate(GateVerdict::GateEnvironmentUnavailable)
+    );
+    test_lifecycle_store()
+        .record_promotion(run_id, serde_json::to_value(&original).unwrap())
+        .unwrap();
+    original
+}
+
+/// #20397: a green `recover --regate` of all three gates is accepted as
+/// replacement proof and publishes the candidate in the same recovery.
+#[test]
+fn regate_after_lab_transport_failure_accepts_green_proof_and_publishes() {
+    use crate::agent_task_service::{recover_cook, CookRecoveryRequest, CookRegateInputs};
+    with_corrected_gate_failure(false, |options, target| {
+        let run_id = &options.identity.initial_run_id;
+        persist_lab_transport_unavailable_fixture(run_id, &target);
+
+        let (published, exit) = recover_cook(
+            run_id,
+            CookRecoveryRequest {
+                regate: true,
+                regate_inputs: CookRegateInputs {
+                    gates: Some(VerifyGateOptions {
+                        verify: vec![
+                            "test \"$(cat tracked.txt)\" = promoted".to_string(),
+                            "true".to_string(),
+                            "true".to_string(),
+                        ],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            &ReplacementOnlyRecoveryPerformer,
+        )
+        .unwrap();
+        assert_eq!(exit, 0, "{published:#?}");
+        assert!(published.failure.is_none(), "{published:#?}");
+        assert_eq!(
+            published.result.as_ref().unwrap()["published_run"],
+            run_id.as_str()
+        );
+        let promotion = persisted_promotion_for_attempt(run_id).unwrap().unwrap();
+        assert!(promotion.applied_with_passing_verdict(), "{promotion:#?}");
+        assert_eq!(promotion.deterministic_gates.len(), 3);
+        assert_eq!(
+            promotion.provenance["replacement_gate_proof"]["original_history"]["status"],
+            "gate_environment_unavailable"
+        );
+    });
+}
+
+/// #20397: while the regate's gates ran, the Cook's continuation re-verified
+/// the same candidate and recorded its green verdict. The regate's green
+/// 3/3 proof is accepted rather than refused as a proof for a candidate whose
+/// verification "did not fail, defer or stay incomplete", and the candidate's
+/// recorded verdict is what publication reads.
+#[test]
+fn replacement_proof_accepts_candidate_reverified_green_while_regate_ran() {
+    with_corrected_gate_failure(false, |options, target| {
+        let run_id = &options.identity.initial_run_id;
+        let original = persist_lab_transport_unavailable_fixture(run_id, &target);
+        let mut green = original.clone();
+        green.deterministic_gates = (0..3)
+            .map(|index| crate::agent_task_gate::run_gate_command(&target, index, "true").unwrap())
+            .collect();
+        green.normalize_gate_outcome();
+        assert_eq!(green.status, AgentTaskPromotionStatus::Applied);
+        // The concurrent continuation's resume persists its green verdict.
+        test_lifecycle_store()
+            .record_promotion(run_id, serde_json::to_value(&green).unwrap())
+            .unwrap();
+
+        let accepted = super::super::record_replacement_gate_proof(
+            run_id,
+            green.clone(),
+            crate::agent_task_service::ReplacementGateProofKind::Declared,
+            "operator regate after runner reconnect".to_string(),
+        )
+        .expect("a green proof of the same unjudged candidate is accepted");
+        assert!(accepted.applied_with_passing_verdict(), "{accepted:#?}");
+        let proof = crate::agent_task_service::candidate_proof(run_id)
+            .expect("the candidate is publishable without another gate pass");
+        assert_eq!(
+            proof.gates,
+            crate::agent_task_service::CandidateGateProof::Declared
+        );
+        assert!(proof.promotion.applied_with_passing_verdict());
+    });
+}
+
 #[test]
 fn recover_refuses_to_repeat_a_wall_clock_timeout_without_a_raised_budget() {
     use crate::agent_task_service::{recover_cook, CookRecoveryRequest, CookRegateInputs};
@@ -17471,7 +17643,7 @@ fn agent_task_review_dossier_keeps_explicit_closures_without_repro() {
             None,
             "Closes #7",
         ),
-        (None, Some("Fixes #7."), "Closes #7"),
+        (None, Some("Cook-Closes: #7"), "Closes #7"),
         (
             Some("Resolves https://github.com/Extra-Chill/homeboy/issues/7."),
             None,
@@ -17510,6 +17682,46 @@ fn agent_task_review_dossier_keeps_explicit_closures_without_repro() {
             .collect::<Vec<_>>();
         assert_eq!(issue_lines, [expected], "{body}");
     }
+}
+
+#[test]
+fn agent_task_cook_closes_only_task_and_instructed_issues_not_issue_body_prose() {
+    use crate::agent_task_review_dossier::AgentTaskReviewIssueRelationshipKind::Closes;
+
+    let relationships = |prompt: Option<&str>, task_body: &str| {
+        finalization_options_for_task(
+            "",
+            Some("https://github.com/Extra-Chill/homeboy.git"),
+            vec!["https://github.com/Extra-Chill/homeboy/issues/5".into()],
+            prompt,
+            Some(task_body),
+        )
+        .review_dossier
+        .source_relationships
+        .into_iter()
+        .map(|relationship| (relationship.kind, relationship.reference))
+        .collect::<Vec<_>>()
+    };
+
+    // Prose in the task issue body describes history; it closes nothing.
+    assert_eq!(
+        relationships(None, "Evidence: PR #10 fixes #7."),
+        [(Closes, "#5".to_string())]
+    );
+    // The requester's instructions still direct closure.
+    assert_eq!(
+        relationships(Some("Fixes #9"), "Evidence: PR #10 fixes #7."),
+        [(Closes, "#9".to_string()), (Closes, "#5".to_string())]
+    );
+    // An umbrella issue lists what it closes on the explicit marker line.
+    assert_eq!(
+        relationships(None, "PR #10 fixes #7.\n\nCook-Closes: #8, #11"),
+        [
+            (Closes, "#8".to_string()),
+            (Closes, "#11".to_string()),
+            (Closes, "#5".to_string())
+        ]
+    );
 }
 
 #[test]

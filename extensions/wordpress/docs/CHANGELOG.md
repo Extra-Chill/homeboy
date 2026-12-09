@@ -2,6 +2,11 @@
 
 All notable changes to the **wordpress** extension will be documented in this file.
 
+## [4.2.1] - 2026-12-08
+
+### Fixed
+- resolve phpcs.xml.dist refs relative to the ruleset file
+
 ## [4.2.0] - 2026-12-06
 
 ### Added

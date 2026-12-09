@@ -99,7 +99,9 @@ pub(super) fn complete_submitted_runner_job<
 where
     Accepted: FnMut(&Job) -> Result<()>,
     AfterHandoff: FnMut(&Job) -> Result<()>,
-    Poll: FnMut(&Job) -> Result<Job>,
+    // The next job snapshot and the events read since the previous poll.
+    Poll: FnMut(&Job) -> Result<(Job, Vec<JobEvent>)>,
+    // The terminal job's whole event log, read once.
     Events: FnMut(&Job) -> Result<Vec<JobEvent>>,
     Mirror: FnOnce(&Job, &[JobEvent], &serde_json::Value) -> Result<Option<MirroredJobEvidence>>,
     AfterEvents: FnMut() -> Result<()>,
@@ -236,17 +238,6 @@ where
         }
         let job_id = job.id.to_string();
         if Instant::now() >= deadline {
-            let events = events(&job)
-                .map(|events| {
-                    redact_runner_job_events(&events, flow.redaction_env, flow.secret_env_names)
-                })
-                .unwrap_or_default();
-            record_and_report_promotion_progress_frames(
-                flow.run_id.as_deref(),
-                &job_id,
-                &events,
-                &mut reported_progress_sequence,
-            );
             let cancellation = attempt_wait_timeout_cancel(
                 &flow.runner.id,
                 &job_id,
@@ -301,27 +292,28 @@ where
         }
         std::thread::sleep(Duration::from_millis(200));
         let previous_status = job.status;
-        job = poll(&job)?;
+        // Each poll yields only the events read since the previous one; the
+        // runner keeps the log, so a long wait retains nothing per tick.
+        let (polled, new_events) = poll(&job)?;
+        job = polled;
         if flow.print_handoff_output && job.status != previous_status && !job.status.is_terminal() {
             eprintln!("Job {job_id}: {}", job.status.as_str());
         }
         observed_terminal_daemon_job = job.status.is_terminal();
-        if let Ok(events) = events(&job) {
-            note_refresh_subphases(&events);
-            crate::upgrade_runners::progress::observe_runner_job(
-                persisted_run_id.as_deref().or(flow.run_id.as_deref()),
-                &job,
-                &events,
-            );
-            let events =
-                redact_runner_job_events(&events, flow.redaction_env, flow.secret_env_names);
-            record_and_report_promotion_progress_frames(
-                flow.run_id.as_deref(),
-                &job_id,
-                &events,
-                &mut reported_progress_sequence,
-            );
-        }
+        note_refresh_subphases(&new_events);
+        crate::upgrade_runners::progress::observe_runner_job(
+            persisted_run_id.as_deref().or(flow.run_id.as_deref()),
+            &job,
+            &new_events,
+        );
+        let new_events =
+            redact_runner_job_events(&new_events, flow.redaction_env, flow.secret_env_names);
+        record_and_report_promotion_progress_frames(
+            flow.run_id.as_deref(),
+            &job_id,
+            &new_events,
+            &mut reported_progress_sequence,
+        );
     }
     let job_id = job.id.to_string();
     let mut job_events = events(&job).map(|events| {

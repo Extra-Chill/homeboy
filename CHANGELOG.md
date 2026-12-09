@@ -4,6 +4,52 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.536.13] - 2026-12-08
+
+### Fixed
+- prune released run and Cook directories in terminal-run retention
+
+## [0.536.12] - 2026-12-08
+
+### Fixed
+- merge a green head that is behind when the merge is clean and files are disjoint
+
+## [0.536.11] - 2026-12-08
+
+### Fixed
+- end red-gate Cooks as gate_failed instead of a controller failure
+
+## [0.536.10] - 2026-12-08
+
+### Fixed
+- preserve symlinks in snapshot archives and rebuild flattened extension caches
+- enforce the configured reconstructable-artifact reserve and prune Homeboy's data root before refusing
+- report findings as findings when one producer fails to run
+- resolve phpcs.xml.dist refs relative to the ruleset file
+
+## [0.536.9] - 2026-12-08
+
+### Fixed
+- stop the attached Lab job wait from retaining and re-copying its event log
+- clear promotion_progress.active when a promotion ends or its run settles
+- accept green regate proof after lab transport failure
+
+## [0.536.8] - 2026-12-08
+
+### Changed
+- select orchestration sweep candidates without decoding lifecycle history
+
+### Fixed
+- keep the daemon storage pass within its maintenance budget
+
+## [0.536.7] - 2026-12-08
+
+### Changed
+- one observer of the publication target
+
+### Fixed
+- verify published delta equals the candidate delta and stop update-ref on the checked-out branch
+
 ## [0.536.6] - 2026-12-08
 
 ### Changed

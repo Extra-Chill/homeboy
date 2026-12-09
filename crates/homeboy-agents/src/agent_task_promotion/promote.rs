@@ -2217,11 +2217,16 @@ pub(crate) fn verify_publication_candidate(
             run_id,
         ),
     );
-    let gates = with_gate_supervision(supervision, || {
-        crate::agent_task_gate::verdict::without_reuse(|| {
-            run_promotion_gates(&options, path, None, Some(candidate), None, store)
-        })
-    })?;
+    let gates = crate::agent_task_lifecycle::with_durable_promotion_progress(
+        lifecycle_store,
+        run_id,
+        supervision,
+        || {
+            crate::agent_task_gate::verdict::without_reuse(|| {
+                run_promotion_gates(&options, path, None, Some(candidate), None, store)
+            })
+        },
+    )?;
     let mut report = promotion.clone();
     report.candidate = Some(candidate.clone());
     report.deterministic_gates = gates.deterministic_gates;
@@ -3790,6 +3795,10 @@ mod lab_gate_binding_tests {
     }
 
     const ADMISSION_WAIT_RUNNER: &str = "identity-round-admission-wait";
+    const ADMISSION_WAIT_RUN: &str = "reverify-admission-wait";
+    static WAITING_RECORD: std::sync::Mutex<
+        Option<crate::agent_task_lifecycle::AgentTaskRunRecord>,
+    > = std::sync::Mutex::new(None);
 
     /// A Lab runner that holds the gate in its capacity queue, reporting the
     /// structured admission wait as the native transport does, then runs it.
@@ -3817,6 +3826,11 @@ mod lab_gate_binding_tests {
                     runner_job_id: Some("job-queued".to_string()),
                     ..Default::default()
                 })?;
+                // What status reads while the gate waits in the queue.
+                *WAITING_RECORD.lock().unwrap() = Some(
+                    crate::agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?
+                        .read_record(ADMISSION_WAIT_RUN)?,
+                );
                 // The runner, not this controller, spawns the admitted gate.
                 return self.0.execute(cwd, request, None);
             }
@@ -3904,11 +3918,20 @@ mod lab_gate_binding_tests {
         )));
         with_git_candidate(|repo, store| {
             let fixture =
-                ReverificationFixture::new(repo, "reverify-admission-wait", ADMISSION_WAIT_RUNNER);
+                ReverificationFixture::new(repo, ADMISSION_WAIT_RUN, ADMISSION_WAIT_RUNNER);
             fixture.verify(repo, store).unwrap();
 
-            let lifecycle_store = &fixture.lifecycle_store;
-            let record = lifecycle_store.read_record(fixture.run_id).unwrap();
+            // Re-verification ended, so its progress no longer reads live
+            // (#20411); the wait it recorded stays as evidence.
+            let ended = fixture.lifecycle_store.read_record(fixture.run_id).unwrap();
+            let progress = &ended.metadata["promotion_progress"];
+            assert_eq!(progress["active"], false, "{progress}");
+            assert_eq!(
+                progress["admission_wait"]["waiting_for"],
+                "queued_for_runner_capacity"
+            );
+
+            let record = WAITING_RECORD.lock().unwrap().take().expect("queued gate");
             let progress = &record.metadata["promotion_progress"];
             assert_eq!(
                 progress["admission_wait"]["waiting_for"], "queued_for_runner_capacity",
@@ -3947,6 +3970,9 @@ mod lab_gate_binding_tests {
     /// is the only way the controller can withdraw a queued Lab job.
     struct HeldInQueueTransport {
         previous: Arc<dyn crate::agent_task_gate::placement::LabGateTransport>,
+        /// Set once the job is held in the queue, so the test stops `recover`
+        /// while it waits there rather than before the gate reaches the Lab.
+        queued: Arc<std::sync::atomic::AtomicBool>,
         withdrawn: Arc<std::sync::atomic::AtomicBool>,
     }
 
@@ -3979,6 +4005,7 @@ mod lab_gate_binding_tests {
                     runner_job_id: Some("job-held".to_string()),
                     ..Default::default()
                 })?;
+                self.queued.store(true, std::sync::atomic::Ordering::SeqCst);
                 if (supervision.is_cancelled)() {
                     self.withdrawn
                         .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -4005,9 +4032,11 @@ mod lab_gate_binding_tests {
     fn publication_reverification_queued_on_the_lab_stops_with_recover() {
         use crate::agent_task_gate::placement;
         use homeboy_core::foreground_wait;
+        let queued = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let withdrawn = Arc::new(std::sync::atomic::AtomicBool::new(false));
         placement::register_lab_gate_transport(Arc::new(HeldInQueueTransport {
             previous: placement::active_transport(),
+            queued: queued.clone(),
             withdrawn: withdrawn.clone(),
         }));
         with_git_candidate(|repo, store| {
@@ -4020,10 +4049,19 @@ mod lab_gate_binding_tests {
                 || {
                     // `recover` outlives its admission bound while the gate is
                     // queued. Request the stop from outside the gate thread,
-                    // as the bound or a signal arrives.
+                    // as the bound or a signal arrives. It arrives once the
+                    // job is queued: a stop before the gate reaches the Lab
+                    // has no queued job to withdraw, and a slow host must not
+                    // turn that ordering into a failure.
                     let scope = foreground_wait::current().expect("recover's scope");
+                    let queued = queued.clone();
                     let stopper = std::thread::spawn(move || {
-                        std::thread::sleep(std::time::Duration::from_millis(200));
+                        while !queued.load(std::sync::atomic::Ordering::SeqCst)
+                            && started.elapsed() < HELD_IN_QUEUE_DEADLINE
+                        {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(50));
                         scope.request_stop(foreground_wait::WaitStop::AdmissionTimeout {
                             waited: std::time::Duration::from_millis(200),
                             limit: std::time::Duration::from_millis(100),
@@ -4043,6 +4081,20 @@ mod lab_gate_binding_tests {
             // does not come back green.
             if let Ok(report) = &result {
                 assert!(!report.finalization_eligible(), "{report:#?}");
+                // Nor is it a red verdict: delivery keeps it retryable for
+                // `recover` instead of ending the Cook `gate_failed` (#20241).
+                let refusal = crate::agent_task_finalization::validate_finalization_gates(
+                    &report.gate_results,
+                )
+                .expect_err("a withdrawn gate is not green");
+                assert!(refusal.retryable.unwrap_or(false), "{refusal:?}");
+                assert_ne!(
+                    crate::agent_task_service::CookDeliveryBlockerCode::of_error(&refusal),
+                    Some(crate::agent_task_service::CookDeliveryBlockerCode::Gate(
+                        GateVerdict::GateFailed
+                    )),
+                    "{refusal:?}"
+                );
             }
             // The wait was recorded while it lasted, so status named it.
             let record = fixture.lifecycle_store.read_record(fixture.run_id).unwrap();

@@ -463,15 +463,16 @@ pub trait AgentTaskPrFinalizationBackend {
     fn publication_head_sha(&mut self, _path: &str, _head: &str) -> Result<Option<String>> {
         Ok(None)
     }
-    /// Counts the commits `live_base_sha` holds beyond `verified_base_sha`.
-    /// Best effort: `None` when the count cannot be observed (#17610).
-    fn publication_base_behind_by(
+    /// Counts `(only in verified_base_sha, only in live_sha)`, where `live_sha`
+    /// is the observed tip of remote `branch`. Best effort: `None` when the
+    /// counts cannot be observed (#17610).
+    fn publication_divergence(
         &mut self,
         _path: &str,
-        _base: &str,
+        _branch: &str,
         _verified_base_sha: &str,
-        _live_base_sha: &str,
-    ) -> Option<u64> {
+        _live_sha: &str,
+    ) -> Option<(u64, u64)> {
         None
     }
     /// Prepare and verify the exact commit to push when the Cook target has moved.

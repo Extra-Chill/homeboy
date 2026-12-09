@@ -232,17 +232,28 @@ impl AgentTaskPrFinalizationBackend for MockBackend {
     }
 
     fn publication_head_sha(&mut self, _path: &str, _head: &str) -> Result<Option<String>> {
+        if self.real_git {
+            return RealAgentTaskPrFinalizationBackend.publication_head_sha(_path, _head);
+        }
         Ok(self.publication_head_sha.clone())
     }
 
-    fn publication_base_behind_by(
+    fn publication_divergence(
         &mut self,
         _path: &str,
-        _base: &str,
+        _branch: &str,
         _verified_base_sha: &str,
-        _live_base_sha: &str,
-    ) -> Option<u64> {
-        self.publication_base_behind_by
+        _live_sha: &str,
+    ) -> Option<(u64, u64)> {
+        if self.real_git {
+            return RealAgentTaskPrFinalizationBackend.publication_divergence(
+                _path,
+                _branch,
+                _verified_base_sha,
+                _live_sha,
+            );
+        }
+        self.publication_base_behind_by.map(|behind| (0, behind))
     }
 
     fn reverify_on_publication_base(

@@ -546,7 +546,9 @@ pub(crate) fn promote_attempt_in_store(
     let repository_integrity_evidence =
         admitted_repository_integrity_evidence(lifecycle_store, run_id)?;
     let observation_store = lifecycle_store.open_observation_initialized()?;
-    crate::agent_task_promotion::with_gate_supervision(
+    agent_task_lifecycle::with_durable_promotion_progress(
+        lifecycle_store,
+        run_id,
         cook_gate_supervision(lifecycle_store, options, run_id),
         || {
             promote_with_checkpoint_in_observation_store(
@@ -981,7 +983,9 @@ pub(crate) fn promote_or_load_attempt_in_store(
             })?;
             let source = persisted_promotion_source_in_store(lifecycle_store, &promotion, run_id)?;
             let observation_store = lifecycle_store.open_observation_initialized()?;
-            let resumed = crate::agent_task_promotion::with_gate_supervision(
+            let resumed = agent_task_lifecycle::with_durable_promotion_progress(
+                lifecycle_store,
+                run_id,
                 cook_gate_supervision(lifecycle_store, options, run_id),
                 || {
                     resume_promoted_patch_in_observation_store(
@@ -1148,6 +1152,20 @@ pub fn record_replacement_gate_proof(
             Some(run_id.to_string()),
             None,
         ));
+    }
+    // While these replacement gates ran, the Cook's own continuation may have
+    // re-verified the same candidate whose gates never completed and recorded
+    // its green verdict (#20397). That persisted verdict already proves the
+    // candidate: accept it instead of refusing a second green proof, so the
+    // candidate publishes without another gate pass.
+    if original.applied_with_passing_verdict()
+        && original.source.run_id == replacement.source.run_id
+        && original.provenance.get("candidate_commit").is_some()
+        && original.provenance.get("candidate_commit")
+            == replacement.provenance.get("candidate_commit")
+        && replacement.finalization_eligible()
+    {
+        return Ok(original);
     }
     if !original.status.applied_without_passing_verdict() {
         return Err(Error::validation_invalid_argument(
@@ -2908,19 +2926,24 @@ fn cook_finalization_options_with_receipt(
 }
 
 /// Source relationships for the Cook PR: the task's source refs mapped against
-/// the GitHub repository the PR is published to.
+/// the GitHub repository the PR is published to, plus the closing directives
+/// in the requester's instructions. A task issue body closes only what it
+/// lists on an explicit `Cook-Closes:` marker line; closing phrases in its
+/// prose describe context, not this publication (#20433).
 fn cook_task_issue_relationships(
     source_refs: &[String],
     plan: &crate::agent_task_schedule::AgentTaskPlan,
     worktree: &Path,
 ) -> Vec<crate::agent_task_review_dossier::AgentTaskReviewIssueRelationship> {
     use crate::agent_task_review_dossier::{
-        explicit_task_closures, task_issue_relationship, AgentTaskReviewIssueRelationship,
+        explicit_task_closures, marked_task_closures, task_issue_relationship,
+        AgentTaskReviewIssueRelationship,
     };
 
     let destination =
         homeboy_core::git::publication_repository(None, &worktree.display().to_string()).ok();
-    let instructions = plan.tasks.iter().flat_map(|task| {
+    let destination = destination.as_ref();
+    let candidates = plan.tasks.iter().flat_map(|task| {
         let source = &task.inputs[crate::agent_task_prompt_template::HOMEBOY_CONTEXT_INPUT_KEY]
             [crate::agent_task_source_snapshot::TASK_SOURCE_INPUT_KEY];
         // A reworked PR's old body is not a task instruction. Use the
@@ -2930,16 +2953,18 @@ fn cook_task_issue_relationships(
         } else {
             source
         };
-        [Some(task.instructions.as_str()), issue["body"].as_str()]
-            .into_iter()
-            .flatten()
+        explicit_task_closures(&task.instructions, destination)
+            .chain(marked_task_closures(
+                issue["body"].as_str().unwrap_or_default(),
+                destination,
+            ))
+            .collect::<Vec<_>>()
     });
-    let candidates =
-        instructions
-            .flat_map(|text| explicit_task_closures(text, destination.as_ref()))
-            .chain(source_refs.iter().filter_map(|source_ref| {
-                task_issue_relationship(source_ref, destination.as_ref())
-            }));
+    let candidates = candidates.chain(
+        source_refs
+            .iter()
+            .filter_map(|source_ref| task_issue_relationship(source_ref, destination)),
+    );
     let mut relationships: Vec<AgentTaskReviewIssueRelationship> = Vec::new();
     for relationship in candidates {
         if !relationships
@@ -5280,9 +5305,9 @@ pub(crate) fn cook_failure_context_with_probe_policy(
                         .flat_map(|outcome| &outcome.diagnostics),
                 )
             });
-    let stranded_job = record
-        .as_ref()
-        .and_then(|record| super::cook_recipe::stranded_continuation_job(lifecycle_store, record));
+    let stranded_job = record.as_ref().and_then(|record| {
+        super::cook_recipe::stranded_continuation_job(lifecycle_store.job_ledger().as_ref(), record)
+    });
     let (phase, reason_code, diagnostic) = if let Some(job_id) = stranded_job.as_ref() {
         (
             "terminal_continuation".to_string(),

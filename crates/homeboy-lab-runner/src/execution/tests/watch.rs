@@ -490,6 +490,7 @@ fn watch_follow_resumes_a_dropped_connection_without_losing_events() {
 
         // Read the first page, then lose the endpoint.
         let mut follow = DaemonWatchFollow::default();
+        let mut followed = Vec::new();
         let (first, _) = fetch_daemon_watch_resilient_with_endpoint_reload(
             &client,
             &daemon_url,
@@ -498,8 +499,8 @@ fn watch_follow_resumes_a_dropped_connection_without_losing_events() {
             || Ok(None),
         )
         .expect("first watch page");
-        follow.absorb(job_uuid, &first).expect("absorb first page");
-        assert!(follow.events.len() >= 2, "first page: {first:?}");
+        followed.extend(follow.absorb(job_uuid, &first).expect("absorb first page"));
+        assert!(followed.len() >= 2, "first page: {first:?}");
 
         // Events land while the connection is down. The retry goes through a
         // dead endpoint and recover over the reloaded one, repeating the read
@@ -523,23 +524,28 @@ fn watch_follow_resumes_a_dropped_connection_without_losing_events() {
         .expect("resumed watch page");
         assert_eq!(endpoint, daemon_url);
         assert!(reloads.load(Ordering::SeqCst) >= 1);
-        follow
-            .absorb(job_uuid, &resumed)
-            .expect("absorb resumed page");
+        followed.extend(
+            follow
+                .absorb(job_uuid, &resumed)
+                .expect("absorb resumed page"),
+        );
+        let followed = event_sequences(&followed);
+        assert!(followed.contains(&fourth));
 
         // Releasing the child does not mean the daemon has terminalized it.
-        // Like the production caller, wait for terminality before draining
-        // the remaining log pages from the cursor.
+        // Like the production caller, wait for terminality before reading the
+        // terminal log.
         std::fs::write(&release, "release").expect("release workload");
         wait_for_terminal_daemon_job(&client, &daemon_url, &job_id);
-        follow
-            .drain_to_end(&client, &daemon_url, &job_id, || Ok(None))
-            .expect("terminal event log");
-        let events = follow.events.clone();
+        let (events, _) =
+            DaemonWatchFollow::terminal_log(&client, &daemon_url, &job_id, || Ok(None))
+                .expect("terminal event log");
         let full_log = fetch_daemon_events(&client, &daemon_url, &job_id).expect("full log");
-        let followed = event_sequences(&events);
         let expected = event_sequences(&full_log);
-        assert_eq!(followed, expected);
+        assert_eq!(event_sequences(&events), expected);
+        // The pages followed live are the log's prefix, in order.
+        assert_eq!(followed[..], expected[..followed.len()]);
+        let followed = event_sequences(&events);
         assert!(followed.windows(2).all(|pair| pair[0] < pair[1]));
         assert!(followed.contains(&fourth));
         // No page was counted twice.
@@ -551,4 +557,57 @@ fn watch_follow_resumes_a_dropped_connection_without_losing_events() {
                 .len()
         );
     });
+}
+
+/// A long wait holds one watch page, not the job's event log: the follow's
+/// retained heap stays flat however many pages and events it absorbs
+/// (#20421). Before, it kept every event and the wait loop cloned and
+/// redacted the whole log each tick, growing ~11 KB per 8 KB page.
+#[test]
+fn watch_follow_retained_memory_does_not_grow_with_polls_or_events() {
+    use homeboy_runner_contract::{RunnerApiWatchResponse, RunnerApiWatchedEvent};
+    let job_id = uuid::Uuid::new_v4();
+    let page = |tick: u64| RunnerApiWatchResponse {
+        schema: homeboy_runner_contract::RUNNER_API_WATCH_RESPONSE_SCHEMA.to_string(),
+        api_version: homeboy_runner_contract::RUNNER_API_V1,
+        job_id: job_id.to_string(),
+        events: (1..=4)
+            .map(|offset| RunnerApiWatchedEvent {
+                sequence: tick * 4 + offset,
+                kind: "progress".to_string(),
+                timestamp_ms: tick,
+                message: None,
+                data: Some(serde_json::json!({
+                    "phase": "command_output",
+                    "stderr": false,
+                    "text": "x".repeat(2048),
+                })),
+            })
+            .collect(),
+        next_sequence: tick * 4 + 4,
+        terminal: false,
+        terminal_outcome: None,
+        failure: None,
+    };
+    let mut follow = DaemonWatchFollow::default();
+    let mut retained_after = |ticks: std::ops::Range<u64>| {
+        for tick in ticks {
+            let response = page(tick);
+            let events = follow.absorb(job_id, &response).expect("absorb page");
+            assert_eq!(
+                event_sequences(&events),
+                (tick * 4 + 1..=tick * 4 + 4).collect::<Vec<_>>()
+            );
+        }
+        crate::test_support::thread_heap_bytes()
+    };
+    let early = retained_after(0..10);
+    let late = retained_after(10..1_000);
+    assert_eq!(follow.cursor, 4_000);
+    // 990 more pages carry ~8 MB of events; the follow keeps none of them.
+    assert!(
+        late - early < 64 * 1024,
+        "follow retained {} bytes across 990 pages",
+        late - early
+    );
 }

@@ -215,6 +215,7 @@ fn object_failure_message(value: &Value) -> Option<String> {
         &["reason"][..],
         &["error", "message"][..],
         &["failure", "message"][..],
+        &["failure", "summary"][..],
     ] {
         if let Some(message) = string_value(value, path) {
             if useful_failure_message(message) {

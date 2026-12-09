@@ -478,7 +478,19 @@ fn fence_cook_continuation_in_store(
     fenced_by: &str,
     enforce: impl FnOnce(&CookContinuationStall) -> bool,
 ) -> homeboy_core::Result<Option<CookContinuationStall>> {
-    let record = lifecycle_store.read_record(run_id)?;
+    let mut record = lifecycle_store.read_record(run_id)?;
+    // A settled run whose promotion owner died is recovered by closing the
+    // promotion nothing carries any more (#20411).
+    if super::orphaned_promotion_progress(&record)
+        && super::end_promotion_progress_in_store(
+            lifecycle_store,
+            run_id,
+            "promotion owner is gone",
+            super::orphaned_promotion_progress,
+        )?
+    {
+        record = lifecycle_store.read_record(run_id)?;
+    }
     let Some(stall) = cook_continuation_stall(&record).filter(enforce) else {
         return Ok(None);
     };

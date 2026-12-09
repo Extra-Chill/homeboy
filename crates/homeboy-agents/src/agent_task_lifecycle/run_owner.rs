@@ -48,13 +48,10 @@ impl ProcessOwner {
     }
 
     pub(crate) fn observation(&self) -> ProcessIdentityState {
-        if homeboy_core::process::recorded_on_previous_boot(self.boot_id.as_deref()) {
-            return ProcessIdentityState::Dead;
-        }
-        homeboy_core::process::process_identity_state_with_start_identity(
+        homeboy_core::process::recorded_process_identity_state(
             self.pid,
-            None,
             self.start_identity.as_ref(),
+            self.boot_id.as_deref(),
         )
     }
 }
@@ -228,9 +225,15 @@ impl From<homeboy_core::api_jobs::JobStatus> for OwnerLiveness {
 }
 
 impl DaemonJobOwner {
-    pub(crate) fn ledger_liveness(&self, path: std::path::PathBuf) -> OwnerLiveness {
+    /// The job's liveness in `ledger`, which a caller opens once per pass
+    /// (see [`super::AgentTaskLifecycleStore::job_ledger`]). No ledger is
+    /// unverifiable evidence.
+    pub(crate) fn ledger_liveness(
+        &self,
+        ledger: Option<&homeboy_core::api_jobs::JobLedgerReader>,
+    ) -> OwnerLiveness {
         let status = self.job_id.parse().ok().and_then(|id| {
-            let job = homeboy_core::api_jobs::JobStore::job_at_path(&path, id).ok()??;
+            let job = ledger?.job(id).ok()??;
             self.lease_id
                 .as_ref()
                 .is_none_or(|lease| job.daemon_lease_id.as_ref() == Some(lease))

@@ -1448,3 +1448,93 @@ exit 1
         assert_eq!(changed.baseline_comparison.unwrap().new_items.len(), 1);
     });
 }
+
+/// The f448aece shape (#20401): phpcs passed, eslint failed to bootstrap with
+/// no findings and the runner exited 2, phpstan reported one finding. Findings
+/// stay findings next to the unavailable producer, the base comparison still
+/// runs, and only a run without findings is an infrastructure failure.
+#[test]
+fn unavailable_producer_does_not_relabel_other_producers_findings() {
+    use homeboy_extension_contract::PhaseFailureCategory::{Findings, Infrastructure};
+    const FILE: &str =
+        "includes/integrations/jetpack/class-static-site-importer-jetpack-submission.php";
+    homeboy_core::test_support::with_isolated_home(|home| {
+        let source = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| homeboy_test_support::git::output(source.path(), args);
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "homeboy@example.com"]);
+        git(&["config", "user.name", "Homeboy Test"]);
+        std::fs::create_dir_all(source.path().join("includes/integrations/jetpack")).unwrap();
+        std::fs::write(source.path().join(FILE), "<?php // base\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "base"]);
+        git(&["branch", "baseline"]);
+        std::fs::write(source.path().join(FILE), "<?php // candidate\n").unwrap();
+        git(&["commit", "-qam", "candidate"]);
+        let component = routed_lint_component(
+            home.path(),
+            source.path(),
+            &format!(
+                r#"#!/bin/sh
+echo 'bootstrap failure: ESLint runner not found at /missing/eslint-runner.sh' >&2
+phpstan='[]' status=passed count=0
+if [ ! -f "$HOMEBOY_COMPONENT_PATH/clean" ]; then
+  phpstan='[{{"tool":"phpstan","message":"Cannot call method on mixed.","rule":"phpstan.method.nonObject","fingerprint":"nonobject","file":"{FILE}","line":53}}]' status=failed count=1
+fi
+printf '%s' "$phpstan" > "$HOMEBOY_LINT_FINDINGS_FILE"
+printf '[{{"tool":"phpcs","status":"passed","finding_count":0}},{{"tool":"eslint","status":"failed","finding_count":0}},{{"tool":"phpstan","status":"%s","finding_count":%s}}]' "$status" "$count" > "$HOMEBOY_LINT_PRODUCERS_FILE"
+exit 2
+"#
+            ),
+        );
+        let mut changed_since = lint_args();
+        changed_since.changed_since = Some("baseline".to_string());
+        changed_since.precomputed_changed_files = Some(vec![FILE.to_string()]);
+        // A run without findings has the runner's own failure record in place
+        // of the producer sidecar, so the unavailable producer is the runner.
+        for (args, clean, exit, category, summary, unavailable) in [
+            (
+                lint_args(),
+                false,
+                1,
+                Findings,
+                format!("(first: {FILE}:53)"),
+                "eslint",
+            ),
+            (
+                changed_since,
+                false,
+                1,
+                Findings,
+                "0 new, 1 already on base".into(),
+                "eslint",
+            ),
+            (
+                lint_args(),
+                true,
+                2,
+                Infrastructure,
+                "failure (exit 2)".into(),
+                "homeboy-extension-runner",
+            ),
+        ] {
+            let marker = source.path().join("clean");
+            if clean {
+                std::fs::write(&marker, "").unwrap();
+            }
+            let workflow =
+                run_main_lint_workflow(&component, source.path(), args, &RunDir::create().unwrap())
+                    .unwrap();
+            let _ = std::fs::remove_file(&marker);
+            let (output, exit_code) = crate::extension::lint::report::from_main_workflow(workflow);
+            let failure = output.failure.unwrap();
+            assert_eq!((exit_code, failure.category), (exit, category));
+            let reason =
+                format!("{unavailable} unavailable: bootstrap failure: ESLint runner not found");
+            for text in [&output.phase.summary, &failure.summary] {
+                assert!(text.contains(&summary), "{text}");
+                assert!(text.contains(&reason), "{text}");
+            }
+        }
+    });
+}

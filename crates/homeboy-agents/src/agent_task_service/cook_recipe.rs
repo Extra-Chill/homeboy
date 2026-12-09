@@ -419,8 +419,41 @@ impl CookRecipeStore {
         super::cook_lineage::replacement_successor(&recipe.attempts, run_id).map(str::to_string)
     }
 
+    /// The recipe of the Cook that owns attempt `run_id`, read from that one
+    /// Cook. The owner is the run record's `metadata.cook_id`, else the Cook
+    /// encoded in a structural `{cook_id}-attempt-{n}-{suffix}` id. The recipe
+    /// must still declare the attempt. An attempt whose own identity names no
+    /// declaring Cook (an unstamped non-structural id, or one with no record
+    /// yet) is still linked only by its recipe, so it falls back to the scan.
     pub fn load_recipe_for_attempt(&self, run_id: &str) -> Result<Option<AgentTaskCookRecipe>> {
+        if let Some(recipe) = self.load_recipe_for_owned_attempt(run_id)? {
+            return Ok(Some(recipe));
+        }
         load_recipe_for_attempt_from(&self.recipe_root(), run_id)
+    }
+
+    fn load_recipe_for_owned_attempt(&self, run_id: &str) -> Result<Option<AgentTaskCookRecipe>> {
+        let Some(cook_id) = self
+            .lifecycle_store()
+            .read_record(run_id)
+            .ok()
+            .and_then(|record| record.metadata["cook_id"].as_str().map(str::to_string))
+            .or_else(|| {
+                agent_task_lifecycle::canonical_control_plane_identities_for_run(run_id, None)
+                    .ok()
+                    .flatten()
+                    .map(|identities| identities.mission.as_str().to_string())
+            })
+            .filter(|cook_id| self.recipe_exists(cook_id))
+        else {
+            return Ok(None);
+        };
+        let recipe = self.load_recipe(&cook_id)?;
+        Ok(recipe
+            .attempts
+            .iter()
+            .any(|attempt| attempt.run_id == run_id)
+            .then_some(recipe))
     }
 
     /// Record the operator's title in the same recipe field read by normal
@@ -1816,7 +1849,15 @@ pub fn recipe_only_cook_is_abandoned(cook_id: &str) -> Result<bool> {
         >= homeboy_core::observation::RUNNING_HEARTBEAT_STALE_MINUTES)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Recipe files this thread has read, so tests can bound lookups.
+    pub(crate) static RECIPE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn load_recipe_at(path: PathBuf, cook_id: &str) -> Result<AgentTaskCookRecipe> {
+    #[cfg(test)]
+    RECIPE_READS.with(|reads| reads.set(reads.get() + 1));
     let raw = fs::read_to_string(&path)
         .map_err(|error| Error::internal_io(error.to_string(), Some(path.display().to_string())))?;
     let mut recipe: AgentTaskCookRecipe = serde_json::from_str(&raw).map_err(|error| {
@@ -1930,6 +1971,8 @@ fn load_recipe_for_attempt_from(
         if !path.exists() {
             continue;
         }
+        #[cfg(test)]
+        RECIPE_READS.with(|reads| reads.set(reads.get() + 1));
         let raw = fs::read_to_string(&path).map_err(|error| {
             Error::internal_io(error.to_string(), Some(path.display().to_string()))
         })?;
@@ -2401,25 +2444,25 @@ fn update_continuation_work(
 
 /// A pending, unclaimed continuation whose scheduled job is no longer live.
 /// Observation only: never reconcile jobs from a status/diagnose read.
+/// `ledger` is the job ledger the caller opened once for its pass.
 pub(crate) fn stranded_continuation_job(
-    store: &agent_task_lifecycle::AgentTaskLifecycleStore,
+    ledger: Option<&homeboy_core::api_jobs::JobLedgerReader>,
     record: &agent_task_lifecycle::AgentTaskRunRecord,
 ) -> Option<String> {
-    let job = terminal_scheduler_job(store, record)?;
     (continuation_state(record.cook_continuation_work()) == CookContinuationState::Pending)
-        .then_some(job)
+        .then(|| terminal_scheduler_job(ledger, record))
+        .flatten()
 }
 
-/// The scheduled consumer job, when the job store reports it finished.
+/// The scheduled consumer job, when the job ledger reports it finished.
 fn terminal_scheduler_job(
-    store: &agent_task_lifecycle::AgentTaskLifecycleStore,
+    ledger: Option<&homeboy_core::api_jobs::JobLedgerReader>,
     record: &agent_task_lifecycle::AgentTaskRunRecord,
 ) -> Option<String> {
     use agent_task_lifecycle::run_owner::OwnerLiveness;
     let owner =
         record.daemon_run_owner(agent_task_lifecycle::RunOwnerRole::ContinuationScheduler)?;
-    (owner.ledger_liveness(store.observation_db_path()) == OwnerLiveness::Dead)
-        .then(|| owner.job_id.clone())
+    (owner.ledger_liveness(ledger) == OwnerLiveness::Dead).then(|| owner.job_id.clone())
 }
 
 /// Publish pending work for a terminal attempt with no continuation yet, or
@@ -2447,8 +2490,10 @@ fn enqueue_lifecycle_continuation(
         ));
     }
     reconstruct_missing_attempt_record(&lifecycle_store, &recipe, run_id)?;
-    let stranded_job =
-        terminal_scheduler_job(&lifecycle_store, &lifecycle_store.read_record(run_id)?);
+    let stranded_job = terminal_scheduler_job(
+        lifecycle_store.job_ledger().as_ref(),
+        &lifecycle_store.read_record(run_id)?,
+    );
     let mut enqueued = false;
     lifecycle_store.advance_cook_continuation(run_id, |record, continuation, write| {
         let role = agent_task_lifecycle::RunOwnerRole::ContinuationScheduler;

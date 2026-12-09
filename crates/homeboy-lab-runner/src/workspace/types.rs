@@ -412,6 +412,10 @@ pub struct RunnerWorkspacePruneOptions {
     pub resume: bool,
     /// Optional wall-clock budget for a convergence invocation.
     pub max_wall_time_seconds: Option<u64>,
+    /// Caller-owned deadline. The invocation always makes one page of
+    /// progress, then checks it before each further remote scan, candidate
+    /// deletion, and pass; a stopped page resumes from its cursor.
+    pub deadline: Option<std::time::Instant>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]

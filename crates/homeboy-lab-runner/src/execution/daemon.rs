@@ -369,9 +369,9 @@ pub(super) fn exec_via_daemon(
                     err,
                 )
             };
-            // One watch read per tick: append the returned events, advance
-            // the cursor, and take terminal state from the response. A dropped
-            // connection repeats the read from the same cursor.
+            // One watch read per tick: hand the page's events to the loop,
+            // advance the cursor, and take terminal state from the response. A
+            // dropped connection repeats the read from the same cursor.
             let mut follow = watch_follow.borrow_mut();
             let (response, endpoint) = fetch_daemon_watch_resilient_with_endpoint_reload(
                 &client,
@@ -382,15 +382,17 @@ pub(super) fn exec_via_daemon(
             )
             .map_err(poll_failure)?;
             *daemon_endpoint.borrow_mut() = endpoint;
-            follow.absorb(current.id, &response).map_err(poll_failure)?;
+            let events = follow.absorb(current.id, &response).map_err(poll_failure)?;
+            events.iter().for_each(super::stream::emit);
             if !response.terminal {
                 // Watch reports terminality, not the queued -> running edge.
                 // Read admission while queued so feedback/deadlines and the
                 // execution budget follow the daemon's actual start time.
                 if current.status == JobStatus::Queued {
-                    return fetch_daemon_job(&client, &daemon_endpoint.borrow(), &job_id);
+                    return fetch_daemon_job(&client, &daemon_endpoint.borrow(), &job_id)
+                        .map(|job| (job, events));
                 }
-                return Ok(current.clone());
+                return Ok((current.clone(), events));
             }
             // Refresh the job once at terminality so artifacts and finish
             // metadata reach the evidence path.
@@ -405,22 +407,19 @@ pub(super) fn exec_via_daemon(
             if let Some(status) = watch_terminal_status(&response) {
                 job.status = status;
             }
-            Ok(job)
+            Ok((job, events))
         },
         |job| {
-            let mut follow = watch_follow.borrow_mut();
-            if job.status.is_terminal() {
-                let endpoint = daemon_endpoint.borrow().clone();
-                let refreshed_endpoint = follow
-                    .drain_to_end(&client, &endpoint, &job.id.to_string(), || {
-                        owner_transport.reload(&runner.id, &client, &job.id.to_string())
-                    })
-                    .map_err(|error| {
-                        lab_terminal_result_transport_error(runner, &cwd, &command, job, error)
-                    })?;
-                *daemon_endpoint.borrow_mut() = refreshed_endpoint;
-            }
-            Ok(follow.events.clone())
+            let endpoint = daemon_endpoint.borrow().clone();
+            let (events, refreshed_endpoint) =
+                DaemonWatchFollow::terminal_log(&client, &endpoint, &job.id.to_string(), || {
+                    owner_transport.reload(&runner.id, &client, &job.id.to_string())
+                })
+                .map_err(|error| {
+                    lab_terminal_result_transport_error(runner, &cwd, &command, job, error)
+                })?;
+            *daemon_endpoint.borrow_mut() = refreshed_endpoint;
+            Ok(events)
         },
         |job, events, result| {
             let request = crate::evidence::MirrorEvidenceRequest::new(
@@ -3045,24 +3044,25 @@ fn watch_terminal_status(response: &RunnerApiWatchResponse) -> Option<JobStatus>
 const WATCH_FOLLOW_DRAIN_LIMIT: usize = 256;
 
 /// The controller-side cursor for one followed daemon job: the last sequence
-/// read, the events read so far in order, and whether a page has shown the
-/// list reaches the end of a terminal job's log (#13881 step 2).
+/// read and whether a page has shown the end of a terminal job's log (#13881
+/// step 2). The runner owns the event log, so a follow hands each page to its
+/// caller and keeps nothing: a wait of any length holds one page (#20421).
 #[derive(Default)]
 pub(super) struct DaemonWatchFollow {
     pub(super) cursor: u64,
-    pub(super) events: Vec<JobEvent>,
     complete: bool,
 }
 
 impl DaemonWatchFollow {
-    /// Absorb one watch page. Events at or below the cursor are skipped, so
-    /// absorbing a page repeated after a dropped connection never duplicates
-    /// or reorders events.
+    /// Absorb one watch page and return its new events, in order. Events at
+    /// or below the cursor are skipped, so a page repeated after a dropped
+    /// connection never duplicates or reorders events.
     pub(super) fn absorb(
         &mut self,
         job_id: uuid::Uuid,
         response: &RunnerApiWatchResponse,
-    ) -> Result<()> {
+    ) -> Result<Vec<JobEvent>> {
+        let mut events = Vec::new();
         for watched in &response.events {
             if watched.sequence <= self.cursor {
                 continue;
@@ -3074,7 +3074,7 @@ impl DaemonWatchFollow {
                         Some("parse watched daemon job event kind".to_string()),
                     )
                 })?;
-            self.events.push(JobEvent {
+            events.push(JobEvent {
                 job_id,
                 kind,
                 sequence: watched.sequence,
@@ -3082,24 +3082,23 @@ impl DaemonWatchFollow {
                 message: watched.message.clone(),
                 data: watched.data.clone(),
             });
-            super::stream::emit(self.events.last().expect("just appended watched event"));
             self.cursor = watched.sequence;
         }
         self.cursor = self.cursor.max(response.next_sequence);
         self.complete |= response.terminal;
-        Ok(())
+        Ok(events)
     }
 
-    /// Read until a page reports the job terminal at the end of its log. Paths
-    /// that learn terminality outside a watch tick (the agent-task lifecycle
-    /// short-circuit, wait-timeout cancellation) finish the log here.
-    pub(super) fn drain_to_end<Reload>(
-        &mut self,
+    /// Read a terminal job's whole event log from the runner, once, paging
+    /// until a page reports the end of the log. Paths that learn terminality
+    /// outside a watch tick (the agent-task lifecycle short-circuit,
+    /// wait-timeout cancellation) still require the runner's terminal end.
+    pub(super) fn terminal_log<Reload>(
         client: &Client,
         local_url: &str,
         job_id: &str,
         reload_endpoint: Reload,
-    ) -> Result<String>
+    ) -> Result<(Vec<JobEvent>, String)>
     where
         Reload: Fn() -> Result<Option<String>>,
     {
@@ -3109,23 +3108,22 @@ impl DaemonWatchFollow {
                 Some("parse followed daemon job id".to_string()),
             )
         })?;
+        let mut follow = Self::default();
+        let mut events = Vec::new();
         let mut endpoint = local_url.to_string();
         for _ in 0..WATCH_FOLLOW_DRAIN_LIMIT {
-            if self.complete {
-                return Ok(endpoint);
-            }
             let (response, refreshed) = fetch_daemon_watch_resilient_with_endpoint_reload(
                 client,
                 &endpoint,
                 job_id,
-                self.cursor,
+                follow.cursor,
                 &reload_endpoint,
             )?;
             endpoint = refreshed;
-            self.absorb(job_uuid, &response)?;
-        }
-        if self.complete {
-            return Ok(endpoint);
+            events.extend(follow.absorb(job_uuid, &response)?);
+            if follow.complete {
+                return Ok((events, endpoint));
+            }
         }
         Err(Error::internal_unexpected(format!(
             "runner daemon never reported the end of the event log for job `{job_id}`"
