@@ -4,6 +4,12 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.538.4] - 2026-12-09
+
+### Fixed
+- finalize against the latest green regate and keep red gate output
+- reconnect the Lab tunnel before refusing live admissions
+
 ## [0.538.3] - 2026-12-09
 
 ### Fixed
