@@ -1940,7 +1940,7 @@ pub struct AgentTaskCookArgs {
     /// the preview, naming the gate and its last error line.
     #[arg(long = "check-gates", requires = "preview")]
     pub check_gates: bool,
-    /// Return only the durable Cook ID.
+    /// Print Cook ID and status command.
     #[arg(long, conflicts_with_all = ["preview", "cook_id"])]
     pub detach: bool,
     /// One-line statement of what a successful cook must achieve. Recorded as
@@ -2036,7 +2036,8 @@ pub struct AgentTaskCookArgs {
     #[arg(long, value_name = "KEY")]
     pub admission_key: Option<String>,
     /// Admit this Cook even while another Cook for the same --task-url is in
-    /// flight. Without it, Cook refuses and names the in-flight Cook.
+    /// flight. Without it, an identical launch follows the in-flight Cook and
+    /// a differing one is refused, naming that Cook and the input that differs.
     #[arg(long = "allow-concurrent-task")]
     pub allow_concurrent_task: bool,
     /// Require a separate durable acceptance verdict before PR finalization.

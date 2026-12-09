@@ -482,27 +482,34 @@ fn cook_refuses_a_second_cook_while_one_is_in_flight_for_the_task_url() {
     });
 }
 
-/// Two submits on one task URL while the first is still pending resource
-/// admission: a different prompt is admitted on its own derived head, and an
-/// identical prompt is refused at submit, naming the pending Cook (#19799).
+/// Submits on one task URL while the first is still pending resource
+/// admission: a different prompt is admitted on its own derived head, the
+/// identical launch follows the pending Cook without failing, and a launch
+/// that differs from it in a material input is refused naming that input
+/// (#19799, #20476).
 #[test]
-fn second_submit_beside_a_pending_admission_gets_a_distinct_head_or_is_refused() {
+fn second_submit_beside_a_pending_admission_follows_or_slices_or_is_refused() {
     with_isolated_home(|_| {
-        let admit = |prompt: &str| {
-            let mut args = cook_args(&["--prompt", prompt]);
-            crate::commands::agent_task::run_execution::admit_task_cook_slice(&mut args)
-                .map(|derived| (derived, args.head))
+        let submit = |extra: &[&str]| {
+            let mut args = cook_args(extra);
+            let mut argv = Vec::new();
+            crate::commands::agent_task::run_execution::precheck_cook_submission(
+                &mut args, &mut argv,
+            )
+            .map(|existing| (existing, args.head))
         };
-        let (first, _) = admit("slice the lint gate").expect("first Cook admits");
-        assert_eq!(first, None, "an uncontested Cook keeps its default head");
+        let lint = ["--prompt", "slice the lint gate"];
+        let (first, _) = submit(&lint).expect("first Cook admits");
+        assert_eq!(first, None, "an uncontested Cook is admitted");
         agent_task_lifecycle::prepare_unmaterialized_cook_admission(
             "pending-cook",
             json!({
                 "source": { "task_refs": [ISSUE_URL] },
+                "base": "main",
                 "head": "fix/issue-6000-blocks-engine",
                 "task": {
                     "prompt_ref": crate::commands::agent_task::run_execution::cook_prompt_ref(
-                        &cook_args(&["--prompt", "slice the lint gate"]),
+                        &cook_args(&lint),
                     ),
                 },
             }),
@@ -511,19 +518,54 @@ fn second_submit_beside_a_pending_admission_gets_a_distinct_head_or_is_refused()
         )
         .expect("first Cook pending admission");
 
-        let (derived, head) = admit("slice the test gate").expect("a different prompt admits");
-        let derived = derived.expect("derived slice head");
-        assert_eq!(head.as_deref(), Some(derived.as_str()));
-        assert!(
-            derived.starts_with("fix/issue-6000-blocks-engine-"),
-            "{derived}"
+        let (existing, _) = submit(&lint).expect("the identical launch is not a failure");
+        let existing = existing.expect("follows the pending Cook");
+        assert_eq!(existing["cook_id"], "pending-cook");
+        assert_eq!(existing["deduplicated"], true);
+        assert_eq!(
+            existing["status_command"],
+            "homeboy agent-task status pending-cook"
+        );
+        assert_eq!(
+            existing["watch_command"],
+            "homeboy agent-task status pending-cook --watch"
+        );
+        assert_eq!(
+            existing["summary"],
+            "Cook pending-cook is already running for this task; following it: homeboy agent-task status pending-cook"
         );
 
-        let error = admit("slice the lint gate").expect_err("the same prompt is refused");
-        assert_eq!(
-            error.details["concurrent_task_cook"]["cook_id"],
-            "pending-cook"
-        );
+        let (followed, head) =
+            submit(&["--prompt", "slice the test gate"]).expect("a different prompt admits");
+        assert_eq!(followed, None);
+        let head = head.expect("derived slice head");
+        assert!(head.starts_with("fix/issue-6000-blocks-engine-"), "{head}");
+
+        for (extra, input) in [
+            (
+                &[
+                    "--prompt",
+                    "slice the test gate",
+                    "--head",
+                    "fix/issue-6000-blocks-engine",
+                ][..],
+                "prompt",
+            ),
+            (
+                &["--prompt", "slice the lint gate", "--base", "trunk"][..],
+                "base",
+            ),
+        ] {
+            let error = submit(extra).expect_err("a differing launch is refused");
+            let detail = &error.details["concurrent_task_cook"];
+            assert_eq!(detail["cook_id"], "pending-cook", "{error:?}");
+            assert_eq!(detail["differing_input"], input, "{error:?}");
+            assert!(
+                error.message.contains(&format!("with a different {input}")),
+                "{}",
+                error.message
+            );
+        }
     });
 }
 
