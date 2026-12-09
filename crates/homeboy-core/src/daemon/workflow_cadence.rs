@@ -549,7 +549,7 @@ fn record_outcome(store: &JobStore, cadence: &Cadence) {
     };
     let failing = match view["status"].as_str() {
         Some("succeeded") if cadence.failing.is_some() => None,
-        Some("failed" | "cancelled" | "budget_exhausted") => Some(CadenceFailure {
+        Some("failed" | "recoverable" | "cancelled" | "budget_exhausted") => Some(CadenceFailure {
             since_slot_ms: cadence.failing.as_ref().map_or(
                 cadence.last_fired_at_ms.unwrap_or(job.created_at_ms),
                 |failure| failure.since_slot_ms,

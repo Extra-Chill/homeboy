@@ -423,7 +423,13 @@ the submission.
   Each child creates its worktree, runs its deterministic gates, and finalizes
   its own PR exactly like a single Cook. `--join` decides the batch outcome:
   `all` (default) needs every child to succeed, `any` one, and a number `N` at
-  least `N`.
+  least `N`. A batch that misses its join only on children ending
+  `candidate_recoverable` ends `recoverable`, not `failed`: its status lists
+  each such child under `recoverable` with its `blocker` and the one
+  `next_action` command (for example `homeboy agent-task recover <id>
+  --regate`), and `runs watch` exits 3 instead of 1. The batch sends one
+  summary notification at its end covering every child; children send none
+  of their own.
 
 Every child needs a deterministic gate from `--verify`, `--verify-file`,
 `--private-verify`, `--private-verify-file`, `--verify-bench`, `--repro`, or

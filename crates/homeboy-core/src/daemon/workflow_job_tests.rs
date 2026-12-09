@@ -24,6 +24,7 @@ fn workflow_job_stall_watchdog_reports_and_only_settles_proven_runs() {
             WorkflowRunOutcome::Settled {
                 outcome: "failed".into(),
                 reason: Some("budget_exhausted".into()),
+                recovery: None,
             },
             1_801_000,
             Some("settled as failed"),
@@ -1571,6 +1572,7 @@ fn a_cook_step_that_exits_without_recording_its_run_fails() {
             Some(WorkflowRunOutcome::Settled {
                 outcome: "succeeded".to_string(),
                 reason: None,
+                recovery: None,
             }),
             FinishedStatus::Succeeded
         ),
@@ -1672,6 +1674,7 @@ fn a_failed_cook_item_error_carries_the_cooks_terminal_reason() {
                 WorkflowRunOutcome::Settled {
                     outcome: "failed".to_string(),
                     reason: Some("gate `cargo-test` failed".to_string()),
+                    recovery: None,
                 }
             } else {
                 WorkflowRunOutcome::Unknown
@@ -1691,6 +1694,94 @@ fn a_failed_cook_item_error_carries_the_cooks_terminal_reason() {
             format!("Cook `{cook_id}` ended `failed`: gate `cargo-test` failed"),
             "{status}"
         );
+    });
+}
+
+/// #20478: a batch whose member Cooks all end recoverable ends `recoverable`,
+/// not `failed`: each member keeps the command that recovers it, members stay
+/// silent while their instance runs, and the instance's end is the one
+/// notification, naming every member and its recover command.
+#[test]
+fn a_workflow_whose_cooks_are_all_recoverable_ends_recoverable_with_one_notification() {
+    with_isolated_home(|_| {
+        let store = JobStore::open_without_reconciliation(crate::paths::observation_db().unwrap())
+            .unwrap()
+            .with_daemon_lease("workflow-recoverable-test".to_string());
+        let request = request(
+            json!({
+                "schema": "homeboy/workflow/v1",
+                "id": "cook-recoverable",
+                "steps": [
+                    {"id": "prepare", "exec": sh(
+                        "printf '{\"children\":[{\"n\":1},{\"n\":2}]}' > \"$HOMEBOY_STEP_OUTPUT\"")},
+                    {"id": "cook", "needs": ["prepare"],
+                     "foreach": "{{steps.prepare.output/children}}",
+                     "cook": {"prompt": "fix {{item.n}}"}}
+                ]
+            }),
+            Path::new("/"),
+        );
+        let instance = request.instance.clone();
+        let prefix = instance.clone();
+        register_workflow_run_outcome_resolver(Arc::new(move |cook_id: &str| {
+            if cook_id.starts_with(&prefix) {
+                WorkflowRunOutcome::Settled {
+                    outcome: "candidate_recoverable".to_string(),
+                    reason: Some("gate_baseline_red".to_string()),
+                    recovery: Some(format!("homeboy agent-task recover {cook_id} --regate")),
+                }
+            } else {
+                WorkflowRunOutcome::Unknown
+            }
+        }));
+        let members = [0, 1].map(|index| format!("{instance}-cook-i1-n{index}-a1"));
+        let job_id = admit(&store, &request);
+        assert!(announced_by_live_instance(&members[0]));
+        crate::daemon::start_controller_job(job_id, &store).unwrap();
+        wait_terminal(&store, job_id, 30);
+        assert!(!announced_by_live_instance(&members[0]));
+
+        let status = workflow_status(&store, &instance).unwrap();
+        assert_eq!(status["status"], "recoverable", "{status}");
+        assert_eq!(
+            status["steps"]["cook"]["outcome"], "recoverable",
+            "{status}"
+        );
+        for (item, member) in status["steps"]["cook"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(&members)
+        {
+            assert_eq!(
+                item["recovery"],
+                format!("homeboy agent-task recover {member} --regate")
+            );
+        }
+
+        let run = crate::observation::ObservationStore::open_initialized()
+            .unwrap()
+            .get_run(&instance)
+            .unwrap()
+            .expect("the instance records its run");
+        let notifications =
+            crate::daemon::completion_notifications(vec![(instance.clone(), Some(run))]);
+        assert_eq!(notifications.len(), 1);
+        let payload = notifications[0].0.payload.clone().expect("payload");
+        let recovers = payload
+            .actions
+            .iter()
+            .filter(|action| action.command.ends_with("--regate"))
+            .map(|action| action.command.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            recovers,
+            members.map(|member| format!("homeboy agent-task recover {member} --regate"))
+        );
+        assert!(payload
+            .facts
+            .iter()
+            .any(|fact| fact.label == "Stopped as" && fact.value == "recoverable"));
     });
 }
 

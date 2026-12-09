@@ -3143,7 +3143,11 @@ fn superseded_workflow_cook_step_settles_when_its_owner_mission_is_fenced() {
         )
         .unwrap());
         match super::cook_step::workflow_cook_outcome(superseded) {
-            homeboy_core::daemon::workflow_job::WorkflowRunOutcome::Settled { outcome, reason } => {
+            homeboy_core::daemon::workflow_job::WorkflowRunOutcome::Settled {
+                outcome,
+                reason,
+                ..
+            } => {
                 assert_eq!(outcome, "cancelled");
                 let reason = reason.unwrap_or_default();
                 assert!(reason.contains(owner), "{reason}");

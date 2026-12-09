@@ -163,6 +163,7 @@ mod tests {
                     key,
                     error: None,
                     status: FinishedStatus::Succeeded,
+                    recovery: None,
                     outcome: None,
                     output: Some(json!({
                         "children": urls.iter().map(|url| json!({"issue_url": url})).collect::<Vec<_>>()
@@ -227,6 +228,7 @@ mod tests {
                         key,
                         error: None,
                         status: FinishedStatus::Succeeded,
+                        recovery: None,
                         outcome: run_id.as_ref().map(|_| "succeeded".to_string()),
                         output,
                         run_id,

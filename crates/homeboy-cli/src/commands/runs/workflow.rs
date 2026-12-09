@@ -233,9 +233,14 @@ fn is_terminal(view: &Value) -> bool {
     !matches!(view["status"].as_str(), Some("running" | "queued"))
 }
 
+/// Exit code of a `recoverable` instance: nothing failed terminally, and each
+/// unsuccessful member names the command that recovers it.
+pub(crate) const RECOVERABLE_EXIT_CODE: i32 = 3;
+
 pub(crate) fn exit_code(view: &Value) -> i32 {
     match view["status"].as_str() {
         Some("succeeded" | "running" | "queued") => 0,
+        Some(homeboy::core::workflow::advance::RECOVERABLE) => RECOVERABLE_EXIT_CODE,
         _ => 1,
     }
 }
@@ -343,6 +348,7 @@ mod tests {
         for (status, code) in [
             ("succeeded", 0),
             ("failed", 1),
+            ("recoverable", RECOVERABLE_EXIT_CODE),
             ("cancelled", 1),
             ("budget_exhausted", 1),
         ] {

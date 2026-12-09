@@ -282,6 +282,7 @@ pub(super) fn workflow_cook_outcome(cook_id: &str) -> WorkflowRunOutcome {
                         "superseded_by_active_cook: owner Cook {current} was cancelled: {}",
                         fence["reason"].as_str().unwrap_or("cancel requested")
                     )),
+                    recovery: None,
                 };
             }
         }
@@ -339,10 +340,28 @@ fn settled_cook_outcome(
             reason: (outcome != "succeeded")
                 .then(|| cook_terminal_reason(&run))
                 .flatten(),
+            recovery: cook_recovery(cook_id, &run),
             outcome,
         },
         None => WorkflowRunOutcome::Unknown,
     }
+}
+
+/// The command that recovers a `candidate_recoverable` Cook: the recovery step
+/// its run projects, or `agent-task recover` when it projects none. Every
+/// other terminal state is not recoverable.
+fn cook_recovery(
+    cook_id: &str,
+    run: &homeboy_control_plane_contract::ControlPlaneRun,
+) -> Option<String> {
+    (run.state == homeboy_control_plane_contract::ControlPlaneState::CandidateRecoverable).then(
+        || {
+            run.recovery
+                .as_ref()
+                .map(|recovery| recovery.command.clone())
+                .unwrap_or_else(|| super::cook_recover_command(None, cook_id))
+        },
+    )
 }
 
 /// The terminal reason a Cook's run recorded: its blocker, as `agent-task

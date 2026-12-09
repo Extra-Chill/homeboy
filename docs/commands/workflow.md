@@ -33,7 +33,7 @@ Statuses:
 | Thing | Terminal statuses |
 |---|---|
 | Step | `succeeded`, `failed`, `timed_out`, `cancelled`, `skipped`; a `cook` step reports its Cook's run state (`succeeded`, `candidate_recoverable`, `partial_failure`, `failed`, `cancelled`) |
-| Instance | `succeeded`, `failed`, `cancelled`, `budget_exhausted` |
+| Instance | `succeeded`, `failed`, `recoverable`, `cancelled`, `budget_exhausted` |
 
 ## Resume after fixing a definition
 
@@ -82,7 +82,7 @@ A step with `foreach` expands, once its `needs` and `when` pass, into one step j
 - **`max_parallel`** bounds how many items run at once; the next item starts as one settles.
 - **`per_item: true`** opts into pipelining when `foreach` is exactly `{{steps.cook.items}}` (shorthand for `{{steps.cook.output/items}}`), where `cook` is a foreach step listed in `needs`. Item *n* is admitted after upstream item *n* settles, including any retries; it need not wait for slower siblings. `{{item}}` is the same upstream item record as in the joined array (`item`, `outcome`, `run_id`, `output`, `error`), including failed items. Other dependencies and `when` still gate the step normally; use item fields in the work to handle individual outcomes rather than gating on the unfinished upstream aggregate. `max_parallel`, retries, cancellation, and budgets use the ordinary foreach execution. The downstream join waits for every item and preserves the ordinary output shape and source order, so later non-per-item steps still wait for the full join. Without this opt-in, the upstream join remains a barrier.
 - **Items are independent.** One item's failure neither cancels nor skips its siblings. `retry` and `timeout` apply to each item.
-- **`join`** decides the step once every item has settled: `all` (default) needs every item to succeed, `any` one, `{"min_succeeded": N}` at least `N`. A passing join makes the step `succeeded`; otherwise it is `partial_failure` (some items succeeded) or `failed` (none did), which fails the instance like any failed step.
+- **`join`** decides the step once every item has settled: `all` (default) needs every item to succeed, `any` one, `{"min_succeeded": N}` at least `N`. A passing join makes the step `succeeded`; otherwise it is `partial_failure` (some items succeeded) or `failed` (none did), which fails the instance like any failed step. When every unsuccessful item reported a recovery command (a Cook ending `candidate_recoverable`), the step is `recoverable` instead, and so is the instance unless another step failed: nothing failed terminally, and each item's status row carries its `recovery` command. `runs watch` and `workflow run --wait` exit 3 for `recoverable` and 1 for other failures.
 - **The step's output** is `{"total", "succeeded", "join", "items": [{"item", "outcome", "run_id", "output", "error"}]}`.
 - **Cancelling the instance** cancels every running item, the Cook a `cook` item runs included, and starts no further one.
 
@@ -118,7 +118,7 @@ atomic head guard; workflows do not need an `exec` polling/merge wrapper.
 
 ### Step notifications
 
-A workflow run that succeeds sends no completion notification, so a step announces a milestone itself. When the instance has a notification route and a step succeeds with `{"notify": {"title": "…", "body": "…"}}` in its output, the controller sends that title and body through the route. Both fields are non-empty strings; the title is at most 256 characters and the body at most 4000. The announcement goes out once per instance, step, and iteration, even across controller replay and daemon recovery. A failed step, a step reused by `--resume-from`, and a malformed `notify` (logged once) send nothing.
+A workflow run that succeeds sends no completion notification, so a step announces a milestone itself. An instance with `cook` foreach items is the exception: its end sends one notification that lists every member Cook with its outcome, blocker, and recover command, and the members send no notifications of their own while the instance runs. When the instance has a notification route and a step succeeds with `{"notify": {"title": "…", "body": "…"}}` in its output, the controller sends that title and body through the route. Both fields are non-empty strings; the title is at most 256 characters and the body at most 4000. The announcement goes out once per instance, step, and iteration, even across controller replay and daemon recovery. A failed step, a step reused by `--resume-from`, and a malformed `notify` (logged once) send nothing.
 
 ```json
 {"id":"report","exec":{"program":"sh","args":["-c","printf '{\"notify\":{\"title\":\"base44-imb solved\",\"body\":\"solved by base44-imb-s22\"}}' > \"$HOMEBOY_STEP_OUTPUT\""]}}
