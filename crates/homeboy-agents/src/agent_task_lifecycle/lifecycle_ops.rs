@@ -5552,9 +5552,14 @@ pub fn relaunch_unmaterialized_cook_in_store(
 /// Why an unmaterialized Cook cannot be retried, and the runnable `cook`
 /// command that re-launches it from its durable admission inputs.
 pub fn unmaterialized_cook_relaunch_guidance(source: &AgentTaskRunRecord) -> String {
-    let guidance = unmaterialized_cook_relaunch_command(source).map_or_else(
-        || "re-run the original homeboy agent-task cook command with a fresh --run-id".to_string(),
-        |command| format!("re-launch with: {command}"),
+    let guidance = cook_admission_replay_argv(source).map_or_else(
+        |_| "re-run the original homeboy agent-task cook command with a fresh --run-id".to_string(),
+        |argv| {
+            format!(
+                "re-launch with: {}",
+                homeboy_core::engine::shell::quote_args(&argv)
+            )
+        },
     );
     format!(
         "Cook '{}' has no replayable materialization identity; {guidance}",
@@ -5562,26 +5567,39 @@ pub fn unmaterialized_cook_relaunch_guidance(source: &AgentTaskRunRecord) -> Str
     )
 }
 
-/// The recorded admission argv without its run identity, with each admission
-/// token resolved to a value `cook` accepts: the stored prompt file as
-/// `@<path>`, and other recorded values inline.
-fn unmaterialized_cook_relaunch_command(source: &AgentTaskRunRecord) -> Option<String> {
-    let inputs = unmaterialized_cook_admission_inputs(source)?;
-    let tokens = inputs["input_refs"]
+/// The `homeboy agent-task cook ...` command a past Cook was admitted with,
+/// rebuilt from its recorded admission argv so it runs as-is.
+///
+/// The binary path, controller-only flags (`--wait`, `--run-id`) and the
+/// notification transport/route are dropped. Each admission token resolves to
+/// a value `cook` accepts: the snapshotted prompt as `@<path>` (the only
+/// admission input `cook` reads through `@`), other recorded values inline.
+/// File inputs (`--verify-file`, `--provider-config`, ...) were recorded as
+/// their snapshot paths and are kept. `Err` names why there is no replay.
+pub fn cook_admission_replay_argv(
+    source: &AgentTaskRunRecord,
+) -> std::result::Result<Vec<String>, String> {
+    let inputs = unmaterialized_cook_admission_inputs(source)
+        .ok_or("the Cook has no recorded admission argv (it predates admission input recording or was not admitted through the detached Cook queue)")?;
+    let recorded = inputs["argv"]
         .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|reference| {
-            let token = reference["argv_token"].as_str()?;
-            let path = reference["path"].as_str()?;
-            let value = if reference["kind"] == "prompt" {
-                format!("@{path}")
-            } else {
-                std::fs::read_to_string(path).ok()?
-            };
-            Some((token, value))
-        })
-        .collect::<Vec<_>>();
+        .ok_or("the Cook's admission inputs carry no argv")?;
+    let mut tokens = Vec::new();
+    for reference in inputs["input_refs"].as_array().into_iter().flatten() {
+        let (Some(token), Some(path)) =
+            (reference["argv_token"].as_str(), reference["path"].as_str())
+        else {
+            continue;
+        };
+        let value = if reference["kind"] == "prompt" {
+            format!("@{path}")
+        } else {
+            std::fs::read_to_string(path).map_err(|error| {
+                format!("the admission input snapshot {path} is unavailable: {error}")
+            })?
+        };
+        tokens.push((token, value));
+    }
     let resolve = |argument: &str| {
         for (token, value) in &tokens {
             if argument == *token {
@@ -5596,31 +5614,40 @@ fn unmaterialized_cook_relaunch_command(source: &AgentTaskRunRecord) -> Option<S
         }
         argument.to_string()
     };
-    let mut arguments = inputs["argv"]
-        .as_array()?
-        .iter()
-        .filter_map(Value::as_str)
-        .peekable();
-    // Admission argv includes argv[0]; accept only one executable prefix.
-    if arguments.peek() == Some(&"homeboy") {
+    let mut arguments = recorded.iter().filter_map(Value::as_str).peekable();
+    // Admission argv may include the binary path; drop it.
+    if arguments
+        .peek()
+        .is_some_and(|first| *first != "agent-task" && !first.starts_with('-'))
+    {
         arguments.next();
     }
     let mut command = vec!["homeboy".to_string()];
     let mut forwarded = false;
-    let mut skip_run_id = false;
+    let mut skip_value = false;
     for argument in arguments {
         forwarded |= argument == "--";
         if forwarded {
             command.push(argument.to_string());
-        } else if skip_run_id {
-            skip_run_id = false;
-        } else if argument == "--run-id" {
-            skip_run_id = true;
-        } else if !argument.starts_with("--run-id=") {
-            command.push(resolve(argument));
+            continue;
+        }
+        if std::mem::take(&mut skip_value) {
+            continue;
+        }
+        let flag = argument.split('=').next().unwrap_or(argument);
+        match flag {
+            "--wait" => {}
+            "--run-id" | "--notification-transport" | "--notification-route" => {
+                skip_value = !argument.contains('=');
+            }
+            _ => command.push(resolve(argument)),
         }
     }
-    (command.len() > 1).then(|| homeboy_core::engine::shell::quote_args(&command))
+    if command.len() > 1 {
+        Ok(command)
+    } else {
+        Err("the Cook's admission argv is empty".to_string())
+    }
 }
 
 /// Whether a persisted plan contains enough source identity to offer a retry

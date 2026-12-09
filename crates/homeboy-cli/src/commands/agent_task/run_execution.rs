@@ -135,8 +135,10 @@ pub(crate) fn validate_cook_admission(
         .and_then(|repo| repo.as_ref())
         .map(|repo| &repo.component);
     validate_cook_request(args, provenance, PrTitlePolicy::for_component(component))?;
+    super::run_destination::validate_cook_destination_inputs(args)?;
     let repository = repository?;
     validate_existing_cook_destination(args)?;
+    preflight_pull_request_branch_claim(args, repository.as_ref())?;
     Ok(repository)
 }
 
@@ -366,6 +368,14 @@ pub(crate) fn run_cook(
     let retained_gate_contract = args.gates.has_retained_contract();
     snapshot_cook_prompt(&mut args)?;
     let repository = prepare_cook_request(&mut args, provenance)?;
+    if let Some(warning) =
+        caller_skipped_component_default_gates_warning(&caller_skipped_component_default_gates(
+            &args,
+            repository.as_ref().map(|repo| &repo.component),
+        ))
+    {
+        eprintln!("{warning}");
+    }
     admit_task_cook_slice(&mut args)?;
     confirm_model_override(&mut args)?;
     if !args.no_progress {

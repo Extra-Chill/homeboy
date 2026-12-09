@@ -159,7 +159,7 @@
             }
           }
         },
-        "after_restore_script": { "type": "string", "description": "Yarn Berry package script to rerun in the destination after an online output-cache restore." },
+        "after_restore_script": { "type": "string", "description": "Package script (Yarn Berry or npm) to rerun in the destination after an output-cache restore, because a restore skips the root lifecycle scripts the install ran." },
         "package_identity": { "$ref": "#/$defs/package_identity" },
         "outputs": {
           "type": "array",

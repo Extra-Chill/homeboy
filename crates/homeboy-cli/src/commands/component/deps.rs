@@ -30,6 +30,20 @@ enum DepsCommand {
         #[arg(long, value_name = "PATH")]
         path: Option<String>,
     },
+    /// Prepare a checkout's dependencies, restoring from the lockfile-keyed output cache
+    ///
+    /// Restores each provider's declared outputs (node_modules/, vendor/) from
+    /// the cache when the lockfile key matches; otherwise runs the provider
+    /// install and saves its outputs to the cache. Use this to prepare a dev
+    /// worktree instead of symlinking another checkout's outputs.
+    Hydrate {
+        /// Component ID. When omitted, auto-detected from CWD.
+        component: Option<String>,
+
+        /// Workspace path to operate on directly.
+        #[arg(long, value_name = "PATH")]
+        path: Option<String>,
+    },
     /// Update one package through its dependency provider
     Update {
         /// Package name, e.g. example-org/block-format-bridge.
@@ -143,6 +157,11 @@ impl DepsArgs {
             DepsCommand::Install { component, path } => {
                 let output =
                     homeboy::core::deps::install_value(component.as_deref(), path.as_deref())?;
+                Ok((output, 0))
+            }
+            DepsCommand::Hydrate { component, path } => {
+                let output =
+                    homeboy::core::deps::hydrate_value(component.as_deref(), path.as_deref())?;
                 Ok((output, 0))
             }
             DepsCommand::Update {

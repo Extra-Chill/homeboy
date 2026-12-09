@@ -989,13 +989,16 @@ impl Error {
         )
     }
 
+    /// The message names every missing argument, so every human surface that
+    /// shows only the message (preview, status, detached admission) names them.
     pub fn validation_missing_argument(args: Vec<String>) -> Self {
+        let message = if args.is_empty() {
+            "Missing required argument".to_string()
+        } else {
+            format!("Missing required argument: {}", args.join("; "))
+        };
         let details = to_details(MissingArgumentDetails { args });
-        Self::new(
-            ErrorCode::ValidationMissingArgument,
-            "Missing required argument",
-            details,
-        )
+        Self::new(ErrorCode::ValidationMissingArgument, message, details)
     }
 
     pub fn validation_invalid_argument(
@@ -1774,6 +1777,17 @@ mod storage_exhaustion_tests {
             (
                 Error::validation_invalid_argument("run", "run id is empty", None, None),
                 "Invalid argument 'run': run id is empty",
+            ),
+            (
+                Error::validation_missing_argument(vec![
+                    "--task-url <url> or --head <branch> is required when --to-worktree is omitted"
+                        .to_string(),
+                ]),
+                "Missing required argument: --task-url <url> or --head <branch> is required when --to-worktree is omitted",
+            ),
+            (
+                Error::validation_missing_argument(vec!["--host".into(), "--user".into()]),
+                "Missing required argument: --host; --user",
             ),
         ];
         for (error, expected) in cases {

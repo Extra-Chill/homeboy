@@ -1295,7 +1295,30 @@ pub fn planned_create_path(
             ]),
         ));
     }
+    refuse_claimed_branch(component_id, source_checkout, branch)?;
     Ok(path.display().to_string())
+}
+
+/// Refuse creating `branch` for `component_id` when another Git worktree holds
+/// the branch and `create` would refuse it. Read-only: a stale or finished
+/// claimant that creation would reclaim passes.
+pub fn refuse_claimed_branch(
+    component_id: &str,
+    source_checkout: &Path,
+    branch: &str,
+) -> Result<()> {
+    let parent = source_checkout.parent().ok_or_else(|| {
+        Error::internal_unexpected(format!(
+            "source checkout has no parent: {}",
+            source_checkout.display()
+        ))
+    })?;
+    store_ops::refuse_claimed_branch(
+        &metadata_dir()?,
+        source_checkout,
+        branch,
+        &parent.join(handle_for_branch(component_id, branch)),
+    )
 }
 
 use queue_ops::*;

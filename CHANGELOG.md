@@ -4,6 +4,35 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.538.1] - 2026-12-09
+
+### Fixed
+- refuse a claimed PR head before detaching; allow a fresh branch with the PR as context
+
+## [0.538.0] - 2026-12-09
+
+### Added
+- add `component deps hydrate` to prepare a worktree from the lockfile-keyed output cache
+
+### Changed
+- resolve Cook attempt recipes by owner only, drop the directory scan
+
+### Fixed
+- warn when caller gates skip a component's default_verify_gates
+
+## [0.537.0] - 2026-12-09
+
+### Added
+- print a past Cook's replay command from its admitted argv
+
+### Fixed
+- name the missing Cook argument and refuse undestined --detach synchronously
+
+## [0.536.16] - 2026-12-09
+
+### Fixed
+- gate the resolved checkout for unregistered --repo and refuse non-Git Lab candidates at admission
+
 ## [0.536.15] - 2026-12-09
 
 ### Fixed

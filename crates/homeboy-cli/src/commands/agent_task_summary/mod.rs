@@ -735,6 +735,21 @@ fn render_cook_summary(payload: &Value) -> Option<String> {
     Some(finish(lines))
 }
 
+/// The task route a Cook preview resolved (`cook_issue_resolution`).
+fn cook_preview_route(resolved: &Value) -> Option<String> {
+    let resolution = resolved.get("issue_resolution")?;
+    let route = match resolution.get("route")?.as_str()? {
+        "pr_rework" => "PR rework",
+        "fresh_branch" => "fresh branch",
+        "fresh_branch_pr_context" => "fresh branch, PR as context",
+        other => other,
+    };
+    Some(match resolution.get("pr_url").and_then(Value::as_str) {
+        Some(pr) => format!("{route} ({pr})"),
+        None => route.to_string(),
+    })
+}
+
 fn render_cook_preview_summary(payload: &Value) -> Option<String> {
     let resolved = payload.get("resolved")?;
     let requested_placement = resolved
@@ -822,8 +837,13 @@ fn render_cook_preview_summary(payload: &Value) -> Option<String> {
         format!("Provider: {provider}"),
         format!("Model: {model}"),
         format!("Destination: {destination}"),
-        format!("Gates: {public_gates} public, {private_gates} private"),
     ];
+    if let Some(route) = cook_preview_route(resolved) {
+        lines.push(format!("Route: {route}"));
+    }
+    lines.push(format!(
+        "Gates: {public_gates} public, {private_gates} private"
+    ));
     if let Some(entries) = resolved.pointer("/gates/entries").and_then(Value::as_array) {
         for gate in entries {
             let Some(source) = gate["source"].as_str() else {
@@ -840,6 +860,20 @@ fn render_cook_preview_summary(payload: &Value) -> Option<String> {
                 program.replace('\r', "\\r").replace('\n', "\\n")
             ));
         }
+    }
+    if let Some(skipped) = resolved
+        .pointer("/gates/skipped_component_defaults")
+        .and_then(Value::as_array)
+        .filter(|skipped| !skipped.is_empty())
+    {
+        let skipped = skipped
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        lines.push(format!(
+            "Gate coverage: caller gates skip component default gate(s): {skipped}"
+        ));
     }
     if let Some(limit) = resolved
         .pointer("/gates/timeout_seconds")
@@ -1065,10 +1099,10 @@ fn local_pressure_hold_summary_names_the_winning_constraint() {
 #[test]
 fn agent_task_status_names_missing_arguments() {
     let payload = serde_json::json!({"schema": "homeboy/control-plane-run/v1", "run": "run", "state": "failed",
-        "blocker": {"message": "Missing required argument", "code": "validation.missing_argument", "details": {"args": ["prompt", "component"]}}});
+        "blocker": {"message": "Missing required argument: prompt; component", "code": "validation.missing_argument", "details": {"args": ["prompt", "component"]}}});
     assert!(render_status_summary(&payload)
         .unwrap()
-        .contains("Missing required argument: prompt, component"));
+        .contains("Missing required argument: prompt; component"));
 }
 
 fn compact_status_text(text: &str, limit: usize) -> String {
@@ -1426,20 +1460,7 @@ fn render_status_summary(payload: &Value) -> Option<String> {
         }
     }
     if let Some(blocker) = string_value(payload, &["blocker", "message"]) {
-        let args = payload
-            .pointer("/blocker/details/args")
-            .and_then(Value::as_array)
-            .map(|args| {
-                args.iter()
-                    .filter_map(Value::as_str)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            });
-        let full = match args.filter(|args| !args.is_empty()) {
-            Some(args) => format!("{blocker}: {args}"),
-            None => blocker.to_string(),
-        };
-        let blocker = compact_status_text(&full, 240);
+        let blocker = compact_status_text(blocker, 240);
         if let Some(code) = string_value(payload, &["blocker", "code"])
             .filter(|code| code.starts_with("resource_guard."))
         {
@@ -1503,6 +1524,17 @@ fn render_status_summary(payload: &Value) -> Option<String> {
             .or_else(|| array_len(payload, &["artifacts"]))
             .unwrap_or(0)
     ));
+    if let Some(replay) = payload.get("replay_argv").and_then(Value::as_array) {
+        let replay = replay
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        lines.push(format!(
+            "Replay: {}",
+            homeboy::core::engine::shell::quote_args(&replay)
+        ));
+    }
     lines.push(format!(
         "Next: {}",
         control_plane_next_action(payload, run_id)
@@ -2367,6 +2399,31 @@ mod tests {
         assert_eq!(
             render_agent_task_summary(AgentTaskSummaryKind::Cook, &payload),
             Some("Cook preview\nPlacement: local\nProvider: fixture\nModel: test-model\nDestination: /tmp/worktree\nGates: 1 public, 2 private\nReplay: homeboy agent-task cook --backend fixture\n".to_string())
+        );
+    }
+
+    #[test]
+    fn cook_preview_summary_names_a_fresh_branch_with_pr_context_route() {
+        let payload = json!({
+            "schema": "homeboy/agent-task-cook-preview/v1",
+            "resolved": {
+                "placement": { "requested": "local" },
+                "workspace": { "path": "/tmp/worktree" },
+                "issue_resolution": {
+                    "route": "fresh_branch_pr_context",
+                    "pr_url": "https://github.com/example/repo/pull/7",
+                },
+            },
+            "replay_argv": ["homeboy"],
+        });
+
+        let summary = render_agent_task_summary(AgentTaskSummaryKind::Cook, &payload)
+            .expect("cook preview summary");
+        assert!(
+            summary.contains(
+                "Destination: /tmp/worktree\nRoute: fresh branch, PR as context (https://github.com/example/repo/pull/7)\n"
+            ),
+            "{summary}"
         );
     }
 

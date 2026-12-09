@@ -92,7 +92,8 @@ pub(crate) fn provision_cook_destination(
         validate_cook_base_before_provisioning(args, repository)?;
     }
     let intent = cook_provider_provision_intent(args, handle)?;
-    let plan = preflight_missing_cook_provider_workspace(&intent, repository)?;
+    let plan = preflight_missing_cook_provider_workspace(&intent, repository)
+        .map_err(|error| explain_pull_request_branch_claim(args, error))?;
     if preview {
         let (homeboy::core::worktree_provider::WorktreeProvisionPlan::Admitted(destination)
         | homeboy::core::worktree_provider::WorktreeProvisionPlan::Planned(destination)) = plan;
@@ -122,26 +123,30 @@ pub(super) fn preflight_missing_cook_provider_workspace(
     intent: &homeboy::core::worktree_provider::WorktreeProvisionIntent,
     repository: Option<&ResolvedCookRepository>,
 ) -> homeboy::core::Result<homeboy::core::worktree_provider::WorktreeProvisionPlan> {
-    match repository {
-        Some(repo) => homeboy::core::worktree_provider::plan_worktree_provision(
-            intent,
-            (&repo.component.id, &repo.source_checkout),
-        ),
-        None => {
-            let target =
-                homeboy::core::component::resolve_target(homeboy::core::component::TargetSpec {
-                    component_id: Some(&intent.repo),
-                    allow_synthetic: true,
-                    accept_bare_directory: true,
-                    ..Default::default()
-                })?;
-            let source = target.git_root.as_deref().unwrap_or(&target.source_path);
-            homeboy::core::worktree_provider::plan_worktree_provision(
-                intent,
-                (&target.component_id, source),
-            )
-        }
+    let (component_id, source) = cook_provider_source(&intent.repo, repository)?;
+    homeboy::core::worktree_provider::plan_worktree_provision(intent, (&component_id, &source))
+}
+
+/// The component id and source checkout a native Cook worktree is created
+/// from: the resolved repository, else the requested repository's target.
+fn cook_provider_source(
+    repo: &str,
+    repository: Option<&ResolvedCookRepository>,
+) -> homeboy::core::Result<(String, PathBuf)> {
+    if let Some(repository) = repository {
+        return Ok((
+            repository.component.id.clone(),
+            repository.source_checkout.clone(),
+        ));
     }
+    let target = homeboy::core::component::resolve_target(homeboy::core::component::TargetSpec {
+        component_id: Some(repo),
+        allow_synthetic: true,
+        accept_bare_directory: true,
+        ..Default::default()
+    })?;
+    let source = PathBuf::from(target.git_root.as_deref().unwrap_or(&target.source_path));
+    Ok((target.component_id, source))
 }
 
 pub(super) fn cook_provider_provision_intent(
@@ -314,6 +319,26 @@ pub(crate) fn resolve_cook_destination_with_component_lint_gate(
     Ok(args)
 }
 
+/// The destination inputs a Cook needs before anything is admitted: an
+/// explicit `--cwd`/`--to-worktree`, or `--task-url`/`--head` to derive one.
+/// `--repo` can come from the task URL, so destination resolution checks it. Admission (including `--detach` submission) and destination
+/// resolution both ask this, so a request that can never resolve a destination
+/// is refused before it gets a task ID.
+pub(crate) fn validate_cook_destination_inputs(
+    args: &AgentTaskCookArgs,
+) -> homeboy::core::Result<()> {
+    if args.dispatch.cwd.is_some() || args.to_worktree.is_some() {
+        return Ok(());
+    }
+    if args.dispatch.task_url.is_none() && args.head.is_none() {
+        return Err(homeboy::core::Error::validation_missing_argument(vec![
+            "--task-url <url> or --head <branch> is required when --to-worktree is omitted"
+                .to_string(),
+        ]));
+    }
+    Ok(())
+}
+
 pub(crate) fn resolve_cook_destination(
     mut args: AgentTaskCookArgs,
     repository: Option<&ResolvedCookRepository>,
@@ -363,6 +388,9 @@ pub(crate) fn resolve_cook_destination(
         resolve_cook_base(&mut args, repository)?;
         return Ok(args);
     }
+    validate_cook_destination_inputs(&args)?;
+    // The repository can come from the task URL, which issue resolution has
+    // applied by now, so it is checked here rather than at admission.
     let repo = args.dispatch.repo.primary().ok_or_else(|| {
         homeboy::core::Error::validation_missing_argument(vec![
             "--repo <repo> is required when --to-worktree is omitted".to_string(),
@@ -374,12 +402,6 @@ pub(crate) fn resolve_cook_destination(
         .task_url
         .as_deref()
         .map(normalize_cook_task_url);
-    if task_url.is_none() && args.head.is_none() {
-        return Err(homeboy::core::Error::validation_missing_argument(vec![
-            "--task-url <url> or --head <branch> is required when --to-worktree is omitted"
-                .to_string(),
-        ]));
-    }
     args.dispatch.task_url = task_url.clone();
     // Resolve the requested branch before task discovery. An explicit --head is
     // authoritative through candidate reuse, provisioning, and finalization.
@@ -682,6 +704,83 @@ pub(super) fn cook_pull_request_checkout(
         }))
 }
 
+/// The `cook_issue_resolution` route of a fresh branch that carries a pull
+/// request as context instead of reworking it.
+pub(crate) const FRESH_BRANCH_PR_CONTEXT_ROUTE: &str = "fresh_branch_pr_context";
+
+/// Whether this Cook reworks the pull request its task URL names: a PR task
+/// URL that has not been routed to a fresh branch with the PR as context.
+fn reworks_task_pull_request(args: &AgentTaskCookArgs) -> Option<&str> {
+    let fresh = args
+        .issue_resolution
+        .as_ref()
+        .is_some_and(|resolution| resolution["route"] == FRESH_BRANCH_PR_CONTEXT_ROUTE);
+    args.dispatch.task_url.as_deref().filter(|url| {
+        !fresh && homeboy::agents::agent_task_service::is_github_pull_request_url(url)
+    })
+}
+
+/// Name the PR-rework route when the PR's head branch is checked out in
+/// another worktree, and the two ways out (#20442).
+pub(super) fn explain_pull_request_branch_claim(
+    args: &AgentTaskCookArgs,
+    mut error: homeboy::core::Error,
+) -> homeboy::core::Error {
+    let (Some(url), Some(branch), Some(path)) = (
+        reworks_task_pull_request(args),
+        error.details["branch_claim"]["branch"].as_str(),
+        error.details["branch_claim"]["owner_path"].as_str(),
+    ) else {
+        return error;
+    };
+    error.message = format!(
+        "{url} is a pull request, so Cook reworks its branch {branch}, which is checked out at {path}. Pass an issue URL, or a fresh --head <branch> to start a new branch with the PR as context."
+    );
+    error.details["pull_request"] = json!(url);
+    error
+}
+
+/// Admission's claimed-branch check for PR rework (#20442): `--detach` returns
+/// its task id before provisioning, so refuse a PR head branch held by another
+/// worktree here, with the same judgment provisioning applies. Lab placement
+/// is checked too: the controller provisions the destination in its own
+/// checkout for both placements.
+pub(super) fn preflight_pull_request_branch_claim(
+    args: &AgentTaskCookArgs,
+    repository: Option<&ResolvedCookRepository>,
+) -> homeboy::core::Result<()> {
+    if reworks_task_pull_request(args).is_none()
+        || args.dispatch.cwd.is_some()
+        || args.dispatch.workspace.is_some()
+    {
+        return Ok(());
+    }
+    let mut resolved = args.clone();
+    // Admission reads; re-materializing a retired head is execution's job.
+    resolved.preview = true;
+    resolve_cook_pull_request(&mut resolved)?;
+    let (Some(handle), Some(head), Some(repo)) = (
+        resolved.to_worktree.as_deref(),
+        resolved.head.as_deref(),
+        cook_provision_repository(&resolved),
+    ) else {
+        return Ok(());
+    };
+    if reworks_task_pull_request(&resolved).is_none()
+        || Path::new(handle).is_dir()
+        || homeboy::core::worktree_provider::resolve_native_worktree_mutation_target(handle)?
+            .is_some()
+    {
+        return Ok(());
+    }
+    // A repository with no local checkout is judged where it is provisioned.
+    let Ok((component_id, source)) = cook_provider_source(&repo, repository) else {
+        return Ok(());
+    };
+    homeboy::core::worktree::refuse_claimed_branch(&component_id, &source, head)
+        .map_err(|error| explain_pull_request_branch_claim(&resolved, error))
+}
+
 pub(super) fn resolve_cook_pull_request(args: &mut AgentTaskCookArgs) -> homeboy::core::Result<()> {
     let Some(url) = args
         .dispatch
@@ -725,6 +824,27 @@ pub(super) fn resolve_cook_pull_request(args: &mut AgentTaskCookArgs) -> homeboy
         head,
         head_sha,
     } = cook_pull_request_refs(url)?;
+    // A pull request given directly with a --head other than its own head is
+    // context for a fresh branch, not the branch this Cook reworks (#20442).
+    let routed_fresh = args
+        .issue_resolution
+        .as_ref()
+        .is_some_and(|resolution| resolution["route"] == FRESH_BRANCH_PR_CONTEXT_ROUTE);
+    if args.issue_resolution.is_none() || routed_fresh {
+        if let Some(fresh) = args.head.clone().filter(|explicit| *explicit != head) {
+            eprintln!(
+                "cook: --head {fresh} is not pull request {url}'s head {head}; starting a fresh branch with the PR as context"
+            );
+            args.issue_resolution = Some(json!({
+                "route": FRESH_BRANCH_PR_CONTEXT_ROUTE,
+                "pr_url": url,
+                "pr_head": head,
+                "head": fresh,
+            }));
+            args.base.get_or_insert(base);
+            return Ok(());
+        }
+    }
     for (flag, explicit, canonical) in [("base", &args.base, &base), ("head", &args.head, &head)] {
         if explicit.as_deref().is_some_and(|value| value != canonical) {
             return Err(homeboy::core::Error::validation_invalid_argument(

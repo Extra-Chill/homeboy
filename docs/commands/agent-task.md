@@ -53,6 +53,18 @@ longer exists on the remote, or lives in a deleted repository, is refused with
 `reason: pr_head_missing`; a head in another repository this Cook cannot push
 to is refused with `reason: pr_head_not_pushable`.
 
+A PR-URL Cook reworks the PR's head branch, so that branch must be free. When
+another worktree has it checked out, `--preview`, `--detach` submission and
+synchronous admission all refuse before a task ID is returned, naming the URL,
+the branch and the path holding it. To work from a PR without reworking it (for
+example, splitting a spike PR into smaller ones), pass `--head <branch>` naming
+a branch other than the PR head: Cook starts that fresh branch from the
+resolved base and keeps the PR as context. The prompt carries the PR, the new
+PR body relates to it rather than closing anything, and
+`cook_issue_resolution` (and the preview's `Route:` line) reports
+`fresh_branch_pr_context`, shown as "fresh branch, PR as context". Omitting
+`--head`, or passing the PR's own head, keeps PR rework.
+
 `--repo` accepts a registered component slug (`blocks-engine`), a local
 checkout path (`~/Developer/blocks-engine`, or any clone whose remote matches a
 registered component), or a GitHub `owner/repo` (`Extra-Chill/blocks-engine`);
@@ -73,8 +85,9 @@ which is the `--repo` order. The finalization evidence records that order
 under `linked_pull_requests.merge_order`
 (`homeboy/agent-task-linked-publication/v1`). Cook does not merge them in that
 order automatically yet (#20277).
-Output plan metadata `cook_issue_resolution` reports `pr_rework` or
-`fresh_branch` and the issue/PR URLs or chosen head. GitHub lookup failures
+Output plan metadata `cook_issue_resolution` reports `pr_rework`,
+`fresh_branch` or `fresh_branch_pr_context` and the issue/PR URLs or chosen
+head. GitHub lookup failures
 stop resolution rather than guessing.
 
 ### Idempotent Admission
@@ -324,6 +337,17 @@ the producer's recorded artifact. For byte downloads, obtain the storage-owned
 ID from `runs artifacts <run-id>` and pass it to `runs artifact get`. Unknown
 fragment fields are omitted from status; artifact selection does not preserve
 credential-bearing fragments or arbitrary URLs.
+
+A Cook admitted through the detached Cook queue also reports `replay_argv`, the
+`homeboy agent-task cook ...` command it was admitted with, printed as
+`Replay:`. It is rebuilt from the recorded admission argv: the binary path,
+`--wait`, `--run-id`, and the notification transport/route are dropped; the
+prompt is `@<snapshot path>` and file inputs keep their snapshot paths under
+`agent-task-cook-admissions/<cook>/inputs/`, so the replay runs as-is. Sensitive
+values are redacted as in the preview replay, with `replay_requires` naming what
+to restore. A Cook without an admitted argv omits the line and reports why in
+`replay_unavailable`. `runs show` on a missing agent-task id suggests
+`agent-task status <id>` first.
 
 `agent-task status <run-id> --watch` polls the same canonical resource. Every material resource change is emitted immediately as one bounded `homeboy/agent-task-status-watch-event/v2` JSONL event on stderr. Stdout is the bounded `homeboy/agent-task-status-watch/v2` final envelope. Polls default to every `5s` and stop after `30m`; `--interval <duration>` and `--timeout <duration>` require `--watch`. A terminal failure exits nonzero; a timeout returns the latest partial status and exits `124`.
 

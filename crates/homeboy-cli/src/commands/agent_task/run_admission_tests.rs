@@ -245,6 +245,30 @@ fn cook_admission_verdict_is_shared_by_preview_detach_and_child() {
                     verdicts(home, "declared-gate", &declared, true),
                     |verdict| verdict == &Verdict::Admitted,
                 );
+
+                // (e) #20441: no destination input. `--detach` refuses it
+                // synchronously, naming the argument, instead of returning a
+                // task ID; `--head` supplies the destination.
+                let undestined = [
+                    "homeboy", "agent-task", "cook", "--backend", "fixture", "--repo",
+                    "parity-repo", "--base", "main", "--prompt", "implement", "--verify", "true",
+                ];
+                assert_one_verdict(
+                    "no destination",
+                    verdicts(home, "no-destination", &undestined, false),
+                    |verdict| {
+                        matches!(verdict, Verdict::Rejected { code, message }
+                            if code == "validation.missing_argument"
+                                && message == "Missing required argument: --task-url <url> or --head <branch> is required when --to-worktree is omitted")
+                    },
+                );
+                let mut headed = undestined.to_vec();
+                headed.extend(["--head", "some/branch"]);
+                assert_one_verdict(
+                    "head destination",
+                    verdicts(home, "head-destination", &headed, true),
+                    |verdict| verdict == &Verdict::Admitted,
+                );
                 assert_eq!(lifecycle_record_count(), 0);
             });
         })
