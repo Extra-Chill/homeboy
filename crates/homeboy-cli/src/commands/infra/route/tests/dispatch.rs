@@ -4442,3 +4442,65 @@ fn global_lab_placement_on_cook_batch_places_children_and_never_offloads_the_con
         "{help}"
     );
 }
+
+/// #20467: a Lab offload that falls back to `RunLocal` because no runner is
+/// eligible leaves the controller-owned attempt waiting, and the same attempt
+/// is admitted once the runner is eligible again, without `agent-task recover`.
+#[test]
+fn controller_owned_agent_task_attempt_waits_for_lab_runner_eligibility() {
+    crate::test_support::with_isolated_home(|_| {
+        let run_id = "cook-runner-eligibility-wait";
+        let plan = homeboy::agents::agent_task_schedule::AgentTaskPlan::new(
+            run_id,
+            vec![serde_json::from_value(serde_json::json!({
+                "task_id": "task",
+                "executor": { "backend": "fixture" },
+                "instructions": "wait for Lab runner eligibility",
+                "workspace": { "root": "/runner/workspace" }
+            }))
+            .expect("task")],
+        );
+        agent_task_lifecycle::submit_plan(&plan, Some(run_id)).expect("stage attempt");
+
+        let mut offers = 0;
+        let mut waiting_record = None;
+        let outcome = super::await_controller_lab_admission(run_id, "homeboy-lab", || {
+            offers += 1;
+            if offers == 1 {
+                // Lab is momentarily ineligible: offload falls back to local.
+                return Ok(Ok(LabRouteOutcome::RunLocal));
+            }
+            waiting_record = Some(agent_task_lifecycle::exact_record(run_id).expect("record"));
+            Ok(Ok(LabRouteOutcome::InFlight(
+                homeboy::core::lab_routing::LabRouteOutput {
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    exit_code: 0,
+                    output_file_content: None,
+                },
+            )))
+        })
+        .expect("attempt is admitted once the runner is eligible again");
+
+        assert!(matches!(outcome, LabRouteOutcome::InFlight(_)));
+        assert_eq!(offers, 2, "the same attempt is re-offered after the wait");
+        let waiting = waiting_record.expect("record observed while waiting");
+        assert!(!waiting.state().is_terminal(), "the attempt stays pending");
+        assert!(waiting.metadata["pre_execution_failure"].is_null());
+        assert!(waiting.metadata["lab_admission_wait"]["blocker"]
+            .as_str()
+            .is_some_and(|blocker| blocker.contains("no eligible Lab runner")));
+
+        let refusal = super::controller_attempt_runner_unavailable(run_id, "homeboy-lab");
+        assert_ne!(
+            refusal.code,
+            homeboy::core::ErrorCode::ValidationInvalidArgument
+        );
+        assert_eq!(refusal.retryable, Some(true));
+        assert_eq!(
+            refusal.details["blocker_code"],
+            "blocked_runner_unavailable"
+        );
+        assert!(AdmissionVerdict::for_error(&refusal).is_wait());
+    });
+}
