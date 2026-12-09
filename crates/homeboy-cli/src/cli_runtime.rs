@@ -3104,12 +3104,17 @@ fn preflight_hot_command_with_input(
                     }
                 }
             }
-            let auto_placement_reconnect_diagnostic = reconnect_disconnected_auto_lab(
-                cli,
-                &mut lab_readiness,
-                crate::runner::auto_placement_reconnect::attempt_auto_placement_reconnect,
-            )
-            .map(|attempt| attempt.to_json());
+            let auto_placement_reconnect_diagnostic = hot_command
+                .lab_offload_supported
+                .then(|| {
+                    reconnect_disconnected_auto_lab(
+                        cli,
+                        &mut lab_readiness,
+                        crate::runner::auto_placement_reconnect::attempt_auto_placement_reconnect,
+                    )
+                })
+                .flatten()
+                .map(|attempt| attempt.to_json());
             // Timestamp the projection after it has completed; it describes the
             // exact inventory consumed by the terminal placement decision.
             let lab_inventory_observed_at_ms = unix_timestamp_ms();
