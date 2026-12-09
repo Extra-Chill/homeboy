@@ -1503,6 +1503,17 @@ fn render_status_summary(payload: &Value) -> Option<String> {
             .or_else(|| array_len(payload, &["artifacts"]))
             .unwrap_or(0)
     ));
+    if let Some(replay) = payload.get("replay_argv").and_then(Value::as_array) {
+        let replay = replay
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        lines.push(format!(
+            "Replay: {}",
+            homeboy::core::engine::shell::quote_args(&replay)
+        ));
+    }
     lines.push(format!(
         "Next: {}",
         control_plane_next_action(payload, run_id)

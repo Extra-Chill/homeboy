@@ -325,6 +325,17 @@ ID from `runs artifacts <run-id>` and pass it to `runs artifact get`. Unknown
 fragment fields are omitted from status; artifact selection does not preserve
 credential-bearing fragments or arbitrary URLs.
 
+A Cook admitted through the detached Cook queue also reports `replay_argv`, the
+`homeboy agent-task cook ...` command it was admitted with, printed as
+`Replay:`. It is rebuilt from the recorded admission argv: the binary path,
+`--wait`, `--run-id`, and the notification transport/route are dropped; the
+prompt is `@<snapshot path>` and file inputs keep their snapshot paths under
+`agent-task-cook-admissions/<cook>/inputs/`, so the replay runs as-is. Sensitive
+values are redacted as in the preview replay, with `replay_requires` naming what
+to restore. A Cook without an admitted argv omits the line and reports why in
+`replay_unavailable`. `runs show` on a missing agent-task id suggests
+`agent-task status <id>` first.
+
 `agent-task status <run-id> --watch` polls the same canonical resource. Every material resource change is emitted immediately as one bounded `homeboy/agent-task-status-watch-event/v2` JSONL event on stderr. Stdout is the bounded `homeboy/agent-task-status-watch/v2` final envelope. Polls default to every `5s` and stop after `30m`; `--interval <duration>` and `--timeout <duration>` require `--watch`. A terminal failure exits nonzero; a timeout returns the latest partial status and exits `124`.
 
 ### Candidate checkout

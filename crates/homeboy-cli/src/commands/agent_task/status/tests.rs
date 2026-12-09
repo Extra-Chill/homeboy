@@ -1081,3 +1081,179 @@ fn status_under_a_held_lifecycle_lock_is_bounded_and_names_the_holder() {
         assert!(value.get("staleness").is_none(), "{value:#}");
     });
 }
+
+/// #20445: `status` rebuilds a past Cook's command from its admitted argv:
+/// controller-only flags and the notification route are dropped, the prompt
+/// is `@` its snapshot and the verify file its snapshot path, and the replay
+/// runs as-is with `--preview`.
+#[test]
+fn agent_task_status_prints_the_admitted_cook_replay() {
+    use crate::cli_surface::{Cli, Commands};
+    use clap::Parser;
+    crate::test_support::with_isolated_home(|home| {
+        let (repository, primary) =
+            crate::test_support::shared_committed_git_repo_fixture("primary");
+        let workspace = repository.path().join("task-worktree");
+        crate::test_support::run_git_command(
+            &primary,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "-b",
+                "task",
+                workspace.to_str().unwrap(),
+            ],
+        );
+        let mut config = homeboy::core::defaults::load_config();
+        config.retention.reconstructable_artifact_reserve_bytes = 0;
+        homeboy::core::defaults::save_config(&config).unwrap();
+        let _capacity =
+            homeboy::core::observation::disk_budget::test_seam::ample_disk_capacity_for_test(
+                repository.path(),
+            );
+        let task = home.path().join("task.md");
+        std::fs::write(&task, "Inspect the task workspace.").unwrap();
+        let verify = home.path().join("v.sh");
+        std::fs::write(&verify, "true\n").unwrap();
+        let cook_id = "agent-task-replay-fixture";
+        let admitted = [
+            "homeboy",
+            "--wait",
+            "agent-task",
+            "cook",
+            "--repo",
+            "fixture-repository",
+            "--base",
+            "main",
+            "--head",
+            "task",
+            "--backend",
+            "fixture",
+            "--to-worktree",
+            workspace.to_str().unwrap(),
+            "--no-finalize",
+            "--prompt",
+            &format!("@{}", task.display()),
+            "--verify-file",
+            verify.to_str().unwrap(),
+        ]
+        .map(str::to_string);
+        let notification =
+            homeboy::core::notification_route::NotificationRoute::new("sample", "thread:1")
+                .unwrap();
+        let inputs = crate::commands::infra::route::build_cook_admission_inputs(
+            &admitted,
+            cook_id,
+            Some(&notification),
+        )
+        .expect("admission inputs");
+        let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment().unwrap();
+        agent_task_lifecycle::record_unmaterialized_cook_admission_in_store(
+            &store,
+            cook_id,
+            json!({
+                "schema": "homeboy/unmaterialized-cook-binding/v1",
+                "request_ref": "sha256:request",
+                "placement": { "requested": "local" },
+                "admission_inputs": inputs,
+            }),
+            "queued",
+            "eligible",
+        )
+        .unwrap();
+
+        let cli = Cli::try_parse_from(["homeboy", "agent-task", "status", cook_id]).unwrap();
+        let Commands::AgentTask(agent_task) = cli.command else {
+            panic!("agent-task")
+        };
+        let super::super::AgentTaskCommand::Status(args) = agent_task.command else {
+            panic!("status")
+        };
+        let (value, _) = super::status(args).expect("status");
+        let replay = value["replay_argv"]
+            .as_array()
+            .unwrap_or_else(|| panic!("replay_argv: {value}"))
+            .iter()
+            .map(|part| part.as_str().unwrap().to_string())
+            .collect::<Vec<_>>();
+        let has = |flag: &str, check: &dyn Fn(&str) -> bool| {
+            replay
+                .windows(2)
+                .any(|pair| pair[0] == flag && check(&pair[1]))
+        };
+        let snapshots = homeboy::core::paths::homeboy_data()
+            .unwrap()
+            .join("agent-task-cook-admissions")
+            .join(cook_id)
+            .join("inputs")
+            .display()
+            .to_string();
+        assert_eq!(replay[..3], ["homeboy", "agent-task", "cook"], "{replay:?}");
+        assert!(has("--repo", &|value| value == "fixture-repository"));
+        assert!(has("--head", &|value| value == "task"));
+        assert!(has("--prompt", &|value| value
+            .starts_with(&format!("@{snapshots}/"))));
+        assert!(has("--verify-file", &|value| value.starts_with(&snapshots)));
+        for dropped in [
+            "--wait",
+            "--run-id",
+            "--notification-transport",
+            "--notification-route",
+        ] {
+            assert!(
+                !replay.iter().any(|part| part.starts_with(dropped)),
+                "{replay:?}"
+            );
+        }
+        let summary = crate::commands::agent_task_summary::render_agent_task_summary(
+            crate::commands::agent_task_summary::AgentTaskSummaryKind::Status,
+            &value,
+        )
+        .expect("status summary");
+        assert!(
+            summary.contains(&format!(
+                "Replay: {}",
+                homeboy::core::engine::shell::quote_args(&replay)
+            )),
+            "{summary}"
+        );
+
+        let mut preview = replay.clone();
+        preview.push("--preview".to_string());
+        let cli = Cli::try_parse_from(preview).expect("replay parses");
+        let Commands::AgentTask(agent_task) = cli.command else {
+            panic!("agent-task")
+        };
+        let super::super::AgentTaskCommand::Cook(args) = agent_task.command else {
+            panic!("cook")
+        };
+        let (preview, exit_code) =
+            super::super::run_preview::preview_cook(*args, None).expect("replay previews");
+        assert_eq!(exit_code, 0, "{preview}");
+        assert_eq!(preview["schema"], "homeboy/agent-task-cook-preview/v1");
+    });
+}
+
+/// A Cook without an admitted argv has no replay line, and JSON says why.
+#[test]
+fn agent_task_status_explains_a_missing_admission_replay() {
+    crate::test_support::with_isolated_home(|_| {
+        let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment().unwrap();
+        agent_task_lifecycle::record_unmaterialized_cook_admission_in_store(
+            &store,
+            "agent-task-old",
+            json!({ "request_ref": "sha256:old" }),
+            "queued",
+            "eligible",
+        )
+        .unwrap();
+        let record = store.read_record("agent-task-old").unwrap();
+        let mut value = json!({});
+        attach_admission_replay(&mut value, &record);
+        assert!(value.get("replay_argv").is_none(), "{value}");
+        assert!(value["replay_unavailable"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("no recorded admission argv")));
+    });
+}

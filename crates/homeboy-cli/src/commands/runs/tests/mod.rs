@@ -2340,6 +2340,17 @@ fn missing_and_mismatched_run_ids_return_clear_errors() {
             .expect("missing should fail");
         assert_eq!(missing.code.as_str(), "validation.invalid_argument");
         assert!(missing.message.contains("run record not found"));
+        assert!(!missing.details.to_string().contains("agent-task status"));
+
+        // #20445: an agent-task id points at `agent-task status` first.
+        let cook = show_run_in_store(&store, "agent-task-7b2934b3")
+            .err()
+            .expect("missing Cook should fail");
+        assert!(cook.message.contains("run record not found"));
+        assert_eq!(
+            cook.details["tried"][0],
+            "This is an agent-task run; inspect it with `homeboy agent-task status agent-task-7b2934b3`."
+        );
 
         let mismatch = crate::commands::workload::compare_runs(
             &store,
