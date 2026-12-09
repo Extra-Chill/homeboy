@@ -14,6 +14,7 @@ use serde_json::Value;
 use crate::agent_task_lifecycle::AgentTaskRunRecord;
 
 use super::cook_admission_key::ADMITTED_COOK_DETAIL;
+use crate::agent_task_gate::placement::NON_GIT_GATE_CANDIDATE_DETAIL;
 
 /// Error detail naming the observed GitHub state of a pull request that is
 /// not open.
@@ -76,6 +77,8 @@ pub(crate) enum CookInputError {
     DuplicateCook { cook_id: String },
     /// No visible gate can produce a reviewer-safe command.
     ReviewerUnsafeGate { rejected_tokens: Vec<String> },
+    /// The Lab gate's candidate workspace is not a Git checkout (#20440).
+    NonGitGateCandidate { problem: String },
 }
 
 impl CookInputError {
@@ -102,6 +105,9 @@ impl CookInputError {
                 "No visible gate can produce a reviewer-safe command; rejected tokens: {}.",
                 rejected_tokens.join(", ")
             ),
+            Self::NonGitGateCandidate { problem } => {
+                format!("The Cook's gate candidate is not a Git checkout: {problem}.")
+            }
         };
         let step = match self {
             Self::UnresolvableBase {
@@ -122,6 +128,9 @@ impl CookInputError {
             Self::DuplicateCook { .. } => "Follow that Cook instead of this one.",
             Self::ReviewerUnsafeGate { .. } => {
                 "Change the gate to a reviewer-safe command, then start a new Cook."
+            }
+            Self::NonGitGateCandidate { .. } => {
+                "Clone the repository and start a new Cook with `--repo <checkout path>`, or register it as a component."
             }
         };
         format!("Not recoverable: the failure is an input error that `recover` would replay unchanged. {cause} {step}")
@@ -153,6 +162,9 @@ impl CookInputError {
             Self::ReviewerUnsafeGate { .. } => {
                 "homeboy agent-task cook --gate-env NAME=<path> --verify '<command using $NAME>'"
                     .to_string()
+            }
+            Self::NonGitGateCandidate { .. } => {
+                "homeboy agent-task cook --repo <checkout path>".to_string()
             }
         }
     }
@@ -209,6 +221,19 @@ pub(super) fn classify(code: &str, details: &Value) -> Option<CookInputError> {
     if code != homeboy_core::ErrorCode::ValidationInvalidArgument.as_str() {
         return None;
     }
+    // The Lab gate transport wraps the refusal, keeping its cause under
+    // `diagnostic`; either shape is the same admission error.
+    let non_git = [details, &details["diagnostic"]["details"]]
+        .into_iter()
+        .find(|details| details.get(NON_GIT_GATE_CANDIDATE_DETAIL).is_some());
+    if let Some(non_git) = non_git {
+        return Some(CookInputError::NonGitGateCandidate {
+            problem: non_git["problem"]
+                .as_str()
+                .unwrap_or("Lab gates materialize only Git candidates")
+                .to_string(),
+        });
+    }
     if details.get(REVIEWER_UNSAFE_GATE_DETAIL).is_some() {
         return Some(CookInputError::ReviewerUnsafeGate {
             rejected_tokens: details[REVIEWER_UNSAFE_GATE_DETAIL]
@@ -246,4 +271,38 @@ pub(super) fn classify(code: &str, details: &Value) -> Option<CookInputError> {
                 .join(" ")
         }),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #20440: a Lab gate refusing a non-Git candidate replays identically, so
+    /// recovery reads it as an input error in both the direct shape and the
+    /// shape the Lab gate transport wraps it in, instead of offering `recover`.
+    #[test]
+    fn non_git_gate_candidate_is_a_non_recoverable_input_error() {
+        let candidate = crate::agent_task_promotion::AgentTaskPromotionCandidate::NonGit {
+            disposition: "not_a_git_worktree".to_string(),
+        };
+        let direct = crate::agent_task_gate::placement::non_git_gate_candidate(
+            &candidate,
+            Some(std::path::Path::new("/tmp/not-a-checkout")),
+        );
+        let wrapped = serde_json::json!({
+            "stage": null,
+            "diagnostic": {"code": direct.code.as_str(), "details": direct.details.clone()},
+        });
+        for details in [&direct.details, &wrapped] {
+            let input = classify(direct.code.as_str(), details).expect("input error");
+            assert!(matches!(input, CookInputError::NonGitGateCandidate { .. }));
+            assert!(input.reason().starts_with("Not recoverable"));
+            assert!(input.reason().contains("/tmp/not-a-checkout"));
+            assert!(input.operator_step().contains("--repo <checkout path>"));
+        }
+        let step = super::super::CookRecoveryStep::not_recoverable(
+            &classify(direct.code.as_str(), &direct.details).unwrap(),
+        );
+        assert!(step.action_name().is_none());
+    }
 }

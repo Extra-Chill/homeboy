@@ -631,6 +631,7 @@ pub(super) fn batch_prepare(args: AgentTaskBatchPrepareArgs) -> CmdResult<Value>
             workspace: None,
             component: Some(&path),
             destination: None,
+            remote_url: None,
         },
         None,
     )?;
