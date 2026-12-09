@@ -1294,6 +1294,8 @@ impl<'a> CookDeliveryContext<'a, '_> {
         &mut self,
         promotion: &AgentTaskPromotionReport,
     ) -> Result<CookDeliveryStep<Value>> {
+        let latest = superseding_green_promotion(self.lifecycle_store, self.run_id, promotion)?;
+        let promotion = latest.as_ref().unwrap_or(promotion);
         let refusal =
             crate::agent_task_finalization::validate_finalization_gates(&promotion.gate_results)
                 .err()
@@ -1319,7 +1321,7 @@ impl<'a> CookDeliveryContext<'a, '_> {
         // A refusal is decided from durable facts the next pass reads
         // unchanged: stop on it instead of re-running gates (#16441).
         match CookDeliveryBlockerCode::of_error(&error) {
-            Some(code) => self.blocked(code, error.message, Vec::new()),
+            Some(code) => self.blocked(code, error),
             None => Err(error),
         }
     }
@@ -1329,17 +1331,18 @@ impl<'a> CookDeliveryContext<'a, '_> {
     fn blocked<T>(
         &mut self,
         code: CookDeliveryBlockerCode,
-        message: String,
-        paths: Vec<String>,
+        error: Error,
     ) -> Result<CookDeliveryStep<T>> {
+        // A red-gate refusal keeps its gates' output on the blocker (#20461).
+        let output = crate::agent_task_finalization::red_gate_output_of(&error);
         let blocker = CookDeliveryBlocker {
             code,
-            message,
-            paths,
+            message: error.message,
+            paths: Vec::new(),
             next_action: None,
             cause: None,
             evidence: RECORDED_BLOCKER_EVIDENCE.to_string(),
-            output: None,
+            output,
         };
         let stop_reason = format!("{}: {}", code.as_str(), blocker.message);
         (self.lifecycle_store).record_cook_delivery_blocker(self.run_id, blocker)?;
@@ -1355,6 +1358,25 @@ impl<'a> CookDeliveryContext<'a, '_> {
             1,
         )))
     }
+}
+
+/// The durable promotion that supersedes a red `promotion` this pass holds: a
+/// regate that proved the same candidate green while this pass ran recorded
+/// the latest verdict, and finalization reads that, not the first run's red
+/// gates (#20461).
+fn superseding_green_promotion(
+    lifecycle_store: &AgentTaskLifecycleStore,
+    run_id: &str,
+    promotion: &AgentTaskPromotionReport,
+) -> Result<Option<AgentTaskPromotionReport>> {
+    if promotion.finalization_eligible() || promotion.candidate.is_none() {
+        return Ok(None);
+    }
+    Ok(
+        persisted_promotion_for_attempt_in_store(lifecycle_store, run_id)?.filter(|latest| {
+            latest.candidate == promotion.candidate && latest.applied_with_passing_verdict()
+        }),
+    )
 }
 
 /// A finalization's status, and whether it published the candidate.
