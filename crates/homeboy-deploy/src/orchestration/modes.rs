@@ -233,6 +233,9 @@ pub(super) fn outdated_preview_result(
                 &identity.resolution_mode,
             );
     }
+    if selection_reason.is_some() {
+        result = result.with_deployment_log(component, prepared.remote_version.clone());
+    }
     result.warnings.push(format!(
         "outdated selection: {}",
         selection_reason.unwrap_or("remote version and recorded content match")
@@ -358,6 +361,8 @@ pub(super) fn run_dry_run_mode(
             if let Some(deploy_ref) = planned_deploy_ref(c, config)? {
                 result = result.with_deployed_ref(deploy_ref);
             }
+            let previous_version = result.remote_version.clone();
+            result = result.with_deployment_log(c, previous_version);
             if config.expected_version.is_some() && config.requested_ref_for(&c.id).is_none() {
                 if let Some(artifact) = config.prepared_artifact.as_ref() {
                     artifact.validate(&c.id, config.expected_version.as_deref())?;
@@ -609,6 +614,73 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    /// A dry run previews the deployment log: the planned result keeps the
+    /// version it would replace and the changelog entries at the deploy tag,
+    /// not the working tree that has already moved past it (#20468).
+    #[test]
+    fn dry_run_previews_previous_version_and_changes_at_the_deploy_tag() {
+        let repo = homeboy_test_support::git::repo();
+        homeboy_test_support::git::commit_file(
+            repo.path(),
+            "CHANGELOG.md",
+            "# Changelog\n\n## [1.2.0] - 2026-01-03\n### Fixed\n- third\n\n## [1.1.0] - 2026-01-02\n### Added\n- second\n\n## [1.0.0] - 2026-01-01\n### Added\n- first\n",
+            "release 1.2.0",
+        );
+        homeboy_test_support::git::run(repo.path(), &["tag", "v1.2.0"]);
+        homeboy_test_support::git::commit_file(
+            repo.path(),
+            "CHANGELOG.md",
+            "# Changelog\n\n## [1.3.0] - 2026-01-04\n- unreleased to target\n",
+            "release 1.3.0 without a tag",
+        );
+        let component = Component {
+            id: "fixture".to_string(),
+            local_path: repo.path().to_string_lossy().to_string(),
+            remote_path: "components/fixture".to_string(),
+            deploy_strategy: Some("git".to_string()),
+            changelog_target: Some("CHANGELOG.md".to_string()),
+            ..Component::default()
+        };
+        let config = DeployConfig {
+            component_ids: vec!["fixture".to_string()],
+            dry_run: true,
+            ..Default::default()
+        };
+        let local_versions = HashMap::from([("fixture".to_string(), "1.2.0".to_string())]);
+        let plan = |remote_versions: HashMap<String, String>| {
+            run_dry_run_mode(
+                std::slice::from_ref(&component),
+                &local_versions,
+                &remote_versions,
+                &Project::default(),
+                "/srv/site",
+                &config,
+            )
+            .expect("dry-run plan")
+            .results
+            .remove(0)
+        };
+
+        let upgrade = plan(HashMap::from([(
+            "fixture".to_string(),
+            "1.0.0".to_string(),
+        )]));
+        assert_eq!(upgrade.status, "planned");
+        let evidence = serde_json::to_value(&upgrade).expect("serialize planned result");
+        assert_eq!(evidence["previous_version"], "1.0.0");
+        assert_eq!(
+            evidence["changes"],
+            serde_json::json!([
+                {"version": "1.2.0", "type": "Fixed", "text": "third"},
+                {"version": "1.1.0", "type": "Added", "text": "second"},
+            ])
+        );
+
+        let fresh = serde_json::to_value(plan(HashMap::new())).expect("serialize fresh install");
+        assert_eq!(fresh["previous_version"], serde_json::Value::Null);
+        assert_eq!(fresh["changes"], serde_json::json!([]));
     }
 
     /// A component that builds a server artifact *and* declares a provider is

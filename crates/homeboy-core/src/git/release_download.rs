@@ -910,6 +910,29 @@ fn fetch_portable_config_at_tag_uncached(
     crate::component::portable::component_from_portable_bytes(&json_bytes, context)
 }
 
+/// Read a repo-relative file at a tag directly from GitHub, without a local
+/// checkout. `Ok(None)` means the file does not exist at that tag.
+///
+/// This is the same raw-content source checkout-less component metadata
+/// resolution reads `homeboy.json` from (#14782).
+pub fn fetch_repo_file_at_tag(
+    github: &GitHubRepo,
+    github_config: &GithubConfig,
+    tag: &str,
+    path: &str,
+) -> Result<Option<Vec<u8>>> {
+    let auth_token = github_auth_token(github, github_config);
+    let url = github.raw_content_url(tag, path.trim_start_matches("./"));
+    match fetch_raw_content(
+        &url,
+        auth_token.as_deref(),
+        github_command_env(github, github_config),
+    )? {
+        FetchOutcome::Found(bytes) => Ok(Some(bytes)),
+        FetchOutcome::NotFound => Ok(None),
+    }
+}
+
 /// Resolve the latest GitHub Release tag for a repository, in place of a local
 /// `git tag` read when no checkout exists.
 ///

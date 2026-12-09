@@ -1,10 +1,12 @@
 mod normalize_heading_label;
+mod released;
 mod types;
 mod unreleased;
 
 pub(crate) use normalize_heading_label::extract_last_release_snapshot;
 pub use normalize_heading_label::get_latest_finalized_version;
 use normalize_heading_label::{is_matching_next_section_heading, validate_section_content};
+pub use released::{entries_in_range, render_entries_markdown, ChangelogEntry};
 use std::collections::HashSet;
 use types::SectionContentStatus;
 pub use unreleased::count_unreleased_entries;

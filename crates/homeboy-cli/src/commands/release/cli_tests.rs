@@ -203,3 +203,46 @@ fn resolve_output_keeps_success_and_no_match_shapes_distinct() {
     assert_eq!(no_match["match"], serde_json::Value::Null);
     assert!(no_match.get("version").is_none());
 }
+
+#[test]
+fn changelog_show_since_returns_json_entries_while_whole_file_show_stays_markdown() {
+    let whole = release(&["homeboy", "release", "changelog", "show", "fixture"]);
+    assert!(whole.into_markdown_changelog().is_ok());
+
+    let range = release(&[
+        "homeboy",
+        "release",
+        "changelog",
+        "show",
+        "fixture",
+        "--since",
+        "1.0.0",
+        "--until",
+        "1.2.0",
+    ]);
+    let Err(range) = range.into_markdown_changelog() else {
+        panic!("a --since range must route to the JSON envelope");
+    };
+    let Some(ReleaseSubcommand::Changelog(args)) = range.command else {
+        panic!("expected changelog subcommand");
+    };
+    assert!(matches!(
+        args.command,
+        Some(super::changelog::ChangelogCommand::Show {
+            since: Some(ref since),
+            until: Some(ref until),
+            ..
+        }) if since == "1.0.0" && until == "1.2.0"
+    ));
+
+    assert!(Cli::try_parse_from([
+        "homeboy",
+        "release",
+        "changelog",
+        "show",
+        "fixture",
+        "--until",
+        "1.2.0",
+    ])
+    .is_err());
+}

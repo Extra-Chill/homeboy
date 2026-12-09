@@ -10,6 +10,7 @@ homeboy release contains [<component_id>] <commit> [--path <path>]
 homeboy release gap [<component_id>] [--path <path>]
 homeboy release readiness list <component_id>
 homeboy release changelog show [<component_id>]
+homeboy release changelog show <component_id> --since <ver> [--until <ver>]
 homeboy release artifact-source-authority <component_id> --dir <DIR> --tag <TAG> --version <VERSION> --commit <SHA>
 homeboy release resolve <repository> --prefix <tag-prefix>
 ```
@@ -187,6 +188,23 @@ homeboy release <component_id>
 ### `changelog show`
 
 `homeboy release changelog show` prints Homeboy's embedded changelog, or a component changelog when a component ID is provided. The release pipeline owns changelog generation from conventional commits; feature PRs should describe changes in commit messages rather than editing `CHANGELOG.md` manually.
+
+With `--since <ver>` (and optionally `--until <ver>`), it returns the structured entries for versions in the half-open range `(since, until]`, newest first, instead of the whole file. `until` defaults to the newest released section. Versions compare semantically, so skipped releases are included and a `since` version with no section of its own is fine. The JSON output carries `entries` (each `{version, type, text}`) and a rendered `markdown` string; `--human` prints the markdown. These are the same entries deploy reports as `results[].changes`.
+
+```json
+{
+  "command": "ShowRange",
+  "component_id": "data-machine-events",
+  "changelog_path": "/path/to/docs/CHANGELOG.md",
+  "since": "0.172.11",
+  "until": "0.174.0",
+  "entries": [
+    { "version": "0.174.0", "type": "Added", "text": "classify TicketWeb venues as actionable extractor work" },
+    { "version": "0.173.1", "type": "Fixed", "text": "reject tracker emails in venue contact parser" }
+  ],
+  "markdown": "## [0.174.0]\n### Added\n- classify TicketWeb venues as actionable extractor work\n..."
+}
+```
 
 ### `contains` — is my fix released yet?
 

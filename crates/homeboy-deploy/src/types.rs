@@ -589,6 +589,14 @@ pub struct ComponentDeployResult {
     pub(crate) content_manifest: Option<ContentManifestComparison>,
     pub(crate) local_version: Option<String>,
     pub(crate) remote_version: Option<String>,
+    /// Version installed on the target before this deploy; null for a fresh
+    /// install, an unknown version, or a result that is not a deploy/plan.
+    #[serde(default)]
+    pub(crate) previous_version: Option<String>,
+    /// Changelog entries shipped by this deploy: versions in
+    /// `(previous_version, local_version]`, newest first, read at the deployed ref.
+    #[serde(default)]
+    pub(crate) changes: Vec<homeboy_version::changelog::ChangelogEntry>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) version_sources: Option<VersionSources>,
     pub(crate) local_path: Option<String>,
@@ -734,6 +742,8 @@ impl ComponentDeployResult {
             content_manifest: None,
             local_version: None,
             remote_version: None,
+            previous_version: None,
+            changes: Vec::new(),
             version_sources: None,
             local_path: Some(component.local_path.clone()),
             git_branch: None,
@@ -813,6 +823,32 @@ impl ComponentDeployResult {
     pub(super) fn with_versions(mut self, local: Option<String>, remote: Option<String>) -> Self {
         self.local_version = local;
         self.remote_version = remote;
+        self
+    }
+
+    /// Record the version this deploy started from and the changelog entries it
+    /// ships, read at the result's `deployed_ref`. Never fails the deploy: an
+    /// unavailable changelog leaves `changes` empty and adds a warning.
+    pub(crate) fn with_deployment_log(
+        mut self,
+        component: &Component,
+        previous_version: Option<String>,
+    ) -> Self {
+        // `deployed_ref` is a provenance label (`v1.2.0 (abc1234)`,
+        // `main (HEAD)`); its first token is the git ref itself.
+        let git_ref = self
+            .deployed_ref
+            .as_deref()
+            .and_then(|label| label.split_whitespace().next());
+        let log = homeboy_version::changelog::deployment_changes(
+            component,
+            previous_version.as_deref(),
+            self.local_version.as_deref(),
+            git_ref,
+        );
+        self.previous_version = previous_version;
+        self.changes = log.changes;
+        self.warnings.extend(log.warning);
         self
     }
 
