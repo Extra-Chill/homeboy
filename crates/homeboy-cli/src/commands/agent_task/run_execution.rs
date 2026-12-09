@@ -367,6 +367,14 @@ pub(crate) fn run_cook(
     let retained_gate_contract = args.gates.has_retained_contract();
     snapshot_cook_prompt(&mut args)?;
     let repository = prepare_cook_request(&mut args, provenance)?;
+    if let Some(warning) =
+        caller_skipped_component_default_gates_warning(&caller_skipped_component_default_gates(
+            &args,
+            repository.as_ref().map(|repo| &repo.component),
+        ))
+    {
+        eprintln!("{warning}");
+    }
     admit_task_cook_slice(&mut args)?;
     confirm_model_override(&mut args)?;
     if !args.no_progress {

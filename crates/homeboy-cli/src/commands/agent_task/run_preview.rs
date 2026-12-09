@@ -37,6 +37,10 @@ pub(crate) fn preview_cook(
     validate_cook_source_authority(&args, provenance)?;
     bind_cook_preview_lifecycle(&mut args);
     let repository = prepare_cook_request(&mut args, provenance)?;
+    let skipped_default_gates = caller_skipped_component_default_gates(
+        &args,
+        repository.as_ref().map(|repo| &repo.component),
+    );
     let preview_request = agent_task_dispatch_service::resolve_dispatch_request(
         resolved_dispatch_args_for_cook(&args)?.into(),
     )?;
@@ -121,7 +125,7 @@ pub(crate) fn preview_cook(
         } else {
             0
         };
-        let mut resolved = cook_preview_resolved_request(&args, placement);
+        let mut resolved = cook_preview_resolved_request(&args, placement, &skipped_default_gates);
         resolved["base_preparation"] = provision["base_preparation"].clone();
         resolved["workspace"] = provision;
         apply_preview_worktree_capacity(
@@ -242,7 +246,7 @@ pub(crate) fn preview_cook(
         .first()
         .map(|task| serde_json::to_value(&task.executor).unwrap_or(Value::Null))
         .unwrap_or(Value::Null);
-    let mut resolved = cook_preview_resolved_request(&args, placement);
+    let mut resolved = cook_preview_resolved_request(&args, placement, &skipped_default_gates);
     resolved["base_preparation"] = provision["base_preparation"].clone();
     resolved["workspace"] = provision;
     apply_preview_worktree_capacity(
@@ -727,7 +731,11 @@ fn cook_preview_gate_entries(args: &AgentTaskCookArgs) -> Vec<Value> {
     entries
 }
 
-pub(super) fn cook_preview_resolved_request(args: &AgentTaskCookArgs, placement: Value) -> Value {
+pub(super) fn cook_preview_resolved_request(
+    args: &AgentTaskCookArgs,
+    placement: Value,
+    skipped_component_default_gates: &[String],
+) -> Value {
     let gate_entries = cook_preview_gate_entries(args);
     let private_gates = gate_entries
         .iter()
@@ -767,6 +775,9 @@ pub(super) fn cook_preview_resolved_request(args: &AgentTaskCookArgs, placement:
             "repro": args.repro.repro,
             "repro_warning": (!args.repro.is_declared())
                 .then_some(homeboy::agents::agent_task_gate::NO_REPRO_GATE_WARNING),
+            // Component defaults the caller's gates replace without covering
+            // (#20443). Cook still runs only the caller's gates.
+            "skipped_component_defaults": skipped_component_default_gates,
         },
         "publication": {
             "finalize": !args.no_finalize,

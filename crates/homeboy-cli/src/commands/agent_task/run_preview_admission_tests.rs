@@ -1217,8 +1217,10 @@ fn unmaterialized_preview_admits_replay_and_cook_materializes_origin_base() {
 
 #[test]
 fn cook_preview_and_provision_defer_restoration_of_a_missing_native_task_checkout() {
-    let _lookup = issue_lookup_fixture();
     crate::test_support::with_isolated_home(|home| {
+        // Stub `gh` under the isolated-home lock: PATH is process-global, and
+        // an unlocked stub shadows a parallel test's own fake `gh`.
+        let _lookup = issue_lookup_fixture();
         let (_root, source) =
             homeboy::core::test_support::shared_committed_git_repo_fixture("fixture");
         homeboy::core::test_support::write_component_registration(home.path(), "fixture", &source);

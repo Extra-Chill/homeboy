@@ -468,6 +468,9 @@ fn preview_reports_destination_blockers_without_creating_homeboy_state() {
 
 #[test]
 fn preview_replay_argv_is_executable_cook_argv_without_preview() {
+    // PATH is process-global: hold the shared environment lock while the stub
+    // `gh` is staged so it cannot shadow a parallel test's own fake `gh`.
+    let _env = homeboy::core::test_support::env_lock();
     let _lookup = issue_lookup_fixture();
     let args = cook(&[
         "homeboy",
@@ -1239,3 +1242,72 @@ fn preview_warns_when_no_repro_gate_is_declared() {
 
 #[path = "run_preview_admission_tests.rs"]
 mod admission;
+
+/// #20443: caller gates replace a component's `default_verify_gates`, so the
+/// preview names each default the caller's gates do not contain, in the JSON
+/// and the summary. A caller gate set covering every default names nothing.
+#[test]
+fn cook_preview_names_component_default_gates_the_caller_gates_skip() {
+    crate::test_support::with_isolated_home(|_| {
+        let (repository, workspace) = linked_preview_workspace();
+        let _capacity = declare_preview_fixture_capacity(repository.path());
+        homeboy::core::component::write_standalone_component_config(
+            &homeboy::core::component::Component {
+                id: "fixture-defaults".into(),
+                local_path: repository.path().join("primary").display().to_string(),
+                default_verify_gates: vec!["echo lint".to_string(), "echo knip".to_string()],
+                ..Default::default()
+            },
+        )
+        .expect("register component with default gates");
+        let preview = |verify: &str| {
+            let args = cook(&[
+                "homeboy",
+                "agent-task",
+                "cook",
+                "--base",
+                "main",
+                "--preview",
+                "--backend",
+                "fixture",
+                "--repo",
+                "fixture-defaults",
+                "--prompt",
+                "implement",
+                "--to-worktree",
+                workspace.to_str().expect("UTF-8 workspace"),
+                "--no-finalize",
+                "--no-component-test-gate",
+                "--verify",
+                verify,
+            ]);
+            let (preview, exit_code) = preview_cook(args, None).expect("compile preview");
+            assert_eq!(exit_code, 0, "{preview}");
+            preview
+        };
+
+        let partial = preview("echo lint");
+        assert_eq!(
+            partial["resolved"]["gates"]["skipped_component_defaults"],
+            json!(["echo knip"]),
+            "{partial}"
+        );
+        let summary = crate::commands::agent_task_summary::render_agent_task_summary(
+            crate::commands::agent_task_summary::AgentTaskSummaryKind::Cook,
+            &partial,
+        )
+        .expect("preview summary");
+        assert!(
+            summary
+                .contains("Gate coverage: caller gates skip component default gate(s): echo knip"),
+            "{summary}"
+        );
+
+        let covered = preview("echo lint && echo knip");
+        assert_eq!(
+            covered["resolved"]["gates"]["skipped_component_defaults"],
+            json!([]),
+            "{covered}"
+        );
+    });
+}
