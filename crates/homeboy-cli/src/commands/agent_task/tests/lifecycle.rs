@@ -3582,7 +3582,7 @@ fn recover_regate_carries_explicit_gate_budgets_for_a_no_progress_candidate() {
 #[test]
 fn recover_preflight_is_read_only_and_the_admitted_step_reaches_the_continuation_report() {
     let cook_id = "cook-cli-recover";
-    let run_id = "cook-cli-recover-attempt-1";
+    let run_id = "cook-cli-recover-attempt-1-0c0ffee1";
     let mut expected = None;
     with_temp_home(|| {
         persist_recipe_only_cook(cook_id, run_id);
@@ -3689,7 +3689,7 @@ fn recover_preflight_is_read_only_and_the_admitted_step_reaches_the_continuation
 fn status_and_continuation_materialize_recipe_only_attempt_without_provider_work() {
     with_temp_home(|| {
         let cook_id = "cook-cli-recipe-only";
-        let run_id = "cook-cli-recipe-only-attempt-1";
+        let run_id = "cook-cli-recipe-only-attempt-1-0c0ffee2";
         persist_recipe_only_cook(cook_id, run_id);
         let (status_value, status_exit) = status(StatusArgs {
             run_id: cook_id.to_string(),
@@ -9057,7 +9057,7 @@ fn recover_stale_undeclared_attempt_performs_its_missions_next_step() {
     use homeboy::agents::agent_task_service as service;
     with_temp_home(|| {
         let cook_id = "cook-stale-relaunch";
-        let declared = "cook-stale-relaunch-attempt-1";
+        let declared = "cook-stale-relaunch-attempt-1-0c0ffee3";
         let stale = "cook-stale-relaunch-attempt-2-abcd1234";
         persist_recipe_only_cook(cook_id, declared);
         agent_task_lifecycle::submit_plan(&test_plan(), Some(stale)).expect("relaunched attempt");

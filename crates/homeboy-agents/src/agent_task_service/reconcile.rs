@@ -2421,6 +2421,13 @@ mod tests {
                     preacceptance_fallback: None,
                 })
                 .expect("persist Cook recipe");
+            agent_task_lifecycle::record_cook_attempt_in_store(
+                &test_lifecycle_store(),
+                cook_id,
+                1,
+                run_id,
+            )
+            .expect("register Cook attempt");
             let _probe = agent_task_lifecycle::RunnerContinuationTestGuard::install(Box::new(
                 DetachedRunnerProbe(homeboy_core::api_jobs::RunnerJobLogSnapshot {
                     events: if terminal {

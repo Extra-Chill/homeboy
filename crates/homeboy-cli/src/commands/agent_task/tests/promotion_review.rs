@@ -39,7 +39,7 @@ fn applied_promotion_resume_requires_explicit_gate_rerun() {
 #[test]
 fn promotion_recipe_reference_keeps_private_gates_out_of_review_commands() {
     with_temp_home(|| {
-        let run_id = "cook-retained-gates-attempt-1";
+        let run_id = "cook-retained-gates-attempt-1-0c0ffee4";
         let private_program = "printf 'private $TOKEN'\n";
         let gates = homeboy::agents::agent_task_gate::VerifyGateOptions {
             verify: vec!["cargo test --lib".to_string()],

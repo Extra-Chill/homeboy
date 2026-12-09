@@ -979,7 +979,8 @@ fn recovery_resolves_batch_child_alias_through_canonical_reader() {
     homeboy_core::test_support::with_isolated_home(|_| {
         let cook_id = "cook-batch-child-recovery";
         let child_id = "wf-cook-batch-recovery-cook-i1-n1-a1";
-        let options = batch_cook_options(cook_id, Arc::new(AcceptedDetachedAttemptDispatcher));
+        let mut options = batch_cook_options(cook_id, Arc::new(AcceptedDetachedAttemptDispatcher));
+        options.identity.initial_run_id = format!("{cook_id}-attempt-1-run");
         let run_id = options.identity.initial_run_id.clone();
         persist_initial_recipe(&options).expect("persist child Cook");
         agent_task_lifecycle::submit_plan(&options.identity.initial_plan, Some(&run_id))
@@ -8217,7 +8218,7 @@ fn replayed_materialized_attempt_terminalizes_when_canonicalization_fails() {
     homeboy_core::test_support::with_isolated_home(|_| {
         let workspace = tempfile::tempdir().expect("workspace root");
         let cook_id = "cook-replayed-canonicalization-admission";
-        let run_id = "cook-replayed-canonicalization-admission-run";
+        let run_id = "cook-replayed-canonicalization-admission-attempt-1-run";
         let mut options = batch_cook_options(cook_id, Arc::new(AcceptedDetachedAttemptDispatcher));
         options.identity.initial_run_id = run_id.to_string();
         options.workspace.source_worktree_path = Some(workspace.path().join("missing"));
@@ -8252,7 +8253,7 @@ fn replayed_materialized_attempt_terminalizes_when_canonicalization_fails() {
 fn normal_cook_repairs_the_immutable_attempt_when_replay_uses_a_fresh_run_id() {
     homeboy_core::test_support::with_isolated_home(|_| {
         let cook_id = "cook-replayed-initial-lifecycle-recovery";
-        let durable_run_id = "cook-replayed-initial-lifecycle-recovery-attempt-1";
+        let durable_run_id = "cook-replayed-initial-lifecycle-recovery-attempt-1-durable";
         let replay_run_id = "cook-replayed-initial-lifecycle-recovery-fresh-attempt-1";
         let dispatches = Arc::new(AtomicUsize::new(0));
         let mut durable_options = batch_cook_options(
@@ -10151,6 +10152,8 @@ fn adoption_resolves_durable_attempts() {
                     Ok(serde_json::json!({}))
                 })
                 .unwrap();
+            agent_task_lifecycle::record_cook_attempt_in_store(&lifecycle, case, 1, run_id)
+                .unwrap();
             if cancelled {
                 agent_task_lifecycle::cancel_run_in_store(
                     &lifecycle,
@@ -10536,6 +10539,13 @@ fn adoption_refuses_ids_without_an_unambiguous_owner() {
     recipe_store
         .persist_initial_recipe(&foreign_options)
         .expect("persist foreign Cook recipe");
+    lifecycle_store
+        .submit_plan_with_runtime_admission(
+            &foreign_options.identity.initial_plan,
+            shared_id,
+            |_| Ok(serde_json::json!({})),
+        )
+        .expect("submit colliding attempt record");
     recipe_store
         .record_recipe_attempt(
             foreign_cook_id,
@@ -16283,7 +16293,8 @@ fn controller_failure_while_another_live_owner_gates_the_run_stays_in_flight() {
 fn replay_failing_before_materialization_surfaces_its_cause_and_stays_recoverable() {
     homeboy_core::test_support::with_isolated_home(|_| {
         let cook_id = "cook-19411-replay-before-materialization";
-        let options = batch_cook_options(cook_id, Arc::new(AcceptedDetachedAttemptDispatcher));
+        let mut options = batch_cook_options(cook_id, Arc::new(AcceptedDetachedAttemptDispatcher));
+        options.identity.initial_run_id = format!("{cook_id}-attempt-1-run");
         // The killed first step persisted the recipe; no lifecycle record.
         persist_initial_recipe(&options).expect("persist durable recipe");
         let lifecycle = test_lifecycle_store();
