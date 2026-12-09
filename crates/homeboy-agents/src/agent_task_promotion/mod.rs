@@ -23,6 +23,7 @@ pub(crate) use committed_changes::resolve_candidate_revision;
 mod fingerprint;
 mod promote;
 mod residue;
+pub(crate) use residue::restore_unpublished_cook_destination;
 mod run_plan_projection;
 mod types;
 

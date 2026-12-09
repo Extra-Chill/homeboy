@@ -691,7 +691,9 @@ impl<'a> CookSideEffects<'a> {
 }
 
 /// Bind a terminal Cook outcome to the native destination worktree this Cook
-/// provisioned (#18895). A published or nothing-to-deliver Cook finalizes it
+/// provisioned (#18895). A Cook that ends without publishing first restores
+/// the destination to its branch head when the staged changes are exactly its
+/// pinned candidate (#20458). A published or nothing-to-deliver Cook finalizes it
 /// `succeeded`, so cleanup can reclaim it once safe; every other outcome keeps
 /// its evidence preserved. Caller-owned `--cwd` workspaces and destinations
 /// another run provisioned stay unfinalized.
@@ -712,6 +714,22 @@ pub(super) fn finalize_cook_destination_worktree(
     let Some(record) = super::cook_workspace::native_cook_destination_record(options)? else {
         return Ok(());
     };
+    if !status.is_published() && record.state.holds_checkout() {
+        // The candidate ref keeps an unpublished Cook's work, so its staged
+        // leftovers must not block another Cook on the same branch (#20458).
+        // A shared PR worktree is restored whichever run provisioned it.
+        if let Err(error) = crate::agent_task_promotion::restore_unpublished_cook_destination(
+            Path::new(&record.worktree_path),
+            &options.identity.cook_id,
+        ) {
+            homeboy_core::log_status!(
+                "agent-task",
+                "Cook destination worktree {} kept its staged candidate: {}",
+                record.id,
+                error
+            );
+        }
+    }
     let Some(owner) = record
         .run_id
         .clone()

@@ -557,6 +557,135 @@ fn regate_reapplies_rebased_pr_candidate() {
     });
 }
 
+/// #20458: two Cooks on one branch. A rework Cook fails its gate and ends
+/// without publishing; its candidate ref keeps the work, so its finalization
+/// restores the shared destination to the branch head. The earlier Cook's
+/// recovery then regates its own candidate instead of refusing on the rework
+/// Cook's leftovers, and a destination still holding them names that Cook.
+#[test]
+fn a_gate_failed_cooks_leftovers_do_not_block_another_cooks_recovery() {
+    fixture(|repo, candidate, store| {
+        let promote_failing = |options: &AgentTaskPromotionRequest| {
+            let mut options = options.clone();
+            options.gates.verify = vec!["exit 1".into()];
+            let mut provider = FakePromotionWorkspaceProvider {
+                workspace_path: Some(repo.into()),
+                run_verify_command: true,
+                ..Default::default()
+            };
+            let report = promote_with_provider_and_checkpoint_in_observation_store(
+                options,
+                &mut provider,
+                &mut |_| Ok(()),
+                store,
+            )
+            .unwrap();
+            assert!(report.status.gate_failed(), "{report:#?}");
+            serde_json::to_value(report).unwrap()
+        };
+        let git_output =
+            |cwd: &Path, args: &[&str]| homeboy_core::git::run_git_trimmed(cwd, args).unwrap();
+        let status = || git_output(repo, &["status", "--porcelain", "--untracked-files=all"]);
+
+        // The earlier Cook (`test`) failed its gate; its checkpoint is what
+        // recovery regates, and its own finalization restored the branch head.
+        let mut earlier = request(repo, Some(candidate.clone()));
+        earlier.source_run_id = Some("test".into());
+        let checkpoint = promote_failing(&earlier);
+        assert!(super::super::restore_unpublished_cook_destination(repo, "test").unwrap());
+        assert_eq!(status(), "");
+
+        // A rework Cook on the same branch stages its own candidate and fails.
+        std::fs::write(repo.join("rework"), "rework\n").unwrap();
+        git(repo, &["add", "rework"]);
+        let rework_tree = git_output(repo, &["write-tree"]);
+        let rework_sha = git_output(
+            repo,
+            &[
+                "commit-tree",
+                &rework_tree,
+                "-p",
+                &candidate.base_sha,
+                "-m",
+                "rework",
+            ],
+        );
+        git(repo, &["reset", "--hard", &candidate.base_sha]);
+        let mut rework = request(
+            repo,
+            Some(AgentTaskCandidate {
+                base_sha: candidate.base_sha.clone(),
+                candidate_sha: rework_sha,
+                tree_sha: rework_tree,
+            }),
+        );
+        rework.source_run_id = Some("cook-rework".into());
+        git(
+            repo,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/example/repo.git",
+            ],
+        );
+        let mut rework_report = promote_failing(&rework);
+        super::super::pin_applied_candidate("cook-rework", &mut rework_report, Some("rework"))
+            .unwrap();
+        assert_eq!(
+            rework_report["candidate_ref"], "refs/homeboy/candidates/cook-rework",
+            "{}",
+            rework_report["candidate_ref_error"]
+        );
+        assert_ne!(status(), "");
+
+        earlier.gates.verify = vec!["grep -qx uncommitted dirty && test ! -e rework".into()];
+        let regate = || {
+            super::super::resume_promoted_patch_replacement_gates_in_observation_store(
+                earlier.clone(),
+                repo,
+                &checkpoint,
+                store,
+                || Ok(()),
+            )
+        };
+        // While the leftovers remain, recovery names the Cook that left them.
+        let refused = regate().unwrap_err();
+        assert_eq!(refused.details["kind"], "candidate_tree_mismatch");
+        assert_eq!(refused.details["left_by"]["cook_id"], "cook-rework");
+        assert_eq!(
+            refused.details["left_by"]["candidate_ref"],
+            "refs/homeboy/candidates/cook-rework"
+        );
+        assert!(
+            refused.message.contains("Cook cook-rework")
+                && refused
+                    .message
+                    .contains("refs/homeboy/candidates/cook-rework"),
+            "{}",
+            refused.message
+        );
+
+        // The rework Cook ends without publishing: its worktree is restored
+        // and its candidate ref keeps its work.
+        assert!(super::super::restore_unpublished_cook_destination(repo, "cook-rework").unwrap());
+        assert_eq!(status(), "");
+        assert_eq!(git_head(repo, "HEAD"), candidate.base_sha);
+        assert_eq!(
+            git_head(repo, "refs/homeboy/candidates/cook-rework^{tree}"),
+            rework_report["candidate"]["tree_sha"].as_str().unwrap()
+        );
+
+        let recovered = regate().expect("the earlier Cook's recovery succeeds");
+        assert_eq!(recovered.status, AgentTaskPromotionStatus::Applied);
+        assert_eq!(recovered.candidate, Some(candidate.clone()));
+        assert_eq!(
+            crate::agent_task_candidate_tree::workspace_tree(repo).unwrap(),
+            candidate.tree_sha
+        );
+    });
+}
+
 /// Gate feedback onto a destination that never received the previous
 /// candidate (clean at base) lays the new full candidate over the base.
 #[test]
