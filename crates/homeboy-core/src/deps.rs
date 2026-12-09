@@ -2168,7 +2168,7 @@ mod tests {
                 "package_managers":[
                     {"id":"pnpm","selection":{"priority":1,"files":["pnpm-lock.yaml"]},"commands":{"install":{"command":"pnpm install --frozen-lockfile"}},"package_identity":{"manifest":"package.json","name":"name","dependencies":["dependencies","devDependencies","peerDependencies","optionalDependencies"]},"outputs":[{"path":"node_modules","kind":"directory"}]},
                     {"id":"yarn","selection":{"priority":2,"files":["yarn.lock"]},"commands":{"install":{"command":"yarn install --frozen-lockfile"}},"package_identity":{"manifest":"package.json","name":"name","dependencies":["dependencies","devDependencies","peerDependencies","optionalDependencies"]},"outputs":[{"path":"node_modules","kind":"directory"}]},
-                    {"id":"npm","selection":{"priority":3,"files":["package-lock.json"],"default":true},"commands":{"install":{"command":"npm ci"}},"package_identity":{"manifest":"package.json","name":"name","dependencies":["dependencies","devDependencies","peerDependencies","optionalDependencies"]},"outputs":[{"path":"node_modules","kind":"directory"}]}
+                    {"id":"npm","after_restore_script":"postinstall","selection":{"priority":3,"files":["package-lock.json"],"default":true},"commands":{"install":{"command":"npm ci"}},"package_identity":{"manifest":"package.json","name":"name","dependencies":["dependencies","devDependencies","peerDependencies","optionalDependencies"]},"outputs":[{"path":"node_modules","kind":"directory"}]}
                 ]
             }"#,
         )
@@ -2630,7 +2630,8 @@ esac
             homeboy_test_support::write_executable(
                 bin.path().join("npm"),
                 &format!(
-                    "#!/bin/sh\nif test \"$1\" = --version; then echo 10.0.0; exit 0; fi\nmkdir -p node_modules/.bin && echo dep > node_modules/dep && ln -s ../dep node_modules/.bin/dep && echo install >> {}\n",
+                    "#!/bin/sh\nif test \"$1\" = --version; then echo 10.0.0; exit 0; fi\nif test \"$1\" = run; then echo \"$2\" >> {}.scripts; exit 0; fi\nmkdir -p node_modules/.bin && echo dep > node_modules/dep && ln -s ../dep node_modules/.bin/dep && echo install >> {}\nif test -d packages/a; then mkdir -p packages/a/node_modules && echo member > packages/a/node_modules/dep; fi\n",
+                    installs.display(),
                     installs.display()
                 ),
                 0o755,
@@ -2651,6 +2652,14 @@ esac
             let hydrate_with = |lockfile: &str, package: &str| {
                 let workspace = tempfile::tempdir().expect("workspace");
                 std::fs::write(workspace.path().join("package.json"), package).unwrap();
+                if package.contains("workspaces") {
+                    std::fs::create_dir_all(workspace.path().join("packages/a")).unwrap();
+                    std::fs::write(
+                        workspace.path().join("packages/a/package.json"),
+                        r#"{"name":"a"}"#,
+                    )
+                    .unwrap();
+                }
                 std::fs::write(workspace.path().join("package-lock.json"), lockfile).unwrap();
                 let outcome =
                     hydrate_declared_dependencies(workspace.path(), "fixture", ".", &policy)
@@ -2689,13 +2698,22 @@ esac
             let (status, ..) = hydrate("lock-v2");
             assert_eq!(status, DependencyHydrationStatus::Succeeded);
             assert_eq!(install_count(), 2);
-            // A workspace's members get outputs the adapter does not declare.
-            let package =
-                r#"{"name":"fixture","workspaces":["packages/*"],"dependencies":{"dep":"1.0.0"}}"#;
+            // An npm workspace restores its members' unhoisted node_modules
+            // too, then reruns the root postinstall that the restore skipped.
+            let package = r#"{"name":"fixture","workspaces":["packages/*"],"scripts":{"postinstall":"true"},"dependencies":{"dep":"1.0.0"}}"#;
             hydrate_with("lock-v3", package);
-            let (status, ..) = hydrate_with("lock-v3", package);
-            assert_eq!(status, DependencyHydrationStatus::Succeeded);
-            assert_eq!(install_count(), 4);
+            let (status, reason, _, workspace) = hydrate_with("lock-v3", package);
+            assert_eq!(status, DependencyHydrationStatus::Reused, "{reason}");
+            assert_eq!(install_count(), 3);
+            assert_eq!(
+                std::fs::read_to_string(workspace.path().join("packages/a/node_modules/dep"))
+                    .unwrap(),
+                "member\n"
+            );
+            assert_eq!(
+                std::fs::read_to_string(format!("{}.scripts", installs.display())).unwrap(),
+                "postinstall\n"
+            );
         });
     }
 
