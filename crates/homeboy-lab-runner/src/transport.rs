@@ -255,16 +255,77 @@ impl RunnerFileTransfer {
             .success
     }
 
-    pub(crate) fn finish_gate_input(&self, remote: &str) -> Result<()> {
+    /// List a gate input snapshot as the runner holds it: one record per
+    /// regular file (relative path, `sha256:<hex>`, size), hashed on the
+    /// runner. A file snapshot is one record with an empty relative path.
+    /// Links and special files, or a missing path, fail the listing.
+    pub(crate) fn gate_input_records(&self, remote: &str) -> Result<Vec<(String, String, u64)>> {
+        let script = format!(
+            r#"p={path}
+hash() {{ (sha256sum < "$1" 2>/dev/null || shasum -a 256 < "$1") | awk '{{print $1}}'; }}
+if test -L "$p"; then echo 'gate input is a link' >&2; exit 3; fi
+if test -f "$p"; then printf '%s\t%s\t\n' "$(hash "$p")" "$(wc -c < "$p" | tr -d ' ')"; exit 0; fi
+test -d "$p" || {{ echo 'gate input is missing' >&2; exit 4; }}
+cd -- "$p" || exit 4
+if find . ! -type f ! -type d -print | grep -q .; then echo 'gate input holds a link or special file' >&2; exit 5; fi
+find . -type f -print | while IFS= read -r f; do
+  printf '%s\t%s\t%s\n' "$(hash "$f")" "$(wc -c < "$f" | tr -d ' ')" "${{f#./}}"
+done"#,
+            path = posix_quote_arg(remote),
+        );
+        let output = self.client.execute(&script);
+        if !output.success {
+            return Err(self.operation_error("list gate input", remote, &output));
+        }
+        output
+            .stdout
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(|line| {
+                let mut fields = line.splitn(3, '\t');
+                let digest = fields.next().unwrap_or_default();
+                let size = fields.next().and_then(|size| size.parse::<u64>().ok());
+                match (size, fields.next()) {
+                    (Some(size), Some(relative)) if !digest.is_empty() => {
+                        Ok((relative.to_string(), format!("sha256:{digest}"), size))
+                    }
+                    _ => Err(self.operation_error("list gate input", remote, &output)),
+                }
+            })
+            .collect()
+    }
+
+    /// Seal a verified staged snapshot read-only and rename it onto `remote`.
+    /// Returns false when another snapshot already holds `remote`; the rename
+    /// never merges into or overwrites an existing tree.
+    pub(crate) fn publish_gate_input(&self, staged: &str, remote: &str) -> bool {
+        let (staged, remote) = (posix_quote_arg(staged), posix_quote_arg(remote));
+        self.client
+            .execute(&format!(
+                "chmod -R a-w {staged} && if mv --version >/dev/null 2>&1; then mv -T -- {staged} {remote}; else test ! -e {remote} && mv -- {staged} {remote}; fi"
+            ))
+            .success
+    }
+
+    /// Record that `remote` holds a verified snapshot.
+    pub(crate) fn mark_gate_input_complete(&self, remote: &str) -> Result<()> {
         let result = self.client.execute(&format!(
-            "chmod -R a-w {} && touch {}",
-            posix_quote_arg(remote),
+            "touch {}",
             posix_quote_arg(&format!("{remote}.complete"))
         ));
         if !result.success {
-            return Err(self.operation_error("seal gate input", remote, &result));
+            return Err(self.operation_error("mark gate input complete", remote, &result));
         }
         Ok(())
+    }
+
+    /// Remove a gate input snapshot and its completion marker, best effort.
+    pub(crate) fn discard_gate_input(&self, remote: &str) {
+        let quoted = posix_quote_arg(remote);
+        let _ = self.client.execute(&format!(
+            "rm -f -- {}; chmod -R u+w -- {quoted} 2>/dev/null; rm -rf -- {quoted}",
+            posix_quote_arg(&format!("{remote}.complete"))
+        ));
     }
 
     fn publish_private_snapshot(

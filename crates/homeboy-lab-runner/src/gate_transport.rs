@@ -818,6 +818,30 @@ pub(crate) fn materialize_gate_inputs(
         return Ok(Some((root, evidence)));
     }
     let transfer = crate::transport::RunnerFileTransfer::for_runner(runner)?;
+    let mut evidence = Vec::new();
+    for input in inputs {
+        let local = input.path_in(&local_root)?;
+        input.verify(&local)?;
+        let store_hit = materialize_remote_gate_input(&transfer, input, &local, Path::new(&root))?;
+        evidence.push(serde_json::json!({"id":input.id,"digest":input.digest,"size_bytes":input.size_bytes,"store_hit":store_hit}));
+    }
+    Ok(Some((root, evidence)))
+}
+
+/// Publish one admitted input on a remote runner; true on a verified store hit.
+///
+/// The upload lands in a private staging path beside the final one, is
+/// verified by hashing it on the runner, and is renamed into place before the
+/// completion marker is written, so an interrupted or concurrent upload is
+/// never visible under the final path. A store hit (or a tree another
+/// uploader published first) is reused only after it verifies; one that fails
+/// verification is discarded and replaced.
+fn materialize_remote_gate_input(
+    transfer: &crate::transport::RunnerFileTransfer,
+    input: &homeboy_agents::agent_task_gate::data_inputs::GateInput,
+    local: &Path,
+    root: &Path,
+) -> Result<bool> {
     fn upload(
         transfer: &crate::transport::RunnerFileTransfer,
         local: &Path,
@@ -844,22 +868,50 @@ pub(crate) fn materialize_gate_inputs(
         }
         Ok(())
     }
-    let mut evidence = Vec::new();
-    for input in inputs {
-        let local = input.path_in(&local_root)?;
-        input.verify(&local)?;
-        let remote = input.path_in(Path::new(&root))?;
-        let store_hit = transfer.gate_input_store_hit(&remote.display().to_string());
-        evidence.push(serde_json::json!({"id":input.id,"digest":input.digest,"size_bytes":input.size_bytes,"store_hit":store_hit}));
-        if store_hit {
-            eprintln!("gate input {}: store hit ({})", input.id, input.digest);
-            continue;
+    let verified = |path: &str| {
+        transfer
+            .gate_input_records(path)
+            .and_then(|records| input.verify_records(records))
+    };
+    let destination = input.path_in(root)?;
+    let remote = destination.display().to_string();
+    if transfer.gate_input_store_hit(&remote) {
+        match verified(&remote) {
+            Ok(()) => {
+                eprintln!("gate input {}: store hit ({})", input.id, input.digest);
+                return Ok(true);
+            }
+            Err(error) => {
+                eprintln!(
+                    "gate input {}: discarding store copy that failed verification: {}",
+                    input.id, error.message
+                );
+                transfer.discard_gate_input(&remote);
+            }
         }
-        transfer.ensure_private_directory(&remote.parent().unwrap().display().to_string())?;
-        upload(&transfer, &local, &remote)?;
-        transfer.finish_gate_input(&remote.display().to_string())?;
     }
-    Ok(Some((root, evidence)))
+    let parent = destination.parent().unwrap();
+    transfer.ensure_private_directory(&parent.display().to_string())?;
+    let staged = parent
+        .join(format!(".staging-{}", uuid::Uuid::new_v4()))
+        .display()
+        .to_string();
+    let published = (|| {
+        upload(transfer, local, Path::new(&staged))?;
+        verified(&staged)?;
+        // A snapshot already at the final path (another uploader won the
+        // race, or a copy from before staging existed) is reused once it
+        // verifies; a bad one is discarded and the rename retried once.
+        for _ in 0..2 {
+            if transfer.publish_gate_input(&staged, &remote) || verified(&remote).is_ok() {
+                return transfer.mark_gate_input_complete(&remote);
+            }
+            transfer.discard_gate_input(&remote);
+        }
+        verified(&remote).and_then(|()| transfer.mark_gate_input_complete(&remote))
+    })();
+    transfer.discard_gate_input(&staged);
+    published.map(|()| false)
 }
 
 fn observe_gate_runner_capabilities(
@@ -1888,6 +1940,9 @@ pub fn register() {
 
 #[cfg(test)]
 mod native_tests;
+
+#[cfg(test)]
+mod input_store_tests;
 
 #[cfg(test)]
 mod workspace_tests;
