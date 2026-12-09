@@ -17725,6 +17725,47 @@ fn agent_task_cook_closes_only_task_and_instructed_issues_not_issue_body_prose()
 }
 
 #[test]
+fn agent_task_cook_closing_directive_survives_quote_and_bracket_delimiters() {
+    use crate::agent_task_review_dossier::AgentTaskReviewIssueRelationshipKind::Closes;
+
+    let url = "https://github.com/Extra-Chill/homeboy/issues/7";
+    for prompt in [
+        format!("The PR body starts with \"Fixes {url}\" and ends with a note."),
+        format!("Start with 'Closes {url}' unquoted."),
+        format!("(Resolves {url})"),
+        format!("[Fixes {url}]"),
+        format!("Fixes `{url}`."),
+        format!("Closes \"{url}\"."),
+        format!("Closes ({url})."),
+        format!("Closes [{url}]."),
+        format!("Closes '{url}'."),
+    ] {
+        let relationships = finalization_options_for_task(
+            "",
+            Some("https://github.com/Extra-Chill/homeboy.git"),
+            vec!["https://github.com/Extra-Chill/homeboy/issues/5".into()],
+            Some(&prompt),
+            None,
+        )
+        .review_dossier
+        .source_relationships
+        .into_iter()
+        .map(|relationship| {
+            (
+                relationship.kind,
+                relationship.reference,
+                relationship.explicit_close,
+            )
+        })
+        .collect::<Vec<_>>();
+        assert!(
+            relationships.contains(&(Closes, "#7".to_string(), true)),
+            "{prompt}: {relationships:?}"
+        );
+    }
+}
+
+#[test]
 fn cook_commit_subject_respects_explicit_message_or_form_title() {
     for (case, input, expected) in [
         ("form title", "", test_review_form().pr_title),
