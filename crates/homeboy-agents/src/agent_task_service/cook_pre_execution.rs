@@ -1419,7 +1419,7 @@ mod tests {
         let left_lifecycle_store = AgentTaskLifecycleStore::new(left_context.path_roots());
         let right_lifecycle_store = AgentTaskLifecycleStore::new(right_context.path_roots());
         let cook_id = "same-recovery-cook";
-        let run_id = "same-recovery-run";
+        let run_id = "same-recovery-cook-attempt-1-0c0ffee5";
         let barrier = Arc::new(Barrier::new(2));
         let mut left_plan = plan("left-recovery-plan", "left");
         left_plan.metadata = serde_json::json!({ "store": "left" });
