@@ -1609,6 +1609,23 @@ pub(super) fn run_materialized_provider_command_once(
         );
     }
 
+    // Each resume runs in the same launch environment as the first process.
+    let resume = || {
+        let mut resume = Command::new(&program);
+        launch_context
+            .apply_declared_environment(&mut resume)
+            .is_ok()
+            .then(|| {
+                resume.envs(
+                    env.iter()
+                        .map(|(key, value)| (key.as_str(), value.as_str())),
+                );
+                if let Some(cwd) = &cwd {
+                    resume.current_dir(cwd);
+                }
+                resume
+            })
+    };
     if timed_out {
         if request
             .limits
@@ -1617,7 +1634,7 @@ pub(super) fn run_materialized_provider_command_once(
         {
             return execution_deadline_outcome(request, provider, &command, "provider_execution");
         }
-        return failure_outcome(
+        let mut timeout = failure_outcome(
             request,
             AgentTaskOutcomeStatus::Timeout,
             AgentTaskFailureClassification::Timeout,
@@ -1658,6 +1675,16 @@ pub(super) fn run_materialized_provider_command_once(
                 data
             },
         );
+        // The killed process settled its in-flight tool call; ask the same
+        // session once for the outputs its final answer never gave (#20438).
+        super::pi::resume_for_outputs_after_timeout(
+            &mut timeout,
+            &serde_json::to_value(&provider_request.request).expect("serializable request"),
+            &args,
+            &request.artifacts_path,
+            resume(),
+        );
+        return timeout;
     }
     let Some(status) = status else {
         return failure_outcome(
@@ -1704,23 +1731,6 @@ pub(super) fn run_materialized_provider_command_once(
         &program,
         cwd.as_deref(),
     );
-    // Each resume runs in the same launch environment as the first process.
-    let resume = || {
-        let mut resume = Command::new(&program);
-        launch_context
-            .apply_declared_environment(&mut resume)
-            .is_ok()
-            .then(|| {
-                resume.envs(
-                    env.iter()
-                        .map(|(key, value)| (key.as_str(), value.as_str())),
-                );
-                if let Some(cwd) = &cwd {
-                    resume.current_dir(cwd);
-                }
-                resume
-            })
-    };
     let declarations = &request.request.output_declarations;
     super::pi::resume_for_unusable_outputs(
         &mut pi_outcome,

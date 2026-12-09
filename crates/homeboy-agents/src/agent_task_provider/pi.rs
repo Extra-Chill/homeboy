@@ -211,6 +211,54 @@ pub(super) fn resume_for_unusable_outputs(
     }
 }
 
+/// Ask a session killed at its deadline (often with a tool call in flight) for
+/// its required declared outputs once, tool-less, after the process and its
+/// tool call have settled (#20438). Only the supplied outputs are kept: the
+/// timeout stays the run's verdict, and a still-missing review form stops
+/// publication in its recoverable missing-title state.
+pub(super) fn resume_for_outputs_after_timeout(
+    result: &mut AgentTaskOutcome,
+    request: &Value,
+    args: &[String],
+    artifacts: &Path,
+    command: Option<Command>,
+) {
+    let missing: Vec<String> = declarations(request)
+        .iter()
+        .filter(|d| d["required"] == true)
+        .filter_map(|d| d["name"].as_str())
+        .filter(|name| result.outputs.get(name).is_none())
+        .map(str::to_string)
+        .collect();
+    if missing.is_empty() {
+        return;
+    }
+    let mut probe = AgentTaskOutcome {
+        task_id: result.task_id.clone(),
+        status: AgentTaskOutcomeStatus::Failed,
+        diagnostics: vec![AgentTaskDiagnostic {
+            class: "pi.required_outputs_missing".into(),
+            message: String::new(),
+            data: json!({ "missing_outputs": missing }),
+        }],
+        ..Default::default()
+    };
+    if !resume_turn(&mut probe, request, args, artifacts, 1, command, &|_| {
+        Vec::new()
+    }) {
+        return;
+    }
+    if !result.outputs.is_object() {
+        result.outputs = json!({});
+    }
+    if let Value::Object(supplied) = probe.outputs {
+        for (name, value) in supplied {
+            result.outputs[name.as_str()] = value;
+        }
+    }
+    result.diagnostics.extend(probe.diagnostics);
+}
+
 /// One tool-less resume turn. Returns whether it changed `result`.
 fn resume_turn(
     result: &mut AgentTaskOutcome,

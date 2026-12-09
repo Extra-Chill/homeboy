@@ -2835,11 +2835,8 @@ fn cook_finalization_options_with_receipt(
                 .ok()
                 .flatten()
         });
-        Some(super::cook::draft_title(
-            None,
+        Some(super::cook::form_unavailable_title(
             form.as_ref().and_then(|form| form.specific_title()),
-            tracker_publication_title(&options.identity.initial_plan).as_deref(),
-            options.identity.initial_plan.metadata["cook_goal"].as_str(),
             title_policy,
         )?)
     } else {

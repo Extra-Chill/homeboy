@@ -1265,8 +1265,9 @@ pub fn enrich_dossier(
 
 /// Render the PR body:
 ///
-/// Summary, changes, verification, optional additional test steps, AI assistance,
-/// evidence, then closing references. Gate programs stay in retained evidence.
+/// Closing references first, so the body leads with the task it fixes (#20438),
+/// then summary, changes, verification, optional additional test steps, AI
+/// assistance and evidence. Gate programs stay in retained evidence.
 pub fn render_review_dossier(
     dossier: &AgentTaskReviewDossier,
     profile: &AgentTaskReviewProfile,
@@ -1349,7 +1350,10 @@ pub fn render_review_dossier(
     if !hidden(&AgentTaskReviewSectionId::SourceRelationships)
         && !dossier.source_relationships.is_empty()
     {
-        blocks.push(render_source_relationships(&dossier.source_relationships));
+        blocks.insert(
+            0,
+            render_source_relationships(&dossier.source_relationships),
+        );
     }
     blocks.join("\n\n") + "\n"
 }
@@ -4227,7 +4231,7 @@ mod tests {
         value.ai_assistance.used = false;
         let body = render_review_dossier(&value, &default_profile());
         assert!(!body.contains("Tool:"));
-        assert!(body.ends_with("Closes #8058\n"));
+        assert!(body.starts_with("Closes #8058\n"));
     }
 
     #[test]
@@ -4261,7 +4265,10 @@ mod tests {
             });
         let body = render_review_dossier(&value, &default_profile());
         assert_eq!(body, render_review_dossier(&value, &default_profile()));
-        assert!(body.starts_with("## Summary"), "{body}");
+        assert!(
+            body.starts_with("Closes #8058\nRelates to owner/repo#9\n\n## Summary"),
+            "{body}"
+        );
         assert!(body.contains("- `cargo test dossier`; expect passes."));
         assert!(!body.contains("Publication intent"));
         assert!(body.contains("Closes #8058"));
