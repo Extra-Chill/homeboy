@@ -15332,6 +15332,7 @@ struct CapturePublishRecoveryPerformer {
     draft: std::cell::Cell<bool>,
     create_count: std::cell::Cell<usize>,
     title: std::cell::RefCell<String>,
+    body: std::cell::RefCell<String>,
 }
 
 impl CapturePublishRecoveryPerformer {
@@ -15343,6 +15344,7 @@ impl CapturePublishRecoveryPerformer {
             draft: Default::default(),
             create_count: Default::default(),
             title: Default::default(),
+            body: Default::default(),
         }
     }
 }
@@ -15386,6 +15388,7 @@ impl crate::agent_task_service::CookRecoveryPerformer for CapturePublishRecovery
             .set(self.create_count.get() + backend.create_count);
         if backend.created {
             *self.title.borrow_mut() = backend.title;
+            *self.body.borrow_mut() = backend.body;
         }
         Ok((value, 0))
     }
@@ -16042,6 +16045,124 @@ fn title_less_gated_candidate_publishes_through_recover_title() {
                 }
             }
         }
+    });
+}
+
+/// #20438: a gated candidate whose review form is unavailable (the provider
+/// timed out with a tool call in flight) never publishes under the task's own
+/// title. Publication stops in the recoverable missing-title state, and
+/// `recover --title` publishes a body that starts with the closing reference
+/// for the task's `Fixes` line.
+#[test]
+fn review_form_unavailable_stops_for_recover_title_and_leads_with_fixes_line() {
+    homeboy_core::test_support::with_isolated_home(|_| {
+        let cook_id = "cook-20438";
+        let run_id = "cook-20438-attempt-1";
+        let target = tempfile::tempdir().expect("fixture target");
+        let mut options = batch_cook_options(cook_id, Arc::new(AcceptedDetachedAttemptDispatcher));
+        options.identity.initial_run_id = run_id.to_string();
+        options.identity.initial_plan.tasks[0].executor.model = Some("fixture-model".to_string());
+        options.finalization.title = String::new();
+        // The task's headline is a valid subject, so only the missing form
+        // keeps it from becoming the PR title.
+        options.identity.initial_plan.metadata = serde_json::json!({
+            "cook_goal": "fix(selector): Selector compilation regresses visual parity"
+        });
+        options.identity.initial_plan.tasks[0].instructions =
+            "Fixes https://github.com/Extra-Chill/homeboy/issues/20438\n\nKeep parity.".to_string();
+        options.workspace.source_refs =
+            vec!["https://github.com/Extra-Chill/homeboy/issues/20438".to_string()];
+        let worktree = target.path().join("worktree");
+        std::fs::create_dir(&worktree).unwrap();
+        homeboy_test_support::git::output(&worktree, &["init", "-q"]);
+        homeboy_test_support::git::output(
+            &worktree,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/Extra-Chill/homeboy.git",
+            ],
+        );
+        homeboy_test_support::git::output(
+            &worktree,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "base",
+            ],
+        );
+        persist_initial_recipe(&options).expect("persist recipe");
+        agent_task_lifecycle::submit_plan(&options.identity.initial_plan, Some(run_id))
+            .expect("submit run");
+        agent_task_lifecycle::record_cook_attempt_in_store(
+            &test_lifecycle_store(),
+            cook_id,
+            1,
+            run_id,
+        )
+        .expect("link recipe attempt");
+        seed_substantive_candidate_aggregate(
+            run_id,
+            &options.identity.initial_plan,
+            &target.path().join("candidate.patch"),
+            "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n",
+        );
+        let store = test_lifecycle_store();
+        let plan = store.read_controller_plan(run_id).unwrap();
+        let mut aggregate = store.read_aggregate(run_id).unwrap();
+        aggregate.outcomes[0]
+            .diagnostics
+            .push(crate::agent_task::AgentTaskDiagnostic {
+                class: crate::agent_task_provider::TOOL_CALL_IN_FLIGHT.to_string(),
+                message: "tool call in flight (900000 ms): cargo test".to_string(),
+                data: serde_json::json!({}),
+            });
+        agent_task_lifecycle::record_run_aggregate(run_id, &plan, &aggregate).unwrap();
+        let applied = promotion_with_existing_path(run_id, &worktree);
+        agent_task_lifecycle::record_promotion(run_id, serde_json::to_value(&applied).unwrap())
+            .expect("record verified promotion");
+        let performer = CapturePublishRecoveryPerformer::new(applied);
+        let recover = |title: Option<&str>| {
+            crate::agent_task_service::recover_cook(
+                cook_id,
+                crate::agent_task_service::CookRecoveryRequest {
+                    publish: crate::agent_task_service::CookPublishRequest {
+                        title: title.map(str::to_string),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                &performer,
+            )
+        };
+
+        let refusal = match recover(None) {
+            Err(error) => error.to_string(),
+            Ok((report, _)) => format!("{:?}", report.failure),
+        };
+        assert!(
+            refusal.contains("homeboy agent-task recover <ID> --title"),
+            "{refusal}"
+        );
+        assert!(!performer.created.get(), "no PR under the task's title");
+
+        let (report, exit_code) = recover(Some("fix(selector): keep rule_matches parity"))
+            .expect("recover --title publishes");
+        assert_eq!(exit_code, 0, "{:?}", report.failure);
+        assert!(performer.created.get());
+        assert_eq!(
+            *performer.title.borrow(),
+            "fix(selector): keep rule_matches parity"
+        );
+        let body = performer.body.borrow();
+        assert!(body.starts_with("Closes #20438\n\n## Summary"), "{body}");
     });
 }
 

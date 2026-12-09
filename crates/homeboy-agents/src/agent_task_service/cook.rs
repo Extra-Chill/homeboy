@@ -1610,18 +1610,39 @@ pub(super) fn draft_title(
             .flatten()
             .find(|title| title_policy.accepts(title)),
     };
-    title.map(str::to_string).ok_or_else(|| {
-        let rejected = candidates.into_iter().flatten().next();
-        Error::validation_invalid_argument(
-            "title",
-            format!(
-                "publication needs a conventional commit subject and none was declared; {}. Publish with `homeboy agent-task recover <ID> --title \"<type>(<scope>): <subject>\"`",
-                title_policy.violation()
-            ),
-            rejected.map(str::to_string),
-            None,
-        )
-    })
+    title
+        .map(str::to_string)
+        .ok_or_else(|| missing_title_error(candidates.into_iter().flatten().next(), title_policy))
+}
+
+/// The title of a held draft whose review form is unavailable: only the
+/// agent's own form title. The task issue or goal title is never a stand-in
+/// for a missing form (#20438); without one publication stops in the
+/// recoverable missing-title state `agent-task recover --title` resolves.
+pub(super) fn form_unavailable_title(
+    agent_title: Option<&str>,
+    title_policy: crate::agent_task_review_dossier::PrTitlePolicy,
+) -> Result<String> {
+    let agent = agent_title.map(str::trim).filter(|title| !title.is_empty());
+    agent
+        .filter(|title| title_policy.accepts(title))
+        .map(str::to_string)
+        .ok_or_else(|| missing_title_error(agent, title_policy))
+}
+
+fn missing_title_error(
+    rejected: Option<&str>,
+    title_policy: crate::agent_task_review_dossier::PrTitlePolicy,
+) -> Error {
+    Error::validation_invalid_argument(
+        "title",
+        format!(
+            "publication needs a conventional commit subject and none was declared; {}. Publish with `homeboy agent-task recover <ID> --title \"<type>(<scope>): <subject>\"`",
+            title_policy.violation()
+        ),
+        rejected.map(str::to_string),
+        None,
+    )
 }
 
 #[cfg(test)]
