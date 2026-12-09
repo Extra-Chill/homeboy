@@ -17643,7 +17643,7 @@ fn agent_task_review_dossier_keeps_explicit_closures_without_repro() {
             None,
             "Closes #7",
         ),
-        (None, Some("Fixes #7."), "Closes #7"),
+        (None, Some("Cook-Closes: #7"), "Closes #7"),
         (
             Some("Resolves https://github.com/Extra-Chill/homeboy/issues/7."),
             None,
@@ -17682,6 +17682,46 @@ fn agent_task_review_dossier_keeps_explicit_closures_without_repro() {
             .collect::<Vec<_>>();
         assert_eq!(issue_lines, [expected], "{body}");
     }
+}
+
+#[test]
+fn agent_task_cook_closes_only_task_and_instructed_issues_not_issue_body_prose() {
+    use crate::agent_task_review_dossier::AgentTaskReviewIssueRelationshipKind::Closes;
+
+    let relationships = |prompt: Option<&str>, task_body: &str| {
+        finalization_options_for_task(
+            "",
+            Some("https://github.com/Extra-Chill/homeboy.git"),
+            vec!["https://github.com/Extra-Chill/homeboy/issues/5".into()],
+            prompt,
+            Some(task_body),
+        )
+        .review_dossier
+        .source_relationships
+        .into_iter()
+        .map(|relationship| (relationship.kind, relationship.reference))
+        .collect::<Vec<_>>()
+    };
+
+    // Prose in the task issue body describes history; it closes nothing.
+    assert_eq!(
+        relationships(None, "Evidence: PR #10 fixes #7."),
+        [(Closes, "#5".to_string())]
+    );
+    // The requester's instructions still direct closure.
+    assert_eq!(
+        relationships(Some("Fixes #9"), "Evidence: PR #10 fixes #7."),
+        [(Closes, "#9".to_string()), (Closes, "#5".to_string())]
+    );
+    // An umbrella issue lists what it closes on the explicit marker line.
+    assert_eq!(
+        relationships(None, "PR #10 fixes #7.\n\nCook-Closes: #8, #11"),
+        [
+            (Closes, "#8".to_string()),
+            (Closes, "#11".to_string()),
+            (Closes, "#5".to_string())
+        ]
+    );
 }
 
 #[test]
