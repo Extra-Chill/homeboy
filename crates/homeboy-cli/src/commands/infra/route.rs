@@ -3533,76 +3533,42 @@ impl crate::agents::agent_task_service::AgentTaskCookAttemptDispatcher
                     );
                 }
             });
-            // A queued attempt waits through transient substrate refusals
-            // (pressure, readiness, runtime promotion, runner connect) instead
-            // of terminalizing, while no runner has accepted its job (#17765).
-            agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?.mutate_record(
-                run_id,
-                |record| {
-                    record.metadata["lab_admission_wait"] =
-                        serde_json::json!({ "started_at": chrono::Utc::now().to_rfc3339() });
-                    true
-                },
-            )?;
-            let outcome = homeboy::core::substrate_wait::wait_through(
-                "Lab handoff",
-                homeboy::core::substrate_wait::SUBSTRATE_WAIT_DEADLINE,
-                || false,
-                |error, _| {
-                    if let Ok(store) =
-                        agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()
-                    {
-                        let _ = store.mutate_record(run_id, |record| {
-                            record.metadata["lab_admission_wait"]["blocker"] =
-                                serde_json::json!(error.message);
-                            true
-                        });
-                    }
-                },
-                || {
-                    let outcome = lab_routing::dispatch_lab_offload(
-                        LabRoutingRequest {
-                            placement_decision: placement_decision.clone(),
-                            command: lab_offload_command(&provider_cli.command)?,
-                            normalized_args: &provider_args,
-                            explicit_runner: Some(&self.runner_id),
-                            placement: homeboy::cli_surface::Placement::Lab,
-                            allow_local_fallback: self.allow_local_fallback,
-                            allow_dirty_lab_workspace: self.allow_dirty_lab_workspace,
-                            skip_deps_hydration: self.skip_deps_hydration,
-                            delete_workspace_on_failure: false,
-                            capture_patch: false,
-                            mutation_flag: None,
-                            timeout: None,
-                            placement_outcome_target: Some(
-                                ExecutionPlacementOutcomeTarget::AgentTaskLifecycle { run_id },
-                            ),
-                            detach_after_handoff: self.detach_after_handoff,
-                            output_file_requested: false,
-                            read_only_polling: false,
-                            require_controller_git_bundle: false,
-                            local_output_file: None,
-                            durable_agent_task_plan: Some(&durable_agent_task_plan),
-                            durable_run_id: None,
-                            // A retry's baseline is controller-owned capability, not plan
-                            // data. Stage that exact clean checkout; never substitute the
-                            // controller's original workspace during nested Lab dispatch.
-                            source_path: source_path.as_deref(),
-                            expected_source_snapshot_identity: None,
-                            verified_cook_baseline: verified_cook_baseline.as_ref(),
-                            job_overrides: self.job_overrides.clone(),
-                        },
-                        Some(&self.runner_id),
-                    );
-                    match outcome {
-                        Err(error) if agent_task_lifecycle::preacceptance_retry_safe(run_id)? => {
-                            Err(error)
-                        }
-                        outcome => Ok(outcome),
-                    }
-                },
-            )
-            .and_then(|outcome| outcome);
+            let outcome = await_controller_lab_admission(run_id, &self.runner_id, || {
+                Ok(lab_routing::dispatch_lab_offload(
+                    LabRoutingRequest {
+                        placement_decision: placement_decision.clone(),
+                        command: lab_offload_command(&provider_cli.command)?,
+                        normalized_args: &provider_args,
+                        explicit_runner: Some(&self.runner_id),
+                        placement: homeboy::cli_surface::Placement::Lab,
+                        allow_local_fallback: self.allow_local_fallback,
+                        allow_dirty_lab_workspace: self.allow_dirty_lab_workspace,
+                        skip_deps_hydration: self.skip_deps_hydration,
+                        delete_workspace_on_failure: false,
+                        capture_patch: false,
+                        mutation_flag: None,
+                        timeout: None,
+                        placement_outcome_target: Some(
+                            ExecutionPlacementOutcomeTarget::AgentTaskLifecycle { run_id },
+                        ),
+                        detach_after_handoff: self.detach_after_handoff,
+                        output_file_requested: false,
+                        read_only_polling: false,
+                        require_controller_git_bundle: false,
+                        local_output_file: None,
+                        durable_agent_task_plan: Some(&durable_agent_task_plan),
+                        durable_run_id: None,
+                        // A retry's baseline is controller-owned capability, not plan
+                        // data. Stage that exact clean checkout; never substitute the
+                        // controller's original workspace during nested Lab dispatch.
+                        source_path: source_path.as_deref(),
+                        expected_source_snapshot_identity: None,
+                        verified_cook_baseline: verified_cook_baseline.as_ref(),
+                        job_overrides: self.job_overrides.clone(),
+                    },
+                    Some(&self.runner_id),
+                ))
+            });
             let _ = heartbeat_stop.send(());
             outcome
         });
@@ -3653,18 +3619,79 @@ impl crate::agents::agent_task_service::AgentTaskCookAttemptDispatcher
                     "Inspect the controller-owned attempt with `homeboy agent-task status {run_id}`."
                 )]),
             )),
-            LabRouteOutcome::RunLocal => Err(Error::validation_invalid_argument(
-                "agent-task cook attempt",
-                format!("Lab did not accept controller-owned provider attempt {run_id}"),
-                Some(run_id.to_string()),
-                Some(vec![format!(
-                    "Resolve the Lab handoff, then retry the controller-owned attempt with `homeboy agent-task retry {run_id} --run --runner {}`.",
-                    self.runner_id
-                )]),
+            LabRouteOutcome::RunLocal => Err(controller_attempt_runner_unavailable(
+                run_id,
+                &self.runner_id,
             )),
             LabRouteOutcome::InFlight(_) => Ok(()),
         }
     }
+}
+
+/// Hand a controller-owned Cook attempt to Lab, waiting while no runner has
+/// accepted its job.
+///
+/// A queued attempt waits through transient substrate refusals (pressure,
+/// readiness, runtime promotion, runner connect) instead of terminalizing
+/// (#17765). A `RunLocal` fallback means no Lab runner was eligible; a
+/// controller-owned attempt cannot run on the controller, so it waits for
+/// runner eligibility the same way rather than failing as invalid input
+/// (#20467).
+fn await_controller_lab_admission(
+    run_id: &str,
+    runner_id: &str,
+    mut dispatch: impl FnMut() -> homeboy::core::Result<homeboy::core::Result<LabRouteOutcome>>,
+) -> homeboy::core::Result<LabRouteOutcome> {
+    agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?.mutate_record(
+        run_id,
+        |record| {
+            record.metadata["lab_admission_wait"] =
+                serde_json::json!({ "started_at": chrono::Utc::now().to_rfc3339() });
+            true
+        },
+    )?;
+    homeboy::core::substrate_wait::wait_through(
+        "Lab handoff",
+        homeboy::core::substrate_wait::SUBSTRATE_WAIT_DEADLINE,
+        || false,
+        |error, _| {
+            if let Ok(store) = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment() {
+                let _ = store.mutate_record(run_id, |record| {
+                    record.metadata["lab_admission_wait"]["blocker"] =
+                        serde_json::json!(error.message);
+                    true
+                });
+            }
+        },
+        || match dispatch()? {
+            Ok(LabRouteOutcome::RunLocal) => {
+                Err(controller_attempt_runner_unavailable(run_id, runner_id))
+            }
+            Err(error) if agent_task_lifecycle::preacceptance_retry_safe(run_id)? => Err(error),
+            outcome => Ok(outcome),
+        },
+    )
+    .and_then(|outcome| outcome)
+}
+
+/// The refusal for a controller-owned attempt that Lab could not place on an
+/// eligible runner. It is a retryable runner-ineligibility wait, never invalid
+/// input.
+fn controller_attempt_runner_unavailable(run_id: &str, runner_id: &str) -> Error {
+    Error::new(
+        homeboy::core::ErrorCode::RunnerLabUnavailable,
+        format!(
+            "no eligible Lab runner is currently available for controller-owned provider attempt {run_id}"
+        ),
+        serde_json::json!({
+            "run_id": run_id,
+            "runner_id": runner_id,
+            "runner_eligible": runner_id,
+            "blocker_code": "blocked_runner_unavailable",
+            "execution_step_disposition": "runner_ineligible",
+        }),
+    )
+    .with_retryable(true)
 }
 
 fn finalize_replacement_attempt(
