@@ -431,23 +431,13 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
         value["terminal_outcome"] = json!(outcome);
     }
     attach_gate_cleanup_warnings(&mut value, &record);
-    attach_recorded_gate_and_hydration_evidence(&mut value, &record);
+    attach_dependency_hydration_steps(&mut value, &record);
     super::super::candidate_location::attach_candidate_location(&mut value, &record);
     let mut gate_phases = Vec::new();
     if let Ok(Some(promotion)) = agent_task_service::recorded_promotion_report(&record.metadata) {
         gate_phases = gate_phase_spans::recorded_gate_phases(&promotion);
         if !gate_phases.is_empty() {
             value["gate_phases"] = json!(gate_phases);
-        }
-        let outputs: Vec<_> = promotion
-            .get("deterministic_gates")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(homeboy::agents::agent_task_service::gate_failure_excerpt_from_value)
-            .collect();
-        if !outputs.is_empty() {
-            value["gate_failure_outputs"] = json!(outputs);
         }
     }
     // Opt-in self-review evidence for this run's candidate (#19588).
@@ -499,8 +489,10 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
         })
         .flatten();
     let recovery_prefix = agent_task_service::cook_recovery_command_prefix_for_record(&record);
+    attach_failed_gates(&mut value, &record, gate_failure.as_ref());
     if let Some(failure) = gate_failure {
         project_gate_failure(&mut value, Some(failure));
+        summarize_failed_gates(&mut value, &record);
         if let Some(plan) = recovery_plan {
             attach_gate_recovery_action(&mut value, &plan, &recovery_prefix);
             value["recovery_step"] = json!(plan.step);
@@ -619,7 +611,13 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
         value["summary"].as_str(),
         gate_phase_spans::slowest_recorded_gate_phase_text(&gate_phases),
     ) {
-        value["summary"] = json!(format!("{summary} (slowest gate phase: {slowest})"));
+        let (headline, rest) = summary.split_once('\n').unwrap_or((summary, ""));
+        let rest = if rest.is_empty() {
+            String::new()
+        } else {
+            format!("\n{rest}")
+        };
+        value["summary"] = json!(format!("{headline} (slowest gate phase: {slowest}){rest}"));
     }
     Ok((value, 0))
 }
@@ -868,6 +866,69 @@ pub(in crate::commands::agent_task) fn attach_recorded_gate_and_hydration_eviden
     if !failures.is_empty() {
         value["gate_failures"] = json!(failures);
     }
+    attach_dependency_hydration_steps(value, record);
+}
+
+/// Diagnose's `gates`: each failed gate once, rejecting gate first, and the
+/// only place its full command appears (#20480). `failure` and the prose
+/// fields name the gate by its label.
+fn attach_failed_gates(value: &mut Value, record: &AgentTaskRunRecord, failure: Option<&Value>) {
+    let mut gates = failure.into_iter().cloned().collect::<Vec<_>>();
+    gates.extend(
+        recorded_gate_failure_summaries(record)
+            .into_iter()
+            .filter(|gate| failure.is_none_or(|failure| failure["gate"] != gate["gate"])),
+    );
+    if !gates.is_empty() {
+        value["gates"] = json!(gates);
+    }
+}
+
+/// The human diagnosis of a gate failure: one headline, then one line per
+/// failed gate (label, exit code, last error line). Full commands and output
+/// stay in `gates` and its artifacts (#20480).
+fn summarize_failed_gates(value: &mut Value, record: &AgentTaskRunRecord) {
+    if let Some(failure) = value["failure"].as_object_mut() {
+        failure.remove("command");
+    }
+    let reason = value["failure"]["reason"]
+        .as_str()
+        .unwrap_or("gate_failed")
+        .replace('_', " ");
+    let mut lines = vec![format!(
+        "Cook {}: {} ({reason})",
+        record.metadata["cook_id"]
+            .as_str()
+            .unwrap_or(&record.run_id),
+        value["state"].as_str().unwrap_or("unknown"),
+    )];
+    for (index, gate) in value["gates"].as_array().into_iter().flatten().enumerate() {
+        let dependency = (index == 0)
+            .then(|| value["failure"]["dependency_setup"]["message"].as_str())
+            .flatten();
+        let transport = gate["error_code"]
+            .as_str()
+            .map(|code| format!("{code}: {}", gate["message"].as_str().unwrap_or("")));
+        let cause = dependency
+            .map(str::to_owned)
+            .or(transport)
+            .or_else(|| gate["error_line"].as_str().map(str::to_owned))
+            .or_else(|| gate["message"].as_str().map(str::to_owned))
+            .unwrap_or_else(|| gate["reason"].as_str().unwrap_or("failed").to_string());
+        let exit = gate["exit_code"]
+            .as_i64()
+            .map(|code| format!("  exit {code}"))
+            .unwrap_or_default();
+        lines.push(format!(
+            "  {}{exit}  {cause}",
+            gate["gate"].as_str().unwrap_or("gate")
+        ));
+    }
+    value["summary"] = json!(lines.join("\n"));
+}
+
+/// The Lab dependency installs recorded for the run and its visible gates.
+fn attach_dependency_hydration_steps(value: &mut Value, record: &AgentTaskRunRecord) {
     let mut steps = homeboy::runner::recorded_lab_hydration_steps(&record.run_id)
         .unwrap_or_default()
         .into_iter()

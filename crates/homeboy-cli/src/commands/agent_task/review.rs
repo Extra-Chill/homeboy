@@ -209,8 +209,8 @@ fn compact_review(value: Value, full: bool) -> Value {
                 .map(|gate| {
                     let mut compact =
                         compact_fields(gate, &["id", "name", "status", "exit_code", "command"]);
-                    // The same bounded excerpt `diagnose` reports as
-                    // `gate_failure_outputs`, so a failed gate says why here too.
+                    // The same bounded excerpt `agent-task evidence` reports
+                    // as `gate_failure_outputs`, so a failed gate says why here too.
                     if let Some(output) =
                         homeboy::agents::agent_task_service::gate_failure_excerpt_from_value(gate)
                     {

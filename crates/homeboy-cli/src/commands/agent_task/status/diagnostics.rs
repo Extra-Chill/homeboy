@@ -953,7 +953,7 @@ pub(super) fn gate_failure_diagnostic(failure: &Value) -> CollectedDiagnostic {
             .trim()
             .to_string(),
         source: "gate_failure".to_string(),
-        data: json!({ "command": failure["command"], "artifact": failure["artifact"] }),
+        data: json!({ "artifact": failure["artifact"] }),
     }
 }
 

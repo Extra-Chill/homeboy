@@ -53,8 +53,8 @@ pub struct CookSummaryGate {
     pub state: String,
     pub failing_tests: Vec<String>,
     /// Why a gate that did not succeed failed, skipped or never ran: the
-    /// gate's own bounded summary. The full excerpt is `diagnose`'s
-    /// `gate_failure_outputs`.
+    /// gate's own bounded summary. The full output tail is `diagnose`'s
+    /// `gates`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// Present only on a bench compare gate (`--verify-bench`).

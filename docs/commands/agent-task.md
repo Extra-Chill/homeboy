@@ -1701,8 +1701,20 @@ publishes the actionable fields (`run`, `refs`, `next_actions`, `artifacts`,
 command-only projection.
 
 Diagnosis classifies failures from recorded evidence and never reruns gates.
-`gate_failure_outputs` retains the failed command, exit code, and bounded
-output tail even when the runner is unavailable. Replay admission has an
+`gates` lists each failed gate once, rejecting gate first, with its label,
+reason, exit code, last error line (`error_line`), bounded output tail, artifact
+ref and full command, even when the runner is unavailable. It is the only field
+carrying the gate command; `failure` and the prose fields name the gate by its
+label. A gate whose command spans several lines is labelled `gate-N#N`, never
+by its program. For a gate failure the human summary is one headline, one line
+per failed gate (label, exit code, last error line), then the next command:
+
+```
+Cook <id>: candidate_recoverable (gate failed)
+  gate-1#1  exit 128  fatal: ambiguous argument 'origin/trunk...HEAD': unknown revision
+Next: homeboy agent-task recover <id> --regate
+```
+ Replay admission has an
 independent 500 ms budget; a timeout does not suppress the rest of the diagnosis.
 
 When the recorded failure is an unresolvable base, a merged or closed pull
