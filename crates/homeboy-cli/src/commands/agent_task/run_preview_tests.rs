@@ -364,7 +364,6 @@ fn preview_reports_destination_blockers_without_creating_homeboy_state() {
         assert_eq!(
             error.details["args"],
             serde_json::json!([
-                "--repo <repo> is required when --to-worktree is omitted",
                 "--task-url <url> or --head <branch> is required when --to-worktree is omitted"
             ])
         );

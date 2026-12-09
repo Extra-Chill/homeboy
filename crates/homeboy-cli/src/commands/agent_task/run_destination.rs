@@ -315,8 +315,8 @@ pub(crate) fn resolve_cook_destination_with_component_lint_gate(
 }
 
 /// The destination inputs a Cook needs before anything is admitted: an
-/// explicit `--cwd`/`--to-worktree`, or `--repo` plus `--task-url`/`--head`
-/// to derive one. Admission (including `--detach` submission) and destination
+/// explicit `--cwd`/`--to-worktree`, or `--task-url`/`--head` to derive one.
+/// `--repo` can come from the task URL, so destination resolution checks it. Admission (including `--detach` submission) and destination
 /// resolution both ask this, so a request that can never resolve a destination
 /// is refused before it gets a task ID.
 pub(crate) fn validate_cook_destination_inputs(
@@ -325,21 +325,13 @@ pub(crate) fn validate_cook_destination_inputs(
     if args.dispatch.cwd.is_some() || args.to_worktree.is_some() {
         return Ok(());
     }
-    let mut missing = Vec::new();
-    if args.dispatch.repo.primary().is_none() {
-        missing.push("--repo <repo> is required when --to-worktree is omitted".to_string());
-    }
     if args.dispatch.task_url.is_none() && args.head.is_none() {
-        missing.push(
+        return Err(homeboy::core::Error::validation_missing_argument(vec![
             "--task-url <url> or --head <branch> is required when --to-worktree is omitted"
                 .to_string(),
-        );
+        ]));
     }
-    if missing.is_empty() {
-        Ok(())
-    } else {
-        Err(homeboy::core::Error::validation_missing_argument(missing))
-    }
+    Ok(())
 }
 
 pub(crate) fn resolve_cook_destination(
@@ -392,11 +384,13 @@ pub(crate) fn resolve_cook_destination(
         return Ok(args);
     }
     validate_cook_destination_inputs(&args)?;
-    let repo = args
-        .dispatch
-        .repo
-        .primary()
-        .expect("destination inputs checked");
+    // The repository can come from the task URL, which issue resolution has
+    // applied by now, so it is checked here rather than at admission.
+    let repo = args.dispatch.repo.primary().ok_or_else(|| {
+        homeboy::core::Error::validation_missing_argument(vec![
+            "--repo <repo> is required when --to-worktree is omitted".to_string(),
+        ])
+    })?;
     // The task URL names the branch only when --head is omitted.
     let task_url = args
         .dispatch
