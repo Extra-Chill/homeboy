@@ -3067,7 +3067,7 @@ fn resume_delegates_recovery_while_retry_resolves_the_cook_id() {
 }
 
 #[test]
-fn recover_public_entry_returns_before_blocking_gate_and_records_daemon_result() {
+fn recover_detach_returns_before_blocking_gate_and_records_daemon_result() {
     use homeboy::agents::agent_task_service as service;
     use homeboy::core::daemon::step_job::StepJobDriver;
     use homeboy::core::test_support::ControllerJobHarness;
@@ -3150,6 +3150,7 @@ fn recover_public_entry_returns_before_blocking_gate_and_records_daemon_result()
                             "agent-task",
                             "recover",
                             run_id,
+                            "--detach",
                         ])
                         .unwrap();
                         let crate::cli_surface::Commands::AgentTask(args) = cli.command else {
@@ -3164,6 +3165,16 @@ fn recover_public_entry_returns_before_blocking_gate_and_records_daemon_result()
                         assert!(!release.exists());
                         assert!(started.exists(), "gate is blocked while recover returns");
                         assert!(report["admission"]["job_id"].is_string());
+                        // #20475: `--detach` carries the `cook --detach` receipt.
+                        assert_eq!(report["run_id"], run_id);
+                        assert_eq!(
+                            report["status_command"],
+                            format!("homeboy agent-task status {run_id}")
+                        );
+                        assert_eq!(
+                            report["watch_command"],
+                            format!("homeboy agent-task status {run_id} --watch")
+                        );
                     },
                 );
             },

@@ -1447,7 +1447,12 @@ admission inputs it is refused with guidance to re-run the original
 Continuation, rearm, and regate are admitted through the durable
 daemon execution outbox; the command promptly returns the run,
 selected step, owning job, and `homeboy agent-task status <id>
---watch`.
+--watch`. `--detach` makes that the explicit contract, as for `cook
+--detach`: the receipt also carries the durable `run_id`,
+`status_command` and `watch_command` (printed in the human summary),
+and it cannot be combined with `--wait`, `--preflight` or
+`--cancel-step`. `agent-task status <run_id>` follows the step to its
+terminal result.
 
 A repeated recovery reports `step_in_flight` rather than waiting for
 the owner; its `next_actions` name status/watch, `--cancel-step` and

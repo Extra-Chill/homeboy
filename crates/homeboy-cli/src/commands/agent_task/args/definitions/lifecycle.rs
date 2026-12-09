@@ -279,6 +279,10 @@ pub struct RecoverArgs {
     /// Follow the admitted daemon step (default 30m); timing out never cancels it.
     #[arg(long, value_name = "DURATION", require_equals = true, num_args = 0..=1, default_missing_value = "30m", value_parser = crate::commands::utils::watch::parse_duration_arg, conflicts_with = "preflight")]
     pub wait: Option<std::time::Duration>,
+    /// Return the durable run ID with its status and watch commands as soon
+    /// as the step is admitted; the step continues in its daemon job.
+    #[arg(long, conflicts_with_all = ["wait", "preflight", "cancel_step"])]
+    pub detach: bool,
     /// Longest this client waits for Lab admission or runner capacity before
     /// a gate it runs starts. Past it, queued gate work is withdrawn, no
     /// start fence is kept, and recover exits non-zero. SIGINT/SIGTERM stop
