@@ -2534,8 +2534,10 @@ pub(crate) fn explicit_task_closures<'a>(
     destination: Option<&'a homeboy_core::git::release_download::GitHubRepo>,
 ) -> impl Iterator<Item = AgentTaskReviewIssueRelationship> + 'a {
     static CLOSING: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
-        Regex::new(r"(?i)\b(?:closes|fixes|resolves)\s+`?(#[0-9]+\b|https://[^\s<>()`\]]+)")
-            .expect("valid task closing directive regex")
+        Regex::new(
+            r#"(?i)\b(?:closes|fixes|resolves)\s+[`"'(\[]?(#[0-9]+\b|https://[^\s<>()`"'\[\]]+)"#,
+        )
+        .expect("valid task closing directive regex")
     });
     CLOSING
         .captures_iter(instructions)
@@ -2571,8 +2573,8 @@ fn explicit_closure(
     destination: Option<&homeboy_core::git::release_download::GitHubRepo>,
 ) -> Option<AgentTaskReviewIssueRelationship> {
     let target = target
-        .trim_matches('`')
-        .trim_end_matches(['.', ',', ';', ':']);
+        .trim_start_matches(['`', '"', '\'', '(', '['])
+        .trim_end_matches(['`', '"', '\'', ')', ']', '.', ',', ';', ':']);
     if let Some(digits) = target.strip_prefix('#') {
         return (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())).then(|| {
             AgentTaskReviewIssueRelationship {
