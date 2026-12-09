@@ -2097,12 +2097,46 @@ pub(crate) fn resolve_live_parsed_command_preflight(
     normalized: Vec<String>,
     preflight_input: crate::core::parsed_command_preflight::ParsedCommandPreflightInput,
 ) -> crate::core::Result<crate::core::parsed_command_preflight::ParsedCommandPreflightResult> {
-    let (lab_readiness, selected_runner_id) = parsed_command_runner_evidence(
+    resolve_live_parsed_command_preflight_with(
+        cli,
+        normalized,
+        preflight_input,
+        live_lab_readiness,
+        crate::runner::auto_placement_reconnect::attempt_auto_placement_reconnect,
+    )
+}
+
+/// [`resolve_live_parsed_command_preflight`] with its readiness observation
+/// and bounded reconnect injected.
+fn resolve_live_parsed_command_preflight_with(
+    cli: &Cli,
+    normalized: Vec<String>,
+    preflight_input: crate::core::parsed_command_preflight::ParsedCommandPreflightInput,
+    observe_lab: impl FnOnce(
+        Option<&str>,
+    ) -> crate::core::Result<crate::runner::runners::LabRunnerReadiness>,
+    reconnect: impl FnOnce(
+        &crate::runner::runners::LabRunnerReadiness,
+    ) -> (
+        crate::runner::runners::LabRunnerReadiness,
+        crate::runner::auto_placement_reconnect::AutoPlacementReconnect,
+    ),
+) -> crate::core::Result<crate::core::parsed_command_preflight::ParsedCommandPreflightResult> {
+    let (mut lab_readiness, mut selected_runner_id) = parsed_command_runner_evidence(
         cli,
         &preflight_input,
-        live_lab_readiness,
+        observe_lab,
         crate::runner::lab_runner_wait_target,
     );
+    if reconnect_disconnected_auto_lab(cli, &mut lab_readiness, reconnect)
+        .is_some_and(|attempt| attempt.succeeded)
+    {
+        // Only an unpinned Auto workload reconnects, so the refreshed
+        // readiness names the runner.
+        selected_runner_id = lab_readiness
+            .as_ref()
+            .and_then(|readiness| readiness.selected_runner_id.clone());
+    }
     crate::core::parsed_command_preflight::resolve_with_local_execution_policy(
         normalized,
         preflight_input,
@@ -3070,45 +3104,17 @@ fn preflight_hot_command_with_input(
                     }
                 }
             }
-            // For `--placement auto` specifically, a disconnected runner gets
-            // one bounded reconnect attempt before this command commits to
-            // local execution. Explicit `--runner`/`--placement lab` pin their
-            // own runner and already surface their own connection failure
-            // through their own contract, so this stays scoped to the case
-            // that previously degraded silently (#14730).
-            let mut auto_placement_reconnect_diagnostic: Option<serde_json::Value> = None;
-            if hot_command.lab_offload_supported
-                && cli.runner.is_none()
-                && matches!(cli.placement, crate::cli_surface::Placement::Auto)
-                && lab_readiness.as_ref().is_some_and(|readiness| {
-                    readiness.state == crate::runner::runners::LabRunnerReadinessState::Disconnected
+            let auto_placement_reconnect_diagnostic = hot_command
+                .lab_offload_supported
+                .then(|| {
+                    reconnect_disconnected_auto_lab(
+                        cli,
+                        &mut lab_readiness,
+                        crate::runner::auto_placement_reconnect::attempt_auto_placement_reconnect,
+                    )
                 })
-            {
-                let observed = lab_readiness.take().expect("checked Some above");
-                let (resolved, attempt) =
-                    crate::runner::auto_placement_reconnect::attempt_auto_placement_reconnect(
-                        &observed,
-                    );
-                if attempt.attempted {
-                    eprintln!(
-                        "{}",
-                        if attempt.succeeded {
-                            format!(
-                                "Lab runner `{}` was disconnected; reconnected before dispatch.",
-                                attempt.runner_id.as_deref().unwrap_or("?")
-                            )
-                        } else {
-                            format!(
-                                "Lab runner `{}` was disconnected; a bounded reconnect was attempted and failed ({}).",
-                                attempt.runner_id.as_deref().unwrap_or("?"),
-                                attempt.reason.as_deref().unwrap_or("unknown reason")
-                            )
-                        }
-                    );
-                }
-                auto_placement_reconnect_diagnostic = Some(attempt.to_json());
-                lab_readiness = Some(resolved);
-            }
+                .flatten()
+                .map(|attempt| attempt.to_json());
             // Timestamp the projection after it has completed; it describes the
             // exact inventory consumed by the terminal placement decision.
             let lab_inventory_observed_at_ms = unix_timestamp_ms();
@@ -3362,6 +3368,54 @@ fn wait_for_review_runner_capacity(
             },
         )
     })
+}
+
+/// For `--placement auto` specifically, a disconnected Lab gets one bounded
+/// reconnect attempt before placement refuses with `lab_unavailable` or
+/// commits to local execution. Every live admission path (hot-command
+/// preflight, Cook preview, cook-batch) routes through this, so a Lab daemon
+/// that restarted on a new port after a self-upgrade is re-attached without an
+/// operator `runner connect` (#20460). Explicit `--runner`/`--placement lab`
+/// pin their own runner and surface their own connection failure (#14730).
+fn reconnect_disconnected_auto_lab(
+    cli: &Cli,
+    lab_readiness: &mut Option<crate::runner::runners::LabRunnerReadiness>,
+    reconnect: impl FnOnce(
+        &crate::runner::runners::LabRunnerReadiness,
+    ) -> (
+        crate::runner::runners::LabRunnerReadiness,
+        crate::runner::auto_placement_reconnect::AutoPlacementReconnect,
+    ),
+) -> Option<crate::runner::auto_placement_reconnect::AutoPlacementReconnect> {
+    if cli.runner.is_some()
+        || !matches!(cli.placement, crate::cli_surface::Placement::Auto)
+        || !lab_readiness.as_ref().is_some_and(|readiness| {
+            readiness.state == crate::runner::runners::LabRunnerReadinessState::Disconnected
+        })
+    {
+        return None;
+    }
+    let observed = lab_readiness.take().expect("checked Some above");
+    let (resolved, attempt) = reconnect(&observed);
+    if attempt.attempted {
+        eprintln!(
+            "{}",
+            if attempt.succeeded {
+                format!(
+                    "Lab runner `{}` was disconnected; reconnected before dispatch.",
+                    attempt.runner_id.as_deref().unwrap_or("?")
+                )
+            } else {
+                format!(
+                    "Lab runner `{}` was disconnected; a bounded reconnect was attempted and failed ({}).",
+                    attempt.runner_id.as_deref().unwrap_or("?"),
+                    attempt.reason.as_deref().unwrap_or("unknown reason")
+                )
+            }
+        );
+    }
+    *lab_readiness = Some(resolved);
+    Some(attempt)
 }
 
 fn live_lab_readiness(
@@ -4739,6 +4793,94 @@ mod tests {
             reasons: Vec::new(),
             remediation_commands: Vec::new(),
         }
+    }
+
+    /// #20460: a Lab daemon self-upgrade restarts it on a new loopback port,
+    /// leaving the controller tunnel forwarding to the old one. The next auto
+    /// Cook admission (a preview here, the path that refused with
+    /// `lab_unavailable`) re-attaches the tunnel to the runner's current
+    /// daemon instead of asking the operator for `runner connect`.
+    #[test]
+    fn auto_cook_admission_follows_a_runner_daemon_that_changed_port() {
+        use crate::runner::auto_placement_reconnect::AutoPlacementReconnect;
+        use crate::runner::runners::LabRunnerReadinessState;
+        use std::cell::Cell;
+
+        crate::test_support::with_isolated_home(|_| {
+            // The runner's live daemon port and the port the controller's
+            // tunnel forwards to.
+            let daemon_port = Cell::new(40089_u16);
+            let tunnel_port = Cell::new(40089_u16);
+            let connects = Cell::new(0);
+            let observe = |runner: Option<&str>| {
+                assert_eq!(runner, None, "auto placement pins no runner");
+                Ok(if tunnel_port.get() == daemon_port.get() {
+                    lab_readiness(LabRunnerReadinessState::ConnectedReady)
+                } else {
+                    crate::runner::runners::LabRunnerReadiness {
+                        reasons: vec![
+                            "not_connected".to_string(),
+                            "active_jobs_unavailable".to_string(),
+                        ],
+                        remediation_commands: vec!["homeboy runner connect lab-a".to_string()],
+                        ..lab_readiness(LabRunnerReadinessState::Disconnected)
+                    }
+                })
+            };
+            let reconnect = |observed: &crate::runner::runners::LabRunnerReadiness| {
+                assert_eq!(observed.state, LabRunnerReadinessState::Disconnected);
+                // The existing connect path adopts the runner's live daemon.
+                connects.set(connects.get() + 1);
+                tunnel_port.set(daemon_port.get());
+                (
+                    observe(None).expect("refreshed readiness"),
+                    AutoPlacementReconnect {
+                        attempted: true,
+                        succeeded: true,
+                        runner_id: Some("lab-a".to_string()),
+                        reason: None,
+                    },
+                )
+            };
+            let cli = Cli::parse_from([
+                "homeboy",
+                "--placement",
+                "auto",
+                "agent-task",
+                "cook",
+                "--prompt",
+                "implement the fix",
+                "--to-worktree",
+                "homeboy@cook-routing",
+                "--verify",
+                "cargo test --locked",
+                "--preview",
+            ]);
+            let admit = || {
+                let normalized = vec!["homeboy".to_string()];
+                let input = resource_policy::parsed_command_preflight_input(&cli, &normalized);
+                resolve_live_parsed_command_preflight_with(
+                    &cli, normalized, input, observe, reconnect,
+                )
+            };
+
+            let first = admit().expect("first admission reaches the connected Lab");
+            assert_eq!(first.selected_runner_id.as_deref(), Some("lab-a"));
+            assert_eq!(connects.get(), 0, "a connected Lab needs no reconnect");
+
+            // The runner daemon self-upgrades and binds a new port.
+            daemon_port.set(46053);
+
+            let second =
+                admit().expect("second admission re-attaches instead of refusing lab_unavailable");
+            assert_eq!(second.selected_runner_id.as_deref(), Some("lab-a"));
+            assert_eq!(
+                second.placement.selected,
+                homeboy_lab_contract::EffectiveExecutionPlacement::Lab
+            );
+            assert_eq!(connects.get(), 1);
+            assert_eq!(tunnel_port.get(), 46053);
+        });
     }
 
     #[test]
