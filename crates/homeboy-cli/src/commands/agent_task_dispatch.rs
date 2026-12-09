@@ -196,7 +196,8 @@ pub struct DispatchArgs {
     #[command(flatten)]
     pub repo: CookRepos,
 
-    /// Issue, PR, or tracker URL the task is cooking.
+    /// Issue, PR, or tracker URL the task is cooking. Cook requires this or
+    /// --head when --to-worktree is omitted.
     #[arg(long, value_name = "URL")]
     pub task_url: Option<String>,
 

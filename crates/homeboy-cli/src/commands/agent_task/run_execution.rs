@@ -135,6 +135,7 @@ pub(crate) fn validate_cook_admission(
         .and_then(|repo| repo.as_ref())
         .map(|repo| &repo.component);
     validate_cook_request(args, provenance, PrTitlePolicy::for_component(component))?;
+    super::run_destination::validate_cook_destination_inputs(args)?;
     let repository = repository?;
     validate_existing_cook_destination(args)?;
     Ok(repository)
