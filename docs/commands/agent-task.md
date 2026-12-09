@@ -1522,7 +1522,12 @@ its gates, recovery records the title and admits that continuation
 instead of publishing.
 
 The component's title policy is checked at publication, not before the
-gates. Cook publication reuses the component identity recorded at
+gates. A provider that timed out (for example with a tool call in
+flight) is asked once more, in the same session and without tools, for
+its declared outputs after the process settles. When the review form is
+still unavailable, publication never falls back to the task issue or
+goal title: it stops until `recover <ID> --title` supplies one. Cook PR
+bodies lead with their closing references. Cook publication reuses the component identity recorded at
 admission when available.
 
 A recovery step waiting for Lab admission or a queued runner gate job
