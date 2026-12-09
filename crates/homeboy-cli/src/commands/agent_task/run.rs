@@ -65,6 +65,49 @@ pub(super) fn apply_component_default_verify_gates(
     homeboy::agents::agent_task_service::validate_reviewer_visible_gates(&args.gates.verify, None)
 }
 
+/// The component's declared `default_verify_gates` that the caller's gates do
+/// not contain (#20443). Caller gates replace the defaults, so a Cook can pass
+/// gates that skip a check the component's CI runs. Cook still runs only the
+/// caller's gates; preview and execution name these as a warning. A default
+/// counts as covered when any caller gate program (including snapshotted
+/// `--verify-file` contents) contains its command.
+pub(super) fn caller_skipped_component_default_gates(
+    args: &AgentTaskCookArgs,
+    component: Option<&homeboy::core::component::Component>,
+) -> Vec<String> {
+    let Some(component) = component else {
+        return Vec::new();
+    };
+    if !args.gates.has_deterministic_gate() {
+        return Vec::new();
+    }
+    let caller_gates: Vec<&String> = args
+        .gates
+        .verify
+        .iter()
+        .chain(&args.gates.private_verify)
+        .collect();
+    component
+        .default_verify_gates
+        .iter()
+        .filter(|default| {
+            let default = default.trim();
+            !default.is_empty() && !caller_gates.iter().any(|gate| gate.contains(default))
+        })
+        .cloned()
+        .collect()
+}
+
+/// The stderr warning Cook prints when caller gates skip component defaults.
+pub(super) fn caller_skipped_component_default_gates_warning(skipped: &[String]) -> Option<String> {
+    (!skipped.is_empty()).then(|| {
+        format!(
+            "cook: caller gates skip component default gate(s): {}",
+            skipped.join(", ")
+        )
+    })
+}
+
 /// Add the component's lint gate when it declares lint support (#15888).
 /// Explicit caller gates never suppress it; repository-level checkouts and
 /// `--no-component-lint-gate` do. Runs after destination resolution, because

@@ -841,6 +841,20 @@ fn render_cook_preview_summary(payload: &Value) -> Option<String> {
             ));
         }
     }
+    if let Some(skipped) = resolved
+        .pointer("/gates/skipped_component_defaults")
+        .and_then(Value::as_array)
+        .filter(|skipped| !skipped.is_empty())
+    {
+        let skipped = skipped
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        lines.push(format!(
+            "Gate coverage: caller gates skip component default gate(s): {skipped}"
+        ));
+    }
     if let Some(limit) = resolved
         .pointer("/gates/timeout_seconds")
         .and_then(Value::as_u64)
