@@ -4,6 +4,12 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.539.0] - 2026-12-10
+
+### Added
+- rework stacked PRs on their own base and check gates on base
+- support --detach on recover for long-running regates
+
 ## [0.538.8] - 2026-12-10
 
 ### Changed
