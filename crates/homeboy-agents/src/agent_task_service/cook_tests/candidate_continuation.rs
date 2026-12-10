@@ -81,7 +81,7 @@ fn make_multi_attempt(
     (options, promotion)
 }
 
-struct PublishCandidate(std::sync::Mutex<CaptureBackend>);
+pub(super) struct PublishCandidate(pub(super) std::sync::Mutex<CaptureBackend>);
 impl crate::agent_task_service::CookRecoveryPerformer for PublishCandidate {
     fn preflight_continue_cook(&self, _: &str, _: bool) -> Result<(Value, i32)> {
         panic!("must publish")
@@ -186,7 +186,7 @@ fn multi_attempt_candidate_recoverable_recover_publishes_candidate_sha() {
     });
 }
 
-fn publication_origin(target: &Path) -> tempfile::TempDir {
+pub(super) fn publication_origin(target: &Path) -> tempfile::TempDir {
     let origin = tempfile::tempdir().unwrap();
     homeboy_core::git::run_git_trimmed(origin.path(), &["init", "--bare", "-b", "main"]).unwrap();
     homeboy_core::git::run_git_trimmed(
@@ -203,7 +203,7 @@ fn publication_origin(target: &Path) -> tempfile::TempDir {
     origin
 }
 
-fn assert_published_candidate(
+pub(super) fn assert_published_candidate(
     target: &Path,
     origin: &Path,
     backend: &CaptureBackend,

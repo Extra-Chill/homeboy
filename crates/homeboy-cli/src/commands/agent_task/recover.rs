@@ -35,6 +35,7 @@ pub(super) fn recover(args: RecoverArgs) -> CmdResult<Value> {
     };
     let id = args.id.clone();
     let detach = args.detach;
+    let regate = args.regate;
     let (report, exit_code) =
         match homeboy::core::foreground_wait::with_foreground_wait(policy, || recover_action(args))
         {
@@ -57,7 +58,10 @@ pub(super) fn recover(args: RecoverArgs) -> CmdResult<Value> {
             }
         };
     let exit_code = foreground_stop_exit_code(&report).unwrap_or(exit_code);
-    let report = agent_task_service::ensure_recover_failure_contract(report, exit_code, &id);
+    let mut report = agent_task_service::ensure_recover_failure_contract(report, exit_code, &id);
+    if regate && exit_code != 0 && report["result"].is_null() {
+        report["failure"]["regate_refused"] = Value::Bool(true);
+    }
     Ok((
         if detach && exit_code == 0 && report.is_object() {
             detached_receipt(report, &id)
@@ -140,6 +144,9 @@ fn recover_action(args: RecoverArgs) -> CmdResult<Value> {
             }
         }
         if let Some(receipt) = agent_task_service::recovery_step_in_flight(&id)? {
+            if recovery.regate {
+                return Err(agent_task_service::regate_step_in_flight(&receipt));
+            }
             return Ok((receipt, 0));
         }
     }

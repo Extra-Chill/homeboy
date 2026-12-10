@@ -527,12 +527,16 @@ fn terminal_payload(
             .state
             .as_ref()
             .map(|state| format!("Cook stopped at {}", state.phase.as_str()));
+        let mutation = metadata
+            .summary
+            .why_no_pr
+            .as_deref()
+            .filter(|reason| reason.contains("modified tracked files ("));
         payload = payload.with_fact(
             "Stop reason",
             terminal_work::stop_reason(
-                report
-                    .stop_reason
-                    .as_deref()
+                mutation
+                    .or(report.stop_reason.as_deref())
                     .or(observed.as_deref())
                     .unwrap_or("Cook stopped before completion"),
             ),

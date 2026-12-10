@@ -76,7 +76,8 @@ mod cook_continuation;
 mod cook_feedback;
 mod cook_feedback_work;
 pub use cook_feedback::{
-    submit_cook_feedback, CookFeedbackSubmission, COOK_FEEDBACK_RESULT_SCHEMA,
+    submit_cook_feedback, submit_cook_gate_feedback, CookFeedbackSubmission,
+    COOK_FEEDBACK_RESULT_SCHEMA,
 };
 pub use cook_feedback_work::register_cook_feedback_work;
 mod cook_lineage;

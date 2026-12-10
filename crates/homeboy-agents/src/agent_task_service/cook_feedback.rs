@@ -30,17 +30,81 @@ pub struct CookFeedbackSubmission {
 /// Record the finding and publish its work intent without planning recovery,
 /// probing a runner, or waiting for the daemon to start or accept the job.
 pub fn submit_cook_feedback(submission: CookFeedbackSubmission) -> Result<Value> {
-    record_feedback(submission, true)
+    record_feedback(submission, true, None)
 }
 
-fn record_feedback(submission: CookFeedbackSubmission, queue: bool) -> Result<Value> {
+/// Snapshot and validate a replacement before handing it to the feedback worker.
+/// Without a finding, this changes only gate policy and rescues a red candidate.
+pub fn submit_cook_gate_feedback(
+    cook_id: &str,
+    submission: Option<CookFeedbackSubmission>,
+    gates: crate::agent_task_gate::VerifyGateOptions,
+) -> Result<Value> {
+    let recipes = super::CookRecipeStore::from_current_data_root()?;
+    let recipe = feedback_recipe(&recipes, cook_id)?;
+    let lifecycle = recipes.lifecycle_store();
+    let cook_id = &recipe.cook_id;
+    if lifecycle
+        .read_cook_index(cook_id)?
+        .cancellation_fence
+        .is_some()
+    {
+        return Err(refusal(cook_id, "the Cook mission was cancelled"));
+    }
+    let replacement = super::CookRegateInputs {
+        gates: Some(gates.clone()),
+        ..Default::default()
+    }
+    .recipe_gates(&recipe)?;
+    if replacement.has_npm_run_declaration() {
+        let workspace = recipe.finalization["source_worktree_path"]
+            .as_str()
+            .map(std::path::Path::new)
+            .ok_or_else(|| {
+                Error::invalid_argument_for(
+                    "workspace",
+                    "Cook requires a workspace before gate declaration preflight",
+                    cook_id,
+                )
+            })?;
+        replacement.preflight_declarations(workspace)?;
+    }
+    let reason = submission
+        .as_ref()
+        .map(|finding| finding.text.clone())
+        .unwrap_or_else(|| "cook-feedback --verify".into());
+    let mut payload = json!({"gates": gates, "reason": reason});
+    if let Some(submission) = submission {
+        return record_feedback(submission, true, Some(payload));
+    }
+    let id = format!("cook-gate-policy-{}", uuid::Uuid::new_v4());
+    let id = super::cook_feedback_work::queue_work(&lifecycle, cook_id, id, payload.take())?;
+    Ok(json!({
+        "schema": COOK_FEEDBACK_RESULT_SCHEMA,
+        "cook_id": cook_id,
+        "state": "queued",
+        "recovery": {"intent_id": id, "status": "queued"},
+        "next_action": format!("homeboy agent-task status {cook_id} --watch"),
+    }))
+}
+
+fn feedback_recipe(
+    recipes: &super::CookRecipeStore,
+    id: &str,
+) -> Result<super::AgentTaskCookRecipe> {
+    recipes
+        .load_recipe(id)
+        .or_else(|error| recipes.load_recipe_for_attempt(id, None)?.ok_or(error))
+}
+
+fn record_feedback(
+    submission: CookFeedbackSubmission,
+    queue: bool,
+    gates: Option<Value>,
+) -> Result<Value> {
     let recipes = super::CookRecipeStore::from_current_data_root()?;
     let lifecycle = recipes.lifecycle_store();
-    let recipe = recipes.load_recipe(&submission.cook_id).or_else(|error| {
-        recipes
-            .load_recipe_for_attempt(&submission.cook_id, None)?
-            .ok_or(error)
-    })?;
+    let recipe = feedback_recipe(&recipes, &submission.cook_id)?;
     let cook_id = &recipe.cook_id;
     let index = lifecycle.read_cook_index(cook_id)?;
     let store = CookFeedbackStore::new(lifecycle.data_root());
@@ -107,7 +171,7 @@ fn record_feedback(submission: CookFeedbackSubmission, queue: bool) -> Result<Va
     let mut result = receipt(&feedback, created);
     if feedback.state == FeedbackState::Pending {
         if queue {
-            let id = super::cook_feedback_work::enqueue(&lifecycle, &feedback)?;
+            let id = super::cook_feedback_work::enqueue(&lifecycle, &feedback, gates)?;
             result["recovery"] = json!({"intent_id": id, "status": "queued"});
         } else {
             // Explicit `recover` repair retains its existing synchronous
@@ -190,6 +254,7 @@ pub(super) fn submit_gate_feedback(cook_id: &str, run_id: &str) -> Result<Value>
             ..Default::default()
         },
         false,
+        None,
     )
 }
 

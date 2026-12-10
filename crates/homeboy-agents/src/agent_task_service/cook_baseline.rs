@@ -314,6 +314,10 @@ struct BaselineFacts {
     package_artifacts: Vec<AgentTaskGatePackageArtifactProvenance>,
     #[serde(default)]
     output_tail: String,
+    #[serde(default)]
+    mutation_summary: Option<String>,
+    #[serde(default)]
+    invalid_declaration: bool,
 }
 
 impl BaselineFacts {
@@ -351,6 +355,14 @@ impl BaselineFacts {
                 records
             },
             package_artifacts: gate.environment.package_artifacts.clone(),
+            mutation_summary: super::gate_failure::workspace_mutation_summary(&serde_json::json!({
+                "id": gate.id,
+                "visibility": gate.visibility,
+                "workspace_mutation": gate.workspace_mutation,
+            })),
+            invalid_declaration: gate.failure_evidence.as_ref().is_some_and(|evidence| {
+                evidence.classification == crate::agent_task_gate::AgentTaskGateFailureClassification::GateDeclaration
+            }),
             output_tail: format!("{}\n{}", gate.stdout, gate.stderr)
                 .chars()
                 .rev()
@@ -433,10 +445,17 @@ impl BaselineFacts {
         let comparable_records =
             !self.failure_records.is_empty() && !candidate.failure_records.is_empty();
         let matches = gate.status == AgentTaskGateStatus::Failed
+            && !candidate.invalid_declaration
+            && !self.invalid_declaration
             && ((self.status == AgentTaskGateStatus::Failed
                 && (opaque || (comparable_records && new.is_empty())))
                 || (reproduced_named && new.is_empty()));
-        let diagnostic = Some(format!("{}; inherited failures: {:?}; new failures: {:?}; flaky failures: {:?}; base failures: {:?}; base output tail: {}",
+        let mutation = self
+            .mutation_summary
+            .as_ref()
+            .map(|summary| format!("workspace mutation: {summary}\n"))
+            .unwrap_or_default();
+        let diagnostic = Some(format!("{mutation}{}; inherited failures: {:?}; new failures: {:?}; flaky failures: {:?}; base failures: {:?}; base output tail: {}",
             diagnostic.unwrap_or_default(), inherited, new, flaky, self.failure_records, self.output_tail));
         gate.baseline_comparison = Some(AgentTaskGateBaselineComparison {
             base_ref: base_sha.to_string(),

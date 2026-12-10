@@ -348,6 +348,8 @@ fn repair(child: &mut Child, args: &ShipArgs, sha: &str, message: &str) -> Resul
         text: Some(message.into()),
         file: None,
         stdin: false,
+        verify: Vec::new(),
+        verify_file: Vec::new(),
         author: "homeboy-ship".into(),
         source: "ship".into(),
         idempotency_key: Some(format!("landing-{}-{sha}", child.cook)),

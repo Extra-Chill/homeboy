@@ -81,6 +81,27 @@ pub(crate) fn render_agent_task_summary(
 }
 
 fn render_recover_summary(payload: &Value) -> String {
+    if payload
+        .pointer("/failure/regate_refused")
+        .and_then(Value::as_bool)
+        == Some(true)
+        || payload
+            .pointer("/failure/details/field")
+            .and_then(Value::as_str)
+            == Some("regate")
+    {
+        if let (Some(message), Some(next)) = (
+            payload.pointer("/failure/message").and_then(Value::as_str),
+            payload
+                .pointer("/failure/next_command")
+                .and_then(Value::as_str),
+        ) {
+            return format!(
+                "Refused: {} Next: {next}",
+                message.split_whitespace().collect::<Vec<_>>().join(" ")
+            );
+        }
+    }
     let run_id = string_value(payload, &["run_id"]).unwrap_or("unknown");
     let mut lines = vec![
         format!(

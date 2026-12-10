@@ -464,6 +464,66 @@ impl CookRecipeStore {
             .then_some(recipe))
     }
 
+    /// Replace the declared commands without changing the attempt or its candidate.
+    pub(crate) fn amend_gate_policy(
+        &self,
+        cook_id: &str,
+        inputs: &super::CookRegateInputs,
+        reason: &str,
+    ) -> Result<Value> {
+        let _driver = self.try_acquire_cook_driver(cook_id)?.ok_or_else(|| {
+            Error::invalid_argument_for(
+                "verify",
+                format!("another controller is driving this Cook; wait with `homeboy agent-task status {cook_id} --watch`"),
+                cook_id,
+            )
+        })?;
+        recover_pending_supersession(self, cook_id)?;
+        let mut recipe = self.load_recipe(cook_id)?;
+        let gates = inputs.recipe_gates(&recipe)?;
+        let old = recipe.gate_policy["verify"].clone();
+        let new = serde_json::json!(gates.verify);
+        let mut amendments = recipe.gate_policy["amendments"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let mut policy = serde_json::to_value(&gates)
+            .map_err(|error| Error::internal_json(error.to_string(), None))?;
+        // Placement and supervision overrides are specific to this regate.
+        for field in [
+            "gate_environment",
+            "gate_timeout_seconds",
+            "gate_no_progress_timeout_seconds",
+        ] {
+            if let Some(value) = recipe.gate_policy.get(field) {
+                policy[field] = value.clone();
+            } else if let Some(object) = policy.as_object_mut() {
+                object.remove(field);
+            }
+        }
+        if policy == {
+            let mut previous = recipe.gate_policy.clone();
+            previous
+                .as_object_mut()
+                .expect("gate policy object")
+                .remove("amendments");
+            previous
+        } {
+            return Ok(amendments.last().cloned().unwrap_or(Value::Null));
+        }
+        let amendment = serde_json::json!({
+            "old_commands": old,
+            "new_commands": new,
+            "recorded_at": chrono::Utc::now().to_rfc3339(),
+            "reason": reason,
+        });
+        amendments.push(amendment.clone());
+        policy["amendments"] = Value::Array(amendments);
+        recipe.gate_policy = policy;
+        self.persist_recipe(&recipe)?;
+        Ok(amendment)
+    }
+
     /// Record the operator's title in the same recipe field read by normal
     /// publication. This does not change any provider or gate inputs.
     pub(super) fn record_recovery_publication_title(

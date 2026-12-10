@@ -714,6 +714,15 @@ pub(crate) fn baseline_red_cause(
         .filter_map(|gate| {
             let comparison = gate.baseline_comparison.as_ref()?;
             let visible = gate.visibility == homeboy_core::gate::HomeboyGateVisibility::Visible;
+            if let Some(summary) = comparison
+                .diagnostic
+                .as_deref()
+                .filter(|_| visible)
+                .and_then(|diagnostic| diagnostic.strip_prefix("workspace mutation: "))
+                .and_then(|diagnostic| diagnostic.lines().next())
+            {
+                return Some(summary.to_string());
+            }
             let command = visible
                 .then(|| gate.invocation().ok())
                 .flatten()
@@ -878,6 +887,7 @@ impl CookRegateInputs {
         );
         let mut gates = self.apply(recorded);
         if self.gates.is_some() {
+            super::validate_reviewer_visible_gates(&gates.verify, Some(&recipe.cook_id))?;
             gates.select_extension_inputs()?;
             gates.validate_extension_inputs()?;
         }
@@ -891,14 +901,24 @@ impl CookRegateInputs {
         mut recorded: crate::agent_task_gate::VerifyGateOptions,
     ) -> crate::agent_task_gate::VerifyGateOptions {
         if let Some(replacement) = &self.gates {
-            recorded.verify = replacement.verify.clone();
-            recorded.private_verify = replacement.private_verify.clone();
-            recorded.input_sources = replacement.input_sources.clone();
-            recorded.private_gate_reveal = replacement.private_gate_reveal;
-            recorded.execution_policy = replacement.execution_policy;
-            // Explicit commands replace every recorded command source.
-            recorded.repro = Vec::new();
-            recorded.test_execution_plan = None;
+            if !replacement.verify.is_empty() {
+                recorded.verify = replacement.verify.clone();
+                recorded.repro.clear();
+                recorded.test_execution_plan = None;
+                recorded.input_sources.retain(|source| {
+                    source.visibility != homeboy_core::gate::HomeboyGateVisibility::Visible
+                });
+            }
+            if !replacement.private_verify.is_empty() {
+                recorded.private_verify = replacement.private_verify.clone();
+                recorded.private_gate_reveal = replacement.private_gate_reveal;
+                recorded.input_sources.retain(|source| {
+                    source.visibility != homeboy_core::gate::HomeboyGateVisibility::Private
+                });
+            }
+            recorded
+                .input_sources
+                .extend(replacement.input_sources.clone());
         }
         if let Some(seconds) = self.gate_timeout_seconds {
             recorded.gate_timeout_seconds = seconds;
@@ -1103,24 +1123,31 @@ pub trait CookRecoveryPerformer {
                 None,
             )
         })?;
-        // A committed candidate whose gate dispatch failed before promotion
-        // persisted has no applied promotion to replay: promote it again from
-        // its recorded candidate with its recorded gates (#19427). Operator
-        // replacement commands then run through the normal regate below, so
-        // their proof records the operator authorization and the candidate is
-        // never presented as having passed its declared gates.
+        let gates = inputs.recipe_gates(&recipe)?;
+        // A stranded candidate has no promotion against which to bind an
+        // authorized replacement proof. Establish it with the original policy.
         let stranded = if persisted.is_none() && inputs.external_proof.is_none() {
-            let recorded_gates = CookRegateInputs {
+            let declared = CookRegateInputs {
                 gates: None,
                 ..inputs.clone()
             };
             Some(super::cook_promotion::regate_stranded_candidate(
                 run_id,
-                |gates| recorded_gates.apply(gates),
+                declared.recipe_gates(&recipe)?,
             )?)
         } else {
             None
         };
+        if inputs.gates.is_some() {
+            super::CookRecipeStore::from_current_data_root()?.amend_gate_policy(
+                &recipe.cook_id,
+                inputs,
+                inputs
+                    .interrupted_rerun_authorization
+                    .as_deref()
+                    .unwrap_or("recover --regate"),
+            )?;
+        }
         let report = match (stranded, &inputs.external_proof) {
             (_, Some(proof)) => super::record_replacement_gate_proof(
                 run_id,
@@ -1134,7 +1161,6 @@ pub trait CookRecoveryPerformer {
                 promoted
             }
             _ => {
-                let gates = inputs.recipe_gates(&recipe)?;
                 // A failing or unavailable regate is persisted as the latest gate run
                 // and returned here, so the report names the fresh gates (#18315).
                 super::cook_promotion::regate_candidate_gates(
@@ -2846,6 +2872,16 @@ fn plan_recovery_step(
         !crate::agent_task_feedback::has_pending(&lifecycle, ci["cook_id"].as_str().unwrap_or(id))
     });
     if let Some(ci) = ci_receipt {
+        if regate && !preflight && ci["status"] != super::cook_ci::CI_RETRYING_STATUS {
+            return Err(regate_refusal(
+                id,
+                super::cook_ci::cook_ci_reason(&ci),
+                format!(
+                    "homeboy agent-task recover {}",
+                    homeboy_core::error::posix_quote_arg(id)
+                ),
+            ));
+        }
         if corrected_gates.is_some() {
             return Err(Error::validation_invalid_argument(
                 "verify",
@@ -3085,12 +3121,25 @@ fn plan_recovery_step(
                 "in_flight"
             };
             let next_action = format!("homeboy agent-task status {} --watch", plan.cook_id);
+            let pid = owner
+                .and_then(|owner| owner.owner_pid())
+                .unwrap_or_default();
+            if regate && !preflight {
+                if let Some(receipt) = super::recovery_step_in_flight(&plan.run_id)? {
+                    return Err(super::regate_step_in_flight(&receipt));
+                }
+                return Err(regate_refusal(
+                    id,
+                    format!(
+                        "continuation owner pid {pid} holds Cook attempt `{}`",
+                        plan.run_id
+                    ),
+                    next_action,
+                ));
+            }
             let step = if stall.is_some() {
                 plan.step
             } else {
-                let pid = owner
-                    .and_then(|owner| owner.owner_pid())
-                    .unwrap_or_default();
                 CookRecoveryStep::none(format!(
                     "Continuation owner pid {pid} is in flight; {next_action}"
                 ))
@@ -3191,12 +3240,20 @@ fn plan_recovery_step(
         if let Some(job) = super::cook_promotion::admitted_replacement_gate_job(run_id) {
             if job["running"] == true {
                 report.status = "in_flight".into();
-                report.step = CookRecoveryStep::none(format!(
+                let blocker = format!(
                     "Lab gate job `{}` on runner `{}` was admitted by the daemon and is still running; wait for it: {}",
                     job["job_id"].as_str().unwrap_or_default(),
                     job["runner_id"].as_str().unwrap_or_default(),
                     job["logs_command"].as_str().unwrap_or_default(),
-                ));
+                );
+                if regate && !preflight {
+                    return Err(regate_refusal(
+                        id,
+                        blocker,
+                        format!("homeboy agent-task status {run_id} --watch"),
+                    ));
+                }
+                report.step = CookRecoveryStep::none(blocker);
             }
             // A finished job's receipt is adopted by the regate when it is
             // bound to the recorded candidate and gate commands (#18727).

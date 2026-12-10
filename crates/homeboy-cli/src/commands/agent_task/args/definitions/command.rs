@@ -322,6 +322,12 @@ pub struct CookFeedbackArgs {
     /// Read Markdown feedback from stdin.
     #[arg(long, conflicts_with_all = ["text", "file"])]
     pub stdin: bool,
+    /// Replace the Cook's public deterministic gate commands (repeatable).
+    #[arg(long, conflicts_with = "status")]
+    pub verify: Vec<String>,
+    /// Replace the Cook's public gates with a shell program read from a file (repeatable).
+    #[arg(long, conflicts_with = "status", value_name = "PATH")]
+    pub verify_file: Vec<String>,
     /// Reviewer identity retained with the finding.
     #[arg(long, default_value = "operator")]
     pub author: String,

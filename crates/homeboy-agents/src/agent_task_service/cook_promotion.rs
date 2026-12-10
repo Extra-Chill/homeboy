@@ -3883,6 +3883,20 @@ fn cook_review_dossier_with_stores_and_review_form(
         .cloned()
         .map(AgentTaskReviewEvidence::for_reviewers)
         .collect();
+    if let Ok(recipe) = store.load_recipe(&options.identity.cook_id) {
+        if let Some(amendments) = recipe.gate_policy["amendments"].as_array() {
+            evidence.extend(amendments.iter().map(|amendment| AgentTaskReviewEvidence {
+                summary: homeboy_core::redaction::redact_string(&format!(
+                    "Gate-policy amendment ({}; {}): {} → {}",
+                    amendment["recorded_at"].as_str().unwrap_or_default(),
+                    amendment["reason"].as_str().unwrap_or_default(),
+                    amendment["old_commands"],
+                    amendment["new_commands"],
+                )),
+                url: None,
+            }));
+        }
+    }
     if let Some(form) = review_form {
         evidence.push(AgentTaskReviewEvidence {
             summary: format!(
@@ -6341,9 +6355,7 @@ fn gate_non_execution_diagnostic(diagnostic: &Value) -> bool {
 /// result. No provider work is dispatched.
 pub(crate) fn regate_stranded_candidate(
     run_id: &str,
-    apply_inputs: impl FnOnce(
-        crate::agent_task_gate::VerifyGateOptions,
-    ) -> crate::agent_task_gate::VerifyGateOptions,
+    gates: crate::agent_task_gate::VerifyGateOptions,
 ) -> Result<AgentTaskPromotionReport> {
     let lifecycle_store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
     let record = lifecycle_store.read_record(run_id)?;
@@ -6378,7 +6390,7 @@ pub(crate) fn regate_stranded_candidate(
     let mut options = super::cook_recipe::reconstruct_options_without_dispatcher(&recipe)?;
     options.identity.initial_run_id = run_id.to_string();
     options.identity.initial_plan = attempt.plan.clone();
-    options.gates = apply_inputs(options.gates);
+    options.gates = gates;
     super::cook_gate_setup::promote_with_operation_claim_in_store(
         &lifecycle_store,
         &options,
