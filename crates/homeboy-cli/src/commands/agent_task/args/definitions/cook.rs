@@ -2090,9 +2090,9 @@ pub struct AgentTaskCookArgs {
     /// terminal.
     #[arg(long, value_name = "KEY")]
     pub admission_key: Option<String>,
-    /// Admit this Cook even while another Cook for the same --task-url is in
-    /// flight. Without it, an identical launch follows the in-flight Cook and
-    /// a differing one is refused, naming that Cook and the input that differs.
+    /// Admit an intentional concurrent Cook for the same --task-url instead
+    /// of following an identical launch. Without --head, an issue Cook gets
+    /// its own derived slice head.
     #[arg(long = "allow-concurrent-task")]
     pub allow_concurrent_task: bool,
     /// Require a separate durable acceptance verdict before PR finalization.

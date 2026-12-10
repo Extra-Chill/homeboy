@@ -139,8 +139,10 @@ differing input (`prompt`, `base`, or `gates`; a prompt the in-flight Cook did
 not record counts as different), and the validation error's
 `details.concurrent_task_cook` names that Cook's `cook_id`, `run_id`, `status`,
 `phase`, `differing_input`, `status_command`, and `cancel_command`. Pass
-`--allow-concurrent-task` to admit an intentional second Cook. Fanout workflow
-Cook steps own their per-item identity and are not checked.
+`--allow-concurrent-task` to admit an intentional concurrent Cook even with the
+same prompt. For an issue URL without `--head`, each launch with this flag gets
+its own derived slice head. An explicitly supplied head is left unchanged.
+Fanout workflow Cook steps own their per-item identity and are not checked.
 
 ### Workspaces
 
