@@ -1381,6 +1381,74 @@ fn status_recovers_evicted_terminal_runner_job_from_durable_observation_once() {
     });
 }
 
+#[test]
+fn lifecycle_runner_projection_compacts_remote_result_after_crash_recovery() {
+    with_isolated_home(|_| {
+        let run_id = "cook-remote-result-crash-window";
+        let aggregate = succeeded_aggregate(&test_plan());
+        let snapshot = terminal_child_snapshot(&aggregate);
+        let job_id = snapshot.job.id;
+        record_detached_lab_run(DetachedLabRunRecord {
+            run_id,
+            runner_id: "homeboy-lab",
+            runner_job_id: &job_id.to_string(),
+            remote_workspace: "/runner/workspace/homeboy",
+            remote_command: &["homeboy".into(), "agent-task".into(), "run-plan".into()],
+        })
+        .expect("accepted remote runner job");
+
+        let stdout = serde_json::to_string_pretty(&json!({
+            "schema": "homeboy/command-result/v3",
+            "command": "agent-task",
+            "success": true,
+            "exit_code": 0,
+            "data": aggregate,
+            "runner_diagnostic_output": "runner diagnostic line\n".repeat(4000),
+        }))
+        .unwrap();
+        assert!(stdout.len() >= 80 * 1024);
+        let mut result = snapshot.events[0].clone();
+        result.kind = JobEventKind::Result;
+        result.data = Some(json!({"stdout": stdout, "exit_code": 0, "status": "succeeded"}));
+        rewrite_record_for_test(run_id, |record| {
+            record.metadata["runner_job_status"] = json!(snapshot.job.status);
+            record.observe_runner_job_events(std::slice::from_ref(&result));
+        })
+        .expect("persist terminal result before aggregate projection");
+
+        let store = test_lifecycle_store();
+        assert!(store.job_ledger().unwrap().job(job_id).unwrap().is_none());
+        assert!(store.read_aggregate(run_id).is_err());
+        let pending = store.read_record(run_id).unwrap();
+        let terminal = RunnerJobTerminal::of(&pending).unwrap();
+        assert_eq!(terminal.result.unwrap().data.unwrap()["stdout"], stdout);
+
+        let _provider = RunnerContinuationTestGuard::install(Box::new(ConnectedRunnerProvider));
+        assert_eq!(
+            reconcile_status(run_id).unwrap().state(),
+            RunExecutionState::Succeeded
+        );
+        assert_eq!(store.read_aggregate(run_id).unwrap(), aggregate);
+        let stored = store
+            .open_observation_readonly()
+            .unwrap()
+            .get_run(run_id)
+            .unwrap()
+            .unwrap();
+        let bytes = serde_json::to_vec(&stored.metadata_json).unwrap().len();
+        assert!(
+            bytes < 16 * 1024,
+            "recovered metadata_json is {bytes} bytes"
+        );
+        let terminal = RunnerJobTerminal::of(&store.read_record(run_id).unwrap()).unwrap();
+        let result = terminal.result.unwrap().data.unwrap();
+        assert_eq!(result["exit_code"], 0);
+        assert_eq!(result["status"], "succeeded");
+        let tail = result["stdout"].as_str().unwrap();
+        assert!(!tail.is_empty() && tail.len() <= 2048 && stdout.ends_with(tail));
+    });
+}
+
 fn typed_pre_provider_runner_failure_snapshot(
     status: homeboy_core::api_jobs::JobStatus,
 ) -> homeboy_core::api_jobs::RunnerJobLogSnapshot {

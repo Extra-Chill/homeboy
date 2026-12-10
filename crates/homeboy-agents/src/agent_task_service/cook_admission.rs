@@ -651,6 +651,23 @@ mod tests {
         let context = homeboy_core::test_support::HermeticTestContext::new();
         let store = AgentTaskLifecycleStore::new(context.path_roots());
         let command = vec!["homeboy".to_string(), "agent-task".to_string()];
+        // Project a real aggregate from large run-plan stdout. The diagnostic
+        // padding belongs only to the transport payload, not the aggregate.
+        let stdout = serde_json::to_string_pretty(&json!({
+            "schema": "homeboy/command-result/v3",
+            "command": "agent-task",
+            "success": true,
+            "exit_code": 0,
+            "data": {
+                "schema": "homeboy/agent-task-aggregate/v1",
+                "plan_id": "cook-homeboy",
+                "totals": {"queued": 1, "succeeded": 1, "skipped": 0},
+                "outcomes": [{"task_id": "cook-homeboy", "status": "succeeded"}],
+                "runner_diagnostic_output": "runner diagnostic line\n".repeat(4000),
+            },
+        }))
+        .unwrap();
+        assert!(stdout.len() >= 80 * 1024);
         let cases = [
             (
                 "lab-run-20498-failed",
@@ -669,7 +686,10 @@ mod tests {
                 "lab-run-20498-succeeded",
                 runner_snapshot(
                     JobStatus::Succeeded,
-                    (JobEventKind::Result, json!({"exit_code": 0, "stdout": ""})),
+                    (
+                        JobEventKind::Result,
+                        json!({"exit_code": 0, "status": "succeeded", "stdout": stdout}),
+                    ),
                 ),
             ),
         ];
@@ -710,6 +730,12 @@ mod tests {
         );
         assert!(!super::runner_reported_success(&failed));
         let succeeded = store.read_record("lab-run-20498-succeeded").unwrap();
+        assert_eq!(
+            succeeded.state(),
+            homeboy_lifecycle_contract::RunExecutionState::Succeeded
+        );
+        let aggregate = store.read_aggregate("lab-run-20498-succeeded").unwrap();
+        assert_eq!(aggregate.outcomes[0].task_id, "cook-homeboy");
         assert!(super::runner_reported_success(&succeeded));
         assert!(crate::orchestration::runner_job_failure_blocker(&succeeded).is_none());
     }
