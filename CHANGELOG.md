@@ -4,6 +4,18 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.541.0] - 2026-12-10
+
+### Added
+- end cook-batch as recoverable, not failed, with one summary notification
+
+### Changed
+- read each run record once per Cook recovery plan
+
+### Fixed
+- diagnose shows one line per failed gate and carries the gate command once
+- resolve printed artifact URIs, summarize the real dependency error, retry network setup failures
+
 ## [0.540.0] - 2026-12-10
 
 ### Added
