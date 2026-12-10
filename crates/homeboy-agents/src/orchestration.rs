@@ -5371,13 +5371,7 @@ pub(crate) fn runner_job_failure_blocker(
     let terminal = crate::agent_task_lifecycle::RunnerJobTerminal::of(record)?;
     let data = terminal.error_data()?;
     let details = &data["error_details"];
-    let envelope = details["stdout"].as_str().and_then(|stdout| {
-        let start = stdout
-            .rfind("\n{\n")
-            .map(|index| index + 1)
-            .unwrap_or_else(|| stdout.find('{').unwrap_or(0));
-        serde_json::from_str::<Value>(&stdout[start..]).ok()
-    });
+    let envelope = terminal.error_command_envelope();
     let declared = envelope.as_ref().and_then(|envelope| {
         let message = envelope["diagnostics"]["message"]
             .as_str()
@@ -7853,6 +7847,7 @@ mod tests {
         let mut snapshot = bare_terminal_snapshot("lab-offload-failed", RunExecutionState::Failed);
         let stdout = serde_json::to_string_pretty(&json!({
             "success": false,
+            "data": {"setup_log": "npm ci: fetching package\n".repeat(500)},
             "summary": "Dependency step 'dependency.setup' failed for component 'demo'",
             "diagnostics": {
                 "code": "dependency_step_failed",
@@ -7877,7 +7872,7 @@ mod tests {
             {"kind": "error", "message": "Remote command failed", "data": {
                 "error": "Remote command failed",
                 "error_code": "remote.command_failed",
-                "error_details": {"exit_code": 20, "stdout": format!("{stdout}\n"), "stderr": "HOMEBOY_PROGRESS {}\n"},
+                "error_details": {"exit_code": 20, "stdout": format!("HOMEBOY_PROGRESS {{}}\n{stdout}\n"), "stderr": "HOMEBOY_PROGRESS {}\n"},
             }},
         ]);
         for summary in [false, true] {

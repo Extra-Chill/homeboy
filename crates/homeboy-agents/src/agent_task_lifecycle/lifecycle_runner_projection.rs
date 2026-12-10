@@ -291,7 +291,7 @@ pub(crate) fn reconcile_runner_job_snapshot_in_store(
         // A transport-only terminal result can arrive before the daemon has
         // published the inner agent-task aggregate. Adopt that later evidence
         // when it proves the same controller run rather than losing its patch.
-        if let Some(event) = terminal_runner_lifecycle_event(record, snapshot)? {
+        if let Some(event) = terminal_runner_lifecycle_event(record, &snapshot.events)? {
             let aggregate = projected_runner_aggregate(record, &event.aggregate);
             if lifecycle_store.read_aggregate(&record.run_id).ok().as_ref() != Some(&aggregate) {
                 project_terminal_runner_lifecycle_event_in_store(
@@ -310,7 +310,7 @@ pub(crate) fn reconcile_runner_job_snapshot_in_store(
             | homeboy_core::api_jobs::JobStatus::Failed
             | homeboy_core::api_jobs::JobStatus::Cancelled
     ) {
-        if let Some(event) = terminal_runner_lifecycle_event(record, snapshot)? {
+        if let Some(event) = terminal_runner_lifecycle_event(record, &snapshot.events)? {
             preserve_terminal_runner_identity(record, &event)?;
         }
     }
@@ -322,7 +322,7 @@ pub(crate) fn reconcile_runner_job_snapshot_in_store(
     // Typed terminal evidence is authoritative even when a daemon restart left
     // the denormalized job row queued/running. Consume it before that stale row
     // can refresh the controller heartbeat and resurrect the Cook.
-    if let Some(event) = terminal_runner_lifecycle_event(&reconciled, snapshot)? {
+    if let Some(event) = terminal_runner_lifecycle_event(&reconciled, &snapshot.events)? {
         project_terminal_runner_lifecycle_event_in_store(
             lifecycle_store,
             &mut reconciled,
@@ -533,7 +533,7 @@ pub fn project_terminal_runner_result_in_store(
     } else {
         project_lab_host_telemetry(&mut record, snapshot);
     }
-    if let Some(event) = terminal_runner_lifecycle_event(&record, snapshot)? {
+    if let Some(event) = terminal_runner_lifecycle_event(&record, &snapshot.events)? {
         let aggregate = projected_runner_aggregate(&record, &event.aggregate);
         if lifecycle_store.read_aggregate(&record.run_id).ok().as_ref() == Some(&aggregate) {
             return Ok(false);
@@ -699,14 +699,14 @@ fn project_terminal_runner_job_snapshot(
 /// as pending; foreground explicit runner execution projects it directly.
 fn terminal_runner_lifecycle_event(
     record: &AgentTaskRunRecord,
-    snapshot: &homeboy_core::api_jobs::RunnerJobLogSnapshot,
+    events: &[homeboy_core::api_jobs::JobEvent],
 ) -> Result<
     Option<crate::agent_task_lifecycle::agent_task_lifecycle_event::AgentTaskRunPlanLifecycleEvent>,
 > {
     let runner_id = record.runner_id().unwrap_or_default();
     let runner_job_id = record.runner_job_id().unwrap_or_default();
     if let Some(event) = crate::agent_task_lifecycle::agent_task_lifecycle_event::agent_task_run_plan_lifecycle_event_from_persisted_job_events(
-        &snapshot.events,
+        events,
         runner_id,
         runner_job_id,
         &record.run_id,
@@ -714,7 +714,7 @@ fn terminal_runner_lifecycle_event(
         return Ok(Some(event));
     }
     Ok(crate::agent_task_lifecycle::agent_task_lifecycle_event::agent_task_run_plan_lifecycle_event_from_job_events(
-        Some(&snapshot.events),
+        Some(events),
     ))
 }
 
@@ -781,22 +781,11 @@ pub(crate) fn project_persisted_terminal_runner_events_in_store(
     let Some(runner_job_id) = record.runner_job_id() else {
         return Ok(false);
     };
-    let Some(terminal) =
-        RunnerJobTerminal::of(record).filter(|terminal| terminal.belongs_to(runner_job_id))
-    else {
-        return Ok(false);
-    };
-    let events = terminal.events();
-    let event = crate::agent_task_lifecycle::agent_task_lifecycle_event::agent_task_run_plan_lifecycle_event_from_persisted_job_events(
-        &events,
-        record.runner_id().unwrap_or_default(),
-        runner_job_id,
-        &record.run_id,
-    )?
-    .or_else(|| {
-        crate::agent_task_lifecycle::agent_task_lifecycle_event::agent_task_run_plan_lifecycle_event_from_job_events(Some(&events))
-    });
-    if let Some(event) = event {
+    let events = uuid::Uuid::parse_str(runner_job_id)
+        .ok()
+        .and_then(|job_id| lifecycle_store.job_ledger()?.events(job_id).ok().flatten())
+        .unwrap_or_default();
+    if let Some(event) = terminal_runner_lifecycle_event(record, &events)? {
         validate_terminal_child_event_identity(record, &event)?;
         let aggregate = projected_runner_aggregate(record, &event.aggregate);
         if lifecycle_store.read_aggregate(&record.run_id).ok().as_ref() == Some(&aggregate) {
@@ -804,6 +793,7 @@ pub(crate) fn project_persisted_terminal_runner_events_in_store(
         }
         let projection_plan = aggregate_projection_plan_from_outcomes(&aggregate);
         record_verified_lab_placement_outcome(record)?;
+        record.observe_runner_job_events(&events);
         record.ensure_metadata_object().insert(
             "terminal_transport_recovery".to_string(),
             json!("persisted_runner_job_events"),
@@ -819,7 +809,12 @@ pub(crate) fn project_persisted_terminal_runner_events_in_store(
         return Ok(true);
     }
 
-    // The stored projection already reached the ledger when it was observed.
+    // With no authoritative aggregate, use only the retained terminal facts.
+    let Some(terminal) =
+        RunnerJobTerminal::of(record).filter(|terminal| terminal.belongs_to(runner_job_id))
+    else {
+        return Ok(false);
+    };
     project_terminal_runner_pre_provider_failure_in_store(lifecycle_store, record, &terminal, &[])
 }
 

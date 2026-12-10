@@ -137,18 +137,30 @@ pub fn seed_status_purity_fixtures_for_test() -> super::Result<Vec<StatusPurityF
 
     let lab_run = "purity-pending-runner-snapshot";
     let command = vec!["homeboy".to_string(), "agent-task".to_string()];
+    let jobs =
+        homeboy_core::api_jobs::JobStore::open_without_reconciliation(store.observation_db_path())?;
+    let job = jobs.create_running("runner.exec");
     record_detached_lab_run(DetachedLabRunRecord {
         run_id: lab_run,
         runner_id: "homeboy-lab",
-        runner_job_id: PURITY_RUNNER_JOB_ID,
+        runner_job_id: &job.id.to_string(),
         remote_workspace: "/runner/workspace/homeboy",
         remote_command: &command,
     })?;
-    let (status, events) = terminal_runner_observation(lab_run, &purity_aggregate(&plan));
-    rewrite_record_for_test(lab_run, |record| {
-        record.metadata["runner_job_status"] = status.clone();
-        record.observe_runner_job_events(&events);
-    })?;
+    homeboy_core::test_support::complete_job(
+        &jobs,
+        job.id,
+        serde_json::json!({
+            "schema": "homeboy/agent-task-run-plan-lifecycle-event/v1",
+            "identity": {
+                "runner_id": "homeboy-lab",
+                "runner_job_id": job.id,
+                "persisted_run_id": lab_run,
+                "run_id": lab_run,
+            },
+            "aggregate": purity_aggregate(&plan),
+        }),
+    )?;
     push("pending_runner_snapshot", lab_run);
 
     for (label, cook_id, run_id, outcome) in [
@@ -208,8 +220,6 @@ pub fn seed_status_purity_fixtures_for_test() -> super::Result<Vec<StatusPurityF
     push("gate_refused_cook_after_no_change_retry", no_change_retry);
     Ok(fixtures)
 }
-
-const PURITY_RUNNER_JOB_ID: &str = "00000000-0000-0000-0000-000000015718";
 
 fn seed_terminal_cook_attempts(
     store: &AgentTaskLifecycleStore,
@@ -327,34 +337,4 @@ fn purity_aggregate(
         artifact_bindings: Vec::new(),
         queue: Default::default(),
     }
-}
-
-/// A terminal runner job observation persisted on the record but not yet
-/// projected into it: the shape a controller sees after the daemon evicted the
-/// completed job (`project_persisted_terminal_runner_events_in_store`).
-fn terminal_runner_observation(
-    run_id: &str,
-    aggregate: &crate::agent_task_scheduler::AgentTaskAggregate,
-) -> (serde_json::Value, Vec<homeboy_core::api_jobs::JobEvent>) {
-    (
-        serde_json::json!("succeeded"),
-        serde_json::from_value(serde_json::json!([{
-            "sequence": 1,
-            "job_id": PURITY_RUNNER_JOB_ID,
-            "kind": "result",
-            "timestamp_ms": 2,
-            "message": "agent-task lifecycle event",
-            "data": {
-                "schema": "homeboy/agent-task-run-plan-lifecycle-event/v1",
-                "identity": {
-                    "runner_id": "homeboy-lab",
-                    "runner_job_id": PURITY_RUNNER_JOB_ID,
-                    "persisted_run_id": run_id,
-                    "run_id": run_id,
-                },
-                "aggregate": aggregate,
-            },
-        }]))
-        .expect("terminal runner events deserialize"),
-    )
 }

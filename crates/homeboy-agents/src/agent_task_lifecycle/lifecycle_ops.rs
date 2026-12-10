@@ -5004,11 +5004,8 @@ fn reconcile_resolved_run_state_in_store(
     {
         record = lifecycle_store.read_record(resolved_run_id)?;
     }
-    // A daemon can evict a completed job from its active store before a restarted
-    // controller observes it. The terminal event log already mirrored into this
-    // observation record is sufficient to recover the aggregate and artifacts.
-    // Consume it before querying the live runner, which is no longer authority
-    // once its active entry has been evicted.
+    // Recover the aggregate and artifacts from the local daemon's retained job
+    // log before querying the live runner. The record only keeps terminal facts.
     if project_persisted_terminal_runner_events_in_store(lifecycle_store, &mut record)? {
         record = lifecycle_store.read_record(resolved_run_id)?;
     }
