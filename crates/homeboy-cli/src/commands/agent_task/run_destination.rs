@@ -846,15 +846,21 @@ pub(super) fn resolve_cook_pull_request(args: &mut AgentTaskCookArgs) -> homeboy
         }
     }
     for (flag, explicit, canonical) in [("base", &args.base, &base), ("head", &args.head, &head)] {
-        if explicit.as_deref().is_some_and(|value| value != canonical) {
+        if let Some(value) = explicit.as_deref().filter(|value| value != canonical) {
             return Err(homeboy::core::Error::validation_invalid_argument(
                 flag,
-                format!("explicit Cook --{flag} must match the existing pull request {flag}"),
+                format!(
+                    "explicit Cook --{flag} {value} does not match pull request {url}'s {flag} {canonical}"
+                ),
                 explicit.clone(),
                 None,
             ));
         }
     }
+    // A PR given directly is reworked on its own base, which may be another
+    // slice branch (#20477).
+    args.issue_resolution
+        .get_or_insert_with(|| json!({"route": "pr_rework", "pr_url": url}));
     // Without a supplied checkout, the PR head determines the provider handle.
     if args.dispatch.workspace.is_none() && args.dispatch.cwd.is_none() {
         if let Some(repo) = cook_provision_repository(args) {
@@ -1035,29 +1041,15 @@ pub(super) fn cook_pull_request_refs(url: &str) -> homeboy::core::Result<CookPul
             .filter(|name| !name.trim().is_empty())
             .map(str::to_owned)
     };
-    let (Some(base), Some(head), Some(default)) = (
-        branch(&pr["base"]["ref"]),
-        branch(&pr["head"]["ref"]),
-        branch(&pr["base"]["repo"]["default_branch"]),
-    ) else {
+    // A stacked PR targets another slice branch; Cook reworks it on that base.
+    let (Some(base), Some(head)) = (branch(&pr["base"]["ref"]), branch(&pr["head"]["ref"])) else {
         return Err(homeboy::core::Error::validation_invalid_argument(
             "task_url",
-            "pull request lookup returned no canonical base, head, or repository default branch",
+            "pull request lookup returned no canonical base or head",
             Some(url.to_string()),
             None,
         ));
     };
-    if base != default {
-        return Err(homeboy::core::Error::validation_invalid_argument(
-            "task_url",
-            format!("PR targets branch {base}, not the default branch ({default})"),
-            Some(url.to_string()),
-            None,
-        )
-        .with_hint(format!(
-            "After the parent branch is merged, retarget the PR to {default} on GitHub and rerun Cook."
-        )));
-    }
     // REST reports a deleted head repository (or fork) as `head.repo: null`.
     if pr["head"].get("repo").is_some_and(Value::is_null) {
         return Err(pull_request_head_refusal(
@@ -1117,14 +1109,19 @@ pub(super) fn validate_cook_base_before_provisioning(
         .map(|repo| repo.remote.clone())
         .unwrap_or_else(|| homeboy::core::git::resolve_default_remote(&path));
     let remote_base = format!("{remote}/{base}");
-    if homeboy::core::git::output_optional(
-        &path,
-        &["rev-parse", "--verify", "--quiet", &remote_base],
-    )
-    .is_some()
-        || homeboy::core::git::output_optional(&path, &["rev-parse", "--verify", "--quiet", base])
+    let resolves = || {
+        homeboy::core::git::output_optional(
+            &path,
+            &["rev-parse", "--verify", "--quiet", &remote_base],
+        )
+        .is_some()
+            || homeboy::core::git::output_optional(
+                &path,
+                &["rev-parse", "--verify", "--quiet", base],
+            )
             .is_some()
-    {
+    };
+    if resolves() {
         return Ok(());
     }
     let pull_request = args
@@ -1132,6 +1129,23 @@ pub(super) fn validate_cook_base_before_provisioning(
         .task_url
         .as_deref()
         .filter(|url| homeboy::agents::agent_task_service::is_github_pull_request_url(url));
+    // A stacked PR's base is another slice branch this checkout may never
+    // have fetched (#20477).
+    if pull_request.is_some() {
+        let _ = homeboy::core::git::run_git(
+            &path,
+            &[
+                "fetch",
+                "--quiet",
+                &remote,
+                &format!("+refs/heads/{base}:refs/remotes/{remote}/{base}"),
+            ],
+            "git fetch pull request base",
+        );
+        if resolves() {
+            return Ok(());
+        }
+    }
     let replay_argv = if pull_request.is_none() {
         homeboy::core::git::default_branch_name(&path)
             .map(|corrected| corrected_cook_base_replay_argv(args, &corrected))

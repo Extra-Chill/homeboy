@@ -379,6 +379,11 @@ pub struct VerifyGateArgs {
     /// program runs under non-login POSIX `sh -c` (dash on Debian/Ubuntu) and a shebang
     /// is ignored, so bash-only syntax such as `set -o pipefail` fails as an
     /// invalid gate declaration; call `bash` explicitly when you need it.
+    ///
+    /// Every gate checkout carries `origin/<base>` at the Cook's base commit
+    /// (a reworked PR's own base), so `git diff origin/<base>...HEAD` and
+    /// `--changed-since origin/<base>` resolve on local and Lab runs alike.
+    /// `__HOMEBOY_COOK_BASE_SHA__` in a gate names the same commit.
     #[arg(long = "verify-file", value_name = "PATH", value_hint = clap::ValueHint::FilePath)]
     pub verify_file: Vec<String>,
     /// Like `--verify`, but the command's output is treated as private: only a
@@ -954,6 +959,8 @@ impl From<VerifyGateArgs> for VerifyGateOptions {
                     .into_iter()
                     .map(|(cpus, command)| (command, cpus))
                     .collect(),
+                // Bound once the candidate's base is known (#16888).
+                base_ref: None,
             },
             gate_toolchains: args
                 .gate_toolchains
@@ -1928,6 +1935,11 @@ pub struct AgentTaskCookArgs {
     /// command; `--output <path>` writes JSON.
     #[arg(long)]
     pub preview: bool,
+    /// With --preview, run the declared gates once on the resolved base in a
+    /// throwaway checkout, before any provider work. A gate red on base fails
+    /// the preview, naming the gate and its last error line.
+    #[arg(long = "check-gates", requires = "preview")]
+    pub check_gates: bool,
     /// Return only the durable Cook ID.
     #[arg(long, conflicts_with_all = ["preview", "cook_id"])]
     pub detach: bool,

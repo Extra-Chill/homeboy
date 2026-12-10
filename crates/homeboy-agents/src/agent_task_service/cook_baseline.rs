@@ -742,6 +742,11 @@ pub(crate) fn admit_base_gates_observed(
     let mut environment = gates.gate_environment.clone();
     environment.admitted_component_id =
         super::cook::cook_repository_identity_component_id(&options.identity.initial_plan);
+    environment.base_ref = Some(crate::agent_task_gate::AgentTaskGateBaseRef {
+        branch: options.finalization.base.clone(),
+        sha: base_sha.to_string(),
+    })
+    .filter(|base| !base.branch.trim().is_empty());
     let component = environment.admitted_component_id.clone();
     let identity = base_observation_identity(root, root, component.as_deref());
     let key = base_admission_key(&identity, base_sha, &gates);
@@ -1005,6 +1010,127 @@ pub(crate) fn admit_base_gates_observed(
         },
     )?;
     Ok(results)
+}
+
+/// Run the declared gate set once on `base_sha` in a throwaway checkout,
+/// before any provider work (#16888). The checkout carries
+/// `origin/<base_branch>` at the base, as every gate checkout does. Repro and
+/// bench gates are excluded, as in base admission: they are expected to
+/// differ on base. The first gate that is red on base is an error naming its
+/// last error line; otherwise each gate's duration is returned.
+pub fn check_gates_on_base(
+    repository_root: &std::path::Path,
+    gates: &VerifyGateOptions,
+    base_branch: &str,
+    base_sha: &str,
+) -> Result<Value> {
+    let mut environment = gates.gate_environment.clone();
+    environment.base_ref = Some(crate::agent_task_gate::AgentTaskGateBaseRef {
+        branch: base_branch.to_string(),
+        sha: base_sha.to_string(),
+    });
+    let component = environment.admitted_component_id.clone();
+    with_detached_base_checkout(repository_root, base_sha, |base| {
+        let gate_commands: Vec<(String, crate::agent_task_gate::AgentTaskGateVisibility)> = gates
+            .verify
+            .iter()
+            .filter(|command| crate::agent_task_gate::base_explainable(command, &gates.repro))
+            .map(|command| {
+                (
+                    command,
+                    crate::agent_task_gate::AgentTaskGateVisibility::Visible,
+                )
+            })
+            .chain(gates.private_verify.iter().map(|command| {
+                (
+                    command,
+                    crate::agent_task_gate::AgentTaskGateVisibility::Private,
+                )
+            }))
+            .map(|(command, visibility)| {
+                let command = command.replace("__HOMEBOY_COOK_BASE_SHA__", base_sha);
+                let command = match gates.linked_components.as_ref() {
+                    Some(linked) => linked.bind_placeholders(&command, base),
+                    None => command,
+                };
+                (command, visibility)
+            })
+            .collect();
+        let commands: Vec<String> = gate_commands
+            .iter()
+            .map(|(command, _)| command.clone())
+            .collect();
+        hydrate_base_gate_workspace(
+            base,
+            &environment,
+            component.as_deref(),
+            &commands,
+            gates.gate_timeout(),
+        )?;
+        let mut results = Vec::new();
+        for (index, (command, visibility)) in gate_commands.iter().enumerate() {
+            let run_dir = homeboy_core::engine::run_dir::RunDir::create()?;
+            let started = std::time::Instant::now();
+            let report = homeboy_core::engine::invocation::InvocationGuard::acquire(
+                &run_dir,
+                &homeboy_core::engine::invocation::InvocationRequirements::default(),
+            )
+            .and_then(|runtime| {
+                run_gate_command_with_timeout(
+                    base,
+                    index + 1,
+                    command,
+                    *visibility,
+                    gates.private_gate_reveal,
+                    &runtime.context().tmp_dir,
+                    gates.gate_timeout(),
+                    &environment,
+                    &gates.gate_package_artifacts,
+                )
+            });
+            run_dir.finish(report.is_ok());
+            let report = report?;
+            let duration_ms = started.elapsed().as_millis();
+            if report.status != AgentTaskGateStatus::Succeeded {
+                let last_line = format!("{}\n{}", report.stdout, report.stderr)
+                    .lines()
+                    .map(str::trim)
+                    .rfind(|line| !line.is_empty())
+                    .unwrap_or("no output")
+                    .to_string();
+                let mut error = Error::validation_invalid_argument(
+                    "verify",
+                    format!(
+                        "gate {} is red on base {base_sha}: {last_line}",
+                        report.id
+                    ),
+                    None,
+                    None,
+                )
+                .with_hint(
+                    "Fix the gate so it passes on base, or declare a gate the change must turn green as --repro.",
+                );
+                error.details["base_gate"] = serde_json::json!({
+                    "gate": report.id,
+                    "base": base_branch,
+                    "base_sha": base_sha,
+                    "exit_code": report.exit_code,
+                    "duration_ms": duration_ms,
+                });
+                return Err(error);
+            }
+            results.push(serde_json::json!({
+                "gate": report.id,
+                "status": "passed",
+                "duration_ms": duration_ms,
+            }));
+        }
+        Ok(serde_json::json!({
+            "base": base_branch,
+            "base_sha": base_sha,
+            "gates": results,
+        }))
+    })
 }
 
 /// The Cook that owns a base-gate admission lock, recorded beside the lock so

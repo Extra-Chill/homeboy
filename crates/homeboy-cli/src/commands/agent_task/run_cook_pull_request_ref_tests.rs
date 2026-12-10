@@ -340,7 +340,7 @@ fn cook_pr_refs_resolve_for_linked_worktree_and_repo_preview_with_fake_gh() {
             assert!(
                 error
                     .message
-                    .contains("must match the existing pull request"),
+                    .contains("--base other does not match pull request"),
                 "{error:?}"
             );
         }

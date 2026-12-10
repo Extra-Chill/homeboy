@@ -181,6 +181,10 @@ pub struct AgentTaskBatchPreflightArgs {
     /// Lab runner the children run on; its gates are preflighted there.
     #[arg(long = "lab-runner", value_name = "RUNNER_ID")]
     pub lab_runner: Option<String>,
+    /// Base branch the children are cut from; its gates must pass there
+    /// (default: the repository default branch).
+    #[arg(long = "base", value_name = "BRANCH")]
+    pub base: Option<String>,
     #[command(flatten)]
     pub cook: CookOptions,
 }

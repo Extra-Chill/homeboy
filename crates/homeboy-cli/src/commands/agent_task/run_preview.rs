@@ -167,6 +167,16 @@ pub(crate) fn preview_cook(
         )?);
     record_preview_phase(&mut progress, "gate_executable_preflight");
     preview_gate_executable_preflight(&args, &placement)?;
+    let base_gate_check = if args.check_gates {
+        record_preview_phase(&mut progress, "base_gate_check");
+        Some(with_preview_heartbeat(
+            &mut progress,
+            "base_gate_check",
+            || preview_base_gate_check(&args, &placement),
+        )?)
+    } else {
+        None
+    };
     if args.self_review.self_review.is_some() {
         record_preview_phase(&mut progress, "self_review_preflight");
         with_preview_heartbeat(&mut progress, "self_review_preflight", || {
@@ -265,10 +275,77 @@ pub(crate) fn preview_cook(
     resolved["notification_resolution"] = serde_json::to_value(notification_resolution)
         .map_err(|error| homeboy::core::Error::internal_json(error.to_string(), None))?;
     attach_preview_staging_component(&mut resolved, staging_component.as_ref());
+    if let Some(check) = base_gate_check {
+        resolved["gates"]["base_check"] = check;
+    }
     Ok((
         cook_preview_result(resolved, progress, replay, None, None),
         0,
     ))
+}
+
+/// `--preview --check-gates`: the declared gates, run once on the resolved
+/// base before any provider work (#16888).
+fn preview_base_gate_check(
+    args: &AgentTaskCookArgs,
+    placement: &Value,
+) -> homeboy::core::Result<Value> {
+    let (mut gates, workspace) = cook_preflight_gates(args)?;
+    apply_preview_gate_runner(&mut gates, placement);
+    let base = args.base.as_deref().ok_or_else(|| {
+        homeboy::core::Error::validation_missing_argument(vec![
+            "--check-gates needs a resolved Cook base; pass --base".to_string(),
+        ])
+    })?;
+    let base_sha = match args.prepared_base_sha.clone() {
+        Some(sha) => sha,
+        None => check_gates_base_sha(&workspace, base)?,
+    };
+    check_cook_gates_on_base(&workspace, &gates, base, &base_sha)
+}
+
+/// The commit `base` names in `workspace`: its `origin/` tracking ref, else
+/// the local branch.
+pub(super) fn check_gates_base_sha(workspace: &Path, base: &str) -> homeboy::core::Result<String> {
+    [format!("origin/{base}"), base.to_string()]
+        .iter()
+        .find_map(|candidate| {
+            homeboy::core::git::output_optional(
+                workspace,
+                &[
+                    "rev-parse",
+                    "--verify",
+                    "--quiet",
+                    &format!("{candidate}^{{commit}}"),
+                ],
+            )
+        })
+        .map(|sha| sha.trim().to_string())
+        .ok_or_else(|| {
+            homeboy::core::Error::validation_invalid_argument(
+                "base",
+                format!(
+                    "Cook base `{base}` does not resolve in {}",
+                    workspace.display()
+                ),
+                Some(base.to_string()),
+                None,
+            )
+        })
+}
+
+/// Run the gate set on `base_sha` and time the whole check.
+pub(super) fn check_cook_gates_on_base(
+    workspace: &Path,
+    gates: &homeboy::agents::agent_task_gate::VerifyGateOptions,
+    base: &str,
+    base_sha: &str,
+) -> homeboy::core::Result<Value> {
+    let started = std::time::Instant::now();
+    let mut check =
+        homeboy::agents::agent_task_service::check_gates_on_base(workspace, gates, base, base_sha)?;
+    check["duration_ms"] = serde_json::json!(started.elapsed().as_millis() as u64);
+    Ok(check)
 }
 
 pub(super) fn preflight_cook_gates(args: &AgentTaskCookArgs) -> homeboy::core::Result<()> {

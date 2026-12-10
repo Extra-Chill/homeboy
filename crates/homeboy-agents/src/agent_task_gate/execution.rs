@@ -654,6 +654,9 @@ pub(super) fn run_gate_argv_local(
             ));
         }
     }
+    if let Some(base) = &gate_environment.base_ref {
+        base.materialize(cwd);
+    }
     let mut process = Command::new(&command_vec[0]);
     process
         .args(&command_vec[1..])
