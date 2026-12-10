@@ -487,7 +487,7 @@ fn assert_detached_cook_materializes_attempt(force_pressure: bool) {
     let (receipt, envelope) = stdout.split_once('\n').expect("receipt and handoff");
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(receipt).unwrap(),
-        serde_json::json!({"task_id": cook_id})
+        serde_json::json!({"task_id": cook_id, "status_command": format!("homeboy agent-task status {cook_id}")})
     );
     assert_eq!(
         std::fs::read_to_string(&output_path).expect("read atomic handoff output"),
@@ -850,7 +850,10 @@ fn launcher_crash_after_step_admission_leaves_the_cook_daemon_owned() {
     launcher.wait().expect("reap crashed launcher");
     assert_eq!(
         std::fs::read_to_string(stdout_path).unwrap(),
-        format!("{}\n", serde_json::json!({"task_id": cook_id})),
+        format!(
+            "{}\n",
+            serde_json::json!({"task_id": cook_id, "status_command": format!("homeboy agent-task status {cook_id}")})
+        ),
         "the ID must already be on stdout before waiting for the child handoff"
     );
 
