@@ -2916,10 +2916,9 @@ pub fn retry_admission(run_id: &str) -> Result<()> {
 /// the report rather than the process's ambient home.
 pub(crate) fn retry_admission_in_root(
     lifecycle_store: &agent_task_lifecycle::AgentTaskLifecycleStore,
-    run_id: &str,
+    source: &agent_task_lifecycle::AgentTaskRunRecord,
 ) -> Result<()> {
-    let source = lifecycle_store.read_record(run_id)?;
-    retry_admission_in_store(lifecycle_store, &source, true)?;
+    retry_admission_in_store(lifecycle_store, source, true)?;
     Ok(())
 }
 
@@ -3865,13 +3864,13 @@ mod tests {
                 .expect("durable Cook retry");
             assert_eq!(retry.cook_id, cook_id);
             assert_eq!(retry.attempt, 2);
-            retry_admission_in_root(&store, run_id)
+            retry_admission_in_root(&store, &store.read_record(run_id).unwrap())
                 .expect("reconcile-cancelled attempt admits a durable Cook retry");
 
             // An operator cancelling the Cook ends the mission: no retry.
             agent_task_lifecycle::cancel_run_in_store(&store, cook_id, Some("operator stop"))
                 .expect("operator cancels the Cook");
-            let error = retry_admission_in_root(&store, run_id)
+            let error = retry_admission_in_root(&store, &store.read_record(run_id).unwrap())
                 .expect_err("operator cancellation fences retries");
             assert!(
                 error.message.contains("Cook mission was cancelled"),

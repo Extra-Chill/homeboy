@@ -98,7 +98,7 @@ fn foreign_destination_owner(
             return Ok(None);
         }
     }
-    let cook_id = super::load_recipe_for_attempt(&owner)?
+    let cook_id = super::load_recipe_for_attempt(&owner, None)?
         .map(|recipe| recipe.cook_id)
         .filter(|cook_id| *cook_id != options.identity.cook_id);
     Ok(Some(ForeignDestinationOwner {

@@ -39,7 +39,8 @@ pub(super) fn run(command: CandidateCommand) -> crate::commands::CmdResult<Value
         &store,
         &target.run_id,
     )?;
-    let recipe = homeboy::agents::agent_task_service::load_recipe_for_attempt(&target.run_id)?;
+    let recipe =
+        homeboy::agents::agent_task_service::load_recipe_for_attempt(&target.run_id, None)?;
     let title =
         homeboy::agents::agent_task_service::candidate_publication_title(&store, &target.run_id)?;
     let promotion = &record.metadata["cook_delivery"]["artifacts"]["promotion"];

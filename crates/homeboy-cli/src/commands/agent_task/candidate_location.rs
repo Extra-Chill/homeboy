@@ -173,8 +173,9 @@ pub(crate) fn candidate_location_from(
 /// worktree when one exists.
 pub(crate) fn candidate_location(record: &AgentTaskRunRecord) -> Option<Value> {
     candidate_sha(record)?;
-    let recipe = homeboy::agents::agent_task_service::load_recipe_for_attempt(&record.run_id)
-        .unwrap_or(None);
+    let recipe =
+        homeboy::agents::agent_task_service::load_recipe_for_attempt(&record.run_id, Some(record))
+            .unwrap_or(None);
     let recipe_source = recipe
         .as_ref()
         .and_then(|recipe| recipe.finalization["source_worktree_path"].as_str());

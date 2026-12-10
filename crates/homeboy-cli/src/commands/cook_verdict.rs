@@ -104,7 +104,13 @@ pub(crate) fn cook_verdict(run: &ControlPlaneRun) -> CookVerdict {
             state: gate.state.clone(),
         })
         .collect::<Vec<_>>();
-    let verify_ci = homeboy::agents::agent_task_service::cook_ci_status(&run_id)
+    // The projected recovery already names the run's Cook; resolving it again
+    // from the attempt would re-read the attempt record (#20473).
+    let ci_subject = run
+        .recovery
+        .as_ref()
+        .map_or(run_id.as_str(), |recovery| recovery.cook_id.as_str());
+    let verify_ci = homeboy::agents::agent_task_service::cook_ci_status(ci_subject)
         .ok()
         .flatten()
         .map(crate::commands::agent_task::status::ci_receipt_status);

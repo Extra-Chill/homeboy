@@ -62,7 +62,7 @@ pub(crate) fn cook_ci_status_in(store: &CookRecipeStore, id: &str) -> Result<Opt
     let cook_id = store
         .load_recipe(id)
         .ok()
-        .or_else(|| store.load_recipe_for_attempt(id).ok().flatten())
+        .or_else(|| store.load_recipe_for_attempt(id, None).ok().flatten())
         .map_or_else(|| id.to_owned(), |recipe| recipe.cook_id);
     let path = store.ci_path(&cook_id);
     if !path.exists() {

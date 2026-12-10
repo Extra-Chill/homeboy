@@ -166,7 +166,7 @@ impl<'a> CookExecutionPreparation<'a> {
             Ok(recipe) => recipe,
             Err(recipe_error) => match self
                 .recipe_store
-                .load_recipe_for_attempt(cook_or_attempt_id)?
+                .load_recipe_for_attempt(cook_or_attempt_id, None)?
             {
                 Some(recipe) => recipe,
                 None => return Err(recipe_error),
@@ -1839,7 +1839,7 @@ mod tests {
         for (cook_id, run_id) in [legacy, stamped, structural] {
             super::super::cook_recipe::RECIPE_READS.with(|reads| reads.set(0));
             let found = recipe_store
-                .load_recipe_for_attempt(run_id)
+                .load_recipe_for_attempt(run_id, None)
                 .expect("lookup")
                 .expect("owning recipe");
             assert_eq!(found.cook_id, cook_id);
@@ -1872,7 +1872,7 @@ mod tests {
             .expect("declare attempt");
         super::super::cook_recipe::RECIPE_READS.with(|reads| reads.set(0));
         let found = recipe_store
-            .load_recipe_for_attempt(declared)
+            .load_recipe_for_attempt(declared, None)
             .expect("lookup")
             .expect("owning recipe");
         assert_eq!(found.cook_id, stamped.0);
@@ -1884,7 +1884,7 @@ mod tests {
         // that out reads no recipe.
         super::super::cook_recipe::RECIPE_READS.with(|reads| reads.set(0));
         assert!(recipe_store
-            .load_recipe_for_attempt("unowned-run")
+            .load_recipe_for_attempt("unowned-run", None)
             .expect("lookup")
             .is_none());
         assert_eq!(

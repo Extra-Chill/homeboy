@@ -59,13 +59,13 @@ impl CookSettlement {
     }
 }
 
-pub(crate) fn cook_settlement_in_store(
-    store: &crate::agent_task_service::CookRecipeStore,
+/// The settlement of Cook attempt `record`, read from the record the caller
+/// already holds.
+pub(crate) fn cook_settlement(
+    record: &AgentTaskRunRecord,
     cook_id: &str,
-    run_id: &str,
 ) -> homeboy_core::Result<CookSettlement> {
-    crate::agent_task_service::continuation_state_in_store(store, cook_id, run_id)
-        .map(CookSettlement)
+    crate::agent_task_service::observe_continuation_state(record, cook_id).map(CookSettlement)
 }
 
 pub(crate) fn continuation_child_owner(record: &AgentTaskRunRecord) -> Option<u32> {

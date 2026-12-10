@@ -1584,7 +1584,7 @@ impl OrchestrationService<LifecycleStoreLookup> {
         });
         let recipe =
             crate::agent_task_service::CookRecipeStore::new(self.lookup.store.roots().clone())
-                .load_recipe_for_attempt(run_id)
+                .load_recipe_for_attempt(run_id, None)
                 .map_err(map_lifecycle_error)?;
         let cook_contract = recipe.as_ref().map(review_cook_contract).transpose()?;
         let promotion_candidates = aggregate
@@ -4589,7 +4589,7 @@ fn cook_recovery_subject(record: &AgentTaskRunRecord) -> Option<String> {
 /// the Cook's plan.
 fn cook_recovery_plan(record: &AgentTaskRunRecord) -> ProjectedCookRecoveryPlan {
     cook_recovery_subject(record)
-        .map(|cook_id| crate::agent_task_service::plan_cook_recovery_recorded(&cook_id))
+        .map(|cook_id| crate::agent_task_service::plan_cook_recovery_recorded(&cook_id, &[record]))
 }
 
 /// The one recovery step (#15925) a Cook's durable state names, projected so

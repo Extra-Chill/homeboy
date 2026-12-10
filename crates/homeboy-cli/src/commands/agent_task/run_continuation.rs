@@ -97,7 +97,8 @@ where
 {
     let recipe =
         agent_task_service::load_recipe(&args.cook_or_attempt_id).or_else(|cook_error| {
-            agent_task_service::load_recipe_for_attempt(&args.cook_or_attempt_id)?.ok_or(cook_error)
+            agent_task_service::load_recipe_for_attempt(&args.cook_or_attempt_id, None)?
+                .ok_or(cook_error)
         })?;
     let run_id = agent_task_service::resolve_cook_continuation_run_id(&args.cook_or_attempt_id)?;
     let record = agent_task_service::reconcile_recipe_attempt_for_continuation(&recipe, &run_id)?;
@@ -298,7 +299,8 @@ pub(crate) fn preflight_continue_cook(args: CookContinueArgs) -> CmdResult<Value
     let mut continuation_reconciliation_required = false;
     let recipe =
         match agent_task_service::load_recipe(&args.cook_or_attempt_id).or_else(|cook_error| {
-            agent_task_service::load_recipe_for_attempt(&args.cook_or_attempt_id)?.ok_or(cook_error)
+            agent_task_service::load_recipe_for_attempt(&args.cook_or_attempt_id, None)?
+                .ok_or(cook_error)
         }) {
             Ok(recipe) => {
                 phases.push(
