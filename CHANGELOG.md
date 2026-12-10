@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.541.1] - 2026-12-10
+
+### Fixed
+- identical Cook relaunch follows the in-flight Cook; --detach prints its status command
+
 ## [0.541.0] - 2026-12-10
 
 ### Added
