@@ -163,11 +163,17 @@ fn validate_existing_cook_destination(args: &AgentTaskCookArgs) -> homeboy::core
 /// The static reviewer-safe gate rule (#15672). The Cook spine enforces it too.
 fn validate_cook_reviewer_visible_gates(args: &AgentTaskCookArgs) -> homeboy::core::Result<()> {
     homeboy::agents::agent_task_service::validate_reviewer_visible_gates(
-        &args.gates.visible_programs()?,
+        args.gates
+            .visible_programs()?
+            .iter()
+            .map(|(flag, program)| (*flag, program.as_str())),
         None,
     )?;
     homeboy::agents::agent_task_service::validate_reviewer_visible_gates(
-        &args.repro.programs()?,
+        args.repro
+            .programs()?
+            .iter()
+            .map(|(flag, program)| (*flag, program.as_str())),
         None,
     )
 }

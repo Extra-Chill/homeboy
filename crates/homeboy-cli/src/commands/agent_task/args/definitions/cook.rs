@@ -127,6 +127,7 @@ impl ReproGateArgs {
     pub(crate) fn snapshot_file_inputs(&mut self) -> homeboy::core::Result<()> {
         for path in std::mem::take(&mut self.repro_file) {
             let (program, _) = snapshot_gate_file(
+                "--repro-file",
                 &path,
                 AgentTaskGateVisibility::Visible,
                 AgentTaskGateRevealPolicy::FullEvidence,
@@ -139,8 +140,14 @@ impl ReproGateArgs {
 
     /// Every repro program, reading unsnapshotted `--repro-file` inputs without
     /// recording them.
-    pub(crate) fn programs(&self) -> homeboy::core::Result<Vec<String>> {
-        gate_programs(&self.repro, &self.repro_file)
+    pub(crate) fn programs(&self) -> homeboy::core::Result<Vec<(&'static str, String)>> {
+        gate_programs(
+            "--repro",
+            "--repro-file",
+            &self.repro,
+            &self.repro_file,
+            |index| self.snapshotted_repro_files.contains_key(&index),
+        )
     }
 
     /// Declare the repro on a Cook gate policy. The Cook also runs each repro
@@ -360,21 +367,23 @@ pub(crate) const PROVIDER_EVIDENCE_DECLARATION: &str = "JSON object with require
 
 #[derive(Args, Debug, Clone, PartialEq)]
 pub struct VerifyGateArgs {
-    /// Deterministic verification command that must pass before the cook
-    /// promotes its work (e.g. `--verify "cargo fmt --check"`). When omitted,
-    /// Cook can infer a test gate from a test-capable extension. Runs from
-    /// the repo root. Repeat to require multiple gates;
-    /// every one must pass. Its output is included in the review evidence.
+    /// Gates run from the repository root: use repo-relative or `./` paths, or
+    /// environment references for local paths. Submit validates gates synchronously.
+    ///
+    /// Repeat `--verify` to require multiple gates before promotion. Cook can
+    /// infer a test gate when omitted. Gate output is included in review evidence.
     #[arg(long = "verify", value_name = "COMMAND")]
     pub verify: Vec<String>,
     /// Defer full verification to the PR's required CI checks. Cheap --verify
     /// gates still run before publication. Recover re-polls CI.
     #[arg(long)]
     pub verify_ci: bool,
-    /// Read one public verification shell program from a file. Prefer this for
-    /// loops, quotes, multiline programs, or `$variables`; Homeboy snapshots the
-    /// exact file bytes before submission. Relative paths use the controller's
-    /// invocation directory. Example: `--verify-file quality-gate.sh` containing
+    /// Read a public gate from a file relative to the invocation directory;
+    /// the gate itself runs like `--verify`.
+    ///
+    /// Prefer this for loops, quotes, multiline programs, or `$variables`.
+    /// Homeboy snapshots the exact file bytes before submission. Example:
+    /// `--verify-file quality-gate.sh` containing
     /// `for file in src/*.rs; do cargo fmt --check -- "$file"; done`. The
     /// program runs under non-login POSIX `sh -c` (dash on Debian/Ubuntu) and a shebang
     /// is ignored, so bash-only syntax such as `set -o pipefail` fails as an
@@ -606,8 +615,20 @@ impl VerifyGateArgs {
     /// Every visible `--verify` program, reading unsnapshotted `--verify-file`
     /// inputs without recording them, so a pre-handoff check judges the same
     /// programs the Cook later runs (#20235).
-    pub(crate) fn visible_programs(&self) -> homeboy::core::Result<Vec<String>> {
-        gate_programs(&self.verify, &self.verify_file)
+    pub(crate) fn visible_programs(&self) -> homeboy::core::Result<Vec<(&'static str, String)>> {
+        gate_programs(
+            "--verify",
+            "--verify-file",
+            &self.verify,
+            &self.verify_file,
+            |index| {
+                self.input_sources
+                    .iter()
+                    .filter(|source| source.visibility == AgentTaskGateVisibility::Visible)
+                    .nth(index)
+                    .is_some_and(|source| source.source_kind == "file")
+            },
+        )
     }
 
     /// Whether this gate contract carries retained provenance from a
@@ -734,6 +755,7 @@ impl VerifyGateArgs {
         let public_files = std::mem::take(&mut self.verify_file);
         for path in public_files {
             let (program, mut source) = snapshot_gate_file(
+                "--verify-file",
                 &path,
                 AgentTaskGateVisibility::Visible,
                 AgentTaskGateRevealPolicy::FullEvidence,
@@ -745,6 +767,7 @@ impl VerifyGateArgs {
         let private_files = std::mem::take(&mut self.private_verify_file);
         for path in private_files {
             let (program, source) = snapshot_gate_file(
+                "--private-verify-file",
                 &path,
                 AgentTaskGateVisibility::Private,
                 self.private_gate_reveal,
@@ -797,24 +820,46 @@ fn inline_gate_source(
 
 const MAX_GATE_FILE_BYTES: u64 = 1024 * 1024;
 
-fn gate_programs(inline: &[String], files: &[String]) -> homeboy::core::Result<Vec<String>> {
-    let mut programs = inline.to_vec();
+fn gate_programs(
+    inline_flag: &'static str,
+    file_flag: &'static str,
+    inline: &[String],
+    files: &[String],
+    from_file: impl Fn(usize) -> bool,
+) -> homeboy::core::Result<Vec<(&'static str, String)>> {
+    let mut programs: Vec<_> = inline
+        .iter()
+        .enumerate()
+        .map(|(index, program)| {
+            (
+                if from_file(index) {
+                    file_flag
+                } else {
+                    inline_flag
+                },
+                program.clone(),
+            )
+        })
+        .collect();
     for path in files {
-        let (program, _) = snapshot_gate_file(
-            path,
-            AgentTaskGateVisibility::Visible,
-            AgentTaskGateRevealPolicy::FullEvidence,
-        )?;
-        programs.push(program);
+        programs.push((file_flag, read_cook_gate_file(file_flag, path)?));
     }
     Ok(programs)
 }
 
-fn snapshot_gate_file(
-    input: &str,
-    visibility: AgentTaskGateVisibility,
-    redaction_policy: AgentTaskGateRevealPolicy,
-) -> homeboy::core::Result<(String, AgentTaskGateInputSource)> {
+pub(crate) fn read_cook_gate_file(flag: &str, input: &str) -> homeboy::core::Result<String> {
+    read_gate_file(input).map_err(|mut error| {
+        let problem = error.details["problem"].as_str().unwrap_or(&error.message);
+        error.message =
+            format!("{flag}: {problem} (rule: readable gate file)").replace(['\n', '\r'], " ");
+        error.details["field"] = flag.into();
+        error.details["problem"] = error.message.clone().into();
+        error.details["rule"] = "readable gate file".into();
+        error
+    })
+}
+
+fn read_gate_file(input: &str) -> homeboy::core::Result<String> {
     let path = Path::new(input);
     let metadata = fs::symlink_metadata(path).map_err(|error| {
         homeboy::core::Error::validation_invalid_argument(
@@ -904,15 +949,25 @@ fn snapshot_gate_file(
             None,
         ));
     }
-    let program = String::from_utf8(bytes.clone()).map_err(|error| {
+    String::from_utf8(bytes).map_err(|error| {
         homeboy::core::Error::validation_invalid_argument(
             "verification gate file",
             format!("`{input}` is not valid UTF-8 shell text: {error}"),
             Some(input.to_string()),
             None,
         )
-    })?;
-    let sha256 = format!("sha256:{:x}", Sha256::digest(&bytes));
+    })
+}
+
+fn snapshot_gate_file(
+    flag: &str,
+    input: &str,
+    visibility: AgentTaskGateVisibility,
+    redaction_policy: AgentTaskGateRevealPolicy,
+) -> homeboy::core::Result<(String, AgentTaskGateInputSource)> {
+    let program = read_cook_gate_file(flag, input)?;
+    let sha256 = format!("sha256:{:x}", Sha256::digest(program.as_bytes()));
+    let size_bytes = program.len() as u64;
     Ok((
         program,
         AgentTaskGateInputSource {
@@ -920,7 +975,7 @@ fn snapshot_gate_file(
             source_kind: "file".to_string(),
             path: (visibility == AgentTaskGateVisibility::Visible).then(|| input.to_string()),
             sha256,
-            size_bytes: bytes.len() as u64,
+            size_bytes,
             redaction_policy,
             label: None,
         },
@@ -1584,6 +1639,7 @@ mod tests {
             .expect("write oversized gate");
         for path in [temp.path().join("missing.sh"), empty, oversized] {
             let error = snapshot_gate_file(
+                "--verify-file",
                 path.to_str().unwrap(),
                 AgentTaskGateVisibility::Visible,
                 AgentTaskGateRevealPolicy::FullEvidence,
@@ -1614,6 +1670,7 @@ mod tests {
             .expect("run mkfifo");
         for path in [&symlink_path, &fifo_path] {
             snapshot_gate_file(
+                "--verify-file",
                 path.to_str().unwrap(),
                 AgentTaskGateVisibility::Visible,
                 AgentTaskGateRevealPolicy::FullEvidence,

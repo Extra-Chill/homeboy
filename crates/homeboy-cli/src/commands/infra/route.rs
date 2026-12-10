@@ -1155,6 +1155,10 @@ fn admit_unmaterialized_cook(
             &replay_args,
             &cook_id,
             current_notification.as_ref(),
+            resolved
+                .prompt_snapshot
+                .as_ref()
+                .map(|snapshot| snapshot.content.as_str()),
         )?)
     } else {
         None
@@ -1351,7 +1355,7 @@ pub(crate) fn build_cook_admission_inputs(
     cook_id: &str,
     notification: Option<&homeboy::core::notification_route::NotificationRoute>,
 ) -> homeboy::core::Result<CookAdmissionInputs> {
-    stage_cook_admission_inputs(normalized_args, cook_id, notification)?.publish()
+    stage_cook_admission_inputs(normalized_args, cook_id, notification, None)?.publish()
 }
 
 struct StagedCookAdmissionInputs {
@@ -1424,6 +1428,7 @@ fn stage_cook_admission_inputs(
     normalized_args: &[String],
     cook_id: &str,
     notification: Option<&homeboy::core::notification_route::NotificationRoute>,
+    stdin_prompt: Option<&str>,
 ) -> homeboy::core::Result<StagedCookAdmissionInputs> {
     let published_root = admission_inputs_storage_root(cook_id)?;
     let admission_dir = published_root.parent().ok_or_else(|| {
@@ -1496,7 +1501,7 @@ fn stage_cook_admission_inputs(
                 "--prompt" | "--verify" | "--private-verify" | "--repro"
             ) {
                 let (replacement_flag, reference) =
-                    snapshot_admission_input(&root, cook_id, flag, value, input_refs.len())?;
+                    snapshot_admission_input(&root, flag, value, input_refs.len(), stdin_prompt)?;
                 let replay_value = if replacement_flag == "--prompt" {
                     reference
                         .argv_token
@@ -1543,7 +1548,7 @@ fn stage_cook_admission_inputs(
         ) {
             let value = require_admission_value(normalized_args, index, arg)?;
             let (replacement_flag, reference) =
-                snapshot_admission_input(&root, cook_id, arg, value, input_refs.len())?;
+                snapshot_admission_input(&root, arg, value, input_refs.len(), stdin_prompt)?;
             argv.push(replacement_flag.to_string());
             argv.push(if replacement_flag == "--prompt" {
                 reference
@@ -1570,12 +1575,17 @@ fn stage_cook_admission_inputs(
         if arg == "--run-id" || arg.starts_with("--run-id=") {
             has_run_id = true;
         }
+        let flag = if arg.starts_with('-') {
+            arg.split('=').next().unwrap_or(arg)
+        } else {
+            argv.last()
+                .filter(|previous| previous.starts_with('-'))
+                .map_or("argv", String::as_str)
+        };
+        reject_inline_credentials(flag, arg)?;
         if homeboy::core::redaction::redact_string(arg) != *arg {
-            return Err(unsafe_inline_admission_error(
-                arg.split('=').next().unwrap_or(arg),
-            ));
+            return Err(unsafe_inline_admission_error(flag));
         }
-        reject_credential_bearing_url(arg)?;
         argv.push(arg.clone());
         index += 1;
     }
@@ -1604,12 +1614,10 @@ fn stage_cook_admission_inputs(
     // provider receives exactly what it was given. Secret and credential
     // rejection still applies: a secret is no less secret past the separator.
     for argument in &normalized_args[owned..] {
+        reject_inline_credentials("provider argv", argument)?;
         if homeboy::core::redaction::redact_string(argument) != *argument {
-            return Err(unsafe_inline_admission_error(
-                argument.split('=').next().unwrap_or(argument),
-            ));
+            return Err(unsafe_inline_admission_error("provider argv"));
         }
-        reject_credential_bearing_url(argument)?;
         argv.push(argument.clone());
     }
     let staging_prefix = root.display().to_string();
@@ -1675,11 +1683,11 @@ fn require_admission_value<'a>(
     flag: &str,
 ) -> homeboy::core::Result<&'a str> {
     args.get(index + 1).map(String::as_str).ok_or_else(|| {
-        Error::validation_invalid_argument(
-            "cook_admission.admission_inputs",
-            format!("{flag} requires a replayable value"),
-            None,
-            None,
+        admission_input_error(
+            flag,
+            "<missing>",
+            "bind replay input",
+            "is not a replayable value",
         )
     })
 }
@@ -1691,17 +1699,30 @@ fn unsafe_inline_admission_flag(flag: &str) -> bool {
     )
 }
 
+fn admission_input_error(
+    flag: &str,
+    token: impl std::fmt::Display,
+    rule: &str,
+    reason: &str,
+) -> Error {
+    let summary = format!("{flag}: `{token}` {reason} (rule: {rule})").replace(['\n', '\r'], " ");
+    let mut error = Error::invalid_argument(flag, &summary);
+    error.message = summary;
+    error.details["rule"] = rule.into();
+    error
+}
+
 fn unsafe_inline_admission_error(flag: &str) -> Error {
-    Error::validation_invalid_argument(
-        "cook_admission.admission_inputs",
-        format!(
-            "detached unmaterialized Cook admission refuses unsafe inline value `{flag}`"
-        ),
-        None,
-        Some(vec![
-            "Use --runner-secret-env/--secret-env names, --gate-env-from references, @file provider/client configuration, and file-backed prompt/gate inputs.".to_string(),
-        ]),
-    )
+    admission_input_error(flag, "[redacted]", "replay input must not embed credentials", "is an unsafe inline value")
+        .with_hint("Use --runner-secret-env/--secret-env names, --gate-env-from references, or @file provider/client configuration.")
+}
+
+fn safe_input_label(value: &str) -> String {
+    value
+        .chars()
+        .take(160)
+        .flat_map(char::escape_debug)
+        .collect()
 }
 
 fn admission_file_reference_flag(flag: &str) -> bool {
@@ -1756,20 +1777,22 @@ fn canonical_admission_file_reference(
     if path_value == "-" || path_value.starts_with("prompt:") {
         return Err(unsafe_inline_admission_error(flag));
     }
-    let source = std::fs::canonicalize(path_value).map_err(|error| {
-        Error::validation_invalid_argument(
-            "cook_admission.admission_inputs",
-            format!("cannot bind replay input `{path_value}`: {error}"),
-            Some(path_value.to_string()),
-            None,
-        )
-    })?;
-    let content = std::fs::read_to_string(&source).map_err(|error| {
-        Error::internal_io(error.to_string(), Some(source.display().to_string()))
-    })?;
-    if requires_at {
+    let content = if requires_at {
+        let content = std::fs::read_to_string(path_value).map_err(|error| {
+            admission_input_error(
+                flag,
+                safe_input_label(path_value),
+                "bind replay input",
+                &format!("cannot be read: {error}"),
+            )
+        })?;
         reject_secret_bearing_admission_content(flag, &content, true)?;
-    }
+        content
+    } else {
+        let content = crate::commands::agent_task::args::read_cook_gate_file(flag, path_value)?;
+        reject_secret_bearing_admission_content(flag, &content, false)?;
+        content
+    };
     let reference =
         persist_admission_input(root, flag.trim_start_matches('-'), &content, index, None)?;
     let rendered = if requires_at {
@@ -1782,24 +1805,36 @@ fn canonical_admission_file_reference(
 
 fn snapshot_admission_input(
     root: &Path,
-    _cook_id: &str,
     flag: &str,
     value: &str,
     index: usize,
+    stdin_prompt: Option<&str>,
 ) -> homeboy::core::Result<(&'static str, CookAdmissionInputRef)> {
     let (replacement, kind, content) = match flag {
         "--prompt" => (
             "--prompt",
             "prompt",
-            homeboy::agents::agent_task_prompts::read_prompt_input(value)?,
+            match stdin_prompt.filter(|_| value.trim() == "-") {
+                Some(content) => content.to_string(),
+                None => homeboy::agents::agent_task_prompts::read_prompt_input(value).map_err(
+                    |error| {
+                        admission_input_error(
+                            flag,
+                            safe_input_label(value),
+                            "bind replay input",
+                            &error.message,
+                        )
+                    },
+                )?,
+            },
         ),
         "--verify" => ("--verify-file", "verify", value.to_string()),
         "--private-verify" => ("--private-verify-file", "private-verify", value.to_string()),
         "--repro" => ("--repro-file", "repro", value.to_string()),
         _ => unreachable!("snapshot input flag is closed"),
     };
-    if flag != "--prompt" && homeboy::core::redaction::redact_string(&content) != content {
-        return Err(unsafe_inline_admission_error(flag));
+    if flag != "--prompt" {
+        reject_secret_bearing_admission_content(flag, &content, false)?;
     }
     let argv_token = (flag == "--prompt").then(|| {
         format!(
@@ -1838,14 +1873,22 @@ fn reject_secret_bearing_admission_content(
     content: &str,
     require_json: bool,
 ) -> homeboy::core::Result<()> {
+    if matches!(
+        flag,
+        "--goal" | "--title" | "--task" | "--commit-message" | "--command-policy-reason"
+    ) {
+        reject_inline_credentials(flag, content)?;
+        return reject_high_entropy_value(flag, content);
+    }
+    reject_inline_credentials(flag, content)?;
     let policy = RedactionPolicy::default();
     let parsed = serde_json::from_str::<serde_json::Value>(content);
     if require_json && parsed.is_err() {
-        return Err(Error::validation_invalid_argument(
-            "cook_admission.admission_inputs",
-            format!("{flag} replay input must contain valid JSON"),
-            None,
-            None,
+        return Err(admission_input_error(
+            flag,
+            "<file contents>",
+            "JSON replay input",
+            "is not valid JSON",
         ));
     }
     if let Ok(value) = parsed {
@@ -1931,12 +1974,9 @@ fn persist_admission_input(
     })
 }
 
-fn reject_credential_bearing_url(value: &str) -> homeboy::core::Result<()> {
-    if !value.contains("://") {
-        return Ok(());
-    }
+fn credential_bearing_url(value: &str) -> bool {
     let Some((_, remainder)) = value.split_once("://") else {
-        return Ok(());
+        return false;
     };
     let authority = remainder.split(['/', '?', '#']).next().unwrap_or_default();
     let credential_query = value
@@ -1951,8 +1991,89 @@ fn reject_credential_bearing_url(value: &str) -> homeboy::core::Result<()> {
                 "token" | "secret" | "password" | "authorization" | "auth" | "api_key" | "apikey"
             )
         });
-    if authority.contains('@') || credential_query {
-        return Err(unsafe_inline_admission_error("credential-bearing URL"));
+    authority.contains('@') || credential_query
+}
+
+// Admission recognizes credentials in prose without interpreting key/value
+// pairs. Structured replay inputs still use the stricter redaction policy.
+fn reject_inline_credentials(flag: &str, content: &str) -> homeboy::core::Result<()> {
+    use std::sync::LazyLock;
+    static SHAPES: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"\b(?:(?P<github>(?:gh[pousr]_|github_pat_)[\w-]+)",
+            r"|(?P<openai>sk-[A-Za-z0-9_-]{12,})",
+            r"|(?P<slack>xox[baprs]-[A-Za-z0-9-]+)",
+            r"|(?P<aws>(?:AKIA|ASIA)[A-Z0-9]{16})",
+            r"|(?i:Bearer)[ \t]+(?P<bearer>[A-Za-z0-9_~+/.=-]{8,}))"
+        ))
+        .expect("valid credential regex")
+    });
+    if let Some(captures) = SHAPES.captures(content) {
+        for (name, label, prefix) in [
+            ("github", "is a GitHub token", 7),
+            ("openai", "is an API token", 3),
+            ("slack", "is a Slack token", 5),
+            ("aws", "is an AWS access key", 4),
+            ("bearer", "is a Bearer token", 0),
+        ] {
+            if let Some(token) = captures.name(name) {
+                // Keep at least one character private regardless of match length.
+                let prefix = prefix.min(token.as_str().chars().count() - 1);
+                let preview: String = token.as_str().chars().take(prefix).collect();
+                return Err(admission_input_error(
+                    flag,
+                    format!("{preview}…"),
+                    "inline credential",
+                    label,
+                ));
+            }
+        }
+    }
+    for word in
+        content.split(|ch: char| ch.is_whitespace() || matches!(ch, '\'' | '"' | '`' | '<' | '>'))
+    {
+        if credential_bearing_url(word) {
+            return Err(admission_input_error(
+                flag,
+                "<redacted URL>",
+                "inline credential",
+                "is a credential-bearing URL",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn reject_high_entropy_value(flag: &str, content: &str) -> homeboy::core::Result<()> {
+    for word in
+        content.split(|ch: char| !ch.is_ascii_alphanumeric() && !matches!(ch, '_' | '-' | '+'))
+    {
+        if word.len() < 32
+            || !word.bytes().any(|ch| ch.is_ascii_digit())
+            || !word.bytes().any(|ch| ch.is_ascii_alphabetic())
+        {
+            continue;
+        }
+        let mut counts = [0u32; 128];
+        for byte in word.bytes() {
+            counts[byte as usize] += 1;
+        }
+        let entropy: f64 = counts
+            .into_iter()
+            .filter(|count| *count != 0)
+            .map(|count| {
+                let frequency = f64::from(count) / word.len() as f64;
+                -frequency * frequency.log2()
+            })
+            .sum();
+        if entropy >= 4.2 {
+            return Err(admission_input_error(
+                flag,
+                "<redacted value>",
+                "inline credential",
+                "is a long high-entropy value",
+            ));
+        }
     }
     Ok(())
 }

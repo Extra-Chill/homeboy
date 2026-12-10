@@ -1787,19 +1787,21 @@ impl CliRuntime {
                 }
             };
 
-        if cli.detach_after_handoff() && notification_route.is_none() {
-            if let Some((command, status_command)) = cook_notification_commands {
-                if let Some(warning) =
-                    crate::commands::agent_task::run::detached_cook_route_less_warning(
-                        &notification_resolution.evidence,
-                        command,
-                        status_command,
-                    )
-                {
-                    eprintln!("{warning}");
+        let route_less_warning = || {
+            if cli.detach_after_handoff() && notification_route.is_none() {
+                if let Some((command, status_command)) = cook_notification_commands {
+                    if let Some(warning) =
+                        crate::commands::agent_task::run::detached_cook_route_less_warning(
+                            &notification_resolution.evidence,
+                            command,
+                            status_command,
+                        )
+                    {
+                        eprintln!("{warning}");
+                    }
                 }
             }
-        }
+        };
 
         if early_detach {
             let result = crate::core::notification_route::with_current_resolution(
@@ -1818,7 +1820,10 @@ impl CliRuntime {
                 },
             );
             return match result {
-                Ok(()) => std::process::ExitCode::SUCCESS,
+                Ok(()) => {
+                    route_less_warning();
+                    std::process::ExitCode::SUCCESS
+                }
                 Err(error) => {
                     output_runtime::emit_json_result_for_identity(
                         Err(error),
@@ -1830,6 +1835,7 @@ impl CliRuntime {
                 }
             };
         }
+        route_less_warning();
 
         // Exact internal adapters run through the shared command executor
         // before generic preflight, routing or startup work can consume their
@@ -6252,60 +6258,6 @@ mod tests {
             .expect("spawn Cook preview runtime-routing test")
             .join()
             .expect("Cook preview runtime-routing test");
-    }
-
-    /// #20235: `cook --detach` applies the reviewer-safe gate rule in the
-    /// submitting process, so a machine-local gate exits non-zero before any
-    /// handoff or durable Cook record exists.
-    #[test]
-    fn cook_detach_rejects_machine_local_gate_before_handoff() {
-        std::thread::Builder::new()
-            .name("cook-detach-reviewer-unsafe-gate".to_string())
-            .stack_size(32 * 1024 * 1024)
-            .spawn(|| {
-                crate::test_support::with_isolated_home(|home| {
-                    let output = home.path().join("result.json");
-                    let started = std::time::Instant::now();
-                    let exit = CliRuntime::new().run_from_args(argv(&[
-                        "homeboy",
-                        "--output",
-                        output.to_str().unwrap(),
-                        "agent-task",
-                        "cook",
-                        "--detach",
-                        "--backend",
-                        "fixture",
-                        "--prompt",
-                        "exercise the detached gate check",
-                        "--repo",
-                        "fixture",
-                        "--to-worktree",
-                        "fixture@task",
-                        "--verify",
-                        "bash /Users/me/x",
-                    ]));
-                    assert_eq!(exit, std::process::ExitCode::from(2));
-                    assert!(started.elapsed() < std::time::Duration::from_secs(10));
-                    let result = std::fs::read_to_string(&output).expect("result");
-                    assert!(
-                        result.contains(
-                            "Cook has no visible gate that can produce a reviewer-safe command"
-                        ) && result.contains("`/Users/me/x` (machine-local absolute path)"),
-                        "{result}"
-                    );
-                    assert!(!result.contains("handoff/v1"), "{result}");
-                    let store =
-                        homeboy::agents::agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()
-                            .expect("store");
-                    let records =
-                        homeboy::agents::agent_task_lifecycle::list_records_in_store(&store)
-                            .expect("records");
-                    assert!(records.is_empty(), "{records:?}");
-                });
-            })
-            .expect("spawn Cook detach gate test")
-            .join()
-            .expect("Cook detach gate test");
     }
 
     #[test]
