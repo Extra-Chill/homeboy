@@ -53,10 +53,34 @@ pub(crate) fn resolve(args: &TestArgs) -> Result<Option<(std::path::PathBuf, Wor
         args.changed.resolve()?,
         !configured,
     )?;
-    Ok(plan.map(|plan| (root, plan)))
+    Ok(select_plan(plan, configured, args.preview || args.preflight_only).map(|plan| (root, plan)))
+}
+
+/// Decide whether a projected workflow plan replaces the native test runner.
+/// A plan that selected no runnable commands must not shadow a component's
+/// native test support: that would turn "nothing ran" into a passing gate.
+/// Preview and preflight-only keep the plan so its skip reasons stay visible.
+fn select_plan(
+    plan: Option<WorkflowPlan>,
+    native_supported: bool,
+    inspect_only: bool,
+) -> Option<WorkflowPlan> {
+    plan.filter(|plan| inspect_only || !native_supported || !plan.commands.is_empty())
 }
 
 pub(crate) fn run(root: &Path, plan: WorkflowPlan) -> CmdResult<Value> {
+    // Zero executed commands is never a pass: report why instead.
+    if plan.commands.is_empty() {
+        return Ok((
+            json!({
+                "status": "no_tests_executed",
+                "reason": "the workflow projection selected no runnable commands and the component has no native test runner; see plan.skipped",
+                "plan": plan,
+                "results": [],
+            }),
+            1,
+        ));
+    }
     let mut results = Vec::new();
     let mut failed = false;
     let mut failed_job = None;
@@ -89,8 +113,9 @@ pub(crate) fn run(root: &Path, plan: WorkflowPlan) -> CmdResult<Value> {
             }
         }
     }
+    let status = if failed { "failed" } else { "passed" };
     Ok((
-        json!({ "plan": plan, "results": results }),
+        json!({ "status": status, "plan": plan, "results": results }),
         i32::from(failed),
     ))
 }
@@ -162,4 +187,73 @@ fn run_gate(root: &Path, gate: &WorkflowCommand) -> Result<i32> {
         return Ok(124);
     }
     Ok(output.output.status.code().unwrap_or(1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use homeboy_review::github_workflow::{WorkflowSkip, WorkflowSource};
+    use std::collections::BTreeMap;
+
+    fn source() -> WorkflowSource {
+        WorkflowSource {
+            workflow: ".github/workflows/homeboy.yml".into(),
+            job: Some("test".into()),
+            step: Some(0),
+        }
+    }
+
+    fn plan(commands: Vec<WorkflowCommand>) -> WorkflowPlan {
+        WorkflowPlan {
+            base_ref: "origin/main".into(),
+            changed_files: vec![],
+            commands,
+            skipped: vec![WorkflowSkip {
+                source: source(),
+                reason: "PR branch filters require GitHub event context".into(),
+            }],
+        }
+    }
+
+    fn shell(run: &str) -> WorkflowCommand {
+        WorkflowCommand {
+            source: source(),
+            working_directory: ".".into(),
+            env: BTreeMap::new(),
+            command: Gate::Shell {
+                run: run.into(),
+                shell: "bash".into(),
+            },
+        }
+    }
+
+    #[test]
+    fn empty_plan_with_native_support_falls_through_to_native_runner() {
+        assert!(select_plan(Some(plan(vec![])), true, false).is_none());
+        // Preview/preflight still surface the plan and its skip reasons.
+        assert!(select_plan(Some(plan(vec![])), true, true).is_some());
+        // A plan with runnable commands still replaces the native runner.
+        assert!(select_plan(Some(plan(vec![shell("true")])), true, false).is_some());
+    }
+
+    #[test]
+    fn empty_plan_without_native_support_fails_with_no_tests_executed() {
+        let plan = select_plan(Some(plan(vec![])), false, false).expect("plan kept");
+        let dir = tempfile::tempdir().unwrap();
+        let (value, code) = run(dir.path(), plan).unwrap();
+        assert_ne!(code, 0);
+        assert_eq!(value["status"], "no_tests_executed");
+        assert_eq!(value["results"].as_array().unwrap().len(), 0);
+        assert_eq!(value["plan"]["skipped"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn plan_whose_commands_all_pass_exits_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (value, code) = run(&root, plan(vec![shell("true"), shell("exit 0")])).unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(value["status"], "passed");
+        assert_eq!(value["results"].as_array().unwrap().len(), 2);
+    }
 }
