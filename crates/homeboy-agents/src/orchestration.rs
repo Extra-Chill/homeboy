@@ -4898,7 +4898,7 @@ fn location(record: &AgentTaskRunRecord) -> Option<ControlPlaneLocation> {
     })
 }
 
-fn placement(record: &AgentTaskRunRecord) -> Option<ControlPlaneRunPlacement> {
+pub(crate) fn placement(record: &AgentTaskRunRecord) -> Option<ControlPlaneRunPlacement> {
     use homeboy_lab_contract::{EffectiveExecutionPlacement, Placement};
 
     let decision = record.execution_placement_decision()?.clone();
@@ -4971,7 +4971,7 @@ fn placement(record: &AgentTaskRunRecord) -> Option<ControlPlaneRunPlacement> {
     .ok()
 }
 
-fn phase(record: &AgentTaskRunRecord) -> Option<String> {
+pub(crate) fn phase(record: &AgentTaskRunRecord) -> Option<String> {
     // Terminal durable failures outrank stale staging/progress and owner hints.
     if matches!(
         record.state(),

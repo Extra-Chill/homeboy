@@ -93,6 +93,55 @@ fn runner_job_list_real_binary_renders_filters_json_and_output_file() {
     assert_eq!(output_file["data"]["live_daemon_job_count"], 2);
 }
 
+#[test]
+fn runner_exec_defaults_to_command_streams_and_exit_code() {
+    let context = HermeticTestContext::new();
+    let run = |args: &[&str]| {
+        context
+            .command(TestBinary::HomeboyFixture)
+            .args(["--placement", "local", "runner"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let root = context.root().to_str().unwrap();
+    assert_command_success(
+        &run(&[
+            "add",
+            "fixture-local",
+            "--kind",
+            "local",
+            "--workspace-root",
+            root,
+        ]),
+        "register runner",
+    );
+    let script = "printf '{\"only\":\"command output\"}'; printf 'remote error' >&2; exit 7";
+    let output = run(&["exec", "fixture-local", "--", "sh", "-c", script]);
+    eprintln!("homeboy --placement local runner exec fixture-local -- sh -c {script:?}\nstdout: {}\nstderr: {}\nexit: {:?}",
+        stdout_text(&output), String::from_utf8_lossy(&output.stderr), output.status.code());
+    assert_eq!(output.status.code(), Some(7), "{output:?}");
+    assert_eq!(output.stdout, br#"{"only":"command output"}"#);
+    assert_eq!(output.stderr, b"remote error");
+
+    let json_file = context.root().join("runner-exec.json");
+    for args in [
+        vec!["--json"],
+        vec!["--output", json_file.to_str().unwrap()],
+    ] {
+        let mut argv = vec!["exec", "fixture-local"];
+        argv.extend(args);
+        argv.extend(["--", "sh", "-c", script]);
+        let output = run(&argv);
+        assert_eq!(output.status.code(), Some(7), "{output:?}");
+        let envelope: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(envelope["data"]["stdout"], r#"{"only":"command output"}"#);
+        assert_eq!(envelope["data"]["stderr"], "remote error");
+    }
+    let saved: Value = serde_json::from_slice(&std::fs::read(json_file).unwrap()).unwrap();
+    assert_eq!(saved["data"]["exit_code"], 7);
+}
+
 fn run_cli(context: &HermeticTestContext, extra_args: &[&str]) -> std::process::Output {
     context
         .command(TestBinary::HomeboyFixture)

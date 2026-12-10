@@ -38,7 +38,7 @@ pub(super) struct RunnerExecInput {
     pub artifact_dir_outputs: Vec<String>,
     pub summary_outputs: Vec<String>,
     pub read_only_artifact: bool,
-    pub raw: bool,
+    pub print_handoff: bool,
     pub detach: bool,
     pub allow_concurrent: bool,
     pub extension_env_providers: Vec<String>,
@@ -70,7 +70,7 @@ impl RunnerExecInput {
             artifact_dir_outputs: Vec::new(),
             summary_outputs: Vec::new(),
             read_only_artifact: false,
-            raw: false,
+            print_handoff: false,
             detach: false,
             allow_concurrent: false,
             extension_env_providers: Vec::new(),
@@ -103,7 +103,7 @@ pub(super) fn execute(input: RunnerExecInput) -> CmdResult<RunnerExecOutput> {
         artifact_dir_outputs,
         summary_outputs,
         read_only_artifact,
-        raw,
+        print_handoff,
         detach,
         allow_concurrent,
         extension_env_providers,
@@ -178,7 +178,7 @@ pub(super) fn execute(input: RunnerExecInput) -> CmdResult<RunnerExecOutput> {
         detach_after_handoff: detach,
         allow_concurrent,
         mirror_evidence: !read_only_artifact,
-        print_handoff: should_print_handoff(raw, read_only_artifact),
+        print_handoff: print_handoff && !read_only_artifact,
         setup_step: None,
         read_only_artifact_access: read_only_artifact,
     };
@@ -206,10 +206,6 @@ fn normalize_extension_env_providers(extension_ids: Vec<String>) -> Vec<String> 
         }
     }
     providers
-}
-
-fn should_print_handoff(raw: bool, read_only_artifact: bool) -> bool {
-    !raw && !read_only_artifact
 }
 
 pub(super) fn exec_workspace_context(

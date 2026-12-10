@@ -1,3 +1,6 @@
+mod cook_lines;
+pub(crate) use cook_lines::admission_wait_line;
+
 use serde_json::Value;
 
 use super::agent_task::candidate::{classify_candidates, CandidateState};
@@ -9,6 +12,8 @@ pub(crate) enum AgentTaskSummaryKind {
     Cook,
     Recover,
     Status,
+    StatusLine,
+    List,
     Logs,
     Review,
     Providers,
@@ -19,7 +24,12 @@ pub(crate) fn agent_task_summary_kind(args: &AgentTaskArgs) -> Option<AgentTaskS
     match &args.command {
         AgentTaskCommand::Cook(_) => Some(AgentTaskSummaryKind::Cook),
         AgentTaskCommand::Recover(_) => Some(AgentTaskSummaryKind::Recover),
-        AgentTaskCommand::Status(args) if !args.summary => Some(AgentTaskSummaryKind::Status),
+        AgentTaskCommand::Status(args) if args.json => None,
+        AgentTaskCommand::Status(args) if args.full || args.watch => {
+            Some(AgentTaskSummaryKind::Status)
+        }
+        AgentTaskCommand::Status(_) => Some(AgentTaskSummaryKind::StatusLine),
+        AgentTaskCommand::List(args) if !args.json => Some(AgentTaskSummaryKind::List),
         AgentTaskCommand::Review(_) => Some(AgentTaskSummaryKind::Review),
         AgentTaskCommand::Providers(_) => Some(AgentTaskSummaryKind::Providers),
         AgentTaskCommand::Capacity(_) => Some(AgentTaskSummaryKind::Capacity),
@@ -35,6 +45,10 @@ pub(crate) fn render_agent_task_summary(
         AgentTaskSummaryKind::Cook => render_cook_summary(payload),
         AgentTaskSummaryKind::Recover => Some(render_recover_summary(payload)),
         AgentTaskSummaryKind::Status => render_status_summary(payload),
+        AgentTaskSummaryKind::StatusLine => {
+            cook_lines::status(payload).or_else(|| render_batch_status_summary(payload))
+        }
+        AgentTaskSummaryKind::List => cook_lines::list(payload),
         AgentTaskSummaryKind::Logs => render_logs_summary(payload),
         AgentTaskSummaryKind::Review => render_review_summary(payload),
         AgentTaskSummaryKind::Providers => render_providers_summary(payload),
@@ -363,9 +377,45 @@ fn render_local_capacity(lines: &mut Vec<String>, local: &Value) {
 /// measured value against the threshold, what clears it, and when it is
 /// re-checked. Shared by the Local and Lab capacity lines and Cook status.
 fn render_admission_hold(lines: &mut Vec<String>, hold: &Value) {
-    let Some(constraint) = hold["constraint"].as_str() else {
-        return;
+    if let Some(text) = admission_hold(&serde_json::json!({"hold": hold})) {
+        lines.push(format!("  {text}"));
+    }
+}
+
+fn admission_hold(wait: &Value) -> Option<String> {
+    let projected;
+    let hold = if wait["hold"]["constraint"].is_string() {
+        &wait["hold"]
+    } else {
+        let local_load = wait["pressure"]["load1"]
+            .as_f64()
+            .zip(wait["pressure_thresholds"]["load1"].as_f64());
+        let reason = homeboy::core::pending_admission::PendingAdmission::reason_of(wait);
+        if reason != Some("pressure") && local_load.is_none() {
+            return None;
+        }
+        let detail = local_load
+            .map(|(load, limit)| format!("load {load:.2} >= {limit:.2}"))
+            .or_else(|| {
+                homeboy::core::runner_pressure::RunnerPressure::refusal_from_wait_context(wait)
+            })
+            .or_else(|| wait["pressure_summary"].as_str().map(str::to_owned))
+            .or_else(|| {
+                let load = wait["observed_load_per_cpu"].as_f64()?;
+                let limit = wait["load_per_cpu_threshold"].as_f64()?;
+                Some(format!(
+                    "load {load:.2}/CPU against a budget of {limit:.2}/CPU"
+                ))
+            })
+            .unwrap_or_else(|| "host resource pressure".to_string());
+        projected = serde_json::json!({
+            "constraint": "pressure", "detail": detail,
+            "clear_condition": "pressure drops below its admission threshold",
+            "eta_seconds": wait["eta_seconds"],
+        });
+        &projected
     };
+    let constraint = hold["constraint"].as_str()?;
     let eta = hold["eta_seconds"]
         .as_u64()
         .map(|seconds| format!(", ETA <= {seconds}s"))
@@ -374,11 +424,11 @@ fn render_admission_hold(lines: &mut Vec<String>, hold: &Value) {
         .as_f64()
         .map(|seconds| format!("; re-checked every {seconds}s"))
         .unwrap_or_default();
-    lines.push(format!(
-        "  held by {constraint}: {}; clears when {}{eta}{recheck}",
+    Some(format!(
+        "held by {constraint}: {}; clears when {}{eta}{recheck}",
         hold["detail"].as_str().unwrap_or("unknown"),
         hold["clear_condition"].as_str().unwrap_or("unknown"),
-    ));
+    ))
 }
 
 /// `agent-task capacity` summary (#15024): one block per route group, one
@@ -1182,151 +1232,6 @@ fn status_headline_names_the_candidate_outcome() {
     }
 }
 
-const PSI_RESOURCES: [&str; 3] = ["cpu", "io", "memory"];
-
-/// Only interpret the runner pressure shape; local and unfamiliar evidence
-/// should remain visible verbatim rather than being assigned the wrong units.
-fn runner_pressure_fields(value: &Value, is_limit: bool) -> Option<[Option<u32>; 4]> {
-    let load_key = if is_limit {
-        "load_per_cpu"
-    } else {
-        "observed_load_per_cpu"
-    };
-    let keys = ["cpu", "io", "memory", load_key];
-    let object = value.as_object()?;
-    if !keys.iter().any(|key| object.contains_key(*key)) {
-        return None;
-    }
-    for (key, value) in object {
-        match key.as_str() {
-            key if keys.contains(&key) => {}
-            "units" => {
-                for (key, unit) in value.as_object()? {
-                    let expected = match key.as_str() {
-                        key if PSI_RESOURCES.contains(&key) && is_limit => "whole_percent",
-                        key if PSI_RESOURCES.contains(&key) => "hundredths_of_percent",
-                        "load_per_cpu" if is_limit => {
-                            "percent of 1.0 load per logical CPU (100 = 1.0)"
-                        }
-                        "observed_load_per_cpu" if !is_limit => {
-                            "ten_thousandths (1.0 = 10000), five-minute load per logical CPU"
-                        }
-                        _ => return None,
-                    };
-                    if unit.as_str() != Some(expected) {
-                        return None;
-                    }
-                }
-            }
-            "load_fallback" if !is_limit && value.is_boolean() => {}
-            "logical_cpus" | "admission_reason" | "reservation" | "pressure_thresholds"
-                if !is_limit => {}
-            _ => return None,
-        }
-    }
-    let mut fields = [None; 4];
-    for (slot, key) in fields.iter_mut().zip(keys) {
-        if let Some(value) = object.get(key).filter(|value| !value.is_null()) {
-            *slot = Some(u32::try_from(value.as_u64()?).ok()?);
-        }
-    }
-    Some(fields)
-}
-
-fn pressure_evidence_lines(lines: &mut Vec<String>, blocker: &Value, details: &Value) {
-    let pressure = &details["pressure"];
-    let thresholds = &details["pressure_thresholds"];
-    let readings = runner_pressure_fields(pressure, false);
-    let limits = runner_pressure_fields(thresholds, true);
-    let load_fallback = pressure["load_fallback"].as_bool() == Some(true);
-
-    for (value, fields, label, is_limit) in [
-        (pressure, readings, "Pressure", false),
-        (thresholds, limits, "Pressure thresholds", true),
-    ] {
-        if let Some([cpu, io, memory, load]) = fields {
-            let psi = PSI_RESOURCES
-                .into_iter()
-                .zip([cpu, io, memory])
-                .filter_map(|(resource, reading)| {
-                    let reading = reading?;
-                    if is_limit {
-                        Some(format!("{resource} {reading}%"))
-                    } else if resource != "cpu" || !load_fallback {
-                        Some(format!("{resource} {:.2}%", f64::from(reading) / 100.0))
-                    } else {
-                        None
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            let mut parts = Vec::new();
-            if !psi.is_empty() {
-                parts.push(if is_limit {
-                    psi
-                } else {
-                    format!("{psi} (PSI avg60)")
-                });
-            }
-            let load = if !is_limit && load_fallback {
-                cpu.or(load)
-            } else {
-                load
-            };
-            if let Some(load) = load {
-                let scale = if is_limit { 100.0 } else { 10_000.0 };
-                parts.push(format!("load {:.2}/CPU", f64::from(load) / scale));
-            }
-            if !parts.is_empty() {
-                lines.push(format!("{label}: {}", parts.join("; ")));
-            }
-        } else if !value.is_null() {
-            lines.push(format!("{label}: {value}"));
-        }
-    }
-
-    let reason = details["admission_reason"]
-        .as_str()
-        .or_else(|| pressure["admission_reason"].as_str())
-        .or_else(|| homeboy::core::pending_admission::PendingAdmission::reason_of(details))
-        .or_else(|| blocker["code"].as_str());
-    if let (Some("pressure"), Some(readings), Some(limits)) = (reason, readings, limits) {
-        let mut exceeded = Vec::new();
-        for (index, resource) in PSI_RESOURCES.into_iter().enumerate() {
-            if let (Some(reading), Some(limit)) = (readings[index], limits[index]) {
-                // CPU `some` PSI is telemetry; only IO and memory refuse (#19204).
-                if index != 0 && reading > limit.saturating_mul(100) {
-                    exceeded.push(format!(
-                        "{resource} {:.2}% > {limit}%",
-                        f64::from(reading) / 100.0
-                    ));
-                }
-            }
-        }
-        // Without CPU PSI, admission compares the cpu slot (a copy of load),
-        // not the informational observed_load_per_cpu on a PSI sample.
-        if let (true, Some(load), Some(limit)) = (load_fallback, readings[0], limits[3]) {
-            if load > limit.saturating_mul(100) {
-                exceeded.push(format!(
-                    "load {:.4}/CPU > {:.2}/CPU",
-                    f64::from(load) / 10_000.0,
-                    f64::from(limit) / 100.0
-                ));
-            }
-        }
-        if !exceeded.is_empty() {
-            lines.push(format!("Pressure over limit: {}", exceeded.join(", ")));
-        }
-    }
-
-    if let Some(holders) = details
-        .get("pressure_holders")
-        .filter(|value| !value.is_null())
-    {
-        lines.push(format!("Pressure holders: {holders}"));
-    }
-}
-
 fn render_batch_status_summary(payload: &Value) -> Option<String> {
     use std::fmt::Write;
 
@@ -1390,12 +1295,7 @@ fn render_status_summary(payload: &Value) -> Option<String> {
         lines.push(format!("Cook ID: {cook_id}"));
     }
     if let Some(phase) = string_value(payload, &["phase"]) {
-        let qualifier = if payload["provisional"] == true {
-            " (provisional)"
-        } else {
-            ""
-        };
-        lines.push(format!("Phase: {phase}{qualifier}"));
+        lines.push(format!("Phase: {phase}"));
     }
     if string_value(payload, &["owner", "kind"]) == Some("cook_continuation") {
         if let Some(pid) = payload["live_phase"]["owner_pid"].as_u64() {
@@ -1524,7 +1424,11 @@ fn render_status_summary(payload: &Value) -> Option<String> {
         if let Some(time) = details["next_attempt_at"].as_str() {
             lines.push(format!("Next attempt: {time}"));
         }
-        pressure_evidence_lines(&mut lines, &payload["blocker"], details);
+    }
+    if let Some(wait) =
+        cook_lines::waiting(payload).filter(|_| payload["local_admission"].is_null())
+    {
+        lines.push(wait);
     }
     lines.extend(recovery_step_lines(payload));
     if payload.get("blocker").is_none_or(Value::is_null) {
@@ -3517,103 +3421,6 @@ mod tests {
         assert!(summary.contains("Retry: automatic reconciliation scheduled"));
         assert!(summary.contains("Next: homeboy agent-task status unmaterialized-cook --watch\n"));
         assert!(!summary.contains("Next: homeboy agent-task recover unmaterialized-cook\n"));
-    }
-
-    #[test]
-    fn local_pressure_summary_reports_process_owners_thresholds_and_retry() {
-        let payload = json!({
-            "schema": "homeboy/control-plane-run/v1", "run": "local-cook", "state": "queued",
-            "blocker": {"code": "local_pressure", "message": "Local dispatch waiting for host pressure to drop",
-                "details": {
-                    "pressure": {"load1": 134}, "pressure_thresholds": {"load1": 48},
-                    "pressure_holders": [{"user": "chubes", "command": "php", "count": 440, "pids": [101]}],
-                    "next_attempt_at": "2026-11-21T00:00:15Z",
-                    "queue_policy": "pressure polling; no ordered queue or admission ETA"
-                }}
-        });
-        let summary = render_agent_task_summary(AgentTaskSummaryKind::Status, &payload).unwrap();
-        for expected in [
-            "134",
-            "48",
-            "chubes",
-            "php",
-            "440",
-            "101",
-            "Next attempt: 2026-11-21T00:00:15Z",
-            "Queue position / ETA: unknown",
-        ] {
-            assert!(summary.contains(expected), "{summary}");
-        }
-    }
-
-    #[test]
-    fn pressure_wait_summary_reports_evidence_without_inventing_a_deadline() {
-        let payload = json!({
-            "schema": "homeboy/control-plane-run/v1", "run": "pressure-cook", "state": "queued",
-            "blocker": {
-                "message": "pressure",
-                "retry": {"disposition": "automatic_reconciliation_scheduled"},
-                "details": {
-                    "queue_position": 3,
-                    "pressure": {"cpu": 229, "io": 1475, "memory": null,
-                        "observed_load_per_cpu": 7100, "admission_reason": "pressure"},
-                    "pressure_thresholds": {"cpu": 10, "io": 10, "memory": 5, "load_per_cpu": 100},
-                    "pressure_holders": [{"run_id": "holder-run"}]
-                }
-            }
-        });
-        let summary = render_agent_task_summary(AgentTaskSummaryKind::Status, &payload).unwrap();
-        assert!(summary.contains("no fixed retry time"));
-        assert!(!summary.contains("the recorded retry time"));
-        assert!(summary.contains("Queue position: 3"));
-        assert!(summary.contains("Pressure: cpu 2.29%, io 14.75% (PSI avg60); load 0.71/CPU\n"));
-        assert!(
-            summary.contains("Pressure thresholds: cpu 10%, io 10%, memory 5%; load 1.00/CPU\n")
-        );
-        assert!(summary.contains("Pressure over limit: io 14.75% > 10%\n"));
-        assert!(summary.contains("holder-run"));
-    }
-
-    #[test]
-    fn pressure_summary_distinguishes_cpu_load_fallback_from_psi() {
-        use homeboy::core::runner_pressure::{PressureThresholds, RunnerPressure};
-
-        let mut readings = RunnerPressure {
-            cpu: Some(10_001),
-            observed_load_per_cpu: Some(10_001),
-            load_fallback: true,
-            io: Some(1000),
-            ..Default::default()
-        };
-        let thresholds = PressureThresholds::default();
-        readings.apply_thresholds(&thresholds);
-        let mut details = json!({"pressure": readings, "pressure_thresholds": thresholds});
-        let mut lines = Vec::new();
-        pressure_evidence_lines(&mut lines, &Value::Null, &details);
-        assert_eq!(lines[0], "Pressure: io 10.00% (PSI avg60); load 1.00/CPU");
-        assert_eq!(lines[2], "Pressure over limit: load 1.0001/CPU > 1.00/CPU");
-
-        details["pressure"]["admission_reason"] = json!("reservation");
-        lines.clear();
-        pressure_evidence_lines(&mut lines, &Value::Null, &details);
-        assert_eq!(lines.len(), 2);
-    }
-
-    #[test]
-    fn pressure_summary_preserves_unrecognized_evidence() {
-        let details = json!({
-            "pressure": {"load1": 134},
-            "pressure_thresholds": {"cpu": 10, "units": {"cpu": "fraction"}},
-        });
-        let mut lines = Vec::new();
-        pressure_evidence_lines(&mut lines, &json!({"code": "pressure"}), &details);
-        assert_eq!(
-            lines,
-            [
-                format!("Pressure: {}", details["pressure"]),
-                format!("Pressure thresholds: {}", details["pressure_thresholds"]),
-            ]
-        );
     }
 
     #[test]

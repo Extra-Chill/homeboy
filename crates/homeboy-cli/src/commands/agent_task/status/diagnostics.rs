@@ -853,11 +853,13 @@ pub(super) fn attach_lab_admission_wait(
         Some(admission) => admission.wait.clone(),
         None => agent_task_service::execution_step_wait(record),
     };
+    if let Some(wait) = &step_wait {
+        value["execution_step_wait"] = wait.clone();
+    }
     if let Some(wait) = step_wait
         .as_ref()
         .filter(|wait| wait["runner_eligible"].is_string())
     {
-        value["execution_step_wait"] = wait.clone();
         value["reason"] = wait["message"].clone();
         value["summary"] = wait["message"].clone();
         value["blocker_summary"] = wait["message"].clone();

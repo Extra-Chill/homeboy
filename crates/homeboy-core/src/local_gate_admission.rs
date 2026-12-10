@@ -543,6 +543,26 @@ pub fn snapshot() -> Result<serde_json::Value> {
     }
 }
 
+/// Queue standing and the pressure hold for one Cook in a capacity snapshot.
+pub fn waiting_cook(snapshot: &serde_json::Value, ids: &[&str]) -> Option<serde_json::Value> {
+    let mut wait = snapshot["waiting"]
+        .as_array()?
+        .iter()
+        .find(|entry| {
+            entry["cook_id"]
+                .as_str()
+                .is_some_and(|id| ids.contains(&id))
+        })?
+        .clone();
+    if wait["hold"].is_null() {
+        wait["hold"] = snapshot["hold"].clone();
+    }
+    wait["holders"] = snapshot["holders"].clone();
+    wait["pressure"] = snapshot["pressure"].clone();
+    wait["eta_kind"] = snapshot["eta_kind"].clone();
+    Some(wait)
+}
+
 fn snapshot_for(registry: &Registry, load: Option<f64>) -> Result<serde_json::Value> {
     let limit = registry.limit;
     let pressure = registry.pressure(load);

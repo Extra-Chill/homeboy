@@ -684,7 +684,7 @@ fn run_on_runner(
         )
     })?;
     let output = std::process::Command::new(program)
-        .args(["runner", "exec", runner, "--raw", "--"])
+        .args(["runner", "exec", runner, "--"])
         .args(&remote)
         .stdin(std::process::Stdio::null())
         .output()

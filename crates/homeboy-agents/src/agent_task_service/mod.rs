@@ -63,9 +63,7 @@ mod cook_delivery_artifacts;
 mod cook_external_resolution;
 mod cook_summary;
 pub(crate) use cook_summary::cook_summary_in_store;
-pub use cook_summary::{
-    cook_status_summary, cook_summary, cook_summary_for_run, CookStatusSummary,
-};
+pub use cook_summary::{cook_summary, cook_summary_for_run};
 mod cook_status_batch;
 pub use cook_status_batch::{
     cook_status_batch, cook_status_batch_in_store, CookStatusBatch, CookStatusBatchSelection,
@@ -102,7 +100,9 @@ mod cook_recovery;
 mod cook_step;
 /// Resource supervision of a running Cook against its declared budgets.
 mod cook_supervision;
-pub use cook_list::{list_cooks, CookList, CookListOptions, CookListRow, COOK_LIST_SCHEMA};
+pub use cook_list::{
+    cook_elapsed_seconds, list_cooks, CookList, CookListOptions, CookListRow, COOK_LIST_SCHEMA,
+};
 mod discovery;
 mod lab_admission;
 pub use lab_admission::{

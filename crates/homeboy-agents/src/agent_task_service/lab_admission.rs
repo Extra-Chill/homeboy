@@ -183,9 +183,6 @@ fn runner_wait_queue_summary(wait: &Value, slot_bound: bool) -> String {
 /// one can be estimated, and a one-line `message`. A run waiting on nothing
 /// answers `None`.
 pub fn admission_queue_blocker(record: &agent_task_lifecycle::AgentTaskRunRecord) -> Option<Value> {
-    if record.state().is_terminal() {
-        return None;
-    }
     if let Some(mut wait) = execution_step_wait(record) {
         wait["queue"] = json!(match wait["reason"]
             .as_str()
@@ -203,6 +200,22 @@ pub fn admission_queue_blocker(record: &agent_task_lifecycle::AgentTaskRunRecord
             wait["message"] = json!(message);
         }
         return Some(wait);
+    }
+    if record.state().is_terminal() {
+        return None;
+    }
+    if record
+        .metadata
+        .pointer("/cook_progress/phase")
+        .and_then(Value::as_str)
+        == Some("queued_local_pressure")
+    {
+        if let Some(wait) = record
+            .metadata
+            .pointer("/cook_progress/activity/local_dispatch_wait")
+        {
+            return Some(wait.clone());
+        }
     }
     if let Some(lab) = record
         .metadata

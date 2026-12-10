@@ -122,7 +122,10 @@ fn cook_binds_linked_component_worktrees_into_verify_gates() {
         .join(format!("linked-producer@{branch}"));
     assert!(linked.join(".git").exists(), "linked worktree: {text}");
 
-    let status = homeboy(&context, &["agent-task", "status", "linked-components"]);
+    let status = homeboy(
+        &context,
+        &["agent-task", "status", "linked-components", "--json"],
+    );
     let status: serde_json::Value = serde_json::from_slice(&status.stdout).expect("status JSON");
     assert_eq!(status["data"]["state"], "succeeded", "{status}");
 }

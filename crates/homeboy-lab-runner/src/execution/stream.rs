@@ -21,6 +21,10 @@ pub fn with_exec_stream<T>(observer: impl Fn(bool, &str) + 'static, run: impl Fn
     run()
 }
 
+pub(super) fn is_attached() -> bool {
+    OBSERVER.with(|slot| slot.borrow().is_some())
+}
+
 pub(super) fn emit(event: &JobEvent) {
     if event.kind == JobEventKind::Progress {
         if let Some(data) = &event.data {

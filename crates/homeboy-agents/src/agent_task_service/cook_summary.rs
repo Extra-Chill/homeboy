@@ -173,50 +173,6 @@ fn attempt_line(attempt: u32, record: &AgentTaskRunRecord, latest: bool) -> Stri
     format!("attempt {attempt}: {sha} · gates {gates} · {disposition}{reason}")
 }
 
-/// Lightweight polling view of a durable Cook or attempt, without hydrating
-/// gate reports, reading attempt history, or contacting the runner.
-#[derive(serde::Serialize)]
-pub struct CookStatusSummary {
-    pub state: String,
-    pub phase: String,
-    pub stop_reason: Option<String>,
-    pub pr_url: Option<String>,
-    pub published_sha: Option<String>,
-}
-
-pub fn cook_status_summary(id: &str) -> homeboy_core::Result<CookStatusSummary> {
-    let record = AgentTaskLifecycleStore::from_environment()?.read_cook_status_record(id)?;
-    let state = CookRunState::of(&record);
-    let delivery = CookDelivery::from_run_metadata(&record.metadata);
-    let publication = delivery
-        .as_ref()
-        .and_then(|delivery| delivery.publication.as_ref())
-        .filter(|publication| publication.published);
-    let stop_reason = if state.is_provisional() {
-        None
-    } else {
-        delivery
-            .as_ref()
-            .and_then(|delivery| delivery.blocker.as_ref())
-            .map(|blocker| format!("{}: {}", blocker.code.as_str(), blocker.message))
-            .or_else(|| {
-                publication
-                    .is_none()
-                    .then(|| why_no_pr(&state, None))
-                    .flatten()
-            })
-            .and_then(|reason| bounded_attempt_reason(&reason))
-    };
-    Ok(CookStatusSummary {
-        state: state.status.to_string(),
-        phase: state.phase.as_str().to_string(),
-        stop_reason,
-        pr_url: publication.and_then(|publication| publication.pr_url.clone()),
-        published_sha: publication
-            .and_then(|publication| publication.head_sha().map(str::to_string)),
-    })
-}
-
 fn project_summary(record: &AgentTaskRunRecord) -> CookSummary {
     let state = CookRunState::of(record);
     let delivery = CookDelivery::from_run_metadata(&record.metadata);

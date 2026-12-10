@@ -27,6 +27,7 @@ pub struct CookListOptions {
     pub active: bool,
     pub repo: Option<String>,
     pub task_url: Option<String>,
+    pub limit: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -49,11 +50,17 @@ pub struct CookListRow {
     /// The Cook phase (`setup`, `gating`, `publishing`, …), not the
     /// lifecycle `state`.
     pub phase: String,
+    pub state: homeboy_control_plane_contract::ControlPlaneState,
+    pub placement: serde_json::Value,
+    pub elapsed_seconds: Option<u64>,
+    pub pr_url: Option<String>,
     /// Stable token naming what a held Cook waits on.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub waiting_for: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub waiting_detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub admission_wait: Option<serde_json::Value>,
     /// Liveness of the record that carries the Cook (active/stale/...).
     pub liveness: &'static str,
     /// Attempt run ids folded into this Cook, newest first.
@@ -103,15 +110,19 @@ fn fold_cooks(
             .to_string();
         groups.entry(cook_id).or_default().push(record);
     }
+    let local = homeboy_core::local_gate_admission::snapshot().unwrap_or_default();
     let mut cooks = groups
         .into_iter()
-        .filter_map(|(cook_id, records)| cook_row(cook_id, records, options, now, live))
+        .filter_map(|(cook_id, records)| cook_row(cook_id, records, options, now, live, &local))
         .collect::<Vec<_>>();
     cooks.sort_by(|a, b| {
         b.submitted_at
             .cmp(&a.submitted_at)
             .then_with(|| a.cook_id.cmp(&b.cook_id))
     });
+    if let Some(limit) = options.limit {
+        cooks.truncate(limit);
+    }
     CookList {
         schema: COOK_LIST_SCHEMA,
         count: cooks.len(),
@@ -125,6 +136,7 @@ fn cook_row(
     options: &CookListOptions,
     now: DateTime<Utc>,
     live: &SupervisorJobs,
+    local: &serde_json::Value,
 ) -> Option<CookListRow> {
     // The Cook's own record first, then its attempts newest first.
     records.sort_by(|a, b| {
@@ -166,12 +178,20 @@ fn cook_row(
         .iter()
         .filter_map(|record| record.updated_at.clone())
         .max_by_key(|at| parse(at));
+    let admission_wait =
+        homeboy_core::local_gate_admission::waiting_cook(local, &[&cook_id, &owner.run_id])
+            .or_else(|| records.iter().find_map(super::admission_queue_blocker));
     Some(CookListRow {
         repo: identity.repo,
         task_url: identity.task_url,
         phase,
+        state: crate::orchestration::run_state(owner),
+        placement: serde_json::to_value(crate::orchestration::placement(owner)).unwrap_or_default(),
+        elapsed_seconds: cook_elapsed_seconds(owner, now),
+        pr_url: records.iter().find_map(published_pr_url),
         waiting_for,
         waiting_detail,
+        admission_wait,
         liveness: classify_liveness(owner, now, live).as_str(),
         attempts: records
             .iter()
@@ -220,6 +240,9 @@ fn cook_phase(
         if let Some(live) = cook_live_phase_at(record, now) {
             return (live.phase, None, None);
         }
+        if let Some(phase) = crate::orchestration::phase(record) {
+            return (phase, None, None);
+        }
     }
     let mut phase = CookRunPhase::of_execution(records[0].state());
     for record in records {
@@ -260,6 +283,17 @@ fn claimed_admission_step(
         Some("admission_step".to_string()),
         Some(detail),
     ))
+}
+
+pub fn cook_elapsed_seconds(record: &AgentTaskRunRecord, now: DateTime<Utc>) -> Option<u64> {
+    let end = record
+        .lifecycle
+        .execution
+        .finished_at
+        .as_deref()
+        .and_then(parse)
+        .unwrap_or(now);
+    seconds_since(&record.submitted_at, end)
 }
 
 fn parse(at: &str) -> Option<DateTime<Utc>> {

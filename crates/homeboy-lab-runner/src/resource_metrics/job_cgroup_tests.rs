@@ -250,16 +250,7 @@ exit 1
     .unwrap();
     let stderr = String::from_utf8_lossy(&output.output.stderr);
     assert!(output.output.status.success(), "{stderr}");
-    let pid = String::from_utf8_lossy(&output.output.stdout)
-        .trim()
-        .parse::<u32>()
-        .unwrap();
-    assert!(
-        stderr.contains("killed 1 leftover process(es) in job cgroup:"),
-        "{stderr}"
-    );
-    assert!(stderr.contains(&format!("{pid} sleep")), "{stderr}");
-    assert!(stderr.contains("; use --detach for long-running work"));
+    assert_eq!(stderr, "killed 1 leftover process(es) in job cgroup\n");
     assert!(sibling_child.try_wait().unwrap().is_none());
     sibling.stop().unwrap();
     sibling_child.wait().unwrap();

@@ -80,10 +80,6 @@ fn list_active_folds_attempts_into_one_row_per_cook_across_repos() {
         let alpha_age = cooks[1]["age_seconds"].as_u64().unwrap();
         assert!((30 * 60..31 * 60).contains(&alpha_age), "{alpha_age}");
         assert!(cooks[1]["last_update_age_seconds"].as_u64().unwrap() < alpha_age);
-        let table = value["summary"].as_str().unwrap();
-        assert!(table.starts_with("COOK"), "{table}");
-        assert!(table.contains("gating") && table.contains("30m"), "{table}");
-
         let (scoped, _) = list(&["list", "--active", "--repo", "alpha"]).unwrap();
         assert_eq!(scoped["count"], 1);
         assert_eq!(scoped["entities"][0]["cook_id"], "cook-alpha");

@@ -77,12 +77,29 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
     let durable_read = agent_task_lifecycle::exact_durable_local_read_in_store(&store, run_id)?;
     let record = durable_read.record;
     let cook_state = agent_task_lifecycle::CookRunState::of(&record);
+    let local = homeboy::core::local_gate_admission::snapshot().unwrap_or_default();
+    let admission_wait = homeboy::core::local_gate_admission::waiting_cook(
+        &local,
+        &[
+            &args.run_id,
+            &record.run_id,
+            record.metadata["cook_id"].as_str().unwrap_or(""),
+        ],
+    )
+    .or_else(|| agent_task_service::admission_queue_blocker(&record));
+    let waiting_line = admission_wait
+        .as_ref()
+        .and_then(crate::commands::agent_task_summary::admission_wait_line);
     // A Cook on its pre-agent base gates is waiting on them, not failed.
     if cook_state.phase == agent_task_lifecycle::CookRunPhase::Continuing
         || cook_state.live_gate.is_some()
         || agent_task_lifecycle::cook_base_gate(&record).is_some()
     {
-        return diagnose_live_cook(&record);
+        let (mut value, code) = diagnose_live_cook(&record)?;
+        if let Some(line) = waiting_line {
+            value["summary"] = json!(line);
+        }
+        return Ok((value, code));
     }
     let aggregate = durable_read.aggregate;
     let runner_diagnostic_probe = agent_task_lifecycle::runner_diagnostic_probe_recorded(&record);
@@ -220,16 +237,16 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
     }
     // A queued run's current blocker is the admission queue it waits in;
     // it leads older failure history (#20094).
-    if let Some(wait) = agent_task_service::admission_queue_blocker(&record) {
+    if let Some(wait) = admission_wait {
         ranked_reasons.insert(
             0,
             CollectedDiagnostic {
                 task_id: record.run_id.clone(),
                 class: "agent_task.admission_wait".into(),
-                message: wait["message"]
-                    .as_str()
-                    .unwrap_or("waiting for admission")
-                    .to_string(),
+                message: waiting_line
+                    .clone()
+                    .or_else(|| wait["message"].as_str().map(str::to_owned))
+                    .unwrap_or_else(|| "waiting for admission".into()),
                 source: "admission".into(),
                 data: wait,
             },
@@ -606,6 +623,9 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
         }
     }
     attach_verify_ci(&mut value, run_id);
+    if let Some(line) = waiting_line {
+        value["summary"] = json!(line);
+    }
     // Whatever owns the summary, name where the gates spent their time.
     if let (Some(summary), Some(slowest)) = (
         value["summary"].as_str(),

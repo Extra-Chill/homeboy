@@ -1,12 +1,11 @@
 use homeboy::core::observation::{ObservationStore, RunStatus};
 use homeboy::core::server::RunnerSettings;
 use homeboy::runner::runners::{self as runner, RunnerExecOutput};
-use serde_json::Value;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::super::output_runtime::{CommandPresentation, CommandRun};
+use super::super::output_runtime::CommandRun;
 use super::super::CmdResult;
 use super::broker::run_broker;
 use super::cli::{RunnerArgs, RunnerCommand, RunnerServiceCommand};
@@ -457,8 +456,10 @@ pub(crate) fn run_command_output(args: RunnerArgs) -> CommandRun {
 
     match args.command {
         RunnerCommand::Exec(args) => {
-            let json = args.json;
-            run_exec_command(args.into(), json)
+            let (result, code) = crate::commands::utils::response::map_cmd_result_to_json(
+                map_execution(execute(args.into())),
+            );
+            CommandRun::from_stdout_result(result, code)
         }
         RunnerCommand::Status { id, full } if crate::commands::utils::response::human_output() => {
             match status_mod::status(id.as_deref(), full || id.is_none()) {
@@ -494,53 +495,39 @@ pub(crate) fn run_command_output(args: RunnerArgs) -> CommandRun {
     }
 }
 
-pub(super) fn run_exec_command(input: RunnerExecInput, json: bool) -> CommandRun {
-    let human = crate::commands::utils::response::human_output() && !json && !input.raw;
-    let raw = input.raw;
+pub(super) fn run_exec_command(mut input: RunnerExecInput) -> CommandRun {
+    input.print_handoff = true;
     let started = Instant::now();
     let streamed = std::rc::Rc::new(std::cell::RefCell::new((String::new(), String::new())));
     let seen = streamed.clone();
-    let result = if human {
-        let mut input = input;
-        input.raw = true; // Human output owns the sole trailing handoff line.
-        runner::with_exec_stream(
-            move |stderr, text| {
-                use std::io::Write;
-                let mut seen = seen.borrow_mut();
-                if stderr {
-                    seen.1.push_str(text);
-                } else {
-                    seen.0.push_str(text);
-                }
-                if stderr {
-                    let mut writer = std::io::stderr().lock();
-                    let _ = writer.write_all(text.as_bytes());
-                    let _ = writer.flush();
-                } else {
-                    let mut writer = std::io::stdout().lock();
-                    let _ = writer.write_all(text.as_bytes());
-                    let _ = writer.flush();
-                }
-            },
-            || execute(input),
-        )
-    } else {
-        execute(input)
-    };
-    match result {
-        Ok((output, exit_code)) if human => {
-            let job = output.job_id.as_deref().unwrap_or("unavailable");
-            let state = if output.is_in_flight() {
-                "in flight".to_string()
+    let result = runner::with_exec_stream(
+        move |stderr, text| {
+            use std::io::Write;
+            let mut seen = seen.borrow_mut();
+            if stderr {
+                seen.1.push_str(text);
             } else {
-                format!("exit {exit_code}")
-            };
-            let metadata = format!(
-                "[{} job {job} {state}, {:.1}s; logs: homeboy runner job logs {} {job}]\n",
-                output.runner_id,
-                started.elapsed().as_secs_f64(),
-                output.runner_id
-            );
+                seen.0.push_str(text);
+            }
+            if stderr {
+                let mut writer = std::io::stderr().lock();
+                let _ = writer.write_all(text.as_bytes());
+                let _ = writer.flush();
+            } else {
+                let mut writer = std::io::stdout().lock();
+                let _ = writer.write_all(text.as_bytes());
+                let _ = writer.flush();
+            }
+        },
+        || execute(input),
+    );
+    match result {
+        Ok((output, exit_code)) => {
+            let metadata = output.job_id.as_deref().filter(|_| !output.is_in_flight())
+                .map(|job| format!(
+                    "[{} job {job} exit {exit_code}, {:.1}s; logs: homeboy runner job logs {} {job}]\n",
+                    output.runner_id, started.elapsed().as_secs_f64(), output.runner_id,
+                )).unwrap_or_default();
             let seen = streamed.borrow();
             let remaining_stdout =
                 output
@@ -560,37 +547,23 @@ pub(super) fn run_exec_command(input: RunnerExecInput, json: bool) -> CommandRun
                     } else {
                         ""
                     });
-            let separator = if !output.stderr.is_empty() && !output.stderr.ends_with('\n') {
+            let separator = if !metadata.is_empty()
+                && !output.stderr.is_empty()
+                && !output.stderr.ends_with('\n')
+            {
                 "\n"
             } else {
                 ""
             };
-            let presentation = CommandPresentation {
-                stdout: Some(remaining_stdout.to_string()),
-                stderr: Some(format!("{remaining_stderr}{separator}{metadata}")),
-            };
+            let stdout = remaining_stdout.to_string();
+            let stderr = format!("{remaining_stderr}{separator}{metadata}");
             let (artifact, _) = crate::commands::utils::response::map_cmd_result_to_json(Ok((
                 RunnerCommandOutput::Execution(Box::new(runner_exec_command_output(output))),
                 exit_code,
             )));
-            CommandRun::from_raw_stdout(
-                "runner",
-                Ok(presentation.stdout.unwrap_or_default()),
-                exit_code,
-                Some(artifact),
-            )
-            .with_raw_completion_stderr(presentation.stderr.unwrap_or_default())
+            CommandRun::from_raw_stdout("runner", Ok(stdout), exit_code, Some(artifact))
+                .with_raw_completion_stderr(stderr)
         }
-        Ok((output, exit_code)) if json => {
-            let (stdout_result, _) =
-                crate::commands::utils::response::map_cmd_result_to_json(Ok((
-                    RunnerCommandOutput::Execution(Box::new(runner_exec_command_output(output))),
-                    exit_code,
-                )));
-            CommandRun::from_stdout_result(stdout_result, exit_code)
-        }
-        Ok((output, exit_code)) if raw => raw_exec_command_run(output, exit_code),
-        Ok((output, exit_code)) => compact_exec_command_run(output, exit_code),
         Err(err) => {
             let (output_file_result, exit_code) =
                 crate::commands::utils::response::map_cmd_result_to_json::<RunnerCommandOutput>(
@@ -600,104 +573,6 @@ pub(super) fn run_exec_command(input: RunnerExecInput, json: bool) -> CommandRun
         }
     }
 }
-
-pub(super) fn compact_exec_command_run(output: RunnerExecOutput, exit_code: i32) -> CommandRun {
-    let compact_stdout = render_compact_exec_output(&output);
-    let (output_file_result, _) = crate::commands::utils::response::map_cmd_result_to_json(Ok((
-        RunnerCommandOutput::Execution(Box::new(runner_exec_command_output(output))),
-        exit_code,
-    )));
-
-    CommandRun::from_raw_stdout(
-        "runner",
-        Ok(compact_stdout),
-        exit_code,
-        Some(output_file_result),
-    )
-}
-
-pub(super) fn render_compact_exec_output(output: &RunnerExecOutput) -> String {
-    let mut rendered = String::new();
-    rendered.push_str(&format!("Runner: {}\n", output.runner_id));
-    rendered.push_str(&format!("Remote cwd: {}\n", output.remote_cwd));
-    rendered.push_str(&format!("Exit status: {}\n", output.exit_code));
-    if output.is_in_flight() {
-        rendered
-            .push_str("Status: remote job still in flight; remote exit status is unavailable\n");
-        if let Some(action) = output.execution_record.as_ref().and_then(|record| {
-            record
-                .next_actions
-                .iter()
-                .find(|action| action.label == "runner_job_follow")
-        }) {
-            rendered.push_str(&format!("Follow: {}\n", action.command.join(" ")));
-        }
-    }
-    if let Some(job_id) = output.job_id.as_deref() {
-        rendered.push_str(&format!("Job: {job_id}\n"));
-    }
-    if let Some(run_id) = output.mirror_run_id.as_deref() {
-        rendered.push_str(&format!("Run: {run_id}\n"));
-    }
-    for artifact in &output.artifacts {
-        let label = artifact.name.as_deref().unwrap_or(&artifact.id);
-        let uri = artifact
-            .url
-            .as_deref()
-            .or(artifact.path.as_deref())
-            .unwrap_or("unresolved");
-        rendered.push_str(&format!("Artifact: {label} ({uri})\n"));
-    }
-    for artifact in &output.promoted_outputs {
-        rendered.push_str(&format!(
-            "Artifact: {} ({})\n",
-            artifact.artifact_id, artifact.artifact_path
-        ));
-    }
-    rendered.push('\n');
-    if !output.stdout.is_empty() {
-        rendered.push_str("Stdout:\n");
-        rendered.push_str(&render_stream(&output.stdout));
-        if !rendered.ends_with('\n') {
-            rendered.push('\n');
-        }
-    }
-    if !output.stderr.is_empty() {
-        rendered.push_str("Stderr:\n");
-        rendered.push_str(&output.stderr);
-        if !rendered.ends_with('\n') {
-            rendered.push('\n');
-        }
-    }
-    rendered
-}
-
-fn render_stream(stream: &str) -> String {
-    if let Some(compact) = homeboy::core::lab_routing::compact_command_result_output(stream) {
-        return compact;
-    }
-    serde_json::from_str::<Value>(stream)
-        .ok()
-        .and_then(|value| serde_json::to_string_pretty(&value).ok())
-        .unwrap_or_else(|| stream.to_string())
-}
-
-pub(super) fn raw_exec_command_run(output: RunnerExecOutput, exit_code: i32) -> CommandRun {
-    let presentation_stdout = output.stdout.clone();
-    let presentation_stderr = output.stderr.clone();
-    let (stdout_result, _) = crate::commands::utils::response::map_cmd_result_to_json(Ok((
-        RunnerCommandOutput::Execution(Box::new(runner_exec_command_output(output))),
-        exit_code,
-    )));
-
-    CommandRun::from_stdout_result(stdout_result, exit_code).with_presentation(
-        CommandPresentation {
-            stdout: Some(presentation_stdout),
-            stderr: Some(presentation_stderr),
-        },
-    )
-}
-
 pub(super) fn map_registry(result: CmdResult<RunnerOutput>) -> CmdResult<RunnerCommandOutput> {
     result.map(|(mut output, exit_code)| {
         registry::redact_runner_output_env(&mut output);
