@@ -8711,9 +8711,6 @@ fn real_failed_gate_is_visible_in_diagnose_and_failure_only_evidence() {
             remote_diagnosis["runner_diagnostic_probe"]["performed"],
             false
         );
-        assert!(remote_diagnosis["gate_failure_outputs"]
-            .to_string()
-            .contains("sleep 60"));
         let (proof, _) = evidence(EvidenceArgs {
             run_id: run_id.into(),
             kind: None,
@@ -8722,14 +8719,95 @@ fn real_failed_gate_is_visible_in_diagnose_and_failure_only_evidence() {
             full: false,
         })
         .unwrap();
-        for value in [diagnosis, remote_diagnosis, proof] {
-            let outputs = value["gate_failure_outputs"].to_string();
-            assert!(outputs.contains("FAIL broken fixture"), "{value}");
-            assert!(outputs.contains("Error: ENOENT fixture"));
-            assert!(outputs.contains("output tail:"));
-            assert!(outputs.contains("homeboy://run/lab-gate-fixture/artifact/output"));
+        for value in [diagnosis, remote_diagnosis] {
+            let gate = &value["gates"][0];
+            assert_eq!(
+                gate["command"],
+                "sleep 60 # recorded gate must not be executed"
+            );
+            let tail = gate["output_tail"].as_str().unwrap();
+            assert!(tail.contains("FAIL broken fixture"), "{value}");
+            assert!(tail.contains("Error: ENOENT fixture"));
+            assert_eq!(
+                gate["artifact"],
+                "homeboy://run/lab-gate-fixture/artifact/output"
+            );
         }
+        let outputs = proof["gate_failure_outputs"].to_string();
+        assert!(outputs.contains("FAIL broken fixture"), "{proof}");
+        assert!(outputs.contains("Error: ENOENT fixture"));
+        assert!(outputs.contains("output tail:"));
+        assert!(outputs.contains("homeboy://run/lab-gate-fixture/artifact/output"));
     });
+}
+
+#[test]
+fn diagnose_names_each_failed_gate_on_one_line_and_its_command_once() {
+    std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(|| {
+            with_temp_home(assert_one_line_gate_diagnosis);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn assert_one_line_gate_diagnosis() {
+    let cook_id = "cook-one-line-gate";
+    let run_id = "cook-one-line-gate-attempt-1";
+    persist_candidateless_cook(cook_id, run_id, None);
+    let script = "set -eu\nchanged=$(git diff --name-only origin/trunk...HEAD)\necho \"$changed\" | xargs -r npm test --";
+    let output = std::process::Command::new("sh")
+        .args([
+            "-c",
+            "printf 'running checks\\n'; printf \"fatal: ambiguous argument 'origin/trunk...HEAD': unknown revision\\nUse '--' to separate paths from revisions\\n\" >&2; exit 128",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(128));
+    test_lifecycle_store()
+        .record_promotion(run_id, json!({
+            "status": "gate_failed",
+            "source": {"kind": "run", "task_id": "provider", "run_id": run_id},
+            "to_worktree": "fixture@legacy-null-model",
+            "target": {"worktree": "fixture@legacy-null-model"},
+            "candidate": {"base_sha": "a".repeat(40), "candidate_sha": "b".repeat(40), "tree_sha": "c".repeat(40)},
+            "deterministic_gates": [{
+                "id": "gate-1", "label": format!("1-verify-{}.txt", "ab".repeat(32)),
+                "status": "failed", "command": ["sh", "-c", script], "exit_code": 128,
+                "stdout": String::from_utf8_lossy(&output.stdout),
+                "stderr": String::from_utf8_lossy(&output.stderr),
+                "failure_evidence": {"classification": "environment", "command": script, "exit_code": 128}
+            }]
+        }))
+        .unwrap();
+    let (diagnosis, _) = diagnose(DiagnoseArgs {
+        run_id: run_id.into(),
+        full: false,
+    })
+    .unwrap();
+    let human = crate::commands::infra::output_runtime::CommandRun::from_stdout_result(
+        Ok(diagnosis.clone()),
+        0,
+    )
+    .stdout_envelope()
+    .summary_text()
+    .unwrap();
+    assert!(human.lines().count() <= 5, "{human}");
+    assert!(
+        human.contains(
+            "exit 128  fatal: ambiguous argument 'origin/trunk...HEAD': unknown revision"
+        ),
+        "{human}"
+    );
+    assert!(!human.contains("git diff --name-only"), "{human}");
+    assert!(human.contains("Next: "), "{human}");
+    let json = diagnosis.to_string();
+    let command = serde_json::to_string(script).unwrap();
+    let command = command.trim_matches('"');
+    assert_eq!(json.matches(command).count(), 1, "{diagnosis:#}");
+    assert_eq!(diagnosis["gates"][0]["command"], script, "{diagnosis:#}");
 }
 
 /// A run whose gate failed on the baseline and the candidate alike, recorded
@@ -8806,7 +8884,7 @@ fn diagnose_names_an_accepted_inherited_gate_failure_and_its_output() {
         assert!(message.contains("gate gate-1#1"), "{message}");
         assert!(message.contains("baseline failed the same way"));
         assert!(message.contains("Could not find /tmp/wordpress-tests-lib"));
-        assert_eq!(diagnosis["gate_failures"][0]["exit_code"], 1);
+        assert_eq!(diagnosis["gates"][0]["exit_code"], 1);
         assert_eq!(
             diagnosis["dependency_hydration_steps"][0]["provider"],
             "pnpm"
@@ -8909,9 +8987,10 @@ fn assert_dependency_setup_artifact(
             &value,
         )
         .unwrap();
+        // Diagnose keeps one line per gate; the tail stays in `dependency_setup`.
+        assert!(human.contains(tail_hint), "{human}");
         for rendered in [diagnosis["summary"].as_str().unwrap(), &human] {
             assert!(rendered.contains(error_line), "{rendered}");
-            assert!(rendered.contains(tail_hint), "{rendered}");
             assert!(rendered.contains(&packages.join(", ")), "{rendered}");
         }
     });

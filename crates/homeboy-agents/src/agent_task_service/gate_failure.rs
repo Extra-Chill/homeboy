@@ -81,6 +81,7 @@ pub fn gate_failure_summaries(promotion: &Value) -> Vec<Value> {
                 "command": failure["command"],
                 "message": failure["message"],
                 "output_tail": tail,
+                "error_line": failure["error_line"],
                 "artifact": failure["artifact"],
             });
             if let Some(code) = failure.get("exit_code") {
@@ -194,7 +195,10 @@ fn project_gate(
     let label = text("/label").filter(|label| !is_materialized_label(label));
     let gate_name = match (label, command.as_deref()) {
         (Some(label), _) => format!("{label}#{}", index + 1),
-        (None, Some(command)) if !command.is_empty() && text("/label").is_some() => {
+        // A multi-line program is not a name; it stays in `command` (#20480).
+        (None, Some(command))
+            if !command.is_empty() && !command.contains('\n') && text("/label").is_some() =>
+        {
             command.to_string()
         }
         _ => format!(
@@ -233,6 +237,7 @@ fn project_gate(
             }
         }
     };
+    let error_line = output_tail.as_deref().and_then(last_error_line);
     let test_counts = revealed
         .then(|| nested.as_ref().and_then(|nested| nested.counts.clone()))
         .flatten();
@@ -248,6 +253,7 @@ fn project_gate(
         "termination": termination,
         "reason": reason,
         "output_tail": output_tail,
+        "error_line": error_line,
         "artifact": gate.pointer("/lab_receipt/artifact_ref").or_else(|| gate.get("artifact_ref")),
     });
     if !unavailable && gate.pointer("/lab_receipt/executed") != Some(&Value::Bool(false)) {
@@ -263,6 +269,27 @@ fn project_gate(
         }
     }
     failure
+}
+
+/// Characters of a gate's [`last_error_line`] kept for a one-line summary.
+const GATE_ERROR_LINE_MAX_CHARS: usize = 240;
+
+/// The line of a gate's output tail that names its failure: the last line
+/// reading as an error, else the last non-empty line.
+fn last_error_line(tail: &str) -> Option<String> {
+    let lines = tail
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>();
+    let is_error = |line: &&&str| {
+        let lower = line.to_ascii_lowercase();
+        ["fatal", "error", "fail", "panicked"]
+            .iter()
+            .any(|marker| lower.contains(marker))
+    };
+    let line = lines.iter().rev().find(is_error).or_else(|| lines.last())?;
+    Some(line.chars().take(GATE_ERROR_LINE_MAX_CHARS).collect())
 }
 
 /// Maximum failing test ids surfaced on the failure projection.
