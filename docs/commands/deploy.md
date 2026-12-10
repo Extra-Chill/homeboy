@@ -79,6 +79,11 @@ If no component IDs are provided and none of `--all`, `--outdated`, `--behind-up
       "component_status": "up_to_date|version_up_to_date_content_unverified|needs_update|behind_remote|behind_upstream|source_stale|remote_modified|missing|mixed_drift|unknown",
       "local_version": "<v>|null",
       "remote_version": "<v>|null",
+      "previous_version": "<v>|null",
+      "changes": [
+        { "version": "0.174.0", "type": "Added", "text": "classify TicketWeb venues as actionable extractor work" },
+        { "version": "0.173.1", "type": "Fixed", "text": "reject tracker emails in venue contact parser" }
+      ],
       "error": "<string>|null",
       "artifact_path": "<path>|null",
       "remote_path": "<path>|null",
@@ -134,6 +139,8 @@ Notes:
 - `content_key`, when present, identifies the build cache entry. For preview packages that are not cacheable, it is the SHA-256 of the exported bytes instead.
 - Deploy output does not include `build_command`. It records build/deploy exit codes, the artifact path used, and timing for local build work.
 - `deployed_ref` is omitted when no tag or branch ref was deployed.
+- `previous_version` is the version installed on the target before this deploy. A `deployed` result's `remote_version` reports the newly installed version, so `previous_version` is the only record of where the deploy started. It is `null` for a fresh install, when the installed version is unknown, and on results that neither deployed nor planned a deploy.
+- `changes` is the deployment log: the changelog entries for versions in `(previous_version, local_version]`, newest first, each `{version, type, text}` where `type` is the Keep-a-Changelog subsection (`Added`, `Fixed`, ...; `Other` for bullets outside a subsection). It is set on `deployed` and dry-run `planned` results. The changelog is read at the deployed ref: `git show <ref>` for a local checkout (the working tree when the ref is a branch label that does not resolve), and the GitHub raw content at the release tag for a checkout-less component, the same source its `homeboy.json` comes from. Versions are compared semantically, so skipped releases are included and a `previous_version` with no section of its own still selects correctly. A fresh install or a deploy that does not move forward has an empty list. A missing changelog, an unreadable ref, or an unparseable version also leaves the list empty and adds a `deployment changes unavailable: ...` warning; it never fails the deploy. `homeboy release changelog show <id> --since <ver>` returns the same entries for a local changelog.
 - For version-pinned artifact deploys, `warnings` record the selected candidate and why existing local output was not used. Release-resolution errors report candidate rejections in `details.artifact_candidates`.
 - `requested_ref`, `resolved_sha`, `source`, and `resolution_mode` are persisted for `--ref` deploy evidence and omitted for other source modes. `build_provenance.built_from_ref` and `build_provenance.built_from_commit` carry the same identity.
 

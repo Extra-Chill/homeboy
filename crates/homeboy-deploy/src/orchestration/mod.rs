@@ -1103,6 +1103,11 @@ pub(super) fn apply_prepared_components(
         if let Some(evidence) = deployment_provenance.get(&component.id) {
             result = result.with_deployment_provenance(evidence.clone());
         }
+        if result.status == "deployed" {
+            // `prepared.remote_version` is the version observed before install;
+            // the result's own `remote_version` now reports the installed one.
+            result = result.with_deployment_log(component, prepared.remote_version.clone());
+        }
 
         // Attach explicit build provenance to every result, regardless of strategy.
         let mut build_provenance = prepared.build_provenance.clone();
@@ -2488,6 +2493,12 @@ mod tests {
                 "<?php\n/*\nVersion: 1.1.0\n*/\n",
             )
             .expect("write source file at v1.1.0");
+            std::fs::write(
+                source.path().join("CHANGELOG.md"),
+                "# Changelog\n\n## [1.1.0] - 2026-01-02\n### Added\n- outdated sweep support\n\n## [1.0.0] - 2026-01-01\n### Added\n- initial release\n",
+            )
+            .expect("write changelog");
+            run_git(source.path(), &["add", "CHANGELOG.md"]);
             run_git(source.path(), &["commit", "-q", "-am", "release 1.1.0"]);
 
             // `homeboy.json` is read directly off disk by portable discovery,
@@ -2606,6 +2617,19 @@ mod tests {
                 .find(|r| r.id == "deployable")
                 .expect("deployable's result must be present");
             assert_eq!(deployed.status, "deployed");
+            // The result keeps the version it started from even though
+            // `remote_version` now reports the installed one (#20468).
+            assert_eq!(deployed.remote_version.as_deref(), Some("1.1.0"));
+            assert_eq!(deployed.previous_version.as_deref(), Some("1.0.0"));
+            let evidence = serde_json::to_value(deployed).expect("serialize deployed result");
+            assert_eq!(
+                evidence["changes"],
+                serde_json::json!([{
+                    "version": "1.1.0",
+                    "type": "Added",
+                    "text": "outdated sweep support",
+                }])
+            );
 
             let skipped = result
                 .results

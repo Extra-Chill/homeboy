@@ -16,6 +16,13 @@
             {
               "artifact_path": "target/dist/homeboy.tar.gz",
               "build_exit_code": null,
+              "changes": [
+                {
+                  "text": "report the shipped changelog entries on deploy results",
+                  "type": "Added",
+                  "version": "0.198.0"
+                }
+              ],
               "component_status": "needs_update",
               "deploy_exit_code": null,
               "deploy_reason": "explicitly_selected",
@@ -27,6 +34,7 @@
               "is_worktree": false,
               "local_path": "/work/homeboy",
               "local_version": "0.198.0",
+              "previous_version": "0.197.11",
               "remote_path": "/srv/homeboy",
               "remote_version": "0.197.11",
               "status": "planned",
@@ -63,6 +71,13 @@
                 {
                   "artifact_path": "target/dist/homeboy.tar.gz",
                   "build_exit_code": null,
+                  "changes": [
+                    {
+                      "text": "report the shipped changelog entries on deploy results",
+                      "type": "Added",
+                      "version": "0.198.0"
+                    }
+                  ],
                   "component_status": "needs_update",
                   "deploy_exit_code": null,
                   "deploy_reason": "explicitly_selected",
@@ -74,6 +89,7 @@
                   "is_worktree": false,
                   "local_path": "/work/homeboy",
                   "local_version": "0.198.0",
+                  "previous_version": "0.197.11",
                   "remote_path": "/srv/homeboy",
                   "remote_version": "0.197.11",
                   "status": "planned",

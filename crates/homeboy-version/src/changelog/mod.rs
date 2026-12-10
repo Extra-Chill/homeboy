@@ -1,6 +1,7 @@
 mod bulk;
 mod guard;
 mod io;
+mod range;
 mod sections;
 mod settings;
 
@@ -14,8 +15,12 @@ pub use io::{
     ChangelogSnapshotData, FinalizedReleaseSnapshot, CHANGELOG_CANDIDATES,
     INITIAL_CHANGELOG_CONTENT,
 };
+pub use range::{
+    deployment_changes, read_changelog_at_ref, show_range, DeploymentChanges, ShowRangeOutput,
+};
 pub use sections::{
-    append_to_finalized_section, count_unreleased_entries, get_latest_finalized_version,
+    append_to_finalized_section, count_unreleased_entries, entries_in_range,
+    get_latest_finalized_version, render_entries_markdown, ChangelogEntry,
 };
 // Reached only by this crate's own `version` module (the bump/finalize path).
 // Kept at `pub(crate)` so `changelog::…` call sites still resolve while the
