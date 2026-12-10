@@ -208,7 +208,7 @@ pub fn run(args: WorkflowArgs) -> CmdResult<Value> {
                 .ok_or_else(|| Error::internal_unexpected("runs show has no job id"))?;
             let was_terminal = matches!(
                 view["status"].as_str(),
-                Some("succeeded" | "failed" | "cancelled" | "budget_exhausted")
+                Some("succeeded" | "failed" | "recoverable" | "cancelled" | "budget_exhausted")
             );
             let job = client.cancel(
                 job_id,
@@ -399,7 +399,7 @@ fn admit_with_resume(
                 let view = client.workflow(source)?;
                 if !matches!(
                     view["status"].as_str(),
-                    Some("succeeded" | "failed" | "cancelled" | "budget_exhausted")
+                    Some("succeeded" | "failed" | "recoverable" | "cancelled" | "budget_exhausted")
                 ) {
                     return Err(Error::validation_invalid_argument(
                         "resume-from",

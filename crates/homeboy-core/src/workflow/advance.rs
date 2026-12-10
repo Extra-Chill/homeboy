@@ -19,7 +19,10 @@
 //! at most `max_parallel` of them at a time, and settles when every item has
 //! settled: `succeeded` when its `join` passes, otherwise `partial_failure`
 //! (some items succeeded) or `failed` (none did). Items are independent work,
-//! so one item's failure neither cancels nor skips its siblings.
+//! so one item's failure neither cancels nor skips its siblings. A step whose
+//! join failed only on items that reported a `recovery` command settles
+//! `recoverable` instead: the instance ends `recoverable`, not `failed`, and
+//! each such item keeps the command that recovers it.
 
 use std::collections::BTreeMap;
 
@@ -38,12 +41,19 @@ pub const NEVER_STARTED: &str = "never_started";
 /// Step outcomes that fail the instance.
 pub const FAILURE_OUTCOMES: &[&str] = &["failed", "timed_out", "cancelled", "partial_failure"];
 
+/// The outcome of a `foreach` step whose join failed only on recoverable
+/// items: none failed terminally, and each unsuccessful item carries the
+/// command that recovers it.
+pub const RECOVERABLE: &str = "recoverable";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InstanceStatus {
     Running,
     Succeeded,
     Failed,
+    /// Every step settled and none failed, but at least one is `recoverable`.
+    Recoverable,
     Cancelled,
     BudgetExhausted,
 }
@@ -58,6 +68,7 @@ impl InstanceStatus {
             Self::Running => "running",
             Self::Succeeded => "succeeded",
             Self::Failed => "failed",
+            Self::Recoverable => RECOVERABLE,
             Self::Cancelled => "cancelled",
             Self::BudgetExhausted => "budget_exhausted",
         }
@@ -135,6 +146,10 @@ pub struct ItemState {
     pub run_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The command that recovers this item's unsuccessful result, when its
+    /// step reported one: the item is recoverable, not terminally failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<homeboy_engine_primitives::resource_usage::ResourceUsage>,
 }
@@ -153,8 +168,18 @@ impl ItemState {
             output: None,
             run_id: None,
             error: None,
+            recovery: None,
             usage: None,
         }
+    }
+
+    fn succeeded(&self) -> bool {
+        self.outcome.as_deref() == Some("succeeded")
+    }
+
+    /// Settled without succeeding, but with a command that recovers it.
+    fn recoverable(&self) -> bool {
+        !self.succeeded() && self.recovery.is_some()
     }
 }
 
@@ -313,6 +338,10 @@ pub struct StepResult {
     /// A domain outcome that overrides `status` (a Cook's run state).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<String>,
+    /// The command that recovers an unsuccessful result. A result that
+    /// carries one is recoverable rather than terminally failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -487,15 +516,64 @@ impl TemplateValues for InstanceState {
     }
 }
 
+/// The Cook id of one `foreach` item attempt.
+fn foreach_item_cook_id(
+    instance: &str,
+    step: &str,
+    iteration: u32,
+    index: usize,
+    attempt: u32,
+) -> String {
+    format!("{instance}-{step}-i{iteration}-n{index}-a{attempt}")
+}
+
+/// The workflow instance a `foreach` item's Cook belongs to, read back from
+/// the id [`foreach_item_cook_id`] gave it. `None` for any other run id.
+pub fn foreach_item_instance(cook_id: &str) -> Option<&str> {
+    let numbered = |segment: &str, prefix: char| {
+        segment
+            .strip_prefix(prefix)
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    };
+    let mut segments = cook_id.rsplitn(4, '-');
+    let (attempt, index, iteration, scoped) = (
+        segments.next()?,
+        segments.next()?,
+        segments.next()?,
+        segments.next()?,
+    );
+    if !(numbered(attempt, 'a') && numbered(index, 'n') && numbered(iteration, 'i')) {
+        return None;
+    }
+    // `scoped` is `<instance>-<step>`; an instance id ends in its 12-hex hash.
+    scoped
+        .match_indices('-')
+        .map(|(at, _)| &scoped[..at])
+        .rev()
+        .find(|instance| {
+            instance.starts_with("wf-")
+                && instance.rsplit('-').next().is_some_and(|hash| {
+                    hash.len() == 12
+                        && hash
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                })
+        })
+}
+
 /// The item record used both for admission and for the unchanged join output.
 fn item_output(item: &ItemState) -> Value {
-    serde_json::json!({
+    let mut output = serde_json::json!({
         "item": item.item,
         "outcome": item.outcome,
         "run_id": item.run_id,
         "output": item.output,
         "error": item.error,
-    })
+    });
+    if let Some(recovery) = &item.recovery {
+        output["recovery"] = Value::String(recovery.clone());
+    }
+    output
 }
 
 impl Machine<'_> {
@@ -625,6 +703,9 @@ impl Machine<'_> {
         item.error = (outcome != "succeeded")
             .then(|| result.error.clone())
             .flatten();
+        item.recovery = (outcome != "succeeded")
+            .then(|| result.recovery.clone())
+            .flatten();
         item.output = result.output.clone();
         item.run_id = result.run_id.clone();
         item.usage = result.usage.clone();
@@ -746,14 +827,16 @@ impl Machine<'_> {
             return;
         }
         let total = step.items.len();
-        let succeeded = step
-            .items
-            .iter()
-            .filter(|item| item.outcome.as_deref() == Some("succeeded"))
-            .count();
+        let succeeded = step.items.iter().filter(|item| item.succeeded()).count();
         let join = definition.join.unwrap_or(Join::All);
         let outcome = if join.passes(succeeded, total) {
             "succeeded"
+        } else if step
+            .items
+            .iter()
+            .all(|item| item.succeeded() || item.recoverable())
+        {
+            RECOVERABLE
         } else if succeeded == 0 {
             "failed"
         } else {
@@ -808,7 +891,7 @@ impl Machine<'_> {
                 prompt_content,
                 ..
             } => {
-                let cook_id = format!("{instance}-{id}-i{iteration}-n{index}-a{attempt}");
+                let cook_id = foreach_item_cook_id(&instance, id, iteration, index, attempt);
                 item.run_id = Some(cook_id.clone());
                 SubmissionKind::Cook {
                     args,
@@ -1072,8 +1155,22 @@ impl Machine<'_> {
         if self.state.status.is_terminal() || !self.state.steps.values().all(StepState::settled) {
             return;
         }
+        let recoverable = self
+            .state
+            .steps
+            .iter()
+            .find(|(_, step)| step.outcome.as_deref() == Some(RECOVERABLE))
+            .map(|(id, step)| {
+                let count = step.items.iter().filter(|item| item.recoverable()).count();
+                format!(
+                    "step `{id}` is recoverable: {count} of {} items need recovery",
+                    step.items.len()
+                )
+            });
         if self.state.failing {
             self.complete(InstanceStatus::Failed, None);
+        } else if let Some(reason) = recoverable {
+            self.complete(InstanceStatus::Recoverable, Some(reason));
         } else {
             self.complete(InstanceStatus::Succeeded, None);
         }

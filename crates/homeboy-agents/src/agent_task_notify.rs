@@ -102,8 +102,14 @@ fn deliver(event: NotifyEvent, run_id: &str) {
 }
 
 /// The persisted outcome of a terminal announcement withheld because the
-/// Cook's tracker already shows the work resolved.
-fn suppressed_outcome(cook_id: &str, kind: NotifyEventKind, tracker: &str) -> Value {
+/// Cook's tracker already shows the work resolved (`tracker_resolved`), or
+/// because its workflow instance announces it (`workflow_member`).
+fn suppressed_outcome(
+    cook_id: &str,
+    kind: NotifyEventKind,
+    reason: &str,
+    tracker: Option<&str>,
+) -> Value {
     json!({
         "schema": "homeboy/cook-notification-delivery/v1",
         "cook_id": cook_id,
@@ -111,9 +117,28 @@ fn suppressed_outcome(cook_id: &str, kind: NotifyEventKind, tracker: &str) -> Va
         "event_kind": kind,
         "transport": null,
         "status": "suppressed",
-        "suppression_reason": "tracker_resolved",
+        "suppression_reason": reason,
         "tracker": tracker,
     })
+}
+
+/// Record a claimed terminal announcement as deliberately withheld.
+fn suppress_terminal(
+    lifecycle_store: &crate::agent_task_lifecycle::AgentTaskLifecycleStore,
+    cook_id: &str,
+    outcome: Value,
+) {
+    let _ = crate::agent_task_lifecycle::record_cook_terminal_notification_outcome_in_store(
+        lifecycle_store,
+        cook_id,
+        outcome,
+    );
+    let _ = crate::agent_task_lifecycle::confirm_cook_terminal_notification_in_store(
+        lifecycle_store,
+        cook_id,
+        COOK_TERMINAL_DELIVERED_BY,
+        "suppressed",
+    );
 }
 
 /// Whether this Cook's terminal outcome already reached the operator, or was
@@ -787,20 +812,29 @@ fn cook_terminal_in_store_with(
             NotificationRoute::from_metadata(&parent.metadata)
         });
     let payload = terminal_payload(report, component, exit_code);
+    // A batch member is announced once, with its siblings, by its workflow
+    // instance's summary at batch end.
+    if homeboy_core::daemon::workflow_job::announced_by_live_instance(&report.cook_id) {
+        suppress_terminal(
+            lifecycle_store,
+            &report.cook_id,
+            suppressed_outcome(&report.cook_id, payload.kind, "workflow_member", None),
+        );
+        return;
+    }
     // Suppress ambient alerts for resolved work (#15984), but honor an
     // explicit subscription to this Cook's outcome regardless of its tracker.
     if payload.kind == NotifyEventKind::NeedsAttention && route.is_none() {
         if let Some(tracker) = resolved_tracker(&report.cook_id) {
-            let _ = crate::agent_task_lifecycle::record_cook_terminal_notification_outcome_in_store(
-                &lifecycle_store,
+            suppress_terminal(
+                lifecycle_store,
                 &report.cook_id,
-                suppressed_outcome(&report.cook_id, payload.kind, &tracker),
-            );
-            let _ = crate::agent_task_lifecycle::confirm_cook_terminal_notification_in_store(
-                &lifecycle_store,
-                &report.cook_id,
-                COOK_TERMINAL_DELIVERED_BY,
-                "suppressed",
+                suppressed_outcome(
+                    &report.cook_id,
+                    payload.kind,
+                    "tracker_resolved",
+                    Some(&tracker),
+                ),
             );
             return;
         }

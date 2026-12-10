@@ -280,13 +280,58 @@ pub fn run_completed_payload(run: &crate::observation::RunRecord) -> NotifyPaylo
                     .map_or_else(|| value.to_string(), str::to_string)
             })
     };
-    NotifyPayload::new(kind, subject)
+    // The members a workflow instance announces for, since they stay silent.
+    let members = run
+        .metadata_json
+        .get(crate::daemon::workflow_job::WORKFLOW_MEMBERS_METADATA_KEY)
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let member_line = |member: &serde_json::Value| {
+        let mut line = format!(
+            "{} {}",
+            member["run_id"].as_str().unwrap_or("?"),
+            member["outcome"].as_str().unwrap_or("unknown")
+        );
+        if let Some(error) = member["error"].as_str() {
+            line.push_str(&format!(": {error}"));
+        }
+        if let Some(recovery) = member["recovery"].as_str() {
+            line.push_str(&format!(" (next: {recovery})"));
+        }
+        line
+    };
+    let mut payload = NotifyPayload::new(kind, subject)
         .with_fact("Status", run.status.clone())
         .with_optional_fact("Workflow", stop_fact("workflow"))
         .with_optional_fact("Stopped as", stop_fact("status"))
         .with_optional_fact("Failed step", stop_fact("step"))
         .with_optional_fact("Attempts", stop_fact("attempts"))
         .with_optional_fact("Error", stop_fact("error"))
+        .with_optional_fact(
+            "Members",
+            Some(
+                members
+                    .iter()
+                    .map(member_line)
+                    .collect::<Vec<_>>()
+                    .join("; "),
+            ),
+        );
+    for member in members {
+        if let (Some(run_id), Some(recovery)) =
+            (member["run_id"].as_str(), member["recovery"].as_str())
+        {
+            payload = payload.with_action(
+                crate::notification_payload::NotifyAction::new(
+                    format!("recover {run_id}"),
+                    recovery,
+                )
+                .with_kind("repair"),
+            );
+        }
+    }
+    payload
         .with_optional_fact("Command", run.command.clone())
         .with_optional_fact("Component", run.component_id.clone())
         .with_optional_fact("Finished", run.finished_at.clone())

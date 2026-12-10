@@ -152,6 +152,7 @@ mod tests {
                     } else {
                         FinishedStatus::Failed
                     },
+                    recovery: None,
                     outcome: None,
                     output: None,
                     run_id: None,

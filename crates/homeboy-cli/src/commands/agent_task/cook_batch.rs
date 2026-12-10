@@ -1015,6 +1015,23 @@ pub(crate) fn batch_status_view(view: &Value) -> Value {
         .iter()
         .filter(|child| child["state"] == homeboy::core::workflow::advance::NEVER_STARTED)
         .count();
+    // Each recoverable child with its blocker and the one command that
+    // recovers it, as the workflow recorded when the child settled.
+    let recoverable = cook["items"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .zip(&children)
+        .filter_map(|(item, child)| {
+            Some(json!({
+                "child_id": child["child_id"],
+                "issue_ref": child["issue_ref"],
+                "blocker": item["error"],
+                "next_action": item["recovery"].as_str()?,
+            }))
+        })
+        .collect::<Vec<_>>();
     let mut counts = json!({
         "queued": 0, "pending_admission": 0, "running": 0, "gating": 0,
         "candidate_recoverable": 0, "succeeded": 0, "failed": 0, "partial": 0,
@@ -1047,6 +1064,7 @@ pub(crate) fn batch_status_view(view: &Value) -> Value {
         "workflow_children": view["children"],
         "children_total": children.len(),
         "never_started": never_started,
+        "recoverable": recoverable,
         "children": children,
         "workflow_command": format!("homeboy workflow status {instance}"),
     });
@@ -1318,6 +1336,7 @@ mod tests {
                 status: FinishedStatus::Succeeded,
                 output: Some(json!({"schema": BATCH_PREFLIGHT_SCHEMA, "status": "passed"})),
                 error: None,
+                recovery: None,
                 outcome: None,
                 run_id: None,
                 usage: None,
@@ -1475,6 +1494,7 @@ mod tests {
                     status: FinishedStatus::Succeeded,
                     output: Some(json!({"base": "main"})),
                     error: None,
+                    recovery: None,
                     outcome: None,
                     run_id: None,
                     usage: None,
@@ -1881,6 +1901,7 @@ mod tests {
                     }],
                 })),
                 error: None,
+                recovery: None,
                 outcome: None,
                 run_id: None,
                 usage: None,
@@ -1989,6 +2010,7 @@ mod tests {
                     key: prepare_key,
                     error: None,
                     status: homeboy::core::workflow::advance::FinishedStatus::Succeeded,
+                    recovery: None,
                     outcome: None,
                     output: Some(json!({ "children": children })),
                     run_id: None,
@@ -2055,6 +2077,69 @@ mod tests {
                 assert_eq!(
                     child["reason"], "cancelled before admission: operator stop",
                     "{child}"
+                );
+            }
+        });
+    }
+
+    /// #20478: a cook-batch whose Cooks all end `candidate_recoverable` reads
+    /// `recoverable`, not failed, and lists each child with its blocker and
+    /// the one command that recovers it.
+    #[test]
+    fn fanout_cook_batch_reports_recoverable_children_with_their_recover_commands() {
+        use homeboy::core::workflow::advance::{
+            advance, Event, FinishedStatus, InstanceState, StepResult,
+        };
+        crate::test_support::with_isolated_home(|_| {
+            let instance = "wf-cook-batch-recoverable";
+            let definition = WorkflowDefinition::from_value(json!({
+                "schema": WORKFLOW_SCHEMA,
+                "id": COOK_BATCH_WORKFLOW_ID,
+                "steps": [{"id": "cook", "foreach": [{"issue_ref": "r#1"}, {"issue_ref": "r#2"}],
+                           "cook": {"repo": "scratch", "prompt": "{{item.issue_ref}}"}}]
+            }))
+            .unwrap();
+            let initial = InstanceState::new(&definition, instance, BTreeMap::new());
+            let (mut state, _) = advance(&definition, &initial, &Event::Start, 0);
+            for index in 0..2 {
+                let item = &state.steps["cook"].items[index];
+                let cook = item.run_id.clone().unwrap();
+                (state, _) = advance(
+                    &definition,
+                    &state.clone(),
+                    &Event::StepFinished(StepResult {
+                        key: item.key.clone().unwrap(),
+                        status: FinishedStatus::Failed,
+                        error: Some(format!("Cook `{cook}` ended `candidate_recoverable`")),
+                        recovery: Some(format!("homeboy agent-task recover {cook} --regate")),
+                        outcome: Some("candidate_recoverable".to_string()),
+                        output: None,
+                        run_id: Some(cook),
+                        usage: None,
+                    }),
+                    1,
+                );
+            }
+            let mut view = homeboy::core::daemon::workflow_job::projection(&state, None);
+            view["workflow"] = json!(COOK_BATCH_WORKFLOW_ID);
+            let rollup = batch_status_view(&view);
+            assert_eq!(rollup["status"], "recoverable");
+            assert_eq!(
+                crate::commands::runs::workflow::exit_code(&rollup),
+                crate::commands::runs::workflow::RECOVERABLE_EXIT_CODE
+            );
+            let recoverable = rollup["recoverable"].as_array().unwrap();
+            assert_eq!(recoverable.len(), 2);
+            for (index, child) in recoverable.iter().enumerate() {
+                let cook = format!("{instance}-cook-i1-n{index}-a1");
+                assert_eq!(child["child_id"], cook);
+                assert_eq!(
+                    child["blocker"],
+                    format!("Cook `{cook}` ended `candidate_recoverable`")
+                );
+                assert_eq!(
+                    child["next_action"],
+                    format!("homeboy agent-task recover {cook} --regate")
                 );
             }
         });

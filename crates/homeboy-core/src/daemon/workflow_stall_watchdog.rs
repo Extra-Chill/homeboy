@@ -96,7 +96,12 @@ pub(super) fn observe_stalls(store: &JobStore, now: u64, bound: Duration) -> Res
                     .map(|resolve| resolve(run))
                     .unwrap_or(WorkflowRunOutcome::Unknown);
                 let action = match (&resolved, &child) {
-                    (WorkflowRunOutcome::Settled { outcome, reason }, Some(child)) => {
+                    (
+                        WorkflowRunOutcome::Settled {
+                            outcome, reason, ..
+                        },
+                        Some(child),
+                    ) => {
                         // Normal completion retains terminal-consumer custody. The
                         // workflow's existing step_result/advance loop owns item
                         // settlement, including retries, usage and downstream work.

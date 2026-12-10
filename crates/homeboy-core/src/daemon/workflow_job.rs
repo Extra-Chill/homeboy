@@ -218,10 +218,12 @@ pub enum WorkflowRunOutcome {
     /// promotes and finalizes it, is still in progress.
     Pending,
     /// The Cook settled with this run state, and the terminal reason its run
-    /// recorded when it did not succeed.
+    /// recorded when it did not succeed. `recovery` is the command that
+    /// recovers an unsuccessful Cook whose result is recoverable.
     Settled {
         outcome: String,
         reason: Option<String>,
+        recovery: Option<String>,
     },
 }
 
@@ -923,6 +925,7 @@ fn step_result(
     let oversize = output_path.as_deref().and_then(oversize_output_bytes);
     // A settled Cook's own terminal reason, which outranks its waiter's exit.
     let mut cook_reason = None;
+    let mut recovery = None;
     let (outcome, output) = match kind {
         Some(crate::workflow::definition::StepKind::Cook(_)) => {
             let resolved = run_id.as_deref().and_then(|run_id| {
@@ -932,11 +935,18 @@ fn step_result(
                     .as_ref()
                     .map(|resolve| resolve(run_id))
             });
-            if let (Some(WorkflowRunOutcome::Settled { outcome, reason }), Some(cook_id)) =
-                (&resolved, run_id.as_deref())
+            if let (
+                Some(WorkflowRunOutcome::Settled {
+                    outcome,
+                    reason,
+                    recovery: command,
+                }),
+                Some(cook_id),
+            ) = (&resolved, run_id.as_deref())
             {
                 cook_reason = (outcome != "succeeded")
                     .then(|| cook_terminal_error(cook_id, outcome, reason.as_deref()));
+                recovery = command.clone();
             }
             let outcome = cook_step_outcome(resolved, status)?;
             (
@@ -1005,6 +1015,7 @@ fn step_result(
         key: key.to_string(),
         error,
         status,
+        recovery: recovery.filter(|_| oversize.is_none()),
         outcome,
         output,
         run_id,
@@ -1171,11 +1182,73 @@ impl crate::observation::ObservationStore {
                 } else {
                     RunStatus::Fail
                 },
-                (!succeeded).then(|| workflow_stop_metadata(workflow, state)),
+                workflow_run_metadata(workflow, state),
             )?;
         }
         Ok(())
     }
+}
+
+/// What a terminal instance records on its run for its one completion
+/// notification: what stopped it, when it did not succeed, and every
+/// `foreach` member that ran a Cook, whose own notifications the instance
+/// stands in for.
+fn workflow_run_metadata(workflow: &str, state: &InstanceState) -> Option<Value> {
+    let mut metadata = serde_json::Map::new();
+    if state.status != InstanceStatus::Succeeded {
+        metadata.extend(
+            workflow_stop_metadata(workflow, state)
+                .as_object()
+                .cloned()
+                .unwrap_or_default(),
+        );
+    }
+    let members = workflow_members(state);
+    if !members.is_empty() {
+        metadata.insert(WORKFLOW_MEMBERS_METADATA_KEY.to_string(), json!(members));
+    }
+    (!metadata.is_empty()).then_some(Value::Object(metadata))
+}
+
+/// Each `foreach` item that launched a run: its state, blocker, and the
+/// command that recovers it when it is recoverable.
+fn workflow_members(state: &InstanceState) -> Vec<Value> {
+    let first_line = |text: &str| text.lines().next().unwrap_or_default().to_string();
+    state
+        .steps
+        .iter()
+        .flat_map(|(id, step)| {
+            step.items.iter().filter_map(move |item| {
+                Some(json!({
+                    "step": id,
+                    "run_id": item.run_id.as_deref()?,
+                    "outcome": item.outcome,
+                    "error": item.error.as_deref().map(first_line),
+                    "recovery": item.recovery,
+                }))
+            })
+        })
+        .collect()
+}
+
+/// Run metadata key for [`workflow_members`].
+pub const WORKFLOW_MEMBERS_METADATA_KEY: &str = "workflow_members";
+
+/// Whether a live workflow instance announces `run_id`'s outcome: the run is
+/// a `foreach` member Cook of an instance that has not ended, and that
+/// instance announces every member once, at its end.
+pub fn announced_by_live_instance(run_id: &str) -> bool {
+    let Some(instance) = crate::workflow::advance::foreach_item_instance(run_id) else {
+        return false;
+    };
+    let Ok(path) = crate::paths::observation_db() else {
+        return false;
+    };
+    JobStore::exists_at_path(&path)
+        && JobStore::open_without_reconciliation(path)
+            .ok()
+            .and_then(|store| store.controller_job_for_key(instance))
+            .is_some_and(|job| !job.status.is_terminal())
 }
 
 /// What stopped a chain, recorded on its run for the stop notification: the
@@ -1446,6 +1519,7 @@ pub fn projection(state: &InstanceState, store: Option<&JobStore>) -> Value {
                     "run_id": item.run_id,
                     "run": if item.phase == StepPhase::Running { run_progress(item.run_id.as_deref()) } else { Value::Null },
                     "error": item.error,
+                    "recovery": item.recovery,
                 })).collect::<Vec<_>>(),
                 "prompt": step.prompt,
                 "error": step.error,
@@ -1628,7 +1702,7 @@ pub(crate) fn workflow_status(store: &JobStore, instance: &str) -> Result<Value>
 pub fn chain_successor(view: &Value) -> Option<String> {
     if !matches!(
         view["status"].as_str(),
-        Some("succeeded" | "failed" | "cancelled" | "budget_exhausted")
+        Some("succeeded" | "failed" | "recoverable" | "cancelled" | "budget_exhausted")
     ) {
         return None;
     }

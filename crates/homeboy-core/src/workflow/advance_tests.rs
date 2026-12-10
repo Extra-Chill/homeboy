@@ -40,6 +40,7 @@ fn foreach_per_item_pipelines_without_changing_join() {
                 &Event::StepFinished(StepResult {
                     key: state.steps[step].items[index].key.clone().unwrap(),
                     status: FinishedStatus::Succeeded,
+                    recovery: None,
                     outcome: None,
                     error: None,
                     output: Some(json!(format!("result-{index}"))),
@@ -97,6 +98,7 @@ fn foreach_failure_keeps_item_error_and_first_failure_reason() {
                 key,
                 status: FinishedStatus::Failed,
                 error: Some(error.clone()),
+                recovery: None,
                 outcome: None,
                 output: None,
                 run_id: None,
@@ -112,6 +114,54 @@ fn foreach_failure_keeps_item_error_and_first_failure_reason() {
     assert_eq!(
         state.reason.as_deref(),
         Some("step `work` did not succeed: failure 0")
+    );
+}
+
+/// #20478: only a join that failed on recoverable items alone is
+/// `recoverable`; one terminally failed item still fails the instance.
+#[test]
+fn foreach_with_a_terminally_failed_item_still_fails_beside_recoverable_ones() {
+    let definition = parse_definition(&json!({
+        "schema": "homeboy/workflow/v1",
+        "id": "fan-recoverable",
+        "steps": [{
+            "id": "work", "foreach": ["a", "b"], "max_parallel": 2,
+            "exec": {"program": "true"}
+        }]
+    }));
+    let initial = InstanceState::new(&definition, INSTANCE, BTreeMap::new());
+    let (mut state, _) = advance(&definition, &initial, &Event::Start, 0);
+    let keys: Vec<_> = state.steps["work"]
+        .items
+        .iter()
+        .map(|item| item.key.clone().unwrap())
+        .collect();
+    let results = [
+        ("candidate_recoverable", Some("recover a".to_string())),
+        ("failed", None),
+    ];
+    for (key, (outcome, recovery)) in keys.into_iter().zip(results) {
+        (state, _) = advance(
+            &definition,
+            &state,
+            &Event::StepFinished(StepResult {
+                key,
+                status: FinishedStatus::Failed,
+                error: Some(format!("ended {outcome}")),
+                recovery,
+                outcome: Some(outcome.to_string()),
+                output: None,
+                run_id: None,
+                usage: None,
+            }),
+            1,
+        );
+    }
+    assert_eq!(state.steps["work"].outcome.as_deref(), Some("failed"));
+    assert_eq!(state.status, InstanceStatus::Failed);
+    assert_eq!(
+        state.steps["work"].items[0].recovery.as_deref(),
+        Some("recover a")
     );
 }
 
@@ -225,6 +275,7 @@ fn succeeded_steps_and_items_discard_process_errors() {
             &Event::StepFinished(StepResult {
                 key,
                 status: FinishedStatus::Failed,
+                recovery: None,
                 outcome: Some("succeeded".into()),
                 error: Some("process exited 1".into()),
                 output: None,
@@ -457,6 +508,7 @@ fn world(submission: &StepSubmission) -> StepResult {
         error: None,
         key: submission.key.clone(),
         status,
+        recovery: None,
         outcome,
         output,
         run_id,
@@ -533,6 +585,7 @@ fn fan_out_scenario() -> Scenario {
             } else {
                 FinishedStatus::Succeeded
             },
+            recovery: None,
             outcome: run_id
                 .as_ref()
                 .map(|_| if failed { "failed" } else { "succeeded" }.to_string()),
@@ -665,6 +718,7 @@ fn drive(scenario: &Scenario, crash: Option<(usize, Crash)>) -> Ledger {
                     error: None,
                     key: key.clone(),
                     status: FinishedStatus::Cancelled,
+                    recovery: None,
                     outcome: None,
                     output: None,
                     run_id: None,
@@ -848,6 +902,7 @@ fn terminal_instances_ignore_every_event() {
             error: None,
             key: "wf-golden/fix/1/2".into(),
             status: FinishedStatus::Succeeded,
+            recovery: None,
             outcome: None,
             output: None,
             run_id: None,
