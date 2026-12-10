@@ -2594,7 +2594,7 @@ fn lab_cook_retry_refuses_terminal_unmaterialized_admission_without_a_workspace(
         .into_iter()
         .map(str::to_string)
         .collect::<Vec<_>>();
-        let staged = stage_cook_admission_inputs(&admission_args, "failed-run", None)
+        let staged = stage_cook_admission_inputs(&admission_args, "failed-run", None, None)
             .expect("stage replay intent");
         let intent = staged
             .intent
@@ -3763,7 +3763,7 @@ fn execution_step_recovers_preparing_inputs_after_crash_before_and_after_publish
                 "retryable snapshot",
             ]
             .map(str::to_string);
-            let staged = stage_cook_admission_inputs(&args, cook_id, None).expect("staged");
+            let staged = stage_cook_admission_inputs(&args, cook_id, None, None).expect("staged");
             let binding = serde_json::json!({
                 "request_ref": "sha256:stable-request",
                 "admission_inputs": staged.intent.as_ref().expect("staged intent"),
@@ -3828,7 +3828,7 @@ fn admission_inputs_rejects_inline_secret_bearing_inputs() {
             .collect::<Vec<_>>();
             let error = build_cook_admission_inputs(&args, "unsafe-replay", None)
                 .expect_err("unsafe inline input rejected");
-            assert!(error.message.contains("unsafe inline value"), "{error:?}");
+            assert!(error.message.contains("(rule:"), "{error:?}");
         }
 
         let temp = tempfile::tempdir().expect("provider input");
@@ -3854,7 +3854,7 @@ fn admission_inputs_rejects_inline_secret_bearing_inputs() {
             ];
             let error = build_cook_admission_inputs(&args, &format!("unsafe-{name}"), None)
                 .expect_err("secret-bearing snapshot rejected");
-            assert!(error.message.contains("unsafe inline value"), "{error:?}");
+            assert!(error.message.contains("(rule:"), "{error:?}");
         }
     });
 }
@@ -3906,7 +3906,7 @@ fn admission_inputs_snapshot_reviewer_safe_gate_env_path() {
             .expect("verify snapshotted");
         assert_eq!(recorded_verify, verify);
         homeboy::agents::agent_task_service::validate_reviewer_visible_gates(
-            &[recorded_verify],
+            [("--verify", recorded_verify.as_str())],
             Some("gate-env-replay"),
         )
         .expect("recorded gate is reviewer-safe");
@@ -4054,7 +4054,7 @@ fn execution_step_corrupt_published_inputs_preserve_staging_and_never_dispatch()
             "immutable mission",
         ]
         .map(str::to_string);
-        let staged = stage_cook_admission_inputs(&args, cook_id, None).unwrap();
+        let staged = stage_cook_admission_inputs(&args, cook_id, None, None).unwrap();
         let staging = staged.staging_root.clone();
         let published = staged.published_root.clone();
         let binding = serde_json::json!({

@@ -65,7 +65,14 @@ fn resolve_cook_admission(
     project_controller_owned_gate_contract(&mut options);
     project_initial_finalizing_review_form_contract(&mut options)?;
     project_attempt_prompt_template(&mut options);
-    validate_reviewer_visible_gates(&options.gates.verify, Some(&options.identity.cook_id))?;
+    validate_reviewer_visible_gates(
+        options
+            .gates
+            .verify
+            .iter()
+            .map(|program| ("--verify", program.as_str())),
+        Some(&options.identity.cook_id),
+    )?;
     // A configured provider is controller authority. Resolve it before an
     // external runner can spend a provider attempt; explicit transports are
     // caller-owned overrides and retain their existing behavior.

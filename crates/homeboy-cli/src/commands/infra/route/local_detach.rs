@@ -396,9 +396,18 @@ fn intercept_local_detached_cook_once(
         .run_id
         .clone()
         .unwrap_or_else(super::new_cook_id);
-    // Establish the user-requested handle before any filesystem setup, prompt
-    // read, daemon connection, or output path can delay this launcher.
-    let mut admission = DetachedCookAdmission::establish(&cook_id)?;
+    // Bind the caller's replay inputs before claiming a run or submitting a
+    // notification-capable job. Dropping the stage leaves no admission record.
+    if cook.detach {
+        super::stage_cook_admission_inputs(
+            normalized_args,
+            &cook_id,
+            detached_route(cli).as_ref(),
+            cook.prompt_snapshot
+                .as_ref()
+                .map(|snapshot| snapshot.content.as_str()),
+        )?;
+    }
     let mut child_args =
         detached_cook_child_args(normalized_args, &cook_id, cli.detach_after_handoff());
     // A step child cannot answer a `--prompt -`: its stdin is closed and the
@@ -414,6 +423,7 @@ fn intercept_local_detached_cook_once(
         None => materialize_stdin_prompt(&mut child_args, &cook_id)?,
     };
 
+    let mut admission = DetachedCookAdmission::establish(&cook_id)?;
     // When authoritative daemon status authorizes a confirmation-free idle
     // restart, recover under the exact lease and continue this same request
     // instead of making the operator reconstruct it (#13513).
