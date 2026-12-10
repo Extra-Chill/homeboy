@@ -1137,7 +1137,12 @@ fn admit_unmaterialized_cook(
         Some(key) => match acquire_cook_admission_key(key, &cook_id)? {
             CookAdmissionKeyClaim::Available(guard) => Some(guard),
             CookAdmissionKeyClaim::InFlight(report) => {
-                return super::output_runtime::emit_existing_keyed_cook(&report, output_file);
+                let report = serde_json::to_value(report)
+                    .map_err(|error| Error::internal_json(error.to_string(), None))?;
+                return Ok(super::output_runtime::emit_existing_cook(
+                    report,
+                    output_file,
+                ));
             }
         },
         None => None,

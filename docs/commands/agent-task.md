@@ -114,21 +114,32 @@ line.
 
 ### One In-Flight Cook Per Task URL
 
-`cook --task-url <url>` refuses to admit a second Cook while another Cook for
-the same task URL is in flight. The validation error's
+`cook --task-url <url>` admits one Cook per task URL and head at a time. Task
+URLs match ignoring query, fragment, trailing slash and case. Terminal Cooks
+(succeeded, failed, cancelled, or `candidate_recoverable` with no live owner)
+do not block a fresh Cook. Cooks that both name an explicit `--head` and push
+different heads are separate slices of one task and run in parallel. A Cook
+still pending resource admission counts as in flight. Replaying an already
+admitted Cook does not repeat the task-slice decision.
+
+The same Cook launched again (same task URL, head, and prompt, and no explicit
+`--base` or `--verify`/`--private-verify` gate the in-flight Cook does not
+have) is idempotent: it admits nothing, exits 0, and returns the in-flight
+Cook's `cook_id`, `run_id`, `status`, `phase`, `status_command`,
+`watch_command`, and `cancel_command` with `"deduplicated": true` and the
+summary `Cook <id> is already running for this task; following it: homeboy
+agent-task status <id>`.
+
+A Cook without `--head` whose prompt differs from every in-flight Cook for an
+issue URL runs as its own slice on a derived head,
+`fix/issue-<n>-<repo>-<prompt hash>`. Any other launch that differs from the
+in-flight Cook is refused before checking runner eligibility, exits non-zero,
+and includes the existing Cook ID on stdout's first line. The message names the
+differing input (`prompt`, `base`, or `gates`; a prompt the in-flight Cook did
+not record counts as different), and the validation error's
 `details.concurrent_task_cook` names that Cook's `cook_id`, `run_id`, `status`,
-`phase`, `status_command`, and `cancel_command`. Task URLs match ignoring query,
-fragment, trailing slash and case. Terminal Cooks (succeeded, failed, cancelled,
-or `candidate_recoverable` with no live owner) do not block a fresh Cook. Cooks
-that both name an explicit `--head` and push different heads are separate slices
-of one task and run in parallel. A Cook still pending resource admission counts
-as in flight. A duplicate is refused before checking runner eligibility, exits
-non-zero, and includes the existing Cook ID on stdout's first line. Replaying
-an already admitted Cook does not repeat the task-slice decision. A Cook
-without `--head` whose prompt differs from every in-flight Cook for an issue URL
-runs as its own slice on a derived head, `fix/issue-<n>-<repo>-<prompt hash>`.
-The same prompt, or an explicit `--head` matching an in-flight Cook's, is
-refused. Pass `--allow-concurrent-task` to admit an intentional second Cook. Fanout workflow
+`phase`, `differing_input`, `status_command`, and `cancel_command`. Pass
+`--allow-concurrent-task` to admit an intentional second Cook. Fanout workflow
 Cook steps own their per-item identity and are not checked.
 
 ### Workspaces

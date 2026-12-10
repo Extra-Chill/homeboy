@@ -1696,24 +1696,12 @@ impl CliRuntime {
                         &mut normalized,
                     ) {
                         Ok(None) => {}
-                        Ok(Some(report)) => {
-                            match output_runtime::emit_existing_keyed_cook(
-                                &report,
+                        Ok(Some(existing)) => {
+                            let code = output_runtime::emit_existing_cook(
+                                existing,
                                 output_file.as_deref(),
-                            ) {
-                                Ok(code) => {
-                                    return std::process::ExitCode::from(exit_code_to_u8(code))
-                                }
-                                Err(err) => {
-                                    output_runtime::emit_json_result_for_identity(
-                                        Err(err),
-                                        output_file.as_deref(),
-                                        2,
-                                        &command_identity,
-                                    );
-                                    return std::process::ExitCode::from(2);
-                                }
-                            }
+                            );
+                            return std::process::ExitCode::from(exit_code_to_u8(code));
                         }
                         Err(err) => {
                             if err.details.get(homeboy::agents::agent_task_service::CONCURRENT_TASK_COOK_DETAIL).is_some() {

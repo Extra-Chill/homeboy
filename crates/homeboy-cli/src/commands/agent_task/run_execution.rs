@@ -376,7 +376,11 @@ pub(crate) fn run_cook(
     {
         eprintln!("{warning}");
     }
-    admit_task_cook_slice(&mut args)?;
+    if let agent_task_service::TaskCookAdmissionDecision::AlreadyRunning(existing) =
+        admit_task_cook_slice(&mut args)?
+    {
+        return Ok((existing, 0));
+    }
     confirm_model_override(&mut args)?;
     if !args.no_progress {
         if let Some(progress) = progress {
@@ -478,54 +482,71 @@ pub(crate) fn preflight_cook_execution_request(
 }
 
 /// Check the durable identities before asking the runner about eligibility.
+/// Returns the in-flight Cook this submission follows instead of admitting a
+/// second one: the owner of its admission key, or an identical Cook for its
+/// task URL.
 pub(crate) fn precheck_cook_submission(
     args: &mut AgentTaskCookArgs,
     argv: &mut Vec<String>,
-) -> homeboy::core::Result<Option<agent_task_service::AgentTaskCookReport>> {
+) -> homeboy::core::Result<Option<serde_json::Value>> {
     if let Some(key) = args.admission_key.as_deref() {
         if let Some(report) = agent_task_service::precheck_cook_admission_key(
             key,
             args.dispatch.run_id.as_deref().or(args.cook_id.as_deref()),
         )? {
-            return Ok(Some(report));
+            return serde_json::to_value(report)
+                .map(Some)
+                .map_err(|error| homeboy::core::Error::internal_json(error.to_string(), None));
         }
     }
-    if let Some(head) = admit_task_cook_slice(args)? {
-        let owned = crate::command_capability::homeboy_owned_args(argv).len();
-        argv.splice(owned..owned, ["--head".to_string(), head]);
+    match admit_task_cook_slice(args)? {
+        agent_task_service::TaskCookAdmissionDecision::Admit(Some(head)) => {
+            let owned = crate::command_capability::homeboy_owned_args(argv).len();
+            argv.splice(owned..owned, ["--head".to_string(), head]);
+            Ok(None)
+        }
+        agent_task_service::TaskCookAdmissionDecision::Admit(None) => Ok(None),
+        agent_task_service::TaskCookAdmissionDecision::AlreadyRunning(existing) => {
+            Ok(Some(existing))
+        }
     }
-    Ok(None)
 }
 
 /// Admit a Cook for a `--task-url` beside the Cooks already in flight for it
-/// (#19372, #19715, #19799). A Cook without `--head` whose prompt differs from
-/// theirs runs on its own derived slice head, which this sets and returns; the
-/// same prompt or head is refused. `--allow-concurrent-task` admits a second
-/// Cook intentionally, and a workflow Cook step (fanout) owns its per-item
-/// identity. The Cook's own identity never blocks itself, and a replayed
-/// pending admission is not re-judged.
+/// (#19372, #19715, #19799, #20476). The same Cook launched again (same
+/// prompt, no differing base or gates) follows the in-flight Cook. A Cook
+/// without `--head` whose prompt differs from theirs runs on its own derived
+/// slice head, which this sets; any other difference is refused.
+/// `--allow-concurrent-task` admits a second Cook intentionally, and a
+/// workflow Cook step (fanout) owns its per-item identity. The Cook's own
+/// identity never blocks itself, and a replayed pending admission is not
+/// re-judged.
 pub(crate) fn admit_task_cook_slice(
     args: &mut AgentTaskCookArgs,
-) -> homeboy::core::Result<Option<String>> {
+) -> homeboy::core::Result<agent_task_service::TaskCookAdmissionDecision> {
+    let admit = agent_task_service::TaskCookAdmissionDecision::Admit(None);
     if args.allow_concurrent_task || args.workflow_instance.is_some() {
-        return Ok(None);
+        return Ok(admit);
     }
     let Some(task_url) = args.dispatch.task_url.clone() else {
-        return Ok(None);
+        return Ok(admit);
     };
-    let prompt_ref = args.head.is_none().then(|| cook_prompt_ref(args)).flatten();
+    let prompt_ref = cook_prompt_ref(args);
     let slice_base = super::run::derived_cook_branch(&task_url).ok();
-    let derived = agent_task_service::admit_task_cook(agent_task_service::TaskCookAdmission {
+    let gates = [args.gates.verify.clone(), args.gates.private_verify.clone()].concat();
+    let decision = agent_task_service::admit_task_cook(agent_task_service::TaskCookAdmission {
         task_url: &task_url,
         head: args.head.as_deref(),
         prompt_ref: prompt_ref.as_deref(),
+        base: args.base.as_deref(),
+        gates: &gates,
         slice_base: slice_base.as_deref(),
         own_cook_id: args.dispatch.run_id.as_deref().or(args.cook_id.as_deref()),
     })?;
-    if let Some(head) = &derived {
+    if let agent_task_service::TaskCookAdmissionDecision::Admit(Some(head)) = &decision {
         args.head = Some(head.clone());
     }
-    Ok(derived)
+    Ok(decision)
 }
 
 /// The identity of the prompt a Cook dispatches, or `None` when it cannot be
