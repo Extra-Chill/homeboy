@@ -337,6 +337,10 @@ pub enum CookDeliveryBlockerCode {
     PublishRefused,
     #[serde(rename = "review_form.incomplete")]
     ReviewFormIncomplete,
+    /// The gate-green candidate has no usable review form: the agent session
+    /// ended before writing it and the review continuation supplied none.
+    /// A flagless `agent-task recover` runs the continuation again (#20482).
+    ReviewMissing,
     /// Operator feedback for the Cook is still pending, so the candidate is
     /// not the feedback result and must not publish as one.
     #[serde(rename = "cook_feedback.unconsumed")]
@@ -363,6 +367,7 @@ impl CookDeliveryBlockerCode {
             Self::ForeignCommits => "foreign_commits",
             Self::PublishRefused => "publish_refused",
             Self::ReviewFormIncomplete => "review_form.incomplete",
+            Self::ReviewMissing => "review_missing",
             Self::FeedbackUnconsumed => "cook_feedback.unconsumed",
             Self::Policy => "policy",
             Self::Cancelled => "cancelled",
@@ -757,7 +762,7 @@ impl CookDelivery {
             ),
             (
                 CookDeliveryState::Blocked,
-                Some(Code::ReviewFormIncomplete | Code::FeedbackUnconsumed),
+                Some(Code::ReviewFormIncomplete | Code::ReviewMissing | Code::FeedbackUnconsumed),
             ) => (recoverable, Some(CookStatus::CandidateRecoverable)),
             (CookDeliveryState::Blocked, Some(Code::GateBaselineRed)) => {
                 (recoverable, Some(CookStatus::BaselineRed))
@@ -1335,11 +1340,13 @@ impl<'a> CookDeliveryContext<'a, '_> {
     ) -> Result<CookDeliveryStep<T>> {
         // A red-gate refusal keeps its gates' output on the blocker (#20461).
         let output = crate::agent_task_finalization::red_gate_output_of(&error);
+        let next_action = (code == CookDeliveryBlockerCode::ReviewMissing)
+            .then(|| format!("homeboy agent-task recover {}", self.cook_id));
         let blocker = CookDeliveryBlocker {
             code,
             message: error.message,
             paths: Vec::new(),
-            next_action: None,
+            next_action,
             cause: None,
             evidence: RECORDED_BLOCKER_EVIDENCE.to_string(),
             output,

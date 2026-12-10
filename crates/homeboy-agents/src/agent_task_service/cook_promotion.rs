@@ -3114,12 +3114,13 @@ pub(crate) fn publish_cook_candidate<B: AgentTaskPrFinalizationBackend + ?Sized>
             receipt,
         )?;
         if let (false, Some(submission)) = (preflight, supplied_form) {
-            persist_supplied_recovery_review_form(
+            persist_supplied_review_form(
                 lifecycle_store,
                 run_id,
                 submission,
                 promotion,
                 options,
+                "operator_supplied_recovery",
             )?;
         }
         let value = publish_cook_finalization(
@@ -3155,12 +3156,17 @@ pub(crate) fn publish_cook_candidate<B: AgentTaskPrFinalizationBackend + ?Sized>
                     Some(&promotion),
                 )?;
             }
+            // A review the continuation recorded is the run's form (#20482).
+            let supplied = match lifecycle_store.read_record(run_or_cook_id) {
+                Ok(record) => supplied_review_form_from_metadata(&record.metadata, run_or_cook_id)?,
+                Err(_) => None,
+            };
             return finalize(
                 run_or_cook_id,
                 options,
                 &promotion,
                 Vec::new(),
-                None,
+                supplied.as_ref(),
                 false,
                 None,
             );
@@ -3367,21 +3373,7 @@ fn resolve_supplied_recovery_review_form(
     supplied: Option<AgentTaskSuppliedReviewForm>,
 ) -> Result<Option<AgentTaskSuppliedReviewForm>> {
     let record = agent_task_lifecycle::reconcile_status(run_id)?;
-    let persisted = record
-        .metadata
-        .get("recovery_review_form")
-        .map(|value| {
-            serde_json::from_value::<AgentTaskSuppliedReviewForm>(value["submission"].clone())
-                .map_err(|_| {
-                    Error::validation_invalid_argument(
-                        "recovery_review_form",
-                        "persisted supplied review form is malformed",
-                        Some(run_id.to_string()),
-                        None,
-                    )
-                })
-        })
-        .transpose()?;
+    let persisted = supplied_review_form_from_metadata(&record.metadata, run_id)?;
     match (supplied, persisted) {
         (Some(submitted), Some(existing)) if submitted != existing => Err(Error::validation_invalid_argument(
             "review_form",
@@ -3395,13 +3387,44 @@ fn resolve_supplied_recovery_review_form(
     }
 }
 
-fn persist_supplied_recovery_review_form(
+/// The review form recorded on a run outside its provider execution: an
+/// operator's recovery form or the review continuation's (#20482).
+pub(super) fn supplied_review_form_from_metadata(
+    metadata: &Value,
+    run_id: &str,
+) -> Result<Option<AgentTaskSuppliedReviewForm>> {
+    metadata
+        .get("recovery_review_form")
+        .map(|value| {
+            serde_json::from_value::<AgentTaskSuppliedReviewForm>(value["submission"].clone())
+                .map_err(|_| {
+                    Error::validation_invalid_argument(
+                        "recovery_review_form",
+                        "persisted supplied review form is malformed",
+                        Some(run_id.to_string()),
+                        None,
+                    )
+                })
+        })
+        .transpose()
+}
+
+/// Record `submission` as the run's supplied review form. Publishing a form
+/// already recorded (for example the review continuation's) keeps its
+/// original provenance.
+pub(super) fn persist_supplied_review_form(
     lifecycle_store: &agent_task_lifecycle::AgentTaskLifecycleStore,
     run_id: &str,
     submission: &AgentTaskSuppliedReviewForm,
     promotion: &AgentTaskPromotionReport,
     options: &CookRequest,
+    source: &str,
 ) -> Result<()> {
+    let recorded = lifecycle_store.read_record(run_id)?;
+    if supplied_review_form_from_metadata(&recorded.metadata, run_id)?.as_ref() == Some(submission)
+    {
+        return Ok(());
+    }
     lifecycle_store.compare_and_set_metadata_value(
         run_id,
         "recovery_review_form",
@@ -3409,7 +3432,7 @@ fn persist_supplied_recovery_review_form(
             "schema": "homeboy/agent-task-recovery-review-form/v1",
             "submission": submission,
             "provenance": {
-                "source": "operator_supplied_recovery",
+                "source": source,
                 "run_id": run_id,
                 "tree_sha": promotion.candidate.as_ref().map(|candidate| &candidate.tree_sha),
                 "source_refs": options.workspace.source_refs,

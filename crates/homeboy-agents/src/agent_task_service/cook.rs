@@ -1635,17 +1635,33 @@ pub(super) fn draft_title(
 
 /// The title of a held draft whose review form is unavailable: only the
 /// agent's own form title. The task issue or goal title is never a stand-in
-/// for a missing form (#20438); without one publication stops in the
-/// recoverable missing-title state `agent-task recover --title` resolves.
+/// for a missing form (#20438); without one publication stops with the typed
+/// `review_missing` blocker. A flagless `agent-task recover` runs the review
+/// continuation again, and `--title` publishes under the operator's title
+/// (#20482).
 pub(super) fn form_unavailable_title(
     agent_title: Option<&str>,
     title_policy: crate::agent_task_review_dossier::PrTitlePolicy,
 ) -> Result<String> {
     let agent = agent_title.map(str::trim).filter(|title| !title.is_empty());
-    agent
-        .filter(|title| title_policy.accepts(title))
-        .map(str::to_string)
-        .ok_or_else(|| missing_title_error(agent, title_policy))
+    if let Some(title) = agent {
+        // A declared title the policy rejects is a title error, not a
+        // missing review.
+        return title_policy
+            .accepts(title)
+            .then(|| title.to_string())
+            .ok_or_else(|| missing_title_error(Some(title), title_policy));
+    }
+    Err(
+        super::cook_delivery::CookDeliveryBlockerCode::ReviewMissing.mark(
+            Error::validation_invalid_argument(
+                "review_form",
+                "review_missing: the candidate passed its gates, but its agent session ended before writing a usable review form and the review continuation supplied none. Run `homeboy agent-task recover <ID>` to run the review continuation again, or publish under your own title with `homeboy agent-task recover <ID> --title \"<type>(<scope>): <subject>\"`",
+                None,
+                None,
+            ),
+        ),
+    )
 }
 
 fn missing_title_error(

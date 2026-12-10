@@ -1555,8 +1555,14 @@ The component's title policy is checked at publication, not before the
 gates. A provider that timed out (for example with a tool call in
 flight) is asked once more, in the same session and without tools, for
 its declared outputs after the process settles. When the review form is
-still unavailable, publication never falls back to the task issue or
-goal title: it stops until `recover <ID> --title` supplies one. Cook PR
+still unavailable after green gates, the Cook runs one review-only
+continuation: a provider turn on the gated worktree that can read but
+not write. It uses the Cook's remaining provider-rotation budget and
+writes only the review form, including the PR title and summary. If
+that continuation also fails, publication never falls back to the task
+issue or goal title. It stops with the `review_missing` delivery
+blocker instead. A flagless `recover <ID>` runs the continuation again,
+and `recover <ID> --title` publishes under the operator's title. Cook PR
 bodies lead with their closing references. Cook publication reuses the component identity recorded at
 admission when available.
 

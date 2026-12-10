@@ -3183,9 +3183,23 @@ fn decide_cook_attempt(
             return Ok(ControlFlow::Break(report));
         }
         AgentTaskCookLoopStatus::GreenCompleted => {
+            // The session ended before its review: one review-only
+            // continuation writes it before publication (#20482).
+            let reviewed = review_form_unavailable
+                && !options.finalization.no_finalize
+                && super::cook_review_continuation::continue_missing_review(
+                    lifecycle_store,
+                    executor.clone(),
+                    &options,
+                    &run_id,
+                    &promotion,
+                );
             let mut report =
                 super::cook_delivery::ensure_published(&mut delivery, promotion.clone())?;
-            if review_form_unavailable && report.exit_code == 0 && !options.finalization.no_finalize
+            if review_form_unavailable
+                && !reviewed
+                && report.exit_code == 0
+                && !options.finalization.no_finalize
             {
                 report.value.terminal_phase = Some("review_form".to_string());
                 report.value.stop_reason = Some(
