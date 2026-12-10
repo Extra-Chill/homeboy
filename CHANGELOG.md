@@ -4,6 +4,12 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.541.2] - 2026-12-10
+
+### Fixed
+- run a review-only continuation when a green Cook's session ends before review
+- forward the Homeboy config root into Cook provider shells
+
 ## [0.541.1] - 2026-12-10
 
 ### Fixed
