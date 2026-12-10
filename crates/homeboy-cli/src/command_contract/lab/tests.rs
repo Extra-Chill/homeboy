@@ -98,7 +98,7 @@ fn recover_help_lists_placement_but_not_lab_offload_flags() {
             .lines()
             .filter(|line| line.starts_with("      --"))
             .count(),
-        61, // The five consolidations remove nine net long options from 68; --verify-weight and --detach add one each.
+        62, // The five consolidations remove nine net long options from 68; --verify-weight, --verify-label and --detach add one each.
         "{public_help}"
     );
     assert!(public_help.contains("      --detach"), "{public_help}");
