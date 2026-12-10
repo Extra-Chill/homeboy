@@ -152,6 +152,8 @@ pub(crate) use cook_pre_execution::*;
 pub use cook_pre_execution::{recover_recipe_attempt, retryable_pre_execution_failure};
 pub use cook_promotion::*;
 pub use cook_recipe::*;
+#[cfg(any(test, feature = "test-support"))]
+pub use cook_recovery::recovery_plans_built_for_test;
 pub(crate) use cook_recovery::{
     baseline_red_next_steps, baseline_red_regate_command, incomplete_review_recovery_command,
     regate_recovery_command,

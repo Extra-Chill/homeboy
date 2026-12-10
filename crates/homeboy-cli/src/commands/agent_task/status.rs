@@ -302,10 +302,16 @@ fn status_without_ci(args: StatusArgs) -> CmdResult<Value> {
             selection: None,
         }
     };
-    let run = if args.exact {
-        homeboy::agents::orchestration::run_exact_from_current_environment(&target.run_id)?
+    // The projection plans the Cook's recovery once; every reader below
+    // reuses that plan (#20473).
+    let (run, recovery_plan) = if args.exact {
+        homeboy::agents::orchestration::run_exact_with_recovery_plan_from_current_environment(
+            &target.run_id,
+        )?
     } else {
-        agent_task_service::control_plane_run(&target.run_id)?
+        homeboy::agents::orchestration::run_with_recovery_plan_from_current_environment(
+            &target.run_id,
+        )?
     };
     let exit_code = if args.strict_subject_exit && control_plane_run_requires_action(&run) {
         1
@@ -437,7 +443,11 @@ fn status_without_ci(args: StatusArgs) -> CmdResult<Value> {
             value["lab_staging_diagnostic"] = collected_diagnostic_value(diagnostic);
         }
         if !provisional {
-            attach_gate_failure(&mut value, &record);
+            attach_gate_failure(
+                &mut value,
+                &record,
+                recovery_plan.as_ref().and_then(|plan| plan.as_ref().ok()),
+            );
         }
         // The decisive attempt's evidence, as `diagnose` reads it (#19838).
         attach_recorded_gate_and_hydration_evidence(&mut value, outcome);

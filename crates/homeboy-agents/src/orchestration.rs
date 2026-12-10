@@ -417,10 +417,20 @@ impl<L: RunLookup> OrchestrationService<L> {
 
     /// Pure, bounded, non-reconciling run read.
     pub fn run(&self, requested_id: &RunId) -> Result<ControlPlaneRun, ControlPlaneError> {
+        self.run_projection(requested_id, false).map(|(run, _)| run)
+    }
+
+    /// The single-run read and the Cook recovery plan it built; `summary`
+    /// projects the run-list row shape, which plans nothing.
+    fn run_projection(
+        &self,
+        requested_id: &RunId,
+        summary: bool,
+    ) -> Result<(ControlPlaneRun, ProjectedCookRecoveryPlan), ControlPlaneError> {
         let snapshot = self.lookup.get(requested_id)?.ok_or_else(|| {
             ControlPlaneError::not_found(format!("agent-task run not found: {requested_id}"))
         })?;
-        project_snapshot(&snapshot, false)
+        project_snapshot_with_recovery_plan(&snapshot, summary)
     }
 
     pub fn task(&self, run: &RunId, task: &TaskId) -> Result<ControlPlaneTask, ControlPlaneError> {
@@ -3959,15 +3969,29 @@ pub fn canonical_candidate_from_durable_record(
     ))
 }
 
+/// The Cook recovery plan a single-run projection built (#20473). `None` when
+/// the run is not a Cook, so the projection planned nothing. Readers of the
+/// same call reuse this plan instead of building it again.
+pub type ProjectedCookRecoveryPlan =
+    Option<homeboy_core::Result<crate::agent_task_service::CookRecoveryPlan>>;
+
 /// Read one canonical run resource from the current controller installation.
 pub fn run_exact_from_current_environment(run_id: &str) -> homeboy_core::Result<ControlPlaneRun> {
+    run_exact_with_recovery_plan_from_current_environment(run_id).map(|(run, _)| run)
+}
+
+/// [`run_exact_from_current_environment`] and the Cook recovery plan its
+/// projection built.
+pub fn run_exact_with_recovery_plan_from_current_environment(
+    run_id: &str,
+) -> homeboy_core::Result<(ControlPlaneRun, ProjectedCookRecoveryPlan)> {
     let requested_id = parse_run_id(run_id)?;
     let store = AgentTaskLifecycleStore::from_environment()?;
     let record = store.read_record_bounded(requested_id.as_str())?;
     let snapshot = LifecycleStoreLookup::new(store)
         .snapshot(record)
         .map_err(|error| homeboy_core::Error::internal_unexpected(error.message))?;
-    project_snapshot(&snapshot, false)
+    project_snapshot_with_recovery_plan(&snapshot, false)
         .map_err(|error| homeboy_core::Error::internal_unexpected(error.message))
 }
 
@@ -3978,8 +4002,29 @@ pub fn run_exact_from_current_environment(run_id: &str) -> homeboy_core::Result<
 /// one id to two different resources (#13697: CLI JSON and daemon routes are
 /// projections of one contract).
 pub fn run_from_current_environment(run_id: &str) -> homeboy_core::Result<ControlPlaneRun> {
+    canonical_run_from_current_environment(run_id, false).map(|(run, _)| run)
+}
+
+/// [`run_from_current_environment`] and the Cook recovery plan its projection
+/// built, so one command read plans the Cook once (#20473).
+pub fn run_with_recovery_plan_from_current_environment(
+    run_id: &str,
+) -> homeboy_core::Result<(ControlPlaneRun, ProjectedCookRecoveryPlan)> {
+    canonical_run_from_current_environment(run_id, false)
+}
+
+/// The run-list row shape of [`run_from_current_environment`]: the same
+/// subject without `recovery` or `action_eligibility`, so it plans nothing.
+pub fn run_summary_from_current_environment(run_id: &str) -> homeboy_core::Result<ControlPlaneRun> {
+    canonical_run_from_current_environment(run_id, true).map(|(run, _)| run)
+}
+
+fn canonical_run_from_current_environment(
+    run_id: &str,
+    summary: bool,
+) -> homeboy_core::Result<(ControlPlaneRun, ProjectedCookRecoveryPlan)> {
     let requested_id = parse_run_id(run_id)?;
-    canonical_run(&requested_id)
+    canonical_run(&requested_id, summary)
         .map_err(|error| run_boundary_error_to_homeboy(error, "run_id", Some(run_id)))
 }
 
@@ -4149,6 +4194,15 @@ pub fn project_record(
     plan: Option<&AgentTaskPlan>,
     fence: Option<&Value>,
 ) -> Result<ControlPlaneRun, ControlPlaneError> {
+    project_record_with_recovery_plan(record, plan, fence).map(|(run, _)| run)
+}
+
+/// [`project_record`] and the Cook recovery plan its `recovery` projects.
+fn project_record_with_recovery_plan(
+    record: &AgentTaskRunRecord,
+    plan: Option<&AgentTaskPlan>,
+    fence: Option<&Value>,
+) -> Result<(ControlPlaneRun, ProjectedCookRecoveryPlan), ControlPlaneError> {
     // Status reads must expose a dead adoption owner without persisting the
     // interruption; the reconcile action remains the mutating path.
     let record = &project_dead_candidate_adoption(record);
@@ -4167,7 +4221,8 @@ pub fn project_record(
     // `CookRecoveryPlan` that `recover` executes, gated on `Recover` being
     // legal, and the report is empty exactly when no action is legal. So a
     // projected step other than `none` always comes with a non-empty report.
-    resource.recovery = projected_cook_recovery(record, fence.is_some());
+    let recovery_plan = cook_recovery_plan(record);
+    resource.recovery = projected_cook_recovery(record, &recovery_plan, fence.is_some());
     let mut eligibility = lifecycle_action_eligibility_fenced(record, plan, fence.is_some());
     // An empty report means no action is legal for this state; `recover`
     // joins a report only when the state admits some action.
@@ -4180,7 +4235,7 @@ pub fn project_record(
         eligibility.actions.insert(0, recover);
     }
     resource.action_eligibility = Some(eligibility);
-    Ok(resource)
+    Ok((resource, recovery_plan))
 }
 
 /// Include recorded execution evidence in the existing blocker contract.
@@ -4188,11 +4243,23 @@ fn project_snapshot(
     snapshot: &RunSnapshot,
     summary: bool,
 ) -> Result<ControlPlaneRun, ControlPlaneError> {
+    project_snapshot_with_recovery_plan(snapshot, summary).map(|(run, _)| run)
+}
+
+/// [`project_snapshot`] and the Cook recovery plan a full projection built;
+/// a summary row plans nothing.
+fn project_snapshot_with_recovery_plan(
+    snapshot: &RunSnapshot,
+    summary: bool,
+) -> Result<(ControlPlaneRun, ProjectedCookRecoveryPlan), ControlPlaneError> {
     let fence = snapshot.cancellation_fence.as_ref();
-    let mut resource = if summary {
-        project_run_summary(&snapshot.record, snapshot.plan.as_ref(), fence)?
+    let (mut resource, recovery_plan) = if summary {
+        (
+            project_run_summary(&snapshot.record, snapshot.plan.as_ref(), fence)?,
+            None,
+        )
     } else {
-        project_record(&snapshot.record, snapshot.plan.as_ref(), fence)?
+        project_record_with_recovery_plan(&snapshot.record, snapshot.plan.as_ref(), fence)?
     };
     if resource.blocker.is_none()
         && resource.state.is_terminal()
@@ -4251,7 +4318,7 @@ fn project_snapshot(
             });
         }
     }
-    Ok(resource)
+    Ok((resource, recovery_plan))
 }
 
 /// Project a run-list row. List rows are summaries: they never compute or
@@ -4499,18 +4566,10 @@ fn project_live_gate_verification_in(
     resource.phase = Some(LIVE_GATE_VERIFYING_PHASE.to_string());
 }
 
-/// The one recovery step (#15925) a Cook's durable state names, projected so
-/// `status`, `diagnose`, the Cook verdict and `review` read the decision
-/// the recorded-evidence recovery planner makes, without live worktree or
-/// capacity probes. Execution admission may refine that observation. A state
-/// with no step projects step `none` and the `diagnose`
-/// command, which explains why, so no surface ever names a step `recover`
-/// would not perform. Runs that are not Cooks project nothing.
-fn projected_cook_recovery(
-    record: &AgentTaskRunRecord,
-    fenced: bool,
-) -> Option<ControlPlaneRecovery> {
-    let cook_id = record
+/// The Cook whose recovery step a run projects, or `None` for a run that is
+/// not a Cook.
+fn cook_recovery_subject(record: &AgentTaskRunRecord) -> Option<String> {
+    record
         .metadata
         .get("cook_id")
         .and_then(Value::as_str)
@@ -4521,11 +4580,33 @@ fn projected_cook_recovery(
             (record.state().is_terminal()
                 && crate::agent_task_lifecycle::is_unmaterialized_cook_admission(record))
             .then(|| record.run_id.clone())
-        })?;
+        })
+}
+
+/// The recorded-evidence recovery plan of the run's Cook, built once per
+/// single-run projection. The step belongs to the Cook, not this attempt: a
+/// superseded attempt names the same `recover <cook>` command, so it projects
+/// the Cook's plan.
+fn cook_recovery_plan(record: &AgentTaskRunRecord) -> ProjectedCookRecoveryPlan {
+    cook_recovery_subject(record)
+        .map(|cook_id| crate::agent_task_service::plan_cook_recovery_recorded(&cook_id))
+}
+
+/// The one recovery step (#15925) a Cook's durable state names, projected so
+/// `status`, `diagnose`, the Cook verdict and `review` read the decision
+/// the recorded-evidence recovery planner makes, without live worktree or
+/// capacity probes. Execution admission may refine that observation. A state
+/// with no step projects step `none` and the `diagnose`
+/// command, which explains why, so no surface ever names a step `recover`
+/// would not perform. Runs that are not Cooks project nothing.
+fn projected_cook_recovery(
+    record: &AgentTaskRunRecord,
+    recovery_plan: &ProjectedCookRecoveryPlan,
+    fenced: bool,
+) -> Option<ControlPlaneRecovery> {
     let quote = homeboy_core::error::posix_quote_arg;
-    // The step belongs to the Cook, not this attempt: a superseded attempt
-    // names the same `recover <cook>` command, so it projects the Cook's plan.
-    let Ok(plan) = crate::agent_task_service::plan_cook_recovery_recorded(&cook_id) else {
+    let Ok(plan) = recovery_plan.as_ref()? else {
+        let cook_id = cook_recovery_subject(record)?;
         return Some(ControlPlaneRecovery {
             run: RunId::new(&record.run_id).ok()?,
             step: "none".to_string(),
@@ -4573,7 +4654,7 @@ fn projected_cook_recovery(
     };
     Some(ControlPlaneRecovery {
         run: RunId::new(&plan.run_id).ok()?,
-        cook_id: plan.cook_id,
+        cook_id: plan.cook_id.clone(),
         step,
         candidate_ref,
         command,
@@ -6169,7 +6250,12 @@ fn generic_observation_execution(
 /// The one canonical run read: generic observation run, or agent-task
 /// lifecycle record. Every control-plane read
 /// of a single run, from the CLI or the daemon, resolves through here.
-fn canonical_run(requested_id: &RunId) -> Result<ControlPlaneRun, ControlPlaneError> {
+/// The canonical single-run read. `summary` projects the run-list row shape,
+/// which plans no Cook recovery.
+fn canonical_run(
+    requested_id: &RunId,
+    summary: bool,
+) -> Result<(ControlPlaneRun, ProjectedCookRecoveryPlan), ControlPlaneError> {
     let store = AgentTaskLifecycleStore::from_environment()
         .map_err(|error| ControlPlaneError::unavailable(error.attributed_message()))?;
     let observation = store
@@ -6189,10 +6275,16 @@ fn canonical_run(requested_id: &RunId) -> Result<ControlPlaneRun, ControlPlaneEr
                     "control-plane run not found: {requested_id}"
                 )));
             }
-            return generic_observation_run(&observation, &record);
+            let run = if summary {
+                generic_observation_run_summary(&observation, &record)?
+            } else {
+                generic_observation_run(&observation, &record)?
+            };
+            return Ok((run, None));
         }
     }
-    OrchestrationService::new(LifecycleStoreLookup::new(store)).run(requested_id)
+    OrchestrationService::new(LifecycleStoreLookup::new(store))
+        .run_projection(requested_id, summary)
 }
 
 struct RegisteredProvider;
@@ -6233,7 +6325,7 @@ impl ControlPlaneProvider for RegisteredProvider {
     }
 
     fn run(&self, requested_id: &RunId) -> Result<ControlPlaneRun, ControlPlaneError> {
-        canonical_run(requested_id)
+        canonical_run(requested_id, false).map(|(run, _)| run)
     }
 
     fn mission(&self, requested_id: &MissionId) -> Result<ControlPlaneMission, ControlPlaneError> {

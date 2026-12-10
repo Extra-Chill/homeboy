@@ -253,9 +253,18 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
     // reads it (#15885). The raw lifecycle record can still say `succeeded`
     // for a Cook whose candidate was never verified or published; diagnose
     // must report the state every other surface reports.
-    let verdict = homeboy::agents::orchestration::run_exact_from_current_environment(run_id)
-        .ok()
-        .map(|run| crate::commands::cook_verdict::cook_verdict(&run));
+    // That projection plans the Cook's recovery; the recovery attachment
+    // below reuses its plan (#20473).
+    let (verdict, projected_recovery_plan) =
+        match homeboy::agents::orchestration::run_exact_with_recovery_plan_from_current_environment(
+            run_id,
+        ) {
+            Ok((run, plan)) => (
+                Some(crate::commands::cook_verdict::cook_verdict(&run)),
+                plan,
+            ),
+            Err(_) => (None, None),
+        };
     let record_state = serde_json::to_value(record.state()).unwrap_or(Value::Null);
     let state = verdict
         .as_ref()
@@ -483,7 +492,11 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
             && !persisted_cook_failure_diagnostic(&record)
                 .is_some_and(|cause| cause.class == "runner.capacity_busy"));
     let recovery_plan = plannable
-        .then(|| agent_task_service::plan_cook_recovery_recorded(run_id).ok())
+        .then(|| match projected_recovery_plan {
+            Some(plan) => plan.ok(),
+            // A live admission is not projected as a Cook; plan it here.
+            None => agent_task_service::plan_cook_recovery_recorded(run_id).ok(),
+        })
         .flatten();
     let recovery_prefix = agent_task_service::cook_recovery_command_prefix_for_record(&record);
     if let Some(failure) = gate_failure {
@@ -588,7 +601,7 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
     // Placement is an observation: an unreadable control-plane projection
     // reports `pending` rather than failing the diagnosis.
     value["placement"] = crate::commands::run_placement::placement(
-        &agent_task_service::control_plane_run(&record.run_id)
+        &homeboy::agents::orchestration::run_summary_from_current_environment(&record.run_id)
             .ok()
             .and_then(|run| serde_json::to_value(run).ok())
             .unwrap_or(Value::Null),
@@ -828,15 +841,18 @@ fn diagnose_controller_resources() -> Value {
 }
 
 /// Status and diagnose use the same retained report and recovery plan.
-pub(super) fn attach_gate_failure(value: &mut Value, record: &AgentTaskRunRecord) {
+/// `recovery_plan` is the Cook's plan the status projection already built.
+pub(super) fn attach_gate_failure(
+    value: &mut Value,
+    record: &AgentTaskRunRecord,
+    recovery_plan: Option<&agent_task_service::CookRecoveryPlan>,
+) {
     let failure = recorded_gate_failure(record);
     let has_failure = failure.is_some();
     project_gate_failure(value, failure);
-    if has_failure {
-        if let Ok(plan) = agent_task_service::plan_cook_recovery_recorded(&record.run_id) {
-            let prefix = agent_task_service::cook_recovery_command_prefix_for_record(record);
-            attach_gate_recovery_action(value, &plan, &prefix);
-        }
+    if let Some(plan) = recovery_plan.filter(|_| has_failure) {
+        let prefix = agent_task_service::cook_recovery_command_prefix_for_record(record);
+        attach_gate_recovery_action(value, plan, &prefix);
     }
 }
 

@@ -3394,6 +3394,71 @@ fn assert_gate_recovery_steps() {
     }
 }
 
+#[test]
+fn status_and_diagnose_build_the_cook_recovery_plan_once() {
+    std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(assert_one_recovery_plan_per_read)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+/// One status or diagnose read of a failed-gate Cook builds its recovery plan
+/// once and hands it to every reader of that call (#20473).
+fn assert_one_recovery_plan_per_read() {
+    use homeboy::agents::agent_task_service as service;
+    with_temp_home(|| {
+        let cook_id = "cook-one-plan";
+        let run_id = "cook-one-plan-attempt-1";
+        persist_candidateless_cook(cook_id, run_id, None);
+        let message = "fixture test failed";
+        test_lifecycle_store()
+            .record_promotion(run_id, json!({
+                "status": "gate_failed",
+                "source": {"kind": "run", "task_id": "provider", "run_id": run_id},
+                "to_worktree": "fixture@one-plan",
+                "target": {"worktree": "fixture@one-plan"},
+                "candidate": {"base_sha": "a".repeat(40), "candidate_sha": "b".repeat(40), "tree_sha": "c".repeat(40)},
+                "deterministic_gates": [{
+                    "id": "verify", "status": "failed", "command": ["sh", "-c", "false"], "exit_code": 1,
+                    "failure_evidence": {"classification": "candidate_code", "summary": message,
+                        "command": "false", "exit_code": 1, "agent_feedback": message}
+                }],
+                "operator_notification": {"status": "blocked", "message": message}
+            }))
+            .unwrap();
+        let invoke = |args: &[&str]| {
+            let cli = Cli::try_parse_from(
+                ["homeboy", "agent-task"]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            )
+            .unwrap();
+            let Commands::AgentTask(args) = cli.command else {
+                panic!("agent-task")
+            };
+            let before = service::recovery_plans_built_for_test();
+            let (report, _) = super::super::run(args).unwrap();
+            (report, service::recovery_plans_built_for_test() - before)
+        };
+        for args in [
+            &["status", cook_id][..],
+            &["status", run_id, "--exact"],
+            &["diagnose", run_id],
+        ] {
+            let (report, built) = invoke(args);
+            assert!(
+                report["next_action"]["command"]
+                    .as_str()
+                    .is_some_and(|command| command.contains("agent-task recover")),
+                "{args:?} names the planned recovery step: {report:#}"
+            );
+            assert_eq!(built, 1, "{args:?} built the recovery plan {built} times");
+        }
+    });
+}
+
 /// An unjudged candidate whose agent declared the task incomplete still offers
 /// regate, and `--regate --verify` admits a regate step that runs the replaced
 /// command (#17802).

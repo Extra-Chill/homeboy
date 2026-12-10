@@ -1606,7 +1606,21 @@ pub fn plan_cook_recovery_recorded(id: &str) -> Result<CookRecoveryPlan> {
     plan_cook_recovery_with_probe_policy(id, false)
 }
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    /// Recovery plans this thread has built, so tests can bound a read path.
+    static RECOVERY_PLANS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Cook recovery plans this thread has built through any planner entry point.
+#[cfg(any(test, feature = "test-support"))]
+pub fn recovery_plans_built_for_test() -> usize {
+    RECOVERY_PLANS_BUILT.with(std::cell::Cell::get)
+}
+
 fn plan_cook_recovery_with_probe_policy(id: &str, live_probes: bool) -> Result<CookRecoveryPlan> {
+    #[cfg(any(test, feature = "test-support"))]
+    RECOVERY_PLANS_BUILT.with(|built| built.set(built.get() + 1));
     let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
     if let Ok(record) = store.read_record(id) {
         if agent_task_lifecycle::cook_cancellation_fence(&store, &record).is_some()
