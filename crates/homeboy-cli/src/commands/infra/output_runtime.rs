@@ -588,18 +588,15 @@ pub(crate) fn emit_json_result_for_identity(
     OutputService::new(output_file).emit_json_result_for_identity(result, exit_code, identity);
 }
 
-pub(crate) fn emit_existing_keyed_cook(
-    report: &homeboy::agents::agent_task_service::AgentTaskCookReport,
-    output_file: Option<&str>,
-) -> homeboy::core::Result<i32> {
-    let value = serde_json::to_value(report)
-        .map_err(|error| homeboy::core::Error::internal_json(error.to_string(), None))?;
-    Ok(emit_duplicate_cook_result(
-        Ok(value),
+/// Report the in-flight Cook a submission follows instead of admitting a
+/// second one. It is not a failure, so it exits 0.
+pub(crate) fn emit_existing_cook(existing: Value, output_file: Option<&str>) -> i32 {
+    emit_duplicate_cook_result(
+        Ok(existing),
         output_file,
         0,
         &CommandIdentity::with_operation("agent-task", "cook"),
-    ))
+    )
 }
 
 /// Keep the existing Cook identity on stdout's first line without adding a

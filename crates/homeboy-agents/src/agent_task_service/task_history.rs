@@ -175,68 +175,142 @@ pub struct TaskCookAdmission<'a> {
     pub head: Option<&'a str>,
     /// [`task_prompt_ref`] of the Cook's prompt, when known.
     pub prompt_ref: Option<&'a str>,
+    /// The operator's explicit `--base`, if any.
+    pub base: Option<&'a str>,
+    /// The operator's explicit public and private verification commands.
+    pub gates: &'a [String],
     /// The task's default branch, from which a distinct slice head derives.
     pub slice_base: Option<&'a str>,
     pub own_cook_id: Option<&'a str>,
 }
 
+/// What a fresh Cook for a task URL does beside the Cooks in flight for it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TaskCookAdmissionDecision {
+    /// Run, on the derived slice head when one is named.
+    Admit(Option<String>),
+    /// An identical Cook is already in flight: follow it instead of running a
+    /// second one. Carries its identity, `status_command`, `watch_command`, a
+    /// summary and `"deduplicated": true` (#20476).
+    AlreadyRunning(Value),
+}
+
 /// Decide whether a fresh Cook may run beside the in-flight Cooks for its task
-/// URL (#19372, #19715, #19799). Returns the head a Cook without `--head` must
-/// use so it runs as its own slice, or refuses with
+/// URL (#19372, #19715, #19799, #20476). Refusals carry
 /// [`CONCURRENT_TASK_COOK_DETAIL`] naming the in-flight Cook.
 ///
 /// - An in-flight Cook on the same task URL and head conflicts. Cooks that push
 ///   different heads are separate slices; a Cook without `--head` conflicts
 ///   with every in-flight Cook for the URL.
+/// - A conflicting Cook with the same prompt and no differing explicit base or
+///   gates is the same Cook launched again: the decision follows it.
 /// - A conflicting Cook without `--head` whose prompt differs from every
 ///   conflicting Cook gets `<slice_base>-<prompt hash>` as its head.
-/// - The same prompt, an unknown prompt or an explicit matching `--head` is
-///   refused.
+/// - Otherwise the Cook is refused, naming the input that differs.
 /// - A Cook whose submission was already admitted (a pending resource
 ///   admission being replayed) passed this decision at submit and is not
 ///   re-judged, so a sibling cannot fail it later.
-pub fn admit_task_cook(request: TaskCookAdmission<'_>) -> Result<Option<String>> {
+pub fn admit_task_cook(request: TaskCookAdmission<'_>) -> Result<TaskCookAdmissionDecision> {
     let lifecycle = AgentTaskLifecycleStore::from_environment()?;
     if request.own_cook_id.is_some_and(|own| {
         lifecycle
             .read_record(own)
             .is_ok_and(|record| record.unmaterialized_admission().is_some())
     }) {
-        return Ok(None);
+        return Ok(TaskCookAdmissionDecision::Admit(None));
     }
     let conflicts = in_flight_task_cooks(&lifecycle, &request)?;
     let Some(first) = conflicts.first() else {
-        return Ok(None);
+        return Ok(TaskCookAdmissionDecision::Admit(None));
     };
+    if let Some(same) = conflicts
+        .iter()
+        .find(|cook| differing_input(cook, &request).is_none())
+    {
+        return Ok(TaskCookAdmissionDecision::AlreadyRunning(
+            already_running_cook(request.task_url, same.status.clone()),
+        ));
+    }
     if let (None, Some(prompt), Some(base)) = (request.head, request.prompt_ref, request.slice_base)
     {
         let distinct = |cook: &InFlightTaskCook| {
-            cook.prompt_ref
+            cook.slice
+                .prompt_ref
                 .as_deref()
                 .is_some_and(|existing| existing != prompt)
         };
         if conflicts.iter().all(distinct) {
             let hash = prompt.strip_prefix("sha256:").unwrap_or(prompt);
             let head = format!("{base}-{}", &hash[..hash.len().min(8)]);
-            admit_task_cook(TaskCookAdmission {
+            return match admit_task_cook(TaskCookAdmission {
                 head: Some(&head),
                 ..request
-            })?;
-            return Ok(Some(head));
+            })? {
+                TaskCookAdmissionDecision::Admit(_) => {
+                    Ok(TaskCookAdmissionDecision::Admit(Some(head)))
+                }
+                existing => Ok(existing),
+            };
         }
     }
     let existing = conflicts
         .iter()
-        .find(|cook| cook.prompt_ref.as_deref() == request.prompt_ref)
-        .unwrap_or(first)
-        .status
-        .clone();
-    Err(concurrent_task_cook_error(request.task_url, existing))
+        .find(|cook| cook.slice.prompt_ref.as_deref() == request.prompt_ref)
+        .unwrap_or(first);
+    let differs = differing_input(existing, &request).unwrap_or("prompt");
+    Err(concurrent_task_cook_error(
+        request.task_url,
+        existing.status.clone(),
+        differs,
+    ))
+}
+
+/// The material input a fresh Cook does not share with an in-flight Cook, or
+/// `None` when it is the same Cook launched again. A prompt that is unknown on
+/// either side cannot be proven identical. An explicit base or gate the
+/// in-flight Cook did not record differs.
+fn differing_input(
+    cook: &InFlightTaskCook,
+    request: &TaskCookAdmission<'_>,
+) -> Option<&'static str> {
+    match (cook.slice.prompt_ref.as_deref(), request.prompt_ref) {
+        (Some(existing), Some(requested)) if existing == requested => {}
+        _ => return Some("prompt"),
+    }
+    let branch = |base: &str| {
+        let base = base.trim();
+        base.strip_prefix("origin/").unwrap_or(base).to_string()
+    };
+    if let (Some(existing), Some(requested)) = (cook.slice.base.as_deref(), request.base) {
+        if branch(existing) != branch(requested) {
+            return Some("base");
+        }
+    }
+    if let Some(existing) = &cook.slice.gates {
+        if request.gates.iter().any(|gate| !existing.contains(gate)) {
+            return Some("gates");
+        }
+    }
+    None
+}
+
+/// The response for a launch that follows the identical in-flight Cook.
+fn already_running_cook(task_url: &str, mut existing: Value) -> Value {
+    let cook = existing["cook_id"].as_str().unwrap_or_default().to_string();
+    existing["task_url"] = Value::String(task_url.trim().to_string());
+    existing["deduplicated"] = Value::Bool(true);
+    existing["status_command"] = Value::String(format!("homeboy agent-task status {cook}"));
+    existing["watch_command"] = Value::String(format!("homeboy agent-task status {cook} --watch"));
+    existing["cancel_command"] = Value::String(format!("homeboy agent-task cancel {cook}"));
+    existing["summary"] = Value::String(format!(
+        "Cook {cook} is already running for this task; following it: homeboy agent-task status {cook}"
+    ));
+    existing
 }
 
 struct InFlightTaskCook {
     status: Value,
-    prompt_ref: Option<String>,
+    slice: SliceIdentity,
 }
 
 /// Every in-flight Cook admitted for the request's task URL, newest first,
@@ -269,21 +343,21 @@ fn in_flight_task_cooks(
             return false;
         }
         if let Some(status) = super::super::cook_admission_key::in_flight_cook(lifecycle, &cook) {
-            found.push(InFlightTaskCook {
-                status,
-                prompt_ref: slice.prompt_ref,
-            });
+            found.push(InFlightTaskCook { status, slice });
         }
         false
     })?;
     Ok(found)
 }
 
-/// The head a Cook pushes and its prompt identity, from its recipe or, while
-/// it is still pending resource admission, from its admission binding.
+/// The head a Cook pushes and the material inputs a relaunch is compared on,
+/// from its recipe or, while it is still pending resource admission, from its
+/// admission binding (which records gates only as a digest).
 struct SliceIdentity {
     head: Option<String>,
     prompt_ref: Option<String>,
+    base: Option<String>,
+    gates: Option<Vec<String>>,
 }
 
 fn slice_identity(
@@ -299,6 +373,19 @@ fn slice_identity(
                 .first()
                 .and_then(|attempt| attempt.plan.tasks.first())
                 .map(|task| task_prompt_ref(&task.instructions)),
+            base: recipe.finalization["base"].as_str().map(str::to_string),
+            gates: Some(
+                ["verify", "private_verify"]
+                    .iter()
+                    .flat_map(|field| {
+                        recipe.gate_policy[*field]
+                            .as_array()
+                            .cloned()
+                            .unwrap_or_default()
+                    })
+                    .filter_map(|gate| gate.as_str().map(str::to_string))
+                    .collect(),
+            ),
         };
     }
     let record = lifecycle.read_record(cook).ok();
@@ -315,6 +402,8 @@ fn slice_identity(
     SliceIdentity {
         head: field("/head"),
         prompt_ref: field("/task/prompt_ref"),
+        base: field("/base"),
+        gates: None,
     }
 }
 
@@ -329,17 +418,18 @@ fn distinct_slice(existing: Option<&str>, head: Option<&str>) -> bool {
 }
 
 /// The refusal naming the in-flight Cook that already owns a task URL and
-/// head, and how to follow or cancel it.
-fn concurrent_task_cook_error(task_url: &str, mut existing: Value) -> Error {
+/// head, the input this launch differs in, and how to follow or cancel it.
+fn concurrent_task_cook_error(task_url: &str, mut existing: Value, differs: &str) -> Error {
     let cook = existing["cook_id"].as_str().unwrap_or_default().to_string();
     existing["task_url"] = Value::String(task_url.trim().to_string());
     existing["status_command"] = Value::String(format!("homeboy agent-task status {cook}"));
     existing["cancel_command"] = Value::String(format!("homeboy agent-task cancel {cook}"));
     existing["override_flag"] = Value::String(ALLOW_CONCURRENT_TASK_FLAG.to_string());
+    existing["differing_input"] = Value::String(differs.to_string());
     let mut error = Error::validation_invalid_argument(
         "task_url",
         format!(
-            "Cook `{cook}` is already in flight for this task URL and head; follow it with `homeboy agent-task status {cook}`, cancel it with `homeboy agent-task cancel {cook}`, or pass {ALLOW_CONCURRENT_TASK_FLAG} to admit a second Cook"
+            "Cook `{cook}` is already in flight for this task URL and head with a different {differs}; follow it with `homeboy agent-task status {cook}`, cancel it with `homeboy agent-task cancel {cook}`, or pass {ALLOW_CONCURRENT_TASK_FLAG} to admit a second Cook"
         ),
         Some(task_url.trim().to_string()),
         None,
@@ -581,7 +671,7 @@ mod tests {
             .expect("persist recipe");
     }
 
-    fn admit(head: Option<&str>) -> Result<Option<String>> {
+    fn admit(head: Option<&str>) -> Result<TaskCookAdmissionDecision> {
         admit_task_cook(TaskCookAdmission {
             task_url: ROLL_UP,
             head,
@@ -610,8 +700,8 @@ mod tests {
 
     /// A Cook still pending resource admission holds its task URL. A second
     /// Cook without `--head` and a different prompt runs on its own derived
-    /// slice head; the same prompt is refused at submit; the pending Cook's
-    /// own replay is never refused (#19799).
+    /// slice head; the same prompt follows the pending Cook; the pending
+    /// Cook's own replay is never refused (#19799, #20476).
     #[test]
     fn pending_admission_sibling_admits_distinct_prompts_on_derived_heads() {
         homeboy_core::test_support::with_isolated_home(|_| {
@@ -635,23 +725,29 @@ mod tests {
                     head,
                     prompt_ref: Some(&prompt),
                     slice_base: Some(BASE),
-                    own_cook_id: None,
+                    ..Default::default()
                 })
             };
 
-            let head = submit("slice the test gate", None)
-                .expect("a different prompt is its own slice")
-                .expect("derived slice head");
+            let TaskCookAdmissionDecision::Admit(Some(head)) =
+                submit("slice the test gate", None).expect("a different prompt is its own slice")
+            else {
+                panic!("derived slice head");
+            };
             assert!(head.starts_with(&format!("{BASE}-")), "{head}");
             assert_ne!(head, BASE);
 
-            let error =
-                submit("slice the lint gate", None).expect_err("the same prompt is a duplicate");
+            let TaskCookAdmissionDecision::AlreadyRunning(existing) =
+                submit("slice the lint gate", None).expect("the same prompt follows the Cook")
+            else {
+                panic!("the same prompt is the pending Cook");
+            };
+            assert_eq!(existing["cook_id"], "pending-cook");
+            let error = submit("slice the test gate", Some(BASE)).expect_err("prompt differs");
             assert_eq!(
-                error.details[CONCURRENT_TASK_COOK_DETAIL]["cook_id"],
-                "pending-cook"
+                error.details[CONCURRENT_TASK_COOK_DETAIL]["differing_input"],
+                "prompt"
             );
-            assert!(submit("slice the test gate", Some(BASE)).is_err());
 
             in_flight_slice("lint-sibling", Some("other/head"));
             let replay = admit_task_cook(TaskCookAdmission {
@@ -659,7 +755,10 @@ mod tests {
                 own_cook_id: Some("pending-cook"),
                 ..Default::default()
             });
-            assert_eq!(replay.expect("submit already admitted it"), None);
+            assert_eq!(
+                replay.expect("submit already admitted it"),
+                TaskCookAdmissionDecision::Admit(None)
+            );
         });
     }
 

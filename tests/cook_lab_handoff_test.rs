@@ -337,8 +337,9 @@ fn cook_id_is_reserved_for_the_daemon_step() {
     assert!(stdout.contains("--cook-id is reserved"), "{stdout}");
 }
 
-/// A successful local detach exposes accepted only after the child has written
-/// an attempt that status can resolve, rather than merely its zero-task parent.
+/// `--detach` returns the durable Cook ID and its status command before any
+/// runner admission. A non-TTY `--human` caller reads them as one line of
+/// text while `--output` keeps the JSON receipt (#20476).
 #[test]
 fn cook_detach_returns_a_durable_id_before_waiting_for_lab() {
     let context = HermeticTestContext::new();
@@ -348,6 +349,7 @@ fn cook_detach_returns_a_durable_id_before_waiting_for_lab() {
     let receipt_path = context.root().join("receipt.json");
     let mut command = context.command(TestBinary::HomeboyFixture);
     command.args([
+        "--human",
         "--placement",
         "lab",
         "agent-task",
@@ -378,12 +380,20 @@ fn cook_detach_returns_a_durable_id_before_waiting_for_lab() {
         "{stdout}\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let receipt: serde_json::Value = serde_json::from_str(&stdout).expect("one JSON receipt");
+    let receipt: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(receipt_path).unwrap())
+            .expect("one JSON receipt");
     let task_id = receipt["task_id"].as_str().expect("Cook id");
     assert!(task_id.starts_with("agent-task-"));
-    assert_eq!(receipt, serde_json::json!({"task_id": task_id}));
-
-    assert_eq!(std::fs::read_to_string(receipt_path).unwrap(), stdout);
+    let status_command = format!("homeboy agent-task status {task_id}");
+    assert_eq!(
+        receipt,
+        serde_json::json!({"task_id": task_id, "status_command": status_command})
+    );
+    assert_eq!(
+        stdout,
+        format!("Cook {task_id} submitted; follow it: {status_command}\n")
+    );
 
     // No Lab runner is configured. The controller must reach durable runner
     // admission under the returned ID after the launcher has already exited.
@@ -477,7 +487,7 @@ fn assert_detached_cook_materializes_attempt(force_pressure: bool) {
     let (receipt, envelope) = stdout.split_once('\n').expect("receipt and handoff");
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(receipt).unwrap(),
-        serde_json::json!({"task_id": cook_id})
+        serde_json::json!({"task_id": cook_id, "status_command": format!("homeboy agent-task status {cook_id}")})
     );
     assert_eq!(
         std::fs::read_to_string(&output_path).expect("read atomic handoff output"),
@@ -840,7 +850,10 @@ fn launcher_crash_after_step_admission_leaves_the_cook_daemon_owned() {
     launcher.wait().expect("reap crashed launcher");
     assert_eq!(
         std::fs::read_to_string(stdout_path).unwrap(),
-        format!("{}\n", serde_json::json!({"task_id": cook_id})),
+        format!(
+            "{}\n",
+            serde_json::json!({"task_id": cook_id, "status_command": format!("homeboy agent-task status {cook_id}")})
+        ),
         "the ID must already be on stdout before waiting for the child handoff"
     );
 
@@ -1379,40 +1392,59 @@ fn detached_cook_admission_does_not_schedule_unrelated_recovery_records() {
         .is_empty());
 }
 
+/// Launching the same Cook for a task URL twice is idempotent: both launches
+/// exit 0 with the same Cook ID. A launch with a different prompt is refused
+/// before runner admission, naming the prompt and the in-flight Cook (#20476).
 #[test]
-fn duplicate_cook_returns_existing_id_before_runner_admission() {
+fn identical_task_cook_relaunch_follows_the_pending_cook() {
     let context = HermeticTestContext::new();
-    let lifecycle = AgentTaskLifecycleStore::new(context.path_roots());
-    let task_url = "https://github.com/example/fixture/issues/20068";
-    let head = "fix/duplicate";
-    let cook_id = "existing-duplicate-cook";
-    agent_task_lifecycle::record_unmaterialized_cook_admission_in_store(
-        &lifecycle,
-        cook_id,
-        serde_json::json!({"head": head, "source": {"task_refs": [task_url]}}),
-        "queued",
-        "fixture awaiting a runner",
-    )
-    .expect("seed in-flight Cook");
+    let (_checkout_guard, checkout) =
+        homeboy_core::test_support::shared_committed_git_repo_fixture("duplicate-task-url");
+    let submit = |prompt: &str| {
+        let mut command = context.command(TestBinary::HomeboyFixture);
+        command
+            .args([
+                "--placement",
+                "lab",
+                "agent-task",
+                "cook",
+                "--backend",
+                "fixture",
+                "--repo",
+            ])
+            .arg(&checkout)
+            .args([
+                "--task-url",
+                "https://tracker.example/tasks/20068",
+                "--base",
+                "main",
+                "--head",
+                "fix/duplicate",
+                "--prompt",
+                prompt,
+                "--no-finalize",
+            ]);
+        bounded_output(command)
+    };
+    let first = submit("duplicate Cook");
+    assert!(first.status.success(), "{first:?}");
+    let first_stdout = std::str::from_utf8(&first.stdout).expect("Cook stdout");
+    let receipt: serde_json::Value =
+        serde_json::from_str(first_stdout.lines().next().expect("receipt line"))
+            .expect("receipt JSON");
+    let cook_id = receipt["task_id"].as_str().expect("pending Cook id");
 
-    let mut command = context.command(TestBinary::HomeboyFixture);
-    command.args([
-        "--placement",
-        "lab",
-        "agent-task",
-        "cook",
-        "--backend",
-        "fixture",
-        "--task-url",
-        task_url,
-        "--head",
-        head,
-        "--no-finalize",
-    ]);
-    let output = bounded_output(command);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let stdout = std::str::from_utf8(&output.stdout).expect("Cook stdout");
-    assert_eq!(output.status.code(), Some(2), "{stdout}\n{stderr}");
+    let again = submit("duplicate Cook");
+    let stdout = std::str::from_utf8(&again.stdout).expect("Cook stdout");
+    assert_eq!(again.status.code(), Some(0), "{stdout}");
+    let envelope: serde_json::Value = serde_json::from_str(stdout).expect("Cook result JSON");
+    assert_eq!(envelope["data"]["cook_id"], cook_id, "{stdout}");
+    assert_eq!(envelope["data"]["deduplicated"], true, "{stdout}");
+
+    let changed = submit("a different prompt");
+    let stderr = String::from_utf8_lossy(&changed.stderr);
+    let stdout = std::str::from_utf8(&changed.stdout).expect("Cook stdout");
+    assert_eq!(changed.status.code(), Some(2), "{stdout}\n{stderr}");
     assert!(
         !stderr.contains("checking runner resource admission"),
         "{stderr}"
@@ -1425,10 +1457,9 @@ fn duplicate_cook_returns_existing_id_before_runner_admission() {
         "{stdout}"
     );
     let envelope: serde_json::Value = serde_json::from_str(stdout).expect("Cook refusal JSON");
-    assert_eq!(
-        envelope["diagnostics"]["details"]["concurrent_task_cook"]["cook_id"],
-        cook_id
-    );
+    let detail = &envelope["diagnostics"]["details"]["concurrent_task_cook"];
+    assert_eq!(detail["cook_id"], cook_id, "{stdout}");
+    assert_eq!(detail["differing_input"], "prompt", "{stdout}");
 }
 
 #[test]

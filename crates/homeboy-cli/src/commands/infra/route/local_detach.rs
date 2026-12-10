@@ -148,13 +148,24 @@ pub(crate) fn emit_cook_receipt(
     cook_id: &str,
     output_file: Option<&str>,
 ) -> homeboy::core::Result<()> {
-    let receipt = format!("{}\n", json!({"task_id": cook_id}));
+    let status_command = format!("homeboy agent-task status {cook_id}");
+    let receipt = format!(
+        "{}\n",
+        json!({"task_id": cook_id, "status_command": status_command})
+    );
     if let Some(path) = output_file {
         write_output_file(path, &receipt)?;
     }
+    // `--human` reads the same two facts as a line of text, so a launch is
+    // never silent to an operator shell, TTY or not (#20476).
+    let stdout_text = if crate::commands::utils::response::human_output() {
+        format!("Cook {cook_id} submitted; follow it: {status_command}\n")
+    } else {
+        receipt
+    };
     let mut stdout = std::io::stdout().lock();
     stdout
-        .write_all(receipt.as_bytes())
+        .write_all(stdout_text.as_bytes())
         .and_then(|()| stdout.flush())
         .map_err(|error| {
             Error::internal_io(error.to_string(), Some("write Cook receipt".to_string()))
