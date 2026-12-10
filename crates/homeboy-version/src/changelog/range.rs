@@ -117,7 +117,9 @@ pub struct DeploymentChanges {
     pub warning: Option<String>,
 }
 
-/// Entries in `(previous_version, deployed_version]`, read at `deployed_ref`.
+/// Entries in `(previous_version, deployed_version]`. Without a local checkout,
+/// prefer the changelog from `artifact_path` (the selected payload) over the
+/// repository changelog at `deployed_ref`.
 ///
 /// A fresh install (`previous_version: None`) or a deploy that does not move
 /// forward ships no changelog range, so it returns an empty list without a
@@ -127,6 +129,7 @@ pub fn deployment_changes(
     previous_version: Option<&str>,
     deployed_version: Option<&str>,
     deployed_ref: Option<&str>,
+    artifact_path: Option<&Path>,
 ) -> DeploymentChanges {
     let warn = |reason: String| DeploymentChanges {
         changes: Vec::new(),
@@ -150,7 +153,19 @@ pub fn deployment_changes(
             ))
         }
     }
-    let content = match read_changelog_at_ref(component, deployed_ref) {
+    let artifact_changelog = artifact_path
+        .filter(|_| !component.has_local_checkout())
+        .and_then(|path| std::fs::File::open(path).ok())
+        .and_then(|file| {
+            release_download::read_file_from_release_zip(file, &changelog_candidates(component))
+                .ok()
+                .flatten()
+        })
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+    let content = match artifact_changelog.map_or_else(
+        || read_changelog_at_ref(component, deployed_ref),
+        |content| Ok(Some(content)),
+    ) {
         Ok(Some(content)) => content,
         Ok(None) => {
             return warn(format!(
@@ -232,7 +247,13 @@ mod tests {
         );
         let component = local_component(repo.path());
 
-        let result = deployment_changes(&component, Some("1.0.0"), Some("1.2.0"), Some("v1.2.0"));
+        let result = deployment_changes(
+            &component,
+            Some("1.0.0"),
+            Some("1.2.0"),
+            Some("v1.2.0"),
+            None,
+        );
         assert_eq!(result.warning, None);
         let texts: Vec<_> = result.changes.iter().map(|e| e.text.as_str()).collect();
         assert_eq!(texts, vec!["third", "second"]);
@@ -245,11 +266,11 @@ mod tests {
         let component = local_component(repo.path());
 
         assert_eq!(
-            deployment_changes(&component, None, Some("1.0.0"), None),
+            deployment_changes(&component, None, Some("1.0.0"), None, None),
             DeploymentChanges::default()
         );
         assert_eq!(
-            deployment_changes(&component, Some("1.0.0"), Some("1.0.0"), None),
+            deployment_changes(&component, Some("1.0.0"), Some("1.0.0"), None, None),
             DeploymentChanges::default()
         );
     }
@@ -261,7 +282,13 @@ mod tests {
         git::run(repo.path(), &["tag", "v1.1.0"]);
         let component = local_component(repo.path());
 
-        let result = deployment_changes(&component, Some("1.0.0"), Some("1.1.0"), Some("v1.1.0"));
+        let result = deployment_changes(
+            &component,
+            Some("1.0.0"),
+            Some("1.1.0"),
+            Some("v1.1.0"),
+            None,
+        );
         assert!(result.changes.is_empty());
         let warning = result.warning.expect("warning");
         assert!(
@@ -310,13 +337,19 @@ mod tests {
             Some("1.0.0"),
             Some("1.2.0"),
             Some("widget-v1.2.0"),
+            None,
         );
         assert_eq!(result.warning, None);
         let texts: Vec<_> = result.changes.iter().map(|e| e.text.as_str()).collect();
         assert_eq!(texts, vec!["third", "second"]);
 
-        let unknown_tag =
-            deployment_changes(&component, Some("1.0.0"), Some("1.2.0"), Some("v9.9.9"));
+        let unknown_tag = deployment_changes(
+            &component,
+            Some("1.0.0"),
+            Some("1.2.0"),
+            Some("v9.9.9"),
+            None,
+        );
         assert!(unknown_tag.changes.is_empty());
         assert!(unknown_tag.warning.is_some());
     }

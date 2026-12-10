@@ -1106,7 +1106,11 @@ pub(super) fn apply_prepared_components(
         if result.status == "deployed" {
             // `prepared.remote_version` is the version observed before install;
             // the result's own `remote_version` now reports the installed one.
-            result = result.with_deployment_log(component, prepared.remote_version.clone());
+            result = result.with_deployment_log(
+                component,
+                prepared.remote_version.clone(),
+                prepared.artifact_path.as_deref(),
+            );
         }
 
         // Attach explicit build provenance to every result, regardless of strategy.

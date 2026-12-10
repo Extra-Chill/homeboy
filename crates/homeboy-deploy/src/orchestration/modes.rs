@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::path::Path;
 
 use homeboy_core::component::{resolve_component_scope, Component, ScopeCommand};
 use homeboy_core::error::{Error, Result};
@@ -234,7 +235,11 @@ pub(super) fn outdated_preview_result(
             );
     }
     if selection_reason.is_some() {
-        result = result.with_deployment_log(component, prepared.remote_version.clone());
+        result = result.with_deployment_log(
+            component,
+            prepared.remote_version.clone(),
+            prepared.artifact_path.as_deref(),
+        );
     }
     result.warnings.push(format!(
         "outdated selection: {}",
@@ -361,14 +366,23 @@ pub(super) fn run_dry_run_mode(
             if let Some(deploy_ref) = planned_deploy_ref(c, config)? {
                 result = result.with_deployed_ref(deploy_ref);
             }
-            let previous_version = result.remote_version.clone();
-            result = result.with_deployment_log(c, previous_version);
             if config.expected_version.is_some() && config.requested_ref_for(&c.id).is_none() {
                 if let Some(artifact) = config.prepared_artifact.as_ref() {
                     artifact.validate(&c.id, config.expected_version.as_deref())?;
                 }
             }
             result = with_dry_run_artifact_plan(result, c, config);
+            let previous_version = result.remote_version.clone();
+            // A release-asset plan only has a URL, not a downloaded payload.
+            let artifact_path = config
+                .prepared_artifact
+                .as_ref()
+                .filter(|artifact| {
+                    result.artifact_source == Some(DeployArtifactSource::Prepared)
+                        && artifact.component_id == c.id
+                })
+                .map(|artifact| Path::new(artifact.effective_path()));
+            result = result.with_deployment_log(c, previous_version, artifact_path);
             if crate::route::resolve(project, &c.id, config) == crate::route::DeployTarget::Server {
                 result.warnings.push(
                     crate::route::server_route_disclosure(c, project, config).unwrap_or_else(|| {
@@ -897,6 +911,98 @@ mod tests {
             .warnings
             .iter()
             .any(|warning| warning.contains("verified prepared artifact")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn release_download_dry_run_reads_prepared_zip_before_raw_changelog() {
+        use std::io::Write;
+
+        let _env = homeboy_core::test_support::env_lock();
+        let _github = crate::test_support::OfflineGithub::with_binaries(
+            "#!/bin/sh\nexit 1\n",
+            "#!/bin/sh\nfor arg in \"$@\"; do last=\"$arg\"; done\n\
+             case \"$last\" in\n\
+               https://api.github.com/repos/acme/monorepo/releases/tags/widget-v1.2.0) printf '{}\\n200' ;;\n\
+               https://raw.githubusercontent.com/acme/monorepo/widget-v1.2.0/CHANGELOG.md) printf '# Changelog\\n\\n## [1.2.0]\\n### Added\\n- from GitHub\\n\\n200' ;;\n\
+               *) printf '\\n404' ;;\n\
+             esac\n",
+        );
+        let temp = tempfile::tempdir().expect("fixture dir");
+        let component = Component {
+            id: "widget".to_string(),
+            local_path: temp.path().join("missing").display().to_string(),
+            remote_url: Some("https://github.com/acme/monorepo".to_string()),
+            build_artifact: Some("widget.zip".to_string()),
+            ..Default::default()
+        };
+        let path = temp.path().join("widget.zip");
+        for (entry, version, tag, expected) in [
+            (
+                "widget/docs/CHANGELOG.md",
+                "1.2.0",
+                "widget-v1.2.0",
+                Some("from the artifact"),
+            ),
+            (
+                "widget/README.md",
+                "1.2.0",
+                "widget-v1.2.0",
+                Some("from GitHub"),
+            ),
+            ("widget/README.md", "1.2.1", "v1.2.1", None),
+        ] {
+            let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).expect("artifact"));
+            zip.start_file(entry, zip::write::FileOptions::default())
+                .expect("zip entry");
+            zip.write_all(b"# Changelog\n\n## [1.2.0]\n### Added\n- from the artifact\n")
+                .expect("entry contents");
+            zip.finish().expect("finish zip");
+
+            let result = run_dry_run_mode(
+                std::slice::from_ref(&component),
+                &HashMap::from([(component.id.clone(), version.to_string())]),
+                &HashMap::from([(component.id.clone(), "1.1.0".to_string())]),
+                &Project::default(),
+                "/srv/site",
+                &DeployConfig {
+                    dry_run: true,
+                    expected_version: Some(version.to_string()),
+                    prepared_artifact: Some(PreparedDeployArtifact {
+                        component_id: component.id.clone(),
+                        path: path.display().to_string(),
+                        durable_path: path.display().to_string(),
+                        size_bytes: path.metadata().expect("zip metadata").len(),
+                        sha256: crate::sha256_file(&path).expect("sha"),
+                        version: version.to_string(),
+                        tag: tag.to_string(),
+                        source_commit: "0123456789abcdef0123456789abcdef01234567".to_string(),
+                    }),
+                    ..Default::default()
+                },
+            )
+            .expect("changelog lookup must not fail planning");
+            let row = &result.results[0];
+            assert_eq!(row.status, "planned");
+            assert_eq!(row.previous_version.as_deref(), Some("1.1.0"));
+            let texts: Vec<_> = row
+                .changes
+                .iter()
+                .map(|entry| entry.text.as_str())
+                .collect();
+            assert_eq!(texts, expected.into_iter().collect::<Vec<_>>());
+            let warning = row
+                .warnings
+                .iter()
+                .find(|warning| warning.starts_with("deployment changes unavailable:"))
+                .map(String::as_str);
+            assert_eq!(
+                warning,
+                expected
+                    .is_none()
+                    .then_some("deployment changes unavailable: no changelog found at v1.2.1"),
+            );
+        }
     }
 
     #[test]

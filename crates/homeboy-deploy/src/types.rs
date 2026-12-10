@@ -827,12 +827,14 @@ impl ComponentDeployResult {
     }
 
     /// Record the version this deploy started from and the changelog entries it
-    /// ships, read at the result's `deployed_ref`. Never fails the deploy: an
-    /// unavailable changelog leaves `changes` empty and adds a warning.
+    /// ships, read from the selected artifact for checkout-less components or
+    /// at the result's `deployed_ref`. Never fails the deploy: an unavailable
+    /// changelog leaves `changes` empty and adds a warning.
     pub(crate) fn with_deployment_log(
         mut self,
         component: &Component,
         previous_version: Option<String>,
+        artifact_path: Option<&Path>,
     ) -> Self {
         // `deployed_ref` is a provenance label (`v1.2.0 (abc1234)`,
         // `main (HEAD)`); its first token is the git ref itself.
@@ -845,6 +847,7 @@ impl ComponentDeployResult {
             previous_version.as_deref(),
             self.local_version.as_deref(),
             git_ref,
+            artifact_path,
         );
         self.previous_version = previous_version;
         self.changes = log.changes;
