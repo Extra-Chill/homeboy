@@ -687,7 +687,8 @@ fn base_observation_identity(
 /// Cache key for one base admission. Gate input sources are keyed on content
 /// identity: each Cook snapshots its inputs under its own admission directory,
 /// so the snapshot path would give identical gates a different key per Cook
-/// and rerun the whole base observation (#19670).
+/// and rerun the whole base observation (#19670). A gate's label names it for
+/// reviewers and never changes its verdict.
 fn base_admission_key(
     identity: &Value,
     base_sha: &str,
@@ -696,6 +697,7 @@ fn base_admission_key(
     let mut gates = gates.clone();
     for source in &mut gates.input_sources {
         source.path = None;
+        source.label = None;
     }
     let inputs = serde_json::json!([identity, base_sha, gates]);
     format!(
@@ -1912,6 +1914,7 @@ mod tests {
             serde_json::from_value(serde_json::json!({})).expect("default gate options");
         first.verify = vec![program.into()];
         first.input_sources = vec![AgentTaskGateInputSource {
+            label: None,
             visibility: AgentTaskGateVisibility::Visible,
             source_kind: "file".into(),
             path: Some("/data/agent-task-cook-admissions/cook-a/inputs/1-verify.txt".into()),

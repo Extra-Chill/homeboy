@@ -594,8 +594,8 @@ fn cook_preview_lists_file_and_injected_gate_sources() {
     assert_eq!(
         entries[1],
         serde_json::json!({
-            "visibility": "public", "source": "verify-file", "path": "gate.sh",
-            "first_line": "cargo fmt --check",
+            "visibility": "public", "source": "verify-file", "label": "gate.sh",
+            "path": "gate.sh", "first_line": "cargo fmt --check",
         })
     );
 
@@ -621,7 +621,7 @@ fn cook_preview_lists_file_and_injected_gate_sources() {
     assert_eq!(
         gates["entries"][2],
         serde_json::json!({
-            "visibility": "public", "source": "repro", "command": "false",
+            "visibility": "public", "source": "repro", "label": "false", "command": "false",
         })
     );
     assert_eq!(

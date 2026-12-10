@@ -795,12 +795,16 @@ fn cook_preview_gate_entries(args: &AgentTaskCookArgs) -> Vec<Value> {
                 };
                 (source, provenance.and_then(|source| source.path.as_ref()))
             };
+            let label = homeboy::agents::agent_task_gate::gate_label(program, provenance)
+                .unwrap_or_else(|| format!("gate-{}", entries.len() + 1));
             let entry = match path {
                 Some(path) if matches!(source, "verify-file" | "repro-file") => json!({
-                    "visibility": "public", "source": source, "path": path,
+                    "visibility": "public", "source": source, "label": label, "path": path,
                     "first_line": program.lines().next().unwrap_or_default(),
                 }),
-                _ => json!({"visibility": "public", "source": source, "command": program}),
+                _ => {
+                    json!({"visibility": "public", "source": source, "label": label, "command": program})
+                }
             };
             entries.push(entry);
         }

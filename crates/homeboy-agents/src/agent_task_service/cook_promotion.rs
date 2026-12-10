@@ -4035,6 +4035,7 @@ fn cook_review_dossier_with_stores_and_review_form(
                         .flatten()
                         .map(|invocation| invocation.reviewer_command())
                         .unwrap_or_else(|| gate.id.clone()),
+                    label: gate.label.clone(),
                     elapsed_ms: gate.verdict.as_ref().map(|verdict| verdict.elapsed_ms),
                     output_tail: lines[lines.len().saturating_sub(40)..].join("\n"),
                 }

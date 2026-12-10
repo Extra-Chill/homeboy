@@ -386,6 +386,12 @@ pub struct VerifyGateArgs {
     /// `__HOMEBOY_COOK_BASE_SHA__` in a gate names the same commit.
     #[arg(long = "verify-file", value_name = "PATH", value_hint = clap::ValueHint::FilePath)]
     pub verify_file: Vec<String>,
+    /// Name a public gate for reviewers (e.g. `--verify-label "lint=npm run
+    /// lint"`). GATE matches a `--verify` command exactly or a `--verify-file`
+    /// path. Unlabelled gates use their file name, else their command when it
+    /// is one line, else `gate-N`. Repeatable.
+    #[arg(long = "verify-label", value_name = "LABEL=GATE", value_parser = parse_verify_label)]
+    pub verify_label: Vec<(String, String)>,
     /// Like `--verify`, but the command's output is treated as private: only a
     /// pass/fail summary is revealed by default (see `--private-gate-reveal`).
     /// Satisfies the same mandatory-gate requirement as `--verify`. Use for
@@ -663,22 +669,46 @@ impl VerifyGateArgs {
             if !self.verify_file.is_empty()
                 || !self.private_verify_file.is_empty()
                 || !self.verify_bench.is_empty()
+                || !self.verify_label.is_empty()
             {
                 return Err(homeboy::core::Error::validation_invalid_argument(
                     "gate-input-source",
-                    "cannot combine retained gate provenance with file inputs",
+                    "cannot combine retained gate provenance with file inputs or labels",
                     None,
                     Some(vec!["Use inline --verify or --private-verify commands with --gate-input-source, or let Homeboy snapshot the file inputs.".to_string()]),
                 ));
             }
             return Ok(());
         }
+        let labels = std::mem::take(&mut self.verify_label);
+        let label_for = |matches: &dyn Fn(&str) -> bool| {
+            labels
+                .iter()
+                .find(|(_, gate)| matches(gate))
+                .map(|(label, _)| label.clone())
+        };
+        if let Some((_, gate)) = labels.iter().find(|(_, gate)| {
+            !self.verify.contains(gate)
+                && !self
+                    .verify_file
+                    .iter()
+                    .any(|path| verify_file_matches(path, gate))
+        }) {
+            return Err(homeboy::core::Error::validation_invalid_argument(
+                "verify-label",
+                format!("`{gate}` matches no --verify command or --verify-file path"),
+                Some(gate.clone()),
+                Some(vec!["Use LABEL=GATE where GATE is a declared --verify command or --verify-file path.".to_string()]),
+            ));
+        }
         self.input_sources.extend(self.verify.iter().map(|program| {
-            inline_gate_source(
+            let mut source = inline_gate_source(
                 program,
                 AgentTaskGateVisibility::Visible,
                 AgentTaskGateRevealPolicy::FullEvidence,
-            )
+            );
+            source.label = label_for(&|gate| gate == program);
+            source
         }));
         for spec in std::mem::take(&mut self.verify_bench) {
             let program = bench_gate_program(&spec)?;
@@ -703,11 +733,12 @@ impl VerifyGateArgs {
             }));
         let public_files = std::mem::take(&mut self.verify_file);
         for path in public_files {
-            let (program, source) = snapshot_gate_file(
+            let (program, mut source) = snapshot_gate_file(
                 &path,
                 AgentTaskGateVisibility::Visible,
                 AgentTaskGateRevealPolicy::FullEvidence,
             )?;
+            source.label = label_for(&|gate| verify_file_matches(&path, gate));
             self.verify.push(program);
             self.input_sources.push(source);
         }
@@ -723,6 +754,13 @@ impl VerifyGateArgs {
         }
         Ok(())
     }
+}
+
+/// Whether a `--verify-label` GATE names this `--verify-file` path. Cook
+/// batches absolutize file paths for their children, so GATE matches the
+/// path's trailing components.
+fn verify_file_matches(path: &str, gate: &str) -> bool {
+    path == gate || Path::new(path).ends_with(gate.trim_start_matches("./"))
 }
 
 /// Compile one `--verify-bench` spec file into its Cook bench gate program.
@@ -753,6 +791,7 @@ fn inline_gate_source(
         sha256: format!("sha256:{:x}", Sha256::digest(program.as_bytes())),
         size_bytes: program.len() as u64,
         redaction_policy,
+        label: None,
     }
 }
 
@@ -883,6 +922,7 @@ fn snapshot_gate_file(
             sha256,
             size_bytes: bytes.len() as u64,
             redaction_policy,
+            label: None,
         },
     ))
 }
@@ -1037,6 +1077,20 @@ fn parse_verify_weight(value: &str) -> Result<(usize, String), String> {
         return Err("gate command must not be empty".to_string());
     }
     Ok((cpus, command.to_string()))
+}
+
+fn parse_verify_label(value: &str) -> Result<(String, String), String> {
+    let (label, gate) = value
+        .split_once('=')
+        .ok_or_else(|| "expected LABEL=GATE".to_string())?;
+    let label = label.trim();
+    if label.is_empty() || label.contains('\n') {
+        return Err("gate label must be one non-empty line".to_string());
+    }
+    if gate.trim().is_empty() {
+        return Err("gate must not be empty".to_string());
+    }
+    Ok((label.to_string(), gate.to_string()))
 }
 
 fn parse_gate_environment(value: &str) -> Result<(String, String), String> {
@@ -1263,6 +1317,7 @@ mod tests {
             ("repro", "test -f FIXED"), ("repro-file", "/repro.sh"),
             ("gate-input-source", r#"{"visibility":"visible","source_kind":"inline","sha256":"sha256:abc","size_bytes":1,"redaction_policy":"full_evidence"}"#),
             ("verify-weight", "2=printf '%s' \"$VALUE\""),
+            ("verify-label", "value=printf '%s' \"$VALUE\""),
             ("private-gate-reveal", "full-evidence"),
             ("gate-execution-policy", "continue-all"), ("baseline-policy", "strict"),
             ("gate-timeout-seconds", "42"),

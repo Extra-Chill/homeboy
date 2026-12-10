@@ -1,4 +1,5 @@
 //! Stable operator projection of retained deterministic gate failures.
+use crate::agent_task_gate::is_materialized_label;
 use serde_json::{json, Value};
 
 /// Project the first rejecting gate, including native Lab execution evidence.
@@ -415,19 +416,6 @@ fn failed_test_ids(gate: &Value, nested: Option<&NestedReview>) -> Vec<String> {
         }
     }
     ids
-}
-
-/// Whether a gate label is a machine-materialized file name carrying a content
-/// hash (`1-verify-<sha256>.txt`) rather than a reviewer-chosen name.
-fn is_materialized_label(label: &str) -> bool {
-    let mut run = 0;
-    for ch in label.chars() {
-        run = if ch.is_ascii_hexdigit() { run + 1 } else { 0 };
-        if run >= 32 {
-            return true;
-        }
-    }
-    false
 }
 
 /// Remove ANSI color sequences that survived as escaped text inside a JSON

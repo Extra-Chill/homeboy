@@ -768,6 +768,15 @@ redaction policy. Public file paths are retained as provenance; private file pat
 and private program text are redacted from that provenance. Existing inline
 `--verify` and `--private-verify` commands remain supported.
 
+Each public gate carries one reviewer-facing label, used by `--preview` gate
+entries, PR bodies, `status`, `diagnose`, and notifications. Name a gate with
+`--verify-label LABEL=GATE` (repeatable), where GATE is a declared `--verify`
+command or `--verify-file` path, for example
+`--verify-label 'lint=npm run lint'`. Without one, a `--verify-file` gate is
+labelled with its file name (`verify.sh`), any other gate with its command when
+it is a single command (`npm run lint`), and otherwise by its position
+(`gate-N`). A PR body lists each gate on its own line under its label.
+
 Private gate programs, whether inline or file-backed, use the existing trusted
 durable Cook recipe boundary so retries and adoption can replay the declared gate.
 They are not protected as secret material at rest. Homeboy excludes private gate
