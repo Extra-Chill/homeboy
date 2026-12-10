@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.538.8] - 2026-12-10
+
+### Changed
+- build the Cook recovery plan once per status call
+
 ## [0.538.7] - 2026-12-09
 
 ### Fixed
