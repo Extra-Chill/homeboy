@@ -1,9 +1,10 @@
 //! The bounded runner-job projection a run record stores (#20498).
 //!
-//! A run record keeps only the terminal facts of its runner job: the job id,
-//! its last `result` and last `error` event, and how many events the job
-//! logged. The full event history lives in the control-plane event ledger
-//! (replayed at write time from [`AgentTaskRunRecord::observed_runner_job_events`])
+//! A run record keeps its runner job's identity, event count, and last `result`
+//! and `error` events. The result retains its full payload until projection;
+//! the error is bounded at observation. The event history lives in the
+//! control-plane event ledger (replayed at write time from
+//! [`AgentTaskRunRecord::observed_runner_job_events`])
 //! and in the daemon job store. Every reader asks [`RunnerJobTerminal::of`].
 
 use homeboy_core::api_jobs::{JobEvent, JobEventKind, RemoteRunnerPreSpawnFailure};
@@ -27,6 +28,9 @@ pub(crate) struct RunnerJobTerminal {
     /// The job's last `result` event.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) result: Option<JobEvent>,
+    /// A diagnostic tail is not an authoritative result for aggregate replay.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    result_compacted: bool,
     /// The job's last `error` event.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) error: Option<JobEvent>,
@@ -44,10 +48,18 @@ impl RunnerJobTerminal {
         let last = |kind: JobEventKind| events.iter().rev().find(|event| event.kind == kind);
         Self {
             runner_job_id: runner_job_id.map(|job_id| job_id.to_string()),
-            result: last(JobEventKind::Result).map(bound_terminal_event),
+            result: last(JobEventKind::Result).cloned(),
+            result_compacted: false,
             error: last(JobEventKind::Error).map(bound_terminal_event),
             event_count: events.len(),
         }
+    }
+
+    /// A diagnostic copy that does not own recovery of a run-plan aggregate.
+    pub(crate) fn compact_from_events(events: &[JobEvent]) -> Self {
+        let mut terminal = Self::from_events(events);
+        terminal.compact_result();
+        terminal
     }
 
     /// The projection `record` stores. A record written before the projection
@@ -81,6 +93,17 @@ impl RunnerJobTerminal {
             .collect();
         events.sort_by_key(|event| event.sequence);
         events
+    }
+
+    pub(crate) fn compact_result(&mut self) {
+        if let Some(result) = self.result.as_mut().filter(|_| !self.result_compacted) {
+            *result = bound_terminal_event(result);
+            self.result_compacted = true;
+        }
+    }
+
+    pub(crate) fn has_uncompacted_result(&self) -> bool {
+        self.result.is_some() && !self.result_compacted
     }
 
     /// Whether this projection observed events of `runner_job_id` only.
@@ -271,6 +294,21 @@ impl AgentTaskRunRecord {
     /// Store the projection of a freshly observed runner job event log.
     pub(crate) fn observe_runner_job_events(&mut self, events: &[JobEvent]) {
         self.record_runner_job_terminal(&RunnerJobTerminal::from_events(events), events);
+    }
+
+    /// Compact the result without replaying events already observed. Also
+    /// retire the legacy event array if this record still uses that shape.
+    pub(crate) fn compact_runner_job_result(&mut self) {
+        if let Some(mut terminal) = self
+            .runner_job_terminal
+            .take()
+            .or_else(|| RunnerJobTerminal::of(self))
+        {
+            terminal.compact_result();
+            self.runner_job_terminal = Some(terminal);
+            self.ensure_metadata_object()
+                .remove(LEGACY_RUNNER_JOB_EVENTS_KEY);
+        }
     }
 
     /// The runner job events the write carrying this record observed. Never

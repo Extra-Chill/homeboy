@@ -5004,8 +5004,9 @@ fn reconcile_resolved_run_state_in_store(
     {
         record = lifecycle_store.read_record(resolved_run_id)?;
     }
-    // Recover the aggregate and artifacts from the local daemon's retained job
-    // log before querying the live runner. The record only keeps terminal facts.
+    // The remote daemon can evict a completed job before a restarted controller
+    // projects it. Recover the aggregate and artifacts from the terminal result
+    // retained on the run record before querying the live runner.
     if project_persisted_terminal_runner_events_in_store(lifecycle_store, &mut record)? {
         record = lifecycle_store.read_record(resolved_run_id)?;
     }

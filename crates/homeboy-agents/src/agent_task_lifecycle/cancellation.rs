@@ -1113,7 +1113,7 @@ fn cancel_resolved_run_in_store(
                             "runner_id": runner_id,
                             "runner_job_id": runner_job_id,
                             "runner_job_status": job.status,
-                            (super::runner_job_terminal::RUNNER_JOB_TERMINAL_KEY): RunnerJobTerminal::from_events(events),
+                            (super::runner_job_terminal::RUNNER_JOB_TERMINAL_KEY): RunnerJobTerminal::compact_from_events(events),
                             "cancellation": "runner_job_cancel",
                         }),
                     );
@@ -1224,7 +1224,7 @@ fn retain_pending_runner_cancellation(
             "runner_id": runner_id,
             "runner_job_id": runner_job_id,
             "runner_job_status": job.status,
-            (super::runner_job_terminal::RUNNER_JOB_TERMINAL_KEY): RunnerJobTerminal::from_events(events),
+            (super::runner_job_terminal::RUNNER_JOB_TERMINAL_KEY): RunnerJobTerminal::compact_from_events(events),
             "cancellation": "runner_job_cancel",
             "recovery_commands": [recovery_action],
         }),

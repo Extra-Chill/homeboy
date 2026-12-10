@@ -651,9 +651,8 @@ mod tests {
         let context = homeboy_core::test_support::HermeticTestContext::new();
         let store = AgentTaskLifecycleStore::new(context.path_roots());
         let command = vec!["homeboy".to_string(), "agent-task".to_string()];
-        // Detached run-plan can report a compact view with many artifact and
-        // evidence descriptors. The result is transport evidence, not a second
-        // stored copy of the run-plan response.
+        // Project a real aggregate from large run-plan stdout. The diagnostic
+        // padding belongs only to the transport payload, not the aggregate.
         let stdout = serde_json::to_string_pretty(&json!({
             "schema": "homeboy/command-result/v3",
             "command": "agent-task",
@@ -661,27 +660,13 @@ mod tests {
             "exit_code": 0,
             "data": {
                 "schema": "homeboy/agent-task-aggregate/v1",
-                "view": "summary",
                 "plan_id": "cook-homeboy",
-                "run_id": "lab-run-20498-succeeded",
-                "status": "succeeded",
-                "totals": {"succeeded": 1, "failed": 0, "skipped": 0},
-                "tasks": [{
-                    "task_id": "cook-homeboy",
-                    "status": "succeeded",
-                    "artifacts": (0..200).map(|index| json!({
-                        "schema": "homeboy/agent-task-artifact/v1",
-                        "id": format!("gate-{index}-output"),
-                        "kind": "runtime_log",
-                        "name": format!("gate-{index}.log"),
-                        "url": format!("homeboy://agent-task/run/lab-run-20498-succeeded/artifacts#task=cook-homeboy&artifact=gate-{index}-output"),
-                        "size_bytes": 4096,
-                        "sha256": "b86157f2c3735b453880c486455b263dfdbd8e77541cb5846b89754065fc9d9a",
-                    })).collect::<Vec<_>>(),
-                }],
-                "tasks_omitted": 0,
+                "totals": {"queued": 1, "succeeded": 1, "skipped": 0},
+                "outcomes": [{"task_id": "cook-homeboy", "status": "succeeded"}],
+                "runner_diagnostic_output": "runner diagnostic line\n".repeat(4000),
             },
-        })).unwrap();
+        }))
+        .unwrap();
         assert!(stdout.len() >= 80 * 1024);
         let cases = [
             (
@@ -745,6 +730,12 @@ mod tests {
         );
         assert!(!super::runner_reported_success(&failed));
         let succeeded = store.read_record("lab-run-20498-succeeded").unwrap();
+        assert_eq!(
+            succeeded.state(),
+            homeboy_lifecycle_contract::RunExecutionState::Succeeded
+        );
+        let aggregate = store.read_aggregate("lab-run-20498-succeeded").unwrap();
+        assert_eq!(aggregate.outcomes[0].task_id, "cook-homeboy");
         assert!(super::runner_reported_success(&succeeded));
         assert!(crate::orchestration::runner_job_failure_blocker(&succeeded).is_none());
     }

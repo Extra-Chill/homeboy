@@ -14,11 +14,6 @@ use crate::api_jobs::{
 use crate::daemon::controller_job_driver::{ControllerJobDriver, ControllerJobHandle};
 use crate::error::{Error, Result};
 
-/// Persist a completed daemon job and its result for recovery tests.
-pub fn complete_job(store: &JobStore, job_id: Uuid, result: serde_json::Value) -> Result<Job> {
-    store.complete(job_id, Some(result))
-}
-
 /// Every row of the named observation tables, keyed `table:index`, read
 /// through a read-only connection. Two equal snapshots mean no row in those
 /// tables changed in between. Used to prove reads never write (#15718).

@@ -654,7 +654,7 @@ fn project_terminal_runner_job_snapshot(
     record_runner_job_terminal_metadata(
         record,
         snapshot.job.status,
-        &RunnerJobTerminal::from_events(&snapshot.events),
+        &RunnerJobTerminal::compact_from_events(&snapshot.events),
         &snapshot.events,
     );
     let metadata = record.ensure_metadata_object();
@@ -759,7 +759,7 @@ fn project_terminal_runner_lifecycle_event_in_store(
     record_runner_job_terminal_metadata(
         record,
         snapshot.job.status,
-        &RunnerJobTerminal::from_events(&snapshot.events),
+        &RunnerJobTerminal::compact_from_events(&snapshot.events),
         &snapshot.events,
     );
     apply_aggregate_transition_in_store(
@@ -781,19 +781,38 @@ pub(crate) fn project_persisted_terminal_runner_events_in_store(
     let Some(runner_job_id) = record.runner_job_id() else {
         return Ok(false);
     };
-    let events = uuid::Uuid::parse_str(runner_job_id)
-        .ok()
-        .and_then(|job_id| lifecycle_store.job_ledger()?.events(job_id).ok().flatten())
-        .unwrap_or_default();
-    if let Some(event) = terminal_runner_lifecycle_event(record, &events)? {
+    let Some(terminal) =
+        RunnerJobTerminal::of(record).filter(|terminal| terminal.belongs_to(runner_job_id))
+    else {
+        return Ok(false);
+    };
+    if let Some(event) = if terminal.has_uncompacted_result() {
+        terminal_runner_lifecycle_event(record, &terminal.events())?
+    } else {
+        None
+    } {
         validate_terminal_child_event_identity(record, &event)?;
         let aggregate = projected_runner_aggregate(record, &event.aggregate);
         if lifecycle_store.read_aggregate(&record.run_id).ok().as_ref() == Some(&aggregate) {
+            // Older records can still carry a full result after projection.
+            // Recheck both the revision and aggregate under the store lock.
+            if let Some(compacted) = lifecycle_store.mutate_record(&record.run_id, |stored| {
+                if stored.revision != record.revision
+                    || lifecycle_store.read_aggregate(&stored.run_id).ok().as_ref()
+                        != Some(&aggregate)
+                {
+                    return false;
+                }
+                stored.compact_runner_job_result();
+                true
+            })? {
+                *record = compacted;
+            }
             return Ok(false);
         }
         let projection_plan = aggregate_projection_plan_from_outcomes(&aggregate);
         record_verified_lab_placement_outcome(record)?;
-        record.observe_runner_job_events(&events);
+        record.compact_runner_job_result();
         record.ensure_metadata_object().insert(
             "terminal_transport_recovery".to_string(),
             json!("persisted_runner_job_events"),
@@ -809,12 +828,7 @@ pub(crate) fn project_persisted_terminal_runner_events_in_store(
         return Ok(true);
     }
 
-    // With no authoritative aggregate, use only the retained terminal facts.
-    let Some(terminal) =
-        RunnerJobTerminal::of(record).filter(|terminal| terminal.belongs_to(runner_job_id))
-    else {
-        return Ok(false);
-    };
+    // The stored projection already reached the ledger when it was observed.
     project_terminal_runner_pre_provider_failure_in_store(lifecycle_store, record, &terminal, &[])
 }
 

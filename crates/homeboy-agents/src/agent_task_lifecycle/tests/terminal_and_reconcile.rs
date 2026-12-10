@@ -1321,16 +1321,14 @@ fn scoped_reconcile_repairs_authoritative_terminal_runner_projection_idempotentl
 }
 
 #[test]
-fn status_recovers_terminal_runner_job_from_daemon_log_once() {
+fn status_recovers_evicted_terminal_runner_job_from_durable_observation_once() {
     with_isolated_home(|_| {
         let run_id = "cook-9969-evicted-terminal-observation";
-        let jobs = recovery_job_store();
-        let job = jobs.create_running("runner.exec");
         let command = vec!["homeboy".to_string(), "agent-task".to_string()];
         record_detached_lab_run(DetachedLabRunRecord {
             run_id,
             runner_id: "homeboy-lab",
-            runner_job_id: &job.id.to_string(),
+            runner_job_id: "00000000-0000-0000-0000-000000000123",
             remote_workspace: "/runner/workspace/homeboy",
             remote_command: &command,
         })
@@ -1345,15 +1343,20 @@ fn status_recovers_terminal_runner_job_from_daemon_log_once() {
                 label: Some("Runner transcript".to_string()),
             });
         let mut snapshot = terminal_child_snapshot(&aggregate);
-        let mut result = snapshot.events[0].data.take().expect("event data");
-        result["identity"]["run_id"] = json!(run_id);
-        result["identity"]["persisted_run_id"] = json!(run_id);
-        result["identity"]["runner_job_id"] = json!(job.id);
-        homeboy_core::test_support::complete_job(&jobs, job.id, result).unwrap();
-        drop(jobs);
+        // The record keeps the terminal result, which carries the lifecycle event.
+        snapshot.events[0].kind = JobEventKind::Result;
+        snapshot.events[0].data.as_mut().expect("event data")["identity"]["run_id"] = json!(run_id);
+        snapshot.events[0].data.as_mut().expect("event data")["identity"]["persisted_run_id"] =
+            json!(run_id);
+        rewrite_record_for_test(run_id, |record| {
+            record.metadata["runner_job_status"] = json!(snapshot.job.status);
+            record.observe_runner_job_events(&snapshot.events);
+        })
+        .expect("persist terminal daemon observation before controller restart");
 
-        // No live runner snapshot or terminal event on the attempt record is
-        // needed when the local daemon still has the log.
+        // The active daemon store no longer has this job. Recovery must use the
+        // terminal observation persisted before eviction rather than terminalizing
+        // the controller projection as a missing live job.
         let _provider = RunnerContinuationTestGuard::install(Box::new(ConnectedRunnerProvider));
         let recovered = reconcile_status(run_id).expect("recover terminal observation");
         assert_eq!(recovered.state(), RunExecutionState::Succeeded);
@@ -1375,6 +1378,74 @@ fn status_recovers_terminal_runner_job_from_daemon_log_once() {
             store::read_aggregate(run_id).expect("recovered aggregate remains stable"),
             recovered_aggregate
         );
+    });
+}
+
+#[test]
+fn lifecycle_runner_projection_compacts_remote_result_after_crash_recovery() {
+    with_isolated_home(|_| {
+        let run_id = "cook-remote-result-crash-window";
+        let aggregate = succeeded_aggregate(&test_plan());
+        let snapshot = terminal_child_snapshot(&aggregate);
+        let job_id = snapshot.job.id;
+        record_detached_lab_run(DetachedLabRunRecord {
+            run_id,
+            runner_id: "homeboy-lab",
+            runner_job_id: &job_id.to_string(),
+            remote_workspace: "/runner/workspace/homeboy",
+            remote_command: &["homeboy".into(), "agent-task".into(), "run-plan".into()],
+        })
+        .expect("accepted remote runner job");
+
+        let stdout = serde_json::to_string_pretty(&json!({
+            "schema": "homeboy/command-result/v3",
+            "command": "agent-task",
+            "success": true,
+            "exit_code": 0,
+            "data": aggregate,
+            "runner_diagnostic_output": "runner diagnostic line\n".repeat(4000),
+        }))
+        .unwrap();
+        assert!(stdout.len() >= 80 * 1024);
+        let mut result = snapshot.events[0].clone();
+        result.kind = JobEventKind::Result;
+        result.data = Some(json!({"stdout": stdout, "exit_code": 0, "status": "succeeded"}));
+        rewrite_record_for_test(run_id, |record| {
+            record.metadata["runner_job_status"] = json!(snapshot.job.status);
+            record.observe_runner_job_events(std::slice::from_ref(&result));
+        })
+        .expect("persist terminal result before aggregate projection");
+
+        let store = test_lifecycle_store();
+        assert!(store.job_ledger().unwrap().job(job_id).unwrap().is_none());
+        assert!(store.read_aggregate(run_id).is_err());
+        let pending = store.read_record(run_id).unwrap();
+        let terminal = RunnerJobTerminal::of(&pending).unwrap();
+        assert_eq!(terminal.result.unwrap().data.unwrap()["stdout"], stdout);
+
+        let _provider = RunnerContinuationTestGuard::install(Box::new(ConnectedRunnerProvider));
+        assert_eq!(
+            reconcile_status(run_id).unwrap().state(),
+            RunExecutionState::Succeeded
+        );
+        assert_eq!(store.read_aggregate(run_id).unwrap(), aggregate);
+        let stored = store
+            .open_observation_readonly()
+            .unwrap()
+            .get_run(run_id)
+            .unwrap()
+            .unwrap();
+        let bytes = serde_json::to_vec(&stored.metadata_json).unwrap().len();
+        assert!(
+            bytes < 16 * 1024,
+            "recovered metadata_json is {bytes} bytes"
+        );
+        let terminal = RunnerJobTerminal::of(&store.read_record(run_id).unwrap()).unwrap();
+        let result = terminal.result.unwrap().data.unwrap();
+        assert_eq!(result["exit_code"], 0);
+        assert_eq!(result["status"], "succeeded");
+        let tail = result["stdout"].as_str().unwrap();
+        assert!(!tail.is_empty() && tail.len() <= 2048 && stdout.ends_with(tail));
     });
 }
 
@@ -2015,20 +2086,11 @@ fn accepted_runner_cancellation_does_not_signal_a_controller_local_pid() {
     );
 }
 
-fn recovery_job_store() -> homeboy_core::api_jobs::JobStore {
-    homeboy_core::api_jobs::JobStore::open_without_reconciliation(
-        test_lifecycle_store().observation_db_path(),
-    )
-    .expect("open daemon job store")
-}
-
 #[test]
 fn terminal_transport_recovery_replaces_lossy_aggregate_from_persisted_authoritative_result() {
     with_isolated_home(|_| {
         let run_id = "cook-ssi-510-after-9849-v5-attempt-1-4f0b66a4";
-        let jobs = recovery_job_store();
-        let job = jobs.create_running("runner.exec");
-        let runner_job_id = job.id.to_string();
+        let runner_job_id = "00000000-0000-0000-0000-000000000123";
         let command = vec![
             "homeboy".to_string(),
             "agent-task".to_string(),
@@ -2039,7 +2101,7 @@ fn terminal_transport_recovery_replaces_lossy_aggregate_from_persisted_authorita
         let mut record = record_detached_lab_run(DetachedLabRunRecord {
             run_id,
             runner_id: "homeboy-lab",
-            runner_job_id: &runner_job_id,
+            runner_job_id,
             remote_workspace: "/runner/workspace/static-site-importer",
             remote_command: &command,
         })
@@ -2137,7 +2199,6 @@ fn terminal_transport_recovery_replaces_lossy_aggregate_from_persisted_authorita
         }
         let mut snapshot = terminal_child_snapshot(&succeeded_aggregate(&test_plan()));
         snapshot.events[0].kind = JobEventKind::Result;
-        snapshot.events[0].job_id = job.id;
         snapshot.events[0].data = Some(json!({
             "exit_code": 0,
             "command": command,
@@ -2154,20 +2215,7 @@ fn terminal_transport_recovery_replaces_lossy_aggregate_from_persisted_authorita
             record.metadata["runner_job_status"] = json!("succeeded");
             record.observe_runner_job_events(&snapshot.events);
         })
-        .expect("persist bounded terminal evidence");
-        let lifecycle_store = test_lifecycle_store();
-        let mut stored = lifecycle_store.read_record(run_id).unwrap();
-        assert!(
-            !project_persisted_terminal_runner_events_in_store(&lifecycle_store, &mut stored)
-                .expect("bounded terminal alone cannot rebuild the aggregate")
-        );
-        assert_eq!(lifecycle_store.read_aggregate(run_id).unwrap(), lossy);
-        homeboy_core::test_support::complete_job(
-            &jobs,
-            job.id,
-            snapshot.events[0].data.take().unwrap(),
-        )
-        .unwrap();
+        .expect("persist historical daemon events");
         let _provider = RunnerContinuationTestGuard::install(Box::new(TerminalSnapshotProvider {
             snapshot: Mutex::new(None),
         }));
@@ -2225,9 +2273,7 @@ fn terminal_transport_recovery_replaces_lossy_aggregate_from_persisted_authorita
 fn terminal_transport_recovery_accepts_a_verified_older_controller_pin() {
     with_isolated_home(|_| {
         let run_id = "terminal-recovery-older-controller";
-        let jobs = recovery_job_store();
-        let job = jobs.create_running("runner.exec");
-        let runner_job_id = &job.id.to_string();
+        let runner_job_id = "00000000-0000-0000-0000-000000000123";
         let command = vec![
             "homeboy".to_string(),
             "agent-task".to_string(),
@@ -2288,12 +2334,11 @@ fn terminal_transport_recovery_accepts_a_verified_older_controller_pin() {
             }).to_string(),
             "stderr": "",
         }));
-        homeboy_core::test_support::complete_job(
-            &jobs,
-            job.id,
-            snapshot.events[0].data.take().unwrap(),
-        )
-        .unwrap();
+        rewrite_record_for_test(run_id, |record| {
+            record.metadata["runner_job_status"] = json!("succeeded");
+            record.observe_runner_job_events(&snapshot.events);
+        })
+        .expect("persist older controller daemon events");
         let _provider = RunnerContinuationTestGuard::install(Box::new(TerminalSnapshotProvider {
             snapshot: Mutex::new(None),
         }));

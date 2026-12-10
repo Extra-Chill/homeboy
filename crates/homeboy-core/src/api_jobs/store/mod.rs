@@ -92,7 +92,7 @@ pub struct JobStore {
 
 /// One read-only connection to the durable job ledger at a path, shared by
 /// every job a caller reads in one pass. Never loads the live mirror, opens a
-/// writer, or reads events unless requested. An uninitialized ledger has no jobs.
+/// writer, or reads events. An uninitialized ledger has no jobs.
 pub struct JobLedgerReader {
     path: PathBuf,
     connection: Option<rusqlite::Connection>,
@@ -114,17 +114,6 @@ impl JobLedgerReader {
         Ok(
             sql_store::read_job_readonly(connection, &self.path, job_id, false)?
                 .map(|stored| stored.job),
-        )
-    }
-
-    /// Read the retained event log of one durable job.
-    pub fn events(&self, job_id: Uuid) -> Result<Option<Vec<JobEvent>>> {
-        let Some(connection) = self.connection.as_ref() else {
-            return Ok(None);
-        };
-        Ok(
-            sql_store::read_job_readonly(connection, &self.path, job_id, true)?
-                .map(|stored| stored.events),
         )
     }
 }
