@@ -955,8 +955,6 @@ pub fn project_terminal_runner_exec_result_in_store(
             sample.clone(),
         );
     }
-    let events = bounded_runner_diagnostics(json!(snapshot.events));
-    metadata.insert("runner_job_events".to_string(), events.clone());
     let mut execution_record = metadata
         .get("runner_execution_record")
         .cloned()
@@ -995,7 +993,10 @@ pub fn project_terminal_runner_exec_result_in_store(
     if snapshot.job.status != JobStatus::Succeeded {
         metadata.insert(
             "runner_failure_diagnostics".to_string(),
-            json!({ "job_status": snapshot.job.status, "events": events }),
+            json!({
+                "job_status": snapshot.job.status,
+                "events": bounded_runner_diagnostics(json!(snapshot.events)),
+            }),
         );
     }
     let status = if snapshot.job.status == JobStatus::Succeeded {

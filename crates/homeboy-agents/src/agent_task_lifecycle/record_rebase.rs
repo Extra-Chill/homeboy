@@ -61,6 +61,7 @@ pub(crate) fn rebase_onto(
     .ok()??;
     let mut rebased: AgentTaskRunRecord = serde_json::from_value(merged).ok()?;
     rebased.read_base = stored.read_base.clone();
+    rebased.observed_runner_job_events = prepared.observed_runner_job_events.clone();
     Some(rebased)
 }
 

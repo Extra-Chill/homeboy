@@ -349,11 +349,31 @@ pub struct AgentTaskRunRecord {
     /// The latest Homeboy-harvested candidate commit of this run (#16303).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate: Option<crate::agent_task::AgentTaskCandidate>,
+    /// The bounded terminal projection of this run's runner job (#20498);
+    /// read through [`super::RunnerJobTerminal::of`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) runner_job_terminal: Option<super::RunnerJobTerminal>,
     /// The stored record this copy was read from, so a commit that loses its
     /// revision race can rebase the caller's own changes onto the fresh
     /// record instead of failing (#17777). Never serialized.
     #[serde(skip)]
     pub(crate) read_base: RecordReadBase,
+    /// Runner job events the write carrying this record observed, replayed
+    /// into the control-plane event ledger by that write (#20498). Never
+    /// serialized; the record stores only their bounded projection.
+    #[serde(skip)]
+    pub(super) observed_runner_job_events: ObservedRunnerJobEvents,
+}
+
+/// Write-time input behind [`AgentTaskRunRecord::observed_runner_job_events`].
+/// It is not record content, so it never affects equality.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ObservedRunnerJobEvents(pub(crate) Vec<homeboy_core::api_jobs::JobEvent>);
+
+impl PartialEq for ObservedRunnerJobEvents {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
 }
 
 /// The as-read snapshot behind [`AgentTaskRunRecord::read_base`]. It is
@@ -786,6 +806,8 @@ impl AgentTaskRunRecord {
             self_review: None,
             candidate: None,
             read_base: RecordReadBase::default(),
+            runner_job_terminal: None,
+            observed_runner_job_events: ObservedRunnerJobEvents::default(),
         }
     }
 

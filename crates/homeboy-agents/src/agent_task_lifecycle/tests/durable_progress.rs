@@ -108,12 +108,13 @@ fn lab_handoff_replayed_transport_snapshot_has_content_scoped_events() {
     for (timestamp, phase) in [(1000, "pressure_wait"), (2000, "lab_handoff")] {
         store
             .mutate_record(run_id, |record| {
-                record.metadata["runner_job_events"] = json!([{
-                    "job_id": "transport-retry",
-                    "sequence": 1,
-                    "kind": "progress",
-                    "timestamp_ms": timestamp,
-                    "data": { "phase": phase },
+                record.observe_runner_job_events(&[homeboy_core::api_jobs::JobEvent {
+                    job_id: uuid::Uuid::from_u128(1),
+                    sequence: 1,
+                    kind: homeboy_core::api_jobs::JobEventKind::Progress,
+                    timestamp_ms: timestamp,
+                    message: None,
+                    data: Some(json!({ "phase": phase })),
                 }]);
                 true
             })
@@ -839,8 +840,10 @@ fn changed_runner_event_content_is_recorded_and_replays_idempotently() {
         .read_record(&record.run_id)
         .expect("updated record");
     assert_eq!(
-        persisted.metadata["runner_job_events"][0]["message"],
-        "mutated progress"
+        crate::agent_task_lifecycle::RunnerJobTerminal::of(&persisted)
+            .expect("runner job terminal")
+            .event_count,
+        1
     );
 }
 

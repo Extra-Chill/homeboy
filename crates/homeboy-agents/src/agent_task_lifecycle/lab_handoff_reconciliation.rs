@@ -468,9 +468,9 @@ pub(crate) fn apply_runner_job_terminal_state(
         .runner_id()
         .zip(record.runner_job_id())
         .map(|(runner_id, runner_job_id)| (runner_id.to_string(), runner_job_id.to_string()));
+    record.observe_runner_job_events(events);
     let metadata = record.ensure_metadata_object();
     metadata.insert("runner_job_status".to_string(), json!(status));
-    metadata.insert("runner_job_events".to_string(), json!(events));
     if let Some((runner_id, runner_job_id)) = runner_identity {
         metadata.insert(
             "runner_execution_record".to_string(),
@@ -496,18 +496,21 @@ pub(crate) fn apply_runner_job_terminal_state(
     );
 }
 
+/// Record a terminal runner job's status, bounded projection and execution
+/// record. `observed` are the events this write saw, for its ledger replay.
 pub(crate) fn record_runner_job_terminal_metadata(
     record: &mut AgentTaskRunRecord,
     status: homeboy_core::api_jobs::JobStatus,
-    events: &[homeboy_core::api_jobs::JobEvent],
+    terminal: &RunnerJobTerminal,
+    observed: &[homeboy_core::api_jobs::JobEvent],
 ) {
     let runner_identity = record
         .runner_id()
         .zip(record.runner_job_id())
         .map(|(runner_id, runner_job_id)| (runner_id.to_string(), runner_job_id.to_string()));
+    record.record_runner_job_terminal(terminal, observed);
     let metadata = record.ensure_metadata_object();
     metadata.insert("runner_job_status".to_string(), json!(status));
-    metadata.insert("runner_job_events".to_string(), json!(events));
     if let Some((runner_id, runner_job_id)) = runner_identity {
         metadata.insert(
             "runner_execution_record".to_string(),

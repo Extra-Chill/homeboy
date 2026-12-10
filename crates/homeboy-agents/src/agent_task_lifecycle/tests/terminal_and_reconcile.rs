@@ -1343,12 +1343,14 @@ fn status_recovers_evicted_terminal_runner_job_from_durable_observation_once() {
                 label: Some("Runner transcript".to_string()),
             });
         let mut snapshot = terminal_child_snapshot(&aggregate);
+        // The record keeps the terminal result, which carries the lifecycle event.
+        snapshot.events[0].kind = JobEventKind::Result;
         snapshot.events[0].data.as_mut().expect("event data")["identity"]["run_id"] = json!(run_id);
         snapshot.events[0].data.as_mut().expect("event data")["identity"]["persisted_run_id"] =
             json!(run_id);
         rewrite_record_for_test(run_id, |record| {
             record.metadata["runner_job_status"] = json!(snapshot.job.status);
-            record.metadata["runner_job_events"] = json!(snapshot.events);
+            record.observe_runner_job_events(&snapshot.events);
         })
         .expect("persist terminal daemon observation before controller restart");
 
@@ -1460,7 +1462,13 @@ fn verified_pre_provider_runner_cancellation_terminalizes_and_replays_idempotent
         "projected"
     );
     assert!(record.state().is_terminal());
-    assert_eq!(record.metadata["runner_job_events"], json!(snapshot.events));
+    assert_eq!(
+        crate::agent_task_lifecycle::RunnerJobTerminal::of(&record)
+            .expect("runner job terminal")
+            .event_count,
+        snapshot.events.len()
+    );
+    assert!(record.metadata.get("runner_job_events").is_none());
     assert_eq!(
         record.metadata["cancellation_provenance"]["cause"],
         "pre_provider_cancellation"
@@ -1676,7 +1684,7 @@ fn typed_pre_provider_failure_outranks_stale_runner_status_and_terminalizes_once
         .expect("accepted detached handoff");
         let mut snapshot = typed_pre_provider_runner_failure_snapshot(stale_status);
         if reservation_expired {
-            snapshot.events[0].kind = homeboy_core::api_jobs::JobEventKind::Status;
+            snapshot.events[0].kind = homeboy_core::api_jobs::JobEventKind::Result;
             snapshot.events[0].data = Some(json!({
                 "status": "failed",
                 "reason": "local_child_reservation_expired",
@@ -1729,10 +1737,9 @@ fn typed_pre_provider_failure_outranks_stale_runner_status_and_terminalizes_once
             aggregate
         );
         assert_eq!(
-            record.metadata["runner_job_events"]
-                .as_array()
-                .unwrap()
-                .len(),
+            crate::agent_task_lifecycle::RunnerJobTerminal::of(&record)
+                .expect("runner job terminal")
+                .event_count,
             1
         );
     }
@@ -2138,7 +2145,7 @@ fn terminal_transport_recovery_replaces_lossy_aggregate_from_persisted_authorita
         }));
         rewrite_record_for_test(run_id, |record| {
             record.metadata["runner_job_status"] = json!("succeeded");
-            record.metadata["runner_job_events"] = json!(&snapshot.events);
+            record.observe_runner_job_events(&snapshot.events);
         })
         .expect("persist historical daemon events");
         let _provider = RunnerContinuationTestGuard::install(Box::new(TerminalSnapshotProvider {
@@ -2261,7 +2268,7 @@ fn terminal_transport_recovery_accepts_a_verified_older_controller_pin() {
         }));
         rewrite_record_for_test(run_id, |record| {
             record.metadata["runner_job_status"] = json!("succeeded");
-            record.metadata["runner_job_events"] = json!(&snapshot.events);
+            record.observe_runner_job_events(&snapshot.events);
         })
         .expect("persist older controller daemon events");
         let _provider = RunnerContinuationTestGuard::install(Box::new(TerminalSnapshotProvider {
@@ -3454,21 +3461,24 @@ fn runner_cancellation_is_stored_and_every_read_agrees_without_writing() {
 }
 
 /// Append `count` runner job events for `run_id` through the production
-/// runner-projection path: the events ride on `metadata.runner_job_events` of
-/// the record the controller commits, and the single write path derives one
-/// canonical `runner.progress` event per entry.
+/// runner-projection path: the record the controller commits observes the
+/// events, and the single write path derives one canonical `runner.progress`
+/// event per entry.
 fn append_runner_progress_events(store: &AgentTaskLifecycleStore, run_id: &str, count: u64) {
+    let job_id = uuid::Uuid::from_u128(15718);
+    let events = (1..=count)
+        .map(|sequence| homeboy_core::api_jobs::JobEvent {
+            sequence,
+            job_id,
+            kind: JobEventKind::Progress,
+            timestamp_ms: 1_790_000_000_000 + sequence,
+            message: Some(format!("runner tick {sequence}")),
+            data: None,
+        })
+        .collect::<Vec<_>>();
     store
         .mutate_record(run_id, |record| {
-            record.metadata["runner_job_events"] = json!((1..=count)
-                .map(|sequence| json!({
-                    "job_id": "job-15718",
-                    "sequence": sequence,
-                    "kind": "progress",
-                    "message": format!("runner tick {sequence}"),
-                    "timestamp_ms": 1_790_000_000_000_i64 + sequence as i64,
-                }))
-                .collect::<Vec<_>>());
+            record.observe_runner_job_events(&events);
             true
         })
         .expect("runner progress events appended");

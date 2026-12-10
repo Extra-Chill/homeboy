@@ -335,6 +335,7 @@ pub(crate) fn reconcile_runner_job_snapshot_in_store(
     if project_terminal_runner_pre_provider_failure_in_store(
         lifecycle_store,
         &mut reconciled,
+        &RunnerJobTerminal::from_events(&snapshot.events),
         &snapshot.events,
     )? {
         *record = reconciled;
@@ -371,10 +372,10 @@ pub(crate) fn reconcile_runner_job_snapshot_in_store(
             | homeboy_core::api_jobs::JobStatus::Running => {
                 reconciled.updated_at = Some(now_timestamp());
                 let last_seen_at = reconciled.updated_at.clone();
+                reconciled.observe_runner_job_events(&snapshot.events);
                 let metadata = reconciled.ensure_metadata_object();
                 metadata.insert("runner_job_status".to_string(), json!(snapshot.job.status));
                 metadata.insert("runner_job_last_seen_at".to_string(), json!(last_seen_at));
-                metadata.insert("runner_job_events".to_string(), json!(snapshot.events));
                 let queued = snapshot.job.status == homeboy_core::api_jobs::JobStatus::Queued;
                 metadata.insert(
                     "phase".to_string(),
@@ -561,9 +562,9 @@ fn record_pending_runner_synchronization(
     record: &mut AgentTaskRunRecord,
     snapshot: &homeboy_core::api_jobs::RunnerJobLogSnapshot,
 ) {
+    record.observe_runner_job_events(&snapshot.events);
     let metadata = record.ensure_metadata_object();
     metadata.insert("runner_job_status".to_string(), json!(snapshot.job.status));
-    metadata.insert("runner_job_events".to_string(), json!(snapshot.events));
     metadata.insert(
         "phase".to_string(),
         json!("awaiting_runner_synchronization"),
@@ -650,7 +651,12 @@ fn project_terminal_runner_job_snapshot(
         }
     };
     settle_run(record, run_state, task_state);
-    record_runner_job_terminal_metadata(record, snapshot.job.status, &snapshot.events);
+    record_runner_job_terminal_metadata(
+        record,
+        snapshot.job.status,
+        &RunnerJobTerminal::from_events(&snapshot.events),
+        &snapshot.events,
+    );
     let metadata = record.ensure_metadata_object();
     if snapshot.job.status == homeboy_core::api_jobs::JobStatus::Cancelled {
         metadata
@@ -750,7 +756,12 @@ fn project_terminal_runner_lifecycle_event_in_store(
     }
     // The aggregate is the task result. A successful enclosing daemon job only
     // proves transport completion, not task success.
-    record_runner_job_terminal_metadata(record, snapshot.job.status, &snapshot.events);
+    record_runner_job_terminal_metadata(
+        record,
+        snapshot.job.status,
+        &RunnerJobTerminal::from_events(&snapshot.events),
+        &snapshot.events,
+    );
     apply_aggregate_transition_in_store(
         lifecycle_store,
         AgentTaskAggregateTransition {
@@ -770,22 +781,12 @@ pub(crate) fn project_persisted_terminal_runner_events_in_store(
     let Some(runner_job_id) = record.runner_job_id() else {
         return Ok(false);
     };
-    let Some(events) = record
-        .metadata
-        .get("runner_job_events")
-        .cloned()
-        .and_then(|events| {
-            serde_json::from_value::<Vec<homeboy_core::api_jobs::JobEvent>>(events).ok()
-        })
-        .filter(|events| {
-            !events.is_empty()
-                && events
-                    .iter()
-                    .all(|event| event.job_id.to_string() == runner_job_id)
-        })
+    let Some(terminal) =
+        RunnerJobTerminal::of(record).filter(|terminal| terminal.belongs_to(runner_job_id))
     else {
         return Ok(false);
     };
+    let events = terminal.events();
     let event = crate::agent_task_lifecycle::agent_task_lifecycle_event::agent_task_run_plan_lifecycle_event_from_persisted_job_events(
         &events,
         record.runner_id().unwrap_or_default(),
@@ -818,7 +819,8 @@ pub(crate) fn project_persisted_terminal_runner_events_in_store(
         return Ok(true);
     }
 
-    project_terminal_runner_pre_provider_failure_in_store(lifecycle_store, record, &events)
+    // The stored projection already reached the ledger when it was observed.
+    project_terminal_runner_pre_provider_failure_in_store(lifecycle_store, record, &terminal, &[])
 }
 
 const RUNNER_PRE_PROVIDER_FAILURE_PHASE: &str = "lab_runner_job_pre_provider";
@@ -826,11 +828,13 @@ const RUNNER_PRE_PROVIDER_FAILURE_PHASE: &str = "lab_runner_job_pre_provider";
 fn project_terminal_runner_pre_provider_failure_in_store(
     lifecycle_store: &AgentTaskLifecycleStore,
     record: &mut AgentTaskRunRecord,
-    events: &[homeboy_core::api_jobs::JobEvent],
+    terminal: &RunnerJobTerminal,
+    observed: &[homeboy_core::api_jobs::JobEvent],
 ) -> Result<bool> {
     if record.state().is_terminal() {
         return Ok(false);
     }
+    let events = terminal.events();
     let Some(event) = events.iter().rev().find(|event| {
         let Some(data) = event.data.as_ref() else {
             return false;
@@ -841,7 +845,7 @@ fn project_terminal_runner_pre_provider_failure_in_store(
             && data["phase"] == "local_child_worker_failed_before_child_identity"
             && !crate::agent_task_service::is_cook_driver_contention(&data["error_details"]);
         let retryable_pre_spawn_failure = event.kind
-            == homeboy_core::api_jobs::JobEventKind::Status
+            == homeboy_core::api_jobs::JobEventKind::Result
             && data["status"] == "failed"
             && serde_json::from_value::<homeboy_core::api_jobs::RemoteRunnerPreSpawnFailure>(
                 data.clone(),
@@ -914,7 +918,7 @@ fn project_terminal_runner_pre_provider_failure_in_store(
             if stored.state().is_terminal() || stored.lab_handoff() != failed.lab_handoff() {
                 return RecordMutation::Skip;
             }
-            annotate_runner_pre_provider_failure(stored, events, sequence);
+            annotate_runner_pre_provider_failure(stored, terminal, observed, sequence);
             RecordMutation::RenewWorkspace
         })? {
             *record = committed;
@@ -934,7 +938,7 @@ fn project_terminal_runner_pre_provider_failure_in_store(
                 == Some(RUNNER_PRE_PROVIDER_FAILURE_PHASE);
         still_this_failure.then(|| {
             let mut next = current.clone();
-            annotate_runner_pre_provider_failure(&mut next, events, sequence);
+            annotate_runner_pre_provider_failure(&mut next, terminal, observed, sequence);
             AgentTaskTransition::CommitRecord {
                 prepared: Box::new(next),
             }
@@ -951,10 +955,16 @@ fn project_terminal_runner_pre_provider_failure_in_store(
 /// failure was committed on. A non-terminal record kept its provider candidate.
 fn annotate_runner_pre_provider_failure(
     record: &mut AgentTaskRunRecord,
-    events: &[homeboy_core::api_jobs::JobEvent],
+    terminal: &RunnerJobTerminal,
+    observed: &[homeboy_core::api_jobs::JobEvent],
     event_sequence: u64,
 ) {
-    record_runner_job_terminal_metadata(record, homeboy_core::api_jobs::JobStatus::Failed, events);
+    record_runner_job_terminal_metadata(
+        record,
+        homeboy_core::api_jobs::JobStatus::Failed,
+        terminal,
+        observed,
+    );
     let terminalized = record.state().is_terminal();
     let run_id = record.run_id.clone();
     let metadata = record.ensure_metadata_object();

@@ -184,15 +184,11 @@ pub(crate) fn prepared_progress_events(
             )?);
         }
     }
-    if let Some(raw_events) = record
-        .metadata
-        .get("runner_job_events")
-        .and_then(Value::as_array)
-    {
-        for raw in raw_events {
-            if let Some(request) = runner_job_event_request(record, raw)? {
-                events.push(prepare_request(&run, record, request)?);
-            }
+    // Runner events come from the snapshot this write projects; the record
+    // stores only their bounded terminal projection (#20498).
+    for event in record.observed_runner_job_events() {
+        if let Some(request) = runner_job_event_request(record, event)? {
+            events.push(prepare_request(&run, record, request)?);
         }
     }
     for request in gate_lifecycle_requests(record)? {
@@ -1044,25 +1040,24 @@ fn provider_execution_request(
 
 fn runner_job_event_request(
     record: &AgentTaskRunRecord,
-    raw: &Value,
+    event: &homeboy_core::api_jobs::JobEvent,
 ) -> Result<Option<ControlPlaneEventAppendRequest>> {
-    let sequence = raw.get("sequence").and_then(Value::as_u64).unwrap_or(0);
-    let job_id = raw
-        .get("job_id")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let Some(job_id) = job_id.filter(|value| !value.is_empty()) else {
-        return Ok(None);
-    };
+    let sequence = event.sequence;
+    let job_id = event.job_id.to_string();
     if sequence == 0 {
         return Ok(None);
     }
-    let data = raw.get("data").cloned().unwrap_or(Value::Null);
-    let kind = raw
-        .get("kind")
-        .and_then(Value::as_str)
-        .unwrap_or("progress");
-    let timestamp_ms = raw.get("timestamp_ms").and_then(Value::as_i64);
+    let data = event.data.clone().unwrap_or(Value::Null);
+    use homeboy_core::api_jobs::JobEventKind;
+    let kind = match event.kind {
+        JobEventKind::Status => "status",
+        JobEventKind::Stdout => "stdout",
+        JobEventKind::Stderr => "stderr",
+        JobEventKind::Progress => "progress",
+        JobEventKind::Result => "result",
+        JobEventKind::Error => "error",
+    };
+    let timestamp_ms = i64::try_from(event.timestamp_ms).ok();
     let occurred_at = timestamp_ms
         .and_then(chrono::DateTime::from_timestamp_millis)
         .map(|value| value.to_rfc3339());
@@ -1074,10 +1069,9 @@ fn runner_job_event_request(
         occurred_at,
         json!({
             "state": ControlPlaneState::Running,
-            "message": raw
-                .get("message")
-                .and_then(Value::as_str)
-                .map(str::to_string)
+            "message": event
+                .message
+                .clone()
                 .or_else(|| string_field(&data, "message"))
                 .map(bounded_runner_message),
             "provider": string_field(&data, "provider")
