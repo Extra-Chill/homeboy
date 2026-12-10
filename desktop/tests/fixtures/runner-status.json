@@ -44,11 +44,15 @@
     "id": "homeboy-lab",
     "operator_summary": {
       "identity": "homeboy-lab",
-      "next_action": "homeboy runner refresh-homeboy homeboy-lab --ref 79b345088b264fa4397d6e7c8754fad9611dd57a --reconnect",
+      "next_action": "homeboy runner refresh-homeboy homeboy-lab",
       "risk": [
-        "stale_daemon",
-        "compatibility_skew: controller `homeboy 0.390.0+79b345088b264fa4397d6e7c8754fad9611dd57a`; configured executable `homeboy 0.390.0+79b345088b264fa4397d6e7c8754fad9611dd57a`; daemon `homeboy 0.389.0+44f61138739beeb299566921871015da1d3c6085`"
+        "stale_daemon"
       ],
+      "skew": {
+        "state": "daemon_behind",
+        "controller_version": "0.390.0",
+        "daemon_version": "0.389.0"
+      },
       "state": "connected"
     },
     "truncation": {

@@ -287,7 +287,7 @@ fn unavailable_daemon_ownership_is_terminal_across_status_and_reconcile() {
         outcome.retry_predicate.as_deref(),
         Some("ownership evidence required before daemon recovery: remote daemon lease ownership could not be established")
     );
-    let status = operator_summary(&report);
+    let status = operator_summary(&report, None);
     assert_eq!(
         status.next_action,
         "No automatic daemon recovery: typed ownership evidence is insufficient: remote daemon lease ownership could not be established"
@@ -306,7 +306,7 @@ fn unavailable_daemon_ownership_is_terminal_across_status_and_reconcile() {
         Some("homeboy runner reconcile 'homeboy lab' --attest-absent")
     );
     assert_eq!(
-        operator_summary(&report).next_action,
+        operator_summary(&report, None).next_action,
         "No automatic daemon recovery: typed ownership evidence is insufficient: remote daemon lease ownership could not be established"
     );
 }
@@ -334,7 +334,7 @@ fn terminal_ownership_dominates_status_followups() {
         repair_plan: Vec::new(),
     });
     let admission = report.admission_summary();
-    let summary = operator_summary(&report);
+    let summary = operator_summary(&report, None);
     let followups =
         runner_followups_with_admission(Some("homeboy lab"), Some(&report), Some(&admission));
 
@@ -1055,7 +1055,7 @@ fn runner_status_actions_preserve_runner_ids_for_every_admission_state() {
 
     for (state, report, pinned_ref) in cases {
         let admission = report.admission_summary();
-        let operator = operator_summary(&report);
+        let operator = operator_summary(&report, None);
 
         if let Some(compact_action) = admission.next_action.as_deref() {
             assert_eq!(operator.next_action, compact_action, "{state}");

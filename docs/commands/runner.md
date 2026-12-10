@@ -966,9 +966,15 @@ homeboy runner list --full
 
 Rows are always returned under `data.entities` (`[]` when no runners are
 configured). The default returns bounded inventory summaries (identity, kind,
-connection, admission, concurrency, drift, next action); `--full` returns the
-complete redacted runner records plus `sessions`. The former
-`runner_summaries` key was removed in favour of `data.entities`.
+connection, admission, concurrency, drift, skew, next action); `--full` returns
+complete redacted runner records plus `sessions`.
+
+`drift` compares the daemon with its configured build. `skew` in `runner list`
+and `runner status` compares the daemon and controller releases and includes both
+versions and a state: `none`, `controller_behind`, or `daemon_behind`. When a
+comparison is unavailable, JSON reports `null` and human output says `unverified`.
+For observed skew, `Next:` points to `homeboy upgrade` if the controller is
+behind or `homeboy runner refresh-homeboy <id>` if the daemon is behind.
 
 ### `show`
 
