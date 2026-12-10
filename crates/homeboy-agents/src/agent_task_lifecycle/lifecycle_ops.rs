@@ -4837,11 +4837,12 @@ pub(crate) fn reconcile_terminal_cook_provider_result_in_store(
         // active idempotency key (#16054).
         let mut continuation_running = false;
         for attempt in &recipe.attempts {
-            continuation_running |= crate::agent_task_service::continuation_state_in_store(
-                &recipe_store,
-                &cook_id,
-                &attempt.run_id,
-            )? == crate::agent_task_service::CookContinuationState::Claimed;
+            // An attempt without a record has no continuation to run.
+            if let Ok(attempt_record) = recipe_store.lifecycle_store().read_record(&attempt.run_id)
+            {
+                continuation_running |=
+                    super::cook_run_state::cook_settlement(&attempt_record, &cook_id)?.running();
+            }
         }
         if continuation_running {
             return Ok(record);
