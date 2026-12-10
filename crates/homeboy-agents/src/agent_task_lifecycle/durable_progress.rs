@@ -853,13 +853,14 @@ fn gate_lifecycle_requests_for_promotion(
     Ok(requests)
 }
 
-/// Best-effort human name for a gate report, mirroring
-/// `homeboy_cli::commands::agent_task::status::gate_display_name`: the real
-/// `AgentTaskGateReport` has no `name` field, only `id` and a `command`
-/// array, with any failure detail nested under `failure_evidence`.
+/// Best-effort human name for a gate report: its recorded reviewer-facing
+/// `label` (see `agent_task_gate::gate_label`), else its positional `id`.
+/// The real `AgentTaskGateReport` has no `name` field, only `id` and a
+/// `command` array, with any failure detail nested under `failure_evidence`.
 fn gate_display_name(gate: &Value) -> String {
-    gate.get("id")
+    gate.get("label")
         .and_then(Value::as_str)
+        .or_else(|| gate.get("id").and_then(Value::as_str))
         .map(str::to_string)
         .or_else(|| gate.get("name").and_then(Value::as_str).map(str::to_string))
         .or_else(|| {

@@ -77,6 +77,9 @@ pub struct AgentTaskReviewVerifiedCommand {
     #[serde(default)]
     pub elapsed_ms: Option<u128>,
     pub command: String,
+    /// The gate report's reviewer-facing label; see `gate_label`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub test_execution_outcome:
@@ -104,6 +107,8 @@ pub struct AgentTaskReviewVerifiedCommand {
 pub struct AgentTaskReviewInheritedFailure {
     pub command: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elapsed_ms: Option<u128>,
     /// The base commit the failure reproduced on.
     pub base_sha: String,
@@ -118,6 +123,8 @@ pub struct AgentTaskReviewInheritedFailure {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentTaskReviewFailedGate {
     pub command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elapsed_ms: Option<u128>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -803,6 +810,7 @@ pub(crate) fn verified_commands_from_promotion(
             Some(AgentTaskReviewVerifiedCommand {
                 elapsed_ms: gate.verdict.as_ref().map(|verdict| verdict.elapsed_ms),
                 command,
+                label: gate.label.clone(),
                 status: "succeeded".to_string(),
                 test_execution_outcome: test_evidence.outcome,
                 candidate_commit: candidate.commit.clone(),
@@ -841,6 +849,7 @@ pub(crate) fn inherited_failures_from_promotion(
             });
             Some(AgentTaskReviewInheritedFailure {
                 command,
+                label: gate.label.clone(),
                 elapsed_ms: gate.verdict.as_ref().map(|verdict| verdict.elapsed_ms),
                 base_sha: comparison
                     .map(|comparison| comparison.base_ref.clone())
@@ -1576,7 +1585,7 @@ fn unwrap_shell_wrapper(program: &str) -> &str {
 
 /// Commands a reviewer cares about: the wrapper, blank lines, comments,
 /// shebangs and shell option lines (`set -e`) are dropped.
-fn meaningful_gate_commands(program: &str) -> Vec<&str> {
+pub(crate) fn meaningful_gate_commands(program: &str) -> Vec<&str> {
     unwrap_shell_wrapper(program)
         .lines()
         .map(str::trim)
@@ -1679,7 +1688,7 @@ fn render_verification(dossier: &AgentTaskReviewDossier) -> Option<String> {
             };
             format!(
                 "- {}: {verdict}{counts}, {}; {evidence}.",
-                gate_command(&command.command),
+                gate_name(command.label.as_deref(), &command.command),
                 gate_duration(command.elapsed_ms)
             )
         })
@@ -1699,7 +1708,7 @@ fn render_verification(dossier: &AgentTaskReviewDossier) -> Option<String> {
             .join("\n");
         let line = format!(
             "- {}: failed, {}.",
-            gate_command(&gate.command),
+            gate_name(gate.label.as_deref(), &gate.command),
             gate_duration(gate.elapsed_ms)
         );
         if tail.is_empty() {
@@ -1740,19 +1749,16 @@ fn candidate_verdict(dossier: &AgentTaskReviewDossier) -> String {
         .first()
         .map(|command| format!(" on `{}`", reviewer_commit(&command.candidate_commit)))
         .unwrap_or_default();
-    let commands = |programs: Vec<&str>| {
-        let names = programs.into_iter().map(gate_command).collect::<Vec<_>>();
-        match names.as_slice() {
-            [] => String::new(),
-            [one] => one.clone(),
-            [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
-        }
+    let commands = |names: Vec<String>| match names.as_slice() {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
     };
     if !dossier.failed_gates.is_empty() {
         let failed = dossier
             .failed_gates
             .iter()
-            .map(|gate| gate.command.as_str())
+            .map(|gate| gate_name(gate.label.as_deref(), &gate.command))
             .collect::<Vec<_>>();
         let verb = if failed.len() == 1 { "fails" } else { "fail" };
         return format!("Failed{on_candidate}: {} {verb}.", commands(failed));
@@ -1761,7 +1767,7 @@ fn candidate_verdict(dossier: &AgentTaskReviewDossier) -> String {
         let inherited = dossier
             .inherited_failures
             .iter()
-            .map(|failure| failure.command.as_str())
+            .map(|failure| gate_name(failure.label.as_deref(), &failure.command))
             .collect::<Vec<_>>();
         let verb = if inherited.len() == 1 {
             "fails"
@@ -1779,10 +1785,12 @@ fn candidate_verdict(dossier: &AgentTaskReviewDossier) -> String {
     format!("All gates passed{on_candidate}.")
 }
 
-/// The reviewer-facing gate name: its meaningful commands, never a
-/// materialized input-file name.
-fn gate_command(program: &str) -> String {
-    let summary = gate_command_summary(program)
+/// The reviewer-facing gate name: the gate's recorded label, else its
+/// meaningful commands, never a materialized input-file name.
+fn gate_name(label: Option<&str>, program: &str) -> String {
+    let summary = label
+        .map(str::to_string)
+        .or_else(|| gate_command_summary(program))
         .map(|summary| code(&summary))
         .filter(|summary| !summary.is_empty())
         .unwrap_or_else(|| "gate".to_string());
@@ -1837,7 +1845,7 @@ fn render_inherited_failure(
     };
     let mut lines = vec![format!(
         "- {}: inherited, {}; {summary}.",
-        gate_command(&failure.command),
+        gate_name(failure.label.as_deref(), &failure.command),
         gate_duration(failure.elapsed_ms)
     )];
     lines.extend(
@@ -3827,6 +3835,7 @@ mod tests {
             url: None,
         });
         value.verified_commands = vec![AgentTaskReviewVerifiedCommand {
+            label: None,
             elapsed_ms: Some(1234),
             command: gate_command.into(),
             status: "succeeded".into(),
@@ -4002,8 +4011,56 @@ mod tests {
         assert_eq!(prose("   # indented"), "\\# indented");
     }
 
+    /// #20479: a `--verify-file verify.sh` gate and a `--verify 'npm run lint'`
+    /// gate render as two distinct lines named by their labels.
     #[test]
-    fn verification_line_names_the_command_not_the_verify_file() {
+    fn verification_lists_each_gate_under_its_label() {
+        use crate::agent_task_gate::{
+            apply_gate_input_source_labels, AgentTaskGateInputSource, AgentTaskGateRevealPolicy,
+            AgentTaskGateVisibility,
+        };
+        use sha2::{Digest, Sha256};
+
+        let file_program = "tests=$(git diff --name-only main -- tests)\nfor test in $tests; do sh \"$test\"; done\n";
+        let source = |program: &str, kind: &str, path: Option<&str>| AgentTaskGateInputSource {
+            visibility: AgentTaskGateVisibility::Visible,
+            source_kind: kind.into(),
+            path: path.map(str::to_string),
+            sha256: format!("sha256:{:x}", Sha256::digest(program.as_bytes())),
+            size_bytes: program.len() as u64,
+            redaction_policy: AgentTaskGateRevealPolicy::FullEvidence,
+            label: None,
+        };
+        let sources = [
+            source(file_program, "file", Some("checks/verify.sh")),
+            source("npm run lint", "inline", None),
+        ];
+        let mut proof = promotion(file_program, "candidate-tree");
+        let mut lint = proof.deterministic_gates[0].clone();
+        lint.id = "gate-2".into();
+        lint.command = crate::agent_task_gate::legacy_gate_argv("npm run lint");
+        proof.deterministic_gates.push(lint);
+        apply_gate_input_source_labels(&mut proof.deterministic_gates, &sources);
+
+        let mut value = dossier();
+        value.verified_base = None;
+        value.verified_commands = verified_commands_from_promotion(&proof);
+        let body = render_review_dossier(&value, &default_profile());
+
+        for expected in [
+            "- `verify.sh`: passed (175/177), duration not recorded; [retained gate evidence](#cook-gate-output-1).",
+            "- `npm run lint`: passed (175/177), duration not recorded; [retained gate evidence](#cook-gate-output-2).",
+        ] {
+            assert!(
+                body.lines().any(|line| line == expected),
+                "expected `{expected}` in:\n{body}"
+            );
+        }
+        assert!(!body.contains("- `tests=$("), "{body}");
+    }
+
+    #[test]
+    fn verification_line_names_the_command_not_a_materialized_verify_file() {
         use crate::agent_task_gate::{
             apply_gate_input_source_labels, legacy_gate_argv, AgentTaskGateInputSource,
             AgentTaskGateReport, AgentTaskGateRevealPolicy, AgentTaskGateVisibility,
@@ -4033,6 +4090,7 @@ mod tests {
         for (path, program, expected_line) in cases {
             let sources: Vec<AgentTaskGateInputSource> = path
                 .map(|path| AgentTaskGateInputSource {
+                    label: None,
                     visibility: AgentTaskGateVisibility::Visible,
                     source_kind: "file".into(),
                     path: Some(path),
@@ -4062,6 +4120,7 @@ mod tests {
             let mut value = dossier();
             value.verified_base = None;
             value.verified_commands = vec![AgentTaskReviewVerifiedCommand {
+                label: None,
                 elapsed_ms: Some(1200),
                 command: program.into(),
                 status: "succeeded".into(),
@@ -4101,6 +4160,7 @@ mod tests {
     #[test]
     fn gate_section_snapshot_for_passed_inherited_and_failed_gates() {
         let passed = AgentTaskReviewVerifiedCommand {
+            label: None,
             elapsed_ms: Some(1200),
             command: "cargo test -p widget".into(),
             status: "succeeded".into(),
@@ -4127,6 +4187,7 @@ mod tests {
             ..passed.clone()
         };
         let inherited = AgentTaskReviewInheritedFailure {
+            label: None,
             command: "npm test".into(),
             elapsed_ms: Some(4500),
             base_sha: "6229120662bb1f753d8e8657c391d4875a31273f".into(),
@@ -4134,6 +4195,7 @@ mod tests {
             evidence_ref: "gate-3".into(),
         };
         let failed = AgentTaskReviewFailedGate {
+            label: None,
             command: "cargo clippy".into(),
             elapsed_ms: Some(800),
             output_tail: "error: unused variable".into(),

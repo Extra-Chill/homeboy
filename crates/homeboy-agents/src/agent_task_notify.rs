@@ -584,7 +584,7 @@ fn terminal_payload(
             .iter()
             .map(|gate| {
                 (
-                    gate.id.as_str(),
+                    gate.display_name(),
                     gate.status == crate::agent_task_gate::AgentTaskGateStatus::Succeeded,
                 )
             })

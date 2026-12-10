@@ -213,20 +213,33 @@ pub struct AgentTaskGateInputSource {
     pub sha256: String,
     pub size_bytes: u64,
     pub redaction_policy: AgentTaskGateRevealPolicy,
+    /// Reviewer-chosen gate name declared with `--verify-label`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 impl AgentTaskGateInputSource {
-    /// Reviewer-facing label for a visible file-backed gate: the file name the
-    /// controller snapshotted at admission. Inline and private sources have none.
-    pub fn file_label(&self) -> Option<String> {
-        if self.source_kind != "file" || self.visibility != AgentTaskGateVisibility::Visible {
+    /// Reviewer-facing label a visible source declares: its `--verify-label`,
+    /// else the file name the controller snapshotted at admission. Inline
+    /// sources without a label, private sources and machine-materialized
+    /// file names have none.
+    pub fn label(&self) -> Option<String> {
+        if self.visibility != AgentTaskGateVisibility::Visible {
+            return None;
+        }
+        if let Some(label) = self.label.as_deref().map(str::trim) {
+            if !label.is_empty() {
+                return Some(label.to_string());
+            }
+        }
+        if self.source_kind != "file" {
             return None;
         }
         let path = self.path.as_deref()?;
         Path::new(path)
             .file_name()
             .map(|name| name.to_string_lossy().trim().to_string())
-            .filter(|name| !name.is_empty())
+            .filter(|name| !name.is_empty() && !is_materialized_label(name))
     }
 
     fn describes_program(&self, program: &str) -> bool {
@@ -234,8 +247,41 @@ impl AgentTaskGateInputSource {
     }
 }
 
-/// Carry each visible `--verify-file` source's file name onto the gate report
-/// that executed its program, matched by the admission-time content digest.
+/// Whether a gate label is a machine-materialized file name carrying a content
+/// hash (`1-verify-<sha256>.txt`) rather than a reviewer-chosen name.
+pub(crate) fn is_materialized_label(label: &str) -> bool {
+    let mut run = 0;
+    for ch in label.chars() {
+        run = if ch.is_ascii_hexdigit() { run + 1 } else { 0 };
+        if run >= 32 {
+            return true;
+        }
+    }
+    false
+}
+
+/// The one reviewer-facing label of a visible gate program: its source's
+/// declared label or `--verify-file` name, else the program itself when it is
+/// a single command. `None` means the gate is named by its positional id
+/// (`gate-N`).
+pub fn gate_label<'a>(
+    program: &str,
+    sources: impl IntoIterator<Item = &'a AgentTaskGateInputSource>,
+) -> Option<String> {
+    sources
+        .into_iter()
+        .filter(|source| source.describes_program(program))
+        .find_map(AgentTaskGateInputSource::label)
+        .or_else(
+            || match crate::agent_task_review_dossier::meaningful_gate_commands(program)[..] {
+                [command] => Some(command.to_string()),
+                _ => None,
+            },
+        )
+}
+
+/// Label each visible gate report by [`gate_label`], matching its source by
+/// the admission-time content digest.
 pub fn apply_gate_input_source_labels(
     gates: &mut [AgentTaskGateReport],
     sources: &[AgentTaskGateInputSource],
@@ -247,12 +293,7 @@ pub fn apply_gate_input_source_labels(
         let Ok(invocation) = gate.invocation() else {
             continue;
         };
-        let program = invocation.reviewer_command();
-        if let Some(label) = sources
-            .iter()
-            .filter(|source| source.describes_program(&program))
-            .find_map(AgentTaskGateInputSource::file_label)
-        {
+        if let Some(label) = gate_label(&invocation.reviewer_command(), sources) {
             gate.label = Some(label);
         }
     }
@@ -1062,9 +1103,10 @@ pub struct AgentTaskGateReport {
     /// failed, whatever its exit code (#16920).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_mutation: Option<AgentTaskGateWorkspaceMutation>,
-    /// Reviewer-facing name of the gate's declared source, such as the file
-    /// name of a `--verify-file` program. Positional ids (`gate-1`) are
-    /// meaningless to reviewers, so this becomes the gate result's name.
+    /// Reviewer-facing gate name from [`gate_label`]: a `--verify-label`, a
+    /// `--verify-file` name, or a single-line command. Positional ids
+    /// (`gate-1`) are meaningless to reviewers, so this becomes the gate
+    /// result's name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     /// The first run's failure when this gate failed once and passed on its
@@ -1774,6 +1816,12 @@ const MAX_GATE_DIAGNOSTIC_SIDECAR_BYTES: u64 = 64 * 1024;
 const MAX_CARGO_SELECTION_RECOVERY_CANDIDATES: usize = 8;
 
 impl AgentTaskGateReport {
+    /// The gate's reviewer-facing name: its [`gate_label`], else its
+    /// positional id (`gate-N`).
+    pub fn display_name(&self) -> &str {
+        self.label.as_deref().unwrap_or(&self.id)
+    }
+
     pub(crate) fn invocation(&self) -> Result<AgentTaskGateInvocation> {
         if let Some(invocation) = &self.invocation {
             if let AgentTaskGateInvocation::DeclaredTest { plan } = invocation {

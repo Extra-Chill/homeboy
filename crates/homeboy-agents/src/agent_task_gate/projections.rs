@@ -13,7 +13,7 @@ impl From<AgentTaskGateReport> for HomeboyGateResult {
 
         HomeboyGateResult::new(
             report.id.clone(),
-            report.label.clone().unwrap_or_else(|| report.id.clone()),
+            report.display_name().to_string(),
             HomeboyGateKind::Command,
             status,
         )

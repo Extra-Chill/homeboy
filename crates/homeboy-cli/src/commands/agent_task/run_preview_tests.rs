@@ -1240,6 +1240,63 @@ fn preview_warns_when_no_repro_gate_is_declared() {
     });
 }
 
+/// #20479: preview gate entries carry the label every gate surface uses: the
+/// `--verify-file` name, a `--verify-label`, or a single-line command.
+#[test]
+fn cook_preview_labels_each_gate() {
+    crate::test_support::with_isolated_home(|_| {
+        let (repository, workspace) = linked_preview_workspace();
+        let _capacity = declare_preview_fixture_capacity(repository.path());
+        let gates = tempfile::tempdir().expect("gate dir");
+        let verify_file = gates.path().join("verify.sh");
+        std::fs::write(&verify_file, "true\ntrue\n").expect("write verify file");
+        let mut args = cook(&[
+            "homeboy",
+            "agent-task",
+            "cook",
+            "--base",
+            "main",
+            "--preview",
+            "--backend",
+            "fixture",
+            "--repo",
+            "fixture-repository",
+            "--prompt",
+            "-",
+            "--to-worktree",
+            workspace.to_str().expect("UTF-8 workspace"),
+            "--no-finalize",
+            "--verify-file",
+            verify_file.to_str().expect("UTF-8 verify file"),
+            "--verify",
+            "true",
+            "--verify",
+            "test -d .",
+            "--verify-label",
+            "workspace=test -d .",
+        ]);
+        args.prompt_snapshot = Some(super::super::args::CookPromptSnapshot {
+            content: "Inspect the task workspace.".to_string(),
+            source: "stdin".to_string(),
+            sha256: "sha256:fixture".to_string(),
+            size_bytes: "Inspect the task workspace.".len(),
+        });
+        let preview = preview_cook(args, None).expect("compile preview").0;
+        let entries = preview["resolved"]["gates"]["entries"]
+            .as_array()
+            .expect("gate entries");
+        let label = |source: &str| {
+            entries
+                .iter()
+                .filter(|entry| entry["source"] == source)
+                .map(|entry| entry["label"].as_str().unwrap_or_default().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(label("verify-file"), ["verify.sh"], "{entries:?}");
+        assert_eq!(label("verify"), ["true", "workspace"], "{entries:?}");
+    });
+}
+
 #[path = "run_preview_admission_tests.rs"]
 mod admission;
 

@@ -4717,6 +4717,7 @@ fn cook_baseline_admission_reuses_completed_observation_across_cooks() {
         )];
         let program = &fixture.options.gates.verify[0];
         fixture.options.gates.input_sources = vec![AgentTaskGateInputSource {
+            label: None,
             visibility: AgentTaskGateVisibility::Visible,
             source_kind: "file".into(),
             path: Some("cook-a/inputs/1-verify.txt".into()),
