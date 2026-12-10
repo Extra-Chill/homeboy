@@ -1116,7 +1116,7 @@ pub(super) fn resolve_adoption_target_with_attempt_in_stores(
     agent_task_lifecycle::AgentTaskRunRecord,
     super::AgentTaskCookRecipe,
 )> {
-    let declared_attempt_recipe = recipe_store.load_recipe_for_attempt(cook_or_run_id)?;
+    let declared_attempt_recipe = recipe_store.load_recipe_for_attempt(cook_or_run_id, None)?;
     // A durable Cook id names its immutable recipe, not whichever attempt the
     // mutable Cook index most recently observed. Resolve recipes before run
     // records so a later failed attempt cannot steal adoption ownership from

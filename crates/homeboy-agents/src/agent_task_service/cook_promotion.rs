@@ -243,9 +243,11 @@ fn replay_promotion_command(
         .get("cook_id")
         .and_then(Value::as_str)
         .unwrap_or(requested_id);
-    let recipe = super::load_recipe(cook_id)
-        .ok()
-        .or_else(|| super::load_recipe_for_attempt(resolved).ok().flatten())?;
+    let recipe = super::load_recipe(cook_id).ok().or_else(|| {
+        super::load_recipe_for_attempt(resolved, None)
+            .ok()
+            .flatten()
+    })?;
     let to_worktree = recipe.finalization.get("to_worktree")?.as_str()?;
     let base = recipe.finalization.get("base")?.as_str()?;
     let mut command = vec![
@@ -1650,7 +1652,7 @@ fn regate_candidate_gates_owned(
     let mut gates = gates;
     // Recovery admits new commands, not a new component environment. Reuse
     // the recorded one as fresh and continued Cook promotion do.
-    if let Some(recipe) = super::cook_recipe::load_recipe_for_attempt(run_id)? {
+    if let Some(recipe) = super::cook_recipe::load_recipe_for_attempt(run_id, None)? {
         let environment = &recipe.gate_policy["gate_environment"];
         if gates.gate_environment.component_cwd.is_none() {
             gates.gate_environment.component_cwd =
@@ -3218,11 +3220,13 @@ pub(crate) fn publish_cook_candidate<B: AgentTaskPrFinalizationBackend + ?Sized>
     let explicit_scope = !matches!(scope, RecoveryScope::Recorded);
     let exact_run;
     let run_or_cook_id = if matches!(scope, RecoveryScope::OperatorAccepted(_)) {
-        exact_run = super::cook_recipe::resolve_cook_continuation_run_id_in_store(
+        exact_run = super::cook_recipe::resolve_cook_continuation_in_store(
             recipe_store,
             lifecycle_store,
             run_or_cook_id,
-        )?;
+            &[],
+        )?
+        .run_id;
         exact_run.as_str()
     } else {
         run_or_cook_id
@@ -3230,7 +3234,7 @@ pub(crate) fn publish_cook_candidate<B: AgentTaskPrFinalizationBackend + ?Sized>
     let review_form = &request.review_form;
     let (recipe, recovered_retry) = if recipe_store.recipe_exists(run_or_cook_id) {
         (recipe_store.load_recipe(run_or_cook_id)?, false)
-    } else if let Some(recipe) = recipe_store.load_recipe_for_attempt(run_or_cook_id)? {
+    } else if let Some(recipe) = recipe_store.load_recipe_for_attempt(run_or_cook_id, None)? {
         (recipe, false)
     } else if let Some(recipe) = (!explicit_scope)
         .then(|| cook_recipe_for_retry_lineage(run_or_cook_id))
@@ -3469,7 +3473,7 @@ fn cook_recipe_for_retry_lineage(
         let Some(parent) = record.metadata.get("retry_of").and_then(Value::as_str) else {
             return Ok(None);
         };
-        if let Some(recipe) = super::cook_recipe::load_recipe_for_attempt(parent)? {
+        if let Some(recipe) = super::cook_recipe::load_recipe_for_attempt(parent, None)? {
             return Ok(Some(recipe));
         }
         current = parent.to_string();
@@ -4594,7 +4598,7 @@ pub fn candidate_publication_title(
     if let Ok(form) = review_form_for_finalization_in_store(store, run_id, title_policy, None) {
         return Ok(form.pr_title);
     }
-    let recipe = super::load_recipe_for_attempt(run_id)?;
+    let recipe = super::load_recipe_for_attempt(run_id, None)?;
     let plan = agent_task_lifecycle::load_plan_in_store(store, run_id).ok();
     let recorded_form = store.read_aggregate(run_id).ok().and_then(|aggregate| {
         super::cook::review_form_from_aggregate(&aggregate)
@@ -5148,6 +5152,7 @@ pub(crate) fn cook_failure_context_with_stores(
         latest_run_id,
         status,
         true,
+        None,
     )
 }
 
@@ -5158,6 +5163,7 @@ pub(crate) fn cook_failure_context_with_probe_policy(
     latest_run_id: Option<&str>,
     status: &str,
     live_probes: bool,
+    latest_record: Option<&agent_task_lifecycle::AgentTaskRunRecord>,
 ) -> Option<super::AgentTaskCookFailureContext> {
     let recipe = recipe_store.load_recipe(cook_id).ok()?;
     let chronological_latest_run_id = latest_run_id
@@ -5172,7 +5178,12 @@ pub(crate) fn cook_failure_context_with_probe_policy(
     // operation on this invocation. Its legality, phase, diagnostics, and every
     // emitted command must therefore come from this exact durable record.
     let record_run_id = chronological_latest_run_id.as_str();
-    let record = lifecycle_store.read_record(record_run_id).ok();
+    // The caller's read of this attempt, when it holds one, is the record;
+    // each run record is read at most once per context (#20473).
+    let record = match latest_record.filter(|record| record.run_id == record_run_id) {
+        Some(record) => Some(record.clone()),
+        None => lifecycle_store.read_record(record_run_id).ok(),
+    };
     let provider_executions_consumed = recipe
         .attempts
         .iter()
@@ -5180,8 +5191,18 @@ pub(crate) fn cook_failure_context_with_probe_policy(
         // Cook ID alias to its latest attempt, which can count that later
         // provider execution again when an earlier preflight failure used the
         // Cook ID as its run ID.
-        .filter_map(|attempt| lifecycle_store.read_record(&attempt.run_id).ok())
-        .map(|record| record.provider_executions_consumed())
+        .filter_map(|attempt| {
+            if attempt.run_id == record_run_id {
+                record
+                    .as_ref()
+                    .map(|record| record.provider_executions_consumed())
+            } else {
+                lifecycle_store
+                    .read_record(&attempt.run_id)
+                    .ok()
+                    .map(|record| record.provider_executions_consumed())
+            }
+        })
         .sum();
     let lifecycle_state = record
         .as_ref()
@@ -5494,18 +5515,17 @@ pub(crate) fn cook_failure_context_with_probe_policy(
         })
         .unwrap_or_else(|| {
             let retry_refusal = record.as_ref().map(|record| {
-                super::retry_admission_in_root(lifecycle_store, &record.run_id)
+                super::retry_admission_in_root(lifecycle_store, record)
                     .err()
                     .map(|error| error.message)
             });
             let retry_admitted = matches!(retry_refusal, Some(None));
             let pending_operator_feedback =
                 crate::agent_task_feedback::has_pending(lifecycle_store, cook_id);
-            use agent_task_lifecycle::cook_run_state::cook_settlement_in_store;
-            let recipes = super::cook_recipe::CookRecipeStore::for_lifecycle_store(lifecycle_store);
-            let settlement = record.as_ref().and_then(|record| {
-                cook_settlement_in_store(&recipes, cook_id, &record.run_id).ok()
-            });
+            use agent_task_lifecycle::cook_run_state::cook_settlement;
+            let settlement = record
+                .as_ref()
+                .and_then(|record| cook_settlement(record, cook_id).ok());
             let continuation_admitted = continuation_action_admitted(
                 record
                     .as_ref()
@@ -5595,13 +5615,12 @@ pub(crate) fn cook_failure_context_with_probe_policy(
                 status,
                 record.as_ref(),
                 &chronological_latest_run_id,
-                lifecycle_store
-                    .read_record(&chronological_latest_run_id)
-                    .is_ok_and(|record| {
-                        admission.as_ref().is_some_and(|wait| {
-                            !wait.live_driver && wait.liveness.is_reconcilable()
-                        }) || agent_task_lifecycle::disconnected_runner_recovery_available(&record)
-                    }),
+                record.as_ref().is_some_and(|record| {
+                    admission
+                        .as_ref()
+                        .is_some_and(|wait| !wait.live_driver && wait.liveness.is_reconcilable())
+                        || agent_task_lifecycle::disconnected_runner_recovery_available(record)
+                }),
                 // A driver only waiting for admission past the takeover
                 // threshold does not own the Cook (#20094).
                 live_driver
@@ -6335,7 +6354,7 @@ pub(crate) fn regate_stranded_candidate(
             None,
         ));
     }
-    let recipe = super::cook_recipe::load_recipe_for_attempt(run_id)?.ok_or_else(|| {
+    let recipe = super::cook_recipe::load_recipe_for_attempt(run_id, None)?.ok_or_else(|| {
         Error::validation_invalid_argument(
             "regate",
             "candidate has no recipe",
@@ -6476,6 +6495,7 @@ fn cook_recovery_actions_with_prefix(
             continuation_refusal,
             provider_outcome_missing,
             run_id,
+            record,
             agent_incomplete_reason,
             adoptable_candidate_ref,
             applied_gate_failure: delivered_candidate.applied_gate_failure,

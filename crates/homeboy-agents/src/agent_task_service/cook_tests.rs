@@ -11762,7 +11762,7 @@ fn regate_with_gates(
     authorization: &str,
 ) -> Result<AgentTaskPromotionReport> {
     let run_id = super::super::cook_recipe::resolve_cook_continuation_run_id(cook_or_attempt_id)?;
-    if let Some(recipe) = super::super::cook_recipe::load_recipe_for_attempt(&run_id)? {
+    if let Some(recipe) = super::super::cook_recipe::load_recipe_for_attempt(&run_id, None)? {
         super::super::cook_recipe::default_gate_lab_runner_from_attempt_dispatch(
             &mut gates,
             &recipe.promotion_transport["attempt_dispatch"],
@@ -20399,6 +20399,7 @@ fn gated_policy_failure_candidate_publishes_instead_of_retrying() {
             Some(run_id),
             &plan.status,
             false,
+            None,
         )
         .expect("failure context");
         assert_eq!(context.recovery_step, Some(plan.step.clone()));
@@ -20521,6 +20522,7 @@ fn gated_candidate_feedback_recovery_reserves_a_revision_or_names_the_handoff() 
                 Some(run_id),
                 &plan.status,
                 false,
+                None,
             )
             .unwrap();
             assert_eq!(context.recovery_step.as_ref(), Some(&plan.step));

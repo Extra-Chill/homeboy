@@ -73,7 +73,7 @@ pub(super) fn reverify(
     // Resolved only once the target is known not to contain the candidate: a
     // superseded Cook needs no gate contract to settle (#20302).
     let recipe = crate::agent_task_service::CookRecipeStore::new(lifecycle_store.roots().clone())
-        .load_recipe_for_attempt(&options.run_id)?;
+        .load_recipe_for_attempt(&options.run_id, None)?;
     let gates = publication_gate_contract(
         promotion,
         recipe

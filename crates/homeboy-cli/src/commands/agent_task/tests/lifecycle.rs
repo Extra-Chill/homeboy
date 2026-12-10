@@ -3470,6 +3470,78 @@ fn assert_one_recovery_plan_per_read() {
     });
 }
 
+#[test]
+fn status_reads_the_latest_attempt_record_at_most_three_times() {
+    std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(assert_latest_attempt_read_bound)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+/// One status read of a three-attempt failed-gate Cook reads each run record
+/// once per recovery plan, not once per helper that asks about it (#20473).
+fn assert_latest_attempt_read_bound() {
+    with_temp_home(|| {
+        let cook_id = "cook-read-once";
+        persist_candidateless_cook(cook_id, "cook-read-once-attempt-1", None);
+        let recipes =
+            homeboy::agents::agent_task_service::CookRecipeStore::from_current_data_root().unwrap();
+        let plan = recipes.load_recipe(cook_id).unwrap().attempts[0]
+            .plan
+            .clone();
+        let latest = "cook-read-once-attempt-3";
+        for (number, run_id) in [(2, "cook-read-once-attempt-2"), (3, latest)] {
+            recipes
+                .record_recipe_attempt(cook_id, number, run_id, &plan)
+                .unwrap();
+            agent_task_lifecycle::submit_plan(&plan, Some(run_id)).unwrap();
+            agent_task_lifecycle::record_cook_attempt_in_store(
+                &test_lifecycle_store(),
+                cook_id,
+                number,
+                run_id,
+            )
+            .unwrap();
+        }
+        let message = "fixture test failed";
+        test_lifecycle_store()
+            .record_promotion(latest, json!({
+                "status": "gate_failed",
+                "source": {"kind": "run", "task_id": "provider", "run_id": latest},
+                "to_worktree": "fixture@read-once",
+                "target": {"worktree": "fixture@read-once"},
+                "candidate": {"base_sha": "a".repeat(40), "candidate_sha": "b".repeat(40), "tree_sha": "c".repeat(40)},
+                "deterministic_gates": [{
+                    "id": "verify", "status": "failed", "command": ["sh", "-c", "false"], "exit_code": 1,
+                    "failure_evidence": {"classification": "candidate_code", "summary": message,
+                        "command": "false", "exit_code": 1, "agent_feedback": message}
+                }],
+                "operator_notification": {"status": "blocked", "message": message}
+            }))
+            .unwrap();
+        let before = agent_task_lifecycle::record_reads_for_test(latest);
+        let report = status(StatusArgs {
+            run_id: cook_id.into(),
+            interval: "5s".into(),
+            timeout: "30m".into(),
+            ..Default::default()
+        })
+        .unwrap()
+        .0;
+        let reads = agent_task_lifecycle::record_reads_for_test(latest) - before;
+        assert_eq!(report["run"], latest, "{report:#}");
+        assert!(
+            report["next_action"]["command"]
+                .as_str()
+                .is_some_and(|command| command.contains("agent-task recover")),
+            "status names the planned recovery step: {report:#}"
+        );
+        assert!(reads <= 3, "status read the latest attempt {reads} times");
+    });
+}
+
 /// An unjudged candidate whose agent declared the task incomplete still offers
 /// regate, and `--regate --verify` admits a regate step that runs the replaced
 /// command (#17802).

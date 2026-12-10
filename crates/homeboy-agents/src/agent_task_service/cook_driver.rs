@@ -660,13 +660,13 @@ pub(crate) fn settle_undriven_cook(
         // exact materializing attempt. Do not overlook that child's verdict.
         record = cook_observation_in_store(lifecycle, cook_id)?;
     }
-    use agent_task_lifecycle::cook_run_state::cook_settlement_in_store;
+    use agent_task_lifecycle::cook_run_state::cook_settlement;
     let recipes = CookRecipeStore::new(lifecycle.roots().clone());
     let state = agent_task_lifecycle::CookRunState::of(&record);
     if !state.terminal || state.live_gate.is_some() || recipes.cook_driver_held(cook_id)? {
         return Ok(None);
     }
-    if !cook_settlement_in_store(&recipes, cook_id, &record.run_id)?.is_settled(&record, false) {
+    if !cook_settlement(&record, cook_id)?.is_settled(&record, false) {
         return Ok(None);
     }
     let status = state
