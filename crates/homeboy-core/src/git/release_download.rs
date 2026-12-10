@@ -1288,65 +1288,58 @@ fn download_release_zipball(
     })
 }
 
-/// Read `homeboy.json` from a zip archive's root, or from exactly one level of
-/// nesting (`<dir>/homeboy.json`) — the shape of a GitHub-generated source
-/// zipball, which roots at `<owner>-<repo>-<sha>/`.
-///
-/// Returns `Ok(None)` when no unambiguous candidate exists: no match, or more
-/// than one nested match (an archive this function has no basis to choose
-/// between).
 fn extract_homeboy_json_from_zip_bytes(bytes: &[u8]) -> Result<Option<Vec<u8>>> {
-    let cursor = std::io::Cursor::new(bytes);
-    let mut archive = zip::ZipArchive::new(cursor).map_err(|error| {
-        Error::internal_io(
-            format!("Failed to read release source archive: {error}"),
-            None,
-        )
+    read_file_from_release_zip(std::io::Cursor::new(bytes), &["homeboy.json"])
+}
+
+/// Read the first matching candidate from a release zip. For each path, prefer
+/// the archive root, otherwise accept a unique match under one top-level
+/// directory (e.g. `<owner>-<repo>-<sha>/` in a GitHub source zipball).
+pub fn read_file_from_release_zip(
+    reader: impl Read + std::io::Seek,
+    candidates: &[impl AsRef<str>],
+) -> Result<Option<Vec<u8>>> {
+    let mut archive = zip::ZipArchive::new(reader).map_err(|error| {
+        Error::internal_io(format!("Failed to read release archive: {error}"), None)
     })?;
 
-    let mut root_index = None;
-    let mut nested_indices = Vec::new();
-    for i in 0..archive.len() {
-        let file = archive.by_index(i).map_err(|error| {
+    for candidate in candidates {
+        let path = candidate.as_ref().trim_start_matches("./");
+        if path.is_empty() || path.ends_with('/') {
+            continue;
+        }
+        let name = {
+            let mut names = archive.file_names();
+            if let Some(root) = names.find(|name| *name == path) {
+                Some(root.to_owned())
+            } else {
+                let mut nested = archive.file_names().filter(|name| {
+                    name.split_once('/')
+                        .is_some_and(|(dir, rest)| !dir.is_empty() && rest == path)
+                });
+                match (nested.next(), nested.next()) {
+                    (Some(single), None) => Some(single.to_owned()),
+                    _ => None,
+                }
+            }
+        };
+        let Some(name) = name else { continue };
+        let mut file = archive.by_name(&name).map_err(|error| {
             Error::internal_io(
-                format!("Failed to read release source archive entry: {error}"),
+                format!("Failed to open {name} in release archive: {error}"),
                 None,
             )
         })?;
-        let name = file.name();
-        if name == "homeboy.json" {
-            root_index = Some(i);
-            continue;
-        }
-        if let Some(prefix) = name.strip_suffix("/homeboy.json") {
-            if !prefix.is_empty() && !prefix.contains('/') {
-                nested_indices.push(i);
-            }
-        }
+        let mut buf = Vec::new();
+        file.read_to_end(&mut buf).map_err(|error| {
+            Error::internal_io(
+                format!("Failed to read {name} from release archive: {error}"),
+                None,
+            )
+        })?;
+        return Ok(Some(buf));
     }
-
-    let index = match root_index {
-        Some(index) => index,
-        None => match nested_indices.as_slice() {
-            [single] => *single,
-            _ => return Ok(None),
-        },
-    };
-
-    let mut file = archive.by_index(index).map_err(|error| {
-        Error::internal_io(
-            format!("Failed to read release source archive entry: {error}"),
-            None,
-        )
-    })?;
-    let mut buf = Vec::new();
-    file.read_to_end(&mut buf).map_err(|error| {
-        Error::internal_io(
-            format!("Failed to read homeboy.json from release source archive: {error}"),
-            None,
-        )
-    })?;
-    Ok(Some(buf))
+    Ok(None)
 }
 
 /// Fetch a URL's body, distinguishing a 404 from any other outcome so callers
