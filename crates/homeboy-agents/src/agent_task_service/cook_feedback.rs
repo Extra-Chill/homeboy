@@ -38,7 +38,7 @@ fn record_feedback(submission: CookFeedbackSubmission, queue: bool) -> Result<Va
     let lifecycle = recipes.lifecycle_store();
     let recipe = recipes.load_recipe(&submission.cook_id).or_else(|error| {
         recipes
-            .load_recipe_for_attempt(&submission.cook_id)?
+            .load_recipe_for_attempt(&submission.cook_id, None)?
             .ok_or(error)
     })?;
     let cook_id = &recipe.cook_id;

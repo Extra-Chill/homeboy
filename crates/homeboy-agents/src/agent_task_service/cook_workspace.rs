@@ -251,7 +251,7 @@ pub(super) fn supersede_previous_cook_candidate(
         if !state.recoverable && !state.retryable {
             continue;
         }
-        if let Some(recipe) = super::load_recipe_for_attempt(&old.run_id)? {
+        if let Some(recipe) = super::load_recipe_for_attempt(&old.run_id, Some(&old))? {
             if super::cook::cook_driver_is_live(&recipe.cook_id)? {
                 continue;
             }

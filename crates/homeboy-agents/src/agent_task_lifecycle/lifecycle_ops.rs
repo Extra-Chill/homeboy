@@ -4802,7 +4802,7 @@ pub(crate) fn reconcile_terminal_cook_provider_result_in_store(
         .transpose()?
     {
         Some(recipe) => recipe,
-        None => match recipe_store.load_recipe_for_attempt(run_id)? {
+        None => match recipe_store.load_recipe_for_attempt(run_id, None)? {
             Some(recipe) => recipe,
             // Terminal Lab runs are also used outside Cook. They have no
             // continuation to enqueue and must leave their normal projection
@@ -4837,12 +4837,11 @@ pub(crate) fn reconcile_terminal_cook_provider_result_in_store(
         // active idempotency key (#16054).
         let mut continuation_running = false;
         for attempt in &recipe.attempts {
-            continuation_running |= super::cook_run_state::cook_settlement_in_store(
+            continuation_running |= crate::agent_task_service::continuation_state_in_store(
                 &recipe_store,
                 &cook_id,
                 &attempt.run_id,
-            )?
-            .running();
+            )? == crate::agent_task_service::CookContinuationState::Claimed;
         }
         if continuation_running {
             return Ok(record);
@@ -5168,7 +5167,7 @@ fn signal_cook_continuation_in_store(
             .transpose();
         let recipe = match recipe_by_cook_id {
             Ok(Some(recipe)) => Ok(Some(recipe)),
-            Ok(None) => recipe_store.load_recipe_for_attempt(&record.run_id),
+            Ok(None) => recipe_store.load_recipe_for_attempt(&record.run_id, Some(&record)),
             Err(error) => Err(error),
         };
         match recipe {

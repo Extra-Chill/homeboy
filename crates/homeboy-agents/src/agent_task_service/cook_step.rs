@@ -311,10 +311,9 @@ fn settled_cook_outcome(
     cook_id: &str,
     record: agent_task_lifecycle::AgentTaskRunRecord,
 ) -> WorkflowRunOutcome {
-    use agent_task_lifecycle::cook_run_state::cook_settlement_in_store;
+    use agent_task_lifecycle::cook_run_state::cook_settlement;
     if !record.state().is_terminal()
-        || super::CookRecipeStore::from_current_data_root()
-            .and_then(|store| cook_settlement_in_store(&store, cook_id, &record.run_id))
+        || cook_settlement(&record, cook_id)
             .is_ok_and(|settlement| !settlement.is_settled(&record, false))
     {
         return WorkflowRunOutcome::Pending;

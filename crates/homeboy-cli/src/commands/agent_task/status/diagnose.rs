@@ -484,7 +484,7 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
         );
     }
     // Retained gate evidence explains the failure; the planner owns what to do.
-    let plannable = agent_task_service::load_recipe_for_attempt(run_id)
+    let plannable = agent_task_service::load_recipe_for_attempt(run_id, Some(&record))
         .ok()
         .flatten()
         .is_some()
@@ -495,7 +495,7 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
         .then(|| match projected_recovery_plan {
             Some(plan) => plan.ok(),
             // A live admission is not projected as a Cook; plan it here.
-            None => agent_task_service::plan_cook_recovery_recorded(run_id).ok(),
+            None => agent_task_service::plan_cook_recovery_recorded(run_id, &[&record]).ok(),
         })
         .flatten();
     let recovery_prefix = agent_task_service::cook_recovery_command_prefix_for_record(&record);
@@ -1080,7 +1080,9 @@ pub(super) fn cook_diagnose_next_action(
 /// survive the byte-budget trim and give both JSON and human renderers the same
 /// terminal causal answer and exactly one immediately executable action.
 pub(super) fn attach_cook_completion(value: &mut Value, record: &AgentTaskRunRecord) {
-    let Ok(Some(recipe)) = agent_task_service::load_recipe_for_attempt(&record.run_id) else {
+    let Ok(Some(recipe)) =
+        agent_task_service::load_recipe_for_attempt(&record.run_id, Some(record))
+    else {
         return;
     };
     let selected_candidate = record

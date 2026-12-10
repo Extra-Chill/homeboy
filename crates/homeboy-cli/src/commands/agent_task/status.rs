@@ -710,7 +710,7 @@ fn compact_cook_candidate_projection(run_id: &str) -> Value {
 fn recipe_only_status(run_or_cook_id: &str, exact: bool) -> homeboy::core::Result<Option<Value>> {
     let recipe = match agent_task_service::load_recipe(run_or_cook_id) {
         Ok(recipe) => recipe,
-        Err(_) => match agent_task_service::load_recipe_for_attempt(run_or_cook_id)? {
+        Err(_) => match agent_task_service::load_recipe_for_attempt(run_or_cook_id, None)? {
             Some(recipe) => recipe,
             None => return Ok(None),
         },

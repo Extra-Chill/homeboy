@@ -876,7 +876,7 @@ impl ClaimingContinuation {
         crate::agent_task_service::prepare_admitted_recovery_continuation(run)?;
         let recipes = CookRecipeStore::from_current_data_root().unwrap();
         let cook = recipes
-            .load_recipe_for_attempt(run)
+            .load_recipe_for_attempt(run, None)
             .unwrap()
             .unwrap()
             .cook_id;

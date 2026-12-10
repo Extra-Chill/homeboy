@@ -425,12 +425,25 @@ impl CookRecipeStore {
     /// must still declare the attempt. The recipe writers stamp the owner on
     /// every attempt they declare, so a run that names no declaring Cook
     /// belongs to none.
-    pub fn load_recipe_for_attempt(&self, run_id: &str) -> Result<Option<AgentTaskCookRecipe>> {
-        let stamped = self
-            .lifecycle_store()
-            .read_record(run_id)
-            .ok()
-            .and_then(|record| record.metadata["cook_id"].as_str().map(str::to_string));
+    ///
+    /// `record` is `run_id`'s lifecycle record when the caller already read
+    /// it; `None` reads it here, so each caller reads the record at most once
+    /// (#20473).
+    pub fn load_recipe_for_attempt(
+        &self,
+        run_id: &str,
+        record: Option<&agent_task_lifecycle::AgentTaskRunRecord>,
+    ) -> Result<Option<AgentTaskCookRecipe>> {
+        let read_record;
+        let record = match record {
+            Some(record) => Some(record),
+            None => {
+                read_record = self.lifecycle_store().read_record(run_id).ok();
+                read_record.as_ref()
+            }
+        };
+        let stamped =
+            record.and_then(|record| record.metadata["cook_id"].as_str().map(str::to_string));
         let structural =
             agent_task_lifecycle::canonical_control_plane_identities_for_run(run_id, None)
                 .ok()
@@ -1926,8 +1939,12 @@ pub fn recipe_exists(cook_id: &str) -> Result<bool> {
 
 /// Locate an orphaned attempt by its exact durable run ID. This permits an
 /// operator to disambiguate a cook whose retry attempts have different plans.
-pub fn load_recipe_for_attempt(run_id: &str) -> Result<Option<AgentTaskCookRecipe>> {
-    CookRecipeStore::from_current_data_root()?.load_recipe_for_attempt(run_id)
+/// `record` is `run_id`'s lifecycle record when the caller already read it.
+pub fn load_recipe_for_attempt(
+    run_id: &str,
+    record: Option<&agent_task_lifecycle::AgentTaskRunRecord>,
+) -> Result<Option<AgentTaskCookRecipe>> {
+    CookRecipeStore::from_current_data_root()?.load_recipe_for_attempt(run_id, record)
 }
 
 /// The run that superseded Cook attempt `run_id`, for readers that hold only
@@ -1952,7 +1969,7 @@ pub fn cook_attempt_gate_dependency_scopes(
         .ok()
         .and_then(|record| record.metadata["cook_id"].as_str().map(str::to_string))
         .and_then(|cook_id| load_recipe(&cook_id).ok())
-        .or_else(|| load_recipe_for_attempt(run_id).ok().flatten())?;
+        .or_else(|| load_recipe_for_attempt(run_id, None).ok().flatten())?;
     serde_json::from_value::<crate::agent_task_gate::VerifyGateOptions>(recipe.gate_policy)
         .ok()?
         .dependency_scopes(repository_root)
@@ -2842,20 +2859,20 @@ pub fn continuation_state_in_store(
     cook_id: &str,
     run_id: &str,
 ) -> Result<CookContinuationState> {
-    let lifecycle_store = store.lifecycle_store();
-    observe_continuation_state(&lifecycle_store, cook_id, run_id)
-}
-
-/// The single continuation reader. Both the state query and the claim preflight
-/// resolve through this, so they can never disagree about the same attempt.
-fn observe_continuation_state(
-    lifecycle_store: &agent_task_lifecycle::AgentTaskLifecycleStore,
-    cook_id: &str,
-    run_id: &str,
-) -> Result<CookContinuationState> {
-    let Ok(record) = lifecycle_store.read_record(run_id) else {
+    let Ok(record) = store.lifecycle_store().read_record(run_id) else {
         return Ok(CookContinuationState::Absent);
     };
+    observe_continuation_state(&record, cook_id)
+}
+
+/// The single continuation reader, over the attempt's already-read record.
+/// The state query, the claim preflight and Cook settlement all resolve
+/// through this, so they can never disagree about the same attempt.
+pub(crate) fn observe_continuation_state(
+    record: &agent_task_lifecycle::AgentTaskRunRecord,
+    cook_id: &str,
+) -> Result<CookContinuationState> {
+    let run_id = record.run_id.as_str();
     let work = record.cook_continuation_work();
     let state = continuation_state(work);
     if matches!(
@@ -2912,7 +2929,7 @@ pub fn preflight_continuation_claim(
             )]),
         ));
     }
-    let state = observe_continuation_state(&lifecycle_store, cook_id, run_id)?;
+    let state = continuation_state_in_store(&store, cook_id, run_id)?;
     let admitted = if rearm {
         state == CookContinuationState::Failed
     } else {
@@ -3063,11 +3080,23 @@ pub fn cook_subject_run_id(cook_or_attempt_id: &str) -> Result<String> {
 /// is promotion authority, not continuation authority: a failed gate-feedback
 /// attempt must remain the source of the next retry.
 pub fn resolve_cook_continuation_run_id(cook_or_attempt_id: &str) -> Result<String> {
-    resolve_cook_continuation_run_id_in_store(
+    resolve_cook_continuation_in_store(
         &CookRecipeStore::from_current_data_root()?,
         &agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?,
         cook_or_attempt_id,
+        &[],
     )
+    .map(|continuation| continuation.run_id)
+}
+
+/// The attempt a Cook continues from, with the lifecycle record the
+/// resolution read for it, so a caller planning on that attempt does not
+/// read it again (#20473). `record` is `None` when the attempt has no
+/// readable lifecycle record.
+#[derive(Debug, Clone)]
+pub struct CookContinuationSubject {
+    pub run_id: String,
+    pub record: Option<agent_task_lifecycle::AgentTaskRunRecord>,
 }
 
 /// [`resolve_cook_continuation_run_id`] against explicitly injected durable
@@ -3078,20 +3107,28 @@ pub fn resolve_cook_continuation_run_id(cook_or_attempt_id: &str) -> Result<Stri
 /// another home would select an attempt this recipe has never declared — which
 /// is exactly the mismatch the guard below reports, only sourced from the wrong
 /// installation (#7505).
-pub fn resolve_cook_continuation_run_id_in_store(
+///
+/// `read` holds the lifecycle records the caller already read; the resolution
+/// reads only the records it needs that are not among them.
+pub fn resolve_cook_continuation_in_store(
     store: &CookRecipeStore,
     lifecycle_store: &agent_task_lifecycle::AgentTaskLifecycleStore,
     cook_or_attempt_id: &str,
-) -> Result<String> {
+    read: &[&agent_task_lifecycle::AgentTaskRunRecord],
+) -> Result<CookContinuationSubject> {
     let recipe = match store.load_recipe(cook_or_attempt_id) {
         // A Cook ID can also be its original attempt's run ID. In that case the
         // Cook alias remains authoritative and must select the current candidate.
         Ok(recipe) => recipe,
         Err(cook_error) => {
+            let record = read_once(lifecycle_store, read, cook_or_attempt_id);
             store
-                .load_recipe_for_attempt(cook_or_attempt_id)?
+                .load_recipe_for_attempt(cook_or_attempt_id, record.as_ref())?
                 .ok_or(cook_error)?;
-            return Ok(cook_or_attempt_id.to_string());
+            return Ok(CookContinuationSubject {
+                run_id: cook_or_attempt_id.to_string(),
+                record,
+            });
         }
     };
     let run_id =
@@ -3118,7 +3155,20 @@ pub fn resolve_cook_continuation_run_id_in_store(
             None,
         ));
     }
-    Ok(continuation_source_run_id(lifecycle_store, &recipe, run_id))
+    Ok(continuation_source(lifecycle_store, &recipe, run_id, read))
+}
+
+/// Run `run_id`'s lifecycle record: the caller's copy when `read` holds it,
+/// otherwise one read of the store (`None` when it has no readable record).
+pub(crate) fn read_once(
+    lifecycle_store: &agent_task_lifecycle::AgentTaskLifecycleStore,
+    read: &[&agent_task_lifecycle::AgentTaskRunRecord],
+    run_id: &str,
+) -> Option<agent_task_lifecycle::AgentTaskRunRecord> {
+    match read.iter().find(|record| record.run_id == run_id) {
+        Some(record) => Some((*record).clone()),
+        None => lifecycle_store.read_record(run_id).ok(),
+    }
 }
 
 /// A latest cancelled or failed attempt without candidate, gate, or executor
@@ -3126,19 +3176,27 @@ pub fn resolve_cook_continuation_run_id_in_store(
 /// selected so they can be retried. The Cook still owns earlier
 /// attempts. Continue from the newest one that holds a recoverable candidate,
 /// so its promotion and feedback loop can dispatch a fresh retry.
-fn continuation_source_run_id(
+fn continuation_source(
     lifecycle_store: &agent_task_lifecycle::AgentTaskLifecycleStore,
     recipe: &AgentTaskCookRecipe,
     latest_run_id: String,
-) -> String {
+    read: &[&agent_task_lifecycle::AgentTaskRunRecord],
+) -> CookContinuationSubject {
     use homeboy_lifecycle_contract::RunExecutionState;
-    let Ok(latest) = lifecycle_store.read_record(&latest_run_id) else {
-        return latest_run_id;
+    let Some(latest) = read_once(lifecycle_store, read, &latest_run_id) else {
+        return CookContinuationSubject {
+            run_id: latest_run_id,
+            record: None,
+        };
+    };
+    let keep_latest = |latest| CookContinuationSubject {
+        run_id: latest_run_id.clone(),
+        record: Some(latest),
     };
     if agent_task_lifecycle::CookRunState::is_live_attempt_in_store(lifecycle_store, &latest)
         || agent_task_lifecycle::disconnected_runner_recovery_available(&latest)
     {
-        return latest_run_id;
+        return keep_latest(latest);
     }
     let empty_terminal_attempt =
         matches!(
@@ -3157,24 +3215,26 @@ fn continuation_source_run_id(
         || (super::cook_pre_execution::can_replace_pre_execution_attempt(&latest)
             && crate::agent_task_feedback::has_pending(lifecycle_store, &recipe.cook_id))
     {
-        return latest_run_id;
+        return keep_latest(latest);
     }
     recipe
         .attempts
         .iter()
         .rev()
         .filter(|attempt| attempt.run_id != latest_run_id)
-        .find(|attempt| {
-            lifecycle_store
-                .read_record(&attempt.run_id)
-                .is_ok_and(|record| {
-                    let state = agent_task_lifecycle::CookRunState::of(&record);
+        .find_map(|attempt| {
+            read_once(lifecycle_store, read, &attempt.run_id)
+                .filter(|record| {
+                    let state = agent_task_lifecycle::CookRunState::of(record);
                     state.recoverable
                         || state.phase == agent_task_lifecycle::CookRunPhase::Succeeded
                 })
+                .map(|record| CookContinuationSubject {
+                    run_id: attempt.run_id.clone(),
+                    record: Some(record),
+                })
         })
-        .map(|attempt| attempt.run_id.clone())
-        .unwrap_or(latest_run_id)
+        .unwrap_or_else(|| keep_latest(latest))
 }
 
 fn reconstruct_recipe_options(
@@ -3840,6 +3900,7 @@ mod tests {
                     Some("run"),
                     "failed",
                     false,
+                    None,
                 )
                 .unwrap()
             });
@@ -4706,7 +4767,9 @@ mod tests {
         let (store, lifecycle_store) = rooted_stores(&context);
         store.persist_recipe(&recipe()).unwrap();
         assert_eq!(
-            resolve_cook_continuation_run_id_in_store(&store, &lifecycle_store, "cook").unwrap(),
+            resolve_cook_continuation_in_store(&store, &lifecycle_store, "cook", &[])
+                .unwrap()
+                .run_id,
             "run"
         );
 
@@ -4715,7 +4778,9 @@ mod tests {
         persist_recipe_run(&store, &lifecycle_store);
         for id in ["cook", "run"] {
             assert_eq!(
-                resolve_cook_continuation_run_id_in_store(&store, &lifecycle_store, id).unwrap(),
+                resolve_cook_continuation_in_store(&store, &lifecycle_store, id, &[])
+                    .unwrap()
+                    .run_id,
                 "run",
                 "{id}"
             );
@@ -4773,14 +4838,18 @@ mod tests {
 
         fail(false);
         assert_eq!(
-            resolve_cook_continuation_run_id_in_store(&store, &lifecycle_store, "cook").unwrap(),
+            resolve_cook_continuation_in_store(&store, &lifecycle_store, "cook", &[])
+                .unwrap()
+                .run_id,
             "run",
             "a stranded pre-provider retry resumes from the candidate attempt"
         );
 
         fail(true);
         assert_eq!(
-            resolve_cook_continuation_run_id_in_store(&store, &lifecycle_store, "cook").unwrap(),
+            resolve_cook_continuation_in_store(&store, &lifecycle_store, "cook", &[])
+                .unwrap()
+                .run_id,
             "retry",
             "a retryable pre-provider failure is retried"
         );
@@ -4833,8 +4902,9 @@ mod tests {
                 })
                 .unwrap();
             let selected =
-                resolve_cook_continuation_run_id_in_store(&store, &lifecycle_store, "cook")
-                    .unwrap();
+                resolve_cook_continuation_in_store(&store, &lifecycle_store, "cook", &[])
+                    .unwrap()
+                    .run_id;
             assert_eq!(selected, "run");
             assert_eq!(selected, agent_task_lifecycle::resolve_cook_reader_run_id_in_store(
                 &lifecycle_store, "cook",
@@ -4890,7 +4960,9 @@ mod tests {
         assert!(record.latest_executor_evidence.is_some());
         assert_eq!(record.provider_executions_consumed(), 0);
         assert_eq!(
-            resolve_cook_continuation_run_id_in_store(&store, &lifecycle_store, "cook").unwrap(),
+            resolve_cook_continuation_in_store(&store, &lifecycle_store, "cook", &[])
+                .unwrap()
+                .run_id,
             "run"
         );
         assert_eq!(
@@ -4899,7 +4971,9 @@ mod tests {
             "run"
         );
         assert_eq!(
-            resolve_cook_continuation_run_id_in_store(&store, &lifecycle_store, "retry").unwrap(),
+            resolve_cook_continuation_in_store(&store, &lifecycle_store, "retry", &[])
+                .unwrap()
+                .run_id,
             "retry"
         );
     }

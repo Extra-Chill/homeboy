@@ -274,6 +274,8 @@ pub(crate) struct CookRecoveryInputs<'a> {
     pub post_agent_failure: Option<&'a str>,
     /// The attempt whose recorded review form is consulted below.
     pub run_id: &'a str,
+    /// `run_id`'s lifecycle record, as the caller already read it.
+    pub record: Option<&'a agent_task_lifecycle::AgentTaskRunRecord>,
     /// `incomplete_reason` of a recorded review form that declares the task
     /// incomplete. Continuation re-reads that same terminal verdict, so it
     /// can never publish the candidate.
@@ -364,7 +366,7 @@ format!(
             inputs.run_id
         ));
     }
-    if removed_runner_attempt(inputs.run_id) {
+    if inputs.record.is_some_and(removed_runner_attempt) {
         return CookRecoveryStep::Reconcile;
     }
     if inputs.disconnected_runner && !inputs.pending_operator_feedback {
@@ -603,22 +605,19 @@ fn takes_over_stalled_continuation(step: &CookRecoveryStep) -> bool {
 
 /// Read the existing liveness classification without projecting or settling
 /// runner state. Only explicit recovery applies the single-run reconciliation.
-fn removed_runner_attempt(run_id: &str) -> bool {
+fn removed_runner_attempt(record: &agent_task_lifecycle::AgentTaskRunRecord) -> bool {
     let Ok(store) = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment() else {
         return false;
     };
-    agent_task_lifecycle::exact_record(run_id).is_ok_and(|record| {
-        !record.state().is_terminal()
-            && agent_task_lifecycle::observe_runner_job_in_store(&store, &record).is_some_and(
-                |evidence| {
-                    evidence.observation
-                        == agent_task_lifecycle::RunnerJobObservation::RunnerRemoved
-                },
-            )
-            && super::discovery::discover_reconcile_run(record)
-                .liveness
-                .is_some_and(super::discovery::AgentTaskLiveness::is_reconcilable)
-    })
+    !record.state().is_terminal()
+        && agent_task_lifecycle::observe_runner_job_in_store(&store, record).is_some_and(
+            |evidence| {
+                evidence.observation == agent_task_lifecycle::RunnerJobObservation::RunnerRemoved
+            },
+        )
+        && super::discovery::discover_reconcile_run(record.clone())
+            .liveness
+            .is_some_and(super::discovery::AgentTaskLiveness::is_reconcilable)
 }
 
 /// The agent declared the task incomplete: no step that re-reads its verdict
@@ -973,7 +972,7 @@ fn regate_gate_placement(
     run_id: &str,
     inputs: &CookRegateInputs,
 ) -> Result<Option<homeboy_control_plane_contract::ControlPlaneGatePlacement>> {
-    let Some(recipe) = super::load_recipe_for_attempt(run_id)? else {
+    let Some(recipe) = super::load_recipe_for_attempt(run_id, None)? else {
         return Ok(None);
     };
     Ok(Some(
@@ -1090,7 +1089,7 @@ pub trait CookRecoveryPerformer {
                 validate_regate_timeout(run_id, promotion, inputs)?;
             }
         }
-        let recipe = super::load_recipe_for_attempt(run_id)?.ok_or_else(|| {
+        let recipe = super::load_recipe_for_attempt(run_id, None)?.ok_or_else(|| {
             Error::validation_invalid_argument(
                 "regate",
                 "candidate has no recipe",
@@ -1552,7 +1551,7 @@ const RECIPE_ONLY_STATUS: &str = "recipe_only_recovery_required";
 /// admission, no delegated Cook plan). An unknown ID stays on the Cook path so
 /// the planner reports it.
 pub fn recovers_as_run(id: &str) -> Result<bool> {
-    if super::recipe_exists(id)? || super::load_recipe_for_attempt(id)?.is_some() {
+    if super::recipe_exists(id)? || super::load_recipe_for_attempt(id, None)?.is_some() {
         return Ok(false);
     }
     let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
@@ -1574,7 +1573,7 @@ pub fn recovers_as_run(id: &str) -> Result<bool> {
 /// recovers through its owning mission, the same as `recover <cook-id>`;
 /// every other ID is its own target (#20081).
 pub fn resolve_recovery_target(id: &str) -> Result<String> {
-    if super::recipe_exists(id)? || super::load_recipe_for_attempt(id)?.is_some() {
+    if super::recipe_exists(id)? || super::load_recipe_for_attempt(id, None)?.is_some() {
         return Ok(id.to_string());
     }
     let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
@@ -1598,12 +1597,19 @@ fn owning_cook_mission(
 }
 
 pub fn plan_cook_recovery(id: &str) -> Result<CookRecoveryPlan> {
-    plan_cook_recovery_with_probe_policy(id, true)
+    plan_cook_recovery_with_probe_policy(id, true, &[])
 }
 
 /// Plan diagnosis from recorded evidence without inspecting live worktrees or capacity.
-pub fn plan_cook_recovery_recorded(id: &str) -> Result<CookRecoveryPlan> {
-    plan_cook_recovery_with_probe_policy(id, false)
+///
+/// `read` holds the lifecycle records the caller already read (a projection
+/// passes the record it is projecting); the plan reads each other record it
+/// needs at most once (#20473).
+pub fn plan_cook_recovery_recorded(
+    id: &str,
+    read: &[&agent_task_lifecycle::AgentTaskRunRecord],
+) -> Result<CookRecoveryPlan> {
+    plan_cook_recovery_with_probe_policy(id, false, read)
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -1618,25 +1624,34 @@ pub fn recovery_plans_built_for_test() -> usize {
     RECOVERY_PLANS_BUILT.with(std::cell::Cell::get)
 }
 
-fn plan_cook_recovery_with_probe_policy(id: &str, live_probes: bool) -> Result<CookRecoveryPlan> {
+fn plan_cook_recovery_with_probe_policy(
+    id: &str,
+    live_probes: bool,
+    read: &[&agent_task_lifecycle::AgentTaskRunRecord],
+) -> Result<CookRecoveryPlan> {
     #[cfg(any(test, feature = "test-support"))]
     RECOVERY_PLANS_BUILT.with(|built| built.set(built.get() + 1));
     let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
-    if let Ok(record) = store.read_record(id) {
-        if agent_task_lifecycle::cook_cancellation_fence(&store, &record).is_some()
-            && !preserved_fenced_candidate(&record)
+    // The subject's record is read once here and handed to every step of the
+    // plan that asks about it (#20473).
+    let subject = super::cook_recipe::read_once(&store, read, id);
+    if let Some(record) = subject.as_ref() {
+        if agent_task_lifecycle::cook_cancellation_fence(&store, record).is_some()
+            && !preserved_fenced_candidate(record)
         {
             return Ok(fenced_cook_recovery_plan(
                 record.metadata["cook_id"].as_str().unwrap_or(id),
-                record.run_id,
+                record.run_id.clone(),
             ));
         }
-        if let Some(plan) = unmaterialized_cook_recovery_plan(&record) {
+        if let Some(plan) = unmaterialized_cook_recovery_plan(record) {
             return Ok(plan);
         }
-        if capacity_stopped_cook(&record)
+        if capacity_stopped_cook(record)
             && !super::recipe_exists(id)?
-            && super::load_recipe_for_attempt(id)?.is_none()
+            && super::cook_recipe::CookRecipeStore::for_lifecycle_store(&store)
+                .load_recipe_for_attempt(id, Some(record))?
+                .is_none()
         {
             return Ok(CookRecoveryPlan {
                 cook_id: record.metadata["cook_id"].as_str().unwrap_or(id).to_string(),
@@ -1657,7 +1672,9 @@ fn plan_cook_recovery_with_probe_policy(id: &str, live_probes: bool) -> Result<C
             return Ok(fenced_cook_recovery_plan(id, index.latest_run_id));
         }
     }
-    plan_cook_recovery_for_cook(id, live_probes)
+    let mut read = read.to_vec();
+    read.extend(subject.as_ref());
+    plan_cook_recovery_for_cook(&store, id, &read, live_probes)
 }
 
 fn capacity_stopped_cook(record: &agent_task_lifecycle::AgentTaskRunRecord) -> bool {
@@ -1783,35 +1800,53 @@ fn relaunch_unmaterialized_cook(source_id: &str) -> Result<(Value, i32)> {
     Ok((value, 0))
 }
 
-fn plan_cook_recovery_for_cook(id: &str, live_probes: bool) -> Result<CookRecoveryPlan> {
-    let key = resolve_cook_key(id)?;
-    let recipe = super::load_recipe(&key)
-        .or_else(|cook_error| super::load_recipe_for_attempt(&key)?.ok_or(cook_error))?;
-    let run_id = super::resolve_cook_continuation_run_id(&key)?;
-    if !agent_task_lifecycle::run_record_exists_readonly(&run_id)? {
-        // The immutable recipe is durable but its lifecycle record is absent:
-        // continuing the exact attempt materializes it before provider work,
-        // which is what `agent-task status` names for this state.
-        return Ok(CookRecoveryPlan {
-            cook_id: recipe.cook_id,
-            run_id,
-            status: RECIPE_ONLY_STATUS.to_string(),
-            step: CookRecoveryStep::Continue { rearm: false },
-        });
-    }
-    let record = agent_task_lifecycle::exact_record(&run_id)?;
+/// Plan recovery of the Cook `id` names. `read` holds the lifecycle records
+/// already read for this plan.
+fn plan_cook_recovery_for_cook(
+    store: &agent_task_lifecycle::AgentTaskLifecycleStore,
+    id: &str,
+    read: &[&agent_task_lifecycle::AgentTaskRunRecord],
+    live_probes: bool,
+) -> Result<CookRecoveryPlan> {
+    let recipe_store = super::cook_recipe::CookRecipeStore::for_lifecycle_store(store);
+    let key = resolve_cook_key(id, read)?;
+    let key_record = read.iter().copied().find(|record| record.run_id == key);
+    let recipe = recipe_store.load_recipe(&key).or_else(|cook_error| {
+        recipe_store
+            .load_recipe_for_attempt(&key, key_record)?
+            .ok_or(cook_error)
+    })?;
+    let super::cook_recipe::CookContinuationSubject { run_id, record } =
+        super::cook_recipe::resolve_cook_continuation_in_store(&recipe_store, store, &key, read)?;
+    let record = match record {
+        Some(record) => record,
+        None => {
+            if !agent_task_lifecycle::run_record_exists_readonly(&run_id)? {
+                // The immutable recipe is durable but its lifecycle record is
+                // absent: continuing the exact attempt materializes it before
+                // provider work, which is what `agent-task status` names for
+                // this state.
+                return Ok(CookRecoveryPlan {
+                    cook_id: recipe.cook_id,
+                    run_id,
+                    status: RECIPE_ONLY_STATUS.to_string(),
+                    step: CookRecoveryStep::Continue { rearm: false },
+                });
+            }
+            agent_task_lifecycle::exact_record(&run_id)?
+        }
+    };
     let status = agent_task_lifecycle::CookRunState::of(&record)
         .status
         .to_string();
-    let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
-    let pending_feedback = crate::agent_task_feedback::has_pending(&store, &recipe.cook_id);
+    let pending_feedback = crate::agent_task_feedback::has_pending(store, &recipe.cook_id);
     let publication = published_pull_request(&record);
     let step = if publication.is_some() && pending_feedback {
-        let admission = published_feedback_decision(&store, &recipe, live_probes).and_then(|_| {
+        let admission = published_feedback_decision(store, &recipe, live_probes).and_then(|_| {
             if live_probes {
                 super::retry_admission(&run_id)
             } else {
-                super::execution::retry_admission_for_projection(&store, &run_id).map(|_| ())
+                super::execution::retry_admission_for_projection(store, &run_id).map(|_| ())
             }
         });
         match admission {
@@ -1819,7 +1854,7 @@ fn plan_cook_recovery_for_cook(id: &str, live_probes: bool) -> Result<CookRecove
                 replaces_checkpoint: false,
             },
             Err(error) if is_review_rework_budget_spent(&error) => {
-                feedback_budget_handoff(&store, &recipe)
+                feedback_budget_handoff(store, &recipe)
                     .map(|command| CookRecoveryStep::FeedbackHandoff { command })
                     .unwrap_or_else(|| CookRecoveryStep::none(error.message))
             }
@@ -1844,14 +1879,14 @@ fn plan_cook_recovery_for_cook(id: &str, live_probes: bool) -> Result<CookRecove
     } else if super::cook_recipe::abandoned_cook_continuation(&record) {
         CookRecoveryStep::Continue { rearm: false }
     } else {
-        let recipe_store = super::cook_recipe::CookRecipeStore::for_lifecycle_store(&store);
         super::cook_promotion::cook_failure_context_with_probe_policy(
             &recipe_store,
-            &store,
+            store,
             &recipe.cook_id,
             Some(&run_id),
             &status,
             live_probes,
+            Some(&record),
         )
         .and_then(|context| context.recovery_step)
         .unwrap_or_else(|| {
@@ -1882,7 +1917,7 @@ fn plan_cook_recovery_for_cook(id: &str, live_probes: bool) -> Result<CookRecove
             == (CookRecoveryStep::Retry {
                 replaces_checkpoint: false,
             }) {
-        match published_feedback_decision(&store, &recipe, live_probes) {
+        match published_feedback_decision(store, &recipe, live_probes) {
             Ok(_) => step,
             Err(error) => refused_recovery_step(error, live_probes)?,
         }
@@ -2030,7 +2065,7 @@ fn reconcile_regate_refusal(
 /// `Ok` means the owning Cook can take a review rework (or has no
 /// publication, so ordinary recovery decides); an error is the refusal.
 pub fn published_feedback_admission(id: &str) -> Result<()> {
-    let key = resolve_cook_key(id)?;
+    let key = resolve_cook_key(id, &[])?;
     let recipe = super::load_recipe(&key)?;
     let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
     published_feedback_decision(&store, &recipe, true).map(|_| ())
@@ -2135,7 +2170,7 @@ const REVIEW_REWORK_BUDGET_SPENT: &str = "cook_feedback.review_rework_budget";
 /// latest publication pushed to its PR, never a superseded attempt's
 /// candidate. `None` when the Cook has no publication.
 pub fn published_feedback_candidate(id: &str) -> Result<Option<String>> {
-    let key = resolve_cook_key(id)?;
+    let key = resolve_cook_key(id, &[])?;
     let recipe = super::load_recipe(&key)?;
     let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
     let Some((_, _, record)) = latest_published_attempt_before(&store, &recipe, u32::MAX)? else {
@@ -2778,7 +2813,7 @@ fn plan_recovery_step(
             if let Ok(record) = agent_task_lifecycle::exact_record(&run_id) {
                 if agent_task_lifecycle::recorded_store_contention(&record)
                     || (record.state() == homeboy_lifecycle_contract::RunExecutionState::Running
-                        && !removed_runner_attempt(&run_id))
+                        && !removed_runner_attempt(&record))
                 {
                     agent_task_lifecycle::reconcile_status(&run_id)?;
                 }
@@ -2880,7 +2915,8 @@ fn plan_recovery_step(
     }
     if !preflight
         && plan.step == CookRecoveryStep::Reconcile
-        && removed_runner_attempt(&plan.run_id)
+        && agent_task_lifecycle::exact_record(&plan.run_id)
+            .is_ok_and(|record| removed_runner_attempt(&record))
     {
         // Reuse the scoped repair, including its authoritative refresh and
         // postcondition. Then plan from the durable runner.job_lost result so
@@ -2932,7 +2968,7 @@ fn plan_recovery_step(
         }
         let recipe = if super::recipe_exists(id)? {
             super::load_recipe(id)?
-        } else if let Some(recipe) = super::load_recipe_for_attempt(id)? {
+        } else if let Some(recipe) = super::load_recipe_for_attempt(id, None)? {
             recipe
         } else {
             // A Cook whose admission never materialized has no recipe: no
@@ -3709,10 +3745,10 @@ pub(crate) fn matching_no_progress(
 
 fn no_progress_path(id: &str) -> Option<std::path::PathBuf> {
     let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment().ok()?;
-    let key = resolve_cook_key(id).ok()?;
+    let key = resolve_cook_key(id, &[]).ok()?;
     let recipe = super::load_recipe(&key)
         .ok()
-        .or_else(|| super::load_recipe_for_attempt(&key).ok().flatten())?;
+        .or_else(|| super::load_recipe_for_attempt(&key, None).ok().flatten())?;
     Some(store.cook_dir(&recipe.cook_id).join(NO_PROGRESS_MARKER))
 }
 
@@ -3876,17 +3912,35 @@ pub fn with_store_contention_backoff<T>(
 
 /// A batch-child run is recorded with the Cook it belongs to; every other
 /// identifier already names a Cook or one of its attempts.
-fn resolve_cook_key(id: &str) -> Result<String> {
-    if super::load_recipe(id).is_ok() || super::load_recipe_for_attempt(id)?.is_some() {
+/// `read` holds the lifecycle records the caller already read; the
+/// resolution reads only the records it needs that are not among them.
+fn resolve_cook_key(
+    id: &str,
+    read: &[&agent_task_lifecycle::AgentTaskRunRecord],
+) -> Result<String> {
+    let recipes = super::cook_recipe::CookRecipeStore::from_current_data_root()?;
+    if recipes.load_recipe(id).is_ok() {
         return Ok(id.to_string());
     }
-    let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
-    let resolved = agent_task_lifecycle::resolve_cook_reader_run_id_in_store(&store, id)?;
-    if let Some(recipe) = super::load_recipe_for_attempt(&resolved)? {
+    let lifecycle_store = recipes.lifecycle_store();
+    let id_record = super::cook_recipe::read_once(&lifecycle_store, read, id);
+    if recipes
+        .load_recipe_for_attempt(id, id_record.as_ref())?
+        .is_some()
+    {
+        return Ok(id.to_string());
+    }
+    let resolved = agent_task_lifecycle::resolve_cook_reader_run_id_in_store(&lifecycle_store, id)?;
+    let resolved_record = if resolved == id {
+        id_record
+    } else {
+        agent_task_lifecycle::exact_record(&resolved).ok()
+    };
+    if let Some(recipe) = recipes.load_recipe_for_attempt(&resolved, resolved_record.as_ref())? {
         return Ok(recipe.cook_id);
     }
-    agent_task_lifecycle::exact_record(&resolved)
-        .ok()
+    resolved_record
+        .as_ref()
         .and_then(|record| {
             record
                 .metadata
@@ -5139,7 +5193,7 @@ mod tests {
                     };
                     admission_failed_cook(&store, &cook_id, binding, state, "internal.io_error");
                     let context = format!("{cook_id}");
-                    let diagnosed = plan_cook_recovery_recorded(&cook_id).ok();
+                    let diagnosed = plan_cook_recovery_recorded(&cook_id, &[]).ok();
                     let names_recover = diagnosed.as_ref().is_some_and(|plan| {
                         plan.step
                             .next_action("homeboy", &plan.cook_id)
@@ -5187,7 +5241,7 @@ mod tests {
                 "internal.io_error",
             );
 
-            let plan = plan_cook_recovery_recorded(cook_id).unwrap();
+            let plan = plan_cook_recovery_recorded(cook_id, &[]).unwrap();
             assert_eq!(plan.step, CookRecoveryStep::Relaunch);
             let next = plan.step.next_action("homeboy --placement local", cook_id);
             assert_eq!(

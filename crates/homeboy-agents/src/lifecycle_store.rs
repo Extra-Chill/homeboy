@@ -969,6 +969,7 @@ impl AgentTaskLifecycleStore {
     }
 
     pub fn read_record(&self, run_id: &str) -> Result<AgentTaskRunRecord> {
+        count_record_read(run_id);
         let store = self.open_observation_initialized()?;
         let run = store.get_run(run_id)?.ok_or_else(|| {
             Error::validation_invalid_argument(
@@ -2000,6 +2001,28 @@ pub(crate) fn records_decoded_during_for_test(operation: impl FnOnce()) -> usize
 fn count_observation_open() {
     #[cfg(any(test, feature = "test-support"))]
     OBSERVATION_OPENS.with(|opens| opens.set(opens.get() + 1));
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    /// [`AgentTaskLifecycleStore::read_record`] calls on this thread, per run,
+    /// so a test can prove a read path loads each record once (#20473).
+    static RECORD_READS: std::cell::RefCell<std::collections::HashMap<String, usize>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn count_record_read(run_id: &str) {
+    #[cfg(any(test, feature = "test-support"))]
+    RECORD_READS.with(|reads| *reads.borrow_mut().entry(run_id.to_string()).or_default() += 1);
+    #[cfg(not(any(test, feature = "test-support")))]
+    let _ = run_id;
+}
+
+/// [`AgentTaskLifecycleStore::read_record`] calls of `run_id` this thread has
+/// performed.
+#[cfg(any(test, feature = "test-support"))]
+pub fn record_reads_for_test(run_id: &str) -> usize {
+    RECORD_READS.with(|reads| reads.borrow().get(run_id).copied().unwrap_or_default())
 }
 
 /// Observation-store opens this thread has performed through any
