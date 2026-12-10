@@ -4,6 +4,14 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.540.0] - 2026-12-10
+
+### Added
+- report previous_version and shipped changelog entries on deploy results
+
+### Fixed
+- never pass review test when zero commands execute
+
 ## [0.539.0] - 2026-12-10
 
 ### Added
