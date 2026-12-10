@@ -1246,6 +1246,14 @@ fn execute_through_substrate_waits_within(
     }
 }
 
+/// Wait before retrying a Lab gate whose dependency setup failed to reach
+/// the network.
+const LAB_GATE_SETUP_NETWORK_BACKOFF: Duration = if cfg!(test) {
+    Duration::from_millis(10)
+} else {
+    Duration::from_secs(10)
+};
+
 pub(super) fn dispatch(
     cwd: &Path,
     request: &LabGateRequest,
@@ -1304,17 +1312,20 @@ pub(super) fn dispatch(
                 .lab_receipt
                 .as_ref()
                 .is_some_and(|receipt| receipt["retryable"] == true);
-        let retry = failed_setup.map_or(execution_unavailable, |outcome| {
-            outcome.stopped_by_watchdog()
-        });
+        let retry = failed_setup.map_or(execution_unavailable, |outcome| outcome.is_transient());
+        let network = failed_setup.is_some_and(|outcome| outcome.network_failure());
         setup_attempts.extend(result.setup.iter().cloned());
         receipt = Some(result);
-        if !retry
-            || cancelled
-            || supervision.is_some_and(|policy| (policy.is_cancelled)())
-            || attempt == 1
-        {
+        let stopped = || supervision.is_some_and(|policy| (policy.is_cancelled)());
+        if !retry || cancelled || stopped() || attempt == 1 {
             break;
+        }
+        // A network outage gets time to clear before the one retry (#20474).
+        if network {
+            let resume = std::time::Instant::now() + LAB_GATE_SETUP_NETWORK_BACKOFF;
+            while std::time::Instant::now() < resume && !stopped() {
+                std::thread::sleep(Duration::from_millis(250));
+            }
         }
     }
     let receipt = receipt.expect("setup always has an initial attempt");
@@ -2230,7 +2241,7 @@ fn failed_lab_gate_setup_receipt(
         .iter()
         .find(|outcome| outcome.status == homeboy_core::deps::DependencyHydrationStatus::Failed)
     {
-        setup_error.retryable = Some(failed.stopped_by_watchdog());
+        setup_error.retryable = Some(failed.is_transient());
     }
     let mut report = non_execution_report(request, &setup_error);
     report.environment.lab_runner = Some(request.runner_id.clone());
@@ -4132,6 +4143,97 @@ mod tests {
                     assert!(report.failure_evidence.is_none());
                 }
             }
+        });
+    }
+
+    /// #20474: a dependency setup that cannot reach the network is retried
+    /// once, then defers as retryable, names the network and reports the
+    /// errno line instead of npm's leading warnings.
+    #[test]
+    fn network_dependency_setup_failure_retries_then_defers_as_retryable() {
+        struct NetworkSetupTransport {
+            previous: Arc<dyn LabGateTransport>,
+            calls: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl LabGateTransport for NetworkSetupTransport {
+            fn declared_runner(&self, command: &str) -> Result<Option<String>> {
+                self.previous.declared_runner(command)
+            }
+            fn execute(
+                &self,
+                cwd: &Path,
+                request: &LabGateRequest,
+                supervision: Option<&GateSupervision>,
+            ) -> Result<LabGateReceipt> {
+                if request.runner_id != "network-setup-runner" {
+                    return self.previous.execute(cwd, request, supervision);
+                }
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let setup: homeboy_core::deps::DependencyHydrationOutcome =
+                    serde_json::from_value(serde_json::json!({
+                        "schema": "homeboy/dependency-hydration-outcome/v1",
+                        "workspace": "lab_gate_workspace",
+                        "package_root": ".",
+                        "provider_id": "npm",
+                        "command": ["npm", "ci"],
+                        "reason": "install exited with code Some(1): npm ci",
+                        "termination": "exit_failure",
+                        "status": "failed",
+                        "install_attempts": 1,
+                        "exit_code": 1,
+                        "stderr": "npm warn deprecated glob@7.2.3: Old versions of glob are not supported\nnpm error code 1\nnpm error command failed\nnpm error Error: connect ETIMEDOUT 66.6.42.251:443"
+                    }))
+                    .unwrap();
+                let context = runner_context("network-setup-runner");
+                failed_lab_gate_setup_receipt(request, &context, vec![setup], None)
+            }
+        }
+        homeboy_core::test_support::with_isolated_home(|_| {
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            register_lab_gate_transport(Arc::new(NetworkSetupTransport {
+                previous: active_transport(),
+                calls: calls.clone(),
+            }));
+            let temp = tempfile::tempdir().unwrap();
+            repository(temp.path());
+            let environment = AgentTaskGateEnvironmentPolicy {
+                lab_runner: Some("network-setup-runner".to_string()),
+                ..Default::default()
+            };
+
+            let report = run_gate_command_with_timeout(
+                temp.path(),
+                1,
+                "true",
+                AgentTaskGateVisibility::Visible,
+                AgentTaskGateRevealPolicy::FullEvidence,
+                temp.path(),
+                Duration::from_secs(30),
+                &environment,
+                &[],
+            )
+            .expect("setup produces a non-execution report, not candidate failure");
+
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+            assert_eq!(report.status, AgentTaskGateStatus::Unavailable);
+            assert!(!report.non_retryable_lab_failure());
+            let cause = report.non_execution_cause().expect("typed cause");
+            assert!(
+                cause.contains("network failure during dependency setup")
+                    && cause.contains("; retryable"),
+                "{cause}"
+            );
+            let message = report.lab_receipt.as_ref().unwrap()["diagnostic"]["message"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            assert!(
+                message.contains("`npm ci` exited with status 1 after a network failure")
+                    && message
+                        .ends_with("stderr: npm error Error: connect ETIMEDOUT 66.6.42.251:443"),
+                "{message}"
+            );
+            assert!(!message.contains("npm warn"), "{message}");
         });
     }
 

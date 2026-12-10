@@ -736,7 +736,7 @@ pub(super) enum RunsArtifactCommand {
     Get(RunsArtifactGetArgs),
     /// Print a bounded excerpt of a recorded text artifact without downloading a file
     Show(RunsArtifactShowArgs),
-    /// Retrieve one artifact using the bounded opaque handle emitted by `runs evidence`.
+    /// Retrieve one artifact by its `runs evidence` handle or `homeboy://run/.../artifact/...` URI.
     GetHandle(RunsArtifactGetHandleArgs),
     /// Serve a recorded directory artifact with a local static preview URL
     Preview(RunsArtifactPreviewArgs),
@@ -798,9 +798,12 @@ pub struct RunsArtifactAttachOutput {
 
 #[derive(Args, Clone)]
 pub struct RunsArtifactGetArgs {
-    /// Observation run id that owns the artifact
+    /// Observation run id that owns the artifact, or one
+    /// `homeboy://run/<run-id>/artifact/<artifact-id>` URI naming both
     pub run_id: String,
-    /// Artifact id/path token from `homeboy runs artifacts <run-id>`
+    /// Artifact id/path token from `homeboy runs artifacts <run-id>`; omit it
+    /// when the first argument is an artifact URI
+    #[arg(default_value = "", hide_default_value = true)]
     pub artifact_id: String,
     /// Pull the artifact from a connected execution runner daemon
     #[arg(long)]
@@ -836,7 +839,8 @@ pub struct RunsArtifactShowArgs {
 
 #[derive(Args, Clone)]
 pub struct RunsArtifactGetHandleArgs {
-    /// Stable bounded opaque artifact handle emitted by `runs evidence`.
+    /// Stable bounded opaque artifact handle emitted by `runs evidence`, or the
+    /// `homeboy://run/<run-id>/artifact/<artifact-id>` URI failure messages print.
     pub handle: String,
     /// Destination file path. Defaults to Homeboy's download cache.
     #[arg(

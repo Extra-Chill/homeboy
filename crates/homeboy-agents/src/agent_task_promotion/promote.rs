@@ -4248,38 +4248,17 @@ pub(crate) fn gate_setup_outcome_failure(
     // 'pnpm'"), which reads like a missing Homeboy component rather than a
     // missing tool or failed install (#15338). Say what actually happened.
     error.message = format!("{}: {}", error.message, gate_setup_outcome_summary(outcome));
+    if outcome.network_failure() {
+        error.details["problem"] = serde_json::json!("network failure during dependency setup");
+    }
     if classification == "lab_gate_setup" {
-        error.retryable = Some(outcome.stopped_by_watchdog());
+        error.retryable = Some(outcome.is_transient());
         if error.retryable == Some(false) {
             error.details["cause"]["retry_action"] =
                 serde_json::json!(GATE_SETUP_FIX_CONFIGURATION);
         }
     }
     error
-}
-
-/// The stderr line that best explains a failure. Tools commonly print
-/// runtime warnings (e.g. Node `DeprecationWarning`) before the real error, so
-/// prefer a line that looks like an error, then the last meaningful line.
-fn stderr_error_line(stderr: &str) -> Option<&str> {
-    let lines = stderr
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .filter(|line| {
-            !line.contains("DeprecationWarning")
-                && !line.contains("--trace-deprecation")
-                && !line.contains("--trace-warnings")
-        })
-        .collect::<Vec<_>>();
-    lines
-        .iter()
-        .copied()
-        .find(|line| {
-            let lower = line.to_ascii_lowercase();
-            line.contains("ERR_") || lower.starts_with("error") || lower.contains(" error")
-        })
-        .or_else(|| lines.last().copied())
 }
 
 /// One-line operator explanation of a failed dependency hydration outcome.
@@ -4308,16 +4287,14 @@ fn gate_setup_outcome_summary(outcome: &homeboy_core::deps::DependencyHydrationO
             }
         }
     };
-    let last_output = stderr_error_line(&outcome.stderr)
-        .map(|line| format!("stderr: {line}"))
-        .or_else(|| {
-            outcome
-                .stdout
-                .lines()
-                .rev()
-                .find(|line| !line.trim().is_empty())
-                .map(|line| format!("stdout: {}", line.trim()))
-        });
+    let summary = if outcome.network_failure() {
+        format!("{summary} after a network failure")
+    } else {
+        summary
+    };
+    let last_output = outcome
+        .failure_line()
+        .map(|(stream, line)| format!("{stream}: {line}"));
     let cwd = bounded_setup_error_text(&homeboy_core::redaction::redact_string(&outcome.cwd));
     match last_output {
         Some(output) => format!(
