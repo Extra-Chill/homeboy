@@ -1578,7 +1578,11 @@ impl OrchestrationService<LifecycleStoreLookup> {
         let record = &snapshot.record;
         let run_id = record.run_id.as_str();
         let resource = project_snapshot(&snapshot, false)?;
-        let aggregate = durable_read.aggregate;
+        let mut aggregate = durable_read.aggregate;
+        if let Some(aggregate) = &mut aggregate {
+            crate::agent_task_artifacts::resolve_aggregate_runner_evidence(aggregate, &root)
+                .map_err(map_lifecycle_error)?;
+        }
         let aggregate_review = aggregate.as_ref().map(|aggregate| {
             crate::agent_task_aggregate::AgentTaskAggregateReport::from(aggregate.outcomes.clone())
         });

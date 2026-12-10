@@ -41,6 +41,19 @@ pub fn reviewer_facing_aggregate(aggregate: &AgentTaskAggregate) -> AgentTaskAgg
     aggregate
 }
 
+pub(crate) fn resolve_aggregate_runner_evidence(
+    aggregate: &mut AgentTaskAggregate,
+    artifact_root: &std::path::Path,
+) -> homeboy_core::Result<()> {
+    for outcome in &mut aggregate.outcomes {
+        homeboy_core::observation::store::metadata_payloads::resolve_runner_evidence(
+            &mut outcome.metadata,
+            artifact_root,
+        )?;
+    }
+    Ok(())
+}
+
 fn reviewer_facing_typed_artifact(
     typed_artifact: &AgentTaskTypedArtifact,
 ) -> AgentTaskTypedArtifact {

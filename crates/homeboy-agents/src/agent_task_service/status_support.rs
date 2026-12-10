@@ -166,26 +166,45 @@ fn hydrate_homeboy_evidence_ref(
                 truncated: projection["truncated"].as_bool().unwrap_or_default(),
                 bytes_read: projection["bytes_read"].as_u64().and_then(|bytes| usize::try_from(bytes).ok()),
                 omitted_bytes: projection["omitted_bytes"].as_u64(),
-                content: projection.get("content").cloned().unwrap_or_else(|| json!({
-                    "evidence": reference,
-                    "projection": projection,
-                    "summary": "Only this evidence reference was retained; the original runner content is unavailable.",
-                })),
+                content: match projection.get("content") {
+                    Some(content) => homeboy_core::observation::store::metadata_payloads::resolve_runner_evidence_content(
+                        content,
+                        &homeboy_core::paths::artifact_root()?,
+                    )?,
+                    None => json!({
+                        "evidence": reference,
+                        "projection": projection,
+                        "summary": "Only this evidence reference was retained; the original runner content is unavailable.",
+                    }),
+                },
             });
         }
         "aggregate" => match (aggregate, parsed.outcome.as_deref().or(task_id)) {
             (Some(aggregate), Some(task_id)) => {
-                crate::agent_task_artifacts::reviewer_facing_aggregate(aggregate)
+                let mut aggregate =
+                    crate::agent_task_artifacts::reviewer_facing_aggregate(aggregate);
+                if let Some(outcome) = aggregate
                     .outcomes
-                    .into_iter()
+                    .iter_mut()
                     .find(|outcome| outcome.task_id == task_id)
-                    .map(|outcome| json!(outcome))
-                    .unwrap_or_else(|| json!({ "missing_outcome": task_id }))
+                {
+                    homeboy_core::observation::store::metadata_payloads::resolve_runner_evidence(
+                        &mut outcome.metadata,
+                        &homeboy_core::paths::artifact_root()?,
+                    )?;
+                    json!(outcome)
+                } else {
+                    json!({ "missing_outcome": task_id })
+                }
             }
             (Some(aggregate), None) => {
-                json!(crate::agent_task_artifacts::reviewer_facing_aggregate(
-                    aggregate
-                ))
+                let mut aggregate =
+                    crate::agent_task_artifacts::reviewer_facing_aggregate(aggregate);
+                crate::agent_task_artifacts::resolve_aggregate_runner_evidence(
+                    &mut aggregate,
+                    &homeboy_core::paths::artifact_root()?,
+                )?;
+                json!(aggregate)
             }
             (None, _) => json!({ "summary": "aggregate is not available for this run" }),
         },
