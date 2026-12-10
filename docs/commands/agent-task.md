@@ -1994,6 +1994,10 @@ record. A rejection preserves its evidence and permits one repair continuation.
   the terminal finalization status to publication status/action, branch refs, PR
   refs, changed files, and commit/push/publish booleans.
 
+Cook attempt records keep one `proof` with gate evidence in `proof.gates`.
+Command output still includes the proof under both publication fields and
+renders `normalized_gate_results` from `proof.gates` when gates are present.
+
 Extensions and lab runners should delegate PR creation/update and proof assembly
 to this command instead of recreating GitHub publication logic locally.
 

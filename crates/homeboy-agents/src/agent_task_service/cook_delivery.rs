@@ -233,7 +233,7 @@ pub struct CookDeliveryArtifacts {
     /// kept as immutable recovery authority.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_checkpoint: Option<Value>,
-    /// The publication receipt exactly as the publisher recorded it.
+    /// The publication receipt, with shared gate evidence in `proof.gates`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finalization: Option<Value>,
     /// The lease-guarded push receipt.
@@ -1164,10 +1164,12 @@ fn read_publication(
             return None;
         }
         let target = &proof["target"];
-        let verification_passed = finalization
-            .get("normalized_gate_results")
+        let verification_passed = crate::agent_task_finalization::finalization_gates(finalization)
             .and_then(|gates| {
-                serde_json::from_value::<Vec<homeboy_core::gate::HomeboyGateResult>>(gates.clone())
+                gates
+                    .iter()
+                    .map(homeboy_core::gate::HomeboyGateResult::deserialize)
+                    .collect::<std::result::Result<Vec<_>, _>>()
                     .ok()
             })
             .is_some_and(|gates| {

@@ -4,11 +4,36 @@ use homeboy_core::proof::{
     HomeboyProof, HomeboyProofArtifactRef, HomeboyProofEnvironmentDisposition,
     HomeboyProofEnvironmentVariable, HomeboyProofProvenance,
 };
+use serde_json::Value;
 
-pub(super) fn build_finalization_proof(
-    options: &AgentTaskPrFinalizationOptions,
-    gates: Vec<HomeboyGateResult>,
-) -> HomeboyProof {
+/// The canonical gate evidence shared by finalization and publication.
+pub(crate) fn finalization_gates(report: &Value) -> Option<&Vec<Value>> {
+    report.pointer("/proof/gates")?.as_array()
+}
+
+/// Restore the historical command output fields without storing another proof
+/// or gate list. Already-expanded reports and other receipt kinds are unchanged.
+pub fn render_finalization_report(report: &mut Value) {
+    if report["schema"] != super::AGENT_TASK_PR_FINALIZATION_SCHEMA {
+        return;
+    }
+    if report.get("normalized_gate_results").is_none() {
+        if let Some(gates) = finalization_gates(report).filter(|gates| !gates.is_empty()) {
+            report["normalized_gate_results"] = Value::Array(gates.clone());
+        }
+    }
+    for key in ["publication_intent", "publication_proof"] {
+        if report[key].is_object()
+            && report[key].get("proof").is_none()
+            && report["proof"].is_object()
+        {
+            report[key]["proof"] = report["proof"].clone();
+        }
+    }
+}
+
+pub(super) fn build_finalization_proof(options: &AgentTaskPrFinalizationOptions) -> HomeboyProof {
+    let gates = &options.normalized_gate_results;
     let provenance = HomeboyProofProvenance::homeboy_run(options.run_id.clone())
         .source_refs(options.evidence.source_refs.clone());
     let artifacts = options
@@ -17,13 +42,13 @@ pub(super) fn build_finalization_proof(
         .iter()
         .cloned()
         .map(HomeboyProofArtifactRef::uri);
-    let environment = proof_environment_from_gates(&gates);
+    let environment = proof_environment_from_gates(gates);
 
     HomeboyProof::new(
         format!("agent-task-finalization:{}", options.run_id),
         provenance,
     )
-    .gates_requiring_ci_equivalent(gates)
+    .gates_requiring_ci_equivalent(gates.iter().cloned())
     .artifacts(artifacts)
     .environment(environment)
 }

@@ -546,7 +546,7 @@ fn terminal_payload(
         if value.pointer("/publication_intent/target/publication_base_reverified")
             == Some(&Value::Bool(true))
         {
-            value["normalized_gate_results"].as_array()
+            crate::agent_task_finalization::finalization_gates(value)
         } else {
             None
         }
@@ -1133,3 +1133,5 @@ pub(crate) mod tracker;
 #[cfg(test)]
 #[path = "agent_task_notify_tests.rs"]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::test_terminal_payload;
