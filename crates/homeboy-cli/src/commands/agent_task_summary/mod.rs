@@ -120,6 +120,13 @@ fn render_recover_summary(payload: &Value) -> String {
             .unwrap_or_else(|| format!("homeboy agent-task status {run_id} --watch"));
         lines.push(format!("Next: {watch}"));
     }
+    // A detached recovery prints the commands that follow it (#20475).
+    if let Some(status) = string_value(payload, &["status_command"]) {
+        lines.push(format!("Status command: {status}"));
+    }
+    if let Some(watch) = string_value(payload, &["watch_command"]) {
+        lines.push(format!("Watch: {watch}"));
+    }
     // A refused or failed recovery names why and what to run next, so the
     // human summary is never silent about a nonzero exit (#18845).
     if let Some(failure) = payload.get("failure").filter(|value| value.is_object()) {
@@ -176,6 +183,8 @@ fn recover_summary_names_the_admitted_step_job_and_how_to_watch_it() {
         AgentTaskSummaryKind::Recover,
         &serde_json::json!({
             "step": {"kind": "regate"}, "run_id": "cook-attempt-1", "status": "admitted",
+            "status_command": "homeboy agent-task status cook-attempt-1",
+            "watch_command": "homeboy agent-task status cook-attempt-1 --watch",
             "gate_placement": {"kind": "local"},
             "admission": {
                 "status": "admitted", "job_id": "job-1",
@@ -194,6 +203,14 @@ fn recover_summary_names_the_admitted_step_job_and_how_to_watch_it() {
     );
     assert!(
         summary.contains("Next: homeboy agent-task status cook-attempt-1 --watch"),
+        "{summary}"
+    );
+    assert!(
+        summary.contains("Status command: homeboy agent-task status cook-attempt-1\n"),
+        "{summary}"
+    );
+    assert!(
+        summary.contains("Watch: homeboy agent-task status cook-attempt-1 --watch"),
         "{summary}"
     );
     assert!(!summary.contains("Placement: pending"), "{summary}");

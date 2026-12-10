@@ -34,6 +34,7 @@ pub(super) fn recover(args: RecoverArgs) -> CmdResult<Value> {
         admission_timeout: args.admission_timeout,
     };
     let id = args.id.clone();
+    let detach = args.detach;
     let (report, exit_code) =
         match homeboy::core::foreground_wait::with_foreground_wait(policy, || recover_action(args))
         {
@@ -56,10 +57,25 @@ pub(super) fn recover(args: RecoverArgs) -> CmdResult<Value> {
             }
         };
     let exit_code = foreground_stop_exit_code(&report).unwrap_or(exit_code);
+    let report = agent_task_service::ensure_recover_failure_contract(report, exit_code, &id);
     Ok((
-        agent_task_service::ensure_recover_failure_contract(report, exit_code, &id),
+        if detach && exit_code == 0 && report.is_object() {
+            detached_receipt(report, &id)
+        } else {
+            report
+        },
         exit_code,
     ))
+}
+
+/// `--detach` (#20475): the `cook --detach` contract. The receipt names the
+/// durable run the admitted step belongs to and how to follow it.
+fn detached_receipt(mut report: Value, id: &str) -> Value {
+    let run_id = report["run_id"].as_str().unwrap_or(id).to_string();
+    report["run_id"] = Value::from(run_id.as_str());
+    report["status_command"] = Value::from(format!("homeboy agent-task status {run_id}"));
+    report["watch_command"] = Value::from(format!("homeboy agent-task status {run_id} --watch"));
+    report
 }
 
 /// `--replace` whose stopped step has not finished yet admits nothing.
@@ -746,6 +762,9 @@ mod tests {
             (&["--evidence", "accepted"][..], true),
             (&["--review-form", "@form.json"][..], true),
             (&["--wait"][..], true),
+            (&["--regate", "--detach"][..], true),
+            (&["--detach", "--wait"][..], false),
+            (&["--detach", "--preflight"][..], false),
             (&["--wait=45s", "--admission-timeout", "2m"][..], true),
             (&["--wait=bad"][..], false),
             (&["--admission-timeout", "bad"][..], false),
