@@ -15503,6 +15503,7 @@ struct CapturePublishRecoveryPerformer {
     create_count: std::cell::Cell<usize>,
     title: std::cell::RefCell<String>,
     body: std::cell::RefCell<String>,
+    review_executor: Option<SharedAgentTaskExecutor>,
 }
 
 impl CapturePublishRecoveryPerformer {
@@ -15515,11 +15516,16 @@ impl CapturePublishRecoveryPerformer {
             create_count: Default::default(),
             title: Default::default(),
             body: Default::default(),
+            review_executor: None,
         }
     }
 }
 
 impl crate::agent_task_service::CookRecoveryPerformer for CapturePublishRecoveryPerformer {
+    fn review_executor(&self) -> Option<SharedAgentTaskExecutor> {
+        self.review_executor.clone()
+    }
+
     fn preflight_continue_cook(
         &self,
         run_id: &str,
@@ -16334,6 +16340,140 @@ fn review_form_unavailable_stops_for_recover_title_and_leads_with_fixes_line() {
         let body = performer.body.borrow();
         assert!(body.starts_with("Closes #20438\n\n## Summary"), "{body}");
     });
+}
+
+/// A review continuation whose provider writes `outputs` and records the
+/// review-only request it was given (#20482).
+#[derive(Clone)]
+struct RecordingReviewContinuationExecutor {
+    outputs: Value,
+    requests: Arc<std::sync::Mutex<Vec<crate::agent_task::AgentTaskRequest>>>,
+}
+
+impl AgentTaskExecutorAdapter for RecordingReviewContinuationExecutor {
+    fn execute(
+        &self,
+        request: crate::agent_task::AgentTaskRequest,
+        _context: crate::agent_task_scheduler::AgentTaskExecutionContext,
+    ) -> crate::agent_task::AgentTaskOutcome {
+        self.requests.lock().unwrap().push(request.clone());
+        crate::agent_task::AgentTaskOutcome {
+            task_id: request.task_id,
+            status: crate::agent_task::AgentTaskOutcomeStatus::Succeeded,
+            outputs: self.outputs.clone(),
+            metadata: serde_json::json!({ "model": "fixture-review-model" }),
+            ..Default::default()
+        }
+    }
+}
+
+/// #20482: a Cook whose gates are green but whose session ended before its
+/// review gets one review-only continuation. When the continuation writes
+/// the form, the PR carries its conventional title and summary. When it
+/// writes nothing, the Cook stops with the typed `review_missing` reason
+/// rather than a title validation error, and a flagless `recover` runs the
+/// continuation again.
+#[test]
+fn green_cook_with_missing_review_runs_review_continuation_or_stops_review_missing() {
+    for (case, outputs) in [
+        ("reviewed", test_review_form_outputs()),
+        ("empty", serde_json::json!({})),
+    ] {
+        homeboy_core::test_support::with_isolated_home(|_| {
+            let cook_id = format!("cook-20482-{case}");
+            let run_id = format!("{cook_id}-attempt-1");
+            let target = tempfile::tempdir().expect("fixture target");
+            let mut options =
+                batch_cook_options(&cook_id, Arc::new(AcceptedDetachedAttemptDispatcher));
+            options.identity.initial_run_id = run_id.clone();
+            options.identity.initial_plan.tasks[0].executor.model =
+                Some("fixture-model".to_string());
+            options.finalization.title = String::new();
+            persist_initial_recipe(&options).expect("persist recipe");
+            agent_task_lifecycle::submit_plan(&options.identity.initial_plan, Some(&run_id))
+                .expect("submit run");
+            agent_task_lifecycle::record_cook_attempt_in_store(
+                &test_lifecycle_store(),
+                &cook_id,
+                1,
+                &run_id,
+            )
+            .expect("link recipe attempt");
+            // The session ended after the gated candidate: no review form.
+            seed_substantive_candidate_aggregate(
+                &run_id,
+                &options.identity.initial_plan,
+                &target.path().join("candidate.patch"),
+                "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n",
+            );
+            let applied = promotion_with_existing_path(&run_id, target.path());
+            agent_task_lifecycle::record_promotion(
+                &run_id,
+                serde_json::to_value(&applied).unwrap(),
+            )
+            .expect("record verified promotion");
+            let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut performer = CapturePublishRecoveryPerformer::new(applied);
+            performer.review_executor = Some(Arc::new(RecordingReviewContinuationExecutor {
+                outputs: outputs.clone(),
+                requests: requests.clone(),
+            }));
+
+            let outcome = crate::agent_task_service::recover_cook(
+                &cook_id,
+                crate::agent_task_service::CookRecoveryRequest::default(),
+                &performer,
+            );
+
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.len(), 1, "{case}: one review-only continuation");
+            let review = &requests[0];
+            assert_eq!(review.policy.write, "none", "{case}");
+            assert!(review.policy.permits_workspace_read_tool(), "{case}");
+            assert!(review.expected_artifacts.is_empty(), "{case}");
+            assert_eq!(review.inputs["cook_loop"]["review_continuation"], true);
+            match case {
+                "reviewed" => {
+                    let (report, exit_code) = outcome.expect("recover publishes the review");
+                    assert_eq!(exit_code, 0, "{:?}", report.failure);
+                    assert_eq!(
+                        report.step,
+                        crate::agent_task_service::CookRecoveryStep::Publish
+                    );
+                    assert!(performer.created.get());
+                    assert_eq!(
+                        *performer.title.borrow(),
+                        "fix(agent-task): guard the reload render path"
+                    );
+                    let body = performer.body.borrow();
+                    assert!(
+                        body.contains("Close the issue by guarding the reload path."),
+                        "{body}"
+                    );
+                }
+                _ => {
+                    let refusal = match outcome {
+                        Err(error) => {
+                            serde_json::json!({ "message": error.message, "details": error.details })
+                        }
+                        Ok((report, _)) => serde_json::to_value(report.failure).unwrap(),
+                    };
+                    assert_eq!(
+                        refusal["details"]["delivery_blocker"], "review_missing",
+                        "{refusal}"
+                    );
+                    let message = refusal["message"].as_str().unwrap_or_default();
+                    assert!(
+                        message.contains("review_missing")
+                            && message.contains("homeboy agent-task recover <ID>")
+                            && !message.contains("needs a conventional commit subject"),
+                        "{refusal}"
+                    );
+                    assert!(!performer.created.get(), "no PR without a review");
+                }
+            }
+        });
+    }
 }
 
 /// #17775: a gated candidate stopped at `candidate_recoverable` without a pull

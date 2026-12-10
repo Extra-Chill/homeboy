@@ -31,6 +31,11 @@ impl CookRecoveryPerformer for ControlPlaneRecoveryPerformer {
     ) -> Result<Option<Value>> {
         service::admit_recovery_execution_step(report, overrides).map(Some)
     }
+    fn review_executor(&self) -> Option<crate::agent_task_scheduler::SharedAgentTaskExecutor> {
+        Some(Arc::new(
+            crate::agent_task_provider::ExtensionProviderAgentTaskExecutor::discover(),
+        ))
+    }
     fn preflight_continue_cook(&self, id: &str, rearm: bool) -> Result<(Value, i32)> {
         if let Some(preflight) = PREFLIGHT.get() {
             return preflight(id, rearm);

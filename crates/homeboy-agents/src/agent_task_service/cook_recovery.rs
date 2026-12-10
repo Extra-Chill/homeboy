@@ -1051,6 +1051,12 @@ pub trait CookRecoveryPerformer {
     ) -> Result<Option<Value>> {
         Ok(None)
     }
+    /// The provider executor that runs the review-only continuation for a
+    /// gate-green candidate whose review is missing (#20482). A performer
+    /// without one publishes without the continuation.
+    fn review_executor(&self) -> Option<crate::agent_task_scheduler::SharedAgentTaskExecutor> {
+        None
+    }
     /// Validate continuation admission for `run_id` without dispatching a
     /// provider or mutating lifecycle state.
     fn preflight_continue_cook(&self, run_id: &str, rearm: bool) -> Result<(Value, i32)>;
@@ -2722,7 +2728,20 @@ fn recover_cook_once(
             CookRecoveryStep::Reconcile => performer.reconcile(run_id)?,
             CookRecoveryStep::Adopt { candidate_ref } => performer.adopt(run_id, candidate_ref)?,
             CookRecoveryStep::Relaunch => relaunch_unmaterialized_cook(&report.cook_id)?,
-            CookRecoveryStep::Publish => performer.publish(run_id, &publish, false)?,
+            CookRecoveryStep::Publish => {
+                // A flagless recover writes a missing review through the
+                // review continuation before publishing (#20482).
+                if publish.is_empty() {
+                    if let Some(executor) = performer.review_executor() {
+                        super::cook_review_continuation::continue_missing_review_for_recovery(
+                            &report.cook_id,
+                            run_id,
+                            executor,
+                        );
+                    }
+                }
+                performer.publish(run_id, &publish, false)?
+            }
             CookRecoveryStep::Blocked { .. }
             | CookRecoveryStep::None { .. }
             | CookRecoveryStep::NotRecoverable { .. }
