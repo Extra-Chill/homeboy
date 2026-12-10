@@ -264,24 +264,11 @@ pub(crate) fn fetch_run_candidates(
                 if spans.span("promote.acquire").is_some() {
                     return Ok(());
                 }
-                let event_terminal = record
-                    .metadata
-                    .get("runner_job_events")
-                    .and_then(|events| {
-                        serde_json::from_value::<Vec<homeboy_core::api_jobs::JobEvent>>(
-                            events.clone(),
-                        )
-                        .ok()
-                    })
-                    .and_then(|events| {
-                        events
-                            .into_iter()
-                            .filter(|event| {
-                                event.kind == homeboy_core::api_jobs::JobEventKind::Result
-                            })
-                            .map(|event| event.timestamp_ms)
-                            .max()
-                    })
+                let event_terminal = crate::agent_task_lifecycle::RunnerJobTerminal::of(record)
+                    .and_then(|terminal| terminal.result)
+                    .map(|result| result.timestamp_ms)
+                    // An untyped legacy event carries no timestamp.
+                    .filter(|ms| *ms > 0)
                     .and_then(|ms| i64::try_from(ms).ok())
                     .and_then(chrono::DateTime::from_timestamp_millis)
                     .map(|time| time.fixed_offset());

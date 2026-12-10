@@ -305,13 +305,8 @@ pub(super) fn pre_artifact_interruption_phase(
 /// command's terminal result with a zero exit code.
 pub(super) fn runner_reported_success(record: &agent_task_lifecycle::AgentTaskRunRecord) -> bool {
     record.metadata["runner_job_status"] == "succeeded"
-        && record.metadata["runner_job_events"]
-            .as_array()
-            .is_some_and(|events| {
-                events
-                    .iter()
-                    .any(|event| event["kind"] == "result" && event["data"]["exit_code"] == 0)
-            })
+        && agent_task_lifecycle::RunnerJobTerminal::of(record)
+            .is_some_and(|terminal| terminal.result_exit_succeeded())
 }
 
 pub(crate) fn intentional_no_change_from_aggregate(
@@ -581,4 +576,141 @@ pub(super) fn provider_timeout_heartbeat_detail(
         detail.push_str(supervision_detail);
     }
     detail.chars().take(512).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::agent_task_lifecycle::{
+        reconcile_runner_job_snapshot_in_store, record_detached_lab_run_in_store,
+        AgentTaskLifecycleStore, DetachedLabRunRecord,
+    };
+    use homeboy_core::api_jobs::{Job, JobEvent, JobEventKind, JobStatus, RunnerJobLogSnapshot};
+    use serde_json::{json, Value};
+
+    /// Upper bound on a Lab attempt's stored `metadata_json`, whatever its
+    /// runner job logged. The full log lives in the ledger and daemon store.
+    const RECORD_BYTES_BOUND: usize = 16 * 1024;
+    const RUNNER_EVENTS: u64 = 400;
+
+    fn runner_snapshot(status: JobStatus, terminal: (JobEventKind, Value)) -> RunnerJobLogSnapshot {
+        let job_id = uuid::Uuid::from_u128(20498);
+        let envelope = json!({
+            "command": ["homeboy", "agent-task", "run", "--workspace", "/runner/workspace/homeboy"],
+            "cwd": "/runner/workspace/homeboy",
+            "env": {"HOMEBOY_RUN_ID": "lab-run", "PATH": "/usr/local/bin:/usr/bin:/bin"},
+        });
+        let mut events = (1..=RUNNER_EVENTS)
+            .map(|sequence| JobEvent {
+                sequence,
+                job_id,
+                kind: JobEventKind::Progress,
+                timestamp_ms: 1_790_000_000_000 + sequence,
+                message: Some(format!("runner tick {sequence}")),
+                data: Some(json!({"phase": "implementing", "dispatch": envelope})),
+            })
+            .collect::<Vec<_>>();
+        events.push(JobEvent {
+            sequence: RUNNER_EVENTS + 1,
+            job_id,
+            kind: terminal.0,
+            timestamp_ms: 1_790_000_100_000,
+            message: None,
+            data: Some(terminal.1),
+        });
+        RunnerJobLogSnapshot {
+            job: Job {
+                id: job_id,
+                operation: "agent-task".to_string(),
+                status,
+                created_at_ms: 1,
+                updated_at_ms: 2,
+                started_at_ms: Some(1),
+                finished_at_ms: Some(2),
+                event_count: events.len(),
+                source_snapshot: None,
+                path_materialization_plan: None,
+                stale_reason: None,
+                daemon_lease_id: None,
+                target_runner_id: None,
+                target_project_id: None,
+                claim_id: None,
+                claimed_by_runner_id: None,
+                claimed_at_ms: None,
+                claim_expires_at_ms: None,
+                artifacts: Vec::new(),
+                runner_job_projection: None,
+            },
+            events,
+        }
+    }
+
+    /// A Lab attempt stores a bounded runner projection, not its runner job's
+    /// event log, and the terminal readers still answer from it (#20498).
+    #[test]
+    fn lab_run_record_stays_bounded_with_hundreds_of_runner_events() {
+        let context = homeboy_core::test_support::HermeticTestContext::new();
+        let store = AgentTaskLifecycleStore::new(context.path_roots());
+        let command = vec!["homeboy".to_string(), "agent-task".to_string()];
+        let cases = [
+            (
+                "lab-run-20498-failed",
+                runner_snapshot(
+                    JobStatus::Failed,
+                    (
+                        JobEventKind::Error,
+                        json!({
+                            "error": "Remote command failed",
+                            "error_details": {"exit_code": 2, "stderr": "fatal: no such checkout\n"},
+                        }),
+                    ),
+                ),
+            ),
+            (
+                "lab-run-20498-succeeded",
+                runner_snapshot(
+                    JobStatus::Succeeded,
+                    (JobEventKind::Result, json!({"exit_code": 0, "stdout": ""})),
+                ),
+            ),
+        ];
+        for (run_id, snapshot) in &cases {
+            let mut record = record_detached_lab_run_in_store(
+                &store,
+                DetachedLabRunRecord {
+                    run_id,
+                    runner_id: "homeboy-lab",
+                    runner_job_id: &snapshot.job.id.to_string(),
+                    remote_workspace: "/runner/workspace/homeboy",
+                    remote_command: &command,
+                },
+            )
+            .expect("accepted Lab handoff");
+            reconcile_runner_job_snapshot_in_store(&store, &mut record, snapshot)
+                .expect("runner snapshot projects");
+
+            let stored = store
+                .open_observation_readonly()
+                .unwrap()
+                .get_run(run_id)
+                .unwrap()
+                .expect("stored run");
+            let bytes = serde_json::to_vec(&stored.metadata_json).unwrap().len();
+            assert!(
+                bytes < RECORD_BYTES_BOUND,
+                "{run_id} metadata_json is {bytes} bytes"
+            );
+        }
+
+        let failed = store.read_record("lab-run-20498-failed").unwrap();
+        assert_eq!(
+            crate::orchestration::runner_job_failure_blocker(&failed)
+                .expect("runner job failure blocker")
+                .message,
+            "Remote command failed (exit 2): fatal: no such checkout"
+        );
+        assert!(!super::runner_reported_success(&failed));
+        let succeeded = store.read_record("lab-run-20498-succeeded").unwrap();
+        assert!(super::runner_reported_success(&succeeded));
+        assert!(crate::orchestration::runner_job_failure_blocker(&succeeded).is_none());
+    }
 }

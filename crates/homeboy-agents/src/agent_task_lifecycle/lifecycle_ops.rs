@@ -5973,7 +5973,6 @@ where
         "remote_command",
         "runner_execution_record",
         "pre_execution_failure",
-        "runner_job_events",
     ]
     .into_iter()
     .filter_map(|key| {
@@ -5982,6 +5981,12 @@ where
             .get(key)
             .map(|value| (key.to_string(), value.clone()))
     })
+    .chain(RunnerJobTerminal::of(&source).map(|terminal| {
+        (
+            super::runner_job_terminal::RUNNER_JOB_TERMINAL_KEY.to_string(),
+            serde_json::to_value(terminal).expect("runner job terminal serializes"),
+        )
+    }))
     .collect::<serde_json::Map<_, _>>();
     if !retry_origin.is_empty() {
         metadata.insert("retry_origin".to_string(), Value::Object(retry_origin));

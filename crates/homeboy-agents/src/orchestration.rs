@@ -5364,14 +5364,12 @@ fn recorded_terminal_cause_blocker(record: &AgentTaskRunRecord) -> Option<Contro
 
 /// The failing runner job's error event: the remote command's own envelope
 /// diagnostic when it printed one, else the error with its stderr tail.
-fn runner_job_failure_blocker(record: &AgentTaskRunRecord) -> Option<ControlPlaneBlocker> {
+pub(crate) fn runner_job_failure_blocker(
+    record: &AgentTaskRunRecord,
+) -> Option<ControlPlaneBlocker> {
     const STDERR_TAIL_LINES: usize = 5;
-    let data = record.metadata["runner_job_events"]
-        .as_array()?
-        .iter()
-        .rev()
-        .find(|event| event["kind"] == "error")?
-        .get("data")?;
+    let terminal = crate::agent_task_lifecycle::RunnerJobTerminal::of(record)?;
+    let data = terminal.error_data()?;
     let details = &data["error_details"];
     let envelope = details["stdout"].as_str().and_then(|stdout| {
         let start = stdout

@@ -69,6 +69,7 @@ pub(crate) mod run_owner;
 mod run_processes;
 pub mod runner_continuation;
 mod runner_exec;
+mod runner_job_terminal;
 mod terminal_transition;
 mod workspace_authority;
 mod workspace_claims;
@@ -140,6 +141,7 @@ pub use runner_continuation::{
     RunnerAuthority, RunnerContinuationProvider, RunnerJobReconciliation, RunnerLiveJobAuthority,
 };
 pub use runner_exec::*;
+pub(crate) use runner_job_terminal::RunnerJobTerminal;
 pub(crate) use terminal_transition::{
     project_task_state, reset_for_requeue, set_run_state, settle_run, start_run,
     StateWriteAuthority,
