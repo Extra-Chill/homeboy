@@ -3996,6 +3996,21 @@ fn cook_review_dossier_with_stores_and_review_form(
             }));
         }
     }
+    for steer in super::cook_steers(lifecycle_store, &options.identity.cook_id) {
+        let field = |key: &str| steer[key].as_str().unwrap_or_default();
+        evidence.push(AgentTaskReviewEvidence {
+            summary: format!(
+                "Cook steer on {} at {} by {} ({}; {}; SHA-256 `{}`).",
+                field("run_id"),
+                field("timestamp"),
+                field("author"),
+                field("state"),
+                field("delivery_mode"),
+                field("content_sha256")
+            ),
+            url: None,
+        });
+    }
     if let Some(form) = review_form {
         evidence.push(AgentTaskReviewEvidence {
             summary: format!(

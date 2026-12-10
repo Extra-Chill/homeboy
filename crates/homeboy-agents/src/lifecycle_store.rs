@@ -2348,6 +2348,17 @@ fn prepare_record_write(
         .map(serde_json::from_value::<AgentTaskRunRecord>)
         .transpose()
         .map_err(|error| Error::internal_json(error.to_string(), None))?;
+    // Steer receipts are append-only, including across plan materialization
+    // and runner projections that replace attempt metadata.
+    if let Some(stored) = &stored_record {
+        let mut receipts = stored.steers.clone();
+        for receipt in std::mem::take(&mut record.steers) {
+            if !receipts.iter().any(|old| old["id"] == receipt["id"]) {
+                receipts.push(receipt);
+            }
+        }
+        record.steers = receipts;
+    }
     // Unfenced test fixtures seed a state, rather than taking an edge.
     super::cook_run_state::transition_record(
         &record,

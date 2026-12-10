@@ -14,11 +14,13 @@ pub(crate) enum AgentTaskSummaryKind {
     Review,
     Providers,
     Capacity,
+    Steer,
 }
 
 pub(crate) fn agent_task_summary_kind(args: &AgentTaskArgs) -> Option<AgentTaskSummaryKind> {
     match &args.command {
         AgentTaskCommand::Cook(_) => Some(AgentTaskSummaryKind::Cook),
+        AgentTaskCommand::Steer(_) => Some(AgentTaskSummaryKind::Steer),
         AgentTaskCommand::Recover(_) => Some(AgentTaskSummaryKind::Recover),
         AgentTaskCommand::Status(args) if !args.summary => Some(AgentTaskSummaryKind::Status),
         AgentTaskCommand::Diagnose(_) => Some(AgentTaskSummaryKind::Diagnose),
@@ -42,6 +44,22 @@ pub(crate) fn render_agent_task_summary(
         AgentTaskSummaryKind::Review => render_review_summary(payload),
         AgentTaskSummaryKind::Providers => render_providers_summary(payload),
         AgentTaskSummaryKind::Capacity => render_capacity_summary(payload),
+        AgentTaskSummaryKind::Steer => {
+            let effect = match payload["delivery_mode"].as_str()? {
+                "amended_prompt" => "prompt amended",
+                "live_session" => "queued in live session",
+                _ => "queued as continuation input",
+            };
+            let position = payload["queue_position"]
+                .as_u64()
+                .map(|n| format!(", position {n}"))
+                .unwrap_or_default();
+            Some(format!(
+                "steered {} ({}): {effect}{position}",
+                payload["run_id"].as_str()?,
+                payload["state"].as_str()?
+            ))
+        }
     };
     summary.map(|mut summary| {
         let revision = match kind {

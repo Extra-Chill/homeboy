@@ -18,10 +18,6 @@ use crate::connection::{ensure_transport, TransportLifetime};
 #[allow(unused_imports)]
 use super::*;
 
-fn unsupported_daemon_api_method(method: &str) -> Error {
-    Error::internal_unexpected(format!("unsupported daemon API method {method}"))
-}
-
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct DaemonPostOptions {
     pub(super) connection_close: bool,
@@ -52,7 +48,7 @@ fn with_daemon_post_options(request: RequestBuilder, options: DaemonPostOptions)
 }
 
 pub fn daemon_api_get(runner_id: &str, path: &str) -> Result<Value> {
-    daemon_api_request(runner_id, path, "GET")
+    daemon_api_request(runner_id, path, None)
 }
 
 /// Query one known direct-daemon generation without re-resolving ownership.
@@ -160,10 +156,14 @@ pub(crate) fn daemon_api_post_json_for_session_with_timeout(
 }
 
 pub fn daemon_api_post(runner_id: &str, path: &str) -> Result<Value> {
-    daemon_api_request(runner_id, path, "POST")
+    daemon_api_post_json(runner_id, path, &json!({}))
 }
 
-pub(super) fn daemon_api_request(runner_id: &str, path: &str, method: &str) -> Result<Value> {
+pub fn daemon_api_post_json(runner_id: &str, path: &str, payload: &Value) -> Result<Value> {
+    daemon_api_request(runner_id, path, Some(payload))
+}
+
+fn daemon_api_request(runner_id: &str, path: &str, payload: Option<&Value>) -> Result<Value> {
     let runner = load(runner_id)?;
     // Every job, run and artifact routes through the runner's one current session.
     // Transport health, not the full diagnostic report, decides whether to reattach.
@@ -183,10 +183,9 @@ pub(super) fn daemon_api_request(runner_id: &str, path: &str, method: &str) -> R
         .build()
         .map_err(|err| Error::internal_unexpected(format!("build daemon HTTP client: {err}")))?;
     if let Some(local_url) = session.local_url.as_deref() {
-        return match method {
-            "GET" => daemon_get(&client, local_url, path),
-            "POST" => daemon_post(&client, local_url, path, &json!({})),
-            _ => Err(unsupported_daemon_api_method(method)),
+        return match payload {
+            None => daemon_get(&client, local_url, path),
+            Some(payload) => daemon_post(&client, local_url, path, payload),
         };
     }
     Err(Error::validation_invalid_argument(
