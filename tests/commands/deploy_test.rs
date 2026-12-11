@@ -84,6 +84,69 @@ fn release_set_check_is_rejected_before_ref_resolution_or_materialization() {
         .contains("--check cannot be combined with --release-set"));
 }
 
+/// A declared-empty release set is a clean no-op: it never loads the project
+/// (here, one that does not exist) or touches a remote.
+#[test]
+fn empty_release_set_deploy_is_a_clean_no_op() {
+    let manifest = tempfile::NamedTempFile::new().expect("manifest file");
+    std::fs::write(
+        manifest.path(),
+        r#"{"schema":"homeboy/release-set/v1","components":[]}"#,
+    )
+    .expect("manifest");
+
+    let (output, exit_code) = run(deploy_args(|args| {
+        args.project = Some("missing-project".to_string());
+        args.release_set = Some(manifest.path().display().to_string());
+        args.confirm_dangerous = true;
+    }))
+    .expect("an empty release set deploys nothing and succeeds");
+
+    assert_eq!(exit_code, 0);
+    assert!(output.results.is_empty());
+    assert_eq!(output.summary.failed, 0);
+    assert!(output.release_set_identity.is_some());
+}
+
+/// `--emit-release-set` only pins an `--outdated --dry-run` plan.
+#[test]
+fn emit_release_set_requires_an_outdated_dry_run() {
+    for argv in [
+        vec![
+            "homeboy",
+            "deploy",
+            "site",
+            "--outdated",
+            "--emit-release-set",
+            "set.json",
+        ],
+        vec![
+            "homeboy",
+            "deploy",
+            "site",
+            "--dry-run",
+            "--emit-release-set",
+            "set.json",
+        ],
+    ] {
+        assert!(Cli::try_parse_from(&argv).is_err(), "{argv:?}");
+    }
+    let cli = Cli::try_parse_from([
+        "homeboy",
+        "deploy",
+        "site",
+        "--outdated",
+        "--dry-run",
+        "--emit-release-set",
+        "set.json",
+    ])
+    .expect("outdated dry-run may emit a release set");
+    let Commands::Deploy(args) = cli.command else {
+        panic!("expected deploy command");
+    };
+    assert_eq!(args.emit_release_set.as_deref(), Some("set.json"));
+}
+
 fn deploy_args(mut customize: impl FnMut(&mut DeployArgs)) -> DeployArgs {
     let mut args = DeployArgs {
         command: None,
@@ -107,6 +170,7 @@ fn deploy_args(mut customize: impl FnMut(&mut DeployArgs)) -> DeployArgs {
         allow_downgrade: false,
         head: false,
         release_set: None,
+        emit_release_set: None,
         requested_ref: None,
         tagged: false,
         target: None,
@@ -114,6 +178,7 @@ fn deploy_args(mut customize: impl FnMut(&mut DeployArgs)) -> DeployArgs {
         resolved_refs: BTreeMap::new(),
         preflighted_source_paths: BTreeMap::new(),
         preflighted_component_identities: BTreeMap::new(),
+        pinned_release_assets: BTreeMap::new(),
     };
     customize(&mut args);
     args

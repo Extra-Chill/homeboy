@@ -25,6 +25,7 @@ mod provider;
 pub mod provider_impl;
 mod receipt;
 mod release_layout;
+mod release_set_pin;
 mod release_source;
 mod route;
 mod safety_and_artifact;
@@ -41,8 +42,8 @@ pub use types::sha256_file;
 pub use types::{
     compare_deployed_versions, parse_bulk_component_ids, ComponentDeployResult, ComponentStatus,
     DeployConfig, DeployControlPlaneLineage, DeployOrchestrationResult, DeploySummary,
-    MultiDeployResult, MultiDeploySummary, PreparedDeployArtifact, PreparedDeployProjection,
-    ProjectDeployResult, ReleaseState, ReleaseStateStatus, SkipReason,
+    MultiDeployResult, MultiDeploySummary, PinnedReleaseAsset, PreparedDeployArtifact,
+    PreparedDeployProjection, ProjectDeployResult, ReleaseState, ReleaseStateStatus, SkipReason,
 };
 // `homeboy project status` classifies a component's release state from cached git data.
 pub use planning::calculate_release_state;
@@ -54,6 +55,8 @@ pub(crate) use planning::{bucket_release_states, classify_release_state};
 // The CLI selects a deployment target explicitly and `homeboy-release` names it
 // when projecting a release deployment, so this crosses the boundary.
 pub use route::DeployTarget;
+// `homeboy deploy --outdated --dry-run --emit-release-set` pins the planned set.
+pub use release_set_pin::plan_release_set;
 
 /// Resolve an exact component source reference for a caller-owned preflight.
 /// The resolver is shared with deploy materialization so acceptance criteria do

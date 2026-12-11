@@ -407,6 +407,7 @@ fn release_deployment_config(
         resolved_refs,
         preflighted_source_paths,
         preflighted_component_identities,
+        pinned_release_assets: Default::default(),
         prepared_projection: Some(projection),
         tagged: false,
         prepared_artifact: Some(prepared_artifact),

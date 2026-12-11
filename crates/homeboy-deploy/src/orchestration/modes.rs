@@ -488,7 +488,10 @@ fn planned_deploy_ref(component: &Component, config: &DeployConfig) -> Result<Op
         .map(|branch| format!("{} (HEAD)", branch)));
     }
 
-    let tag = latest_deploy_tag(component, config.expected_version.as_deref())?;
+    let tag = match config.pinned_release_asset(&component.id) {
+        Some(pin) => pin.tag.clone(),
+        None => latest_deploy_tag(component, config.expected_version.as_deref())?,
+    };
     let tag_sha = homeboy_core::engine::command::run_in_optional(
         path,
         "git",
