@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.544.7] - 2026-12-11
+
+### Fixed
+- serialize task-URL Cook admission with durable slice reservations
+
 ## [0.544.6] - 2026-12-11
 
 ### Changed
