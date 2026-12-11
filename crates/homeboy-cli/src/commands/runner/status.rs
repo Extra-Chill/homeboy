@@ -19,123 +19,133 @@ use super::types::{
 
 const DEFAULT_STATUS_SESSION_LIMIT: usize = 20;
 
+fn render_admission_status(
+    text: &mut String,
+    summary: &runner::RunnerAdmissionSummary,
+    operator: Option<&RunnerOperatorSummary>,
+) {
+    text.push_str(&format!(
+        "{}: {}\nAdmission: {}\nActive jobs: {}\nDaemon: {} ({})\n",
+        summary.runner_id,
+        summary
+            .readiness_state
+            .as_deref()
+            .unwrap_or(if summary.connected {
+                "connected"
+            } else {
+                "disconnected"
+            }),
+        if summary.reasons.is_empty() {
+            if summary.accepting_jobs {
+                "accepting jobs".to_string()
+            } else {
+                "not accepting jobs".to_string()
+            }
+        } else {
+            summary.reasons.join(", ")
+        },
+        summary
+            .active_job_count
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "unknown".to_string()),
+        summary
+            .daemon_build_identity
+            .as_deref()
+            .unwrap_or("unknown build"),
+        if !summary.daemon_lease_verdict.freshness_observed {
+            "freshness unobserved"
+        } else if summary.daemon_fresh {
+            "fresh"
+        } else {
+            "stale"
+        },
+    ));
+    if let Some(age) = summary.daemon_lease_verdict.observation_age_ms {
+        text.push_str(&format!("Observation age: {:.1}s\n", age as f64 / 1000.0));
+    }
+    if let Some(pressure) = &summary.pressure {
+        let percent = |value: Option<u32>| {
+            value
+                .map(|n| format!("{:.2}%", n as f64 / 100.0))
+                .unwrap_or_else(|| "unknown".to_string())
+        };
+        text.push_str(&format!(
+            "Pressure: CPU {}, IO {}, memory {}\n",
+            percent(pressure.cpu.filter(|_| !pressure.load_fallback)),
+            percent(pressure.io),
+            percent(pressure.memory)
+        ));
+        if let Some(load) = pressure.observed_load_per_cpu {
+            text.push_str(&format!(
+                "Load: {:.2} per CPU (5 min)\n",
+                load as f64 / 10_000.0
+            ));
+        }
+        if let Some(limits) = &pressure.pressure_thresholds {
+            text.push_str(&format!(
+                "Pressure thresholds: IO {}%, memory {}%, fallback load {:.2} per CPU\n",
+                limits.io,
+                limits.memory,
+                f64::from(limits.load_per_cpu) / 100.0,
+            ));
+            if pressure.admission_reason.as_deref() == Some("pressure") {
+                if let Some(description) = pressure.refusal_summary(limits) {
+                    text.push_str(&format!("Pressure over limit: {description}\n"));
+                }
+            }
+        }
+        if let Some(consumers) = pressure.pressured_consumers() {
+            text.push_str(&render_consumers(consumers));
+        }
+        if let Some(reservation) = &pressure.reservation {
+            text.push_str(&format!("Blocking reservation: {reservation}\n"));
+        }
+    } else {
+        text.push_str("Pressure: unknown\n");
+    }
+    let lease = &summary.daemon_lease_verdict;
+    if !lease.fresh || !lease.lease_published {
+        text.push_str(&format!(
+            "Blocking lease: {} ({})\n",
+            lease.generation_id.as_deref().unwrap_or("unknown"),
+            if lease.lease_published {
+                "not fresh"
+            } else {
+                "not published"
+            }
+        ));
+    }
+    let skew = operator.and_then(|operator| operator.skew.as_ref());
+    text.push_str(&format!("skew={}\n", skew_label(skew)));
+    let action = operator
+        .filter(|operator| operator.skew.as_ref().is_some_and(|skew| skew.is_skewed()))
+        .map(|operator| &operator.next_action)
+        .or(summary.next_action.as_ref());
+    if let Some(action) = action {
+        text.push_str(&format!("Next: {action}\n"));
+    }
+}
+
 pub(super) fn render_human_status(output: &RunnerOutput) -> String {
     let mut text = String::new();
     if let Some(summary) = &output.extra.admission_summary {
-        text.push_str(&format!(
-            "{}: {}\nAdmission: {}\nActive jobs: {}\nDaemon: {} ({})\n",
-            summary.runner_id,
-            summary
-                .readiness_state
-                .as_deref()
-                .unwrap_or(if summary.connected {
-                    "connected"
-                } else {
-                    "disconnected"
-                }),
-            if summary.reasons.is_empty() {
-                if summary.accepting_jobs {
-                    "accepting jobs".to_string()
-                } else {
-                    "not accepting jobs".to_string()
-                }
-            } else {
-                summary.reasons.join(", ")
-            },
-            summary
-                .active_job_count
-                .map(|n| n.to_string())
-                .unwrap_or_else(|| "unknown".to_string()),
-            summary
-                .daemon_build_identity
-                .as_deref()
-                .unwrap_or("unknown build"),
-            if !summary.daemon_lease_verdict.freshness_observed {
-                "freshness unobserved"
-            } else if summary.daemon_fresh {
-                "fresh"
-            } else {
-                "stale"
-            },
-        ));
-        if let Some(age) = summary.daemon_lease_verdict.observation_age_ms {
-            text.push_str(&format!("Observation age: {:.1}s\n", age as f64 / 1000.0));
-        }
-        if let Some(pressure) = &summary.pressure {
-            let percent = |value: Option<u32>| {
-                value
-                    .map(|n| format!("{:.2}%", n as f64 / 100.0))
-                    .unwrap_or_else(|| "unknown".to_string())
-            };
-            text.push_str(&format!(
-                "Pressure: CPU {}, IO {}, memory {}\n",
-                percent(pressure.cpu.filter(|_| !pressure.load_fallback)),
-                percent(pressure.io),
-                percent(pressure.memory)
-            ));
-            if let Some(load) = pressure.observed_load_per_cpu {
-                text.push_str(&format!(
-                    "Load: {:.2} per CPU (5 min)\n",
-                    load as f64 / 10_000.0
-                ));
+        let full_operator = match &output.extra.connection {
+            Some(RunnerConnectionOutput::Status(report)) => {
+                Some(operator_summary(report, Some(summary)))
             }
-            if let Some(limits) = &pressure.pressure_thresholds {
-                text.push_str(&format!(
-                    "Pressure thresholds: IO {}%, memory {}%, fallback load {:.2} per CPU\n",
-                    limits.io,
-                    limits.memory,
-                    f64::from(limits.load_per_cpu) / 100.0,
-                ));
-                if pressure.admission_reason.as_deref() == Some("pressure") {
-                    if let Some(description) = pressure.refusal_summary(limits) {
-                        text.push_str(&format!("Pressure over limit: {description}\n"));
-                    }
-                }
-            }
-            if let Some(consumers) = pressure.pressured_consumers() {
-                text.push_str(&render_consumers(consumers));
-            }
-            if let Some(reservation) = &pressure.reservation {
-                text.push_str(&format!("Blocking reservation: {reservation}\n"));
-            }
-        } else {
-            text.push_str("Pressure: unknown\n");
-        }
-        let lease = &summary.daemon_lease_verdict;
-        if !lease.fresh || !lease.lease_published {
-            text.push_str(&format!(
-                "Blocking lease: {} ({})\n",
-                lease.generation_id.as_deref().unwrap_or("unknown"),
-                if lease.lease_published {
-                    "not fresh"
-                } else {
-                    "not published"
-                }
-            ));
-        }
-        if let Some(action) = &summary.next_action {
-            text.push_str(&format!("Next: {action}\n"));
-        }
+            _ => None,
+        };
+        let operator = output
+            .extra
+            .operator_summary
+            .as_ref()
+            .or(full_operator.as_ref());
+        render_admission_status(&mut text, summary, operator);
     } else {
-        if let Some(RunnerConnectionOutput::Status(report)) = &output.extra.connection {
-            let row = RunnerOutput {
-                extra: RunnerExtra {
-                    admission_summary: Some(report.admission_summary()),
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            text.push_str(&render_human_status(&row));
-        }
         for report in &output.extra.sessions {
-            let row = RunnerOutput {
-                extra: RunnerExtra {
-                    admission_summary: Some(report.admission_summary()),
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            text.push_str(&render_human_status(&row));
+            let admission = report.admission_summary();
+            let operator = operator_summary(report, Some(&admission));
+            render_admission_status(&mut text, &admission, Some(&operator));
         }
         for summary in output
             .extra
@@ -143,7 +153,11 @@ pub(super) fn render_human_status(output: &RunnerOutput) -> String {
             .iter()
             .chain(output.extra.operator_summaries.iter())
         {
-            text.push_str(&format!("{}: {}\n", summary.identity, summary.state));
+            let skew = skew_label(summary.skew.as_ref());
+            text.push_str(&format!(
+                "{}: {} | skew={skew}\n",
+                summary.identity, summary.state
+            ));
             for risk in &summary.risk {
                 text.push_str(&format!("Blocker: {risk}\n"));
             }
@@ -184,8 +198,7 @@ pub(super) fn status(id: Option<&str>, full: bool) -> CmdResult<RunnerOutput> {
         // `--full` adds the session detail behind it.
         let admission_summary = Some(admission_snapshot.summary);
         if !full {
-            let operator_summary =
-                operator_summary_with_admission(&report, admission_summary.as_ref());
+            let operator_summary = operator_summary(&report, admission_summary.as_ref());
             return Ok((
                 RunnerOutput {
                     command: "runner.status".to_string(),
@@ -243,7 +256,7 @@ pub(super) fn status(id: Option<&str>, full: bool) -> CmdResult<RunnerOutput> {
         let sessions = sessions
             .iter()
             .take(DEFAULT_STATUS_SESSION_LIMIT)
-            .map(operator_summary)
+            .map(|report| operator_summary(report, None))
             .collect::<Vec<_>>();
         return Ok((
             RunnerOutput {
@@ -808,7 +821,10 @@ fn full_status_projections(
     )
 }
 
-pub(super) fn operator_summary(report: &RunnerStatusReport) -> RunnerOperatorSummary {
+pub(super) fn operator_summary(
+    report: &RunnerStatusReport,
+    admission: Option<&runner::RunnerAdmissionSummary>,
+) -> RunnerOperatorSummary {
     let mut risk = Vec::new();
     if !report.connected {
         risk.push("disconnected".to_string());
@@ -832,40 +848,25 @@ pub(super) fn operator_summary(report: &RunnerStatusReport) -> RunnerOperatorSum
     if let Some(reason) = report.observation_degraded_reason() {
         risk.push(format!("degraded: {reason}"));
     }
-    if let Some(warning) = report.stale_daemon.as_ref() {
-        let controller = warning
-            .controller_homeboy_build_identity
-            .as_deref()
-            .map(str::to_string)
-            .unwrap_or_else(|| homeboy_product_identity::build_identity().display);
-        risk.push(format!(
-                "compatibility_skew{}: controller `{controller}`; configured executable `{}`; daemon `{}`",
-                warning
-                    .compatibility_reason
-                    .map(|reason| format!(" ({reason})"))
-                    .unwrap_or_default(),
-                warning.job_command_binary_build_identity.as_deref().unwrap_or(&warning.job_command_binary_version),
-                warning.active_daemon_control_plane_build_identity.as_deref().unwrap_or(&warning.active_daemon_control_plane_version),
-            ));
-    }
+    let skew = report.version_skew();
+    let next_action = terminal_daemon_ownership_diagnostic(report)
+        .or_else(|| {
+            skew.as_ref()
+                .and_then(|skew| skew.next_action(&report.runner_id))
+        })
+        .or_else(|| admission.and_then(|admission| admission.next_action.clone()))
+        .unwrap_or_else(|| report.status_action().render_command());
     RunnerOperatorSummary {
         identity: bounded_status_text(&report.runner_id),
         state: format!("{:?}", report.state).to_ascii_lowercase(),
         risk,
-        next_action: terminal_daemon_ownership_diagnostic(report)
-            .unwrap_or_else(|| report.status_action().render_command()),
+        skew,
+        next_action,
     }
 }
 
-fn operator_summary_with_admission(
-    report: &RunnerStatusReport,
-    admission: Option<&runner::RunnerAdmissionSummary>,
-) -> RunnerOperatorSummary {
-    let mut summary = operator_summary(report);
-    if let Some(action) = admission.and_then(|admission| admission.next_action.as_ref()) {
-        summary.next_action = action.clone();
-    }
-    summary
+pub(super) fn skew_label(skew: Option<&runner::RunnerVersionSkew>) -> String {
+    skew.map_or_else(|| "unverified".to_string(), ToString::to_string)
 }
 
 fn bounded_status_text(value: &str) -> String {

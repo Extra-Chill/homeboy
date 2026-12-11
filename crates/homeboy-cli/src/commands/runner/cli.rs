@@ -113,6 +113,9 @@ pub(super) enum RunnerCommand {
         artifact_policy: Option<String>,
     },
     /// List all configured runners
+    #[command(
+        after_help = "drift: daemon vs. its configured build\nskew: daemon version vs. controller version"
+    )]
     List {
         /// Include full runner configuration, sessions, and environment.
         ///
