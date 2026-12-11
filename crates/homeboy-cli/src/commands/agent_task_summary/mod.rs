@@ -1506,10 +1506,15 @@ fn render_status_summary(payload: &Value) -> Option<String> {
         } else {
             lines.push(format!("Blocker: {blocker}"));
         }
-        // A failed gate's bounded output excerpt (#16218): the command alone
-        // does not say why it failed.
-        if let Some(output) =
-            string_value(payload, &["blocker", "output"]).filter(|output| !output.trim().is_empty())
+        // Render a blocker excerpt only if there is no recorded per-gate
+        // output above. The blocker may repeat a longer copy of the same log.
+        if let Some(output) = string_value(payload, &["blocker", "output"])
+            .filter(|output| !output.trim().is_empty())
+            .filter(|_| {
+                payload["gate_failures"]
+                    .as_array()
+                    .is_none_or(Vec::is_empty)
+            })
         {
             lines.push("Output:".to_string());
             lines.extend(output.lines().map(|line| format!("  {line}")));
@@ -1592,12 +1597,7 @@ fn recorded_gate_and_hydration_lines(payload: &Value) -> Vec<String> {
             lines.extend(tail.lines().map(|line| format!("  {line}")));
         }
     }
-    for failure in payload
-        .get("gate_failures")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
+    for failure in payload["gate_failures"].as_array().into_iter().flatten() {
         let exit = failure["exit_code"]
             .as_i64()
             .map(|code| format!(" (exit {code})"))
@@ -1610,12 +1610,7 @@ fn recorded_gate_and_hydration_lines(payload: &Value) -> Vec<String> {
             string_value(failure, &["gate"]).unwrap_or("gate"),
             string_value(failure, &["reason"]).unwrap_or("failed"),
         ));
-        if let Some(tail) = string_value(failure, &["output_tail"]) {
-            lines.extend(tail.lines().map(|line| format!("  {line}")));
-        }
-        if let Some(artifact) = string_value(failure, &["artifact"]) {
-            lines.push(format!("  Full output: {artifact}"));
-        }
+        lines.extend(gate_output_lines(failure));
     }
     for step in payload
         .get("dependency_hydration_steps")
@@ -1635,6 +1630,23 @@ fn recorded_gate_and_hydration_lines(payload: &Value) -> Vec<String> {
             string_value(step, &["command"]).unwrap_or_default(),
             step["exit_code"].as_i64().unwrap_or_default(),
         ));
+    }
+    lines
+}
+
+/// Render the excerpt and a full artifact retrieval command, when recorded.
+pub(crate) fn gate_output_lines(gate: &Value) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(tail) = string_value(gate, &["output_tail"]) {
+        lines.extend(tail.lines().map(|line| format!("    {line}")));
+        if let Some(artifact) = string_value(gate, &["artifact"])
+            .filter(|artifact| homeboy::core::artifact_ref::parse_artifact_uri(artifact).is_some())
+        {
+            let uri = homeboy::core::error::posix_quote_arg(artifact);
+            lines.push(format!(
+                "    Full output: homeboy runs artifact get-handle {uri}"
+            ));
+        }
     }
     lines
 }

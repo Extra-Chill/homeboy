@@ -8669,10 +8669,13 @@ fn real_failed_gate_is_visible_in_diagnose_and_failure_only_evidence() {
     with_temp_home(|| {
         let run_id = "run-real-gate-output";
         agent_task_lifecycle::submit_plan(&test_plan(), Some(run_id)).unwrap();
+        let verdict = r#"{"pass":false,"reason":"broken fixture"}"#;
         let output = std::process::Command::new("sh")
             .args([
                 "-c",
-                "printf 'FAIL broken fixture\\n'; printf 'Error: ENOENT fixture\\n' >&2; exit 7",
+                r#"printf 'FAIL broken fixture\n%s\n' "$1"; printf 'Error: ENOENT fixture\n' >&2; i=0; while [ "$i" -lt 25 ]; do echo cleanup; i=$((i+1)); done >&2; exit 7"#,
+                "verify",
+                verdict,
             ])
             .output()
             .unwrap();
@@ -8729,6 +8732,13 @@ fn real_failed_gate_is_visible_in_diagnose_and_failure_only_evidence() {
             let tail = gate["output_tail"].as_str().unwrap();
             assert!(tail.contains("FAIL broken fixture"), "{value}");
             assert!(tail.contains("Error: ENOENT fixture"));
+            assert!(tail.lines().count() <= 20);
+            let summary = value["summary"].as_str().unwrap();
+            assert!(
+                summary.lines().any(|line| line.trim() == verdict),
+                "{summary}"
+            );
+            assert!(summary.contains("homeboy runs artifact get-handle homeboy://run/lab-gate-fixture/artifact/output"), "{summary}");
             assert_eq!(
                 gate["artifact"],
                 "homeboy://run/lab-gate-fixture/artifact/output"
@@ -8743,7 +8753,7 @@ fn real_failed_gate_is_visible_in_diagnose_and_failure_only_evidence() {
 }
 
 #[test]
-fn diagnose_names_each_failed_gate_on_one_line_and_its_command_once() {
+fn diagnose_shows_gate_output_and_keeps_its_full_command_only_in_json() {
     std::thread::Builder::new()
         .stack_size(32 * 1024 * 1024)
         .spawn(|| {
@@ -8795,7 +8805,10 @@ fn assert_one_line_gate_diagnosis() {
     .stdout_envelope()
     .summary_text()
     .unwrap();
-    assert!(human.lines().count() <= 5, "{human}");
+    assert!(
+        human.contains("Use '--' to separate paths from revisions"),
+        "{human}"
+    );
     assert!(
         human.contains(
             "exit 128  fatal: ambiguous argument 'origin/trunk...HEAD': unknown revision"
@@ -8988,13 +9001,74 @@ fn assert_dependency_setup_artifact(
             &value,
         )
         .unwrap();
-        // Diagnose keeps one line per gate; the tail stays in `dependency_setup`.
-        assert!(human.contains(tail_hint), "{human}");
         for rendered in [diagnosis["summary"].as_str().unwrap(), &human] {
+            assert!(rendered.contains(tail_hint), "{rendered}");
             assert!(rendered.contains(error_line), "{rendered}");
             assert!(rendered.contains(&packages.join(", ")), "{rendered}");
         }
     });
+}
+
+#[test]
+fn status_human_shows_phpunit_failure_before_cleanup_noise() {
+    let stdout = format!(
+        "PHPUnit 11.0\nThere was 1 failure:\n\n1) ParserTest::testRejectsEmptyInput\nFailed asserting that true is false.\n\n/work/tests/ParserTest.php:42\n\nFAILURES!\nTests: 12, Assertions: 18, Failures: 1.\n{}",
+        "cleaning up fixture\n".repeat(30)
+    );
+    let human = render_failed_gate_status(&stdout);
+    for expected in [
+        "ParserTest::testRejectsEmptyInput",
+        "Failed asserting that true is false.",
+        "Full output: homeboy runs artifact get-handle homeboy://run/gate-job/artifact/output",
+    ] {
+        assert!(human.contains(expected), "{human}");
+    }
+    assert!(!human.contains("PHPUnit 11.0"), "{human}");
+}
+
+#[test]
+fn status_human_falls_back_to_the_last_non_empty_gate_output_lines() {
+    let stdout = (1..=30)
+        .map(|n| format!("step {n:02}\n\n"))
+        .collect::<String>();
+    let human = render_failed_gate_status(&stdout);
+    assert!(
+        human.contains("step 29") && human.contains("step 30"),
+        "{human}"
+    );
+    assert!(!human.contains("step 10"), "{human}");
+}
+
+fn render_failed_gate_status(stdout: &str) -> String {
+    let mut human = String::new();
+    with_temp_home(|| {
+        let run_id = "run-failed-gate-status-human";
+        agent_task_lifecycle::submit_plan(&test_plan(), Some(run_id)).unwrap();
+        agent_task_lifecycle::record_promotion(
+            run_id,
+            json!({
+                "schema": "homeboy/agent-task-promotion-report/v1",
+                "status": "gate_failed",
+                "deterministic_gates": [{
+                    "id": "verify", "status": "failed", "exit_code": 1,
+                    "command": "verify", "stdout": stdout,
+                    "lab_receipt": {"artifact_ref": "homeboy://run/gate-job/artifact/output"}
+                }]
+            }),
+        )
+        .unwrap();
+        let (value, _) = status(StatusArgs {
+            run_id: run_id.into(),
+            ..Default::default()
+        })
+        .unwrap();
+        human = crate::commands::agent_task_summary::render_agent_task_summary(
+            crate::commands::agent_task_summary::AgentTaskSummaryKind::Status,
+            &value,
+        )
+        .unwrap();
+    });
+    human
 }
 
 #[test]
@@ -9082,7 +9156,7 @@ fn status_human_renders_gate_failure_output_and_hydration_steps() {
         for line in [
             "Gate gate-1#1: accepted_inherited_failure (exit 1): the baseline failed the same way",
             "  Could not find /tmp/wordpress-tests-lib/includes/functions.php",
-            "  Full output: homeboy://run/lab-gate/artifact/output",
+            "Full output: homeboy runs artifact get-handle homeboy://run/lab-gate/artifact/output",
         ] {
             assert!(human.contains(line), "{human}");
         }

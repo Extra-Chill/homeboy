@@ -1610,8 +1610,8 @@ mod gate_failure_projection_tests {
             } else {
                 assert_eq!(failure["command"], "cargo test");
                 let tail = failure["output_tail"].as_str().unwrap();
-                assert_eq!(tail.lines().count(), 40);
-                assert!(tail.starts_with("line 11\n"));
+                assert_eq!(tail.lines().count(), 20);
+                assert!(tail.starts_with("line 31\n"));
             }
             let summary = diagnose_value["summary"].as_str().unwrap();
             assert!(summary.contains("verify#1"));
