@@ -4780,6 +4780,97 @@ fn workflow_siblings_stop_on_one_red_baseline_without_dispatch() {
     });
 }
 
+/// A base gate whose dependency resolver refused a partial graph judged
+/// nothing, even with a green suite summary. The Cook stops at a retryable
+/// pre-execution failure naming the gate's error line, never `baseline_red`,
+/// and a retry runs the baseline again instead of reusing it (#20597).
+#[test]
+fn environment_failed_baseline_is_a_retryable_stop_not_baseline_red() {
+    homeboy_core::test_support::with_isolated_home(|home| {
+        let (_remote, _source, root, destination) = behind_explicit_cwd_destination();
+        let _capacity =
+            homeboy_core::observation::disk_budget::test_seam::ample_disk_capacity_for_test(
+                root.path(),
+            );
+        let counter = home.path().join("baseline-counter");
+        let base = homeboy_core::git::head_sha(&destination).unwrap();
+        let command = "echo run >> \"$BASELINE_COUNTER\"; \
+            echo \"Error: 1 declared validation dependency(ies) could not be resolved: dep-a\" >&2; \
+            echo \"Error: Refusing to continue with a partial dependency graph.\" >&2; \
+            echo \"[test-results] Total: 613, Passed: 613, Failed: 0, Skipped: 0\"; exit 1"
+            .to_string();
+        let dispatches = Arc::new(AtomicUsize::new(0));
+        let lifecycle = test_lifecycle_store();
+        let recipes = CookRecipeStore::for_lifecycle_store(&lifecycle);
+        let mut options = batch_cook_options(
+            "environment-base",
+            Arc::new(BatchAttemptDispatcher {
+                barrier: Arc::new(Barrier::new(1)),
+                entered: dispatches.clone(),
+                fail: true,
+            }),
+        );
+        options.workspace.to_worktree = destination.display().to_string();
+        options.workspace.source_worktree_path = Some(destination.clone());
+        options.identity.initial_plan.tasks[0].workspace.root =
+            Some(destination.display().to_string());
+        options.identity.initial_plan.tasks[0].metadata =
+            serde_json::json!({"worktree_provision": {"kind": "explicit_cwd"}});
+        options.gates.verify = vec![command];
+        options
+            .gates
+            .gate_environment
+            .variables
+            .insert("BASELINE_COUNTER".into(), counter.display().to_string());
+        options.gates.hydrate_dependencies = false;
+        options.gates.gate_environment.hydrate_dependencies = false;
+        let result = super::super::CookService::run(
+            options.clone(),
+            super::super::CookRuntime::production(Arc::new(UnusedExecutor), &recipes, &lifecycle),
+        )
+        .unwrap();
+        assert_eq!(
+            result.value.status,
+            CookStatus::PreExecutionFailure,
+            "{:#?}",
+            result.value
+        );
+        let attempt = lifecycle
+            .read_record(result.value.latest_run_id.as_deref().unwrap())
+            .unwrap();
+        assert!(
+            attempt.metadata["cook_gate_baseline"].is_null(),
+            "{:#?}",
+            attempt.metadata
+        );
+        let failure = &attempt.metadata["pre_execution_failure"];
+        assert_eq!(failure["phase"], "baseline_gate_admission", "{failure:#?}");
+        assert_eq!(failure["details"]["classification"], "environment");
+        let message = failure["message"].as_str().unwrap();
+        assert!(
+            message.contains(&format!("on base {base}"))
+                && message.contains("could not be resolved: dep-a"),
+            "{message}"
+        );
+        // `status` and `diagnose` render this diagnostic as the blocker.
+        let blocker = crate::orchestration::project_in_store(&lifecycle, &attempt)
+            .unwrap()
+            .blocker
+            .expect("recorded failure diagnostic");
+        assert!(
+            blocker.message.contains("could not be resolved: dep-a"),
+            "{blocker:?}"
+        );
+        // A retry asks the same admission again: it re-runs the base gate.
+        let store = lifecycle.open_observation_initialized().unwrap();
+        let error = super::super::cook_baseline::admit_base_gates(&options, &store, &base)
+            .expect_err("environment failure is not cached");
+        assert_eq!(error.retryable, Some(true));
+        assert_eq!(dispatches.load(Ordering::SeqCst), 0);
+        assert_eq!(std::fs::read_to_string(counter).unwrap(), "run\nrun\n");
+    });
+}
+
 #[test]
 fn cook_baseline_admission_reuses_completed_observation_across_cooks() {
     use crate::agent_task_gate::{
