@@ -80,17 +80,21 @@ fn step_cooks(view: &Value) -> Vec<Value> {
     };
     let entry = |step: &str, record: &Value| {
         let run_id = record["run_id"].as_str()?;
+        // Workflow steps expose status; foreach items still expose their phase.
+        let status = record["status"]
+            .as_str()
+            .or_else(|| record["phase"].as_str());
         let state = record["outcome"]
             .as_str()
-            .filter(|_| record["phase"] == "done")
+            .filter(|_| !matches!(status, Some("running" | "pending")))
             .or_else(|| record["run"]["state"].as_str())
-            .or_else(|| record["phase"].as_str());
+            .or(status);
         let mut cook = json!({
             "cook_id": run_id,
             "run_id": run_id,
             "step": step,
             "state": state,
-            "phase": record["run"]["phase"].as_str().or_else(|| record["phase"].as_str()),
+            "phase": record["run"]["phase"].as_str().or(status),
             "candidate": Value::Null,
             "pr_url": Value::Null,
             "next_action": format!("homeboy agent-task status {run_id}"),
@@ -324,8 +328,8 @@ mod tests {
         let status = status_view(&json!({
             "instance": "wf-x", "workflow": "x", "status": "failed",
             "steps": {
-                "triage": {"phase": "done", "outcome": "succeeded"},
-                "fix": {"phase": "done", "outcome": "failed", "run_id": "wf-x-fix-cook-1"}
+                "triage": {"status": "succeeded", "outcome": "succeeded"},
+                "fix": {"status": "failed", "outcome": "failed", "run_id": "wf-x-fix-cook-1"}
             }
         }));
         let cooks = status["cooks"].as_array().unwrap();
