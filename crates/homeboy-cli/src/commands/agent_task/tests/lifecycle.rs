@@ -8793,7 +8793,12 @@ fn real_failed_gate_is_visible_in_diagnose_and_failure_only_evidence() {
                 summary.lines().any(|line| line.trim() == verdict),
                 "{summary}"
             );
-            assert!(summary.contains("homeboy runs artifact get-handle homeboy://run/lab-gate-fixture/artifact/output"), "{summary}");
+            assert!(
+                summary.contains(
+                    "Full output: homeboy runs artifact show run-real-gate-output gate-log-"
+                ),
+                "{summary}"
+            );
             assert_eq!(
                 gate["artifact"],
                 "homeboy://run/lab-gate-fixture/artifact/output"
