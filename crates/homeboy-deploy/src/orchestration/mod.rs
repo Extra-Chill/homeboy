@@ -170,9 +170,7 @@ pub(super) fn prepare_components(
     let config = &effective_config;
     validate_preflighted_component_identities(&loaded.deployable, config)?;
     validate_supported_build_configs(&loaded.deployable)?;
-    if super::release_source::deploys_from_release(&project, config) {
-        super::release_source::bind_release_sources(&mut loaded.deployable)?;
-    }
+    super::release_source::bind_release_sources(&project, config, &mut loaded.deployable)?;
 
     // In check mode, components whose required extensions are missing are skipped
     // (not hard-failed) so the read-only diff still reports everything else.
