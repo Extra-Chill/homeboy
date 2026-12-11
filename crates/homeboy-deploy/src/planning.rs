@@ -59,10 +59,12 @@ pub(super) fn format_bytes(bytes: u64) -> String {
 // Helper Functions
 // =============================================================================
 
-/// Components selected for deploy, plus the remote versions planning already
-/// probed (only `--outdated` probes them) so callers do not probe again.
+/// Components selected for deploy or package preview, plus the remote versions
+/// planning already probed (only `--outdated` probes them).
 pub(super) struct PlannedComponents {
     pub(crate) components: Vec<Component>,
+    /// Non-shipping rows retained only for a complete release package preview.
+    pub(crate) preview_only: HashMap<String, String>,
     pub(crate) remote_versions: Option<HashMap<String, String>>,
 }
 
@@ -85,8 +87,32 @@ pub(super) fn plan_components(
     );
     validate_deploy_plan(config, &plan)?;
 
+    let mut preview_only = HashMap::new();
+    let components = if super::release_source::previews_release_packages(project, config) {
+        plan.plan
+            .steps
+            .iter()
+            .filter_map(|step| {
+                let id = step.input_as::<String>("component_id")?;
+                let component = plan.components.get(&id)?;
+                match step.status {
+                    PlanStepStatus::Ready => Some(component.clone()),
+                    PlanStepStatus::Skipped
+                        if super::release_source::uses_release_package(component) =>
+                    {
+                        preview_only.insert(id, step.skip_reason.clone().unwrap_or_default());
+                        Some(component.clone())
+                    }
+                    _ => None,
+                }
+            })
+            .collect()
+    } else {
+        plan.ready_components()
+    };
     Ok(PlannedComponents {
-        components: plan.ready_components(),
+        components,
+        preview_only,
         remote_versions: plan.remote_versions,
     })
 }

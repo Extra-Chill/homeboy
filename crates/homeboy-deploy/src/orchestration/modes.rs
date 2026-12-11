@@ -3,12 +3,13 @@ use std::path::Path;
 
 use homeboy_core::component::{resolve_component_scope, Component, ScopeCommand};
 use homeboy_core::error::{Error, Result};
-use homeboy_core::git::release_download::ReleaseArtifactLease;
+use homeboy_core::git::release_download::{ReleaseArtifactLease, ReleaseArtifactStore};
 use homeboy_core::project::Project;
 use homeboy_core::server::SshClient;
 
 use super::super::execution::{
-    rejects_unbound_artifact, release_artifact_plan, ReleaseArtifactPlan, UNBOUND_ARTIFACT,
+    rejects_unbound_artifact, release_artifact_plan, resolve_planned_release_artifact,
+    ReleaseArtifactPlan, UNBOUND_ARTIFACT,
 };
 use super::super::orchestration_ref_checkout::resolve_exact_ref;
 use super::super::orchestration_tag_checkout::{
@@ -16,11 +17,11 @@ use super::super::orchestration_tag_checkout::{
 };
 use super::super::planning::{
     calculate_component_status_with_git_cache, calculate_release_state, ExtensionSkippedComponent,
-    GitProbeCache,
+    GitProbeCache, PlannedComponents,
 };
 use super::super::types::{
-    ComponentDeployResult, ComponentStatus, DeployArtifactSource, DeployConfig,
-    DeployOrchestrationResult, DeploySummary,
+    compare_deployed_versions, ComponentDeployResult, ComponentStatus, DeployArtifactSource,
+    DeployConfig, DeployOrchestrationResult, DeploySummary,
 };
 
 /// Check mode: return component status without building or deploying.
@@ -301,6 +302,103 @@ fn export_preview_package(
             .map_err(|error| io_error(error.error))?;
     }
     destination.canonicalize().map_err(io_error)
+}
+
+/// Export release packages without running the build or apply lifecycle.
+pub(super) fn run_release_package_preview(
+    planned: &PlannedComponents,
+    project: &Project,
+    base_path: &str,
+    config: &DeployConfig,
+    store: &mut ReleaseArtifactStore,
+) -> Result<DeployOrchestrationResult> {
+    let mut results = Vec::with_capacity(planned.components.len());
+    for component in &planned.components {
+        let local = super::super::planning::local_deploy_version(component);
+        let remote = planned
+            .remote_versions
+            .as_ref()
+            .and_then(|versions| versions.get(&component.id));
+        if !super::super::release_source::uses_release_package(component) {
+            results.extend(
+                run_dry_run_mode(
+                    std::slice::from_ref(component),
+                    &local
+                        .map(|version| (component.id.clone(), version))
+                        .into_iter()
+                        .collect(),
+                    &remote
+                        .map(|version| (component.id.clone(), version.clone()))
+                        .into_iter()
+                        .collect(),
+                    project,
+                    base_path,
+                    config,
+                )?
+                .results,
+            );
+            continue;
+        }
+        let not_shipping = planned.preview_only.get(&component.id);
+        let tag = if let Some(installed) = remote.filter(|version| {
+            compare_deployed_versions(local.as_deref(), Some(version))
+                == ComponentStatus::BehindRemote
+        }) {
+            // A remote ahead of the latest release will not be downgraded.
+            // Preview the package that will still be installed after deploy.
+            deploy_tag_for_version(component, installed)?
+        } else {
+            match release_artifact_plan(component, config, false, false) {
+                ReleaseArtifactPlan::Reuse { tag, .. } => tag,
+                ReleaseArtifactPlan::LocalBuild { reason } => {
+                    return Err(Error::invalid_argument_for(
+                        "deploy_source",
+                        reason,
+                        &component.id,
+                    ));
+                }
+            }
+        };
+        let artifact = resolve_planned_release_artifact(component, config, &tag, store)?;
+        let root = homeboy_core::extension::build::cache::directory()
+            .ok_or_else(|| Error::internal_io("Build cache directory is unavailable", None))?;
+        let path = export_preview_package(&root, &artifact.path, &artifact.sha256)?;
+        let mut row = ComponentDeployResult::new_for_project(component, project, base_path)
+            .with_status(if not_shipping.is_some() {
+                "current"
+            } else {
+                "planned"
+            })
+            .with_versions(local, remote.cloned())
+            .with_deployed_ref(artifact.tag.clone())
+            .with_artifact_source(DeployArtifactSource::ReleaseAsset)
+            .with_artifact_path(Some(path.display().to_string()));
+        row.content_key = Some(artifact.sha256.clone());
+        if crate::route::resolve(project, &component.id, config)
+            == crate::route::DeployTarget::Server
+        {
+            if let Some(disclosure) =
+                crate::route::server_route_disclosure(component, project, config)
+            {
+                row.warnings.push(disclosure);
+            }
+        }
+        if let Some(reason) = not_shipping {
+            row.warnings.push(format!("outdated selection: {reason}"));
+        } else {
+            row = row.with_deployment_log(component, remote.cloned(), Some(&path));
+        }
+        results.push(row);
+    }
+    Ok(DeployOrchestrationResult {
+        summary: DeploySummary {
+            total: results.len() as u32,
+            failed: results.iter().filter(|row| row.status == "failed").count() as u32,
+            ..DeploySummary::default()
+        },
+        results,
+        deploy_run_id: None,
+    })
 }
 
 /// Plan-only dry-run mode: return planned results without building or deploying.
