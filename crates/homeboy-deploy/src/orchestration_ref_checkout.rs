@@ -638,6 +638,9 @@ fn rebase_source_path(value: &str, original_root: &Path, materialized_root: &Pat
 }
 
 fn validate_component_source(component: &Component) -> Result<()> {
+    if component.deploy_config().is_command_deploy() {
+        return Err(unsupported_command_source(component));
+    }
     if component.is_file_component() {
         return Err(unsupported_source(
             component,
@@ -651,6 +654,13 @@ fn validate_component_source(component: &Component) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+pub(super) fn unsupported_command_source(component: &Component) -> Error {
+    unsupported_source(
+        component,
+        "deploy_strategy 'command' runs a host-owned command instead of packaging the selected tree",
+    )
 }
 
 fn unsupported_source(component: &Component, reason: &str) -> Error {

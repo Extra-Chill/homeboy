@@ -76,6 +76,7 @@ pub(super) fn plan_components(
     project: &Project,
     base_path: &str,
     client: &SshClient,
+    command_versions: &crate::command_target::CommandTargets,
 ) -> Result<PlannedComponents> {
     let plan = plan_component_deploys(
         config,
@@ -84,6 +85,7 @@ pub(super) fn plan_components(
         project,
         base_path,
         client,
+        command_versions,
     );
     validate_deploy_plan(config, &plan)?;
 
@@ -151,6 +153,7 @@ pub(super) fn plan_component_deploys(
     project: &Project,
     base_path: &str,
     client: &SshClient,
+    command_versions: &crate::command_target::CommandTargets,
 ) -> DeployComponentPlan {
     let components = all_components
         .iter()
@@ -200,7 +203,11 @@ pub(super) fn plan_component_deploys(
         let remote_versions =
             fetch_remote_versions_for_project(all_components, Some(project), base_path, client)
                 .versions;
-        steps.extend(plan_outdated_steps(all_components, &remote_versions));
+        steps.extend(plan_outdated_steps(
+            all_components,
+            &remote_versions,
+            command_versions,
+        ));
         probed_remote_versions = Some(remote_versions);
     } else if config.behind_upstream {
         let mut git_probe_cache = GitProbeCache::default();
@@ -268,11 +275,15 @@ pub(super) fn local_deploy_version(component: &Component) -> Option<String> {
 pub(super) fn plan_outdated_steps(
     all_components: &[Component],
     remote_versions: &HashMap<String, String>,
+    command_versions: &crate::command_target::CommandTargets,
 ) -> Vec<PlanStep> {
     all_components
         .iter()
         .map(|component| {
-            let local_version = local_deploy_version(component);
+            let local_version = command_versions
+                .get(&component.id)
+                .map(|target| target.version.clone())
+                .or_else(|| local_deploy_version(component));
             let remote_version = remote_versions.get(&component.id).cloned();
             let version_status =
                 compare_deployed_versions(local_version.as_deref(), remote_version.as_deref());
@@ -884,13 +895,14 @@ pub(super) fn load_project_components_with_projection(
             continue;
         }
 
-        // Git-deploy and file-deploy components don't need a build artifact
-        let is_git_deploy = loaded.deploy_strategy.as_deref() == Some("git");
-        let is_file_deploy = loaded.deploy_strategy.as_deref() == Some("file");
+        let uses_build_artifact = loaded.deploy_config().uses_build_artifact();
+        if loaded.deploy_config().is_command_deploy() {
+            loaded.build_artifact = None;
+        }
 
         // Resolve effective artifact (component value OR extension pattern).
         //
-        // Skipped for git/file deploys, which ignore the artifact entirely — they
+        // Skipped for strategies that ignore the build artifact entirely — they
         // must not be blocked by an artifact-ownership conflict they never
         // consult. For everyone else, two linked extensions declaring different
         // `artifact_pattern`s is now a hard error instead of a HashMap-order coin
@@ -909,7 +921,7 @@ pub(super) fn load_project_components_with_projection(
         // declares: extension *installation* is checked only when resolution
         // genuinely comes up empty, turning that into an actionable "missing
         // extension" diagnosis instead of gating on the full declared set.
-        let effective_artifact = if is_git_deploy || is_file_deploy {
+        let effective_artifact = if !uses_build_artifact {
             None
         } else {
             match component::resolve_artifact(&loaded) {
@@ -957,21 +969,14 @@ pub(super) fn load_project_components_with_projection(
         };
 
         match effective_artifact {
-            Some(artifact) if !is_git_deploy && !is_file_deploy => {
+            Some(artifact) => {
                 let resolved_artifact =
                     homeboy_core::paths::resolve_path_string(&loaded.local_path, &artifact);
                 loaded.build_artifact = Some(resolved_artifact);
                 deployable.push(loaded);
             }
-            _ if is_git_deploy => {
-                // Git-deploy components are deployable without an artifact
-                deployable.push(loaded);
-            }
-            _ if is_file_deploy => {
-                // File-deploy components use local_path as the artifact — no build needed
-                deployable.push(loaded);
-            }
-            Some(_) | None => {
+            None if !uses_build_artifact => deployable.push(loaded),
+            None => {
                 // Skip - component is intentionally non-deployable
                 homeboy_core::log_status!(
                     "deploy",
@@ -1257,6 +1262,7 @@ mod tests {
             &project(),
             "/var/www/example",
             &ssh_client(),
+            &HashMap::new(),
         );
 
         assert_eq!(plan.plan.kind, PlanKind::Deploy);
@@ -1284,6 +1290,7 @@ mod tests {
             &project(),
             "/var/www/example",
             &ssh_client(),
+            &HashMap::new(),
         );
         assert_eq!(empty.plan.steps[0].kind, "deploy_selection");
         assert_eq!(empty.plan.steps[0].status, PlanStepStatus::Missing);
@@ -1307,6 +1314,7 @@ mod tests {
                 &project(),
                 "/var/www/example",
                 &ssh_client(),
+                &HashMap::new(),
             );
             (config, plan)
         };
@@ -1336,7 +1344,7 @@ mod tests {
             ("current".to_string(), "1.0.0".to_string()),
         ]);
 
-        let steps = plan_outdated_steps(&[outdated, current], &remote_versions);
+        let steps = plan_outdated_steps(&[outdated, current], &remote_versions, &HashMap::new());
 
         let outdated = steps
             .iter()
@@ -1378,6 +1386,7 @@ mod tests {
             &project(),
             remote.to_str().expect("remote path"),
             &ssh_client(),
+            &HashMap::new(),
         )
         .expect("outdated plan");
 
@@ -1400,6 +1409,7 @@ mod tests {
             &project(),
             remote.to_str().expect("remote path"),
             &ssh_client(),
+            &HashMap::new(),
         )
         .expect("all plan");
         assert_eq!(all.remote_versions, None);
@@ -1452,7 +1462,11 @@ mod tests {
             let component = checkout_less_component(id);
             let remote_versions = HashMap::from([(id.to_string(), remote_version.to_string())]);
 
-            let steps = plan_outdated_steps(std::slice::from_ref(&component), &remote_versions);
+            let steps = plan_outdated_steps(
+                std::slice::from_ref(&component),
+                &remote_versions,
+                &HashMap::new(),
+            );
             let step = steps.first().expect("one step");
 
             assert_eq!(
@@ -1503,6 +1517,7 @@ mod tests {
             &project(),
             "/var/www/example",
             &ssh_client(),
+            &HashMap::new(),
         );
 
         assert_eq!(step(&plan, "stale").status, PlanStepStatus::Ready);
