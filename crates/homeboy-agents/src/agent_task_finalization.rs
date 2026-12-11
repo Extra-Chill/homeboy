@@ -8,7 +8,6 @@ use crate::agent_task_review_dossier::{
 };
 use homeboy_core::error::{Error, Result};
 use homeboy_core::gate::{HomeboyGateKind, HomeboyGateResult, HomeboyGateStatus};
-use homeboy_core::proof::HomeboyProof;
 use homeboy_core::run_lifecycle_record::{
     ProviderRuntimeState, RunExecutionState, RunLifecycleRecord,
 };
@@ -21,6 +20,8 @@ pub const AGENT_TASK_PUBLICATION_PROOF_SCHEMA: &str = "homeboy/agent-task-public
 
 mod backend;
 mod proof;
+pub(crate) use proof::finalization_gates;
+pub use proof::render_finalization_report;
 mod publication_write;
 mod reverification;
 mod schemas;
@@ -392,10 +393,7 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
     options
         .review_dossier
         .validate_for_publication(&options.review_profile, options.draft_pr)?;
-    let mut proof =
-        proof::build_finalization_proof(&options, options.normalized_gate_results.clone());
-    let mut intent =
-        build_pr_publication_intent(&options, &head, &changed_files, proof.clone(), &base);
+    let mut intent = build_pr_publication_intent(&options, &head, &changed_files, &base);
     intent.target.publication_route = backend.publication_route(&options.path)?;
     validate_publication_intent(&intent)?;
 
@@ -411,7 +409,6 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
             None,
             None,
             changed_files,
-            Some(proof),
             false,
             false,
             None,
@@ -433,7 +430,6 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
             None,
             None,
             changed_files.clone(),
-            Some(proof),
             false,
             false,
             Some(git_identity),
@@ -535,8 +531,6 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
                 refreshed.gate_results.len()
             );
             options.normalized_gate_results = refreshed.gate_results;
-            proof =
-                proof::build_finalization_proof(&options, options.normalized_gate_results.clone());
             intent.target.publication_base_reverified = Some(true);
         }
     }
@@ -636,7 +630,6 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
         Some(pr.number),
         Some(pr.url),
         changed_files,
-        Some(proof),
         true,
         true,
         Some(git_identity),
@@ -1432,7 +1425,6 @@ fn build_pr_publication_intent(
     options: &AgentTaskPrFinalizationOptions,
     head: &str,
     changed_files: &[String],
-    proof: HomeboyProof,
     base: &AgentTaskPrResolvedBase,
 ) -> AgentTaskPublicationIntent {
     AgentTaskPublicationIntent {
@@ -1455,7 +1447,6 @@ fn build_pr_publication_intent(
         changed_files: changed_files.to_vec(),
         source_refs: options.evidence.source_refs.clone(),
         artifact_refs: options.evidence.artifact_refs.clone(),
-        proof,
     }
 }
 
@@ -1484,7 +1475,6 @@ fn publication_proof(
         git_identity,
         git_tracking,
         binding,
-        proof: intent.proof.clone(),
     }
 }
 
@@ -1494,14 +1484,13 @@ fn publication_proof(
 )]
 fn report(
     options: &AgentTaskPrFinalizationOptions,
-    mut publication_intent: AgentTaskPublicationIntent,
+    publication_intent: AgentTaskPublicationIntent,
     head: &str,
     status: homeboy_core::cook_status::CookStatus,
     pr_action: &str,
     pr_number: Option<u64>,
     pr_url: Option<String>,
     changed_files: Vec<String>,
-    proof: Option<HomeboyProof>,
     committed: bool,
     pushed: bool,
     git_identity: Option<homeboy_core::git::GitIdentityProof>,
@@ -1509,11 +1498,6 @@ fn report(
     binding: Option<AgentTaskPublicationBinding>,
     acceptance: Option<crate::agent_task_lifecycle::AgentTaskAcceptanceRecord>,
 ) -> AgentTaskPrFinalizationReport {
-    let normalized_gate_results = options.normalized_gate_results.clone();
-    let proof = proof.unwrap_or_else(|| {
-        proof::build_finalization_proof(options, normalized_gate_results.clone())
-    });
-    publication_intent.proof = proof.clone();
     let publication_proof = publication_proof(
         &publication_intent,
         status.as_str(),
@@ -1547,9 +1531,7 @@ fn report(
         pr_url,
         changed_files,
         gate_results: options.gate_results.clone(),
-        normalized_gate_results,
-
-        proof,
+        proof: proof::build_finalization_proof(options),
         publication_intent,
         publication_proof,
         finalization_outcome,

@@ -51,8 +51,8 @@ impl serde::Serialize for AgentTaskCookReport {
         serializer: S,
     ) -> std::result::Result<S::Ok, S::Error> {
         /// Mirrors [`AgentTaskCookReport`] field for field, in order, with the
-        /// same `skip_serializing_if` rules. Borrowed so serialization stays
-        /// allocation-free.
+        /// same `skip_serializing_if` rules. Only the finalization receipt
+        /// needs expansion for the public output.
         #[derive(serde::Serialize)]
         struct Wire<'a> {
             schema: &'static str,
@@ -90,6 +90,10 @@ impl serde::Serialize for AgentTaskCookReport {
         }
 
         let completion = self.completion();
+        let finalization = self.finalization.clone().map(|mut value| {
+            crate::agent_task_finalization::render_finalization_report(&mut value);
+            value
+        });
         let wire = Wire {
             schema: self.schema,
             cook_id: &self.cook_id,
@@ -100,7 +104,7 @@ impl serde::Serialize for AgentTaskCookReport {
             inherited_failures: self.inherited_failure_count(),
             disposition: self.disposition,
             attempts: &self.attempts,
-            finalization: self.finalization.as_ref(),
+            finalization: finalization.as_ref(),
             intentional_no_change: self.intentional_no_change.as_ref(),
             selected_candidate: self.selected_candidate.as_ref(),
             stop_reason: self.stop_reason.as_ref(),

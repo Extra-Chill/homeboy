@@ -3520,6 +3520,9 @@ fn review_next_actions(
 
 fn review_record_projection(record: &AgentTaskRunRecord) -> (Value, Vec<Value>) {
     let mut value = serde_json::to_value(record).unwrap_or(Value::Null);
+    if let Some(receipt) = value.pointer_mut("/metadata/cook_delivery/artifacts/finalization") {
+        crate::agent_task_finalization::render_finalization_report(receipt);
+    }
     let Some(metadata) = value.get_mut("metadata").and_then(Value::as_object_mut) else {
         return (value, Vec::new());
     };
