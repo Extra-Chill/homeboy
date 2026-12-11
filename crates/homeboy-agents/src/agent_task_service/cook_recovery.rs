@@ -911,6 +911,7 @@ impl CookRegateInputs {
         match &self.placement {
             Some(homeboy_control_plane_contract::ControlPlaneGatePlacement::Local) => {
                 recorded.gate_environment.lab_runner = None;
+                recorded.gate_environment.auto_offload = false;
             }
             Some(homeboy_control_plane_contract::ControlPlaneGatePlacement::Lab { runner_id }) => {
                 recorded.gate_environment.lab_runner = Some(runner_id.clone());

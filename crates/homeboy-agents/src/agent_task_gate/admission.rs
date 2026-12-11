@@ -2,8 +2,11 @@
 //! [`homeboy_core::local_gate_admission`], which the Lab daemon on the same
 //! host also charges against its step budget.
 use homeboy_core::lab_capacity::{LabPriority, LAB_BUDGET_ENV, LAB_PRIORITY_ENV};
-use homeboy_core::local_gate_admission::{LocalGateClaim, LocalGatePermit, Registry};
+use homeboy_core::local_gate_admission::{
+    LocalGateClaim, LocalGatePermit, LocalGateQueueObservation, Registry,
+};
 use homeboy_core::Result;
+use std::ops::ControlFlow;
 use std::time::Duration;
 
 /// Outcome of waiting for a local gate slot.
@@ -12,6 +15,8 @@ pub(super) enum Admission {
     Admitted(Option<LocalGatePermit>, Duration),
     /// Cancelled while queued; the gate never started.
     Cancelled,
+    /// Withdrawn before local admission; the local permit has been released.
+    Redirected(super::placement::AutoLabGatePlacement),
 }
 
 fn env(name: &str) -> Option<String> {
@@ -52,16 +57,33 @@ pub fn lab_parent_job_id() -> Option<String> {
         .or_else(|| env(homeboy_core::daemon::step_job::LOCAL_COOK_SUPERVISOR_JOB_ID_ENV))
 }
 
+#[cfg(test)]
+std::thread_local! {
+    pub(super) static TEST_QUEUE_OBSERVATION: std::cell::Cell<Option<LocalGateQueueObservation>> =
+        const { std::cell::Cell::new(None) };
+}
+
 pub(super) fn acquire(
     cwd: &std::path::Path,
     index: usize,
     weight: homeboy_core::lab_capacity::gate_weight::GateWeight,
     cancelled: impl Fn() -> bool,
     on_wait: impl FnMut(&str, Duration) -> Result<()>,
+    recheck: Option<
+        impl FnMut(LocalGateQueueObservation) -> Option<super::placement::AutoLabGatePlacement>,
+    >,
+    timeout: Option<Duration>,
 ) -> Result<Admission> {
     // Unit tests run gates in parallel processes; a host-wide queue would
     // couple them. The registry itself is covered by its own tests.
     if cfg!(test) {
+        #[cfg(test)]
+        if let Some(placement) = TEST_QUEUE_OBSERVATION
+            .get()
+            .and_then(|observation| recheck.and_then(|mut check| check(observation)))
+        {
+            return Ok(Admission::Redirected(placement));
+        }
         return Ok(Admission::Admitted(None, Duration::ZERO));
     }
     let Some(registry) = Registry::host()? else {
@@ -79,15 +101,19 @@ pub(super) fn acquire(
         budget: env(LAB_BUDGET_ENV)
             .and_then(|seconds| seconds.parse::<u64>().ok())
             .filter(|seconds| *seconds > 0)
-            .map(Duration::from_secs),
+            .map(Duration::from_secs)
+            .or(timeout.filter(|timeout| !timeout.is_zero())),
         // A Cook supervised by a daemon step or runner child already holds a
         // daemon slot; its gates queue here but the daemon does not charge them.
         daemon_job: lab_parent_job_id(),
         weight,
     };
     let permit = registry.enqueue(claim)?;
-    Ok(match permit.wait(cancelled, on_wait)? {
-        Some(wait) => Admission::Admitted(Some(permit), wait),
-        None => Admission::Cancelled,
-    })
+    Ok(
+        match permit.wait_with_recheck(cancelled, on_wait, recheck)? {
+            ControlFlow::Continue(Some(wait)) => Admission::Admitted(Some(permit), wait),
+            ControlFlow::Continue(None) => Admission::Cancelled,
+            ControlFlow::Break(placement) => Admission::Redirected(placement),
+        },
+    )
 }

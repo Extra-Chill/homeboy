@@ -461,7 +461,7 @@ pub(super) fn run_gate_argv(
         .unwrap_or_else(|| {
             placement::declared_runner(command).map(|runner| runner.unwrap_or_default())
         })?;
-    if !runner_id.is_empty() {
+    let dispatch_lab = |runner_id: String, command_vec: Vec<String>| {
         // Call sites that do not thread explicit supervision (for example the
         // verified-base differential replays) still run inside the declared
         // `with_gate_supervision` scope. Fall back to that scope before any
@@ -477,6 +477,9 @@ pub(super) fn run_gate_argv(
             .or_else(|| supervision.map(|policy| policy.timeout))
             .unwrap_or(Duration::from_secs(1800))
             .as_secs();
+        let mut environment = with_controller_extension_sources(gate_environment, cwd);
+        // The auto policy belongs to the controller, not the runner request.
+        environment.auto_offload = false;
         let request = placement::LabGateRequest {
             schema: placement::LabGateRequestSchema::V2,
             preflight_only: false,
@@ -489,7 +492,7 @@ pub(super) fn run_gate_argv(
             label: command.to_string(),
             visibility,
             reveal_policy,
-            environment: with_controller_extension_sources(gate_environment, cwd),
+            environment,
             required_environment_features: placement::required_environment_features(
                 gate_environment,
             )?,
@@ -507,7 +510,10 @@ pub(super) fn run_gate_argv(
                 seconds => seconds,
             },
         };
-        return placement::dispatch(cwd, &request, supervision);
+        placement::dispatch(cwd, &request, supervision)
+    };
+    if !runner_id.is_empty() {
+        return dispatch_lab(runner_id, command_vec);
     }
     // Local placement queues through the host-wide gate admission the Lab
     // daemon on this host also charges (#18555), reserving the gate's
@@ -520,6 +526,36 @@ pub(super) fn run_gate_argv(
         gate_environment,
         homeboy_core::local_dispatch_admission::host_cpu_count(),
     );
+    let recheck = (gate_environment.auto_offload
+        && !weight.light()
+        && !pins_local_gate(command)
+        && gate_environment.isolate_home
+        && gate_environment.isolate_xdg)
+        .then(|| {
+            let mut last_probe = None::<std::time::Instant>;
+            move |observation| {
+                placement::auto_lab_placement(observation, || {
+                    if last_probe.is_some_and(|last| last.elapsed() < Duration::from_secs(5)) {
+                        return None;
+                    }
+                    let git = homeboy_core::git::run_git(
+                        cwd,
+                        &["rev-parse", "--is-inside-work-tree"],
+                        "check auto Lab gate workspace",
+                    )
+                    .ok()?;
+                    if git.trim() != "true" {
+                        return None;
+                    }
+                    let features =
+                        placement::required_environment_features(gate_environment).ok()?;
+                    let runner = placement::active_transport().ready_auto_runner(&features);
+                    // Back off from the observation's end, including a slow probe.
+                    last_probe = Some(std::time::Instant::now());
+                    runner
+                })
+            }
+        });
     let (permit, wait) = match homeboy_engine_primitives::phase_timing::PhaseTimer::current().time(
         "stage.local_gate_admission",
         || {
@@ -558,10 +594,21 @@ pub(super) fn run_gate_argv(
                     }
                     Ok(())
                 },
+                recheck,
+                execution
+                    .timeout
+                    .or_else(|| execution.supervision.map(|policy| policy.timeout)),
             )
         },
     )? {
         admission::Admission::Admitted(permit, wait) => (permit, wait),
+        admission::Admission::Redirected(placement) => {
+            homeboy_core::log_status!("placement", "{}", placement.reason);
+            let mut report = dispatch_lab(placement.runner_id.clone(), command_vec)?;
+            report.environment.lab_runner = Some(placement.runner_id);
+            report.environment.placement_reason = Some(placement.reason);
+            return Ok(report);
+        }
         admission::Admission::Cancelled => {
             let mut report = placement::gate_cancelled_before_start_report(
                 index,
@@ -616,6 +663,14 @@ pub(super) fn run_gate_argv(
         report.environment.admission_wait_ms = Some(wait.as_millis());
     }
     Ok(report)
+}
+
+fn pins_local_gate(command: &str) -> bool {
+    let tokens = crate::agent_task::tokenize_command(command);
+    tokens.iter().any(|token| token == "--placement=local")
+        || tokens
+            .windows(2)
+            .any(|pair| pair[0] == "--placement" && pair[1] == "local")
 }
 
 #[expect(

@@ -4,6 +4,14 @@ use serde_json::{json, Value};
 pub fn report(runner_id: &str) -> homeboy_core::Result<Value> {
     let runner = crate::load(runner_id)?;
     let status = crate::status(runner_id)?;
+    let body = observe(&runner, &status)?;
+    Ok(json!({"runner_id": runner_id, "observation": body}))
+}
+
+pub(crate) fn observe(
+    runner: &crate::Runner,
+    status: &crate::RunnerStatusReport,
+) -> homeboy_core::Result<Value> {
     let url = status
         .session
         .as_ref()
@@ -25,7 +33,7 @@ pub fn report(runner_id: &str) -> homeboy_core::Result<Value> {
         .unwrap_or(&response)
         .clone();
     apply_limit(&mut body, runner.settings.concurrency_limit);
-    Ok(json!({"runner_id": runner_id, "observation": body}))
+    Ok(body)
 }
 
 /// Project the runner configuration onto the host snapshot, including its queue.
