@@ -522,11 +522,12 @@ fn missing_promotion_source_error(
     )
 }
 
-pub(super) fn cook_candidate_base_sha(options: &CookRequest) -> Option<String> {
-    if let Some(base) =
-        super::cook_attempt_workspace::delivery_repair_base(&options.identity.initial_plan)
-    {
-        return Some(base.to_string());
+fn cook_candidate_base_sha(
+    options: &CookRequest,
+    record: &agent_task_lifecycle::AgentTaskRunRecord,
+) -> Option<String> {
+    if let Some(base) = record.delivery_repair_base() {
+        return Some(base.sha.clone());
     }
     options
         .identity
@@ -548,6 +549,7 @@ pub(crate) fn promote_attempt_in_store(
     run_id: &str,
 ) -> Result<AgentTaskPromotionReport> {
     let source = promotion_source_in_store(lifecycle_store, run_id)?;
+    let record = lifecycle_store.read_record_bounded(run_id)?;
     let selected_task_id = selected_candidate_task_id_in_store(lifecycle_store, run_id)?;
     let artifact_id = None;
     let repository_integrity_evidence =
@@ -565,7 +567,7 @@ pub(crate) fn promote_attempt_in_store(
                     source_path: None,
                     source_worktree_path: options.workspace.source_worktree_path.clone(),
                     base_ref: Some(options.finalization.base.clone()),
-                    task_base_sha: cook_candidate_base_sha(options),
+                    task_base_sha: cook_candidate_base_sha(options, &record),
                     candidate_ref: None,
                     to_worktree: options.workspace.to_worktree.clone(),
                     task_id: selected_task_id,
@@ -832,7 +834,7 @@ pub fn preflight_cook_promotion_for_observation(
         source_path: None,
         source_worktree_path: options.workspace.source_worktree_path.clone(),
         base_ref: Some(options.finalization.base.clone()),
-        task_base_sha: cook_candidate_base_sha(options),
+        task_base_sha: cook_candidate_base_sha(options, record),
         candidate_ref: None,
         to_worktree: options.workspace.to_worktree.clone(),
         task_id: Some(outcome.task_id.clone()),
@@ -995,6 +997,7 @@ pub(crate) fn promote_or_load_attempt_in_store(
                 )
             })?;
             let source = persisted_promotion_source_in_store(lifecycle_store, &promotion, run_id)?;
+            let record = lifecycle_store.read_record_bounded(run_id)?;
             let observation_store = lifecycle_store.open_observation_initialized()?;
             let resumed = agent_task_lifecycle::with_durable_promotion_progress(
                 lifecycle_store,
@@ -1008,7 +1011,7 @@ pub(crate) fn promote_or_load_attempt_in_store(
                             source_path: None,
                             source_worktree_path: options.workspace.source_worktree_path.clone(),
                             base_ref: Some(options.finalization.base.clone()),
-                            task_base_sha: cook_candidate_base_sha(options),
+                            task_base_sha: cook_candidate_base_sha(options, &record),
                             candidate_ref: None,
                             to_worktree: options.workspace.to_worktree.clone(),
                             // A resumed verification must retain the scheduler-selected

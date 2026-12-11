@@ -2562,6 +2562,8 @@ where
         }
         if let Some(existing) = &existing {
             record.resubmit_sealed_state_from(write, existing, keeps_lab_handoff);
+        } else {
+            record.bind_delivery_repair_base(write, plan.delivery_repair_base.as_ref());
         }
         // A recovery resubmission replays the original attempt; its plan has
         // no authority over the decision the record already holds (#11897).

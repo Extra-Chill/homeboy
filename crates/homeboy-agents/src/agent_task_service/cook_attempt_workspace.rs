@@ -348,7 +348,7 @@ fn candidate_base_advanced(
 /// Failure code for [`candidate_base_advanced`].
 pub(crate) const CANDIDATE_BASE_ADVANCED: &str = "candidate_base_advanced";
 
-/// Freeze the delivery repair's base on the successor plan, not the mission.
+/// Select the base for the successor's submission, not for the mission.
 /// A true conflict cannot be replayed automatically; the provider gets the
 /// retained candidate and conflict context as feedback, on a clean base.
 pub(super) fn pin_delivery_repair_base(
@@ -367,24 +367,24 @@ pub(super) fn pin_delivery_repair_base(
     let base = base.filter(|base| !base.is_empty()).ok_or_else(|| {
         Error::invalid_argument("attempt_workspace", "delivery repair has no recorded base")
     })?;
-    plan.metadata["cook_delivery_repair_base"] = serde_json::json!({"sha": base, "branch": branch});
+    plan.delivery_repair_base = Some(crate::agent_task_schedule::DeliveryRepairBase {
+        sha: base,
+        branch: branch.to_string(),
+    });
     Ok(())
-}
-
-pub(super) fn delivery_repair_base(plan: &super::AgentTaskPlan) -> Option<&str> {
-    plan.metadata
-        .pointer("/cook_delivery_repair_base/sha")
-        .and_then(Value::as_str)
 }
 
 /// Use the ordinary isolated-attempt transport to carry the pin to the
 /// scheduler (including on Lab). Never reset the selected destination here.
-pub(super) fn delivery_repair_snapshot(plan: &super::AgentTaskPlan) -> Result<Option<Value>> {
-    let Some(base) = delivery_repair_base(plan) else {
+pub(super) fn delivery_repair_snapshot(
+    record: &agent_task_lifecycle::AgentTaskRunRecord,
+    plan: &super::AgentTaskPlan,
+) -> Result<Option<Value>> {
+    let Some(pin) = record.delivery_repair_base() else {
         return Ok(None);
     };
-    let pin = &plan.metadata["cook_delivery_repair_base"];
-    let branch = pin["branch"].as_str().unwrap_or("HEAD");
+    let base = pin.sha.as_str();
+    let branch = pin.branch.as_str();
     let root = plan
         .tasks
         .first()
@@ -421,11 +421,12 @@ pub(super) fn align_delivery_repair_destination(
     run_id: &str,
 ) -> Result<()> {
     let plan = &options.identity.initial_plan;
-    let Some(base) = delivery_repair_base(plan) else {
+    let record = store.read_record_bounded(run_id)?;
+    let Some(pin) = record.delivery_repair_base() else {
         return Ok(());
     };
-    if !store
-        .read_record_bounded(run_id)?
+    let base = pin.sha.as_str();
+    if !record
         .candidate
         .as_ref()
         .is_some_and(|candidate| candidate.base_sha == base)

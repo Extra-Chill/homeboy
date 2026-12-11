@@ -190,6 +190,9 @@ impl AgentTaskAdvance {
         {
             return Some("this transition cannot change the Cook continuation");
         }
+        if prepared.delivery_repair_base() != stored.delivery_repair_base() {
+            return Some("the delivery repair base is fixed at submission");
+        }
         match self {
             Self::Submit => None,
             Self::DetachedHandoff => (stored.detached_handoff().is_none()

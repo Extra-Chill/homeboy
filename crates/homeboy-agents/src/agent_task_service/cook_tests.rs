@@ -20954,10 +20954,18 @@ fn cook_recovery_repairs_a_recorded_target_move_conflict_on_its_tip() {
             successor.plan.tasks[0].inputs["cook_loop"]["source_run_id"],
             *run_id
         );
-        assert_eq!(
-            super::super::cook_attempt_workspace::delivery_repair_base(&successor.plan),
-            Some(tip.as_str())
-        );
+        let successor_record = store.read_record(&successor.run_id).unwrap();
+        let pin = successor_record
+            .delivery_repair_base()
+            .expect("reserved repair base");
+        assert_eq!(pin.sha, tip);
+        assert_eq!(pin.branch, "main");
+        assert_eq!(successor.plan.delivery_repair_base.as_ref(), Some(pin));
+        assert!(store
+            .read_record(run_id)
+            .unwrap()
+            .delivery_repair_base()
+            .is_none());
         let executed = Arc::new(AtomicUsize::new(0));
         let exit = execute_reserved_retry_fixture(
             &successor.run_id,
