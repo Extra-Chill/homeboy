@@ -98,6 +98,7 @@ try {
     assert.match(transcript, /recipe issue: code=missing-path path=\$\.inputs\.extra_plugins\[0\]\.pluginFile message=File does not exist: \/tmp\/theme\/theme\.php/);
     const diagnosis = JSON.parse(await readFile(path.join(publishedFiles, 'phpunit-execution-diagnosis.json'), 'utf8'));
     assert.equal(diagnosis.cause, 'recipe_validation_failed');
+    assert.equal(diagnosis.category, 'infrastructure');
     assert.equal(diagnosis.recipe_error.name, 'RecipeValidationError');
     assert.equal(diagnosis.recipe_error.message, validationError.message);
     assert.deepEqual(diagnosis.recipe_error.issues, validationError.issues);
@@ -118,6 +119,8 @@ try {
   // A truly empty payload keeps the existing cause.
   current = await runScenario('empty-payload', { payload: { success: false, executions: [] } }, [pluginDependency]);
   assert.match(current.transcript, /PHPUNIT_ZERO_TESTS cause=recipe_run_no_executions/);
+  const emptyDiagnosis = JSON.parse(await readFile(path.join(current.publishedFiles, 'phpunit-execution-diagnosis.json'), 'utf8'));
+  assert.equal(emptyDiagnosis.category, 'infrastructure');
 
   // 2. Theme-shaped validation dependency: rejected before recipe build/run.
   current = await runScenario('theme-dependency', { payload: { success: true, executions: [] }, exitCode: 0 }, [pluginDependency, themeDependency]);

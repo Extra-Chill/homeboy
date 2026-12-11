@@ -10,8 +10,8 @@ use homeboy_control_plane_contract::ControlPlaneGatePlacement;
 use serde_json::Value;
 
 use homeboy::agents::agent_task_service::{
-    self, CookExternalProof, CookPublishRequest, CookRecoveryOverrides, CookRecoveryPerformer,
-    CookRecoveryRequest, CookRegateInputs,
+    self, CookPublishRequest, CookRecoveryOverrides, CookRecoveryPerformer, CookRecoveryRequest,
+    CookRegateInputs,
 };
 
 use super::super::CmdResult;
@@ -337,6 +337,7 @@ fn recovery_request(mut args: RecoverArgs) -> homeboy::core::Result<CookRecovery
         None
     };
     let publish = CookPublishRequest {
+        publish: args.publish,
         partial: args.publish_partial,
         evidence: args
             .evidence
@@ -406,10 +407,9 @@ fn regate_inputs(args: &mut RecoverArgs) -> homeboy::core::Result<CookRegateInpu
                 )]),
             ))
         }
-        (Some(spec), Some(authorization)) => Some(CookExternalProof {
-            promotion: Box::new(super::review::replacement_gate_proof(spec)?),
-            authorization: authorization.clone(),
-        }),
+        (Some(spec), Some(authorization)) => {
+            Some(super::review::replacement_gate_proof(spec, authorization)?)
+        }
         _ => None,
     };
     let gates = if args.gates.has_deterministic_gate() {

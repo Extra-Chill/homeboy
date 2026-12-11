@@ -11883,6 +11883,9 @@ impl crate::agent_task_service::CookRecoveryPerformer for ReplacementOnlyRecover
 #[path = "cook_tests/candidate_continuation.rs"]
 mod candidate_continuation;
 
+#[path = "cook_tests/operator_override.rs"]
+mod operator_override;
+
 #[path = "cook_tests/self_review.rs"]
 mod self_review;
 
@@ -15806,7 +15809,8 @@ fn operator_verified_incomplete_cook_publishes_complete() {
         let error =
             test_publish_with_review_inputs(run_id, &request, false, &mut backend).unwrap_err();
         assert!(
-            error.message.contains("--regate [--verify '<COMMAND>']"),
+            error.message.contains("--regate --placement local")
+                && error.message.contains("--regate --promotion @FILE"),
             "{error:?}"
         );
         let partial = test_publish_recovery(
@@ -15821,7 +15825,8 @@ fn operator_verified_incomplete_cook_publishes_complete() {
         )
         .unwrap_err();
         assert!(
-            partial.message.contains("--regate [--verify '<COMMAND>']"),
+            partial.message.contains("--regate --placement local")
+                && partial.message.contains("--regate --promotion @FILE"),
             "{partial:?}"
         );
         assert!(!backend.created);
@@ -16203,7 +16208,13 @@ fn every_publish_entry_makes_the_same_candidate_proof_decision() {
                 decisions[0]
                     .1
                     .as_deref()
-                    .is_some_and(|message| message.contains("--regate [--verify '<COMMAND>']")),
+                    .is_some_and(|message| if name == "inherited" {
+                        message.contains("--regate --verify '<COMMAND>'")
+                            && message.contains("--regate --reason '<TEXT>'")
+                    } else {
+                        message.contains("--regate --placement local")
+                            && message.contains("--regate --promotion @FILE")
+                    }),
                 "{name}: {decisions:?}"
             );
         }

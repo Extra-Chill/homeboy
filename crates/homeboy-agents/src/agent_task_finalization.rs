@@ -908,8 +908,9 @@ fn validate_gate_proof_binding(
     use crate::agent_task_promotion::AgentTaskPromotionStatus;
     if options.gate_failed_draft
         && (options.manual_finalization
-            || gate_proof.promotion.status
+            || (gate_proof.promotion.status
                 != AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed)
+                && !gate_proof.promotion.infrastructure_only_blocking_gates())
             || gate_proof.promotion.changed_files.is_empty()
             || !gate_proof
                 .promotion
@@ -1611,8 +1612,11 @@ fn validate_durable_publication_eligibility(
     // The same passing verdict recovery step selection uses: a proven
     // inherited failure passes and stays recorded as evidence (#17508).
     let failed_draft = gate_failed_draft
-        && promotion.status
-            == crate::agent_task_promotion::AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed);
+        && (promotion.status
+            == crate::agent_task_promotion::AgentTaskPromotionStatus::Gate(
+                GateVerdict::GateFailed,
+            )
+            || promotion.infrastructure_only_blocking_gates());
     if failed_draft && !promotion.changed_files.is_empty() && promotion.candidate.is_some() {
         // The typed gated candidate is checked against the request and the
         // publication tree by the engine, including for failed-gate drafts.

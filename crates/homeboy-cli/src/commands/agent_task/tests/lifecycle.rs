@@ -3407,10 +3407,12 @@ fn assert_gate_recovery_steps() {
             };
             let diagnosis = invoke(&["diagnose", run_id]);
             let command = diagnosis["next_action"]["command"].as_str().unwrap();
-            assert!(
-                command.ends_with(&format!("agent-task recover {run_id}")),
-                "{diagnosis:#}"
-            );
+            let [local, external] = service::CookRecoveryStep::candidate_regate_actions(cook_id);
+            assert_eq!(command, local, "{diagnosis:#}");
+            assert!(diagnosis["next_commands"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(external)));
             let report = service::with_scheduling_daemon_start(
                 || Ok(()),
                 || {

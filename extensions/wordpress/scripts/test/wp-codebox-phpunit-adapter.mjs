@@ -2088,6 +2088,7 @@ async function phpunitExecutionDiagnosis(artifactDirectory, results, execution, 
       const issues = recipeError.issues.map((issue) => `[${issue.code || 'issue'}] ${issue.path || '$'}: ${issue.message || ''}`.trim());
       return {
         cause: validation ? 'recipe_validation_failed' : 'recipe_run_failed',
+        ...(validation ? { category: 'infrastructure' } : {}),
         detail: `WP Codebox ${validation ? 'rejected the recipe during validation' : 'failed the recipe-run'} (${recipeError.name || 'Error'}): ${recipeError.message || 'no message'}${issues.length > 0 ? ` Issues: ${issues.join('; ')}` : ''}`,
         remediation: validation
           ? 'Fix the recipe inputs named by each issue path; a validation dependency that is not a plugin (for example a theme) cannot be mounted as an extra plugin. artifact://files/recipe-run-steps.json retains the structured error.'
@@ -2105,6 +2106,7 @@ async function phpunitExecutionDiagnosis(artifactDirectory, results, execution, 
     if (recipeRunSteps?.parse_status === 'no_executions') {
       return {
         cause: 'recipe_run_no_executions',
+        category: 'infrastructure',
         detail: 'The recipe-run payload parsed but declared no execution steps, so no sandbox step ran and PHPUnit never started.',
         // artifact://files/recipe-run-steps.json is an empty ledger by
         // definition here -- there is no step to inspect in it -- so it names

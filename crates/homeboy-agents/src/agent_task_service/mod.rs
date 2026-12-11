@@ -164,12 +164,13 @@ pub(crate) use cook_recovery::{
 };
 pub use cook_recovery::{
     cook_recovery_delegation, ensure_recover_failure_contract, is_store_contention,
-    is_store_contention_message, owned_pr_rework_admission, perform_admitted_continuation,
-    plan_cook_recovery, plan_cook_recovery_recorded, prepare_admitted_recovery_continuation,
-    published_feedback_admission, published_feedback_candidate, recover_cook, recovers_as_run,
-    resolve_recovery_target, with_store_contention_backoff, CookContinueNoProgressReason,
-    CookExternalProof, CookPublishRequest, CookRecoveryOverrides, CookRecoveryPerformer,
-    CookRecoveryPlan, CookRecoveryReport, CookRecoveryRequest, CookRecoveryStep, CookRegateInputs,
+    is_store_contention_message, local_operator, owned_pr_rework_admission,
+    perform_admitted_continuation, plan_cook_recovery, plan_cook_recovery_recorded,
+    prepare_admitted_recovery_continuation, published_feedback_admission,
+    published_feedback_candidate, recover_cook, recovers_as_run, resolve_recovery_target,
+    with_store_contention_backoff, CookContinueNoProgressReason, CookExternalProof,
+    CookPublishRequest, CookRecoveryOverrides, CookRecoveryPerformer, CookRecoveryPlan,
+    CookRecoveryReport, CookRecoveryRequest, CookRecoveryStep, CookRegateInputs,
     CONTINUE_NO_PROGRESS_CODE, COOK_RECOVERY_SCHEMA, RECOVER_UNDECLARED_FAILURE_CODE,
     STORE_BUSY_CODE,
 };

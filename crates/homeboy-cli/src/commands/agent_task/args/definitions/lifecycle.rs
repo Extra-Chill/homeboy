@@ -237,6 +237,9 @@ mod tests {
 }
 #[derive(Args, Debug, Default)]
 pub struct RecoverArgs {
+    /// Publish the retained candidate without another provider attempt.
+    #[arg(long, conflicts_with_all = ["regate", "candidate_ref", "cancel_step", "publish_partial"])]
+    pub publish: bool,
     /// Publish a green incomplete candidate unchanged and file remaining scope on its tracker.
     #[arg(long, conflicts_with_all = ["review_form", "regate", "candidate_ref", "review_overrides"])]
     pub publish_partial: bool,

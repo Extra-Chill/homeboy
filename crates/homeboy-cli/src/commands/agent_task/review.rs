@@ -10,7 +10,6 @@ use homeboy::agents::agent_task_finalization::{
     finalize_pr, AgentTaskGateResult, AgentTaskPrEvidence, AgentTaskPrFinalizationOptions,
     AgentTaskPrRuntimeGuardrails, AgentTaskPrSourceRelationship, AgentTaskPrVerification,
 };
-use homeboy::agents::agent_task_promotion::AgentTaskPromotionReport;
 use homeboy::agents::agent_task_provider::{
     evaluate_provider_dispatchability, resolve_provider_for_backend, AgentTaskExecutorProvider,
     AgentTaskProviderCatalog, ProviderResolution, ProviderRuntimeReadinessCache,
@@ -544,14 +543,23 @@ pub(crate) fn parse_review_overrides(
 /// Parse an externally produced replacement gate proof.
 pub(crate) fn replacement_gate_proof(
     spec: &str,
-) -> homeboy::core::Result<AgentTaskPromotionReport> {
-    serde_json::from_str(&config::read_json_spec_to_string(spec)?).map_err(|error| {
+    authorization: &str,
+) -> homeboy::core::Result<homeboy::agents::agent_task_service::CookExternalProof> {
+    use sha2::{Digest, Sha256};
+    let bytes = config::read_json_spec_to_string(spec)?;
+    let promotion = serde_json::from_str(&bytes).map_err(|error| {
         Error::validation_invalid_argument(
             "promotion",
             format!("replacement gate proof is not a valid promotion report: {error}"),
             None,
             None,
         )
+    })?;
+    Ok(homeboy::agents::agent_task_service::CookExternalProof {
+        promotion: Box::new(promotion),
+        authorization: authorization.to_string(),
+        operator: homeboy::agents::agent_task_service::local_operator(),
+        report_sha256: format!("{:x}", Sha256::digest(bytes.as_bytes())),
     })
 }
 

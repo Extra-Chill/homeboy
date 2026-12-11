@@ -98,10 +98,11 @@ fn recover_help_lists_placement_but_not_lab_offload_flags() {
             .lines()
             .filter(|line| line.starts_with("      --"))
             .count(),
-        62, // The five consolidations remove nine net long options from 68; --verify-weight, --verify-label and --detach add one each.
+        63, // The five consolidations remove nine net long options from 68; --verify-weight, --verify-label, --detach and --publish add one each.
         "{public_help}"
     );
     assert!(public_help.contains("      --detach"), "{public_help}");
+    assert!(public_help.contains("      --publish\n"), "{public_help}");
     assert!(help.contains("--wait[=<DURATION>]"), "{help}");
     assert!(help.contains("--placement <PLACEMENT>"), "{help}");
     assert!(help.contains("--placement local"), "{help}");

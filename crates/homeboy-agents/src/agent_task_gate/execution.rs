@@ -1110,6 +1110,18 @@ pub(super) fn run_gate_argv_local(
                 ));
             }
         }
+        if report.status == AgentTaskGateStatus::Failed
+            && termination == AgentTaskGateTermination::Completed
+            && report
+                .test_artifacts
+                .iter()
+                .any(super::phases::GateTestArtifact::diagnoses_infrastructure)
+        {
+            if let Some(evidence) = &mut report.failure_evidence {
+                evidence.classification = AgentTaskGateFailureClassification::Environment;
+                evidence.agent_feedback = "The test harness did not execute tests. Repair the environment and re-gate the preserved candidate.".into();
+            }
+        }
         report.phases = std::mem::take(&mut *collector).finish();
     }
     if let (Some(timeout), Some(evidence)) = (&report.timeout, &mut report.failure_evidence) {

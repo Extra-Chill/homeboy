@@ -4638,6 +4638,10 @@ fn projected_cook_recovery(
             None,
             crate::agent_task_service::baseline_red_regate_command(&plan.cook_id),
         ),
+        step @ (crate::agent_task_service::CookRecoveryStep::Repair
+        | crate::agent_task_service::CookRecoveryStep::Regate) => {
+            (None, step.next_action("homeboy", &plan.cook_id).command)
+        }
         step if step.is_none() => (
             None,
             format!("homeboy agent-task diagnose {}", quote(&plan.cook_id)),

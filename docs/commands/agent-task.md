@@ -1620,8 +1620,14 @@ re-dispatch a continuation with an explicit provider override.
 `--regate` with `--verify`/`--verify-file`/`--private-verify`
 re-verifies an applied candidate whose gates failed, deferred or timed
 out, with those commands recorded as the operator authorization;
-`--regate --promotion <SPEC> --reason <TEXT>` records external
-candidate-bound proof instead, and `--regate --reason <TEXT>` records
+`--regate --promotion @REPORT.json --reason <TEXT>` records passing external
+proof for the exact retained candidate instead, then publishes without another
+provider attempt (an incomplete review form still requires a publication decision).
+The receipt and PR evidence name the overridden gate IDs, operator, reason,
+report SHA-256, and candidate SHA. For a `gate_failed` Cook, run
+`recover <ID> --regate --placement local` to re-run its gates on the controller,
+or use `--placement lab` if another runner is ready.
+`--regate --reason <TEXT>` records
 the operator's authorization when the regate reruns gates after an
 interrupted execution; `--review-form <SPEC>` with top-level `tool`,
 `model` (a concrete model), and `author` document fields, plus
@@ -1720,6 +1726,12 @@ commit, push, or pull-request mutation.
 ### Incomplete Cook drafts
 
 When the operator has verified the acceptance that an agent could not reach, use `homeboy agent-task recover <attempt> --evidence 'Live acceptance passed with this candidate build: …'` (or `--evidence @evidence.txt`). This requires a valid recorded incomplete form and passing candidate gates. Homeboy retains the original form, binds the operator attestation to the candidate and gate proof, and includes it under `## Evidence` as operator-verified. It publishes as complete without filing a follow-up; the lifecycle state is `succeeded` and the publication summary is `review_ready`. `--preflight` validates without recording an attestation or publishing. This cannot be combined with partial publication, form replacements, or regating.
+
+If the candidate's only blocking gates are classified as infrastructure failures,
+`recover <ID> --publish --evidence @FILE` can publish it as a draft. The original
+failures stay in the receipt and the PR identifies the waived gates and operator
+evidence. Free-text evidence cannot waive a code failure, baseline-red gate, or
+timeout.
 
 For a green candidate whose agent explicitly declares `completion: incomplete`, use `homeboy agent-task recover <attempt> --publish-partial`. This preserves the recorded form, quotes its remaining scope in a draft PR, files a follow-up on the source task's GitHub tracker, and links the PR and both tracker entries. Status and batch summaries report `succeeded_partial`; the source task is referenced rather than closed unless the task explicitly requests closure. `--preflight` validates without publishing or filing issues. Both publication
 routes record their receipts only after the candidate and PR dossier pass
