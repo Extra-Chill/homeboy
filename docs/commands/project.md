@@ -36,6 +36,8 @@ homeboy project list
 homeboy project show <project_id>
 ```
 
+The `component_readiness` object is keyed by component ID. Each entry reports `deploy_ready` and, when blocked, `deploy_blockers`. Readiness here describes configuration; `deploy --dry-run` also probes the selected target's runtime.
+
 Arguments:
 
 - `<project_id>`: project ID

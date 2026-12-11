@@ -23,31 +23,126 @@ use super::super::types::{
     DeployOrchestrationResult, DeploySummary,
 };
 
+pub(super) struct CheckComponentsInput<'a> {
+    pub data_root: &'a Path,
+    pub components: &'a [Component],
+    pub project: &'a Project,
+    pub base_path: &'a str,
+    pub config: &'a DeployConfig,
+    pub client: &'a SshClient,
+}
+
+pub(super) fn check_components(
+    input: CheckComponentsInput<'_>,
+    artifacts: &mut homeboy_core::git::release_download::ReleaseArtifactStore,
+) -> Result<DeployOrchestrationResult> {
+    let CheckComponentsInput {
+        data_root,
+        components,
+        project,
+        base_path,
+        config,
+        client,
+    } = input;
+    let mut results = Vec::with_capacity(components.len());
+    let mut git_probe_cache = GitProbeCache::default();
+    for component in components {
+        let started = std::time::Instant::now();
+        let one = std::slice::from_ref(component);
+        let remote_versions = crate::version_overrides::fetch_remote_versions_for_project(
+            one,
+            Some(project),
+            base_path,
+            client,
+        )
+        .versions;
+        let exclusions = resolve_component_scope(component, ScopeCommand::Deploy).exclude;
+        let has_receipt =
+            crate::path_roots::resolve_effective_remote_path(project, component, base_path)
+                .ok()
+                .zip(remote_versions.get(&component.id))
+                .is_some_and(|(target, version)| {
+                    matches!(
+                        crate::receipt::load(
+                            data_root,
+                            project,
+                            &component.id,
+                            &target,
+                            version,
+                            &exclusions
+                        ),
+                        Ok(Some(_))
+                    )
+                });
+        let (canonical_packages, unavailable_canonical_packages) =
+            super::resolve_release_artifacts_for_deploy(
+                if has_receipt { &[] } else { one },
+                config,
+                artifacts,
+            )?;
+        let local_versions = super::super::planning::local_deploy_version(component)
+            .map(|version| HashMap::from([(component.id.clone(), version)]))
+            .unwrap_or_default();
+        let checked = check_component(
+            CheckComponentInput {
+                data_root,
+                component,
+                local_versions: &local_versions,
+                remote_versions: &remote_versions,
+                project,
+                base_path,
+                config,
+                client,
+                canonical_packages: &canonical_packages,
+                unavailable_canonical_packages: &unavailable_canonical_packages,
+            },
+            &mut git_probe_cache,
+        );
+        results.push(checked);
+        eprintln!(
+            "deploy check: {} checked ({} ms)",
+            component.id,
+            started.elapsed().as_millis()
+        );
+    }
+    Ok(DeployOrchestrationResult {
+        summary: DeploySummary {
+            total: results.len() as u32,
+            succeeded: 0,
+            failed: 0,
+            skipped: 0,
+        },
+        results,
+        deploy_run_id: None,
+    })
+}
+
 /// Check mode: return component status without building or deploying.
-pub(super) struct CheckModeInput<'a> {
+struct CheckComponentInput<'a> {
     /// Data root resolved by the deploy boundary. Check mode reads receipts
     /// the apply path later writes and invalidates, so all three must address
     /// the same home (#7505).
-    pub(super) data_root: &'a std::path::Path,
-    pub(super) components: &'a [Component],
-    pub(super) local_versions: &'a HashMap<String, String>,
-    pub(super) remote_versions: &'a HashMap<String, String>,
-    pub(super) extension_skipped: &'a [ExtensionSkippedComponent],
-    pub(super) project: &'a Project,
-    pub(super) base_path: &'a str,
-    pub(super) config: &'a DeployConfig,
-    pub(super) client: &'a SshClient,
-    pub(super) canonical_packages: &'a HashMap<String, ReleaseArtifactLease>,
-    pub(super) unavailable_canonical_packages: &'a HashMap<String, String>,
+    data_root: &'a std::path::Path,
+    component: &'a Component,
+    local_versions: &'a HashMap<String, String>,
+    remote_versions: &'a HashMap<String, String>,
+    project: &'a Project,
+    base_path: &'a str,
+    config: &'a DeployConfig,
+    client: &'a SshClient,
+    canonical_packages: &'a HashMap<String, ReleaseArtifactLease>,
+    unavailable_canonical_packages: &'a HashMap<String, String>,
 }
 
-pub(super) fn run_check_mode(input: CheckModeInput<'_>) -> DeployOrchestrationResult {
-    let CheckModeInput {
+fn check_component(
+    input: CheckComponentInput<'_>,
+    git_probe_cache: &mut GitProbeCache,
+) -> ComponentDeployResult {
+    let CheckComponentInput {
         data_root,
-        components,
+        component: c,
         local_versions,
         remote_versions,
-        extension_skipped,
         project,
         base_path,
         config,
@@ -55,128 +150,103 @@ pub(super) fn run_check_mode(input: CheckModeInput<'_>) -> DeployOrchestrationRe
         canonical_packages,
         unavailable_canonical_packages,
     } = input;
-    let mut git_probe_cache = GitProbeCache::default();
-    let mut results: Vec<ComponentDeployResult> = components
-        .iter()
-        .map(|c| {
-            let mut status =
-                calculate_component_status_with_git_cache(c, remote_versions, &mut git_probe_cache);
-            let release_state = calculate_release_state(c);
-            let prepared = config
-                .prepared_artifact
-                .as_ref()
-                .filter(|artifact| artifact.component_id == c.id);
-            let target = super::super::path_roots::resolve_effective_remote_path(project, c, base_path)
-                .unwrap_or_default();
-            let manifest = if let Some(artifact) = prepared {
-                super::super::content_manifest::compare_prepared_archive(
-                    std::path::Path::new(artifact.effective_path()),
-                    &target,
-                    client,
-                    &resolve_component_scope(c, ScopeCommand::Deploy).exclude,
-                    artifact,
+    let mut status = calculate_component_status_with_git_cache(c, remote_versions, git_probe_cache);
+    let release_state = calculate_release_state(c);
+    let prepared = config
+        .prepared_artifact
+        .as_ref()
+        .filter(|artifact| artifact.component_id == c.id);
+    let target = super::super::path_roots::resolve_effective_remote_path(project, c, base_path)
+        .unwrap_or_default();
+    let manifest = if let Some(artifact) = prepared {
+        super::super::content_manifest::compare_prepared_archive(
+            std::path::Path::new(artifact.effective_path()),
+            &target,
+            client,
+            &resolve_component_scope(c, ScopeCommand::Deploy).exclude,
+            artifact,
+        )
+    } else if let Some(package) = canonical_packages.get(&c.id) {
+        match super::super::content_manifest::verify_archive_hash(&package.path, package) {
+            Ok(()) => super::super::content_manifest::compare_archive(
+                &package.path,
+                &target,
+                client,
+                &resolve_component_scope(c, ScopeCommand::Deploy).exclude,
+                Some(package),
+            ),
+            Err(error) => {
+                super::super::content_manifest::canonical_package_unavailable_for_artifact(
+                    super::super::content_manifest::diagnostic_text(&error),
+                    package,
                 )
-            } else if let Some(package) = canonical_packages.get(&c.id) {
-                match super::super::content_manifest::verify_archive_hash(&package.path, package) {
-                    Ok(()) => super::super::content_manifest::compare_archive(
-                        &package.path,
-                        &target,
-                        client,
-                        &resolve_component_scope(c, ScopeCommand::Deploy).exclude,
-                        Some(package),
-                    ),
-                    Err(error) => {
-                        super::super::content_manifest::canonical_package_unavailable_for_artifact(
-                            super::super::content_manifest::diagnostic_text(&error),
-                            package,
-                        )
-                    }
-                }
-            } else if let Some(diagnostic) = unavailable_canonical_packages.get(&c.id) {
-                super::super::content_manifest::canonical_package_unavailable(
-                    diagnostic.clone(),
-                    c.build_artifact.as_deref(),
-                )
-            } else {
-                let version = remote_versions.get(&c.id).map(String::as_str).unwrap_or_default();
-                match super::super::receipt::load(
-                    data_root,
-                    project,
-                    &c.id,
-                    &target,
-                    version,
-                    &resolve_component_scope(c, ScopeCommand::Deploy).exclude,
-                ) {
-                    Ok(Some(receipt)) => super::super::content_manifest::compare_saved_package_manifest(
-                        &receipt.manifest,
-                        &target,
-                        client,
-                        &receipt.exclusions,
-                        receipt.provenance(),
-                    ),
-                    Ok(None) => super::super::content_manifest::local_build_package_unavailable(
-                        "canonical package is unavailable in check mode and no deployed-package receipt matches this target and version".to_string(),
-                        c.build_artifact.as_deref(),
-                    ),
-                    Err(error) => super::super::content_manifest::local_build_package_unavailable(
-                        format!(
-                            "deployed-package receipt unavailable: {}",
-                            super::super::content_manifest::diagnostic_text(&error)
-                        ),
-                        c.build_artifact.as_deref(),
-                    ),
-                }
-            };
-            if manifest.status == "missing" {
-                status = ComponentStatus::Missing;
-            } else if manifest.status == "different" && matches!(status, ComponentStatus::UpToDate)
-            {
-                status = ComponentStatus::RemoteModified;
-            } else if manifest.status == "different" && !matches!(status, ComponentStatus::UpToDate)
-            {
-                status = ComponentStatus::MixedDrift;
-            } else if manifest.status == "unavailable" && matches!(status, ComponentStatus::UpToDate)
-            {
-                status = ComponentStatus::VersionUpToDateContentUnverified;
             }
-            let mut result = ComponentDeployResult::new_for_project(c, project, base_path)
-                .with_status("checked")
-                .with_versions(
-                    local_versions.get(&c.id).cloned(),
-                    remote_versions.get(&c.id).cloned(),
-                )
-                .with_component_status(status)
-                .with_content_manifest(manifest)
-                .with_source_identity(c, config.head);
-            if let Some(package) = canonical_packages.get(&c.id) {
-                result = result
-                    .with_artifact_path(Some(package.path.display().to_string()))
-                    .with_artifact_source(DeployArtifactSource::ReleaseAsset);
-            }
-            if let Some(state) = release_state {
-                result = result.with_release_state(state);
-            }
-            result
-        })
-        .collect();
-
-    // Append components skipped because a required extension is not installed, so the
-    // check-mode diff reports per-component status for the whole project (issue #4587).
-    let skipped_results = extension_skipped_results(extension_skipped, project, base_path);
-    let skipped = skipped_results.len() as u32;
-    results.extend(skipped_results);
-
-    let total = results.len() as u32;
-    DeployOrchestrationResult {
-        results,
-        summary: DeploySummary {
-            total,
-            succeeded: 0,
-            failed: 0,
-            skipped,
-        },
-        deploy_run_id: None,
+        }
+    } else if let Some(diagnostic) = unavailable_canonical_packages.get(&c.id) {
+        super::super::content_manifest::canonical_package_unavailable(
+            diagnostic.clone(),
+            c.build_artifact.as_deref(),
+        )
+    } else {
+        let version = remote_versions
+            .get(&c.id)
+            .map(String::as_str)
+            .unwrap_or_default();
+        match super::super::receipt::load(
+            data_root,
+            project,
+            &c.id,
+            &target,
+            version,
+            &resolve_component_scope(c, ScopeCommand::Deploy).exclude,
+        ) {
+            Ok(Some(receipt)) => super::super::content_manifest::compare_saved_package_manifest(
+                &receipt.manifest,
+                &target,
+                client,
+                &receipt.exclusions,
+                receipt.provenance(),
+            ),
+            Ok(None) => super::super::content_manifest::local_build_package_unavailable(
+                "canonical package is unavailable in check mode and no deployed-package receipt matches this target and version".to_string(),
+                c.build_artifact.as_deref(),
+            ),
+            Err(error) => super::super::content_manifest::local_build_package_unavailable(
+                format!(
+                    "deployed-package receipt unavailable: {}",
+                    super::super::content_manifest::diagnostic_text(&error)
+                ),
+                c.build_artifact.as_deref(),
+            ),
+        }
+    };
+    if manifest.status == "missing" {
+        status = ComponentStatus::Missing;
+    } else if manifest.status == "different" && matches!(status, ComponentStatus::UpToDate) {
+        status = ComponentStatus::RemoteModified;
+    } else if manifest.status == "different" && !matches!(status, ComponentStatus::UpToDate) {
+        status = ComponentStatus::MixedDrift;
+    } else if manifest.status == "unavailable" && matches!(status, ComponentStatus::UpToDate) {
+        status = ComponentStatus::VersionUpToDateContentUnverified;
     }
+    let mut result = ComponentDeployResult::new_for_project(c, project, base_path)
+        .with_status("checked")
+        .with_versions(
+            local_versions.get(&c.id).cloned(),
+            remote_versions.get(&c.id).cloned(),
+        )
+        .with_component_status(status)
+        .with_content_manifest(manifest)
+        .with_source_identity(c, config.head);
+    if let Some(package) = canonical_packages.get(&c.id) {
+        result = result
+            .with_artifact_path(Some(package.path.display().to_string()))
+            .with_artifact_source(DeployArtifactSource::ReleaseAsset);
+    }
+    if let Some(state) = release_state {
+        result = result.with_release_state(state);
+    }
+    result
 }
 
 /// Build check-mode result rows for components skipped due to missing extensions.
@@ -1089,22 +1159,24 @@ mod tests {
             ..Default::default()
         };
 
-        let checked = run_check_mode(CheckModeInput {
-            data_root: &test_data_root(),
-            components: std::slice::from_ref(&component),
-            local_versions: &local_versions,
-            remote_versions: &remote_versions,
-            extension_skipped: &[],
-            project: &Project::default(),
-            base_path: "/srv/site",
-            config: &config,
-            client: &local_client(),
-            canonical_packages: &HashMap::new(),
-            unavailable_canonical_packages: &HashMap::new(),
-        });
-        assert_eq!(checked.results[0].status, "checked");
-        assert_eq!(checked.results[0].local_version.as_deref(), Some("1.2.3"));
-        assert_eq!(checked.results[0].remote_version.as_deref(), Some("1.3.0"));
+        let checked = check_component(
+            CheckComponentInput {
+                data_root: &test_data_root(),
+                component: &component,
+                local_versions: &local_versions,
+                remote_versions: &remote_versions,
+                project: &Project::default(),
+                base_path: "/srv/site",
+                config: &config,
+                client: &local_client(),
+                canonical_packages: &HashMap::new(),
+                unavailable_canonical_packages: &HashMap::new(),
+            },
+            &mut GitProbeCache::default(),
+        );
+        assert_eq!(checked.status, "checked");
+        assert_eq!(checked.local_version.as_deref(), Some("1.2.3"));
+        assert_eq!(checked.remote_version.as_deref(), Some("1.3.0"));
 
         let planned = run_dry_run_mode(
             &[component],
@@ -1193,27 +1265,23 @@ mod tests {
         let config = DeployConfig::check_all_no_pull_head();
         let packages = HashMap::from([("plugin".to_string(), package)]);
 
-        let clean = run_check_mode(CheckModeInput {
-            data_root: &test_data_root(),
-            components: std::slice::from_ref(&component),
-            local_versions: &versions,
-            remote_versions: &versions,
-            extension_skipped: &[],
-            project: &Project::default(),
-            base_path: ".",
-            config: &config,
-            client: &local_client(),
-            canonical_packages: &packages,
-            unavailable_canonical_packages: &HashMap::new(),
-        });
-        assert_eq!(
-            clean.results[0].component_status,
-            Some(ComponentStatus::UpToDate)
+        let clean = check_component(
+            CheckComponentInput {
+                data_root: &test_data_root(),
+                component: &component,
+                local_versions: &versions,
+                remote_versions: &versions,
+                project: &Project::default(),
+                base_path: ".",
+                config: &config,
+                client: &local_client(),
+                canonical_packages: &packages,
+                unavailable_canonical_packages: &HashMap::new(),
+            },
+            &mut GitProbeCache::default(),
         );
-        let manifest = clean.results[0]
-            .content_manifest
-            .as_ref()
-            .expect("package manifest");
+        assert_eq!(clean.component_status, Some(ComponentStatus::UpToDate));
+        let manifest = clean.content_manifest.as_ref().expect("package manifest");
         assert_eq!(manifest.scope, "canonical-package-installed-tree");
         assert_eq!(
             manifest
@@ -1224,46 +1292,50 @@ mod tests {
         );
 
         std::fs::write(remote.join("plugin.php"), "modified").expect("drift");
-        let drift = run_check_mode(CheckModeInput {
-            data_root: &test_data_root(),
-            components: std::slice::from_ref(&component),
-            local_versions: &versions,
-            remote_versions: &versions,
-            extension_skipped: &[],
-            project: &Project::default(),
-            base_path: ".",
-            config: &config,
-            client: &local_client(),
-            canonical_packages: &packages,
-            unavailable_canonical_packages: &HashMap::new(),
-        });
+        let drift = check_component(
+            CheckComponentInput {
+                data_root: &test_data_root(),
+                component: &component,
+                local_versions: &versions,
+                remote_versions: &versions,
+                project: &Project::default(),
+                base_path: ".",
+                config: &config,
+                client: &local_client(),
+                canonical_packages: &packages,
+                unavailable_canonical_packages: &HashMap::new(),
+            },
+            &mut GitProbeCache::default(),
+        );
         assert_eq!(
-            drift.results[0].component_status,
+            drift.component_status,
             Some(ComponentStatus::RemoteModified)
         );
 
         std::fs::write(&packages["plugin"].path, "mutated after lease").expect("mutate package");
-        let mutated = run_check_mode(CheckModeInput {
-            data_root: &test_data_root(),
-            components: std::slice::from_ref(&component),
-            local_versions: &versions,
-            remote_versions: &versions,
-            extension_skipped: &[],
-            project: &Project::default(),
-            base_path: ".",
-            config: &config,
-            client: &local_client(),
-            canonical_packages: &packages,
-            unavailable_canonical_packages: &HashMap::new(),
-        });
-        let manifest = mutated.results[0]
+        let mutated = check_component(
+            CheckComponentInput {
+                data_root: &test_data_root(),
+                component: &component,
+                local_versions: &versions,
+                remote_versions: &versions,
+                project: &Project::default(),
+                base_path: ".",
+                config: &config,
+                client: &local_client(),
+                canonical_packages: &packages,
+                unavailable_canonical_packages: &HashMap::new(),
+            },
+            &mut GitProbeCache::default(),
+        );
+        let manifest = mutated
             .content_manifest
             .as_ref()
             .expect("unavailable canonical package evidence");
         assert_eq!(manifest.status, "unavailable");
         assert_eq!(manifest.scope, "canonical-package-unavailable");
         assert_eq!(
-            mutated.results[0].component_status,
+            mutated.component_status,
             Some(ComponentStatus::VersionUpToDateContentUnverified)
         );
         assert_eq!(
@@ -1323,23 +1395,22 @@ mod tests {
             tag: "v1.0.0".to_string(),
             source_commit: "prepared-commit".to_string(),
         });
-        let result = run_check_mode(CheckModeInput {
-            data_root: &test_data_root(),
-            components: &[component],
-            local_versions: &versions,
-            remote_versions: &versions,
-            extension_skipped: &[],
-            project: &Project::default(),
-            base_path: ".",
-            config: &config,
-            client: &local_client(),
-            canonical_packages: &HashMap::from([("plugin".to_string(), release)]),
-            unavailable_canonical_packages: &HashMap::new(),
-        });
-        let manifest = result.results[0]
-            .content_manifest
-            .as_ref()
-            .expect("manifest");
+        let result = check_component(
+            CheckComponentInput {
+                data_root: &test_data_root(),
+                component: &component,
+                local_versions: &versions,
+                remote_versions: &versions,
+                project: &Project::default(),
+                base_path: ".",
+                config: &config,
+                client: &local_client(),
+                canonical_packages: &HashMap::from([("plugin".to_string(), release)]),
+                unavailable_canonical_packages: &HashMap::new(),
+            },
+            &mut GitProbeCache::default(),
+        );
+        let manifest = result.content_manifest.as_ref().expect("manifest");
         assert_eq!(manifest.status, "match");
         assert_eq!(
             manifest.provenance.as_ref().expect("provenance").source,
@@ -1382,29 +1453,24 @@ mod tests {
         };
         let local_versions = HashMap::from([("plugin".to_string(), "1.0.0".to_string())]);
         let remote_versions = HashMap::from([("plugin".to_string(), "2.0.0".to_string())]);
-        let result = run_check_mode(CheckModeInput {
-            data_root: &test_data_root(),
-            components: &[component],
-            local_versions: &local_versions,
-            remote_versions: &remote_versions,
-            extension_skipped: &[],
-            project: &Project::default(),
-            base_path: ".",
-            config: &DeployConfig::check_all_no_pull_head(),
-            client: &local_client(),
-            canonical_packages: &HashMap::from([("plugin".to_string(), lease)]),
-            unavailable_canonical_packages: &HashMap::new(),
-        });
-        assert_eq!(
-            result.results[0].component_status,
-            Some(ComponentStatus::MixedDrift)
+        let result = check_component(
+            CheckComponentInput {
+                data_root: &test_data_root(),
+                component: &component,
+                local_versions: &local_versions,
+                remote_versions: &remote_versions,
+                project: &Project::default(),
+                base_path: ".",
+                config: &DeployConfig::check_all_no_pull_head(),
+                client: &local_client(),
+                canonical_packages: &HashMap::from([("plugin".to_string(), lease)]),
+                unavailable_canonical_packages: &HashMap::new(),
+            },
+            &mut GitProbeCache::default(),
         );
+        assert_eq!(result.component_status, Some(ComponentStatus::MixedDrift));
         assert_eq!(
-            result.results[0]
-                .content_manifest
-                .as_ref()
-                .expect("manifest")
-                .status,
+            result.content_manifest.as_ref().expect("manifest").status,
             "different"
         );
     }
@@ -1418,23 +1484,25 @@ mod tests {
             ..Component::default()
         };
         let versions = HashMap::from([("plugin".to_string(), "1.0.0".to_string())]);
-        let result = run_check_mode(CheckModeInput {
-            data_root: &test_data_root(),
-            components: &[component],
-            local_versions: &versions,
-            remote_versions: &versions,
-            extension_skipped: &[],
-            project: &Project::default(),
-            base_path: ".",
-            config: &DeployConfig::check_all_no_pull_head(),
-            client: &local_client(),
-            canonical_packages: &HashMap::new(),
-            unavailable_canonical_packages: &HashMap::from([(
-                "plugin".to_string(),
-                "release asset download failed".to_string(),
-            )]),
-        });
-        let manifest = result.results[0]
+        let result = check_component(
+            CheckComponentInput {
+                data_root: &test_data_root(),
+                component: &component,
+                local_versions: &versions,
+                remote_versions: &versions,
+                project: &Project::default(),
+                base_path: ".",
+                config: &DeployConfig::check_all_no_pull_head(),
+                client: &local_client(),
+                canonical_packages: &HashMap::new(),
+                unavailable_canonical_packages: &HashMap::from([(
+                    "plugin".to_string(),
+                    "release asset download failed".to_string(),
+                )]),
+            },
+            &mut GitProbeCache::default(),
+        );
+        let manifest = result
             .content_manifest
             .as_ref()
             .expect("canonical unavailable evidence");
@@ -1479,20 +1547,22 @@ mod tests {
             },
         ] {
             config.check = true;
-            let result = run_check_mode(CheckModeInput {
-                data_root: &test_data_root(),
-                components: std::slice::from_ref(&component),
-                local_versions: &versions,
-                remote_versions: &versions,
-                extension_skipped: &[],
-                project: &Project::default(),
-                base_path: ".",
-                config: &config,
-                client: &local_client(),
-                canonical_packages: &HashMap::new(),
-                unavailable_canonical_packages: &HashMap::new(),
-            });
-            let manifest = result.results[0]
+            let result = check_component(
+                CheckComponentInput {
+                    data_root: &test_data_root(),
+                    component: &component,
+                    local_versions: &versions,
+                    remote_versions: &versions,
+                    project: &Project::default(),
+                    base_path: ".",
+                    config: &config,
+                    client: &local_client(),
+                    canonical_packages: &HashMap::new(),
+                    unavailable_canonical_packages: &HashMap::new(),
+                },
+                &mut GitProbeCache::default(),
+            );
+            let manifest = result
                 .content_manifest
                 .as_ref()
                 .expect("canonical package evidence");
@@ -1517,23 +1587,22 @@ mod tests {
             ..Component::default()
         };
         let versions = HashMap::from([("plugin".to_string(), "1.0.0".to_string())]);
-        let result = run_check_mode(CheckModeInput {
-            data_root: &test_data_root(),
-            components: &[component],
-            local_versions: &versions,
-            remote_versions: &versions,
-            extension_skipped: &[],
-            project: &Project::default(),
-            base_path: ".",
-            config: &DeployConfig::check_all_no_pull_head(),
-            client: &local_client(),
-            canonical_packages: &HashMap::new(),
-            unavailable_canonical_packages: &HashMap::new(),
-        });
-        let manifest = result.results[0]
-            .content_manifest
-            .as_ref()
-            .expect("manifest");
+        let result = check_component(
+            CheckComponentInput {
+                data_root: &test_data_root(),
+                component: &component,
+                local_versions: &versions,
+                remote_versions: &versions,
+                project: &Project::default(),
+                base_path: ".",
+                config: &DeployConfig::check_all_no_pull_head(),
+                client: &local_client(),
+                canonical_packages: &HashMap::new(),
+                unavailable_canonical_packages: &HashMap::new(),
+            },
+            &mut GitProbeCache::default(),
+        );
+        let manifest = result.content_manifest.as_ref().expect("manifest");
         assert_eq!(manifest.status, "unavailable");
         let diagnostic = manifest.diagnostic.as_deref().expect("diagnostic");
         assert!(

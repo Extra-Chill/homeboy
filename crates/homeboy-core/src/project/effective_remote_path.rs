@@ -30,6 +30,23 @@ pub fn resolve_effective_remote_path(
     fallback_base_path: &str,
 ) -> Result<String> {
     let remote_path = component_remote_path(component)?;
+    if remote_path.trim().is_empty() {
+        let override_json = serde_json::json!({
+            "component_overrides": { &component.id: { "remote_path": "/path/to/component" } }
+        });
+        return Err(Error::validation_invalid_argument(
+            "remote_path",
+            format!(
+                "component `{}` in project `{}` has no remote_path (set it with: homeboy project set {} --json {})",
+                component.id,
+                project.id,
+                crate::error::posix_quote_arg(&project.id),
+                crate::error::posix_quote_arg(&override_json.to_string()),
+            ),
+            None,
+            None,
+        ));
+    }
 
     if remote_path.trim_start().starts_with('/') {
         return base_path::join_remote_path(Some(fallback_base_path), &remote_path);

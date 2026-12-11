@@ -17,7 +17,7 @@ use super::super::safety_and_artifact::{
 };
 use super::super::types::{ComponentDeployResult, DeployConfig, DeployResult};
 use super::super::version_overrides::{
-    find_deploy_override, find_deploy_verification, is_self_deploy, run_post_deploy_hooks,
+    find_deploy_verification, find_install_policy, is_self_deploy, run_post_deploy_hooks,
 };
 use super::prepare::PreparedComponentDeploy;
 
@@ -390,7 +390,8 @@ pub(super) fn execute_artifact_deploy(
     let verification = find_deploy_verification(install_dir);
 
     // Check for extension-defined deploy override
-    let deploy_override = find_deploy_override(install_dir);
+    let deploy_override = find_install_policy(install_dir)
+        .map(|(policy, extension)| (policy.for_project(project).into_override(), extension));
     let install = match &deploy_override {
         Some((config, extension)) => ArtifactInstall::Override(OverrideInstall {
             config,

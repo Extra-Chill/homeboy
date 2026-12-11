@@ -51,6 +51,8 @@ function render(text) {
 	const afterSwitch = `"after_switch_command": ${JSON.stringify(afterSwitchCommand(source))}`;
 	const layout = `"release_layout": ${JSON.stringify(releaseLayout(source))}`;
 	let next = text.replace(/"after_switch_command": "(?:[^"\\]|\\.)*"/g, afterSwitch);
+	next = next.replace(/("path_pattern": "\/wp-content\/(?:plugins|themes)\/",\n)(?:[ \t]+"direct_install_cli_prefixes": [^\n]+\n)?([ \t]+)/g,
+		(_, pattern, indent) => `${pattern}${indent}"direct_install_cli_prefixes": ["studio wp", "playground wp"],\n${indent}`);
 	next = next.replace(/"release_layout": \{"release_root_dir"(?:[^"}]|"(?:[^"\\]|\\.)*")*\}/g, layout);
 	// Insert release_layout after the plugins policy's after_switch_command
 	// when it lacks one. Themes stay in place: WordPress core and themes

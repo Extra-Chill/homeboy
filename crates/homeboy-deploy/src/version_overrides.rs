@@ -426,22 +426,68 @@ pub(super) fn find_deploy_verification(target_path: &str) -> Option<DeployVerifi
 }
 
 /// Find deploy override config from extensions.
-pub(super) fn find_deploy_override(
-    target_path: &str,
-) -> Option<(DeployOverride, ExtensionManifest)> {
+pub(super) enum InstallPolicy {
+    Override(DeployOverride),
+    Archive(DeployArchiveInstallPolicy),
+}
+
+pub(super) fn find_install_policy(target_path: &str) -> Option<(InstallPolicy, ExtensionManifest)> {
     for extension in homeboy_core::extension::catalog::load_all_extensions().unwrap_or_default() {
         for override_config in extension.deploy_overrides() {
             if target_path.contains(&override_config.path_pattern) {
-                return Some((override_config.clone(), extension));
+                return Some((InstallPolicy::Override(override_config.clone()), extension));
             }
         }
         for policy in extension.deploy_archive_installs() {
             if target_path.contains(&policy.path_pattern) {
-                return Some((archive_install_override(policy), extension));
+                return Some((InstallPolicy::Archive(policy.clone()), extension));
             }
         }
     }
     None
+}
+
+impl InstallPolicy {
+    pub(super) fn for_project(self, project: &Project) -> Self {
+        match self {
+            Self::Archive(mut policy) => {
+                if let Some(cli) = homeboy_core::project::project_cli_path(project) {
+                    let words: Vec<_> = cli.split_whitespace().collect();
+                    if policy.direct_install_cli_prefixes.iter().any(|prefix| {
+                        let prefix: Vec<_> = prefix.split_whitespace().collect();
+                        !prefix.is_empty() && words.starts_with(&prefix)
+                    }) {
+                        policy.release_layout = None;
+                        policy.after_switch_command = None;
+                    }
+                }
+                Self::Archive(policy)
+            }
+            other => other,
+        }
+    }
+
+    pub(super) fn uses_release_layout(&self) -> bool {
+        matches!(self, Self::Archive(policy) if policy.release_layout.is_some())
+    }
+
+    pub(super) fn precondition(&self) -> Option<&str> {
+        match self {
+            Self::Archive(policy) => policy
+                .release_layout
+                .as_ref()?
+                .precondition_command
+                .as_deref(),
+            Self::Override(_) => None,
+        }
+    }
+
+    pub(super) fn into_override(self) -> DeployOverride {
+        match self {
+            Self::Override(config) => config,
+            Self::Archive(policy) => archive_install_override(&policy),
+        }
+    }
 }
 
 /// `renameat2(AT_FDCWD, a, AT_FDCWD, b, RENAME_EXCHANGE)` via python3/ctypes.
@@ -856,6 +902,7 @@ mod tests {
             }),
             after_switch_command: None,
             release_layout: None,
+            direct_install_cli_prefixes: Vec::new(),
             skip_permissions_fix: true,
         }
     }
@@ -872,6 +919,7 @@ mod tests {
             }),
             after_switch_command: None,
             release_layout: None,
+            direct_install_cli_prefixes: Vec::new(),
             skip_permissions_fix: true,
         }
     }
@@ -1011,8 +1059,8 @@ mod tests {
     }
 
     #[test]
-    fn test_find_deploy_override() {
-        assert!(find_deploy_override("/not-a-real-homeboy-extension-target/").is_none());
+    fn test_find_install_policy() {
+        assert!(find_install_policy("/not-a-real-homeboy-extension-target/").is_none());
     }
 
     #[test]
@@ -1358,6 +1406,7 @@ mod tests {
             required_header: None,
             after_switch_command: None,
             release_layout: None,
+            direct_install_cli_prefixes: Vec::new(),
             skip_permissions_fix: true,
         }
     }

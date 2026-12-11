@@ -22,12 +22,12 @@ Options:
 - `--outdated`: deploy only outdated components. With `--ref <sha>`, build the requested tree once per component in the shared checkout and compare remote versions and receipt content digests; missing receipts fall back to comparing the built package directly with the installed tree so interrupted applies heal. No last-deployed SHA is needed.
   - Determined from the first version target for each component.
 - `--behind-upstream`: deploy only components whose local checkout is behind upstream. Conflicts with `--outdated`.
-- `--check`: check component status without building or deploying. A valid deploy receipt matching the installed remote version is checked first, without downloading a release asset; otherwise the release-asset comparison remains the fallback.
+- `--check`: check component status without building or deploying. Each comparison prints a timed progress line to stderr as it finishes, including with `--outdated --check`. A valid deploy receipt matching the installed remote version is checked first, without downloading a release asset; otherwise the release-asset comparison remains the fallback.
 - Exact-ref deploys converge each component's declared extensions to the running Homeboy release before dependency hydration and build. When the Homeboy Action supplies `HOMEBOY_DEPLOY_PROVISIONED_EXTENSION_REF`, already installed extensions with that recorded pin are kept. Missing extensions still come from the running Homeboy release.
 - `--verify`: after deployment, receipt-check exactly the components successfully deployed by this invocation. It does not audit unchanged components. Use `--check` separately for a full project audit.
   - Shows all components for the project with version comparison status.
   - Combines with `--outdated` or component IDs to filter results.
-- `--dry-run`: preview without uploading or installing; only exact-ref `--outdated` previews prepare packages to compare with the target
+- `--dry-run`: preview without uploading or installing. The preview validates component readiness and destination paths and runs the release-layout runtime precondition when the selected install uses that layout. Only exact-ref `--outdated` previews prepare packages to compare with the target.
 - `--confirm-dangerous`: confirm real deploys that use dangerous modes such as `--head`, `--ref`, or `--force`
 - `--force`: deploy even with uncommitted changes
 - `--json`: JSON input spec for bulk operations (`{"component_ids": ["component-id", ...]}`)
@@ -356,7 +356,7 @@ error carries the reason:
 ERROR: release layout precondition failed (exit 1); …/wp-content/plugins/my-plugin is unchanged: release precondition: /run/php/php8.4-fpm.sock: revalidate_path=off …
 ```
 
-The bundled WordPress extension enables the layout for plugins.
+The bundled WordPress extension enables the layout for plugins on FPM hosts. If the project's `cli_path` starts with `studio wp` or `playground wp`, plugins and themes use a direct directory install without the FPM precondition or FPM opcache refresh.
 Themes keep the in-place flow: WordPress core and themes include theme files
 through the unresolved `get_template_directory()` path, and PHP caches realpaths
 per path with independent expiry, so different theme files could resolve to

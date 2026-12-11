@@ -241,6 +241,7 @@ fn prepare_project_deployment(
     // cannot resolve still fails, just at resolution instead of here, with
     // the same underlying message.
     if !config.check
+        && !config.dry_run
         && !config.outdated
         && config.expected_version.is_none()
         && config.prepared_projection.is_none()

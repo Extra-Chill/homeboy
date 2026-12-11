@@ -150,7 +150,8 @@ Deploy configuration declares extension-owned deploy behavior. The `deploy` obje
 - **`release_layout.release_root_dir`** (string): Directory beside the target that holds releases. It must be a single dot-prefixed segment of `[A-Za-z0-9._-]`. Defaults to `.homeboy-releases`.
 - **`release_layout.keep_previous`** (integer): Number of most recently deactivated releases kept besides the active one. Defaults to `2`.
 - **`release_layout.keep_recent_minutes`** (integer): Releases deactivated less than this many minutes ago are always kept. Defaults to `15`.
-- **`release_layout.precondition_command`** (optional string): Remote shell command, with the archive install template variables, that decides whether the runtime can safely serve a flipped symlink. Exit `0` uses the release layout. Any other exit uses the in-place flow and records the command output in `warnings`. Without it, the layout is always used.
+- **`release_layout.precondition_command`** (optional string): Remote shell probe that decides whether the runtime can safely serve a flipped symlink. A nonzero exit fails the deploy and reports the command output. It also runs during `deploy --dry-run`, so it must not depend on staged artifact bytes or change the live target.
+- **`direct_install_cli_prefixes`** (optional array of strings): Match leading words of the project's `cli_path` to select the direct directory install before checking preconditions. A match disables both `release_layout` and `after_switch_command` on that runtime; a failed precondition never selects this route.
 
 `deploy.overrides` remains the lower-level escape hatch for extensions that need a fully custom install command. Archive-shaped plugin or theme installs should prefer `deploy.archive_install` so target basename validation and header verification stay on the shared core path.
 

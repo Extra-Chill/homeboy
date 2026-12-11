@@ -7,7 +7,7 @@ use homeboy_version::version;
 
 use super::super::types::{ComponentDeployResult, DeployConfig};
 use super::super::version_overrides::{
-    find_deploy_override, is_self_deploy, prefer_installed_binary,
+    find_install_policy, is_self_deploy, prefer_installed_binary,
 };
 use homeboy_engine_primitives::bounded_io::{read_bounded, CaptureMode};
 
@@ -192,7 +192,7 @@ pub(super) fn resolve_preflight_artifact_path(
         }
     }
 
-    let has_deploy_override = find_deploy_override(install_dir).is_some();
+    let has_deploy_override = find_install_policy(install_dir).is_some();
     if artifact_requires_component_extract_command(
         &artifact_path,
         component.extract_command.is_some(),

@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use crate::component;
 use crate::error::{Error, Result};
@@ -22,109 +22,102 @@ pub struct ComponentLocalPathDiagnostic {
     pub repair_command: String,
 }
 
-pub fn calculate_deploy_readiness(project: &Project) -> (bool, Vec<String>) {
-    let mut blockers = Vec::new();
-    if let Err(error) = project.validate_remote_path_aliases() {
-        blockers.push(error.message);
-    }
-    let standalone_snapshot = StandaloneComponentConfigSnapshot::load();
-    let resolved_components = project
-        .components
-        .iter()
-        .filter(|attachment| project.remote_path_owner(&attachment.id) == attachment.id)
-        .filter_map(|attachment| {
-            super::resolve_project_component_with_standalone_snapshot(
-                project,
-                &attachment.id,
-                Some(&standalone_snapshot),
-            )
-            .ok()
-        })
-        .collect::<Vec<_>>();
-    let provider_owned = !resolved_components.is_empty()
-        && resolved_components.len() == project.components.len()
-        && project
-            .components
-            .iter()
-            .all(|attachment| attachment.selects_deployment_provider());
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ComponentDeployReadiness {
+    pub deploy_ready: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub deploy_blockers: Vec<String>,
+}
 
+pub fn calculate_deploy_readiness(project: &Project) -> BTreeMap<String, ComponentDeployReadiness> {
+    let snapshot = StandaloneComponentConfigSnapshot::load();
+    let alias_error = project.validate_remote_path_aliases().err();
+    let base_path = project.base_path.as_deref().filter(|path| !path.is_empty());
+    let mut server_blockers = Vec::new();
     match &project.server_id {
-        _ if provider_owned => {}
-        None => {
-            blockers.push(format!(
-                "Missing server_id - set with: homeboy project set {} --json '{{\"server_id\": \"<server-id>\"}}'",
-                project.id
-            ));
-        }
-        Some(sid) if !crate::server::exists(sid) => {
-            blockers.push(format!(
-                "Server '{}' not found - create with: homeboy server set {} --json '{{\"host\": \"...\", \"user\": \"...\"}}'",
-                sid, sid
-            ));
-        }
+        None => server_blockers.push(format!(
+            "Missing server_id - set with: homeboy project set {} --json '{{\"server_id\": \"<server-id>\"}}'", project.id
+        )),
+        Some(id) if !crate::server::exists(id) => server_blockers.push(format!("Server '{id}' not found")),
         _ => {}
     }
-
-    if !provider_owned
-        && project
-            .base_path
-            .as_ref()
-            .map(|p| p.is_empty())
-            .unwrap_or(true)
-    {
-        blockers.push(format!(
-            "Missing base_path - set with: homeboy project set {} --json '{{\"base_path\": \"/path/to/webroot\"}}'",
-            project.id
+    if base_path.is_none() {
+        server_blockers.push(format!(
+            "Missing base_path - set with: homeboy project set {} --json '{{\"base_path\": \"/path/to/webroot\"}}'", project.id
         ));
     }
 
-    if let Some(base_path) = project.base_path.as_deref() {
-        let server_components = resolved_components.iter().filter(|component| {
-            project.components.iter().any(|attachment| {
-                attachment.id == component.id && !attachment.selects_deployment_provider()
-            })
-        });
-        blockers.extend(
-            super::remote_path_conflicts(project, base_path, server_components)
-                .iter()
-                .map(ToString::to_string),
+    let mut readiness = BTreeMap::new();
+    let mut claimants = Vec::new();
+    for attachment in &project.components {
+        let id = &attachment.id;
+        let provider = attachment.selects_deployment_provider();
+        let mut blockers = if provider {
+            Vec::new()
+        } else {
+            server_blockers.clone()
+        };
+        if let Some(error) = &alias_error {
+            blockers.push(error.message.clone());
+        }
+        let owner = project.remote_path_owner(id);
+        if owner != id {
+            blockers.push(format!(
+                "Component '{id}' is a read-only remote path alias; deploy '{owner}' instead"
+            ));
+        } else if let Some(diagnostic) = component_local_path_diagnostic(project, attachment)
+            .filter(|diagnostic| !is_checkout_less_eligible_missing(diagnostic, Some(&snapshot)))
+        {
+            blockers.push(diagnostic.message);
+        } else {
+            match super::resolve_project_component_with_standalone_snapshot(
+                project,
+                id,
+                Some(&snapshot),
+            ) {
+                Ok(component) => {
+                    if !component.is_active_lifecycle() {
+                        blockers.extend(component.lifecycle_suppression_reason());
+                    } else if !provider {
+                        if !matches!(component.deploy_strategy.as_deref(), Some("git" | "file")) {
+                            match component::resolve_artifact(&component) {
+                                Ok(Some(_)) => {}
+                                Ok(None) => blockers.push(format!("Component '{id}' has no build artifact or deploy strategy configured")),
+                                Err(error) => blockers.push(error.message),
+                            }
+                        }
+                        if let Some(base_path) = base_path {
+                            if let Err(error) =
+                                super::resolve_effective_remote_path(project, &component, base_path)
+                            {
+                                blockers.push(error.message);
+                            }
+                        }
+                        claimants.push(component);
+                    }
+                }
+                Err(error) => blockers.push(error.message),
+            }
+        }
+        readiness.insert(
+            id.clone(),
+            ComponentDeployReadiness {
+                deploy_ready: blockers.is_empty(),
+                deploy_blockers: blockers,
+            },
         );
     }
-
-    if project.components.is_empty() {
-        blockers.push(format!(
-            "No components linked - add with: homeboy project components add {} <component-id> or attach a repo: homeboy project components attach-path {} <component-id> <path>",
-            project.id,
-            project.id
-        ));
-    } else {
-        blockers.extend(component_local_path_blockers_with_snapshot(
-            project,
-            Some(&standalone_snapshot),
-        ));
-
-        let has_deployable = resolved_components.iter().any(|comp| {
-            let has_provider = project.components.iter().any(|attachment| {
-                attachment.id == comp.id && attachment.selects_deployment_provider()
-            });
-            let is_git = matches!(comp.deploy_strategy.as_deref(), Some("git" | "file"));
-            // An ambiguous artifact owner is an authoring error, not a
-            // readiness signal, and this closure has no error channel. Treat
-            // it as "not deployable" here; `build`/`deploy` surface the
-            // actionable ambiguity error when the component is used.
-            let has_artifact = component::resolve_artifact(comp).ok().flatten().is_some();
-            has_provider || is_git || has_artifact
-        });
-
-        if !has_deployable {
-            blockers.push(format!(
-                "No deployable components - {} component(s) exist but none have a build artifact or deploy strategy configured",
-                project.components.len()
-            ));
+    if let Some(base_path) = base_path {
+        for conflict in super::remote_path_conflicts(project, base_path, &claimants) {
+            for claim in &conflict.components {
+                if let Some(row) = readiness.get_mut(&claim.id) {
+                    row.deploy_ready = false;
+                    row.deploy_blockers.push(conflict.to_string());
+                }
+            }
         }
     }
-
-    (blockers.is_empty(), blockers)
+    readiness
 }
 
 pub fn validate_component_local_paths(project: &Project) -> Result<()> {
@@ -439,9 +432,12 @@ mod tests {
             "Component 'plugin' local_path '/tmp/homeboy-missing-component-path' does not exist";
         let project = project_with_component("/tmp/homeboy-missing-component-path".to_string());
 
-        let (ready, blockers) = calculate_deploy_readiness(&project);
-        assert!(!ready);
-        assert!(blockers.iter().any(|blocker| blocker.contains(missing)));
+        let readiness = calculate_deploy_readiness(&project);
+        assert!(!readiness["plugin"].deploy_ready);
+        assert!(readiness["plugin"]
+            .deploy_blockers
+            .iter()
+            .any(|blocker| blocker.contains(missing)));
 
         let err = validate_component_local_paths(&project).expect_err("missing path should block");
         assert_eq!(err.code.as_str(), "validation.invalid_argument");
@@ -622,10 +618,8 @@ mod tests {
         project.components[0].deployment_provider_input =
             Some(serde_json::json!({ "target": "site" }));
 
-        let (ready, blockers) = calculate_deploy_readiness(&project);
-
-        assert!(ready, "unexpected blockers: {blockers:?}");
-        assert!(blockers.is_empty());
+        let readiness = calculate_deploy_readiness(&project);
+        assert!(readiness["provider"].deploy_ready, "{readiness:?}");
     }
 
     // =========================================================================
@@ -758,10 +752,13 @@ mod tests {
         ]);
         project.server_id = None;
         project.base_path = None;
+        project.components[0].deployment_provider_input =
+            Some(serde_json::json!({"target": "site"}));
 
-        let (ready, blockers) = calculate_deploy_readiness(&project);
-
-        assert!(!ready);
+        let readiness = calculate_deploy_readiness(&project);
+        assert!(readiness["provider"].deploy_ready);
+        assert!(!readiness["generic"].deploy_ready);
+        let blockers = &readiness["generic"].deploy_blockers;
         assert!(blockers
             .iter()
             .any(|blocker| blocker.contains("Missing server_id")));

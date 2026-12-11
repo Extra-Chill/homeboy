@@ -16,8 +16,8 @@
 //! code that derives its identity from its directory name (`basename(__DIR__)`
 //! and similar) sees the same name it saw before the layout.
 //!
-//! This module only renders shell fragments for the generated archive install
-//! script. It knows nothing about any runtime: whether a runtime is safe to
+//! This module renders archive install fragments and runs the runtime probe in
+//! dry runs. It knows nothing about any runtime: whether a runtime is safe to
 //! serve through a flipped symlink is the extension's `precondition_command`.
 //!
 //! Fail closed (#20290). A declared layout is never replaced by the in-place
@@ -84,6 +84,67 @@ release_root="$parent/@ROOT@"
 release_base="$release_root/$release_slug"
 release_rel_prefix="@ROOT@/$release_slug"
 "#;
+
+/// Probe the same runtime command as apply without staging or publishing an archive.
+pub(super) fn check_precondition(
+    project: &homeboy_core::project::Project,
+    component: &homeboy_core::component::Component,
+    base_path: &str,
+    target: &str,
+    client: &homeboy_core::server::SshClient,
+) -> Result<(), String> {
+    if component.deploy_config().is_git_deploy() || component.deploy_config().is_file_deploy() {
+        return Ok(());
+    }
+    let Some((policy, extension)) = super::version_overrides::find_install_policy(target) else {
+        return Ok(());
+    };
+    let uses_release_layout = policy.uses_release_layout();
+    let policy = policy.for_project(project);
+    if uses_release_layout && !policy.uses_release_layout() {
+        homeboy_core::log_status!(
+            "deploy",
+            "{}: direct directory install (project CLI runtime does not use the release layout)",
+            component.id
+        );
+    }
+    let Some(command) = policy.precondition() else {
+        return Ok(());
+    };
+    let cli = component
+        .cli_path
+        .as_deref()
+        .or_else(|| {
+            extension
+                .cli
+                .as_ref()
+                .and_then(|cli| cli.default_cli_path.as_deref())
+        })
+        .unwrap_or("wp");
+    let vars = super::version_overrides::deploy_override_template_vars(
+        "",
+        "",
+        target,
+        Some(base_path),
+        cli,
+        project.domain.as_deref(),
+    );
+    let output = client.execute(&homeboy_core::engine::template::render_map(command, &vars));
+    if output.success {
+        Ok(())
+    } else {
+        Err(format!(
+            "component `{}` in project `{}`: release layout precondition failed (exit {}): {} {}",
+            component.id,
+            project.id,
+            output.exit_code,
+            output.stdout.trim(),
+            output.stderr.trim(),
+        )
+        .trim_end()
+        .to_string())
+    }
+}
 
 // The precondition runs in a subshell with its output captured, so `exit` in
 // the extension command is scoped and its output becomes evidence. A failure
