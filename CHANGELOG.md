@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.546.0] - 2026-12-11
+
+### Added
+- move a queued gate off a saturated runner with recover --regate --placement
+
 ## [0.545.1] - 2026-12-11
 
 ### Fixed
