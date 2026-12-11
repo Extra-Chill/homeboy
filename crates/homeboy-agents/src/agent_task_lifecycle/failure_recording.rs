@@ -329,6 +329,7 @@ fn record_interrupted_local_owner_locked(
         Some(crate::agent_task_service::CookOutcome {
             status: None,
             exit_code: Some(i32::from(!harvested)),
+            stop_reason: None,
         }),
     );
     // Decided under the lifecycle lock from the record read at `record.revision`;

@@ -1145,18 +1145,41 @@ fn observe_base_gates(
                     && !gate.environment_unavailable()
                     && gate.termination
                         == crate::agent_task_gate::AgentTaskGateTermination::Completed;
-                let observation = serde_json::json!({
-                    "gate": format!("gate-{}", index + 1),
+                let gate_id = format!("gate-{}", index + 1);
+                let reveal_output = visible
+                    || gates.private_gate_reveal
+                        == crate::agent_task_gate::AgentTaskGateRevealPolicy::FullEvidence;
+                let mut observation = serde_json::json!({
+                    "gate": gate_id,
                     "base_sha": base_sha,
                     "command": if declared.get(index).is_none() { gate.command.join(" ") } else { display_command.to_owned() },
                     "status": if red { "baseline_red" } else if gate.status == AgentTaskGateStatus::Succeeded { "passed" } else { "inconclusive" },
                     "duration_ms": started.elapsed().as_millis(),
-                    "facts": if visible || gates.private_gate_reveal == crate::agent_task_gate::AgentTaskGateRevealPolicy::FullEvidence {
-                        payload
-                    } else {
-                        serde_json::json!({"exit_code": gate.exit_code})
-                    },
+                    "facts": if reveal_output { payload } else { serde_json::json!({"exit_code": gate.exit_code}) },
                 });
+                // Cache the reference with the verdict so sibling Cooks can
+                // inspect the original execution without rerunning the gate.
+                if red && reveal_output && store.get_run(holder.run_id)?.is_some() {
+                    let output = format!("{}\n{}", gate.stdout, gate.stderr);
+                    if !output.trim().is_empty() {
+                        match crate::agent_task_lifecycle::gate_logs::retain_log(
+                            store,
+                            holder.run_id,
+                            "baseline_gate_admission",
+                            index,
+                            &gate_id,
+                            &output,
+                        ) {
+                            Ok(reference) => {
+                                observation["log_artifact_ref"] = serde_json::json!(reference)
+                            }
+                            Err(error) => homeboy_core::log_status!(
+                                "agent-task",
+                                "could not retain base gate log: {error}"
+                            ),
+                        }
+                    }
+                }
                 if observation["status"] == "inconclusive" {
                     results.push(observation);
                     continue;

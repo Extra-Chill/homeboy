@@ -710,11 +710,12 @@ pub(super) fn finish_cook_terminal_with_report(
         exit_code,
         report.disposition,
     );
-    let persistence = agent_task_lifecycle::record_cook_terminal_result_in_store(
+    let persistence = agent_task_lifecycle::record_cook_terminal_result_with_reason_in_store(
         lifecycle,
         report.latest_run_id.as_deref().unwrap_or(cook_id),
         report.status,
         exit_code,
+        report.stop_reason.as_deref(),
     );
     // A terminal report is already available; a failed observation write
     // must not discard the only notification of that outcome.
@@ -963,13 +964,15 @@ pub(super) fn run_cook_reported(
             );
         }
         if phase == "terminal" {
-            if let Err(error) = agent_task_lifecycle::record_cook_terminal_result_in_store(
-                lifecycle_store,
-                run_id,
-                result.value.status,
-                result.exit_code,
-            )
-            .and_then(|_| store.settle_continuations_driven_inline(&result.value.cook_id))
+            if let Err(error) =
+                agent_task_lifecycle::record_cook_terminal_result_with_reason_in_store(
+                    lifecycle_store,
+                    run_id,
+                    result.value.status,
+                    result.exit_code,
+                    result.value.stop_reason.as_deref(),
+                )
+                .and_then(|_| store.settle_continuations_driven_inline(&result.value.cook_id))
             {
                 return durable_cook_error_report_with_store(
                     store,

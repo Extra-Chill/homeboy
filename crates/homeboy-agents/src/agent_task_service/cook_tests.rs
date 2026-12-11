@@ -4758,6 +4758,22 @@ fn workflow_siblings_stop_on_one_red_baseline_without_dispatch() {
                 "{reason}"
             );
             assert!(reason.ends_with("fixture-red"), "{reason}");
+            let attempt = lifecycle
+                .read_record(result.value.latest_run_id.as_deref().unwrap())
+                .unwrap();
+            let log = attempt.metadata["cook_gate_baseline"][0]["log_artifact_ref"]
+                .as_str()
+                .unwrap();
+            let (_, artifact_id) = homeboy_core::artifact_ref::parse_artifact_uri(log).unwrap();
+            let artifact = lifecycle
+                .open_observation_readonly()
+                .unwrap()
+                .get_artifact(&artifact_id)
+                .unwrap()
+                .unwrap();
+            assert!(std::fs::read_to_string(artifact.path)
+                .unwrap()
+                .contains("fixture-red"));
         }
         assert_eq!(dispatches.load(Ordering::SeqCst), 0);
         assert_eq!(std::fs::read_to_string(counter).unwrap(), "run\n");
@@ -20523,6 +20539,7 @@ fn gated_policy_failure_candidate_publishes_instead_of_retrying() {
                 Some(crate::agent_task_service::CookOutcome {
                     status: Some(CookStatus::PolicyFailure),
                     exit_code: Some(1),
+                    stop_reason: None,
                 }),
             );
             record.metadata["cook_controller_failure"] = serde_json::json!({

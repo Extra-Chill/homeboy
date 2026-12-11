@@ -103,7 +103,9 @@ fn step_cooks(view: &Value) -> Vec<Value> {
         // request, exactly as for a cook-batch child (#19703).
         for (key, value) in child_run(run_id).unwrap_or_default() {
             match key {
-                "run_id" | "state" | "candidate" | "pr_url" | "next_action" => cook[key] = value,
+                "run_id" | "state" | "candidate" | "pr_url" | "reason" | "next_action" => {
+                    cook[key] = value;
+                }
                 "execution_phase" => cook["phase"] = value,
                 _ => {}
             }

@@ -255,7 +255,7 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
     // must report the state every other surface reports.
     // That projection plans the Cook's recovery; the recovery attachment
     // below reuses its plan (#20473).
-    let (verdict, projected_recovery_plan, placement) =
+    let (verdict, projected_recovery_plan, placement, baseline_stop) =
         match homeboy::agents::orchestration::run_exact_with_recovery_plan_from_current_environment(
             run_id,
         ) {
@@ -263,8 +263,12 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
                 Some(crate::commands::cook_verdict::cook_verdict(&run)),
                 plan,
                 run.placement,
+                run.blocker
+                    .as_ref()
+                    .and_then(|blocker| blocker.code.as_deref())
+                    == Some(crate::commands::cook_verdict::BASELINE_STOP_CODE),
             ),
-            Err(_) => (None, None, None),
+            Err(_) => (None, None, None, false),
         };
     let record_state = serde_json::to_value(record.state()).unwrap_or(Value::Null);
     let state = verdict
@@ -279,7 +283,8 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
     // reported". A Cook stopped short of publication without a recorded
     // failure is explained by its verdict, not reported as "no root cause".
     let verdict_reason = verdict.as_ref().and_then(|verdict| verdict.reason.clone());
-    let (diagnosis_outcome, summary) = match (ranked_reasons.first(), verdict_reason) {
+    let primary_diagnostic = (!baseline_stop).then(|| ranked_reasons.first()).flatten();
+    let (diagnosis_outcome, summary) = match (primary_diagnostic, verdict_reason) {
         // An `internal.unexpected` root cause is a classification diagnose
         // could not make; report it as such rather than as identified (#19593).
         (Some(diagnostic), _) if diagnostic.class == UNCLASSIFIED_ROOT_CAUSE => (
@@ -330,9 +335,8 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
             ),
         ),
     };
-    let declared_legal = ranked_reasons.first().and_then(declared_legal_set);
-    let root_cause = ranked_reasons
-        .first()
+    let declared_legal = primary_diagnostic.and_then(declared_legal_set);
+    let root_cause = primary_diagnostic
         .filter(|_| diagnosis_outcome != "root_cause_unknown")
         .cloned()
         .map(|item| collected_diagnostic_value_with_details(item, args.full));
@@ -365,9 +369,16 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
         }
     }
     let replay_record = record.clone();
-    let retry_probe = bounded_diagnostic_probe(DIAGNOSTIC_PROBE_TIMEOUT, move || {
-        retry_replay_action(&replay_record)
-    });
+    let retry_probe = if baseline_stop {
+        Some(RetryReplayAction::unavailable(
+            json!({ "runner_id": record.runner_id() }),
+            "the base gate is red",
+        ))
+    } else {
+        bounded_diagnostic_probe(DIAGNOSTIC_PROBE_TIMEOUT, move || {
+            retry_replay_action(&replay_record)
+        })
+    };
     let replay_probe_timed_out = retry_probe.is_none();
     let mut retry = retry_probe.unwrap_or_else(|| {
         RetryReplayAction::unavailable(
@@ -523,7 +534,12 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
         .flatten();
     let recovery_prefix = agent_task_service::cook_recovery_command_prefix_for_record(&record);
     attach_failed_gates(&mut value, &record, gate_failure.as_ref());
-    if let Some(failure) = gate_failure {
+    if baseline_stop {
+        value["next_commands"] = json!([]);
+        value["baseline_stop_remedy"] = value["cook_verdict"]["next_action"].clone();
+        value["next_action"] = json!({"description": value["baseline_stop_remedy"]});
+        value["next_action_basis"] = json!(DIAGNOSE_ACTION_BASIS_DIAGNOSIS);
+    } else if let Some(failure) = gate_failure {
         project_gate_failure(&mut value, Some(failure));
         summarize_failed_gates(&mut value, &record);
         if let Some(plan) = recovery_plan {

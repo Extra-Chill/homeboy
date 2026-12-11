@@ -9,6 +9,7 @@ pub(crate) enum AgentTaskSummaryKind {
     Cook,
     Recover,
     Status,
+    Diagnose,
     Logs,
     Review,
     Providers,
@@ -20,6 +21,7 @@ pub(crate) fn agent_task_summary_kind(args: &AgentTaskArgs) -> Option<AgentTaskS
         AgentTaskCommand::Cook(_) => Some(AgentTaskSummaryKind::Cook),
         AgentTaskCommand::Recover(_) => Some(AgentTaskSummaryKind::Recover),
         AgentTaskCommand::Status(args) if !args.summary => Some(AgentTaskSummaryKind::Status),
+        AgentTaskCommand::Diagnose(_) => Some(AgentTaskSummaryKind::Diagnose),
         AgentTaskCommand::Review(_) => Some(AgentTaskSummaryKind::Review),
         AgentTaskCommand::Providers(_) => Some(AgentTaskSummaryKind::Providers),
         AgentTaskCommand::Capacity(_) => Some(AgentTaskSummaryKind::Capacity),
@@ -35,6 +37,7 @@ pub(crate) fn render_agent_task_summary(
         AgentTaskSummaryKind::Cook => render_cook_summary(payload),
         AgentTaskSummaryKind::Recover => Some(render_recover_summary(payload)),
         AgentTaskSummaryKind::Status => render_status_summary(payload),
+        AgentTaskSummaryKind::Diagnose => render_baseline_stop_diagnosis(payload),
         AgentTaskSummaryKind::Logs => render_logs_summary(payload),
         AgentTaskSummaryKind::Review => render_review_summary(payload),
         AgentTaskSummaryKind::Providers => render_providers_summary(payload),
@@ -1573,9 +1576,10 @@ fn render_status_summary(payload: &Value) -> Option<String> {
         } else {
             lines.push(format!("Blocker: {blocker}"));
         }
-        // Render a blocker excerpt only if there is no recorded per-gate
-        // output above. The blocker may repeat a longer copy of the same log.
-        if let Some(output) = string_value(payload, &["blocker", "output"])
+        if payload["blocker"]["code"] == crate::commands::cook_verdict::BASELINE_STOP_CODE {
+            lines.extend(baseline_stop_output_lines(&payload["blocker"]));
+        // A blocker excerpt may repeat recorded per-gate output above.
+        } else if let Some(output) = string_value(payload, &["blocker", "output"])
             .filter(|output| !output.trim().is_empty())
             .filter(|_| {
                 payload["gate_failures"]
@@ -1713,6 +1717,19 @@ fn recorded_gate_and_hydration_lines(payload: &Value) -> Vec<String> {
         ));
     }
     lines
+}
+
+fn render_baseline_stop_diagnosis(payload: &Value) -> Option<String> {
+    let remedy = string_value(payload, &["baseline_stop_remedy"])?;
+    let summary = string_value(payload, &["summary"])?;
+    Some(format!("{summary}\nNext: {remedy}"))
+}
+
+pub(crate) fn baseline_stop_output_lines(blocker: &Value) -> Vec<String> {
+    gate_output_lines(&serde_json::json!({
+        "output_tail": blocker["output"],
+        "log_artifact": blocker["details"]["log_artifact"],
+    }))
 }
 
 /// Render the excerpt and a full output retrieval command, when recorded.

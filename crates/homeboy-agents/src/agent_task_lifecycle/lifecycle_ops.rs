@@ -3572,6 +3572,22 @@ pub fn record_cook_terminal_result_in_store(
     status: CookStatus,
     exit_code: i32,
 ) -> Result<AgentTaskRunRecord> {
+    record_cook_terminal_result_with_reason_in_store(
+        lifecycle_store,
+        run_id,
+        status,
+        exit_code,
+        None,
+    )
+}
+
+pub fn record_cook_terminal_result_with_reason_in_store(
+    lifecycle_store: &AgentTaskLifecycleStore,
+    run_id: &str,
+    status: CookStatus,
+    exit_code: i32,
+    stop_reason: Option<&str>,
+) -> Result<AgentTaskRunRecord> {
     let run_id = sanitize_run_id(run_id);
     let record = lifecycle_store.with_store_lock(|| {
         let mut outcome = RunExecutionState::Unknown;
@@ -3590,6 +3606,7 @@ pub fn record_cook_terminal_result_in_store(
                 Some(crate::agent_task_service::CookOutcome {
                     status: Some(status),
                     exit_code: Some(exit_code),
+                    stop_reason: stop_reason.map(homeboy_core::redaction::redact_string),
                 }),
             );
             // A controller error after a completed provider is a Cook failure,
