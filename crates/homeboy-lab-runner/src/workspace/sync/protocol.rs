@@ -1,5 +1,6 @@
 //! Stage-wide, two-call source materialization. No runner effects occur while
 //! preparing the controller's immutable transfer.
+use super::gate_tree::{self, GateTree};
 use super::*;
 pub(super) use homeboy_lab_contract::LAB_CONTRACT_VERSION as CONTRACT;
 use serde::{Deserialize, Serialize};
@@ -19,6 +20,8 @@ pub(super) struct RootSummary {
     pub(super) content_hash: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) exact_snapshot: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) gate_tree: Option<GateTree>,
 }
 
 impl RootSummary {
@@ -51,6 +54,8 @@ pub(super) struct PlanResponse {
     pub(super) total_bytes: u64,
     pub(super) tips: Vec<Vec<String>>,
     pub(super) missing: Vec<String>,
+    #[serde(default)]
+    pub(super) gate_tree_supported: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -206,6 +211,14 @@ pub(super) fn materialization_plan_controlled(
     }
     let mut tips = Vec::new();
     for root in request.roots {
+        if let Some(gate) = &root.gate_tree {
+            tips.push(gate_tree::available_commits(
+                &root.object_cache,
+                gate,
+                control,
+            ));
+            continue;
+        }
         let output = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
             .time::<_, homeboy_core::Error>(
             "stage.lab.source_materialization.runner_inventory",
@@ -244,6 +257,7 @@ pub(super) fn materialization_plan_controlled(
         total_bytes: disk.total_bytes,
         tips,
         missing,
+        gate_tree_supported: true,
     })
     .map_err(io)
 }
@@ -301,6 +315,7 @@ pub(super) fn materialization_commit_controlled(
         }
     }
     let mut synthetic = Vec::new();
+    let mut gate_checkouts = Vec::new();
     for (index, root) in request.roots.iter().enumerate() {
         control.checkpoint()?;
         validate_absolute_path("remote_path", &root.summary.remote_path)?;
@@ -308,6 +323,14 @@ pub(super) fn materialization_commit_controlled(
             return Err(io("materialization metadata path mismatch"));
         }
         let source = input.join(index.to_string()).join("source");
+        if let Some(gate) = &root.summary.gate_tree {
+            gate_checkouts.push(Some(gate_tree::assemble(
+                input, index, root, gate, control,
+            )?));
+            synthetic.push(serde_json::Value::Null);
+            continue;
+        }
+        gate_checkouts.push(None);
         super::blobs::assemble(&root.summary, &source, control)?;
         let (actual, digest) = root.summary.scan(&source, &[], control)?;
         if digest != root.summary.content_hash {
@@ -392,6 +415,9 @@ pub(super) fn materialization_commit_controlled(
         // Never replace another job's live execution view. An interrupted
         // publish is accepted only if its exact bytes are already complete.
         if destination.exists() {
+            if root.summary.gate_tree.is_some() {
+                return Err(io("gate workspace already exists"));
+            }
             // The review/git sync path publishes prepared dependency siblings
             // with source evidence, not workspace lease metadata. Both paths
             // share these siblings: require a lease only for job-owned roots.
@@ -485,5 +511,7 @@ pub(super) fn materialization_commit_controlled(
     }
     control.checkpoint()?;
     super::blobs::prune(&store)?;
-    Ok(serde_json::json!({"committed": true, "synthetic": synthetic}))
+    Ok(
+        serde_json::json!({"committed": true, "synthetic": synthetic, "gate_checkouts": gate_checkouts}),
+    )
 }

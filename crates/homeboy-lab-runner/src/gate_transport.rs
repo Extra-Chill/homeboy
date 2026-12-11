@@ -703,7 +703,15 @@ fn observation_failure_cancels_job(
 /// state is never observed.
 struct GateWorkspace {
     sync: crate::RunnerWorkspaceSyncOutput,
-    handle: crate::MaterializedWorkspace,
+    handle: Option<crate::MaterializedWorkspace>,
+    cleanup_phase: String,
+}
+
+impl Drop for GateWorkspace {
+    fn drop(&mut self) {
+        homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+            .time_ok(self.cleanup_phase.clone(), || drop(self.handle.take()));
+    }
 }
 
 impl GateWorkspace {
@@ -711,12 +719,17 @@ impl GateWorkspace {
     /// Until its terminal state is observed, the live job keeps the workspace.
     fn admitted(&mut self, job_id: &str, daemon_generation: Option<&str>) {
         self.handle
+            .as_mut()
+            .expect("active workspace")
             .retain_for_reconciliation(job_id, daemon_generation);
     }
 
     /// The accepted gate job reached an authoritatively observed terminal state.
     fn terminal(&mut self, outcome: crate::WorkspaceTerminalOutcome) {
-        self.handle.set_terminal_outcome(outcome);
+        self.handle
+            .as_mut()
+            .expect("active workspace")
+            .set_terminal_outcome(outcome);
     }
 }
 
@@ -735,13 +748,29 @@ fn materialize_gate_workspace(
         },
         &crate::WorkspaceControl::default(),
     )?;
+    Ok(owned_gate_workspace(
+        runner_id,
+        sync,
+        "gate.lab.materialize",
+    ))
+}
+
+fn owned_gate_workspace(
+    runner_id: &str,
+    sync: crate::RunnerWorkspaceSyncOutput,
+    phase: &str,
+) -> GateWorkspace {
     let handle = crate::MaterializedWorkspace::new(
         runner_id.to_string(),
         sync.remote_path.clone(),
         None,
         crate::WorkspaceCleanupPolicy::DeleteAlways,
     );
-    Ok(GateWorkspace { sync, handle })
+    GateWorkspace {
+        sync,
+        handle: Some(handle),
+        cleanup_phase: format!("{phase}.cleanup"),
+    }
 }
 
 /// Materialize the gate's candidate workspace from a private checkout of
@@ -750,25 +779,42 @@ fn materialize_gate_workspace(
 /// fingerprinted cannot change what the gate sees (#20079). The checkout is
 /// the repository root the fingerprint names; a subdirectory candidate gates
 /// from its subpath inside it (#17235).
+fn gate_materialize_phase(request: &LabGateRequest) -> &'static str {
+    if request.preflight_only {
+        "stage.gate_toolchain_preflight.lab.materialize"
+    } else {
+        "gate.lab.materialize"
+    }
+}
+
 fn materialize_gate_candidate(
     request: &LabGateRequest,
     cwd: &Path,
     run_id: &str,
 ) -> Result<GateWorkspace> {
-    let checkout = request.pinned_candidate_checkout(cwd)?;
-    materialize_gate_workspace(
-        &request.runner_id,
-        checkout.root(),
-        run_id,
-        crate::RunnerWorkspaceSyncOptions {
-            mode: crate::RunnerWorkspaceSyncMode::SnapshotGit,
-            changed_since_base: homeboy_agents::agent_task_gate::component_lint_base(
-                &request.label,
-            )
-            .map(str::to_owned),
-            ..Default::default()
-        },
-    )
+    let phase = gate_materialize_phase(request);
+    if let Some(sync) = crate::workspace::sync_gate_tree(request, cwd, run_id, phase)? {
+        return Ok(owned_gate_workspace(&request.runner_id, sync, phase));
+    }
+    let mut timer = homeboy_engine_primitives::phase_timing::PhaseTimer::current();
+    let checkout = timer.time(format!("{phase}.checkout"), || {
+        request.pinned_candidate_checkout(cwd)
+    })?;
+    timer.time(format!("{phase}.transfer.snapshot_fallback"), || {
+        materialize_gate_workspace(
+            &request.runner_id,
+            checkout.root(),
+            run_id,
+            crate::RunnerWorkspaceSyncOptions {
+                mode: crate::RunnerWorkspaceSyncMode::SnapshotGit,
+                changed_since_base: homeboy_agents::agent_task_gate::component_lint_base(
+                    &request.label,
+                )
+                .map(str::to_owned),
+                ..Default::default()
+            },
+        )
+    })
 }
 
 fn materialize_gate_resources(runner_id: &str, path: &Path, run_id: &str) -> Result<GateWorkspace> {
@@ -1075,11 +1121,9 @@ fn execute_owned(
         }
         advertised = Some(capabilities);
     }
-    let phase = if request.preflight_only {
-        "stage.gate_toolchain_preflight.lab.materialize"
-    } else {
-        "gate.lab.materialize"
-    };
+    let phase = gate_materialize_phase(request);
+    let mut timer = homeboy_engine_primitives::phase_timing::PhaseTimer::current();
+    let mut resource_timing = timer.clone().into_guard(format!("{phase}.resources"));
     let mut materialization_timing = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
         .into_guard(phase)
         .with_child_run(Some(run_id.to_string()));
@@ -1110,7 +1154,9 @@ fn execute_owned(
         require_environment_features(&request.runner_id, &sealed.required_features, &advertised)?;
     }
     let sealed_provenance = sealed.provenance;
-    let input_store = materialize_gate_inputs(&runner, &request.environment.data_inputs)?;
+    let input_store = timer.time(format!("{phase}.cache_hydration"), || {
+        materialize_gate_inputs(&runner, &request.environment.data_inputs)
+    })?;
     // This non-secret descriptor makes an empty closure a normal owned
     // snapshot too. Private request files are never put in the source tree.
     std::fs::write(resource_root.join("resources.json"), b"{}")
@@ -1118,6 +1164,7 @@ fn execute_owned(
     let mut resources = sealed.inputs;
     let mut snapshot_workspace =
         materialize_gate_resources(&request.runner_id, &resource_root, run_id)?;
+    snapshot_workspace.cleanup_phase = format!("{phase}.cleanup");
     let snapshot = snapshot_workspace.sync.clone();
     for resource in &mut resources {
         let relative = Path::new(&resource.source)
@@ -1133,6 +1180,7 @@ fn execute_owned(
             .display()
             .to_string();
     }
+    resource_timing.complete(false);
     let mut candidate_workspace = materialize_gate_candidate(request, cwd, run_id)?;
     let candidate = candidate_workspace.sync.clone();
     let binary = runner.settings.homeboy_path.as_deref().ok_or_else(|| {
@@ -1179,7 +1227,9 @@ fn execute_owned(
     for spec in &mut at_files {
         spec.require_private();
     }
-    crate::lab::offload::materialize_lab_at_files_on_runner(&request.runner_id, &at_files)?;
+    timer.time(format!("{phase}.transfer.private_inputs"), || {
+        crate::lab::offload::materialize_lab_at_files_on_runner(&request.runner_id, &at_files)
+    })?;
     materialization_timing.complete(false);
     command = crate::lab_args::remap_lab_at_file_args(&command, &at_files);
     let secret_env_names = gate_test_secret_env_names(
@@ -1238,6 +1288,7 @@ fn execute_owned(
             .map(|(_, evidence)| evidence.clone())
             .unwrap_or_default(),
         "candidate_snapshot": candidate.snapshot_identity,
+        "candidate_workspace": candidate.workspace_cleanliness,
         "resource_snapshot": snapshot.snapshot_identity,
         "private_input_sha256": at_files.iter().map(|spec| &spec.content_sha256).collect::<Vec<_>>(),
     });
@@ -1704,6 +1755,35 @@ fn settle_terminal_gate_job(
         }
     }
     let mut materialization = job.materialization;
+    if let Some(spans) = receipt
+        .materialization
+        .as_ref()
+        .and_then(|value| value.get("phase_spans"))
+    {
+        type Report = homeboy_engine_primitives::phase_timing::PhaseTimingReport;
+        if let Ok(report) = serde_json::from_value::<Report>(spans.clone()) {
+            if let Some((path, owner)) = homeboy_core::observation::phase_context::current() {
+                if let Err(error) =
+                    homeboy_core::observation::ObservationStore::open_initialized_at(path).and_then(
+                        |store| {
+                            store.record_phase_spans(
+                                &owner,
+                                &format!("gate-hydration:{job_id}"),
+                                &report,
+                            )
+                        },
+                    )
+                {
+                    homeboy_core::log_status!(
+                        "observe",
+                        "gate hydration timing persistence failed: {}",
+                        error
+                    );
+                }
+            }
+            materialization["phase_spans"] = spans.clone();
+        }
+    }
     materialization["runner_extension_sources"] = actual_sources;
     receipt.materialization = Some(materialization);
     let run_id = job.evidence_run_id.ok_or_else(|| {

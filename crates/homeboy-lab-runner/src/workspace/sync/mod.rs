@@ -61,10 +61,12 @@ use sha2::Digest;
 #[cfg(test)]
 mod blob_tests;
 pub(super) mod blobs;
+mod gate_tree;
 #[cfg(test)]
 mod materialization_failure_tests;
 mod materialization_stages;
 mod protocol;
+pub(crate) use gate_tree::sync_gate_tree;
 mod protocol_controller;
 #[cfg(test)]
 mod protocol_tests;

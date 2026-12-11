@@ -179,6 +179,97 @@ fn gate_failing_before_job_admission_releases_its_workspace() {
     });
 }
 
+#[test]
+fn baseline_and_two_gates_reuse_one_base_and_refuse_drift() {
+    crate::test_support::with_isolated_home(|_| {
+        let runner_root = tempfile::tempdir().unwrap();
+        let controller = tempfile::tempdir().unwrap();
+        local_runner(runner_root.path());
+        let repo = controller.path();
+        let git = |args: &[&str]| homeboy_test_support::git::run(repo, args);
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.name", "Homeboy Test"]);
+        git(&["config", "user.email", "test@homeboy.invalid"]);
+        fs::write(repo.join("content"), "baseline").unwrap();
+        fs::write(repo.join("deleted"), "baseline only").unwrap();
+        fs::write(repo.join(".gitignore"), "ignored\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "base"]);
+        let base = homeboy_core::git::run_git_trimmed(repo, &["rev-parse", "HEAD"]).unwrap();
+        let request = |index, expected: &str| -> LabGateRequest {
+            let candidate =
+                homeboy_agents::agent_task_promotion::candidate_fingerprint(repo.to_str().unwrap())
+                    .unwrap();
+            serde_json::from_value(serde_json::json!({
+                "schema": "homeboy/agent-task-lab-gate-request/v2",
+                "runner_id": RUNNER, "candidate": candidate, "index": index,
+                "argv": ["sh", "-ec", format!("test \"$(cat content)\" = {expected}; test ! -e ignored")],
+                "label": "fixture gate", "visibility": "visible", "reveal_policy": "full_evidence",
+                "environment": {"base_ref": {"branch": "main", "sha": base}},
+                "package_artifacts": [], "timeout_seconds": 30, "no_progress_timeout_seconds": 30,
+            })).unwrap()
+        };
+        use homeboy_engine_primitives::phase_timing::replace_sink;
+        let spans = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured = spans.clone();
+        let previous = replace_sink(Some(std::sync::Arc::new(move |span| {
+            captured.lock().unwrap().push(span.id.clone());
+        })));
+        let run = |request: &LabGateRequest, cache_state| {
+            let workspace = materialize_gate_candidate(request, repo, RUN_ID).unwrap();
+            assert_eq!(workspace.sync.workspace_cleanliness, cache_state);
+            let remote = Path::new(&workspace.sync.remote_path);
+            request.verify_materialized_candidate(remote).unwrap();
+            assert!(std::process::Command::new(&request.argv[0])
+                .args(&request.argv[1..])
+                .current_dir(remote)
+                .status()
+                .unwrap()
+                .success());
+            // Writes to the job's view, including ignored output, are private.
+            fs::write(remote.join("content"), "gate wrote here").unwrap();
+            fs::write(remote.join("ignored"), "gate cache").unwrap();
+        };
+        run(&request(0, "baseline"), "gate_base_created");
+        fs::write(repo.join("content"), "candidate").unwrap();
+        git(&["commit", "-qam", "candidate commit"]);
+        fs::remove_file(repo.join("deleted")).unwrap();
+        fs::write(repo.join("added"), [0, 1, 2]).unwrap();
+        run(&request(1, "candidate"), "gate_base_reused");
+        run(&request(2, "candidate"), "gate_base_reused");
+        replace_sink(previous);
+        let spans = spans.lock().unwrap();
+        for phase in ["transfer", "checkout", "cleanup"] {
+            let id = format!("gate.lab.materialize.{phase}");
+            assert_eq!(spans.iter().filter(|span| **span == id).count(), 3, "{id}");
+        }
+
+        let cache = runner_root
+            .path()
+            .join("_lab_workspaces/.homeboy-git-cache");
+        let cached_base = fs::read_dir(cache)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "gate-base"))
+            .unwrap();
+        for file in ["ignored", "content"] {
+            fs::write(cached_base.join(file), "mutation").unwrap();
+            let error = materialize_gate_candidate(&request(3, "candidate"), repo, RUN_ID)
+                .err()
+                .expect("mutated base must not be reused");
+            assert!(
+                error
+                    .to_string()
+                    .contains("dirty or mutated cached gate base"),
+                "{error}"
+            );
+            if file == "ignored" {
+                fs::remove_file(cached_base.join(file)).unwrap();
+            }
+        }
+    });
+}
+
 /// #20079: the controller checkout's branch advances (release commits touching
 /// Cargo.toml, Cargo.lock and the changelog) after the candidate was
 /// fingerprinted. The Lab gate workspace is still exactly the candidate.

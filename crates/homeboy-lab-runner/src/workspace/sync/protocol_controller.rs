@@ -202,6 +202,7 @@ fn sync_workspace_batch_once(
             manifest: manifest.clone(),
             content_hash: digest.clone(),
             exact_snapshot: options.exact_snapshot,
+            gate_tree: None,
         };
         summaries.push(summary.clone());
         let cleanliness = if head.is_some() {
