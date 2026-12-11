@@ -14,7 +14,7 @@ use super::constants::VERSION;
 use super::execution::{
     active_binary_path, command_output_with_timeout, execute_upgrade,
     installed_target_build_identity, installed_target_build_identity_from_disk,
-    prepare_source_workspace_for_upgrade, resolve_source_workspace,
+    prepare_source_workspace_for_upgrade, resolve_source_workspace, source_rebuild_notice,
 };
 use super::operation::{
     persist_extension_progress, persist_runner_progress, persist_upgrade_heartbeat,
@@ -57,17 +57,24 @@ pub fn detect_install_method() -> InstallMethod {
         Err(_) => return InstallMethod::Unknown,
     };
 
-    detect_install_method_from_exe_path(&exe_path, |cmd, args| {
-        Command::new(cmd)
-            .args(args)
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-    })
+    detect_install_method_from_exe_path(
+        &exe_path,
+        &current_build_version(),
+        option_env!("HOMEBOY_RELEASE_ARTIFACT") == Some("1"),
+        |cmd, args| {
+            Command::new(cmd)
+                .args(args)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        },
+    )
 }
 
 pub(crate) fn detect_install_method_from_exe_path<F>(
     exe_path: &str,
+    build_version: &str,
+    release_artifact: bool,
     mut list_command_succeeds: F,
 ) -> InstallMethod
 where
@@ -80,6 +87,20 @@ where
         if exe_path.contains(pattern) {
             return InstallMethod::Homebrew;
         }
+    }
+
+    // Official release artifacts also retain commit provenance. Their build
+    // marker disambiguates it from the SHA on an ad hoc source build.
+    let normalized_path = exe_path.replace('\\', "/");
+    let cargo_bin = normalized_path
+        .rsplit_once('/')
+        .is_some_and(|(parent, _)| parent.ends_with("/.cargo/bin"));
+    let source_sha = build_version.split_once('+').is_some_and(|(_, suffix)| {
+        let sha = suffix.strip_suffix("-dirty").unwrap_or(suffix);
+        !sha.is_empty() && sha.bytes().all(|byte| byte.is_ascii_hexdigit())
+    });
+    if cargo_bin || (source_sha && !release_artifact) {
+        return InstallMethod::Source;
     }
 
     for pattern in &defaults.install_methods.source.path_patterns {
@@ -423,6 +444,11 @@ fn run_controller_upgrade_with_operation(
     // latest release" gate (#11750).
     let deliberate = controller_replacement_is_deliberate(force, pinned_version);
     let source_upgrade_path = source_upgrade_path_for_method(install_method, source_path)?;
+    if install_method == InstallMethod::Source && source_path.is_none() {
+        if let Some(workspace) = source_upgrade_path.as_deref() {
+            upgrade_phase(&source_rebuild_notice(workspace));
+        }
+    }
 
     // Source upgrades converge on the requested build, not merely the latest
     // released semver. A distinct, verifiable source build at the same semver

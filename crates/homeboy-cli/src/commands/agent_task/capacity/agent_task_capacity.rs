@@ -226,11 +226,58 @@ fn capacity_summary_renders_one_block_per_pool_and_line_per_account() {
     );
 }
 
+#[test]
+fn capacity_renders_controller_behind_with_upgrade_hint() {
+    use homeboy::runner::runners::RunnerVersionSkew;
+
+    let admission = LabAdmissionFacts {
+        skew: RunnerVersionSkew::compare("0.538.6", "0.542.2"),
+        active_slots: Some(2),
+        accepts_jobs: true,
+        readiness_state: None,
+        reasons: Vec::new(),
+        pressure: Value::Null,
+    };
+    let route = lab_route_value("homeboy-lab", Some(4), None, None, Some(&admission));
+    assert_eq!(
+        route["skew"],
+        json!({
+            "state": "controller_behind",
+            "controller_version": "0.538.6",
+            "daemon_version": "0.542.2",
+        })
+    );
+    let summary = render_agent_task_summary(
+        AgentTaskSummaryKind::Capacity,
+        &json!({
+            "schema": "homeboy/agent-task-capacity/v1",
+            "routes": [],
+            "lab_routes": [route, lab_route_value("other-lab", None, None, None, None)],
+        }),
+    )
+    .unwrap();
+    assert!(
+        summary
+            .lines()
+            .any(|line| line.starts_with("Lab/homeboy-lab:")
+                && line
+                    .ends_with("skew=controller_behind (0.538.6 < 0.542.2); run: homeboy upgrade")),
+        "{summary}"
+    );
+    assert!(
+        summary
+            .lines()
+            .any(|line| line.starts_with("Lab/other-lab:") && line.ends_with("skew=unknown")),
+        "{summary}"
+    );
+}
+
 /// #17832: free slots come from the effective admission budget, and the next
 /// admission verdict names why a Cook would wait.
 #[test]
 fn lab_route_free_slots_follow_the_effective_admission_budget() {
     let pressured = LabAdmissionFacts {
+        skew: None,
         active_slots: Some(11),
         accepts_jobs: false,
         readiness_state: Some(
@@ -259,6 +306,7 @@ fn lab_route_free_slots_follow_the_effective_admission_budget() {
 
     // #19790: with paired thresholds the hold names value against threshold.
     let measured = LabAdmissionFacts {
+        skew: None,
         active_slots: Some(4),
         accepts_jobs: false,
         readiness_state: Some(
@@ -280,6 +328,7 @@ fn lab_route_free_slots_follow_the_effective_admission_budget() {
     assert_eq!(hold["recheck_seconds"], 30);
 
     let idle = LabAdmissionFacts {
+        skew: None,
         active_slots: Some(10),
         accepts_jobs: true,
         readiness_state: Some("connected_ready".into()),

@@ -10,8 +10,7 @@ fn anonymous_token_source() -> String {
 pub enum InstallMethod {
     Homebrew,
     Source,
-    /// Downloaded release binary (e.g. ~/bin/homeboy, /usr/local/bin/homeboy,
-    /// or a release binary that replaced a cargo-installed ~/.cargo/bin/homeboy)
+    /// Downloaded release binary (e.g. ~/bin/homeboy or /usr/local/bin/homeboy).
     Binary,
     Unknown,
 }

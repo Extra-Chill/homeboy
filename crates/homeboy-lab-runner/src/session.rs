@@ -616,6 +616,20 @@ pub enum RunnerVersionSkewState {
 }
 
 impl RunnerVersionSkew {
+    pub fn compare(controller_version: &str, daemon_version: &str) -> Option<Self> {
+        let state = match homeboy_core::build_identity::compare(controller_version, daemon_version)?
+        {
+            std::cmp::Ordering::Equal => RunnerVersionSkewState::None,
+            std::cmp::Ordering::Less => RunnerVersionSkewState::ControllerBehind,
+            std::cmp::Ordering::Greater => RunnerVersionSkewState::DaemonBehind,
+        };
+        Some(Self {
+            state,
+            controller_version: controller_version.to_string(),
+            daemon_version: daemon_version.to_string(),
+        })
+    }
+
     pub fn is_skewed(&self) -> bool {
         !matches!(self.state, RunnerVersionSkewState::None)
     }
@@ -661,17 +675,7 @@ impl RunnerStatusReport {
                     .filter(|session| self.connected && session.remote_daemon_lease_id.is_some())
                     .map(|session| session.homeboy_version.as_str())
             })?;
-        let state = match homeboy_core::build_identity::compare(controller_version, daemon_version)?
-        {
-            std::cmp::Ordering::Equal => RunnerVersionSkewState::None,
-            std::cmp::Ordering::Less => RunnerVersionSkewState::ControllerBehind,
-            std::cmp::Ordering::Greater => RunnerVersionSkewState::DaemonBehind,
-        };
-        Some(RunnerVersionSkew {
-            state,
-            controller_version: controller_version.to_string(),
-            daemon_version: daemon_version.to_string(),
-        })
+        RunnerVersionSkew::compare(controller_version, daemon_version)
     }
 }
 
