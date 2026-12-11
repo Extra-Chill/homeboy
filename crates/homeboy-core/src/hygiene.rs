@@ -372,7 +372,15 @@ pub fn validation_dependency_entries(local_path: &Path) -> Result<Vec<serde_json
             None,
         )
     })?;
+    Ok(manifest_validation_dependency_entries(&manifest))
+}
 
+/// The raw `validation_dependencies` entries one parsed homeboy.json manifest
+/// declares, for callers that read the manifest from somewhere other than a
+/// checkout on disk (for example a pinned Git tree).
+pub fn manifest_validation_dependency_entries(
+    manifest: &serde_json::Value,
+) -> Vec<serde_json::Value> {
     let mut entries = Vec::new();
 
     // A top-level `validation_dependencies` key is the component-scoped
@@ -381,7 +389,7 @@ pub fn validation_dependency_entries(local_path: &Path) -> Result<Vec<serde_json
     // review that changes only the checkout location silently drops the
     // dependency (#9926). `collect_validation_dependency_entries` looks up the
     // key on the object it is given, so pass the manifest root.
-    collect_validation_dependency_entries(&manifest, &mut entries);
+    collect_validation_dependency_entries(manifest, &mut entries);
 
     // Per-extension declarations, at the extension level or under its settings.
     if let Some(extensions) = manifest
@@ -396,7 +404,7 @@ pub fn validation_dependency_entries(local_path: &Path) -> Result<Vec<serde_json
         }
     }
 
-    Ok(entries)
+    entries
 }
 
 fn collect_validation_dependency_entries(

@@ -134,9 +134,9 @@ pub(crate) fn sync_gate_tree(
             // Let snapshot sync continue owning validation sibling preparation.
             let manifest = git(&["show", &format!("{}:homeboy.json", gate.tree)]).ok();
             if let Some(manifest) = manifest {
-                if !homeboy_core::hygiene::validation_dependency_ids_from_value(
+                if !homeboy_core::hygiene::manifest_validation_dependency_entries(
                     &serde_json::from_str(&manifest).map_err(io)?,
-                )?
+                )
                 .is_empty()
                 {
                     return Ok(None);
