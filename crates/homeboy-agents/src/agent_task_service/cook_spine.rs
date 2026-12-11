@@ -876,18 +876,33 @@ fn admit_cook_spine(
             )));
         }
     }
-    // Only strict policy needs a baseline verdict before provider dispatch.
-    if options.gates.baseline_policy == crate::agent_task_gate::BaselinePolicy::Strict
+    if !persisted_finalization && !verification_pending_continuation {
+        let run_id = &options.identity.initial_run_id;
+        if let Ok(record) = lifecycle_store.read_record(run_id) {
+            let evidence = &record.metadata["cook_gate_baseline"];
+            if let Some(reason) = evidence.as_array().into_iter().flatten().find_map(|gate| {
+                super::cook_baseline::baseline_red_reason(gate, gate["base_sha"].as_str()?)
+            }) {
+                return Ok(ControlFlow::Break(stop_on_red_base(
+                    stores,
+                    &options,
+                    run_id,
+                    Vec::new(),
+                    evidence,
+                    reason,
+                )?));
+            }
+        }
+    }
+    if !persisted_finalization
         && !verification_pending_continuation
-        && (options
-            .gates
-            .verify
-            .iter()
-            .any(|command| crate::agent_task_gate::base_explainable(command, &options.gates.repro))
-            || !options.gates.private_verify.is_empty()
-            || options.gates.test_execution_plan.is_some())
+        && cook_attempt_needs_execution_with_store(
+            lifecycle_store,
+            &options.identity.initial_run_id,
+        )
+        && super::cook_baseline::has_base_gates(&options.gates)
     {
-        if let Some(base) = pinned_cook_base_sha(&options) {
+        if let Some(base) = cook_gate_base_sha(&options) {
             let admission = run_cook_startup_phase(
                 lifecycle_store,
                 durable_observer,
@@ -924,14 +939,21 @@ fn admit_cook_spine(
                 },
             );
             let admission = match admission {
-                Err(error) if error.code == homeboy_core::ErrorCode::DependencyHydrationFailed => {
+                Err(error) => {
+                    let phase = if error.code == homeboy_core::ErrorCode::DependencyHydrationFailed
+                    {
+                        "dependency_hydration"
+                    } else {
+                        "baseline_gate_admission"
+                    };
+                    let error = with_pre_execution_phase(error, phase);
                     let run_id = &options.identity.initial_run_id;
                     record_pre_execution_failure(
                         lifecycle_store,
                         &options.identity.initial_plan,
                         run_id,
                         &error,
-                        "dependency_hydration",
+                        phase,
                     )?;
                     let record = lifecycle_store.read_record(run_id)?;
                     return Ok(ControlFlow::Break(pre_execution_failure_report(
@@ -943,33 +965,28 @@ fn admit_cook_spine(
                         Some(run_id),
                     )));
                 }
-                result => result?,
+                Ok(admission) => admission,
             };
+            if let Some(reason) = admission
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find_map(|gate| super::cook_baseline::baseline_red_reason(gate, &base))
+            {
+                return Ok(ControlFlow::Break(stop_on_red_base(
+                    stores,
+                    &options,
+                    &options.identity.initial_run_id,
+                    Vec::new(),
+                    &admission,
+                    reason,
+                )?));
+            }
             lifecycle_store.record_metadata_value(
                 &options.identity.initial_run_id,
                 "cook_gate_baseline",
-                admission.clone(),
+                admission,
             )?;
-            if admission
-                .as_array()
-                .is_some_and(|gates| gates.iter().any(|gate| gate["status"] == "baseline_red"))
-            {
-                return Ok(ControlFlow::Break(
-                    stores.report(CookReportInput {
-                        cook_id: options.identity.cook_id.clone(),
-                        status: CookStatus::Failed,
-                        disposition: CookDisposition::Terminal,
-                        attempts: Vec::new(),
-                        finalization: None,
-                        stop_reason: Some(
-                            "baseline_red: strict baseline policy stopped before provider dispatch"
-                                .to_string(),
-                        ),
-                        exit_code: 1,
-                        invocation_latest_run_id: Some(&options.identity.initial_run_id),
-                    }),
-                ));
-            }
         }
     }
     // A repro must fail on the pinned base before any provider work starts;
@@ -1149,6 +1166,41 @@ fn admit_cook_spine(
         admission_identities,
         _materialization_capacity,
         _runtime_generation,
+    }))
+}
+
+fn cook_gate_base_sha(options: &CookRequest) -> Option<String> {
+    // A local checkout without an origin has no remote base pin. Its
+    // committed HEAD, not its dirty candidate, is the provider's base.
+    pinned_cook_base_sha(options).or_else(|| {
+        options
+            .workspace
+            .source_worktree_path
+            .as_deref()
+            .and_then(homeboy_core::git::head_sha)
+    })
+}
+
+fn stop_on_red_base(
+    stores: CookStores<'_>,
+    options: &CookRequest,
+    run_id: &str,
+    attempts: Vec<AgentTaskCookAttemptReport>,
+    evidence: &Value,
+    reason: String,
+) -> Result<AgentTaskRunResult<AgentTaskCookReport>> {
+    stores
+        .lifecycle
+        .record_metadata_value(run_id, "cook_gate_baseline", evidence.clone())?;
+    Ok(stores.report(CookReportInput {
+        cook_id: options.identity.cook_id.clone(),
+        status: CookStatus::BaselineRed,
+        disposition: CookDisposition::Terminal,
+        attempts,
+        finalization: None,
+        stop_reason: Some(reason),
+        exit_code: 1,
+        invocation_latest_run_id: Some(run_id),
     }))
 }
 
@@ -2189,6 +2241,32 @@ fn settle_cook_attempt(
     cursor: CookAttemptCursor,
 ) -> Result<ControlFlow<AgentTaskRunResult<AgentTaskCookReport>, CookAttemptCursor>> {
     let record = read_dispatched_attempt_record(scope, &cursor)?;
+    // Do not interrupt an accepted provider job. Consume a sibling's red
+    // verdict as soon as this attempt returns, before any follow-up dispatch.
+    if record.state().is_terminal() && !scope.verification_pending_continuation {
+        if let Some((gate, reason)) = super::cook_baseline::workflow_red_base(
+            scope.options,
+            scope.stores.lifecycle,
+            cook_gate_base_sha,
+        )? {
+            let mut attempts = cursor.attempts;
+            attempts.push(AgentTaskCookAttemptReport {
+                attempt: cursor.attempt,
+                run_id: cursor.run_id.clone(),
+                run_state: format!("{:?}", record.state()),
+                promotion: None,
+                feedback: None,
+            });
+            return Ok(ControlFlow::Break(stop_on_red_base(
+                scope.stores,
+                scope.options,
+                &cursor.run_id,
+                attempts,
+                &serde_json::json!([gate]),
+                reason,
+            )?));
+        }
+    }
     match observe_cook_attempt(scope, cursor, record)? {
         CookAttemptObservation::Settled(step) => Ok(step),
         CookAttemptObservation::Observed(cursor, observed) => {
@@ -3494,6 +3572,20 @@ fn decide_cook_attempt(
                     invocation_latest_run_id: Some(&run_id),
                 })));
             };
+            if let Some((gate, reason)) = super::cook_baseline::workflow_red_base(
+                options,
+                lifecycle_store,
+                cook_gate_base_sha,
+            )? {
+                return Ok(ControlFlow::Break(stop_on_red_base(
+                    stores,
+                    options,
+                    &run_id,
+                    attempts,
+                    &serde_json::json!([gate]),
+                    reason,
+                )?));
+            }
             let budget_limit = budget_limit
                 .as_ref()
                 .expect("budget is initialized from the loaded attempt plan");

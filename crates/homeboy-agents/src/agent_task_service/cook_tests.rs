@@ -4700,12 +4700,84 @@ impl CandidateAdoptionFixture {
 }
 
 #[test]
+fn workflow_siblings_stop_on_one_red_baseline_without_dispatch() {
+    homeboy_core::test_support::with_isolated_home(|home| {
+        let (_remote, _source, root, destination) = behind_explicit_cwd_destination();
+        let _capacity =
+            homeboy_core::observation::disk_budget::test_seam::ample_disk_capacity_for_test(
+                root.path(),
+            );
+        let counter = home.path().join("baseline-counter");
+        let base = homeboy_core::git::head_sha(&destination).unwrap();
+        let command = "echo run >> \"$BASELINE_COUNTER\"; echo fixture-red >&2; exit 1".to_string();
+        let dispatches = Arc::new(AtomicUsize::new(0));
+        let lifecycle = test_lifecycle_store();
+        let recipes = CookRecipeStore::for_lifecycle_store(&lifecycle);
+        for id in ["workflow-base-a", "workflow-base-b"] {
+            let mut options = batch_cook_options(
+                id,
+                Arc::new(BatchAttemptDispatcher {
+                    barrier: Arc::new(Barrier::new(1)),
+                    entered: dispatches.clone(),
+                    fail: true,
+                }),
+            );
+            options.workspace.to_worktree = destination.display().to_string();
+            options.workspace.source_worktree_path = Some(destination.clone());
+            options.identity.initial_plan.tasks[0].workspace.root =
+                Some(destination.display().to_string());
+            options.identity.initial_plan.tasks[0].metadata =
+                serde_json::json!({"worktree_provision": {"kind": "explicit_cwd"}});
+            options.gates.verify = vec![command.clone()];
+            options
+                .gates
+                .gate_environment
+                .variables
+                .insert("BASELINE_COUNTER".into(), counter.display().to_string());
+            options.gates.hydrate_dependencies = false;
+            options.gates.gate_environment.hydrate_dependencies = false;
+            let result = super::super::CookService::run(
+                options,
+                super::super::CookRuntime::production(
+                    Arc::new(UnusedExecutor),
+                    &recipes,
+                    &lifecycle,
+                )
+                .as_workflow_step(Some("wf-shared-baseline".into())),
+            )
+            .unwrap();
+            assert_eq!(
+                result.value.status,
+                CookStatus::BaselineRed,
+                "{:#?}",
+                result.value
+            );
+            let reason = result.value.stop_reason.unwrap();
+            assert!(
+                reason.starts_with(&format!("baseline red: {command} on {base}")),
+                "{reason}"
+            );
+            assert!(reason.ends_with("fixture-red"), "{reason}");
+        }
+        assert_eq!(dispatches.load(Ordering::SeqCst), 0);
+        assert_eq!(std::fs::read_to_string(counter).unwrap(), "run\n");
+    });
+}
+
+#[test]
 fn cook_baseline_admission_reuses_completed_observation_across_cooks() {
     use crate::agent_task_gate::{
         AgentTaskGateInputSource, AgentTaskGateRevealPolicy, AgentTaskGateVisibility,
     };
     use sha2::{Digest, Sha256};
 
+    let check =
+        |options: &CookRequest, store: &homeboy_core::observation::ObservationStore, base: &str| {
+            crate::agent_task_gate::preflight_reuse::with_workflow_instance(
+                Some("wf-observation-reuse".into()),
+                || super::super::cook_baseline::admit_base_gates(options, store, base).unwrap(),
+            )
+        };
     homeboy_core::test_support::with_isolated_home(|_| {
         let mut fixture = CandidateAdoptionFixture::new("baseline-admission", 1, 0, true, None);
         let counter = fixture.source.parent().unwrap().join("baseline-counter");
@@ -4731,8 +4803,7 @@ fn cook_baseline_admission_reuses_completed_observation_across_cooks() {
             fixture.source.parent().unwrap().join("baseline.sqlite"),
         )
         .unwrap();
-        let first =
-            super::super::cook_baseline::admit_base_gates(&fixture.options, &store, &base).unwrap();
+        let first = check(&fixture.options, &store, &base);
         assert_eq!(first[0]["status"], "baseline_red");
         assert!(first[0]["facts"]["failure_records"]
             .as_array()
@@ -4750,15 +4821,13 @@ fn cook_baseline_admission_reuses_completed_observation_across_cooks() {
         let lock_root = super::super::cook_baseline::baseline_lock_root(&store).unwrap();
         std::fs::remove_dir_all(&lock_root).unwrap();
         std::fs::write(&lock_root, []).unwrap();
-        let second =
-            super::super::cook_baseline::admit_base_gates(&second_cook, &store, &base).unwrap();
+        let second = check(&second_cook, &store, &base);
         assert_eq!(first, second);
         std::fs::remove_file(&lock_root).unwrap();
 
         // Admission policy changes must not execute an unchanged gate again.
         fixture.options.gates.baseline_policy = crate::agent_task_gate::BaselinePolicy::Strict;
-        let strict =
-            super::super::cook_baseline::admit_base_gates(&fixture.options, &store, &base).unwrap();
+        let strict = check(&fixture.options, &store, &base);
         assert_eq!(first, strict);
         assert_eq!(
             std::fs::read_to_string(&counter).unwrap().lines().count(),
@@ -4767,8 +4836,7 @@ fn cook_baseline_admission_reuses_completed_observation_across_cooks() {
         // A repro gate already ran on this base before dispatch; admission
         // does not run it a second time.
         fixture.options.gates.repro = fixture.options.gates.verify.clone();
-        let repro =
-            super::super::cook_baseline::admit_base_gates(&fixture.options, &store, &base).unwrap();
+        let repro = check(&fixture.options, &store, &base);
         assert_eq!(repro, serde_json::json!([]));
         assert_eq!(std::fs::read_to_string(counter).unwrap().lines().count(), 1);
     });
@@ -7428,7 +7496,9 @@ fn recover_published_cook_from_feedback() {
         options.workspace.to_worktree = destination.display().to_string();
         options.workspace.source_worktree_path = Some(destination.clone());
         options.workspace.source_refs = vec![issue.into()];
+        // This check is meant to turn green only after the feedback is addressed.
         options.gates.verify = vec!["test -f addressed".into()];
+        options.gates.repro = options.gates.verify.clone();
         let task = &mut options.identity.initial_plan.tasks[0];
         task.workspace.root = Some(destination.display().to_string());
         task.workspace.task_url = Some(issue.into());
@@ -7507,7 +7577,11 @@ fn recover_published_cook_from_feedback() {
         )
         .unwrap();
         let record = test_lifecycle_store().read_record(successor).unwrap();
-        assert_eq!(code, 0, "{:#?}", record.metadata["cook_controller_failure"]);
+        assert_eq!(
+            code, 0,
+            "controller failure: {:#?}; base gates: {:#?}",
+            record.metadata["cook_controller_failure"], record.metadata["cook_gate_baseline"]
+        );
         let delivery = delivery_of(successor);
         assert_eq!(delivery.gates.len(), 1);
         assert_eq!(
@@ -14142,229 +14216,243 @@ impl crate::agent_task_service::CookRecoveryPerformer for RegatePublishRecoveryP
 #[cfg(unix)]
 #[test]
 fn unavailable_gates_regate_the_same_candidate_before_settling() {
+    assert_unavailable_gate_recovery("passes on re-gate", 1, false);
+}
+
+#[cfg(unix)]
+#[test]
+fn unavailable_gates_settle_recoverable_after_regates() {
+    assert_unavailable_gate_recovery(
+        "stays unavailable",
+        1 + super::GATE_UNAVAILABLE_REGATES as usize,
+        false,
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn unavailable_gates_on_published_follow_up_settle_recoverable_after_regates() {
+    assert_unavailable_gate_recovery(
+        "follow-up of a published Cook stays unavailable",
+        1 + super::GATE_UNAVAILABLE_REGATES as usize,
+        true,
+    );
+}
+
+#[cfg(unix)]
+fn assert_unavailable_gate_recovery(case: &str, unavailable_runs: usize, follow_up: bool) {
     let regates = super::GATE_UNAVAILABLE_REGATES as usize;
-    for (case, unavailable_runs, follow_up) in [
-        ("passes on re-gate", 1, false),
-        ("stays unavailable", 1 + regates, false),
-        (
-            "follow-up of a published Cook stays unavailable",
-            1 + regates,
-            true,
-        ),
-    ] {
-        with_corrected_gate_failure(false, |mut options, target| {
-            let cook_id = options.identity.cook_id.clone();
-            let first = options.identity.initial_run_id.clone();
-            persist_deferred_fixture(&first);
-            let runs = tempfile::tempdir().unwrap();
-            let ledger = runs.path().join("runs");
-            // The candidate's gate stalls past its no-progress window for
-            // its first `unavailable_runs` runs, then passes.
-            let variables = &mut options.gates.gate_environment.variables;
-            variables.insert("GATE_RUN_LEDGER".into(), ledger.display().to_string());
-            variables.insert("GATE_UNAVAILABLE_RUNS".into(), unavailable_runs.to_string());
-            options.gates.verify = vec![concat!(
+    with_corrected_gate_failure(false, |mut options, target| {
+        let cook_id = options.identity.cook_id.clone();
+        let first = options.identity.initial_run_id.clone();
+        persist_deferred_fixture(&first);
+        let runs = tempfile::tempdir().unwrap();
+        let ledger = runs.path().join("runs");
+        // The candidate's gate stalls past its no-progress window for
+        // its first `unavailable_runs` runs, then passes.
+        let variables = &mut options.gates.gate_environment.variables;
+        variables.insert("GATE_RUN_LEDGER".into(), ledger.display().to_string());
+        variables.insert("GATE_UNAVAILABLE_RUNS".into(), unavailable_runs.to_string());
+        options.gates.verify = vec![concat!(
                 "test \"$(cat tracked.txt)\" = promoted || exit 0; ",
                 "echo run >> \"$GATE_RUN_LEDGER\"; ",
                 "test \"$(wc -l < \"$GATE_RUN_LEDGER\")\" -gt \"$GATE_UNAVAILABLE_RUNS\" || exec sleep 30"
             )
             .to_string()];
-            options.gates.gate_timeout_seconds = 30;
-            options.gates.gate_no_progress_timeout_seconds = 1;
-            let recipes = CookRecipeStore::from_current_data_root().unwrap();
-            let mut recipe = recipes.load_recipe(&cook_id).unwrap();
-            recipe.gate_policy = serde_json::to_value(&options.gates).unwrap();
-            recipes.persist_recipe(&recipe).unwrap();
-            let store = test_lifecycle_store();
-            let feedback_store =
-                crate::agent_task_feedback::CookFeedbackStore::new(store.data_root());
-            let pr = AgentTaskPrRef {
-                number: 19693,
-                url: "https://github.com/Extra-Chill/homeboy/pull/19693".to_string(),
-                is_draft: false,
-            };
-            let (feedback, _) = feedback_store
-                .submit(
-                    cook_id.as_str(),
-                    "candidate",
-                    "reviewer",
-                    "review",
-                    "Fix the review",
-                    "review-1",
-                )
-                .unwrap();
-            // The live shape: an earlier attempt published a PR and the
-            // review feedback started a retry follow-up on the same
-            // candidate worktree.
-            let run_id = if follow_up {
-                agent_task_lifecycle::record_cook_finalization_in_store(
-                    &store,
-                    &first,
-                    serde_json::json!({"status": "review_ready", "pr_url": pr.url}),
-                )
-                .unwrap();
-                let successor = super::super::retry(&first, Default::default())
-                    .unwrap()
-                    .record
-                    .run_id;
-                assert_eq!(
-                    store.read_record(&successor).unwrap().metadata["retry_of"],
-                    first
-                );
-                let plan = store.read_controller_plan(&successor).unwrap();
-                store
-                    .record_run_aggregate(&successor, &plan, &store.read_aggregate(&first).unwrap())
-                    .unwrap();
-                homeboy_test_support::git::output(
-                    &target,
-                    &[
-                        "update-ref",
-                        &format!("refs/homeboy/candidates/{successor}"),
-                        &format!("refs/homeboy/candidates/{first}"),
-                    ],
-                );
-                let first_record = store.read_record(&first).unwrap();
-                agent_task_lifecycle::rewrite_record_for_test(&successor, |record| {
-                    record.candidate = first_record.candidate.clone();
-                    record.metadata["provider_executions"] =
-                        first_record.metadata["provider_executions"].clone();
-                })
-                .unwrap();
-                let mut promotion = persisted_promotion_for_attempt(&first).unwrap().unwrap();
-                promotion.source.run_id = Some(successor.clone());
-                store
-                    .record_promotion(&successor, serde_json::to_value(&promotion).unwrap())
-                    .unwrap();
-                let recipe = recipes.load_recipe(&cook_id).unwrap();
-                options = super::super::cook_attempt_request(
-                    &recipe,
-                    &successor,
-                    &super::super::CookAttemptTransport::Recorded(
-                        options.provider_transport.attempt_dispatcher.clone(),
-                    ),
-                )
-                .unwrap();
-                successor
-            } else {
-                first.clone()
-            };
-            feedback_store
-                .acknowledge_attempt(&cook_id, &[feedback], Some(&run_id))
-                .unwrap();
-            let recipe_store = CookRecipeStore::from_current_data_root().unwrap();
-            let finalizations = std::cell::Cell::new(0);
-            let runtime = CookRuntime::with_finalizer(
-                Arc::new(UnusedExecutor),
-                &recipe_store,
+        options.gates.gate_timeout_seconds = 30;
+        options.gates.gate_no_progress_timeout_seconds = 1;
+        let recipes = CookRecipeStore::from_current_data_root().unwrap();
+        let mut recipe = recipes.load_recipe(&cook_id).unwrap();
+        recipe.gate_policy = serde_json::to_value(&options.gates).unwrap();
+        recipes.persist_recipe(&recipe).unwrap();
+        let store = test_lifecycle_store();
+        let feedback_store = crate::agent_task_feedback::CookFeedbackStore::new(store.data_root());
+        let pr = AgentTaskPrRef {
+            number: 19693,
+            url: "https://github.com/Extra-Chill/homeboy/pull/19693".to_string(),
+            is_draft: false,
+        };
+        let (feedback, _) = feedback_store
+            .submit(
+                cook_id.as_str(),
+                "candidate",
+                "reviewer",
+                "review",
+                "Fix the review",
+                "review-1",
+            )
+            .unwrap();
+        // The live shape: an earlier attempt published a PR and the
+        // review feedback started a retry follow-up on the same
+        // candidate worktree.
+        let run_id = if follow_up {
+            agent_task_lifecycle::record_cook_finalization_in_store(
                 &store,
-                |store, _, id, _| {
-                    finalizations.set(finalizations.get() + 1);
-                    let receipt = serde_json::json!({"status": "review_ready", "run_id": id, "pr_url": "https://github.com/example/repo/pull/1"});
-                    store.record_cook_finalization(id, receipt.clone())?;
-                    Ok(receipt)
-                },
-                &noop_cook_progress_observer,
-            );
-            let report =
-                CookService::run(options, runtime.replay_keeping_recorded_transport()).unwrap();
-            let attempts = recipes.load_recipe(&cook_id).unwrap().attempts.len();
-            let gate_runs = || std::fs::read_to_string(&ledger).unwrap().lines().count();
-            let feedback_state = || feedback_store.list(&cook_id).unwrap()[0].state.clone();
-            // Each promotion runs the stalled gate once: the Cook owns the
-            // re-gate, so the gate does not also re-run itself (#19693).
-            let passes = unavailable_runs <= regates;
-            let promotions = if passes {
-                unavailable_runs + 1
-            } else {
-                1 + regates
-            };
-            assert_eq!(gate_runs(), promotions, "{case}");
-            if passes {
-                assert_eq!(report.exit_code, 0, "{case}: {report:#?}");
-                assert_eq!(report.value.status, CookStatus::ReviewReady, "{case}");
-                assert_eq!(finalizations.get(), 1, "{case}");
-                assert_eq!(
-                    feedback_state(),
-                    crate::agent_task_feedback::FeedbackState::Consumed,
-                    "{case}"
-                );
-                return;
-            }
-            assert_eq!(finalizations.get(), 0, "{case}");
+                &first,
+                serde_json::json!({"status": "review_ready", "pr_url": pr.url}),
+            )
+            .unwrap();
+            let successor = super::super::retry(&first, Default::default())
+                .unwrap()
+                .record
+                .run_id;
             assert_eq!(
-                report.value.status,
-                CookStatus::Gate(GateVerdict::GateEnvironmentUnavailable),
-                "{case}"
+                store.read_record(&successor).unwrap().metadata["retry_of"],
+                first
             );
-            let reason = report.value.stop_reason.as_deref().unwrap_or_default();
-            assert!(
-                reason.contains("homeboy agent-task recover"),
-                "{case}: {reason}"
+            let plan = store.read_controller_plan(&successor).unwrap();
+            store
+                .record_run_aggregate(&successor, &plan, &store.read_aggregate(&first).unwrap())
+                .unwrap();
+            homeboy_test_support::git::output(
+                &target,
+                &[
+                    "update-ref",
+                    &format!("refs/homeboy/candidates/{successor}"),
+                    &format!("refs/homeboy/candidates/{first}"),
+                ],
             );
-            assert_eq!(
-                feedback_state(),
-                crate::agent_task_feedback::FeedbackState::Pending,
-                "{case}"
-            );
-            // Only the attempt that received the feedback may publish it: any
-            // other attempt's candidate never saw it (#19591).
-            let unconsumed = |carrier: &str| {
-                crate::agent_task_feedback::unconsumed(&store, &cook_id, Some(carrier)).len()
-            };
-            assert_eq!(unconsumed(&run_id), 0, "{case}");
-            if follow_up {
-                assert_eq!(unconsumed(&first), 1, "{case}");
-            }
-            // Not "published, review it there", and not a new agent attempt.
-            let plan = crate::agent_task_service::plan_cook_recovery(&cook_id).unwrap();
-            assert_eq!(plan.run_id, run_id, "{case}");
-            assert_eq!(
-                plan.step,
-                crate::agent_task_service::CookRecoveryStep::Regate,
-                "{case}: {plan:?}"
-            );
-            let performer = RegatePublishRecoveryPerformer {
-                existing_pr: follow_up.then(|| pr.clone()),
-                created: Default::default(),
-                updated: Default::default(),
-            };
-            let (recovered, exit) =
-                crate::agent_task_service::recover_cook(&cook_id, Default::default(), &performer)
-                    .unwrap();
-            assert_eq!(exit, 0, "{case}: {recovered:#?}");
-            assert_eq!(
-                recovered.step,
-                crate::agent_task_service::CookRecoveryStep::Regate,
-                "{case}"
-            );
-            let published = &recovered.result.as_ref().unwrap()["status"];
-            assert!(
-                published == "review_ready" || published == "draft_published",
-                "{case}: {recovered:#?}"
-            );
-            assert_eq!(gate_runs(), unavailable_runs + 1, "{case}");
-            if follow_up {
-                assert_eq!(
-                    performer.created.get(),
-                    0,
-                    "{case}: published into the open PR"
-                );
-                assert_eq!(performer.updated.get(), 1, "{case}");
-            } else {
-                assert_eq!(performer.created.get(), 1, "{case}");
-            }
+            let first_record = store.read_record(&first).unwrap();
+            agent_task_lifecycle::rewrite_record_for_test(&successor, |record| {
+                record.candidate = first_record.candidate.clone();
+                record.metadata["provider_executions"] =
+                    first_record.metadata["provider_executions"].clone();
+            })
+            .unwrap();
+            let mut promotion = persisted_promotion_for_attempt(&first).unwrap().unwrap();
+            promotion.source.run_id = Some(successor.clone());
+            store
+                .record_promotion(&successor, serde_json::to_value(&promotion).unwrap())
+                .unwrap();
+            let recipe = recipes.load_recipe(&cook_id).unwrap();
+            options = super::super::cook_attempt_request(
+                &recipe,
+                &successor,
+                &super::super::CookAttemptTransport::Recorded(
+                    options.provider_transport.attempt_dispatcher.clone(),
+                ),
+            )
+            .unwrap();
+            successor
+        } else {
+            first.clone()
+        };
+        feedback_store
+            .acknowledge_attempt(&cook_id, &[feedback], Some(&run_id))
+            .unwrap();
+        let recipe_store = CookRecipeStore::from_current_data_root().unwrap();
+        let finalizations = std::cell::Cell::new(0);
+        let runtime = CookRuntime::with_finalizer(
+            Arc::new(UnusedExecutor),
+            &recipe_store,
+            &store,
+            |store, _, id, _| {
+                finalizations.set(finalizations.get() + 1);
+                let receipt = serde_json::json!({"status": "review_ready", "run_id": id, "pr_url": "https://github.com/example/repo/pull/1"});
+                store.record_cook_finalization(id, receipt.clone())?;
+                Ok(receipt)
+            },
+            &noop_cook_progress_observer,
+        );
+        let report =
+            CookService::run(options, runtime.replay_keeping_recorded_transport()).unwrap();
+        let attempts = recipes.load_recipe(&cook_id).unwrap().attempts.len();
+        let gate_runs = || std::fs::read_to_string(&ledger).unwrap().lines().count();
+        let feedback_state = || feedback_store.list(&cook_id).unwrap()[0].state.clone();
+        // Each promotion runs the stalled gate once: the Cook owns the
+        // re-gate, so the gate does not also re-run itself (#19693).
+        let passes = unavailable_runs <= regates;
+        let promotions = if passes {
+            unavailable_runs + 1
+        } else {
+            1 + regates
+        };
+        assert_eq!(gate_runs(), promotions, "{case}");
+        if passes {
+            assert_eq!(report.exit_code, 0, "{case}: {report:#?}");
+            assert_eq!(report.value.status, CookStatus::ReviewReady, "{case}");
+            assert_eq!(finalizations.get(), 1, "{case}");
             assert_eq!(
                 feedback_state(),
                 crate::agent_task_feedback::FeedbackState::Consumed,
                 "{case}"
             );
+            return;
+        }
+        assert_eq!(finalizations.get(), 0, "{case}");
+        assert_eq!(
+            report.value.status,
+            CookStatus::Gate(GateVerdict::GateEnvironmentUnavailable),
+            "{case}"
+        );
+        let reason = report.value.stop_reason.as_deref().unwrap_or_default();
+        assert!(
+            reason.contains("homeboy agent-task recover"),
+            "{case}: {reason}"
+        );
+        assert_eq!(
+            feedback_state(),
+            crate::agent_task_feedback::FeedbackState::Pending,
+            "{case}"
+        );
+        // Only the attempt that received the feedback may publish it: any
+        // other attempt's candidate never saw it (#19591).
+        let unconsumed = |carrier: &str| {
+            crate::agent_task_feedback::unconsumed(&store, &cook_id, Some(carrier)).len()
+        };
+        assert_eq!(unconsumed(&run_id), 0, "{case}");
+        if follow_up {
+            assert_eq!(unconsumed(&first), 1, "{case}");
+        }
+        // Not "published, review it there", and not a new agent attempt.
+        let plan = crate::agent_task_service::plan_cook_recovery(&cook_id).unwrap();
+        assert_eq!(plan.run_id, run_id, "{case}");
+        assert_eq!(
+            plan.step,
+            crate::agent_task_service::CookRecoveryStep::Regate,
+            "{case}: {plan:?}"
+        );
+        let performer = RegatePublishRecoveryPerformer {
+            existing_pr: follow_up.then(|| pr.clone()),
+            created: Default::default(),
+            updated: Default::default(),
+        };
+        let (recovered, exit) =
+            crate::agent_task_service::recover_cook(&cook_id, Default::default(), &performer)
+                .unwrap();
+        assert_eq!(exit, 0, "{case}: {recovered:#?}");
+        assert_eq!(
+            recovered.step,
+            crate::agent_task_service::CookRecoveryStep::Regate,
+            "{case}"
+        );
+        let published = &recovered.result.as_ref().unwrap()["status"];
+        assert!(
+            published == "review_ready" || published == "draft_published",
+            "{case}: {recovered:#?}"
+        );
+        assert_eq!(gate_runs(), unavailable_runs + 1, "{case}");
+        if follow_up {
             assert_eq!(
-                recipes.load_recipe(&cook_id).unwrap().attempts.len(),
-                attempts,
-                "{case}: no further agent attempt"
+                performer.created.get(),
+                0,
+                "{case}: published into the open PR"
             );
-        });
-    }
+            assert_eq!(performer.updated.get(), 1, "{case}");
+        } else {
+            assert_eq!(performer.created.get(), 1, "{case}");
+        }
+        assert_eq!(
+            feedback_state(),
+            crate::agent_task_feedback::FeedbackState::Consumed,
+            "{case}"
+        );
+        assert_eq!(
+            recipes.load_recipe(&cook_id).unwrap().attempts.len(),
+            attempts,
+            "{case}: no further agent attempt"
+        );
+    });
 }
 
 /// A test runner that cannot launch its Playwright browser never judged the

@@ -47,19 +47,22 @@ published in these views.
 
 ## Cook base admission
 
-Under the default `--baseline-policy=new-failures-only`, Cook does not run
-declared gates on its pinned base up front. The candidate gates run first, and a
-base gate runs only to classify a candidate gate that failed. A gate that passes
-on the candidate records `baseline_status: "skipped: candidate passed"`.
+Before dispatching a provider, Cook checks the ordinary deterministic gates
+on its pinned base, using the same check as batch preflight. A red gate ends
+Cook with `baseline red: <gate command> on <base sha>` and the output tail
+allowed by the gate's reveal policy. Declare a check the change is expected to
+turn from red to green as `--repro`; comparison benchmarks also keep their
+separate base/candidate contract.
 
-Base results are cached durably per base SHA, gate invocation and declared gate
-environment (placement-resolved values excluded), under a per-gate lock, so
-sibling Cooks on one base share a single base run. A gate classified from an
-existing observation records `baseline_status: "reused: <baseline run id>"`.
-Placements never share verdicts across differing gate inputs.
+Within a workflow instance, baseline preflight verdicts are shared by
+repository, base commit, gate and execution inputs, under a per-gate lock.
+Siblings reuse both passes and failures. An already-dispatched attempt can
+finish, but Cook checks for a shared red verdict before it can spend another
+attempt. An unavailable check is not cached as a red verdict.
 
-Cook accepts candidate failures that are a subset of the base failures, so no
-flag is needed to recover from a gate that is already red on trunk.
+Candidate comparison still classifies failures when it runs (for example,
+when regating an already-produced candidate). An existing comparison
+observation records `baseline_status: "reused: <baseline run id>"`.
 
 Each conclusive comparison records `baseline_comparison.failure_attribution` in
 the gate receipt: `classification` is `gate_already_red_on_baseline` when every
@@ -84,10 +87,9 @@ neither run names its failures, a red base and red candidate are reported as
 `baseline_red`; their normalized failure fingerprints are retained in the
 base/head lists as evidence. If only one side names failures, the runs are not comparable
 and the candidate failure blocks as `candidate_broke_gate`.
-`--baseline-policy=strict` still observes every declared gate on the base before
-provider dispatch, records `cook_gate_baseline` on the initial run, and stops
-when a base gate is red.
-`--baseline-policy=require-pass` still observes and compares the base, and keeps
+The pre-dispatch check records `cook_gate_baseline` on the run regardless of
+baseline policy. For candidate verification,
+`--baseline-policy=require-pass` compares the base and keeps
 the comparison and its `failure_attribution` on the gate as evidence, but never
 accepts a candidate failure as inherited: a gate the base also fails stays
 `failed` with `baseline_comparison.result` `candidate_regression`, so the Cook
