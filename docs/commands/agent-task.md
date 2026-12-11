@@ -1547,6 +1547,13 @@ and it cannot be combined with `--wait`, `--preflight` or
 `--cancel-step`. `agent-task status <run_id>` follows the step to its
 terminal result.
 
+Publication selected by `--publish-partial`, `--evidence`, `--title`, or
+`--publish` is validated before admission. If publication is ready, the
+command returns `admitted` with an intent ID and status command. The daemon
+runs publication, including any re-verification needed because the target
+moved. Use `--wait <duration>` or the supplied status command to follow it.
+`--preflight` validates without admitting a step.
+
 A repeated recovery reports `step_in_flight` rather than waiting for
 the owner; its `next_actions` name status/watch, `--cancel-step` and
 `--replace --reason <TEXT>`. `recover <id> --cancel-step` stops the

@@ -1184,6 +1184,19 @@ pub trait CookRecoveryPerformer {
     ) -> Result<Option<Value>> {
         Ok(None)
     }
+    /// Whether to validate and admit publication as a daemon execution step.
+    fn admits_publication(&self) -> bool {
+        false
+    }
+    /// Admit publication with the frozen operator inputs. `None` keeps the
+    /// in-process path. Publication can rerun full gates on a moved target.
+    fn admit_publication(
+        &self,
+        _plan: &CookRecoveryReport,
+        _publish: &CookPublishRequest,
+    ) -> Result<Option<Value>> {
+        Ok(None)
+    }
     /// The provider executor that runs the review-only continuation for a
     /// gate-green candidate whose review is missing (#20482). A performer
     /// without one publishes without the continuation.
@@ -2883,18 +2896,7 @@ fn recover_cook_once(
             CookRecoveryStep::Adopt { candidate_ref } => performer.adopt(run_id, candidate_ref)?,
             CookRecoveryStep::Relaunch => relaunch_unmaterialized_cook(&report.cook_id)?,
             CookRecoveryStep::Publish => {
-                // A flagless recover writes a missing review through the
-                // review continuation before publishing (#20482).
-                if publish.is_empty() {
-                    if let Some(executor) = performer.review_executor() {
-                        super::cook_review_continuation::continue_missing_review_for_recovery(
-                            &report.cook_id,
-                            run_id,
-                            executor,
-                        );
-                    }
-                }
-                performer.publish(run_id, &publish, false)?
+                perform_recovery_publication(performer, &report.cook_id, run_id, &publish)?
             }
             CookRecoveryStep::Blocked { .. }
             | CookRecoveryStep::None { .. }
@@ -2913,6 +2915,42 @@ fn recover_cook_once(
         record_recovery_progress(id, before, &report);
     }
     Ok((report, exit_code))
+}
+
+/// Perform publication with the exact run and operator inputs frozen at admission.
+pub fn perform_admitted_publication(
+    performer: &dyn CookRecoveryPerformer,
+    run_id: &str,
+    publish: &CookPublishRequest,
+) -> Result<(Value, i32)> {
+    let cook_id = if publish.is_empty() {
+        super::load_recipe_for_attempt(run_id, None)?.map(|recipe| recipe.cook_id)
+    } else {
+        None
+    };
+    perform_recovery_publication(
+        performer,
+        cook_id.as_deref().unwrap_or(run_id),
+        run_id,
+        publish,
+    )
+}
+
+fn perform_recovery_publication(
+    performer: &dyn CookRecoveryPerformer,
+    cook_id: &str,
+    run_id: &str,
+    publish: &CookPublishRequest,
+) -> Result<(Value, i32)> {
+    // A flagless recover writes a missing review before publishing (#20482).
+    if publish.is_empty() {
+        if let Some(executor) = performer.review_executor() {
+            super::cook_review_continuation::continue_missing_review_for_recovery(
+                cook_id, run_id, executor,
+            );
+        }
+    }
+    performer.publish(run_id, publish, false)
 }
 
 /// A regate of a base-red candidate re-runs gates that fail on base unless it
@@ -3426,6 +3464,36 @@ fn plan_recovery_step(
             return Err(Error::internal_unexpected(
                 "recovery continuation must be admitted as a daemon execution step",
             ));
+        }
+    }
+    // Explicit publication inputs already selected Publish via validate_step_inputs,
+    // including when the flagless plan has no step.
+    if !preflight && report.step == CookRecoveryStep::Publish && performer.admits_publication() {
+        let validation = performer.publish(run_id, &publish, true);
+        match validation {
+            Ok((value, 0)) if value["status"] == "validated" => {
+                if let Some(admission) = performer.admit_publication(&report, &publish)? {
+                    if admission["status"] != "step_in_flight" {
+                        note_recovery_attempt(&report.cook_id, run_id, &report.step);
+                    }
+                    report.status = admission["status"].as_str().unwrap_or("admitted").into();
+                    report.admission = Some(admission);
+                    // Admission isn't progress. The daemon owns the outcome;
+                    // don't write a no-progress marker from the unchanged plan.
+                    return Ok(ControlFlow::Break((report, 0)));
+                }
+            }
+            Ok((_, 0)) => {
+                // Already published: return the receipt without performing a step.
+                return Ok(ControlFlow::Break(finish_performed_step(
+                    report, validation,
+                )));
+            }
+            refusal if !publish.is_empty() => {
+                return Ok(ControlFlow::Break(finish_performed_step(report, refusal)));
+            }
+            // Flagless recovery can still write a missing review in-process.
+            _ => {}
         }
     }
     if preflight {
