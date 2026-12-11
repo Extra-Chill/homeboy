@@ -7288,6 +7288,8 @@ esac
                 "--nocapture",
             ])
             .env(CHILD, "1")
+            // The recover action runs on the CLI's production 32 MiB stack.
+            .env("RUST_MIN_STACK", (32 * 1024 * 1024).to_string())
             .spawn()
             .expect("start recovery test child");
         let deadline = Instant::now() + Duration::from_secs(90);
