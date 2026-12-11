@@ -1,0 +1,248 @@
+//! Project-declared release-asset deploy source (`"deploy_source": "release"`).
+//!
+//! A component inside a monorepo has a checkout, so a default deploy would
+//! build it from that checkout. When its project declares release sourcing,
+//! the component is instead bound to its own published release: Homeboy treats
+//! it exactly like a checkout-less release-asset component, so its version,
+//! release tag (`<component-id>-vX.Y.Z`), asset (`<id>.zip`), changelog, and
+//! `--outdated` comparison all come from that release (#20586).
+
+use std::path::Path;
+
+use homeboy_core::component::Component;
+use homeboy_core::error::{Error, Result};
+use homeboy_core::git::release_download::parse_github_url;
+use homeboy_core::project::{Project, ProjectDeploySource};
+
+use super::types::DeployConfig;
+
+/// Whether this deploy installs project components from their latest release.
+///
+/// An explicit source selector (`--ref`, `--head`, `--tagged`), a release-set
+/// projection, or a caller-prepared artifact overrides the project default.
+pub(crate) fn deploys_from_release(project: &Project, config: &DeployConfig) -> bool {
+    project.deploy_source == ProjectDeploySource::Release
+        && !config.head
+        && !config.tagged
+        && !config.has_requested_refs()
+        && !config.skip_build
+        && config.prepared_artifact.is_none()
+        && config.prepared_projection.is_none()
+}
+
+/// Detach each artifact component from its checkout so every deploy decision
+/// reads the component's GitHub releases instead of the source tree.
+///
+/// The repository is the component's `remote_url`, or the checkout's `origin`.
+/// A component with no GitHub repository fails closed rather than silently
+/// falling back to a checkout build.
+pub(crate) fn bind_release_sources(components: &mut [Component]) -> Result<()> {
+    for component in components.iter_mut() {
+        let deploy = component.deploy_config();
+        if deploy.is_git_deploy() || component.is_file_component() {
+            continue;
+        }
+        if !component.has_local_checkout() {
+            continue;
+        }
+        let remote_url = component
+            .remote_url
+            .clone()
+            .or_else(|| homeboy_core::git::remote_origin_url(Path::new(&component.local_path)));
+        let Some(remote_url) = remote_url.filter(|url| parse_github_url(url).is_some()) else {
+            return Err(Error::validation_invalid_argument(
+                "deploy_source",
+                format!(
+                    "project deploy_source 'release' requires a GitHub repository for component '{}'",
+                    component.id
+                ),
+                None,
+                Some(vec![
+                    "Set the component's remote_url, or give its checkout a GitHub origin remote."
+                        .to_string(),
+                    "Pass --ref <git-ref> to build this deploy from source instead.".to_string(),
+                ]),
+            ));
+        };
+        component.remote_url = Some(remote_url);
+        component.local_path = String::new();
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::execution::{release_artifact_plan, ReleaseArtifactPlan};
+    use homeboy_core::test_support::run_git_command as git;
+
+    fn monorepo_component(root: &Path, id: &str) -> Component {
+        let local = root.join("plugins").join(id);
+        std::fs::create_dir_all(&local).expect("component dir");
+        Component {
+            id: id.to_string(),
+            local_path: local.display().to_string(),
+            build_artifact: Some(format!("build/{id}.zip")),
+            ..Component::default()
+        }
+    }
+
+    fn release_project() -> Project {
+        Project {
+            deploy_source: ProjectDeploySource::Release,
+            ..Project::default()
+        }
+    }
+
+    #[test]
+    fn deploy_source_release_is_declared_in_project_config() {
+        let project: Project =
+            serde_json::from_value(serde_json::json!({ "deploy_source": "release" }))
+                .expect("project");
+        assert_eq!(project.deploy_source, ProjectDeploySource::Release);
+        let default: Project = serde_json::from_value(serde_json::json!({})).expect("project");
+        assert_eq!(default.deploy_source, ProjectDeploySource::Checkout);
+        assert!(serde_json::to_value(&default)
+            .expect("serialize")
+            .get("deploy_source")
+            .is_none());
+    }
+
+    /// `--ref` (and the other explicit source selectors) keep building from
+    /// the checkout; release sourcing is only the unattended default.
+    #[test]
+    fn explicit_source_selectors_override_release_sourcing() {
+        let project = release_project();
+        assert!(deploys_from_release(&project, &DeployConfig::default()));
+        assert!(deploys_from_release(
+            &project,
+            &DeployConfig {
+                outdated: true,
+                ..DeployConfig::default()
+            }
+        ));
+        for config in [
+            DeployConfig {
+                requested_ref: Some("abc123".to_string()),
+                ..DeployConfig::default()
+            },
+            DeployConfig {
+                head: true,
+                ..DeployConfig::default()
+            },
+            DeployConfig {
+                tagged: true,
+                ..DeployConfig::default()
+            },
+            DeployConfig {
+                skip_build: true,
+                ..DeployConfig::default()
+            },
+        ] {
+            assert!(!deploys_from_release(&project, &config));
+        }
+        assert!(!deploys_from_release(
+            &Project::default(),
+            &DeployConfig::default()
+        ));
+    }
+
+    #[test]
+    fn monorepo_component_binds_to_its_repository_release() {
+        let repo = tempfile::tempdir().expect("repo");
+        git(repo.path(), &["init", "--quiet"]);
+        git(
+            repo.path(),
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/Extra-Chill/extrachill.git",
+            ],
+        );
+        let mut components = vec![monorepo_component(repo.path(), "extrachill-users")];
+
+        bind_release_sources(&mut components).expect("bind");
+
+        let component = &components[0];
+        assert!(!component.has_local_checkout());
+        assert_eq!(
+            component.remote_url.as_deref(),
+            Some("https://github.com/Extra-Chill/extrachill.git")
+        );
+    }
+
+    #[test]
+    fn component_without_github_repository_fails_closed() {
+        let repo = tempfile::tempdir().expect("repo");
+        git(repo.path(), &["init", "--quiet"]);
+        let mut components = vec![monorepo_component(repo.path(), "extrachill-users")];
+
+        let error = bind_release_sources(&mut components).expect_err("must fail");
+        assert!(error.message.contains("extrachill-users"), "{error:?}");
+        assert!(components[0].has_local_checkout());
+    }
+
+    /// The bound component resolves its newest `<id>-vX.Y.Z` release and that
+    /// release's `<id>.zip`, ignoring sibling component tags.
+    #[cfg(unix)]
+    #[test]
+    fn bound_component_resolves_its_prefixed_release_asset() {
+        let _lock = homeboy_core::test_support::env_lock();
+        let bin = tempfile::tempdir().expect("bin");
+        let write = |name: &str, script: &str| {
+            homeboy_test_support::write_executable(bin.path().join(name), script, 0o755)
+                .expect("fake binary");
+        };
+        write("gh", "#!/bin/sh\necho fake-test-token\n");
+        write(
+            "curl",
+            "#!/bin/sh\ncat > /dev/null 2>&1\nfor arg in \"$@\"; do last=\"$arg\"; done\ncase \"$last\" in\n  \
+             *git/matching-refs/tags/*) printf '%s' '[{\"ref\":\"refs/tags/rel-users-v0.87.0\"},{\"ref\":\"refs/tags/rel-users-v0.88.0\"},{\"ref\":\"refs/tags/rel-users-v0.89.0-rc.1\"}]'; printf '\\n200' ;;\n  \
+             *releases/tags/rel-users-v0.88.0*) printf '%s' '{\"draft\":false,\"prerelease\":false}'; printf '\\n200' ;;\n  \
+             *) printf '\\n404' ;;\nesac\n",
+        );
+        let mut path = bin.path().as_os_str().to_os_string();
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap_or_default());
+        let _path = homeboy_core::test_support::EnvVarGuard::set("PATH", path);
+
+        let repo = tempfile::tempdir().expect("repo");
+        let mut components = vec![Component {
+            remote_url: Some("https://github.com/Extra-Chill-Test/release-source-monorepo".into()),
+            ..monorepo_component(repo.path(), "rel-users")
+        }];
+        bind_release_sources(&mut components).expect("bind");
+        let component = &components[0];
+
+        assert_eq!(
+            crate::planning::local_deploy_version(component).as_deref(),
+            Some("0.88.0"),
+            "the deploy version is the latest stable release, not the checkout"
+        );
+        match release_artifact_plan(component, &DeployConfig::default(), false, false) {
+            ReleaseArtifactPlan::Reuse { url, tag } => {
+                assert_eq!(tag, "rel-users-v0.88.0");
+                assert!(
+                    url.ends_with("/releases/download/rel-users-v0.88.0/rel-users.zip"),
+                    "{url}"
+                );
+            }
+            ReleaseArtifactPlan::LocalBuild { reason } => panic!("local build: {reason}"),
+        }
+
+        // `--outdated` compares the latest release with the installed version:
+        // unreleased commits on main do not make an installed release outdated.
+        for (installed, ready) in [("0.88.0", false), ("0.87.0", true)] {
+            let remote =
+                std::collections::HashMap::from([(component.id.clone(), installed.to_string())]);
+            let steps =
+                crate::planning::plan_outdated_steps(std::slice::from_ref(component), &remote);
+            assert_eq!(
+                steps[0].status == homeboy_core::plan::PlanStepStatus::Ready,
+                ready,
+                "installed {installed}"
+            );
+        }
+    }
+}
