@@ -149,6 +149,13 @@ same prompt. For an issue URL without `--head`, each launch with this flag gets
 its own derived slice head. An explicitly supplied head is left unchanged.
 Fanout workflow Cook steps own their per-item identity and are not checked.
 
+Admissions for one task URL serialize on a per-task-URL lock under the data
+root (`agent-task-task-reservations/`), and each admitted Cook records its head
+and prompt identity there before the submitting process returns, including
+under `--detach`. A second launch seconds later therefore sees the first Cook
+before it has any history record. A reservation stops counting once its Cook
+is terminal, or after 15 minutes if the Cook never wrote a lifecycle record.
+
 ### Workspaces
 
 `agent-task cook` accepts generic Homeboy workspace inputs and does not
