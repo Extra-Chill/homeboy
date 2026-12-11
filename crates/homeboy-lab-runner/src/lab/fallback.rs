@@ -1,6 +1,7 @@
 //! Local-run fallback and unsupported-command diagnostics for Lab offload.
 
 use crate::lab_offload_metadata_with_workspace_mapping;
+use homeboy_core::lab_offload::{LabRefusal, LabRefusalRunnerState, LabRefusingCheck};
 use homeboy_core::plan::HomeboyPlan;
 use homeboy_core::Error;
 
@@ -16,7 +17,7 @@ pub(super) enum LocalFallbackReason<'a> {
     LocalOnly(&'a str),
     LocalOverride,
     NoDefaultRunner,
-    RunnerUnavailable(&'a str),
+    RunnerUnavailable(LabRefusingCheck, &'a str),
     PreparationFailed(&'a str),
     CapabilityMissing(&'a str),
     DaemonUnavailable(&'a str),
@@ -24,6 +25,23 @@ pub(super) enum LocalFallbackReason<'a> {
 }
 
 impl LocalFallbackReason<'_> {
+    fn refusing_check(&self) -> LabRefusingCheck {
+        match self {
+            Self::CanonicalPlacement(_) | Self::NoContract | Self::LocalOnly(_) => {
+                LabRefusingCheck::PlacementContract
+            }
+            Self::ManagedPlacement | Self::AutomaticOffloadDisabled | Self::LocalOverride => {
+                LabRefusingCheck::Policy
+            }
+            Self::RunnerUnavailable(check, _) => *check,
+            Self::NoDefaultRunner
+            | Self::PreparationFailed(_)
+            | Self::DaemonUnavailable(_)
+            | Self::IdentityDrift(_) => LabRefusingCheck::Readiness,
+            Self::CapabilityMissing(_) => LabRefusingCheck::Capability,
+        }
+    }
+
     pub(super) fn diagnostic(&self) -> String {
         match self {
             Self::CanonicalPlacement(_) => "canonical_local_placement".into(),
@@ -32,7 +50,7 @@ impl LocalFallbackReason<'_> {
             Self::AutomaticOffloadDisabled => "automatic Lab offload disabled".into(),
             Self::LocalOverride => "placement_local_override".into(),
             Self::NoDefaultRunner => "no_default_runner".into(),
-            Self::RunnerUnavailable(detail) => format!("runner_unavailable: {detail}"),
+            Self::RunnerUnavailable(_, detail) => format!("runner_unavailable: {detail}"),
             Self::IdentityDrift(detail) => format!("runner_identity_drift: {detail}"),
             Self::LocalOnly(detail)
             | Self::PreparationFailed(detail)
@@ -49,6 +67,7 @@ pub(super) struct LocalFallbackContext<'a> {
     pub runner_id: Option<&'a str>,
     pub mode: Option<&'a str>,
     pub observation: Option<&'a OffloadObservation>,
+    pub runner_state: Option<LabRefusalRunnerState>,
     pub remote_cwd: Option<&'a str>,
     pub workspace_mapping: Option<&'a serde_json::Value>,
     pub extra_metadata: Option<serde_json::Value>,
@@ -73,9 +92,10 @@ pub(super) fn run_local(
         _ => plan,
     };
     let diagnostic = reason.diagnostic();
+    let refusing_check = reason.refusing_check();
     let fallback = matches!(
         reason,
-        LocalFallbackReason::RunnerUnavailable(_)
+        LocalFallbackReason::RunnerUnavailable(..)
             | LocalFallbackReason::PreparationFailed(_)
             | LocalFallbackReason::CapabilityMissing(_)
             | LocalFallbackReason::DaemonUnavailable(_)
@@ -112,7 +132,19 @@ pub(super) fn run_local(
             Some(metadata)
         }
     };
+    let reason = match &reason {
+        LocalFallbackReason::CanonicalPlacement(_) => "placement decision selected local execution",
+        LocalFallbackReason::LocalOverride => "local placement override excluded Lab",
+        LocalFallbackReason::NoDefaultRunner => "placement selected no Lab runner",
+        LocalFallbackReason::RunnerUnavailable(_, detail) => detail,
+        _ => &diagnostic,
+    };
     LabOffloadOutcome::RunLocal {
+        refusal: LabRefusal {
+            refused_by: refusing_check,
+            reason: reason.to_string(),
+            runner_state: context.runner_state.unwrap_or_default(),
+        },
         metadata,
         plan,
         messages: if fallback {
@@ -180,6 +212,41 @@ pub(super) fn unsupported_build_lab_error(field: &'static str, runner_id: Option
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn policy_fallback_preserves_the_refusing_check_and_runner_state() {
+        let runner_state = LabRefusalRunnerState {
+            connected: Some(true),
+            ready: Some(true),
+            active_slots: Some(1),
+            free_slots: Some(2),
+            daemon_version: Some("1.2.3".into()),
+            last_seen_at: None,
+        };
+        let LabOffloadOutcome::RunLocal { refusal, .. } = run_local(
+            crate::lab_plan::base_lab_plan(None),
+            LocalFallbackReason::AutomaticOffloadDisabled,
+            LocalFallbackContext {
+                runner_state: Some(runner_state.clone()),
+                ..Default::default()
+            },
+        ) else {
+            panic!("expected the policy to decline Lab offload");
+        };
+        let error = refusal.attach(
+            Error::internal_unexpected("Lab handoff refused"),
+            Some("homeboy-lab"),
+        );
+        assert_eq!(
+            error.message,
+            "homeboy-lab refused: automatic Lab offload disabled"
+        );
+        assert_eq!(error.details["refused_by"], "policy");
+        assert_eq!(
+            error.details["runner_state"],
+            serde_json::json!(runner_state)
+        );
+    }
 
     #[test]
     fn local_skips_preserve_their_metadata_contract() {

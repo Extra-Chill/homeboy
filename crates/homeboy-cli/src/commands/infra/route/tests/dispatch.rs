@@ -4458,6 +4458,21 @@ fn auto_cook_lab_route_replaces_replayed_local_placement() {
             error.code,
             homeboy::core::ErrorCode::ValidationInvalidArgument
         );
+        assert_eq!(
+            error.message,
+            "homeboy-lab refused: placement decision selected local execution"
+        );
+        assert_eq!(error.details["refused_by"], "placement_contract");
+        assert_eq!(error.details["placement_decision"]["selected"], "local");
+        assert_eq!(error.details["placement_decision"]["kind"], "auto");
+        assert!(error.details["placement_decision"]["effective"].is_null());
+        assert_eq!(
+            error.details["runner_state"],
+            serde_json::json!({
+                "connected": null, "ready": null, "active_slots": null, "free_slots": null,
+                "daemon_version": null, "last_seen_at": null,
+            })
+        );
 
         let decision = resolve_cook_attempt_placement_decision(
             &mut plan, run_id, &local, runner_id, "task", None,
@@ -4497,14 +4512,32 @@ fn controller_owned_agent_task_attempt_waits_for_lab_runner_eligibility() {
         let cli = Cli::parse_from(["homeboy", "--runner", "homeboy-lab", "project", "status"]);
         let decision = fixture_preflight_decision(&cli, Some("homeboy-lab"), "task", None)
             .expect("Lab placement");
+        use homeboy::core::lab_offload::{LabRefusal, LabRefusalRunnerState, LabRefusingCheck};
+        let local_route = |decision: &homeboy_lab_contract::ExecutionPlacementDecision| {
+            lab_routing::LabLocalRoute::new(
+                LabRefusal {
+                    refused_by: LabRefusingCheck::Readiness,
+                    reason: "not connected".into(),
+                    runner_state: LabRefusalRunnerState {
+                        connected: Some(false),
+                        ready: Some(false),
+                        daemon_version: Some("1.2.3".into()),
+                        ..Default::default()
+                    },
+                },
+                decision.clone(),
+            )
+        };
         let mut offers = 0;
         let mut waiting_record = None;
         let outcome =
-            super::await_controller_lab_admission(run_id, "homeboy-lab", &decision, |_| {
+            super::await_controller_lab_admission(run_id, "homeboy-lab", &decision, |decision| {
                 offers += 1;
                 if offers == 1 {
                     // Lab is momentarily ineligible: offload falls back to local.
-                    return Ok(Ok(LabRouteOutcome::RunLocal));
+                    return Ok(Ok(LabRouteOutcome::RunLocal(Box::new(local_route(
+                        decision,
+                    )))));
                 }
                 waiting_record = Some(agent_task_lifecycle::exact_record(run_id).expect("record"));
                 Ok(Ok(LabRouteOutcome::InFlight(
@@ -4525,9 +4558,21 @@ fn controller_owned_agent_task_attempt_waits_for_lab_runner_eligibility() {
         assert!(waiting.metadata["pre_execution_failure"].is_null());
         assert!(waiting.metadata["lab_admission_wait"]["blocker"]
             .as_str()
-            .is_some_and(|blocker| blocker.contains("no eligible Lab runner")));
+            .is_some_and(|blocker| blocker == "homeboy-lab refused: not connected"));
 
-        let refusal = super::controller_attempt_runner_unavailable(run_id, "homeboy-lab");
+        let refusal = super::controller_attempt_runner_unavailable(
+            run_id,
+            "homeboy-lab",
+            local_route(&decision),
+        );
+        assert_eq!(refusal.details["refused_by"], "readiness");
+        assert_eq!(refusal.details["runner_state"]["connected"], false);
+        assert_eq!(refusal.details["runner_state"]["daemon_version"], "1.2.3");
+        assert_eq!(
+            refusal.details["placement_decision"]["runner"]["runner_id"],
+            "homeboy-lab"
+        );
+        assert!(refusal.details.get("runner_eligible").is_none());
         assert_ne!(
             refusal.code,
             homeboy::core::ErrorCode::ValidationInvalidArgument

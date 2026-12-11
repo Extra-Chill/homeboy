@@ -4621,9 +4621,8 @@ mod tests {
             error.details["next_action"],
             "homeboy runner connect homeboy-lab"
         );
-        assert!(error
-            .message
-            .contains("`--placement auto` does not run this workload on the controller"));
+        assert_eq!(error.details["refused_by"], "readiness");
+        assert!(error.details["runner_state"]["connected"].is_null());
     }
 
     #[test]

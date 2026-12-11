@@ -285,6 +285,32 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
             "root_cause_unclassified",
             format!("{}: {}", diagnostic.class, diagnostic.message),
         ),
+        (Some(diagnostic), _)
+            if diagnostic.class == "runner.lab_unavailable"
+                && ![&diagnostic.data, &diagnostic.data["details"]]
+                    .into_iter()
+                    .any(|details| {
+                        homeboy::core::lab_offload::LabRefusal::from_details(details)
+                            .is_some_and(|refusal| !refusal.reason.trim().is_empty())
+                            || details["readiness_reasons"]
+                                .as_array()
+                                .is_some_and(|reasons| {
+                                    reasons.iter().any(|reason| {
+                                        reason
+                                            .as_str()
+                                            .is_some_and(|reason| !reason.trim().is_empty())
+                                    })
+                                })
+                    }) =>
+        {
+            (
+                "root_cause_unknown",
+                format!(
+                    "{}: {}; the refusing check and its reason were not recorded",
+                    diagnostic.class, diagnostic.message
+                ),
+            )
+        }
         (Some(diagnostic), _) => (
             "root_cause_identified",
             format!("{}: {}", diagnostic.class, diagnostic.message),
@@ -301,6 +327,7 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
     let declared_legal = ranked_reasons.first().and_then(declared_legal_set);
     let root_cause = ranked_reasons
         .first()
+        .filter(|_| diagnosis_outcome != "root_cause_unknown")
         .cloned()
         .map(|item| collected_diagnostic_value_with_details(item, args.full));
     let diagnostic_chain = ranked_reasons

@@ -437,7 +437,7 @@ fn timed_fallback_preserves_agent_task_target_for_the_verified_local_outcome() {
 
         assert!(matches!(
             outcome,
-            homeboy_core::lab_routing::LabRouteOutcome::RunLocal
+            homeboy_core::lab_routing::LabRouteOutcome::RunLocal(_)
         ));
         let record = homeboy_agents::agent_task_lifecycle::reconcile_status("timed-fallback")
             .expect("durable fallback run");

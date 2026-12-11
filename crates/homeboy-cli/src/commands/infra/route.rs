@@ -596,13 +596,10 @@ fn dispatch_materialized_lab_command(
     })?;
 
     match outcome {
-        LabRouteOutcome::RunLocal => {
+        LabRouteOutcome::RunLocal(route) => {
             if let Some(key) = preflight.local_execution_denial.as_deref() {
-                return Err(lab_policy_unavailable(
-                    key,
-                    route_runner_id,
-                    Some("Lab dispatch did not run the command"),
-                ));
+                let error = lab_policy_unavailable(key, route_runner_id, None);
+                return Err(route.into_refusal_error(error, route_runner_id));
             }
             if let Some(warning) = agent_task_local_fanout_warning(&cli.command, lab_readiness) {
                 eprintln!("{warning}");
@@ -3609,9 +3606,10 @@ impl crate::agents::agent_task_service::AgentTaskCookAttemptDispatcher
                     "Inspect the controller-owned attempt with `homeboy agent-task status {run_id}`."
                 )]),
             )),
-            LabRouteOutcome::RunLocal => Err(controller_attempt_runner_unavailable(
+            LabRouteOutcome::RunLocal(route) => Err(controller_attempt_runner_unavailable(
                 run_id,
                 &self.runner_id,
+                *route,
             )),
             LabRouteOutcome::InFlight(_) => Ok(()),
         }
@@ -3643,12 +3641,24 @@ fn await_controller_lab_admission(
             .map(|runner| runner.runner_id.as_str())
             != Some(runner_id)
     {
-        return Err(Error::validation_invalid_argument(
+        use homeboy::core::lab_offload::{LabRefusal, LabRefusingCheck};
+        let reason = if decision.selected != homeboy_lab_contract::EffectiveExecutionPlacement::Lab
+        {
+            "placement decision selected local execution"
+        } else {
+            "placement decision does not select the target runner"
+        };
+        let error = Error::validation_invalid_argument(
             "execution_placement_decision",
-            format!("controller-owned Lab handoff requires a Lab placement decision for runner `{runner_id}`"),
+            reason,
             Some(run_id.to_string()),
             None,
-        ));
+        );
+        let route = lab_routing::LabLocalRoute::new(
+            LabRefusal::new(LabRefusingCheck::PlacementContract, reason),
+            decision.clone(),
+        );
+        return Err(route.into_refusal_error(error, Some(runner_id)));
     }
     agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?.mutate_record(
         run_id,
@@ -3672,9 +3682,9 @@ fn await_controller_lab_admission(
             }
         },
         || match dispatch(decision)? {
-            Ok(LabRouteOutcome::RunLocal) => {
-                Err(controller_attempt_runner_unavailable(run_id, runner_id))
-            }
+            Ok(LabRouteOutcome::RunLocal(route)) => Err(controller_attempt_runner_unavailable(
+                run_id, runner_id, *route,
+            )),
             Err(error) if agent_task_lifecycle::preacceptance_retry_safe(run_id)? => Err(error),
             outcome => Ok(outcome),
         },
@@ -3685,21 +3695,23 @@ fn await_controller_lab_admission(
 /// The refusal for a controller-owned attempt that Lab could not place on an
 /// eligible runner. It is a retryable runner-ineligibility wait, never invalid
 /// input.
-fn controller_attempt_runner_unavailable(run_id: &str, runner_id: &str) -> Error {
-    Error::new(
+fn controller_attempt_runner_unavailable(
+    run_id: &str,
+    runner_id: &str,
+    route: lab_routing::LabLocalRoute,
+) -> Error {
+    let error = Error::new(
         homeboy::core::ErrorCode::RunnerLabUnavailable,
-        format!(
-            "no eligible Lab runner is currently available for controller-owned provider attempt {run_id}"
-        ),
+        "Lab handoff refused",
         serde_json::json!({
             "run_id": run_id,
             "runner_id": runner_id,
-            "runner_eligible": runner_id,
             "blocker_code": "blocked_runner_unavailable",
             "execution_step_disposition": "runner_ineligible",
         }),
     )
-    .with_retryable(true)
+    .with_retryable(true);
+    route.into_refusal_error(error, Some(runner_id))
 }
 
 fn finalize_replacement_attempt(

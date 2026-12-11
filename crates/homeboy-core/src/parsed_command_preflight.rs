@@ -808,10 +808,7 @@ fn lab_unavailable_error(readiness: &LabReadinessSnapshot) -> crate::Error {
         .unwrap_or_else(|| "homeboy runner connect <runner-id>".to_string());
     let error = crate::Error::new(
         crate::ErrorCode::RunnerLabUnavailable,
-        format!(
-            "lab_unavailable: Lab runner readiness is {} ({reason}); `--placement auto` does not run this workload on the controller. Next: `{next_action}`. Controller execution requires an explicit `--placement local`.",
-            readiness.state
-        ),
+        "Lab admission refused",
         serde_json::json!({
             "field": "placement",
             "reason": "lab_unavailable",
@@ -820,10 +817,33 @@ fn lab_unavailable_error(readiness: &LabReadinessSnapshot) -> crate::Error {
             "next_action": next_action,
             "remediation_commands": readiness.remediation_commands,
             "run_created": false,
+            // Admission stopped before issuing a placement decision.
+            "placement_decision": {
+                "selected": null, "effective": null, "kind": "auto",
+                "runner": readiness.selected_runner_id,
+            },
         }),
     )
-    .with_retryable(true);
-    attach_readiness_evidence(error, Some(readiness))
+    .with_retryable(true)
+    .with_hint("Controller execution requires an explicit `--placement local`.");
+    use crate::lab_offload::{LabRefusal, LabRefusalRunnerState, LabRefusingCheck};
+    let refusal = LabRefusal {
+        refused_by: LabRefusingCheck::Readiness,
+        reason,
+        runner_state: LabRefusalRunnerState {
+            connected: match readiness.state.as_str() {
+                "disconnected" => Some(false),
+                "connected_ready" | "connected_ineligible" | READINESS_UNOBSERVED => Some(true),
+                _ => None,
+            },
+            ready: Some(false),
+            ..Default::default()
+        },
+    };
+    attach_readiness_evidence(
+        refusal.attach(error, readiness.selected_runner_id.as_deref()),
+        Some(readiness),
+    )
 }
 
 fn lab_route_inadmissible_reason(
@@ -1912,9 +1932,9 @@ mod tests {
                         .expect_err("no eligible Lab runner must refuse");
                 assert_eq!(error.code, crate::ErrorCode::RunnerLabUnavailable);
                 assert_eq!(error.details["reason"], "lab_unavailable");
-                assert!(error
-                    .message
-                    .contains("`--placement auto` does not run this workload on the controller"));
+                assert_eq!(error.details["refused_by"], "readiness");
+                assert_eq!(error.details["run_created"], false);
+                assert!(error.message.contains("probe failed"));
             }
         }
     }

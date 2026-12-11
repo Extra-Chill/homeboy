@@ -26,15 +26,28 @@ fn unreachable_runner_falls_back_for_default_and_errors_for_explicit_selection()
         )
     };
 
-    assert_eq!(
-        prepare(LabRunnerSelectionSource::Default).expect("prepared"),
-        LabRunnerPreparation::FallBackLocal {
-            reason: "SSH connectivity check failed".to_string()
-        }
-    );
+    let LabRunnerPreparation::FallBackLocal { refusal } =
+        prepare(LabRunnerSelectionSource::Default).expect("prepared")
+    else {
+        panic!("expected a local fallback");
+    };
     let err =
         prepare(LabRunnerSelectionSource::Explicit).expect_err("explicit runner should error");
-    assert!(err.message.contains("could not connect runner"));
+    assert_eq!(
+        err.message,
+        "lab refused: not connected (SSH connectivity check failed)"
+    );
+    assert_eq!(err.details["refused_by"], "readiness");
+    assert_eq!(err.details["runner_state"]["connected"], false);
+    assert_eq!(err.details["runner_state"]["ready"], false);
+    assert_eq!(
+        err.details["runner_state"]["free_slots"],
+        serde_json::Value::Null
+    );
+    assert_eq!(
+        homeboy_core::lab_offload::LabRefusal::from_details(&err.details),
+        Some(refusal)
+    );
 }
 
 const PREFLIGHT_HEALTH: &str = r#"{"freshness":{"fresh":true,"restartable":false,"lease_id":"lease-fresh","pid":1467759,"active_jobs":0,"repair_plan":[]},"pid":1467759,"build_identity":{"display":"homeboy 0.0.0+test"}}"#;
@@ -545,11 +558,9 @@ fn lab_runner_preparation_falls_back_for_stale_default_runtime_paths() {
     )
     .expect("prepared");
 
-    assert_eq!(
-        prepared,
-        LabRunnerPreparation::FallBackLocal {
-            reason: format!("connected runner `lab` daemon runtime is stale after runner-side rebuilds or path changes; restart the active daemon with `homeboy runner refresh-homeboy lab --ref {}`", crate::controller_refresh_ref())
-        }
+    assert!(
+        matches!(prepared, LabRunnerPreparation::FallBackLocal { refusal }
+        if refusal.reason == format!("connected runner `lab` daemon runtime is stale after runner-side rebuilds or path changes; restart the active daemon with `homeboy runner refresh-homeboy lab --ref {}`", crate::controller_refresh_ref()))
     );
 }
 
@@ -592,7 +603,8 @@ fn explicit_stale_daemon_without_ownership_proof_offers_no_unauthorized_repair()
             err.message,
             serde_json::to_string(&err.details).expect("serialize error details")
         );
-        assert!(err.message.contains("connected but is not ready"));
+        assert_eq!(err.details["refused_by"], "readiness");
+        assert_eq!(err.details["runner_state"]["connected"], true);
         assert!(err
             .message
             .contains("typed ownership evidence is insufficient"));
@@ -808,16 +820,15 @@ fn direct_session_without_daemon_url_falls_back_for_default_and_errors_for_expli
         )
     };
 
-    assert_eq!(
-        prepare(LabRunnerSelectionSource::Default).expect("prepared"),
-        LabRunnerPreparation::FallBackLocal {
-            reason: "direct SSH runner `lab` has no local daemon URL; reconnect it with `homeboy runner connect lab`".to_string()
-        }
+    assert!(
+        matches!(prepare(LabRunnerSelectionSource::Default).expect("prepared"),
+        LabRunnerPreparation::FallBackLocal { refusal }
+        if refusal.reason == "direct SSH runner `lab` has no local daemon URL; reconnect it with `homeboy runner connect lab`")
     );
 
     let err = prepare(LabRunnerSelectionSource::Explicit)
         .expect_err("explicit stale session should error");
-    assert!(err.message.contains("connected but is not ready"));
+    assert_eq!(err.details["refused_by"], "readiness");
     assert!(err.message.contains("no local daemon URL"));
     assert!(err
         .details
@@ -839,11 +850,9 @@ fn lab_runner_preparation_falls_back_when_connected_status_has_no_session() {
     )
     .expect("automatic placement should fall back");
 
-    assert_eq!(
-        prepared,
-        LabRunnerPreparation::FallBackLocal {
-            reason: "connected runner `lab` has no connected daemon session; reconnect it with `homeboy runner connect lab`".to_string()
-        }
+    assert!(
+        matches!(prepared, LabRunnerPreparation::FallBackLocal { refusal }
+        if refusal.reason == "connected runner `lab` has no connected daemon session; reconnect it with `homeboy runner connect lab`")
     );
 }
 
