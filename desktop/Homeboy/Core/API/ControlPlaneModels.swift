@@ -145,10 +145,11 @@ struct ControlPlaneStateSummary: Decodable, Hashable {
 }
 
 struct ControlPlanePlacement: Decodable, Hashable {
-    let decisionId: String?
-    let requested: String?
-    let selected: String?
-    let runnerId: String?
+    let decisionId: String
+    let requested: String
+    let decided: String
+    let reason: String
+    let ran: String?
 }
 
 struct ControlPlaneProvider: Decodable, Hashable {

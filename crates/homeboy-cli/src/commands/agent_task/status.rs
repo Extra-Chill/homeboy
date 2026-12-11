@@ -234,7 +234,6 @@ fn status_once(args: StatusArgs) -> CmdResult<Value> {
             value["attempts"] = json!(attempts);
         }
     }
-    value["placement"] = crate::commands::run_placement::placement(&value);
     // A queued local gate names its host-wide queue standing (#18555), with
     // the same fields the Lab step queue publishes.
     let local = homeboy::core::local_gate_admission::snapshot().unwrap_or(Value::Null);

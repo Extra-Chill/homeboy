@@ -28,6 +28,29 @@ fn catalog_with(providers: Vec<AgentTaskExecutorProvider>) -> AgentTaskProviderC
 }
 
 #[test]
+fn capacity_lists_only_configured_lab_runners_and_one_local_controller() {
+    crate::test_support::with_isolated_home(|_| {
+        homeboy::core::server::create(r#"{"id":"lab-a","host":"192.0.2.1","user":"user"}"#, false)
+            .unwrap();
+        homeboy::runner::runners::create(
+            r#"{"id":"lab-a","kind":"ssh","server_id":"lab-a"}"#,
+            false,
+        )
+        .unwrap();
+        let (payload, _) = capacity_with_catalog(capacity_args(), catalog_with(vec![])).unwrap();
+        for key in ["lab_routes", "lab_capacity"] {
+            let rows = payload[key].as_array().unwrap();
+            assert_eq!(rows.len(), 1, "{key}: {rows:?}");
+            assert_eq!(rows[0]["runner_id"], "lab-a");
+        }
+        let summary = render_agent_task_summary(AgentTaskSummaryKind::Capacity, &payload).unwrap();
+        assert!(summary.contains("Lab/lab-a:"), "{summary}");
+        assert!(!summary.contains("Lab/local"), "{summary}");
+        assert_eq!(summary.matches("Local:").count(), 1, "{summary}");
+    });
+}
+
+#[test]
 fn capacity_walks_the_rotation_dedupes_routes_and_probes_capacity_only() {
     crate::test_support::with_isolated_home(|home| {
         let log = home.path().join("inference.log");

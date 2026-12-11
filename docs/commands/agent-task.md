@@ -1242,6 +1242,16 @@ are separate arrays so an hour of quiet samples cannot evict the decision that
 explains a stop. `agent-task status` projects both under
 `liveness.supervision`.
 
+### Attempt placement
+
+Run status reports one `placement` when routing is known. `requested` preserves
+`auto`, `lab`, `local`, or `lab_or_local`; `decided` is `local` or
+`lab:<runner-id>` and `reason` explains that choice. `ran` names the same
+location once execution is recorded and is omitted while it is unknown. For
+example, an automatic Lab fallback can report `requested: auto`,
+`decided: local`, and `ran: local`. The placement no longer exposes separate
+`kind`, `selected`, `effective`, or `runner_id` fields.
+
 ### Capacity
 
 `agent-task capacity` reports live plan capacity for every configured route:
@@ -1275,6 +1285,8 @@ the command reports only what the capacity result contains.
   - `routes[]`, each with `backend`, `selector`, `models[]`, `scope`, and
     `capacity`. `capacity` carries `state`, `remaining`, `limit`, `unit`,
     `reset_at`, and per-account `accounts[]`.
+  - `lab_routes` and `lab_capacity` report configured Lab runners only.
+  - `local_capacity` reports the controller separately, as `Local` in the summary.
   - `next_reset`: the soonest reset among exhausted accounts.
 - The summary prints one block per pool and one line per account:
 

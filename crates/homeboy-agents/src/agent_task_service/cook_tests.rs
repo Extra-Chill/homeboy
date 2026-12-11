@@ -5804,6 +5804,10 @@ fn lab_preacceptance_failure_falls_back_before_ensuring_one_worktree() {
                     "local"
                 );
                 assert_eq!(record.provider_executions_consumed(), 0);
+                let projected = crate::orchestration::project_record(&record, None, None).unwrap();
+                let placement = serde_json::to_value(projected.placement).unwrap();
+                assert_eq!(placement["decided"], "local");
+                assert!(placement.get("ran").is_none());
                 assert_eq!(starts.load(Ordering::SeqCst), 0);
                 assert!(homeboy_core::worktree::resolve_if_present(handle)
                     .unwrap()
@@ -5841,10 +5845,15 @@ fn lab_preacceptance_failure_falls_back_before_ensuring_one_worktree() {
                 assert_eq!(fallback.effective, EffectiveExecutionPlacement::Local);
                 assert_eq!(recipe.preacceptance_fallback.as_ref(), Some(receipt));
                 assert!(recipe.defaulted_gate_runner);
+                let projected = crate::orchestration::project_record(&record, None, None).unwrap();
+                let placement = serde_json::to_value(projected.placement).unwrap();
+                assert_eq!(placement["requested"], "auto");
+                assert_eq!(placement["decided"], "local");
                 assert_eq!(
-                    record.metadata["execution_placement_outcome"]["effective"],
-                    "local"
+                    placement["reason"],
+                    "Lab preacceptance failed on fixture-lab; fell back to local"
                 );
+                assert_eq!(placement["ran"], "local");
                 assert_eq!(
                     recipe.promotion_transport["attempt_dispatch"]["kind"],
                     "local"
