@@ -1485,11 +1485,9 @@ fn cook_admission_rejects_verify_file_with_parent_escaping_path() {
     });
 }
 
-/// #19773: with no `--verify`, a component's default gates must not let
-/// `--preview` admit a finalizing Cook that the real run refuses. Both CLI
-/// routes reach the same admission verdict before any side effect.
+/// Component defaults can be previewed, but do not authorize publication.
 #[test]
-fn preview_and_real_cook_refuse_a_finalizing_cook_without_operator_gates_identically() {
+fn cook_preview_warns_and_live_cook_refuses_when_only_component_defaults_exist() {
     crate::test_support::with_isolated_home(|_| {
         let (repository, workspace) = linked_preview_workspace();
         let _capacity = declare_preview_fixture_capacity(repository.path());
@@ -1498,7 +1496,7 @@ fn preview_and_real_cook_refuse_a_finalizing_cook_without_operator_gates_identic
             &homeboy::core::component::Component {
                 id: "fixture-defaults".into(),
                 local_path: checkout.display().to_string(),
-                default_verify_gates: vec!["cargo test".to_string()],
+                default_verify_gates: vec!["true".to_string()],
                 ..Default::default()
             },
         )
@@ -1530,13 +1528,19 @@ fn preview_and_real_cook_refuse_a_finalizing_cook_without_operator_gates_identic
             crate::commands::agent_task::run_with_cook_progress_and_provenance(
                 agent_task, None, None,
             )
-            .expect_err("a finalizing Cook without --verify is refused")
         };
-        let (preview, real) = (run(true), run(false));
-        assert_eq!(preview.code, real.code);
-        assert_eq!(preview.message, real.message);
-        assert_eq!(preview.details, real.details);
-        assert_eq!(format!("{:?}", preview.hints), format!("{:?}", real.hints));
+        let (preview, code) = run(true).expect("preview resolves the plan");
+        assert_eq!(code, 0, "{preview}");
+        assert_eq!(preview["resolved"]["component"], "fixture-defaults");
+        assert_eq!(
+            preview["resolved"]["gates"]["entries"][0]["source"],
+            "component-default"
+        );
+        let real = run(false).expect_err("a finalizing Cook without an operator gate is refused");
+        assert_eq!(
+            preview["resolved"]["gates"]["missing_gate_warning"],
+            real.message
+        );
         assert!(
             real.message
                 .contains("requires at least one deterministic --verify"),

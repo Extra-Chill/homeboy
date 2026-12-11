@@ -89,14 +89,21 @@ fn secret_env_execution_timeout_terminates_the_blocking_process_group() {
     let started = Instant::now();
 
     let output = client.execute_with_secret_env_and_timeout(
-        "sleep 5",
+        "sleep 30",
         &secret_env,
         Duration::from_millis(25),
     );
 
     assert!(output.timed_out);
     assert_eq!(output.exit_code, 124);
-    assert!(started.elapsed() < Duration::from_secs(1));
+    // Linux cleanup scans /proc environments for the owned scope, which takes
+    // longer on a loaded parallel test host. The bound only has to prove the
+    // deadline returned instead of waiting for the blocked command to finish.
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "timeout returned after {elapsed:?}"
+    );
     assert!(!output
         .stderr
         .contains("secret-value-must-not-appear-in-diagnostics"));

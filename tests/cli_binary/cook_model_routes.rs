@@ -514,7 +514,6 @@ fn run_preview(home: &TempDir, model: &str, acknowledged: bool) -> Output {
         .expect("run isolated Cook preview")
 }
 
-/// Preview stdout is the human plan; `--output` carries the JSON envelope.
 fn preview_output_path(home: &TempDir) -> PathBuf {
     home.path().join("preview.json")
 }

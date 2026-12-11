@@ -944,6 +944,12 @@ fn render_cook_preview_summary(payload: &Value) -> Option<String> {
             ));
         }
     }
+    if let Some(warning) = resolved
+        .pointer("/gates/missing_gate_warning")
+        .and_then(Value::as_str)
+    {
+        lines.push(format!("Warning: {warning}"));
+    }
     if let Some(check) = resolved.pointer("/gates/base_check") {
         lines.push(format!(
             "Base gates: {} green on {} ({}) in {}ms",
