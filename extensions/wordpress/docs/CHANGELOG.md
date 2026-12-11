@@ -2,6 +2,11 @@
 
 All notable changes to the **wordpress** extension will be documented in this file.
 
+## [4.2.2] - 2026-12-11
+
+### Fixed
+- operator can publish a gate_failed Cook with recorded override evidence
+
 ## [4.2.1] - 2026-12-08
 
 ### Fixed
