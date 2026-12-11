@@ -718,7 +718,7 @@ dependencies = [
 
 [[package]]
 name = "homeboy"
-version = "0.546.1"
+version = "0.546.2"
 dependencies = [
  "base64",
  "chrono",

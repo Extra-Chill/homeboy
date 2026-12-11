@@ -4,6 +4,13 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.546.2] - 2026-12-11
+
+### Fixed
+- replace a Cook's gate on regate and cook-feedback, name tracked-file gate mutations
+- validate Cook admission synchronously with precise errors
+- operator can publish a gate_failed Cook with recorded override evidence
+
 ## [0.546.1] - 2026-12-11
 
 ### Fixed
