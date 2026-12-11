@@ -320,6 +320,7 @@ pub(super) fn run_release_package_preview(
     base_path: &str,
     config: &DeployConfig,
     store: &mut ReleaseArtifactStore,
+    command_targets: &crate::command_target::CommandTargets,
 ) -> Result<DeployOrchestrationResult> {
     let mut results = Vec::with_capacity(planned.components.len());
     for component in &planned.components {
@@ -343,6 +344,7 @@ pub(super) fn run_release_package_preview(
                     project,
                     base_path,
                     config,
+                    command_targets,
                 )?
                 .results,
             );

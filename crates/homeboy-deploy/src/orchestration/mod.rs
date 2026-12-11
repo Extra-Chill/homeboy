@@ -289,6 +289,7 @@ pub(super) fn prepare_components(
             base_path,
             &effective_config,
             &mut artifacts.release_artifacts,
+            &command_targets,
         )?;
         let unresolved = extension_skipped_results(&loaded.extension_skipped, &project, base_path);
         result.summary.skipped += unresolved.len() as u32;
