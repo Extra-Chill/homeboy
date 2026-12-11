@@ -713,6 +713,45 @@ pub(crate) fn cook_attempt_reached_agent(
             .is_ok_and(|aggregate| has_post_provider_result(&aggregate))
 }
 
+/// Use the underlying problem rather than validation's field-name prefix.
+pub(super) fn refusal_message(error: &Error) -> std::borrow::Cow<'_, str> {
+    error.details["problem"]
+        .as_str()
+        .filter(|_| error.code == homeboy_core::ErrorCode::ValidationInvalidArgument)
+        .map(std::borrow::Cow::Borrowed)
+        .unwrap_or_else(|| error.attributed_message().into())
+}
+
+/// Operator prose is separate from the phase and classification in the report.
+pub(super) fn cook_stop_reason(outcome: &str, cause: &str, next: &str) -> String {
+    format!(
+        "{outcome}: {}. {}.",
+        cause.trim().trim_end_matches('.'),
+        next.trim().trim_end_matches('.')
+    )
+}
+
+fn pre_execution_next_action(error: &Error, cook_id: &str) -> String {
+    let mut actions: Vec<String> = error
+        .hints
+        .iter()
+        .map(|hint| hint.message.clone())
+        .collect();
+    if error.code == homeboy_core::ErrorCode::CookAdmissionExhausted {
+        actions.push(format!(
+            "Once the runner or controller is ready, run `homeboy agent-task recover {cook_id}`"
+        ));
+    }
+    if actions.is_empty() {
+        return format!("Inspect the failure with `homeboy agent-task diagnose {cook_id}`");
+    }
+    actions
+        .iter()
+        .map(|action| action.trim().trim_end_matches('.'))
+        .collect::<Vec<_>>()
+        .join(". ")
+}
+
 pub(crate) fn pre_execution_failure_report(
     stores: CookStores<'_>,
     cook_id: String,
@@ -723,11 +762,6 @@ pub(crate) fn pre_execution_failure_report(
 ) -> AgentTaskRunResult<AgentTaskCookReport> {
     let post_provider = invocation_latest_run_id
         .is_some_and(|run_id| cook_attempt_reached_agent(stores.lifecycle, run_id));
-    let phase = failure
-        .phase
-        .clone()
-        .unwrap_or_else(|| "cook_pre_execution".to_string());
-    let classification = failure.classification.as_deref().unwrap_or("unknown");
     // A dispatch-boundary error (e.g. a Lab transport reporting only "exit
     // code 1") is a generic wrapper. When the run's own outcome diagnostics
     // already carry the specific cause — the git command, its exit status,
@@ -737,21 +771,29 @@ pub(crate) fn pre_execution_failure_report(
         error.code,
         homeboy_core::ErrorCode::PrAlreadyMerged | homeboy_core::ErrorCode::PrClosed
     );
-    let error_message = error.to_string();
-    let cause = failure.detail.as_deref().unwrap_or(&error_message);
-    // The stop reason is what an operator sees before reading deeper run
-    // metadata, so it carries the recovery next to the failing condition.
-    let cause = if error.hints.is_empty() {
-        cause.to_string()
+    let admission_exhausted = error.code == homeboy_core::ErrorCode::CookAdmissionExhausted
+        || super::cook_admission::lab_admission_wait_exhausted(&error.details);
+    let stop_reason = if task_pr_terminal {
+        error.message.clone()
     } else {
-        format!(
-            "{cause}; recovery: {}",
-            error
-                .hints
-                .iter()
-                .map(|hint| hint.message.as_str())
-                .collect::<Vec<_>>()
-                .join("; ")
+        let cause = if admission_exhausted {
+            // The exhausted budget is the stop; the attempt still owns the
+            // underlying refusal and its structured evidence.
+            std::borrow::Cow::Borrowed(error.message.as_str())
+        } else {
+            failure
+                .detail
+                .as_deref()
+                .map_or_else(|| refusal_message(&error), std::borrow::Cow::Borrowed)
+        };
+        cook_stop_reason(
+            if post_provider {
+                "Cook stopped after the agent ran"
+            } else {
+                "Stopped before the agent started"
+            },
+            &cause,
+            &pre_execution_next_action(&error, &cook_id),
         )
     };
     let mut report = stores.report(CookReportInput {
@@ -766,19 +808,7 @@ pub(crate) fn pre_execution_failure_report(
         disposition: CookDisposition::Terminal,
         attempts,
         finalization: None,
-        stop_reason: Some(
-            if task_pr_terminal
-                || super::cook_admission::lab_admission_wait_exhausted(&error.details)
-            {
-                error.message.clone()
-            } else if post_provider {
-                format!("post-provider continuation failure: {cause}")
-            } else {
-                format!(
-                "pre-provider failure in phase `{phase}` classified as `{classification}`: {cause}"
-            )
-            },
-        ),
+        stop_reason: Some(stop_reason),
         exit_code: 1,
         invocation_latest_run_id,
     });
@@ -787,7 +817,7 @@ pub(crate) fn pre_execution_failure_report(
     } else {
         failure.phase
     };
-    report.value.terminal_failure_classification = if task_pr_terminal {
+    report.value.terminal_failure_classification = if task_pr_terminal || admission_exhausted {
         Some(error.code.as_str().to_string())
     } else if post_provider {
         Some("controller_failure".to_string())

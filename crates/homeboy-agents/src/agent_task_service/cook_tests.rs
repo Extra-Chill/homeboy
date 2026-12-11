@@ -2067,7 +2067,7 @@ impl AgentTaskCookAttemptDispatcher for RecordingDetachedAttemptDispatcher {
 }
 
 #[derive(Clone)]
-struct UnusedExecutor;
+pub(in crate::agent_task_service) struct UnusedExecutor;
 
 impl AgentTaskExecutorAdapter for UnusedExecutor {
     fn execute(
@@ -9543,7 +9543,9 @@ fn pre_provider_retry_replaces_only_runner_side_losses() {
             if name == "expired-admission" {
                 assert_eq!(
                     report.value.stop_reason.as_deref(),
-                    Some("Lab admission wait expired: runner is at capacity")
+                    Some(
+                        "Stopped before the agent started: Lab admission wait expired: runner is at capacity. Inspect the failure with `homeboy agent-task diagnose cook-retry-class-expired-admission`."
+                    )
                 );
                 let record = agent_task_lifecycle::exact_record(&base).unwrap();
                 assert_eq!(record.provider_executions_consumed(), 0);
@@ -9830,6 +9832,16 @@ fn explicit_local_continuation_replaces_exhausted_auto_lab_transport_without_rep
         let exhausted = run_cook(CookContext::new(options.clone(), Arc::new(UnusedExecutor)))
             .expect("exhaust the bounded Lab transport retry");
         assert_eq!(exhausted.value.status.as_str(), "pre_execution_failure");
+        assert_eq!(
+            exhausted.value.terminal_failure_classification.as_deref(),
+            Some("cook.admission_exhausted")
+        );
+        let reason = exhausted.value.stop_reason.as_deref().unwrap();
+        assert!(reason.contains("no transport retries remain"), "{reason}");
+        assert!(
+            reason.contains(&format!("homeboy agent-task recover {cook_id}")),
+            "{reason}"
+        );
         assert_eq!(lab_dispatches.load(Ordering::SeqCst), 2);
         let exhausted_run_id = exhausted
             .value
