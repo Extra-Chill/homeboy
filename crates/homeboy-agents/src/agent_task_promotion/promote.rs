@@ -4084,7 +4084,7 @@ mod lab_gate_binding_tests {
                 .expect("live phase while re-verifying");
             assert!(
                 live.summary
-                    .contains("waiting for queued_for_runner_capacity"),
+                    .contains("gate queued: queued_for_runner_capacity"),
                 "{}",
                 live.summary
             );
