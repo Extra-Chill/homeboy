@@ -542,3 +542,58 @@ Arguments:
 
 Without `--apply` the command reports the plan only and never mutates;
 `--dry-run` requests that default explicitly.
+
+## Deploy reports
+
+`homeboy deploy report` turns one or more deploy results into a single
+deploy-completion notification. Use it when a run deploys in several
+invocations (for example external components and a monorepo), each writing its
+own result file.
+
+```sh
+homeboy deploy report \
+  --from external-deploy/operations-1.json monorepo-deploy/operations-1.json \
+  --subject example.com --run-url "$RUN_URL" \
+  --notification-transport webhook.embed --notification-route deploys
+```
+
+Arguments:
+
+- `--from <FILE>...` — deploy result files: the JSON envelope `homeboy deploy`
+  writes, or its `data` object. Single- and multi-project results are both read.
+- `--subject` — what was deployed to, named in the title. Defaults to the
+  project IDs.
+- `--run-url` — link to the run. It travels as the notification payload's
+  primary link.
+- `--workflow-failed` — the surrounding workflow failed. With no failed deploy,
+  the report says so instead of reporting a deploy failure.
+- `--budget` — character budget for the body (default 4000, which fits a
+  4096-character embed description).
+- `--dry-run` — render the report without delivering it.
+
+The outcome class (`data.report.status`) is also the notification `--status`:
+
+| Status | Title | When |
+|--------|-------|------|
+| `deployed` | `Deployed to <subject>` | something deployed and nothing failed |
+| `dry_run` | `Deploy planned (dry run) - <subject>` | results are `planned` |
+| `nothing_deployed` | `Nothing deployed - N component(s) misconfigured` | every candidate was `skipped`/`unavailable` |
+| `failed` | `Deploy failed - <subject>` | a result `failed`/`applied_unverified`, or an envelope has `success: false` |
+| `misconfigured` | `N component(s) misconfigured for deploy - <subject>` | `--workflow-failed` with skipped components |
+| `workflow_failed` | `Deploy OK, workflow failed - <subject>` | `--workflow-failed` with clean deploys |
+| `setup_failed` | `Deploy did not run: setup failed - <subject>` | `--workflow-failed` with no result files |
+| `no_op` | — | nothing deployed, planned, skipped, or failed; nothing is sent |
+
+The body holds a `- <id> <previous_version> → <local_version>` line for each
+deployed result (`-> <version>` when there is no previous version). A clean
+`deployed` report adds a `**Deployment log**` section: one `• <text> (<component>)`
+bullet per entry in each result's `changes`, in deploy order, with exact
+duplicates dropped. Bullets that do not fit the budget are summarised as
+`+N more (see run)`. Skipped components are listed last under
+`Not attempted (N) - deploy config needs fixing:` as `- [<project>] <id>: <warnings>`.
+
+The report is delivered through the run's notification transport. The exit code
+is 0 when delivered, when there is nothing to report, or with `--dry-run`, and 1
+otherwise. The `webhook` extension's `webhook.embed` transport posts it to a
+generic JSON webhook as a Discord-compatible embed; the webhook URL comes from
+the environment, never the route. See `extensions/webhook/README.md`.

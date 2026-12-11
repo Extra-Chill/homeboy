@@ -16,6 +16,7 @@ const extensionIds = new Set([
   'ssh-checkout-deploy',
   'windows-vm',
   'swift',
+  'webhook',
   'wordpress',
 ]);
 

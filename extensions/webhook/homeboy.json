@@ -1,0 +1,22 @@
+{
+  "id": "webhook",
+  "changelog_target": "docs/CHANGELOG.md",
+  "version_targets": [
+    {
+      "file": "webhook.json",
+      "pattern": "\"version\":\\s*\"([0-9.]+)\""
+    }
+  ],
+  "self_checks": {
+    "lint": [
+      "jq empty webhook.json",
+      "find scripts tests -name '*.mjs' -print0 | xargs -0 -r -n1 node --check"
+    ],
+    "test": [
+      "node tests/notify.test.mjs"
+    ]
+  },
+  "github": {
+    "release_latest": false
+  }
+}

@@ -432,11 +432,18 @@ const PROJECT_SUBCOMMAND_SAFETY: &[CommandPathSafetySpec] = &[paths_safety_witho
     PROJECT_MUTATING_PATHS,
     mutating_safety(),
 )];
-const DEPLOY_SUBCOMMAND_SAFETY: &[CommandPathSafetySpec] = &[paths_safety(
-    &["recover-effects"],
-    mutating_safety(),
-    "reconciles authoritative provider-effect recovery evidence without invoking the provider again",
-)];
+const DEPLOY_SUBCOMMAND_SAFETY: &[CommandPathSafetySpec] = &[
+    paths_safety(
+        &["recover-effects"],
+        mutating_safety(),
+        "reconciles authoritative provider-effect recovery evidence without invoking the provider again",
+    ),
+    paths_safety(
+        &["report"],
+        mutating_safety(),
+        "sends one deploy-report notification through the run's notification transport unless --dry-run is passed",
+    ),
+];
 const COMPONENT_SUBCOMMAND_SAFETY: &[CommandPathSafetySpec] = &[
     paths_safety(
         &[
