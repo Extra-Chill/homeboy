@@ -199,6 +199,36 @@ fn clean_at(repo: &Path, base: &str) -> Result<bool> {
         && run_git_trimmed(repo, &["status", "--porcelain", "--untracked-files=all"])?.is_empty())
 }
 
+/// Once its gates have run, whatever their verdict, a promoted candidate is a
+/// commit on the destination: HEAD moves from the base onto the candidate.
+/// Only a destination whose index stages exactly the candidate tree moves, and
+/// only its ref moves, so the index and every worktree byte stay as they are.
+/// The candidate already carries any merge it staged, so the pending merge ends.
+pub(crate) fn settle_candidate_destination(
+    repo: &Path,
+    candidate: &AgentTaskCandidate,
+) -> Result<bool> {
+    if run_git_trimmed(repo, &["rev-parse", "HEAD"])? != candidate.base_sha
+        || candidate.candidate_sha == candidate.base_sha
+        || run_git_trimmed(repo, &["write-tree"])? != candidate.tree_sha
+    {
+        return Ok(false);
+    }
+    homeboy_core::git::record_pending_merge(repo, &[])?;
+    run_git_trimmed(
+        repo,
+        &[
+            "update-ref",
+            "-m",
+            "homeboy: settle destination on candidate",
+            "HEAD",
+            &candidate.candidate_sha,
+            &candidate.base_sha,
+        ],
+    )?;
+    Ok(true)
+}
+
 pub fn materialize_candidate_tree(repo: &Path, candidate: &AgentTaskCandidate) -> Result<()> {
     super::destination::check(repo, None)?;
     materialize_candidate_tree_with_feedback(repo, candidate, None)
@@ -230,8 +260,9 @@ pub(crate) fn materialize_candidate_tree_with_feedback(
         repo,
         &["read-tree", "-u", "-m", previous, &candidate.candidate_sha],
     )?;
-    // HEAD stays on the base, so a merge the candidate carries is staged the
-    // way Git stages any merge: gates committing this checkout ship it too.
+    // HEAD stays on the base while gates run, so a merge the candidate carries
+    // is staged the way Git stages any merge. Gates settle it as the candidate
+    // commit (`settle_candidate_destination`).
     homeboy_core::git::record_pending_merge(
         repo,
         &homeboy_core::git::merged_parents(repo, &candidate.base_sha, &candidate.candidate_sha)?,

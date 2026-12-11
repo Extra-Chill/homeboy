@@ -1,7 +1,8 @@
 //! Homeboy-owned destination residue (#18888).
 //!
-//! A promotion leaves its candidate staged on the destination base, and a
-//! superseded attempt's alignment can leave an earlier candidate staged too.
+//! A promotion that stopped before its gates finished leaves its candidate
+//! staged on the destination base, and a superseded attempt's alignment can
+//! leave an earlier candidate staged too.
 //! Before a newer candidate is materialized, any non-clean destination state
 //! is snapshotted to `refs/homeboy/superseded-worktree/<run>`. State Homeboy
 //! can attribute to itself (an index that is exactly a recorded Homeboy

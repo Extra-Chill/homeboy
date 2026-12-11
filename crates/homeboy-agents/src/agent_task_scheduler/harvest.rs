@@ -2288,7 +2288,10 @@ mod committed_harvest_tests {
                 failed.status,
                 AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed)
             );
-            assert_eq!(git(&workspace, &["rev-parse", "HEAD"]), base);
+            assert_eq!(
+                git(&workspace, &["rev-parse", "HEAD"]),
+                outcome.candidate.as_ref().unwrap().candidate_sha
+            );
             assert!(!failed.provenance["gate_feedback_baseline"]["current_diff"]
                 .as_str()
                 .unwrap()
@@ -2385,7 +2388,7 @@ mod committed_harvest_tests {
             assert!(
                 error
                     .message
-                    .contains("differs from the adopted immutable commit"),
+                    .contains("candidate destination must be clean"),
                 "{error}"
             );
             assert_eq!(
@@ -2420,33 +2423,16 @@ mod committed_harvest_tests {
                 git(&workspace, &["write-tree"]),
                 outcome.candidate.as_ref().unwrap().tree_sha
             );
-            assert_eq!(git(&workspace, &["rev-parse", "HEAD"]), base);
-            // The destination stages the merge as Git does: committing there ships it.
-            assert_eq!(git(&workspace, &["rev-parse", "MERGE_HEAD"]), trunk);
-            assert!(git(
-                &workspace,
-                &["log", "--format=%s", &format!("{base}..HEAD")]
-            )
-            .is_empty());
-            git(&workspace, &["commit", "-m", "corrected"]);
+            // The destination holds the merge as the candidate commit itself.
             assert_eq!(
-                git(
-                    &workspace,
-                    &[
-                        "log",
-                        "--first-parent",
-                        "--format=%s",
-                        &format!("{base}..HEAD")
-                    ]
-                ),
-                "corrected"
+                git(&workspace, &["rev-parse", "HEAD"]),
+                outcome.candidate.as_ref().unwrap().candidate_sha
             );
             assert_eq!(git(&workspace, &["rev-parse", "HEAD^2"]), trunk);
-            assert!(!git(
-                &workspace,
-                &["log", "--format=%ae", &format!("{base}..HEAD")]
-            )
-            .contains("homeboy@localhost"));
+            assert!(homeboy_core::git::pending_merge(&workspace)
+                .unwrap()
+                .is_empty());
+            assert!(git(&workspace, &["status", "--porcelain"]).is_empty());
         });
     }
 
