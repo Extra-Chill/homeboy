@@ -2066,7 +2066,7 @@ impl AgentTaskCookAttemptDispatcher for RecordingDetachedAttemptDispatcher {
 }
 
 #[derive(Clone)]
-struct UnusedExecutor;
+pub(in crate::agent_task_service) struct UnusedExecutor;
 
 impl AgentTaskExecutorAdapter for UnusedExecutor {
     fn execute(
@@ -9829,6 +9829,16 @@ fn explicit_local_continuation_replaces_exhausted_auto_lab_transport_without_rep
         let exhausted = run_cook(CookContext::new(options.clone(), Arc::new(UnusedExecutor)))
             .expect("exhaust the bounded Lab transport retry");
         assert_eq!(exhausted.value.status.as_str(), "pre_execution_failure");
+        assert_eq!(
+            exhausted.value.terminal_failure_classification.as_deref(),
+            Some("cook.admission_exhausted")
+        );
+        let reason = exhausted.value.stop_reason.as_deref().unwrap();
+        assert!(reason.contains("no transport retries remain"), "{reason}");
+        assert!(
+            reason.contains(&format!("homeboy agent-task recover {cook_id}")),
+            "{reason}"
+        );
         assert_eq!(lab_dispatches.load(Ordering::SeqCst), 2);
         let exhausted_run_id = exhausted
             .value
