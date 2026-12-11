@@ -453,6 +453,11 @@ pub struct AgentTaskGateEnvironmentPolicy {
     /// The Cook base the gate checkout carries as `origin/<branch>` (#16888).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_ref: Option<AgentTaskGateBaseRef>,
+    /// Lab admission lane for this gate's jobs. Unset follows the process's
+    /// `HOMEBOY_LAB_PRIORITY`; publication re-verification sets `high` so
+    /// work already paid for finishes ahead of first-run gates (#20562).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lab_priority: Option<homeboy_core::lab_capacity::LabPriority>,
 }
 
 /// The Cook's base branch and the commit its gates diff against. Every gate
@@ -624,6 +629,7 @@ impl Default for AgentTaskGateEnvironmentPolicy {
             requirements: AgentTaskGateRequirements::default(),
             cpu_weights: BTreeMap::new(),
             base_ref: None,
+            lab_priority: None,
         }
     }
 }
@@ -1467,6 +1473,7 @@ impl AgentTaskGateEnvironment {
             component_cwd: self.component_cwd.clone(),
             cpu_weights: BTreeMap::new(),
             base_ref: self.base_ref.clone(),
+            lab_priority: None,
             data_inputs: self.data_inputs.clone(),
             extension_inputs: self
                 .extension_inputs

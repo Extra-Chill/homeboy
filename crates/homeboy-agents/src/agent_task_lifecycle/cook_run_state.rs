@@ -178,6 +178,70 @@ pub(crate) fn live_gate_owner_at(
     })
 }
 
+/// A live driver re-verifying a gate-passed candidate on a moved publication
+/// target (#20562). Its publication is in progress, not unattempted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PublicationReverification {
+    pub owner_pid: u32,
+    /// The moved target tip the candidate is re-verified against.
+    pub target_sha: String,
+    /// The Lab runner its gates are placed on, when placed on one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lab_runner: Option<String>,
+    /// Its gate is waiting for runner capacity.
+    pub queued: bool,
+    /// Seconds since the re-verification started, when recorded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elapsed_seconds: Option<u64>,
+}
+
+impl PublicationReverification {
+    /// `reverifying gates on lab-1 against 693009d07d01 (queued 12 min)`
+    pub fn describe(&self) -> String {
+        let mut line = format!(
+            "reverifying gates on {} against {}",
+            self.lab_runner.as_deref().unwrap_or("the controller"),
+            homeboy_engine_primitives::text::short_sha(&self.target_sha)
+        );
+        if let Some(elapsed) = self.elapsed_seconds {
+            line.push_str(&format!(
+                " ({} {} min)",
+                if self.queued { "queued" } else { "running" },
+                elapsed / 60
+            ));
+        }
+        line
+    }
+}
+
+/// The live publication re-verification of `record`: its promotion progress
+/// is active and names one, and its promotion owner process still runs.
+pub(crate) fn publication_reverification_at(
+    record: &AgentTaskRunRecord,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<PublicationReverification> {
+    let progress = record
+        .metadata
+        .get("promotion_progress")
+        .filter(|progress| progress["active"] == true)?;
+    let reverification = progress.get(super::durable_progress::PUBLICATION_REVERIFICATION_KEY)?;
+    let owner_pid = live_run_owner_pid(record, RunOwnerRole::Promotion)?;
+    Some(PublicationReverification {
+        owner_pid,
+        target_sha: reverification["target_sha"].as_str()?.to_string(),
+        lab_runner: reverification["lab_runner"].as_str().map(str::to_string),
+        queued: !progress["admission_wait"].is_null(),
+        elapsed_seconds: reverification["started_at"]
+            .as_str()
+            .and_then(|started| chrono::DateTime::parse_from_rfc3339(started).ok())
+            .map(|started| {
+                (now - started.with_timezone(&chrono::Utc))
+                    .num_seconds()
+                    .max(0) as u64
+            }),
+    })
+}
+
 pub(crate) fn reads_stale(record: &AgentTaskRunRecord) -> bool {
     if record.runner_job_id().is_some() && record.has_fresh_update() {
         return false;
@@ -666,6 +730,9 @@ pub struct CookRunState {
     /// A gate phase still owned by a live, heartbeating process (#19108).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub live_gate: Option<LiveGateOwner>,
+    /// A live driver re-verifying the candidate on a moved target (#20562).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reverifying: Option<PublicationReverification>,
     /// The record's execution reads `succeeded`, but the Cook has not
     /// succeeded: the run is classified recoverable and this names why
     /// (#20062).
@@ -715,12 +782,16 @@ impl CookRunState {
         // verdict only when its declared gates passed and its requested
         // publication happened (#20062). While the controller lives, its
         // gates and publication are still ahead of it (#20030).
+        // A live driver re-verifying the candidate on a moved target is
+        // still publishing it (#20562).
+        let reverifying = publication_reverification_at(record, now);
         let unsettled_success = (execution_phase == CookRunPhase::Succeeded
             && !live_continuation
+            && reverifying.is_none()
             && !record.owner_process_is_running())
         .then(|| unsettled_success(record))
         .flatten();
-        let phase = if terminal && live_continuation {
+        let phase = if terminal && (live_continuation || reverifying.is_some()) {
             CookRunPhase::Continuing
         } else if unsettled_success.is_some()
             || (execution_phase == CookRunPhase::Succeeded
@@ -754,8 +825,10 @@ impl CookRunState {
             fenced: false,
             live_owner: live_continuation
                 || record.owner_process_is_running()
-                || live_gate.is_some(),
+                || live_gate.is_some()
+                || reverifying.is_some(),
             live_gate,
+            reverifying,
             unsettled_success,
             waiting_owner,
             status,
@@ -1083,6 +1156,7 @@ mod tests {
             fenced,
             live_owner,
             live_gate: None,
+            reverifying: None,
             unsettled_success: None,
             waiting_owner: None,
             status: CookRunStatus::of_phase(phase),

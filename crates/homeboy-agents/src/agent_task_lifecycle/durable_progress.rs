@@ -247,6 +247,50 @@ pub fn record_promotion_progress_in_store(
     )
 }
 
+/// The promotion-progress field naming the publication re-verification a
+/// live driver runs (#20562).
+pub(crate) const PUBLICATION_REVERIFICATION_KEY: &str = "publication_reverification";
+
+/// Open `run_id`'s promotion progress as a publication re-verification of
+/// the candidate on the moved target `target_sha`, placed on `lab_runner`.
+/// The gate progress that follows carries it until the gates close it.
+pub(crate) fn begin_publication_reverification_in_store(
+    lifecycle_store: &AgentTaskLifecycleStore,
+    run_id: &str,
+    target_sha: &str,
+    lab_runner: Option<&str>,
+) -> Result<()> {
+    record_promotion_progress_in_store(
+        lifecycle_store,
+        run_id,
+        "reverification",
+        None,
+        Some("re-verifying gates on the moved target"),
+        None,
+    )?;
+    let reverification = json!({
+        "target_sha": target_sha,
+        "lab_runner": lab_runner,
+        "started_at": now_timestamp(),
+    });
+    lifecycle_store.advance_when(
+        run_id,
+        AgentTaskAdvance::PromotionProgress,
+        |record, _| {
+            let Some(progress) = record
+                .metadata
+                .get_mut("promotion_progress")
+                .filter(|progress| progress["active"] == true)
+            else {
+                return false;
+            };
+            progress[PUBLICATION_REVERIFICATION_KEY] = reverification.clone();
+            true
+        },
+    )?;
+    Ok(())
+}
+
 /// Whether `record` is settled while its promotion progress still reads
 /// active although no live owner carries it (#20411): its promotion owner is
 /// dead or no longer recorded, and no live continuation claims it. Nothing carries that
@@ -552,6 +596,15 @@ fn write_promotion_progress_in_store(
                     "gate_runner_job": gate_job,
                     "gate_restarts": restarts,
                 });
+                let mut progress = progress;
+                // Gate progress inside a publication re-verification keeps
+                // naming it, so status reads it while its gates queue and run.
+                if let Some(reverification) = previous
+                    .as_ref()
+                    .and_then(|progress| progress.get(PUBLICATION_REVERIFICATION_KEY))
+                {
+                    progress[PUBLICATION_REVERIFICATION_KEY] = reverification.clone();
+                }
                 record.metadata["promotion_progress"] = progress;
                 record.hand_run_owner_to_current_process(write, super::RunOwnerRole::Promotion);
                 record.updated_at = Some(now);

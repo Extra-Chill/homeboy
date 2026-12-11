@@ -892,6 +892,7 @@ fn replacing_gate_environment_preserves_declared_variables_and_reports_policy() 
         auto_offload: false,
         cpu_weights: BTreeMap::new(),
         base_ref: None,
+        lab_priority: None,
         mode: AgentTaskGateEnvironmentMode::Replace,
         variables: BTreeMap::from([("DECLARED_INPUT".to_string(), "kept".to_string())]),
         preserve: BTreeMap::new(),

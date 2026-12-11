@@ -469,6 +469,8 @@ pub struct CookPublishedRevision {
     /// Whether gates re-ran on the moved target before publication (#20070).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_reverified: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_disjoint_commits: Option<u64>,
 }
 
 impl CookPublishedRevision {
@@ -486,12 +488,16 @@ impl CookPublishedRevision {
             self.base,
             short_sha(&self.verified_base_sha),
         );
-        if let (Some(reverified), Some(tip)) = (self.base_reverified, self.base_tip_sha.as_deref())
-        {
+        if let (Some(reverified), Some(tip)) = (
+            crate::agent_task_finalization::reverification_label(
+                self.base_reverified,
+                self.base_disjoint_commits,
+            ),
+            self.base_tip_sha.as_deref(),
+        ) {
             line.push_str(&format!(
-                " · target now {}, re-verified: {}",
+                " · target now {}, re-verified: {reverified}",
                 short_sha(tip),
-                if reverified { "yes" } else { "no" }
             ));
         } else if let Some(behind) = self.base_behind_by.filter(|count| *count > 0) {
             line.push_str(&format!(" · base_behind_by: {behind}"));
@@ -1212,6 +1218,7 @@ fn read_publication(
             base_behind_by: target["publication_base_behind_by"].as_u64(),
             base_tip_sha: string_at(target, "/publication_base_sha"),
             base_reverified: target["publication_base_reverified"].as_bool(),
+            base_disjoint_commits: target["publication_base_disjoint_commits"].as_u64(),
         })
     })();
     CookDeliveryPublication {

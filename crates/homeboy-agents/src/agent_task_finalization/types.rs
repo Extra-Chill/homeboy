@@ -133,6 +133,11 @@ pub struct AgentTaskPublicationTarget {
     pub publication_base_behind_by: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub publication_base_reverified: Option<bool>,
+    /// Commits the moved target gained, none of which touch a file the
+    /// candidate changes, when re-verification was skipped because the
+    /// delta is disjoint and the merge clean (#20562).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publication_base_disjoint_commits: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -383,6 +388,17 @@ pub struct AgentTaskReverifiedPublication {
     pub verified_commands: Vec<crate::agent_task_review_dossier::AgentTaskReviewVerifiedCommand>,
 }
 
+/// The candidate merged onto a moved target without re-running its gates:
+/// the target delta and the candidate's changed files share no path and the
+/// merge is clean (#20562).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentTaskDisjointPublication {
+    pub commit_sha: String,
+    pub changed_files: Vec<String>,
+    /// Commits the target gained since the gated base.
+    pub target_commits: u64,
+}
+
 pub trait AgentTaskPrFinalizationBackend {
     fn publication_route(&mut self, _path: &str) -> Result<Option<AgentTaskPublicationRoute>> {
         Ok(None)
@@ -473,6 +489,18 @@ pub trait AgentTaskPrFinalizationBackend {
         _live_sha: &str,
     ) -> Option<(u64, u64)> {
         None
+    }
+    /// The commit to push without re-verification when the target moved by
+    /// a delta disjoint from the candidate, or `None` when it must be
+    /// re-verified.
+    fn disjoint_publication(
+        &mut self,
+        _options: &AgentTaskPrFinalizationOptions,
+        _gated_base: &str,
+        _live_base: &str,
+        _original_commit: &str,
+    ) -> Result<Option<AgentTaskDisjointPublication>> {
+        Ok(None)
     }
     /// Prepare and verify the exact commit to push when the Cook target has moved.
     fn reverify_on_publication_base(

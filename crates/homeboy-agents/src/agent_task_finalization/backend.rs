@@ -438,6 +438,22 @@ impl AgentTaskPrFinalizationBackend for RealAgentTaskPrFinalizationBackend {
         }
     }
 
+    fn disjoint_publication(
+        &mut self,
+        options: &super::AgentTaskPrFinalizationOptions,
+        gated_base: &str,
+        live_base: &str,
+        original_commit: &str,
+    ) -> Result<Option<super::AgentTaskDisjointPublication>> {
+        self.resolve_verified_base(&options.path, live_base)?;
+        super::reverification::disjoint_publication(
+            options,
+            gated_base,
+            live_base,
+            original_commit,
+        )
+    }
+
     fn reverify_on_publication_base(
         &mut self,
         options: &super::AgentTaskPrFinalizationOptions,
@@ -1532,7 +1548,23 @@ mod remote_base_tests {
         let (repo, origin) = publication_repo();
         let root = repo.path();
         let read = |args: &[&str]| homeboy_test_support::git::output(root, args);
-        let base = read(&["rev-parse", "HEAD^"]);
+        // The candidate and trunk both edit shared.txt in separate hunks: the
+        // target delta overlaps the candidate, so it is re-verified (#20562).
+        let lines = (1..=10).map(|n| format!("line {n}\n")).collect::<String>();
+        git(root, &["checkout", "main"]);
+        std::fs::write(root.join("shared.txt"), &lines).unwrap();
+        git(root, &["add", "shared.txt"]);
+        git(root, &["commit", "-m", "shared"]);
+        git(root, &["push", "origin", "main"]);
+        git(root, &["checkout", "feature"]);
+        git(root, &["rebase", "-q", "main"]);
+        std::fs::write(
+            root.join("shared.txt"),
+            lines.replace("line 1\n", "candidate\n"),
+        )
+        .unwrap();
+        git(root, &["commit", "-qam", "candidate edits shared"]);
+        let base = read(&["rev-parse", "main"]);
         let candidate = crate::agent_task::AgentTaskCandidate {
             base_sha: base.clone(),
             candidate_sha: read(&["rev-parse", "HEAD"]),
@@ -1542,6 +1574,12 @@ mod remote_base_tests {
         assert!(root.join("old.txt").is_file() && root.join("feature.txt").is_file());
         git(root, &["checkout", "main"]);
         git(root, &["rm", "old.txt"]);
+        std::fs::write(
+            root.join("shared.txt"),
+            lines.replace("line 10\n", "trunk\n"),
+        )
+        .unwrap();
+        git(root, &["add", "shared.txt"]);
         git(
             root,
             &["commit", "-m", "trunk removes candidate dependency"],
@@ -1555,7 +1593,7 @@ mod remote_base_tests {
         options.manual_finalization = false;
         options.verified_base_sha = Some(base.clone());
         options.candidate = Some(candidate.clone());
-        options.changed_files = vec!["feature.txt".into()];
+        options.changed_files = vec!["feature.txt".into(), "shared.txt".into()];
         let mut proof = successful_gate_proof();
         proof.promotion.target.path = Some(options.path.clone());
         proof.promotion.candidate = Some(candidate);
@@ -1633,7 +1671,8 @@ mod remote_base_tests {
         assert_eq!(target.verified_base_sha.as_deref(), Some(base.as_str()));
         assert_eq!(target.publication_base_sha.as_deref(), Some(tip.as_str()));
         assert_eq!(target.publication_base_reverified, Some(true));
-        assert_eq!(report.changed_files, ["feature.txt"]);
+        assert_eq!(target.publication_base_disjoint_commits, None);
+        assert_eq!(report.changed_files, ["feature.txt", "shared.txt"]);
         let published = homeboy_test_support::git::output(origin.path(), &["rev-parse", "feature"]);
         assert_eq!(
             report.publication_proof.publication_sha.as_deref(),
@@ -1644,6 +1683,82 @@ mod remote_base_tests {
             read(&["show", &format!("{published}:old.txt")]),
             "trunk restored dependency"
         );
+    }
+
+    /// #20562: a target that moved only by commits touching none of the
+    /// candidate's files publishes the clean merge on the live tip without
+    /// re-running gates, and records the skip.
+    #[test]
+    fn cook_skips_reverification_when_the_target_delta_is_disjoint() {
+        use super::super::tests::{
+            options, successful_gate_proof, successful_lifecycle, MockBackend,
+        };
+
+        let (repo, origin) = publication_repo();
+        let root = repo.path();
+        let read = |args: &[&str]| homeboy_test_support::git::output(root, args);
+        let base = read(&["rev-parse", "HEAD^"]);
+        let candidate = crate::agent_task::AgentTaskCandidate {
+            base_sha: base.clone(),
+            candidate_sha: read(&["rev-parse", "HEAD"]),
+            tree_sha: read(&["rev-parse", "HEAD^{tree}"]),
+        };
+        git(root, &["checkout", "main"]);
+        for file in ["one.txt", "two.txt"] {
+            std::fs::write(root.join(file), file).unwrap();
+            git(root, &["add", file]);
+            git(root, &["commit", "-m", file]);
+        }
+        git(root, &["push", "origin", "main"]);
+        git(root, &["checkout", "feature"]);
+        let tip = read(&["rev-parse", "main"]);
+
+        let mut options = options();
+        options.path = root.display().to_string();
+        options.head = Some("feature".into());
+        options.manual_finalization = false;
+        options.verified_base_sha = Some(base.clone());
+        options.candidate = Some(candidate.clone());
+        options.changed_files = vec!["feature.txt".into()];
+        let mut proof = successful_gate_proof();
+        proof.promotion.target.path = Some(options.path.clone());
+        proof.promotion.candidate = Some(candidate);
+        proof
+            .promotion
+            .changed_files
+            .clone_from(&options.changed_files);
+        // A gate that ran would fail: the publication proves none ran.
+        proof.promotion.provenance["resume_contract"] = serde_json::json!({"gates": {
+            "verify": ["false"], "hydrate_dependencies": false,
+        }});
+        let _home = homeboy_core::test_support::HomeGuard::new();
+        let store =
+            crate::agent_task_lifecycle::AgentTaskLifecycleStore::from_environment().unwrap();
+        let mut backend = MockBackend::default();
+        backend.real_git = true;
+        backend.lifecycle = Some(successful_lifecycle("openai/gpt-5.6-terra"));
+        backend.gate_proof = Some(proof);
+
+        let report = super::super::finalize_pr_with_backend(options, &mut backend, &store)
+            .expect("a disjoint target delta publishes without re-verification");
+        let target = &report.publication_intent.target;
+        assert_eq!(target.publication_base_sha.as_deref(), Some(tip.as_str()));
+        assert_eq!(target.publication_base_disjoint_commits, Some(2));
+        assert_eq!(target.publication_base_reverified, None);
+        assert_eq!(
+            report
+                .review_dossier
+                .verified_base
+                .as_ref()
+                .unwrap()
+                .disjoint_commits,
+            Some(2)
+        );
+        assert_eq!(report.changed_files, ["feature.txt"]);
+        let published = homeboy_test_support::git::output(origin.path(), &["rev-parse", "feature"]);
+        assert_eq!(read(&["rev-parse", &format!("{published}^1")]), tip);
+        assert_eq!(read(&["show", &format!("{published}:two.txt")]), "two.txt");
+        assert_eq!(read(&["show", &format!("{published}:feature.txt")]), "feature");
     }
 
     /// #20361: a Cook gated on an existing PR head whose head and base branch
@@ -1658,10 +1773,20 @@ mod remote_base_tests {
         let (repo, origin) = publication_repo();
         let root = repo.path();
         let read = |args: &[&str]| homeboy_test_support::git::output(root, args);
+        // The Cook and the PR head's new commit both edit feature.txt in
+        // separate hunks, so the PR head delta overlaps the candidate.
+        let lines = (1..=10).map(|n| format!("line {n}\n")).collect::<String>();
+        std::fs::write(root.join("feature.txt"), &lines).unwrap();
+        git(root, &["commit", "-qam", "feature lines"]);
         git(root, &["push", "origin", "feature"]);
         let gated_head = read(&["rev-parse", "feature"]);
         std::fs::write(root.join("cook.txt"), "cook").unwrap();
-        git(root, &["add", "cook.txt"]);
+        std::fs::write(
+            root.join("feature.txt"),
+            lines.replace("line 1\n", "cook\n"),
+        )
+        .unwrap();
+        git(root, &["add", "cook.txt", "feature.txt"]);
         git(root, &["commit", "-m", "cook"]);
         let candidate = crate::agent_task::AgentTaskCandidate {
             base_sha: gated_head.clone(),
@@ -1679,6 +1804,14 @@ mod remote_base_tests {
         for (branch, file) in [("feature", "pr.txt"), ("main", "main.txt")] {
             git(other.path(), &["checkout", branch]);
             std::fs::write(other.path().join(file), file).unwrap();
+            if branch == "feature" {
+                std::fs::write(
+                    other.path().join("feature.txt"),
+                    lines.replace("line 10\n", "pr\n"),
+                )
+                .unwrap();
+                git(other.path(), &["add", "feature.txt"]);
+            }
             git(other.path(), &["add", file]);
             git(other.path(), &["commit", "-m", file]);
             git(other.path(), &["push", "origin", branch]);
@@ -1698,7 +1831,7 @@ mod remote_base_tests {
         options.manual_finalization = false;
         options.verified_base_sha = Some(gated_head.clone());
         options.candidate = Some(candidate.clone());
-        options.changed_files = vec!["cook.txt".into()];
+        options.changed_files = vec!["cook.txt".into(), "feature.txt".into()];
         let mut proof = successful_gate_proof();
         proof.promotion.target.path = Some(options.path.clone());
         proof.promotion.candidate = Some(candidate);
@@ -1737,7 +1870,7 @@ mod remote_base_tests {
         );
         assert_eq!(target.publication_base_behind_by, Some(1));
         assert_eq!(target.publication_base_reverified, Some(true));
-        assert_eq!(report.changed_files, ["cook.txt"]);
+        assert_eq!(report.changed_files, ["cook.txt", "feature.txt"]);
         let published = homeboy_test_support::git::output(origin.path(), &["rev-parse", "feature"]);
         assert_eq!(read(&["rev-parse", &format!("{published}^1")]), live_head);
         assert_eq!(

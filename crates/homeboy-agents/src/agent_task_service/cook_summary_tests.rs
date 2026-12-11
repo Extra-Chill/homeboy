@@ -377,3 +377,74 @@ fn declared_gate_without_evidence_never_reads_succeeded_or_verified() {
         .expect("why_no_pr")
         .contains("requested publication was never attempted"));
 }
+
+/// #20562: a gate-passed Cook whose live driver is re-verifying it on a moved
+/// target is still publishing. Status names the re-verification, never a
+/// publication that was not attempted.
+#[test]
+fn status_renders_the_reverifying_line_while_the_driver_reverifies() {
+    let now = chrono::Utc::now();
+    let mut verified = delivery(json!({
+        "promotion": promotion("applied", json!([{
+            "id": "cargo-test", "status": "succeeded", "command": ["cargo", "test"], "exit_code": 0
+        }])),
+    }));
+    verified["cook_id"] = json!("cook-gated");
+    verified["promotion_progress"] = json!({
+        "active": true,
+        "phase": "gate",
+        "gate": "cargo test",
+        "admission_wait": {
+            "waiting_for": "queued_for_runner_capacity",
+            "next_check_at": now.to_rfc3339(),
+        },
+        "started_at": (now - chrono::Duration::minutes(12)).to_rfc3339(),
+        "updated_at": now.to_rfc3339(),
+        "publication_reverification": {
+            "target_sha": "693009d07d01bbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "lab_runner": "lab-1",
+            "started_at": (now - chrono::Duration::minutes(12)).to_rfc3339(),
+        },
+    });
+    let mut record = declaring(record(RunExecutionState::Succeeded, verified));
+    record.set_run_owner_for_test(crate::agent_task_lifecycle::StoredRunOwner::for_test(
+        crate::agent_task_lifecycle::RunOwnerRole::Promotion,
+        std::process::id(),
+        None,
+    ));
+    let line = "reverifying gates on lab-1 against 693009d07d01 (queued 12 min)";
+
+    let state = CookRunState::of(&record);
+    assert_eq!(state.unsettled_success, None);
+    assert_eq!(state.phase, crate::agent_task_lifecycle::CookRunPhase::Continuing);
+    assert_eq!(state.reverifying.as_ref().unwrap().describe(), line);
+    assert!(!state.allows(ControlPlaneAction::Recover));
+    let summary = cook_summary(&record);
+    summary.validate().expect("valid summary");
+    assert!(!summary.terminal);
+    assert_eq!(summary.why_no_pr, None);
+
+    let live = crate::agent_task_lifecycle::cook_live_phase(&record).expect("live phase");
+    assert_eq!(live.phase, crate::agent_task_lifecycle::PUBLICATION_REVERIFYING_PHASE);
+    assert!(live.summary.starts_with(line), "{}", live.summary);
+    let projected = crate::orchestration::project_record(&record, None, None).expect("project");
+    assert_eq!(
+        projected.state,
+        homeboy_control_plane_contract::ControlPlaneState::Running
+    );
+    let progress = projected.progress.expect("progress");
+    assert!(progress.starts_with(line), "{progress}");
+
+    // Once the driver is gone, the unattempted publication is the verdict.
+    record.set_run_owner_for_test(crate::agent_task_lifecycle::StoredRunOwner::for_test(
+        crate::agent_task_lifecycle::RunOwnerRole::Promotion,
+        99_999_999,
+        None,
+    ));
+    assert_eq!(
+        CookRunState::of(&record)
+            .unsettled_success
+            .map(|unsettled| unsettled.class()),
+        Some("agent_task.publication_not_attempted")
+    );
+}
