@@ -517,15 +517,16 @@ pub(crate) fn precheck_cook_submission(
 /// prompt, no differing base or gates) follows the in-flight Cook. A Cook
 /// without `--head` whose prompt differs from theirs runs on its own derived
 /// slice head, which this sets; any other difference is refused.
-/// `--allow-concurrent-task` admits a second Cook intentionally, and a
-/// workflow Cook step (fanout) owns its per-item identity. The Cook's own
-/// identity never blocks itself, and a replayed pending admission is not
-/// re-judged.
+/// `--allow-concurrent-task` admits even an identical launch rather than
+/// following it, and derives a fresh slice head for an issue Cook without
+/// `--head`. Workflow Cook steps (fanout) keep their per-item identity. The
+/// Cook's own identity never blocks itself, and a replayed pending admission
+/// is not re-judged.
 pub(crate) fn admit_task_cook_slice(
     args: &mut AgentTaskCookArgs,
 ) -> homeboy::core::Result<agent_task_service::TaskCookAdmissionDecision> {
     let admit = agent_task_service::TaskCookAdmissionDecision::Admit(None);
-    if args.allow_concurrent_task || args.workflow_instance.is_some() {
+    if args.workflow_instance.is_some() {
         return Ok(admit);
     }
     let Some(task_url) = args.dispatch.task_url.clone() else {
@@ -541,6 +542,7 @@ pub(crate) fn admit_task_cook_slice(
         base: args.base.as_deref(),
         gates: &gates,
         slice_base: slice_base.as_deref(),
+        allow_concurrent_task: args.allow_concurrent_task,
         own_cook_id: args.dispatch.run_id.as_deref().or(args.cook_id.as_deref()),
     })?;
     if let agent_task_service::TaskCookAdmissionDecision::Admit(Some(head)) = &decision {
