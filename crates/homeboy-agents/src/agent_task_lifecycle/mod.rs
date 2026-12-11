@@ -104,8 +104,7 @@ pub use cook_run_state::{
 pub use detached_handoff::*;
 pub(crate) use durable_progress::{
     begin_publication_reverification_in_store, durable_progress_gate_supervision,
-    end_promotion_progress_in_store,
-    orphaned_promotion_progress, with_durable_promotion_progress,
+    end_promotion_progress_in_store, orphaned_promotion_progress, with_durable_promotion_progress,
 };
 pub use durable_progress::{
     record_promotion_gate_start_in_store, record_promotion_progress_in_store, PromotionGatePosition,

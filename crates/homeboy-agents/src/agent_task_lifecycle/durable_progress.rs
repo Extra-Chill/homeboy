@@ -273,21 +273,17 @@ pub(crate) fn begin_publication_reverification_in_store(
         "lab_runner": lab_runner,
         "started_at": now_timestamp(),
     });
-    lifecycle_store.advance_when(
-        run_id,
-        AgentTaskAdvance::PromotionProgress,
-        |record, _| {
-            let Some(progress) = record
-                .metadata
-                .get_mut("promotion_progress")
-                .filter(|progress| progress["active"] == true)
-            else {
-                return false;
-            };
-            progress[PUBLICATION_REVERIFICATION_KEY] = reverification.clone();
-            true
-        },
-    )?;
+    lifecycle_store.advance_when(run_id, AgentTaskAdvance::PromotionProgress, |record, _| {
+        let Some(progress) = record
+            .metadata
+            .get_mut("promotion_progress")
+            .filter(|progress| progress["active"] == true)
+        else {
+            return false;
+        };
+        progress[PUBLICATION_REVERIFICATION_KEY] = reverification.clone();
+        true
+    })?;
     Ok(())
 }
 

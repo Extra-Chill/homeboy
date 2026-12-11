@@ -416,7 +416,10 @@ fn status_renders_the_reverifying_line_while_the_driver_reverifies() {
 
     let state = CookRunState::of(&record);
     assert_eq!(state.unsettled_success, None);
-    assert_eq!(state.phase, crate::agent_task_lifecycle::CookRunPhase::Continuing);
+    assert_eq!(
+        state.phase,
+        crate::agent_task_lifecycle::CookRunPhase::Continuing
+    );
     assert_eq!(state.reverifying.as_ref().unwrap().describe(), line);
     assert!(!state.allows(ControlPlaneAction::Recover));
     let summary = cook_summary(&record);
@@ -425,7 +428,10 @@ fn status_renders_the_reverifying_line_while_the_driver_reverifies() {
     assert_eq!(summary.why_no_pr, None);
 
     let live = crate::agent_task_lifecycle::cook_live_phase(&record).expect("live phase");
-    assert_eq!(live.phase, crate::agent_task_lifecycle::PUBLICATION_REVERIFYING_PHASE);
+    assert_eq!(
+        live.phase,
+        crate::agent_task_lifecycle::PUBLICATION_REVERIFYING_PHASE
+    );
     assert!(live.summary.starts_with(line), "{}", live.summary);
     let projected = crate::orchestration::project_record(&record, None, None).expect("project");
     assert_eq!(

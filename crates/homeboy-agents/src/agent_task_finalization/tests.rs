@@ -1380,7 +1380,10 @@ fn unmoved_target_runs_no_promotion_gates_during_finalization() {
     assert!(backend.pushed && backend.created);
     assert_eq!(backend.pushed_commit_sha.as_deref(), Some("candidate-sha"));
     assert_eq!(
-        report.publication_intent.target.publication_base_disjoint_commits,
+        report
+            .publication_intent
+            .target
+            .publication_base_disjoint_commits,
         None
     );
 }

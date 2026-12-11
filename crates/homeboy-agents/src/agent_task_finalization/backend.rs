@@ -446,12 +446,7 @@ impl AgentTaskPrFinalizationBackend for RealAgentTaskPrFinalizationBackend {
         original_commit: &str,
     ) -> Result<Option<super::AgentTaskDisjointPublication>> {
         self.resolve_verified_base(&options.path, live_base)?;
-        super::reverification::disjoint_publication(
-            options,
-            gated_base,
-            live_base,
-            original_commit,
-        )
+        super::reverification::disjoint_publication(options, gated_base, live_base, original_commit)
     }
 
     fn reverify_on_publication_base(
@@ -1758,7 +1753,10 @@ mod remote_base_tests {
         let published = homeboy_test_support::git::output(origin.path(), &["rev-parse", "feature"]);
         assert_eq!(read(&["rev-parse", &format!("{published}^1")]), tip);
         assert_eq!(read(&["show", &format!("{published}:two.txt")]), "two.txt");
-        assert_eq!(read(&["show", &format!("{published}:feature.txt")]), "feature");
+        assert_eq!(
+            read(&["show", &format!("{published}:feature.txt")]),
+            "feature"
+        );
     }
 
     /// #20361: a Cook gated on an existing PR head whose head and base branch

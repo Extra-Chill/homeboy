@@ -206,7 +206,10 @@ pub fn cook_live_phase_at(
         Some(_) => PUBLICATION_REVERIFYING_PHASE.to_string(),
         None => phase,
     };
-    let mut summary = match (base_gate.as_ref().filter(|_| driver.is_none()), &reverifying) {
+    let mut summary = match (
+        base_gate.as_ref().filter(|_| driver.is_none()),
+        &reverifying,
+    ) {
         (Some(base_gate), _) => base_gate.summary(now),
         (None, Some(reverifying)) => reverifying.describe(),
         (None, None) => live_phase_summary(
