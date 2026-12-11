@@ -273,6 +273,10 @@ pub struct RecoverArgs {
         conflicts_with_all = ["preflight", "replace", "wait", "regate", "evidence", "publish_partial", "candidate_ref"]
     )]
     pub cancel_step: bool,
+    /// Not a recover operation: `recover --stop` is refused with the supported
+    /// stop commands (`agent-task cancel`, `recover --cancel-step`).
+    #[arg(long, hide = true)]
+    pub stop: bool,
     /// Supersede an in-flight or blocked recovery step, or a stale candidate adoption.
     #[arg(long, requires = "reason", conflicts_with = "preflight")]
     pub replace: bool,
@@ -302,7 +306,9 @@ pub struct RecoverArgs {
     /// operator authority in the gate evidence. `--placement local` runs the
     /// gates on this controller and `--placement lab` on a ready Lab runner,
     /// replacing the recorded placement; without it the regate keeps the
-    /// Cook's recorded gate placement.
+    /// Cook's recorded gate placement. While a live driver's gate is still
+    /// queued on a Lab runner, `--placement` alone withdraws that job and the
+    /// driver runs the gate at the new placement on the same attempt.
     #[arg(long)]
     pub regate: bool,
     /// Durable run ID, Cook ID, Cook attempt ID or batch-child run ID.

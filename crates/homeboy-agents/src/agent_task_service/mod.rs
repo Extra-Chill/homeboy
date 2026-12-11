@@ -113,6 +113,8 @@ pub use lab_admission::{
 mod execution;
 mod execution_step;
 mod gate_failure;
+mod gate_replacement;
+pub use gate_replacement::{replace_live_gate, GATE_REPLACEMENT_REPORT_SCHEMA};
 /// Read-only process-tree activity sampling for a running Cook.
 ///
 /// Lived in `homeboy-core` as a top-level module even though `cook_activity`

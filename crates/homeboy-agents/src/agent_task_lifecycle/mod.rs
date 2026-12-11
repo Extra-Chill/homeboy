@@ -53,6 +53,7 @@ mod durable_progress;
 mod durable_state_probe;
 mod failure_recording;
 mod gate_logs;
+mod gate_replacement;
 mod health;
 mod lab_handoff_reconciliation;
 mod lab_offload;
@@ -116,6 +117,7 @@ pub use durable_state_probe::{
 };
 pub use failure_recording::canonical_runner_artifact_ref;
 pub use failure_recording::*;
+pub use gate_replacement::*;
 pub(crate) use health::*;
 pub use lab_handoff_reconciliation::*;
 pub use lab_offload::*;

@@ -1938,6 +1938,7 @@ pub(super) fn declared_supervision(
         heartbeat_interval: Duration::from_millis(5),
         on_spawn: Arc::new(|_, _| Ok(())),
         on_heartbeat: Arc::new(|_| Ok(())),
+        placement_override: Arc::new(|| None),
         is_cancelled: Arc::new(move || cancelled),
     }
 }

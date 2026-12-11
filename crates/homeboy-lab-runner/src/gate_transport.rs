@@ -1449,7 +1449,12 @@ fn execute_owned(
         })
     };
     let cancelled = || {
-        let cancelled = gate_stop_requested(supervision);
+        // A job still queued here started nothing; an operator who re-placed
+        // the gate withdraws it so the gate runs at its new placement (#20563).
+        let cancelled = gate_stop_requested(supervision)
+            || (!job_start.admitted()
+                && supervision
+                    .is_some_and(|policy| policy.replaces_lab_runner(&request.runner_id)));
         if cancelled {
             stop_requested.set(true);
         }
@@ -1536,6 +1541,11 @@ fn execute_owned(
             if !job_start.admitted() {
                 // Withdrawn while still queued: no gate process ever started.
                 error.details["withdrawn_before_start"] = serde_json::json!(true);
+                if supervision.is_some_and(|policy| policy.replaces_lab_runner(&request.runner_id))
+                {
+                    error.details[homeboy_agents::agent_task_gate::GATE_REPLACED_DETAIL] =
+                        serde_json::json!(true);
+                }
             }
             return Err(error);
         }

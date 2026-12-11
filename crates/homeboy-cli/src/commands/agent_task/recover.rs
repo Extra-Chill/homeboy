@@ -27,6 +27,9 @@ pub(crate) fn recovery_preflight(id: &str, rearm: bool) -> homeboy::core::Result
 }
 
 pub(super) fn recover(args: RecoverArgs) -> CmdResult<Value> {
+    if args.stop {
+        return Ok((stop_refusal(&args.id), 2));
+    }
     // Every wait this client performs reports what it waits for, honours
     // SIGINT/SIGTERM and the optional admission bound, and withdraws queued
     // gate work when it stops (#18042).
@@ -66,6 +69,24 @@ pub(super) fn recover(args: RecoverArgs) -> CmdResult<Value> {
         },
         exit_code,
     ))
+}
+
+/// `recover` stops nothing itself (#20563): the refusal names the command
+/// that stops the Cook and the one that stops only its recovery step.
+fn stop_refusal(id: &str) -> Value {
+    let quoted = homeboy::core::error::posix_quote_arg(id);
+    let cancel = format!("homeboy agent-task cancel {quoted}");
+    let cancel_step = format!("homeboy agent-task recover {quoted} --cancel-step");
+    serde_json::json!({
+        "run_id": id,
+        "failure": {
+            "code": "agent_task.recover_stop_unsupported",
+            "message": format!(
+                "recover has no --stop. Stop the Cook (its driver, gates and queued runner work) with `{cancel}`, or stop only an in-flight recovery step with `{cancel_step}`."
+            ),
+        },
+        "next_actions": [cancel, cancel_step],
+    })
 }
 
 /// `--detach` (#20475): the `cook --detach` contract. The receipt names the
@@ -139,12 +160,21 @@ fn recover_action(args: RecoverArgs) -> CmdResult<Value> {
                 return Ok((cancel_pending_refusal(receipt), 1));
             }
         }
+        // A live driver's gate still queued on the Lab moves to the requested
+        // placement on the same attempt (#20563).
+        if recovery.regate {
+            if let Some(report) =
+                agent_task_service::replace_live_gate(&id, &recovery.regate_inputs, reason.clone())?
+            {
+                record_intervention(&report, &id, reason.as_deref())?;
+                return Ok((report, 0));
+            }
+        }
         if let Some(receipt) = agent_task_service::recovery_step_in_flight(&id)? {
             return Ok((receipt, 0));
         }
     }
     use homeboy_control_plane_contract::*;
-    let command = "agent-task recover";
     let replace_interrupted = replace && candidate_ref.is_some();
     let mut replayed = false;
     let parameters = homeboy::agents::recovery_action::RecoverParameters {
@@ -221,12 +251,7 @@ fn recover_action(args: RecoverArgs) -> CmdResult<Value> {
         && code == 0
         && (report["admission"].is_object() || report["result"].is_object())
     {
-        homeboy::core::observation::store::record_intervention(
-            &homeboy::core::observation::ObservationStore::open_initialized()?,
-            report["run_id"].as_str().unwrap_or(&id),
-            command,
-            reason.as_deref(),
-        )?;
+        record_intervention(&report, &id, reason.as_deref())?;
     }
     if let Some(duration) = wait.filter(|_| report["admission"].is_object()) {
         homeboy::core::foreground_wait::observe_signals();
@@ -240,6 +265,20 @@ fn recover_action(args: RecoverArgs) -> CmdResult<Value> {
         return Ok((status, step_exit));
     }
     Ok((report, code))
+}
+
+/// Record the operator intervention a performed recovery made.
+fn record_intervention(
+    report: &Value,
+    id: &str,
+    reason: Option<&str>,
+) -> homeboy::core::Result<()> {
+    homeboy::core::observation::store::record_intervention(
+        &homeboy::core::observation::ObservationStore::open_initialized()?,
+        report["run_id"].as_str().unwrap_or(id),
+        "agent-task recover",
+        reason,
+    )
 }
 
 #[cfg(test)]
@@ -713,6 +752,246 @@ mod tests {
         );
         assert!(super::operator_evidence("  ").is_err());
         assert!(super::operator_evidence(&spec).is_err());
+    }
+
+    /// #20563: `recover --stop` is not a usage error: it exits 2 and names
+    /// the supported stop commands.
+    #[test]
+    fn recover_stop_names_the_supported_stop_commands() {
+        let cli =
+            Cli::try_parse_from(["homeboy", "agent-task", "recover", "cook-1", "--stop"]).unwrap();
+        let Commands::AgentTask(task) = cli.command else {
+            panic!("agent-task")
+        };
+        let AgentTaskCommand::Recover(args) = task.command else {
+            panic!("recover")
+        };
+        let (report, exit_code) = super::recover(args).unwrap();
+        assert_eq!(exit_code, 2, "{report}");
+        assert_eq!(
+            report["failure"]["code"], "agent_task.recover_stop_unsupported",
+            "{report}"
+        );
+        let message = report["failure"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("homeboy agent-task cancel cook-1"),
+            "{message}"
+        );
+        assert!(
+            message.contains("homeboy agent-task recover cook-1 --cancel-step"),
+            "{message}"
+        );
+    }
+
+    /// #20563: a live driver's gate sits queued on a saturated Lab runner.
+    /// `recover --regate --placement local` withdraws the queued job, and the
+    /// driver runs the same gate locally on the same attempt; once the gate
+    /// has started, re-placement is refused, naming what is allowed instead.
+    #[test]
+    fn recover_regate_placement_moves_a_live_drivers_queued_lab_gate() {
+        use homeboy::agents::agent_task_gate::{self, placement};
+        use homeboy::agents::agent_task_lifecycle;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        const RUNNER: &str = "saturated-lab";
+        struct SaturatedLab {
+            previous: Arc<dyn placement::LabGateTransport>,
+            queued: Arc<AtomicBool>,
+            withdrawn: Arc<AtomicBool>,
+        }
+        impl placement::LabGateTransport for SaturatedLab {
+            fn declared_runner(&self, command: &str) -> homeboy::core::Result<Option<String>> {
+                self.previous.declared_runner(command)
+            }
+            fn execute(
+                &self,
+                cwd: &std::path::Path,
+                request: &placement::LabGateRequest,
+                supervision: Option<&agent_task_gate::GateSupervision>,
+            ) -> homeboy::core::Result<placement::LabGateReceipt> {
+                if request.runner_id != RUNNER {
+                    return self.previous.execute(cwd, request, supervision);
+                }
+                // The runner never admits the job; only a withdrawal ends it.
+                let supervision = supervision.expect("driver gates run supervised");
+                let started = std::time::Instant::now();
+                loop {
+                    self.queued.store(true, Ordering::SeqCst);
+                    if supervision.replaces_lab_runner(&request.runner_id) {
+                        self.withdrawn.store(true, Ordering::SeqCst);
+                        return Err(homeboy::core::Error::new(
+                            homeboy::core::ErrorCode::RunnerLabTransportFailure,
+                            "queued gate job withdrawn before admission",
+                            serde_json::json!({ "withdrawn_before_start": true }),
+                        ));
+                    }
+                    assert!(
+                        started.elapsed() < std::time::Duration::from_secs(30),
+                        "the queued Lab gate was never withdrawn"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+        }
+
+        crate::test_support::with_isolated_home(|home| {
+            let run_id = "cook-gate-replace-attempt-1";
+            let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment().unwrap();
+            let write_live_gate = |admission_wait: serde_json::Value| {
+                let now = chrono::Utc::now().to_rfc3339();
+                let mut metadata = serde_json::json!({
+                    "cook_id": "cook-gate-replace",
+                    "promotion_progress": {
+                        "active": true,
+                        "phase": "gate",
+                        "gate": "true",
+                        "started_at": now,
+                        "updated_at": now,
+                        "runner_job_id": "job-queued",
+                        "admission_wait": admission_wait,
+                    },
+                });
+                homeboy::agents::agent_task_service::set_cook_delivery_artifact_for_test(
+                    &mut metadata,
+                    "/promotion",
+                    serde_json::json!({ "status": "verification_pending" }),
+                );
+                let mut record: agent_task_lifecycle::AgentTaskRunRecord =
+                    serde_json::from_value(serde_json::json!({
+                        "schema": "homeboy/agent-task-run/v1", "run_id": run_id,
+                        "plan_id": "plan", "state": "candidate_recoverable",
+                        "submitted_at": now, "plan_path": "/plan",
+                    }))
+                    .unwrap();
+                record.metadata = metadata;
+                // This test process is the live driver running the gate.
+                record.set_run_owner_for_test(agent_task_lifecycle::StoredRunOwner::for_test(
+                    agent_task_lifecycle::RunOwnerRole::Promotion,
+                    std::process::id(),
+                    None,
+                ));
+                store.write_record(&record).unwrap();
+            };
+            let recover = |id: &str| {
+                let cli = Cli::try_parse_from([
+                    "homeboy",
+                    "--placement",
+                    "local",
+                    "agent-task",
+                    "recover",
+                    id,
+                    "--regate",
+                ])
+                .unwrap();
+                let placement = cli.placement;
+                let Commands::AgentTask(task) = cli.command else {
+                    panic!("agent-task")
+                };
+                let AgentTaskCommand::Recover(mut args) = task.command else {
+                    panic!("recover")
+                };
+                args.placement = placement;
+                super::recover(args)
+            };
+
+            // A gate that already started on the Lab cannot be re-placed.
+            write_live_gate(serde_json::Value::Null);
+            let (refusal, exit_code) = recover(run_id).unwrap();
+            assert_ne!(exit_code, 0, "{refusal}");
+            let message = refusal["failure"]["message"].as_str().unwrap();
+            assert!(message.contains("already started"), "{message}");
+            assert!(
+                refusal["failure"]["details"]
+                    .to_string()
+                    .contains("homeboy agent-task cancel cook-gate-replace"),
+                "{refusal}"
+            );
+            assert!(store
+                .read_record(run_id)
+                .unwrap()
+                .gate_replacement()
+                .is_none());
+
+            // The live driver's gate job sits queued on the saturated Lab.
+            write_live_gate(serde_json::json!({ "waiting_for": "queued_for_runner_capacity" }));
+            let queued = Arc::new(AtomicBool::new(false));
+            let withdrawn = Arc::new(AtomicBool::new(false));
+            placement::register_lab_gate_transport(Arc::new(SaturatedLab {
+                previous: placement::active_transport(),
+                queued: queued.clone(),
+                withdrawn: withdrawn.clone(),
+            }));
+            let workspace = home.path().join("candidate");
+            std::fs::create_dir_all(&workspace).unwrap();
+            let driver = {
+                let store = store.clone();
+                let workspace = workspace.clone();
+                std::thread::spawn(move || {
+                    let gates = agent_task_gate::VerifyGateOptions::default();
+                    let supervision = agent_task_gate::GateSupervision {
+                        timeout: gates.gate_timeout(),
+                        no_progress_timeout: gates.gate_no_progress_timeout(),
+                        heartbeat_interval: std::time::Duration::from_millis(10),
+                        on_spawn: Arc::new(|_, _| Ok(())),
+                        on_heartbeat: Arc::new(|_| Ok(())),
+                        placement_override: agent_task_lifecycle::gate_placement_override_source(
+                            &store, run_id,
+                        ),
+                        is_cancelled: Arc::new(|| false),
+                    };
+                    agent_task_gate::run_gate_command_with_supervision(
+                        &workspace,
+                        1,
+                        "true",
+                        agent_task_gate::AgentTaskGateVisibility::Visible,
+                        agent_task_gate::AgentTaskGateRevealPolicy::FullEvidence,
+                        None,
+                        Some(&supervision),
+                        &agent_task_gate::AgentTaskGateEnvironmentPolicy {
+                            lab_runner: Some(RUNNER.to_string()),
+                            ..Default::default()
+                        },
+                        &[],
+                    )
+                })
+            };
+            while !queued.load(Ordering::SeqCst) {
+                assert!(
+                    !driver.is_finished(),
+                    "the driver's gate never reached the Lab"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(!withdrawn.load(Ordering::SeqCst));
+
+            let (report, exit_code) = recover(run_id).unwrap();
+            assert_eq!(exit_code, 0, "{report}");
+            assert_eq!(report["status"], "gate_replacement_requested", "{report}");
+            assert_eq!(report["run_id"], run_id, "{report}");
+            assert_eq!(
+                report["result"]["gate_replacement"]["withdrawn_runner_job_id"],
+                "job-queued"
+            );
+
+            let gate = driver.join().unwrap().expect("the re-placed gate runs");
+            assert!(
+                withdrawn.load(Ordering::SeqCst),
+                "the queued job was withdrawn"
+            );
+            assert_eq!(
+                gate.status,
+                agent_task_gate::AgentTaskGateStatus::Succeeded,
+                "{gate:#?}"
+            );
+            assert_eq!(gate.environment.lab_runner, None, "the gate ran locally");
+            // Same attempt: no new attempt or provider run was created.
+            assert_eq!(store.read_records().unwrap().len(), 1);
+            assert_eq!(
+                agent_task_lifecycle::gate_placement_override(&store.read_record(run_id).unwrap()),
+                Some(super::ControlPlaneGatePlacement::Local)
+            );
+        });
     }
 
     /// `--cancel-step` only stops the live step; `--replace` composes

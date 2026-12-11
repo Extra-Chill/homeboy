@@ -340,6 +340,7 @@ pub fn execute_promotion_with_progress_and_cancellation(
                             );
                             Ok(())
                         }),
+                        placement_override: Arc::new(|| None),
                         is_cancelled,
                     },
                     || execute_promotion_inner(request),

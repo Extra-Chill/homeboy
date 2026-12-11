@@ -64,6 +64,7 @@ fn retry_executes_failed_gate_but_reuses_agent_pass() {
         heartbeat_interval: gates.gate_heartbeat_interval(),
         on_spawn: Arc::new(|_, _| Ok(())),
         on_heartbeat: Arc::new(|_| Ok(())),
+        placement_override: Arc::new(|| None),
         is_cancelled: Arc::new(|| false),
     };
     let runtime = tempfile::tempdir().unwrap();
