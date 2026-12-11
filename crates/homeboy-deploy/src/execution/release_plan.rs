@@ -91,10 +91,10 @@ fn release_repository(
 ) -> Option<release_download::GitHubRepo> {
     // Path-attached components may only have a repository's origin, not a
     // standalone registry record carrying remote_url. An explicit URL wins.
-    let url = component.remote_url.clone().or_else(|| {
-        config.expected_version.as_ref()?;
-        homeboy_core::git::remote_origin_url(std::path::Path::new(&component.local_path))
-    })?;
+    let url = crate::release_source::release_remote_url(
+        component,
+        config.expected_version.is_some() || config.pinned_release_asset(&component.id).is_some(),
+    )?;
     release_download::parse_github_url(&url)
 }
 

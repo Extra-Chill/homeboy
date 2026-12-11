@@ -330,7 +330,20 @@ For each artifact component (not `deploy_strategy: "git"` or `"file"`), a defaul
 
 `--outdated` compares the latest release version with the installed version, so a component with commits on its default branch but no newer release is current. `--version <v>` selects that component's release for `v`.
 
-An explicit source selector overrides the project setting for that run: `--ref <git-ref-or-sha>` (and `--head` / `--tagged`) builds from the checkout as before. Release-set and prepared-artifact deploys are unaffected.
+An explicit source selector overrides the project default: `--ref <git-ref-or-sha>` (and `--head` / `--tagged`) selects checkout source. Prepared-artifact deploys and release-set entries that pin a Git ref keep their explicit sources. Release-set entries that pin an asset use that release, not the latest release or a checkout build.
+
+### Deploy external and monorepo components together
+
+In a project with `"deploy_source": "release"`, attach monorepo components by their local paths and add external components as [checkout-less asset deploys](#checkout-less-asset-deploy), with a GitHub `remote_url` in each external component's standalone registration. `homeboy deploy <project> --outdated` compares both kinds against their installed versions and deploys the selected releases in one run.
+
+To review the changes first, write one JSON plan result and one release-set manifest for all selected components, then apply that exact set:
+
+```sh
+homeboy deploy myproject --outdated --dry-run --output plan.json --emit-release-set release-set.json
+homeboy deploy myproject --release-set release-set.json --confirm-dangerous --output deploy-result.json
+```
+
+The manifest pins only components selected for deployment, not components already current. Every selected component must use a release asset to be included in the manifest.
 
 ## Apply order
 
@@ -507,7 +520,7 @@ This runs once, after the last component in the deploy, only when at least one c
 - [hooks](../architecture/hooks.md)
 ## Release Sets
 
-`homeboy deploy --project <project> --release-set <path> --dry-run` validates a caller-supplied `homeboy/release-set/v1` manifest before deployment planning. The proof checks registered component membership, clean Git sources, and the same exact-ref resolver used by deploy. Red preflight performs no release or deploy action. See `docs/reference/release-set-manifest.md` for the generic contract and sample.
+`homeboy deploy --project <project> --release-set <path> --dry-run` validates a caller-supplied `homeboy/release-set/v1` manifest before deployment planning. The proof checks registered component membership. Source-ref entries require clean Git checkouts and use the same exact-ref resolver as deploy. Asset entries verify the published asset against the pin instead. Failed preflight performs no release or deploy action. See `docs/reference/release-set-manifest.md` for the generic contract and sample.
 
 `homeboy deploy <project> --outdated --dry-run --emit-release-set <path>` pins the planned selection — each component's release tag, version, and asset SHA-256 — as a release-set manifest. Deploying it with `--release-set <path>` deploys exactly that set and refuses before touching the remote if any asset no longer matches, so a release published between plan and deploy cannot ship ungated.
 
