@@ -2087,7 +2087,7 @@ fn accepted_runner_cancellation_does_not_signal_a_controller_local_pid() {
 }
 
 #[test]
-fn terminal_transport_recovery_replaces_lossy_aggregate_from_persisted_authoritative_result() {
+fn finished_lab_cook_attempt_fits_metadata_budget() {
     with_isolated_home(|_| {
         let run_id = "cook-ssi-510-after-9849-v5-attempt-1-4f0b66a4";
         let runner_job_id = "00000000-0000-0000-0000-000000000123";
@@ -2098,7 +2098,7 @@ fn terminal_transport_recovery_replaces_lossy_aggregate_from_persisted_authorita
             "--record-run-id".to_string(),
             run_id.to_string(),
         ];
-        let mut record = record_detached_lab_run(DetachedLabRunRecord {
+        record_detached_lab_run(DetachedLabRunRecord {
             run_id,
             runner_id: "homeboy-lab",
             runner_job_id,
@@ -2106,12 +2106,18 @@ fn terminal_transport_recovery_replaces_lossy_aggregate_from_persisted_authorita
             remote_command: &command,
         })
         .expect("accepted historical Lab handoff");
+        let lifecycle_store = test_lifecycle_store();
+        record_cook_attempt_in_store(&lifecycle_store, "cook-ssi-510-after-9849-v5", 1, run_id)
+            .expect("register Cook attempt");
+        let mut record = lifecycle_store
+            .read_record(run_id)
+            .expect("registered attempt");
         apply_runner_job_terminal_state(
             &mut record,
             homeboy_core::api_jobs::JobStatus::Succeeded,
             &[],
         );
-        test_lifecycle_store()
+        lifecycle_store
             .write_record(&record)
             .expect("legacy terminal controller projection");
 
@@ -2225,18 +2231,28 @@ fn terminal_transport_recovery_replaces_lossy_aggregate_from_persisted_authorita
             Some(&legacy),
         );
         assert_eq!(hydrated.content, retained_content(&legacy_ref.kind));
-        let mut snapshot = terminal_child_snapshot(&succeeded_aggregate(&test_plan()));
-        snapshot.events[0].kind = JobEventKind::Result;
-        snapshot.events[0].data = Some(json!({
-            "exit_code": 0,
-            "command": command,
-            "stdout": format!("HOMEBOY_RUNNER_PROGRESS {{\"phase\":\"finished\"}}\n{}", json!({
+        let stdout = format!(
+            "HOMEBOY_RUNNER_PROGRESS {{\"phase\":\"finished\"}}\n{}",
+            json!({
                 "schema": "homeboy/command-result/v3",
                 "command": "agent-task",
                 "success": true,
                 "exit_code": 0,
                 "data": authoritative,
-            })),
+            })
+        );
+        assert!(
+            stdout.len() >= 80 * 1024,
+            "run-plan stdout is only {} bytes",
+            stdout.len()
+        );
+        let mut snapshot = terminal_child_snapshot(&succeeded_aggregate(&test_plan()));
+        snapshot.events[0].kind = JobEventKind::Result;
+        snapshot.events[0].data = Some(json!({
+            "exit_code": 0,
+            "status": "succeeded",
+            "command": command,
+            "stdout": stdout,
             "stderr": "",
         }));
         rewrite_record_for_test(run_id, |record| {
@@ -2251,11 +2267,23 @@ fn terminal_transport_recovery_replaces_lossy_aggregate_from_persisted_authorita
         assert!(recover_terminal_transport_proxy_evidence(run_id)
             .expect("authenticated terminal evidence replayed"));
 
-        let lifecycle_store = test_lifecycle_store();
         assert!(
             !project_terminal_runner_result_in_store(&lifecycle_store, run_id, &snapshot)
                 .expect("repeated transport result matches the stored references")
         );
+        let (finalization, expected_gates) =
+            crate::agent_task_finalization::tests::finalize_with_three_reverified_gates(
+                &lifecycle_store,
+                run_id,
+            );
+        let finished = record_cook_finalization_in_store(
+            &lifecycle_store,
+            run_id,
+            serde_json::to_value(finalization).expect("serialize finalization"),
+        )
+        .expect("persist Cook finalization");
+        assert_eq!(finished.state(), RunExecutionState::Succeeded);
+
         let observation = lifecycle_store
             .open_observation_readonly()
             .expect("observations");
@@ -2263,6 +2291,12 @@ fn terminal_transport_recovery_replaces_lossy_aggregate_from_persisted_authorita
             .get_run(run_id)
             .expect("read run")
             .expect("stored run");
+        let bytes = stored.metadata_json.to_string().len();
+        // Measured 32,328 bytes (~32 KiB); allow modest headroom for record fields.
+        assert!(
+            bytes < 36 * 1024,
+            "finished attempt metadata_json is {bytes} bytes"
+        );
         let stored_bytes = serde_json::to_vec(&stored.metadata_json["agent_task_aggregate"])
             .expect("serialize stored aggregate")
             .len();
@@ -2275,10 +2309,21 @@ fn terminal_transport_recovery_replaces_lossy_aggregate_from_persisted_authorita
         let review =
             crate::orchestration::review_from_current_environment(run_id, &Default::default())
                 .expect("review imported runner evidence");
+        let rendered_finalization =
+            &review.evidence["record"]["metadata"]["cook_delivery"]["artifacts"]["finalization"];
+        assert_eq!(
+            rendered_finalization["normalized_gate_results"],
+            expected_gates
+        );
+        assert_eq!(
+            rendered_finalization["publication_intent"]["proof"]["gates"],
+            expected_gates
+        );
         let rendered = review.evidence["aggregate"]["outcomes"][0]["metadata"]
             ["runner_evidence_projection"]
             .as_object()
             .expect("review renders the evidence projection");
+        assert_eq!(rendered.len(), aggregate.outcomes[0].evidence_refs.len());
         assert!(rendered.values().all(|entry| {
             entry["content"] == retained_content(entry["kind"].as_str().expect("kind"))
         }));

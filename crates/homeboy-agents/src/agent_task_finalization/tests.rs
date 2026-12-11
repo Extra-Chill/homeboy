@@ -1343,37 +1343,57 @@ fn moved_target_finalizes_after_green_reverification() {
     );
 }
 
+pub(crate) fn finalize_with_three_reverified_gates(
+    store: &crate::agent_task_lifecycle::AgentTaskLifecycleStore,
+    run_id: &str,
+) -> (AgentTaskPrFinalizationReport, serde_json::Value) {
+    let mut options = durable_options();
+    options.run_id = run_id.to_string();
+    options.gate_results.clear(); // Automatic Cook uses normalized gates only.
+    let mut backend = moved_target_backend(HomeboyGateStatus::Passed, "cargo test passed");
+    backend.remote_ref_unchanged = Some("reverified-sha".to_string());
+    let proof = backend.gate_proof.as_mut().unwrap();
+    proof.run_id = run_id.to_string();
+    proof.promotion.source.run_id = Some(run_id.to_string());
+    let gates = &mut backend.reverified.as_mut().unwrap().gate_results;
+    for (id, name) in [("reverified-lint", "lint"), ("reverified-build", "build")] {
+        gates.push(HomeboyGateResult::new(
+            id,
+            name,
+            HomeboyGateKind::Command,
+            HomeboyGateStatus::Passed,
+        ));
+    }
+    for (gate, command) in gates.iter_mut().zip(["test", "clippy", "build"]) {
+        gate.evidence = serde_json::json!({
+            "command": ["cargo", command],
+            "exit_code": 0,
+            "stdout": (0..100).map(|i| format!("Checking fixture crate {i:03} ... done\n")).collect::<String>(),
+            "stderr": "",
+        });
+    }
+    let expected_gates = serde_json::to_value(&*gates).unwrap();
+    let report = super::finalize_pr_with_backend(options, &mut backend, store).unwrap();
+    (report, expected_gates)
+}
+
 #[test]
 fn finalization_stores_one_proof_and_renders_reverified_gates() {
     homeboy_core::test_support::with_isolated_home(|_| {
         let store = ambient_store().unwrap();
-        let mut options = durable_options();
-        options.gate_results.clear(); // Automatic Cook uses normalized gates only.
-        let run_id = options.run_id.clone();
+        let run_id = "cook-3678-attempt-1-4f0b66a4";
         let plan = AgentTaskPlan::new("finalization-plan", Vec::new());
-        crate::agent_task_lifecycle::submit_plan_in_store(&store, &plan, Some(&run_id)).unwrap();
-        let mut backend = moved_target_backend(HomeboyGateStatus::Passed, "cargo test passed");
-        backend.remote_ref_unchanged = Some("reverified-sha".to_string());
-        let gates = &mut backend.reverified.as_mut().unwrap().gate_results;
-        for (id, name) in [("reverified-lint", "lint"), ("reverified-build", "build")] {
-            gates.push(HomeboyGateResult::new(
-                id,
-                name,
-                HomeboyGateKind::Command,
-                HomeboyGateStatus::Passed,
-            ));
-        }
-        let expected_gates = serde_json::to_value(&*gates).unwrap();
-        let report = super::finalize_pr_with_backend(options, &mut backend, &store).unwrap();
+        crate::agent_task_lifecycle::submit_plan_in_store(&store, &plan, Some(run_id)).unwrap();
+        let (report, expected_gates) = finalize_with_three_reverified_gates(&store, run_id);
         let proof_id = report.proof.id.clone();
         crate::agent_task_lifecycle::record_cook_finalization_in_store(
             &store,
-            &run_id,
+            run_id,
             serde_json::to_value(report).unwrap(),
         )
         .unwrap();
 
-        let record = store.read_record(&run_id).unwrap();
+        let record = store.read_record(run_id).unwrap();
         let stored =
             crate::agent_task_service::recorded_finalization_receipt(&record.metadata).unwrap();
         let json = stored.to_string();
