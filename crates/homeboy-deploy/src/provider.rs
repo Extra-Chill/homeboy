@@ -18,7 +18,9 @@ use homeboy_extension_contract::api::v1::{
 
 use super::lifecycle::DeployObservation;
 use super::route::DeployTarget;
-use super::types::{ComponentDeployResult, DeployConfig, DeployOrchestrationResult, DeploySummary};
+use super::types::{
+    ComponentDeployResult, DeployConfig, DeployOrchestrationResult, DeploySummary, SkipReason,
+};
 
 pub(super) struct PreparedProviderDeployment {
     provider_api: homeboy_core::extension::deployment_api::DeploymentProviderApi,
@@ -187,9 +189,9 @@ fn unresolvable_results(unresolvable: &[UnresolvableComponent]) -> Vec<Component
                 id: skip.id.clone(),
                 ..Default::default()
             };
-            let mut result = ComponentDeployResult::new(&component, "").with_status("skipped");
+            let mut result = ComponentDeployResult::new(&component, "")
+                .skipped(SkipReason::Misconfigured, &skip.reason);
             result.local_path = None;
-            result.warnings.push(format!("skipped: {}", skip.reason));
             result
         })
         .collect()

@@ -743,6 +743,7 @@ where
 /// `skipped: <reason>` per component instead of aborting the whole pass.
 pub(super) struct ExtensionSkippedComponent {
     pub(crate) id: String,
+    pub(crate) skip_reason: super::types::SkipReason,
     pub(crate) reason: String,
 }
 
@@ -829,6 +830,7 @@ pub(super) fn load_project_components_with_projection(
                 );
                 extension_skipped.push(ExtensionSkippedComponent {
                     id: attachment.id.clone(),
+                    skip_reason: super::types::SkipReason::from_error(&error),
                     reason,
                 });
                 continue;
@@ -901,6 +903,7 @@ pub(super) fn load_project_components_with_projection(
                             );
                             extension_skipped.push(ExtensionSkippedComponent {
                                 id: loaded.id.clone(),
+                                skip_reason: super::types::SkipReason::Misconfigured,
                                 reason,
                             });
                             continue;
@@ -919,6 +922,7 @@ pub(super) fn load_project_components_with_projection(
                     homeboy_core::log_status!("deploy", "Skipping '{}': {}", loaded.id, reason);
                     extension_skipped.push(ExtensionSkippedComponent {
                         id: loaded.id.clone(),
+                        skip_reason: super::types::SkipReason::from_error(&err),
                         reason,
                     });
                     continue;
