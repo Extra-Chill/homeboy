@@ -17,6 +17,9 @@ pub(crate) fn release_artifact_plan(
     is_git_deploy: bool,
     is_file_deploy: bool,
 ) -> ReleaseArtifactPlan {
+    if component.deploy_config().is_command_deploy() {
+        return local_release_artifact_plan("component uses deploy_strategy 'command'");
+    }
     if is_git_deploy {
         return local_release_artifact_plan("component uses deploy_strategy 'git'");
     }

@@ -21,8 +21,8 @@ use super::release_plan::{
     rejects_unbound_artifact, release_artifact_plan, ReleaseArtifactPlan, UNBOUND_ARTIFACT,
 };
 use super::strategies::{
-    execute_artifact_deploy, execute_file_deploy, execute_git_deploy, FileDeployInput,
-    GitDeployInput,
+    execute_artifact_deploy, execute_command_deploy, execute_file_deploy, execute_git_deploy,
+    FileDeployInput, GitDeployInput,
 };
 use homeboy_core::git::release_download::ReleaseArtifactLease;
 
@@ -67,11 +67,13 @@ pub(crate) fn prepare_component_deploy(
         return Err(version_check);
     }
 
-    let is_git_deploy = component.deploy_strategy.as_deref() == Some("git");
-    let is_file_deploy = component.deploy_strategy.as_deref() == Some("file");
+    let deploy = component.deploy_config();
+    let is_git_deploy = deploy.is_git_deploy();
+    let is_file_deploy = deploy.is_file_deploy();
+    let uses_build_artifact = deploy.uses_build_artifact();
 
     if let Some(prepared_artifact) = config.prepared_artifact.as_ref() {
-        if is_git_deploy || is_file_deploy {
+        if !uses_build_artifact {
             return Err(failed_component_deploy_result(
                 component,
                 base_path,
@@ -120,9 +122,7 @@ pub(crate) fn prepare_component_deploy(
                 .with_warnings(vec![reason, UNBOUND_ARTIFACT.to_string()]));
             }
             ReleaseArtifactPlan::LocalBuild { reason }
-                if !is_git_deploy
-                    && !is_file_deploy
-                    && rejects_unbound_artifact(config, component) =>
+                if uses_build_artifact && rejects_unbound_artifact(config, component) =>
             {
                 return Err(failed_component_deploy_result(
                     component,
@@ -140,7 +140,7 @@ pub(crate) fn prepare_component_deploy(
             ReleaseArtifactPlan::LocalBuild { .. } => None,
         }
     };
-    let artifact_source = if is_git_deploy || is_file_deploy {
+    let artifact_source = if !uses_build_artifact {
         None
     } else if config.prepared_artifact.is_some() {
         Some(DeployArtifactSource::Prepared)
@@ -150,8 +150,7 @@ pub(crate) fn prepare_component_deploy(
         Some(DeployArtifactSource::LocalBuild)
     };
 
-    let cleanup_generated_artifacts = !is_git_deploy
-        && !is_file_deploy
+    let cleanup_generated_artifacts = uses_build_artifact
         && !config.skip_build
         && release_artifact.is_none()
         && !is_self_deploy(component);
@@ -166,7 +165,7 @@ pub(crate) fn prepare_component_deploy(
     let mut build_timing = None;
     let mut build_ran = false;
     let mut build_exit_code = Some(0);
-    if !(is_git_deploy || is_file_deploy || config.skip_build || release_artifact.is_some()) {
+    if uses_build_artifact && !config.skip_build && release_artifact.is_none() {
         match build::build_component_for_deploy(component) {
             Ok((output, code)) => {
                 build_exit_code = Some(code);
@@ -252,7 +251,7 @@ pub(crate) fn prepare_component_deploy(
             }
         };
 
-    let artifact_path = if is_git_deploy {
+    let artifact_path = if deploy.is_command_deploy() || is_git_deploy {
         None
     } else if is_file_deploy {
         validate_preflight_file_artifact(
@@ -311,7 +310,9 @@ pub(crate) fn prepare_component_deploy(
 
     // Capture provenance now, while the source tree is at the built state and the
     // artifact still exists on disk (it may be cleaned up after a successful deploy).
-    let build_source = if is_git_deploy {
+    let build_source = if deploy.is_command_deploy() {
+        BuildSource::HostCommand
+    } else if is_git_deploy {
         BuildSource::GitPush
     } else if is_file_deploy {
         BuildSource::FileCopy
@@ -434,6 +435,10 @@ pub(crate) fn execute_preflighted_component_deploy(
 
     // Dispatch by deploy strategy
     let strategy = component.deploy_strategy.as_deref().unwrap_or("rsync");
+
+    if strategy == "command" {
+        return execute_command_deploy(prepared, ctx, base_path, project, observation);
+    }
 
     if strategy == "git" {
         return execute_git_deploy(GitDeployInput {

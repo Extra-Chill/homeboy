@@ -60,6 +60,15 @@ pub(super) fn run_check_mode(input: CheckModeInput<'_>) -> DeployOrchestrationRe
     let mut results: Vec<ComponentDeployResult> = components
         .iter()
         .map(|c| {
+            if c.deploy_config().is_command_deploy() {
+                let local = local_versions.get(&c.id).cloned();
+                let remote = remote_versions.get(&c.id).cloned();
+                let status = super::super::types::compare_deployed_versions(local.as_deref(), remote.as_deref());
+                return ComponentDeployResult::new_for_project(c, project, base_path)
+                    .with_status("checked")
+                    .with_versions(local, remote)
+                    .with_component_status(status);
+            }
             let mut status =
                 calculate_component_status_with_git_cache(c, remote_versions, &mut git_probe_cache);
             let release_state = calculate_release_state(c);
@@ -311,6 +320,7 @@ pub(super) fn run_release_package_preview(
     base_path: &str,
     config: &DeployConfig,
     store: &mut ReleaseArtifactStore,
+    command_targets: &crate::command_target::CommandTargets,
 ) -> Result<DeployOrchestrationResult> {
     let mut results = Vec::with_capacity(planned.components.len());
     for component in &planned.components {
@@ -334,6 +344,7 @@ pub(super) fn run_release_package_preview(
                     project,
                     base_path,
                     config,
+                    command_targets,
                 )?
                 .results,
             );
@@ -409,6 +420,7 @@ pub(super) fn run_dry_run_mode(
     project: &Project,
     base_path: &str,
     config: &DeployConfig,
+    command_targets: &crate::command_target::CommandTargets,
 ) -> Result<DeployOrchestrationResult> {
     let mut git_probe_cache = GitProbeCache::default();
     let results: Vec<ComponentDeployResult> = components
@@ -459,7 +471,12 @@ pub(super) fn run_dry_run_mode(
                     result.remote_path.as_deref().unwrap_or("unresolved")
                 ));
             }
-            if let Some(deploy_ref) = planned_deploy_ref(c, config)? {
+            let deploy_ref = if let Some(target) = command_targets.get(&c.id) {
+                Some(target.tag.clone())
+            } else {
+                planned_deploy_ref(c, config)?
+            };
+            if let Some(deploy_ref) = deploy_ref {
                 result = result.with_deployed_ref(deploy_ref);
             }
             if config.expected_version.is_some() && config.requested_ref_for(&c.id).is_none() {
@@ -519,7 +536,7 @@ fn with_dry_run_artifact_plan(
     let deploy_config = component.deploy_config();
     let is_git_deploy = deploy_config.is_git_deploy();
     let is_file_deploy = deploy_config.is_file_deploy();
-    if is_git_deploy || is_file_deploy {
+    if !deploy_config.uses_build_artifact() {
         return result;
     }
 
@@ -702,6 +719,7 @@ mod tests {
             &Project::default(),
             "/srv/site",
             &config,
+            &HashMap::new(),
         )
         .expect("dry-run plan");
         let evidence = &result.results[0];
@@ -770,6 +788,7 @@ mod tests {
                 &Project::default(),
                 "/srv/site",
                 &config,
+                &HashMap::new(),
             )
             .expect("dry-run plan")
             .results
@@ -837,6 +856,7 @@ mod tests {
                 &project,
                 "/srv/site",
                 config,
+                &HashMap::new(),
             )
             .expect("dry-run plan")
         };
@@ -908,6 +928,7 @@ mod tests {
             &Project::default(),
             "/srv/site",
             &config,
+            &HashMap::new(),
         )
         .expect("multi-ref dry-run plan");
 
@@ -931,6 +952,7 @@ mod tests {
             &Project::default(),
             "/srv/site",
             &invalid_config,
+            &HashMap::new(),
         )
         .expect_err("an unresolved member ref must fail before any mutation");
         assert!(error.message.contains("missing-ref"));
@@ -998,6 +1020,7 @@ mod tests {
             &Project::default(),
             "/srv/site",
             &config,
+            &HashMap::new(),
         )
         .expect("dry-run plan");
         let evidence = &result.results[0];
@@ -1079,6 +1102,7 @@ mod tests {
                     }),
                     ..Default::default()
                 },
+                &HashMap::new(),
             )
             .expect("changelog lookup must not fail planning");
             let row = &result.results[0];
@@ -1212,6 +1236,7 @@ mod tests {
             &Project::default(),
             "/srv/site",
             &config,
+            &HashMap::new(),
         )
         .expect("dry-run must report rather than refuse a remote-newer version");
         assert_eq!(planned.results[0].status, "failed");
@@ -1237,6 +1262,7 @@ mod tests {
                 allow_downgrade: true,
                 ..config
             },
+            &HashMap::new(),
         )
         .expect("explicit rollback can be planned");
         assert_eq!(allowed.results[0].status, "planned");

@@ -43,7 +43,7 @@ pub(crate) fn previews_release_packages(project: &Project, config: &DeployConfig
 }
 
 pub(crate) fn uses_release_package(component: &Component) -> bool {
-    !component.deploy_config().is_git_deploy() && !component.is_file_component()
+    component.deploy_config().uses_build_artifact() && !component.is_file_component()
 }
 
 /// Detach each artifact component from its checkout so every deploy decision
@@ -248,8 +248,11 @@ mod tests {
         for (installed, ready) in [("0.88.0", false), ("0.87.0", true)] {
             let remote =
                 std::collections::HashMap::from([(component.id.clone(), installed.to_string())]);
-            let steps =
-                crate::planning::plan_outdated_steps(std::slice::from_ref(component), &remote);
+            let steps = crate::planning::plan_outdated_steps(
+                std::slice::from_ref(component),
+                &remote,
+                &Default::default(),
+            );
             assert_eq!(
                 steps[0].status == homeboy_core::plan::PlanStepStatus::Ready,
                 ready,

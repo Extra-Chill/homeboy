@@ -214,7 +214,11 @@ pub(super) fn guard_checkout_required_selectors(
 
     let missing: Vec<&str> = components
         .iter()
-        .filter(|component| !component.is_file_component() && !component.has_local_checkout())
+        .filter(|component| {
+            !(component.is_file_component()
+                || component.has_local_checkout()
+                || config.check && component.deploy_config().is_command_deploy())
+        })
         .map(|component| component.id.as_str())
         .collect();
     if missing.is_empty() {
@@ -247,7 +251,10 @@ pub(super) fn local_build_components<V>(
 ) -> Vec<Component> {
     components
         .iter()
-        .filter(|component| !resolved_release_artifacts.contains_key(&component.id))
+        .filter(|component| {
+            !component.deploy_config().is_command_deploy()
+                && !resolved_release_artifacts.contains_key(&component.id)
+        })
         .cloned()
         .collect()
 }

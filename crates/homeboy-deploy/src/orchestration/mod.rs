@@ -245,7 +245,7 @@ pub(super) fn prepare_components(
             message,
             None,
             Some(vec![
-                "A component is deployable when it has a buildArtifact, an extension that resolves an artifact_pattern, or deploy_strategy: \"git\".".to_string(),
+                "A component is deployable when it has a buildArtifact, an extension that resolves an artifact_pattern, or deploy_strategy: \"git\", \"file\", or \"command\".".to_string(),
                 "If the component builds via an extension, declare that extension in its homeboy.json (e.g. \"extensions\": { \"<ext>\": {} }) so the artifact can be resolved.".to_string(),
                 "Sync the component's homeboy.json config into the project: homeboy project components attach-path <project> <local_path>.".to_string(),
                 "Inspect the effective config with: homeboy component show <id>".to_string(),
@@ -263,6 +263,7 @@ pub(super) fn prepare_components(
         selection_config.outdated = false;
         selection_config.all = true;
     }
+    let command_targets = crate::command_target::resolve_targets(&loaded.deployable, config)?;
     let planned = plan_components(
         &selection_config,
         &loaded.deployable,
@@ -270,6 +271,7 @@ pub(super) fn prepare_components(
         &project,
         base_path,
         &ctx.client,
+        &command_targets,
     )?;
     if preview_release_packages {
         let shipping = planned
@@ -287,6 +289,7 @@ pub(super) fn prepare_components(
             base_path,
             &effective_config,
             &mut artifacts.release_artifacts,
+            &command_targets,
         )?;
         let unresolved = extension_skipped_results(&loaded.extension_skipped, &project, base_path);
         result.summary.skipped += unresolved.len() as u32;
@@ -457,7 +460,7 @@ pub(super) fn prepare_components(
     // Gather versions. A component resolved without a local checkout falls
     // back to the version implied by its GitHub repository's latest release
     // tag (#14782) — the only "local" version authority it has.
-    let mut local_versions = deploy_local_versions(&components, config);
+    let mut local_versions = deploy_local_versions(&components, config, &command_targets);
     let local_build_components = local_build_components(&components, &resolved_release_artifacts);
     version::validate_component_versions(&local_build_components)?;
     // `--outdated` planning already probed these components; reuse that pass
@@ -476,6 +479,7 @@ pub(super) fn prepare_components(
         || config.behind_upstream
         || config.dry_run
         || config.check
+        || !command_targets.is_empty()
         || !local_build_components.is_empty()
     {
         let started = Instant::now();
@@ -526,6 +530,7 @@ pub(super) fn prepare_components(
             &project,
             base_path,
             config,
+            &command_targets,
         )?;
         attach_version_sources(&mut result, &components);
         return Ok(PreparedDeployment::Complete(result));
@@ -669,7 +674,7 @@ pub(super) fn prepare_components(
         }
     }
 
-    local_versions = deploy_local_versions(&components, config);
+    local_versions = deploy_local_versions(&components, config, &command_targets);
 
     // Build and validate every local artifact before the first remote write.
     if let Some(observation) = observation {
@@ -866,6 +871,8 @@ pub(super) fn prepare_components(
         let exact_ref_identity = exact_ref_identities.get(&component.id);
         let deployed_ref = if let Some(identity) = exact_ref_identity {
             Some(identity.requested_ref.clone())
+        } else if let Some(target) = command_targets.get(&component.id) {
+            Some(target.tag.clone())
         } else if let Some(artifact) = resolved_release_artifacts.get(&component.id) {
             Some(match artifact.commit.as_deref() {
                 Some(commit) => format!("{} ({commit})", artifact.tag),
@@ -1062,6 +1069,7 @@ pub(super) fn apply_prepared_components(
     let mut results: Vec<ComponentDeployResult> = vec![];
     let mut succeeded: u32 = 0;
     let mut failed: u32 = 0;
+    let mut deferred: u32 = 0;
 
     for prepared in prepared_deployments.iter() {
         let component = &prepared.component;
@@ -1174,6 +1182,8 @@ pub(super) fn apply_prepared_components(
 
         if result.status == "deployed" {
             succeeded += 1;
+        } else if result.status == "deferred" {
+            deferred += 1;
         } else {
             failed += 1;
         }
@@ -1245,7 +1255,7 @@ pub(super) fn apply_prepared_components(
     // released version stayed live on the target for hours with the run
     // reporting unqualified success (Extra-Chill/extrachill-network#244).
     let skipped_results = extension_skipped_results(&extension_skipped, &project, base_path);
-    let skipped = skipped_results.len() as u32;
+    let skipped = skipped_results.len() as u32 + deferred;
     results.extend(skipped_results);
 
     let mut result = DeployOrchestrationResult {
@@ -1353,13 +1363,17 @@ fn attach_version_sources(result: &mut DeployOrchestrationResult, components: &[
 fn deploy_local_versions(
     components: &[Component],
     config: &DeployConfig,
+    command_targets: &crate::command_target::CommandTargets,
 ) -> HashMap<String, String> {
     components
         .iter()
         .filter_map(|component| {
             let version = match config.pinned_release_asset(&component.id) {
                 Some(pin) => pin.version.clone(),
-                None => local_deploy_version(component),
+                None => command_targets
+                    .get(&component.id)
+                    .map(|target| target.version.clone())
+                    .or_else(|| local_deploy_version(component)),
             };
             version.map(|version| (component.id.clone(), version))
         })
@@ -3536,6 +3550,7 @@ if [ "$status" = 1 ]; then printf '\n200'; fi
             &Project::default(),
             "",
             &config,
+            &HashMap::new(),
         )
         .expect("default dry-run should plan the latest deploy tag");
 
@@ -3571,6 +3586,7 @@ if [ "$status" = 1 ]; then printf '\n200'; fi
             &Project::default(),
             "",
             &config,
+            &HashMap::new(),
         )
         .expect("--head dry-run should plan the current branch");
 
@@ -3655,6 +3671,7 @@ if [ "$status" = 1 ]; then printf '\n200'; fi
             &Project::default(),
             "",
             &config,
+            &HashMap::new(),
         )
         .expect("unchanged attachment must reach exact-ref dry-run planning");
 
@@ -4593,6 +4610,7 @@ if [ "$status" = 1 ]; then printf '\n200'; fi
                     dry_run: true,
                     ..config.clone()
                 },
+                &HashMap::new(),
             )
             .expect("dry-run plan");
             assert_eq!(

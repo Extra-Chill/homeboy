@@ -435,6 +435,8 @@ pub(crate) enum BuildSource {
     GitPush,
     /// Source files were copied directly via the `file` deploy strategy.
     FileCopy,
+    /// The host applies the selected release without a local payload.
+    HostCommand,
 }
 
 /// The deploy lifecycle phase in which the reported build ran.

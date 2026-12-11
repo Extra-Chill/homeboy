@@ -2,8 +2,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
 use super::config::{
-    is_default_github_config, ArtifactInput, CleanupArtifactDeclaration, ComponentDeployConfig,
-    ComponentReleaseConfig, ComponentScriptsConfig, DependencyStackEdge,
+    is_default_github_config, ArtifactInput, CleanupArtifactDeclaration, CommandDeployConfig,
+    ComponentDeployConfig, ComponentReleaseConfig, ComponentScriptsConfig, DependencyStackEdge,
     DeploymentProviderAttachment, GitDeployConfig, GithubConfig, PackageArtifact, ScopeConfig,
     ScopedExtensionConfig, VersionTarget,
 };
@@ -177,6 +177,8 @@ pub struct Component {
     pub deploy_strategy: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub git_deploy: Option<GitDeployConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command_deploy: Option<CommandDeployConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deployment_provider: Option<DeploymentProviderAttachment>,
     /// Git remote URL for the component's source repository (e.g., GitHub URL).
@@ -323,6 +325,7 @@ impl Component {
             remote_owner: None,
             deploy_strategy: None,
             git_deploy: None,
+            command_deploy: None,
             deployment_provider: None,
             remote_url: None,
             github: GithubConfig::default(),
@@ -403,6 +406,7 @@ impl Component {
             remote_owner: self.remote_owner.as_deref(),
             deploy_strategy: self.deploy_strategy.as_deref(),
             git_deploy: self.git_deploy.as_ref(),
+            command_deploy: self.command_deploy.as_ref(),
             remote_url: self.remote_url.as_deref(),
             cli_path: self.cli_path.as_deref(),
             artifact_inputs: &self.artifact_inputs,
