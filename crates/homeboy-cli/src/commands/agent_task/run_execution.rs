@@ -53,9 +53,9 @@ pub(crate) fn prepare_cook_request(
     args.gates.snapshot_file_inputs()?;
     args.repro.snapshot_file_inputs()?;
     // Admission judges the operator's request, exactly as the CLI entry check
-    // does, so preview and the real run share one verdict (#19773). Component
-    // default gates are added afterwards and never satisfy the publication
-    // gate requirement.
+    // does. Preview shares the checks except that it can disclose a missing
+    // publication gate without refusing to resolve the plan. Component default
+    // gates are added afterwards and never satisfy that requirement.
     let repository = validate_cook_admission(args, provenance)?;
     let component = repository.as_ref().map(|repo| &repo.component);
     super::run_linked_components::validate_cook_workspace_placeholders(
@@ -172,6 +172,14 @@ fn validate_cook_reviewer_visible_gates(args: &AgentTaskCookArgs) -> homeboy::co
     )
 }
 
+/// Whether a finalizing Cook is missing a declared or inferable publication gate.
+pub(super) fn cook_needs_publication_gate(args: &AgentTaskCookArgs) -> bool {
+    !args.gates.has_deterministic_gate()
+        && !args.repro.is_declared()
+        && !args.no_finalize
+        && !super::run_test_gate::cook_infers_test_gate(args)
+}
+
 fn validate_cook_request(
     args: &AgentTaskCookArgs,
     provenance: Option<&crate::cli_surface::CommandArgumentProvenance>,
@@ -264,11 +272,7 @@ fn validate_cook_request(
         &dispatch.tasks,
         dispatch.core.tasks_json.as_deref(),
     )?;
-    if !args.gates.has_deterministic_gate()
-        && !args.repro.is_declared()
-        && !args.no_finalize
-        && !super::run_test_gate::cook_infers_test_gate(args)
-    {
+    if !args.preview && cook_needs_publication_gate(args) {
         return Err(missing_cook_verify_gate_error());
     }
     validate_cook_reviewer_visible_gates(args)?;

@@ -321,7 +321,7 @@ fn apply_single_component_test_gate(
     let admitted_on_inference =
         !args.gates.has_deterministic_gate() && !args.repro.is_declared() && !args.no_finalize;
     let gates = super::run_test_gate::single_component_test_gates(args, component);
-    if gates.is_empty() && admitted_on_inference {
+    if gates.is_empty() && admitted_on_inference && !args.preview {
         return Err(missing_cook_verify_gate_error());
     }
     for gate in gates {

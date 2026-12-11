@@ -36,6 +36,9 @@ pub(crate) fn preview_cook(
     // validation, so preserve its precedence over backend guidance.
     validate_cook_source_authority(&args, provenance)?;
     bind_cook_preview_lifecycle(&mut args);
+    // Component defaults added during preparation cannot authorize publication.
+    let missing_gate_warning = super::run_execution::cook_needs_publication_gate(&args)
+        .then(|| missing_cook_verify_gate_error().message);
     let repository = prepare_cook_request(&mut args, provenance)?;
     let skipped_default_gates = caller_skipped_component_default_gates(
         &args,
@@ -125,7 +128,12 @@ pub(crate) fn preview_cook(
         } else {
             0
         };
-        let mut resolved = cook_preview_resolved_request(&args, placement, &skipped_default_gates);
+        let mut resolved = cook_preview_resolved_request(
+            &args,
+            placement,
+            &skipped_default_gates,
+            missing_gate_warning.as_deref(),
+        );
         resolved["base_preparation"] = provision["base_preparation"].clone();
         resolved["workspace"] = provision;
         apply_preview_worktree_capacity(
@@ -256,7 +264,12 @@ pub(crate) fn preview_cook(
         .first()
         .map(|task| serde_json::to_value(&task.executor).unwrap_or(Value::Null))
         .unwrap_or(Value::Null);
-    let mut resolved = cook_preview_resolved_request(&args, placement, &skipped_default_gates);
+    let mut resolved = cook_preview_resolved_request(
+        &args,
+        placement,
+        &skipped_default_gates,
+        missing_gate_warning.as_deref(),
+    );
     resolved["base_preparation"] = provision["base_preparation"].clone();
     resolved["workspace"] = provision;
     apply_preview_worktree_capacity(
@@ -816,6 +829,7 @@ pub(super) fn cook_preview_resolved_request(
     args: &AgentTaskCookArgs,
     placement: Value,
     skipped_component_default_gates: &[String],
+    missing_gate_warning: Option<&str>,
 ) -> Value {
     let gate_entries = cook_preview_gate_entries(args);
     let private_gates = gate_entries
@@ -845,6 +859,7 @@ pub(super) fn cook_preview_resolved_request(
             "public": gate_entries.len() - private_gates,
             "private": private_gates,
             "entries": gate_entries,
+            "missing_gate_warning": missing_gate_warning,
             "extension_inputs": args.gates.gate_extension_inputs,
             "toolchain_check": "Gate executables are resolved at preview; declared toolchain probes run when the Cook is submitted",
             // The effective per-gate limits a Lab runner enforces (#15792).

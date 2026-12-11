@@ -318,6 +318,7 @@ fn check_gates_preview_fails_on_a_gate_red_on_base() {
                 "fix/check-gates",
                 "--prompt",
                 "Change the fixture",
+                "--human",
                 "--no-finalize",
                 "--verify",
                 gate,
@@ -437,10 +438,8 @@ fn unresolved_backend_preview_binds_stable_replay_lifecycle_without_mutation() {
     );
 }
 
-/// A Cook preview is read by an operator: stdout carries the human plan by
-/// default, while `--output` keeps the full JSON command envelope (#20294).
 #[test]
-fn cook_preview_prints_human_summary_by_default() {
+fn cook_preview_requires_no_gate_and_emits_one_json_document() {
     let home = tempfile::tempdir().expect("home");
     let output_dir = tempfile::tempdir().expect("output directory");
     let output_path = output_dir.path().join("preview.json");
@@ -448,54 +447,45 @@ fn cook_preview_prints_human_summary_by_default() {
     let repository = tempfile::tempdir().expect("repository");
     let repo = repository.path().join("repo");
     initialize_git_repository(&repo);
-    let output = Command::new(homeboy_bin())
-        .current_dir(&repo)
-        .env("PATH", path)
-        .env("HOME", home.path())
-        .env("XDG_CONFIG_HOME", home.path().join(".config"))
-        .env("XDG_DATA_HOME", home.path().join(".local/share"))
-        .env("HOMEBOY_NO_UPDATE_CHECK", "1")
-        .args([
-            "--output",
-            output_path.to_str().expect("output path"),
-            "agent-task",
-            "cook",
-            "--preview",
-            "--repo",
-            repo.to_str().unwrap(),
-            "--task-url",
-            "https://github.com/Extra-Chill/homeboy/issues/20294",
-            "--head",
-            "fix/20294-human-preview",
-            "--base",
-            "main",
-            "--backend",
-            "pi",
-            "--prompt",
-            "Print the preview plan.",
-            "--verify",
-            "true",
-            "--no-finalize",
-        ])
-        .output()
-        .expect("run Cook preview");
+    let preview = |extra: &[&str]| {
+        Command::new(homeboy_bin())
+            .current_dir(&repo)
+            .env("PATH", &path)
+            .env("HOME", home.path())
+            .env("XDG_CONFIG_HOME", home.path().join(".config"))
+            .env("XDG_DATA_HOME", home.path().join(".local/share"))
+            .env("HOMEBOY_NO_UPDATE_CHECK", "1")
+            .args([
+                "--placement",
+                "local",
+                "agent-task",
+                "cook",
+                "--preview",
+                "--repo",
+                repo.to_str().unwrap(),
+                "--head",
+                "fix/preview-routing",
+                "--base",
+                "main",
+                "--backend",
+                "pi",
+                "--prompt",
+                "Inspect the preview route.",
+            ])
+            .args(extra)
+            .output()
+            .expect("run Cook preview")
+    };
 
-    let stdout = String::from_utf8(output.stdout).expect("preview stdout");
-    assert_eq!(
-        output.status.code(),
-        Some(0),
-        "stdout: {stdout}\nstderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(stdout.starts_with("Cook preview"), "{stdout}");
+    let output = preview(&[]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        serde_json::from_str::<Value>(&stdout).is_err(),
-        "preview stdout must not be JSON: {stdout}"
+        output.status.success(),
+        "stdout: {stdout}\nstderr: {stderr}"
     );
-
-    let envelope: Value =
-        serde_json::from_slice(&std::fs::read(&output_path).expect("preview output"))
-            .expect("preview output JSON");
+    assert!(stderr.contains("cook_preview_progress"), "{stderr}");
+    let envelope: Value = serde_json::from_str(&stdout).expect("one JSON document on stdout");
     assert_eq!(envelope["schema"], "homeboy/command-result/v3");
     assert_eq!(envelope["command"], "agent-task");
     assert_eq!(envelope["operation"], "cook");
@@ -504,10 +494,27 @@ fn cook_preview_prints_human_summary_by_default() {
         envelope["data"]["schema"],
         "homeboy/agent-task-cook-preview/v1"
     );
-    assert!(
-        envelope["presentation"]["stdout"].is_string(),
-        "--output must carry the presentation: {envelope}"
+    let resolved = &envelope["data"]["resolved"];
+    assert_eq!(resolved["placement"]["selected"], "local");
+    assert_eq!(resolved["provider"]["backend"], "pi");
+    assert!(resolved["workspace"]["capacity"].is_object(), "{resolved}");
+    let warning = resolved["gates"]["missing_gate_warning"]
+        .as_str()
+        .expect("missing gate warning");
+    assert!(warning.contains("requires at least one deterministic --verify"));
+
+    let human = preview(&["--human", "--output", output_path.to_str().unwrap()]);
+    let stdout = String::from_utf8_lossy(&human.stdout);
+    assert!(human.status.success(), "{stdout}");
+    assert!(stdout.starts_with("Cook preview"), "{stdout}");
+    assert!(stdout.contains(&format!("Warning: {warning}")), "{stdout}");
+    let file: Value = serde_json::from_slice(&std::fs::read(&output_path).expect("preview output"))
+        .expect("preview output JSON");
+    assert_eq!(
+        file["data"]["resolved"]["gates"]["missing_gate_warning"],
+        warning
     );
+    assert!(file["presentation"]["stdout"].is_string(), "{file}");
 }
 
 #[test]
@@ -551,6 +558,7 @@ fn cook_preview_lists_file_and_injected_gate_sources() {
                 "agent-task",
                 "cook",
                 "--preview",
+                "--human",
                 "--repo",
                 "repo",
                 "--head",

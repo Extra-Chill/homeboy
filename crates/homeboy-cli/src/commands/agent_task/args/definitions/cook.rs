@@ -1987,8 +1987,8 @@ pub struct AgentTaskCookArgs {
     #[arg(long, hide = true)]
     pub attempt_plan: Option<String>,
     /// Resolve the Cook plan and validate static inputs without creating a run
-    /// or provisioning a worktree. Prints the human plan with a replayable
-    /// command; `--output <path>` writes JSON.
+    /// or provisioning a worktree. No verification gate is required. Prints
+    /// one JSON result with replay arguments; use `--human` for a summary.
     #[arg(long)]
     pub preview: bool,
     /// With --preview, run the declared gates once on the resolved base in a

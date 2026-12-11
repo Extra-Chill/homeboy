@@ -20,10 +20,15 @@ For submission, status, evidence, and publication examples, see the
 [Cook workflow](../workflows/cook-a-change.md). Use `--no-finalize` to stop
 before publication. Reworking a PR preserves its observed draft or ready state.
 
-`agent-task cook --preview` resolves the plan without creating a run and prints
-the human plan (placement, provider, model, destination, gates, replay) on
-stdout. `--output <path>` writes the full JSON command envelope; the preview's
-fields named below (`resolved.*`, `replay_argv`) are read from that file.
+`agent-task cook --preview` resolves the component, provider, placement, and
+workspace capacity without creating a run. Stdout contains one JSON command
+envelope; progress events go to stderr. The preview fields (`resolved.*`,
+`replay_argv`) are under `data`. Use `--human` for the text summary or
+`--output <path>` to also write the JSON envelope to a file.
+
+`--verify` is not required to preview. If a finalizing Cook would be refused
+because it has no qualifying gate, `data.resolved.gates.missing_gate_warning`
+explains what to add before running it for real.
 
 `--preview --check-gates` also runs the declared gates once on the resolved
 base, in a throwaway checkout, before any provider work. Repro and bench gates
