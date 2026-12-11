@@ -27,6 +27,8 @@ pub enum CandidateGateProof {
     Replaced { authorization: String },
     /// An externally produced, operator-authorized promotion report.
     External { authorization: String },
+    /// Draft publication with explicit evidence, without treating failed gates as passed.
+    InfrastructureWaiver,
 }
 
 /// What the candidate delivers, from its review form and publication receipts.
@@ -55,6 +57,7 @@ pub enum CandidateProofRefusal {
     UnprovenGates {
         run_id: String,
         blocking_gate: Option<String>,
+        baseline_red: bool,
     },
     /// Durable state could not be read.
     Store(Error),
@@ -78,8 +81,17 @@ impl From<CandidateProofRefusal> for Error {
             CandidateProofRefusal::UnprovenGates {
                 run_id,
                 blocking_gate,
+                baseline_red,
             } => {
-                let regate = super::regate_recovery_command(&run_id);
+                let [mut regate, mut alternative] =
+                    super::CookRecoveryStep::candidate_regate_actions(&run_id);
+                if baseline_red {
+                    regate = super::baseline_red_regate_command(&run_id);
+                    alternative = format!(
+                        "homeboy agent-task recover {} --regate --reason '<TEXT>'",
+                        homeboy_core::error::posix_quote_arg(&run_id)
+                    );
+                }
                 let status = format!(
                     "homeboy agent-task status {}",
                     homeboy_core::error::posix_quote_arg(&run_id)
@@ -90,10 +102,10 @@ impl From<CandidateProofRefusal> for Error {
                 Error::validation_invalid_argument(
                     "cook_delivery.artifacts.promotion.status",
                     format!(
-                        "candidate gates are not finalization-eligible{gate}; inspect them with `{status}`, then re-verify the candidate: `{regate}`"
+                        "candidate gates are not finalization-eligible{gate}; inspect them with `{status}`, then re-verify the candidate with `{regate}` or `{alternative}`"
                     ),
                     Some(run_id),
-                    Some(vec![regate, status]),
+                    Some(vec![regate, alternative, status]),
                 )
             }
             CandidateProofRefusal::Store(error) => error,
@@ -111,6 +123,7 @@ pub(crate) fn candidate_gate_proof(
     if !promotion.finalization_eligible() {
         return Err(CandidateProofRefusal::UnprovenGates {
             run_id: run_id.to_string(),
+            baseline_red: promotion.baseline_red_gates().next().is_some(),
             blocking_gate: promotion
                 .finalization_blocking_gates()
                 .next()
@@ -174,6 +187,23 @@ pub(super) fn candidate_proof_in_store(
     store: &agent_task_lifecycle::AgentTaskLifecycleStore,
     current_promotion: Option<&AgentTaskPromotionReport>,
 ) -> Result<CandidateProof, CandidateProofRefusal> {
+    derive_candidate_proof(run_id, store, current_promotion, false)
+}
+
+pub(super) fn recovery_candidate_proof(
+    run_id: &str,
+    store: &agent_task_lifecycle::AgentTaskLifecycleStore,
+    operator_evidence: bool,
+) -> Result<CandidateProof, CandidateProofRefusal> {
+    derive_candidate_proof(run_id, store, None, operator_evidence)
+}
+
+fn derive_candidate_proof(
+    run_id: &str,
+    store: &agent_task_lifecycle::AgentTaskLifecycleStore,
+    current_promotion: Option<&AgentTaskPromotionReport>,
+    operator_evidence: bool,
+) -> Result<CandidateProof, CandidateProofRefusal> {
     let no_candidate = || CandidateProofRefusal::NoCandidate {
         run_id: run_id.to_string(),
     };
@@ -183,11 +213,21 @@ pub(super) fn candidate_proof_in_store(
         None => super::cook_promotion::persisted_promotion_for_attempt_in_store(store, run_id)?
             .ok_or_else(no_candidate)?,
     };
-    let gates = candidate_gate_proof(run_id, &promotion)?;
+    let gates = if operator_evidence
+        && promotion.infrastructure_only_blocking_gates()
+        && promotion.status.applied_without_passing_verdict()
+        && promotion.candidate.is_some()
+        && !promotion.changed_files.is_empty()
+    {
+        CandidateGateProof::InfrastructureWaiver
+    } else {
+        candidate_gate_proof(run_id, &promotion)?
+    };
     // Recovery never re-runs gates, so it reads the status the same rule
     // normalizes: an applied candidate, or a verified one that changed files.
     let status = promotion.gate_outcome().status;
     if recovering
+        && gates != CandidateGateProof::InfrastructureWaiver
         && !(status == AgentTaskPromotionStatus::Applied
             || (status == AgentTaskPromotionStatus::VerifiedNoChanges
                 && !promotion.changed_files.is_empty()))

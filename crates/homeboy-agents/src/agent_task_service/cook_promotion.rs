@@ -1117,15 +1117,51 @@ pub(crate) fn applied_candidate_needs_replacement_gates(
         && !promotion.finalization_eligible()
 }
 
-/// Records green verification produced after an infrastructure-invalid gate
+pub(super) fn record_external_gate_proof(
+    run_id: &str,
+    proof: &super::CookExternalProof,
+) -> Result<AgentTaskPromotionReport> {
+    if proof.operator.trim().is_empty()
+        || proof.report_sha256.len() != 64
+        || !proof
+            .report_sha256
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err(Error::invalid_argument_for(
+            "promotion",
+            "external proof requires an operator and a report SHA-256 digest",
+            run_id,
+        ));
+    }
+    record_replacement_gate_proof_inner(
+        run_id,
+        (*proof.promotion).clone(),
+        ReplacementGateProofKind::External,
+        proof.authorization.clone(),
+        Some(proof),
+    )
+}
+
+/// Records green verification produced after a gate
 /// failure without rewriting the original promotion evidence. The replacement
 /// must describe the exact already-applied candidate, so recovery never
 /// re-applies a patch or silently broadens its verification scope.
 pub fn record_replacement_gate_proof(
     run_id: &str,
+    replacement: AgentTaskPromotionReport,
+    kind: ReplacementGateProofKind,
+    authorization: String,
+) -> Result<AgentTaskPromotionReport> {
+    record_replacement_gate_proof_inner(run_id, replacement, kind, authorization, None)
+}
+
+fn record_replacement_gate_proof_inner(
+    run_id: &str,
     mut replacement: AgentTaskPromotionReport,
     kind: ReplacementGateProofKind,
     authorization: String,
+    external: Option<&super::CookExternalProof>,
 ) -> Result<AgentTaskPromotionReport> {
     let original = persisted_promotion_for_attempt(run_id)?.ok_or_else(|| {
         Error::validation_invalid_argument(
@@ -1200,7 +1236,14 @@ pub fn record_replacement_gate_proof(
         "worktree": replacement.to_worktree != original.to_worktree,
         "changed_files": replacement.changed_files != original.changed_files,
         "verified_base": replacement.verified_base != original.verified_base,
-        "candidate": !same_candidate,
+        "candidate": !same_candidate || (external.is_some() && (
+            original.candidate.as_ref().is_none_or(|candidate| {
+                replacement.provenance["candidate_checkout"]["commit"] != candidate.candidate_sha
+                    || replacement.provenance["candidate_checkout"]["tree"] != candidate.tree_sha
+            }) || replacement.candidate != original.candidate
+            || replacement.provenance.get("candidate") != original.provenance.get("candidate")
+            || replacement.source.task_id != original.source.task_id
+        )),
     });
     if drifted
         .as_object()
@@ -1248,6 +1291,7 @@ pub fn record_replacement_gate_proof(
         })?);
     let reason = match original.status {
         AgentTaskPromotionStatus::VerificationPending => "interrupted_original_verification",
+        _ if external.is_some() => "operator_override",
         _ => "infrastructure_invalid_original_gates",
     };
     replacement.provenance["replacement_gate_proof"] = serde_json::json!({
@@ -1274,6 +1318,15 @@ pub fn record_replacement_gate_proof(
             "environment": gate.environment,
         })).collect::<Vec<_>>(),
     });
+    if let Some(external) = external {
+        replacement.provenance["replacement_gate_proof"]["operator_override"] = json!({
+            "operator": external.operator,
+            "reason": external.authorization,
+            "report_sha256": external.report_sha256,
+            "candidate_sha": original.candidate.as_ref().map(|candidate| &candidate.candidate_sha),
+            "gate_ids": original.finalization_blocking_gates().map(|gate| &gate.id).collect::<Vec<_>>(),
+        });
+    }
     agent_task_lifecycle::record_promotion(
         run_id,
         serde_json::to_value(&replacement)
@@ -2491,6 +2544,11 @@ pub(super) fn draft_publication_gap(
     supplied_form: bool,
     title_policy: crate::agent_task_review_dossier::PrTitlePolicy,
 ) -> Result<Option<String>> {
+    if promotion.infrastructure_only_blocking_gates() {
+        return Ok(Some(
+            "Deterministic verification did not complete: gate infrastructure failed".into(),
+        ));
+    }
     if promotion.status
         == crate::agent_task_promotion::AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed)
     {
@@ -2608,7 +2666,18 @@ fn publish_cook_finalization<B: AgentTaskPrFinalizationBackend + ?Sized>(
         }
         Ok(())
     })?;
-    let value = serde_json::to_value(&report).unwrap_or(Value::Null);
+    let mut value = serde_json::to_value(&report).unwrap_or(Value::Null);
+    if let Some(override_receipt) = promotion
+        .provenance
+        .pointer("/replacement_gate_proof/operator_override")
+    {
+        value["operator_override"] = override_receipt.clone();
+    }
+    if let Some(acceptance) =
+        receipt.filter(|receipt| receipt.value.get("infrastructure_gates").is_some())
+    {
+        value["operator_acceptance"] = acceptance.value.clone();
+    }
     lifecycle_store.record_cook_finalization(run_id, value.clone())?;
     Ok(value)
 }
@@ -2813,6 +2882,9 @@ fn cook_finalization_options_with_receipt(
     let review_profile = resolve_review_profile(component_id.as_deref(), &path)?;
     let title_policy =
         crate::agent_task_review_dossier::PrTitlePolicy::from_plan(&options.identity.initial_plan);
+    let infrastructure_waiver =
+        infrastructure_acceptance(lifecycle_store, successful_run_id, promotion, receipt)?
+            .is_some();
     let gap = draft_publication_gap(
         lifecycle_store,
         successful_run_id,
@@ -2915,11 +2987,8 @@ fn cook_finalization_options_with_receipt(
         inherited_gate_evidence: None,
         protected_branches: options.finalization.protected_branches.clone(),
         draft_pr,
-        gate_failed_draft: options.finalization.publish_incomplete_draft
-            && promotion.status
-                == crate::agent_task_promotion::AgentTaskPromotionStatus::Gate(
-                    GateVerdict::GateFailed,
-                ),
+        gate_failed_draft: infrastructure_waiver
+            || (options.finalization.publish_incomplete_draft && failed_draft_candidate(promotion)),
         repository_integrity_evidence: promotion.repository_integrity_evidence.clone(),
     })
 }
@@ -3314,7 +3383,11 @@ pub(crate) fn publish_cook_candidate<B: AgentTaskPrFinalizationBackend + ?Sized>
             return Ok(receipt);
         }
     }
-    let proof = super::candidate_proof::candidate_proof_in_store(&run_id, lifecycle_store, None)?;
+    let proof = super::candidate_proof::recovery_candidate_proof(
+        &run_id,
+        lifecycle_store,
+        matches!(scope, RecoveryScope::OperatorAccepted(_)),
+    )?;
     let promotion = &proof.promotion;
     let mut options = super::cook_recipe::reconstruct_options_without_dispatcher(&recipe)?;
     // The operator's recovery `--title` is the operator title publication
@@ -3814,6 +3887,8 @@ fn cook_review_dossier_with_stores_and_review_form(
         crate::agent_task_review_dossier::PrTitlePolicy::from_plan(&options.identity.initial_plan);
     // Every reviewer-visible verification line derives from a passed, visible
     // gate bound to the promoted candidate; without one there is nothing to show.
+    let infrastructure_acceptance =
+        infrastructure_acceptance(lifecycle_store, successful_run_id, promotion, receipt)?;
     let gap = draft_publication_gap(
         lifecycle_store,
         successful_run_id,
@@ -3920,27 +3995,34 @@ fn cook_review_dossier_with_stores_and_review_form(
                 })
         })
     {
-        let original_gates = replacement["original_history"]["deterministic_gate_count"]
-            .as_u64()
-            .unwrap_or_default();
-        evidence.extend([
-            AgentTaskReviewEvidence {
-                summary: format!(
-                    "Recovery retained {original_gates} infrastructure-invalid gate record(s)."
-                ),
-                // The durable record is operator-only. Keep this reviewer-facing
-                // provenance as text so `enrich_dossier` does not remove it.
-                url: None,
-            },
-            AgentTaskReviewEvidence {
-                summary: format!("Replacement proof covers {gate_count} gate(s)."),
-                url: None,
-            },
-            AgentTaskReviewEvidence {
-                summary: "External proof authorized by operator.".to_string(),
-                url: None,
-            },
-        ]);
+        if let Some(override_receipt) = replacement.get("operator_override") {
+            evidence.push(gate_override_evidence(override_receipt, "External proof"));
+        } else {
+            let original_gates = replacement["original_history"]["deterministic_gate_count"]
+                .as_u64()
+                .unwrap_or_default();
+            evidence.extend([
+                AgentTaskReviewEvidence {
+                    summary: format!(
+                        "Recovery retained {original_gates} infrastructure-invalid gate record(s)."
+                    ),
+                    // The durable record is operator-only. Keep this reviewer-facing
+                    // provenance as text so `enrich_dossier` does not remove it.
+                    url: None,
+                },
+                AgentTaskReviewEvidence {
+                    summary: format!("Replacement proof covers {gate_count} gate(s)."),
+                    url: None,
+                },
+                AgentTaskReviewEvidence {
+                    summary: "Replacement verification authorized by operator.".to_string(),
+                    url: None,
+                },
+            ]);
+        }
+    }
+    if let Some(acceptance) = infrastructure_acceptance {
+        evidence.push(gate_override_evidence(&acceptance, "Infrastructure waiver"));
     }
     // A form with a publication gap (missing, invalid, or failed gates) has no
     // verdict that can prove the task (#18931).
@@ -7055,9 +7137,51 @@ mod replacement_green_gate_status_tests {
     }
 }
 
-/// Operator evidence is free text (often a multi-line list). Each non-empty
-/// line becomes one reviewer evidence entry, because a PR-body evidence
-/// summary is a single line.
+fn infrastructure_acceptance(
+    store: &agent_task_lifecycle::AgentTaskLifecycleStore,
+    run_id: &str,
+    promotion: &AgentTaskPromotionReport,
+    receipt: Option<&RecoveryPublicationReceipt>,
+) -> Result<Option<Value>> {
+    if !promotion.infrastructure_only_blocking_gates() {
+        return Ok(None);
+    }
+    let record = store.read_record(run_id)?;
+    Ok(
+        RecoveryPublicationReceipt::get(receipt, &record.metadata, "operator_acceptance")
+            .filter(|value| {
+                value.get("infrastructure_gates").is_some()
+                    && serde_json::to_value(promotion).ok().as_ref() == value.get("promotion")
+            })
+            .cloned(),
+    )
+}
+
+fn gate_override_evidence(receipt: &Value, label: &str) -> AgentTaskReviewEvidence {
+    let gates = receipt["gate_ids"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let field = |name: &str| receipt[name].as_str().unwrap_or_default();
+    let digest = receipt["report_sha256"]
+        .as_str()
+        .map(|digest| format!("; report SHA-256: {digest}"))
+        .unwrap_or_default();
+    AgentTaskReviewEvidence {
+        summary: format!(
+            "{label}: gate(s) {gates} overridden by {}. Reason: {}. Candidate: {}{digest}.",
+            field("operator"),
+            field("reason"),
+            field("candidate_sha")
+        ),
+        url: None,
+    }
+}
+
+/// Each non-empty line of operator evidence becomes a reviewer evidence entry.
 pub(super) fn operator_acceptance_evidence(text: &str) -> Vec<AgentTaskReviewEvidence> {
     text.lines()
         .map(|line| line.trim().trim_start_matches(['-', '*']).trim())

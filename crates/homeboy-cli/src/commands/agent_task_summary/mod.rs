@@ -1639,10 +1639,19 @@ fn render_status_summary(payload: &Value) -> Option<String> {
             homeboy::core::engine::shell::quote_args(&replay)
         ));
     }
-    lines.push(format!(
-        "Next: {}",
-        control_plane_next_action(payload, run_id)
-    ));
+    let next = control_plane_next_action(payload, run_id);
+    lines.push(format!("Next: {next}"));
+    if matches!(
+        string_value(payload, &["recovery", "step"]),
+        Some("repair" | "regate")
+    ) {
+        let id = string_value(payload, &["recovery", "cook_id"]).unwrap_or(run_id);
+        let [local, external] =
+            homeboy::agents::agent_task_service::CookRecoveryStep::candidate_regate_actions(id);
+        if next == local {
+            lines.push(format!("  Or record candidate-bound proof: {external}"));
+        }
+    }
     Some(finish(lines))
 }
 

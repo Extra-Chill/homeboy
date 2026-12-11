@@ -102,6 +102,15 @@ pub struct CookRecoveryNextAction {
 }
 
 impl CookRecoveryStep {
+    /// Explicit candidate-bound alternatives to provider repair.
+    pub fn candidate_regate_actions(run_id: &str) -> [String; 2] {
+        let id = homeboy_core::error::posix_quote_arg(run_id);
+        [
+            format!("homeboy agent-task recover {id} --regate --placement local"),
+            format!("homeboy agent-task recover {id} --regate --promotion @FILE --reason '<TEXT>'"),
+        ]
+    }
+
     /// Render the next command with the runner-aware `prefix`.
     pub fn next_action(&self, prefix: &str, run_id: &str) -> CookRecoveryNextAction {
         let command = |args: &[&str]| super::cook_recovery_command_with_prefix(prefix, args);
@@ -140,18 +149,14 @@ impl CookRecoveryStep {
                 "requeue the Cook from its recorded admission inputs (same task and notification route, fresh run id)".to_string(),
                 command(&["recover", run_id]),
             ),
-            Self::Repair => (
-                "start a new provider attempt with the retained gate feedback".to_string(),
-                command(&["recover", run_id]),
-            ),
+            Self::Repair | Self::Regate => {
+                let [local, external] = Self::candidate_regate_actions(run_id);
+                (format!("re-verify the existing candidate locally (use `--placement lab` if a different runner is ready), or record candidate-bound proof with `{external}`"), local)
+            }
             Self::Retry {
                 replaces_checkpoint: true,
             } => (
                 "the exact checkpoint no longer matches its destination; retry with a replacement attempt that preserves the evidence".to_string(),
-                command(&["recover", run_id]),
-            ),
-            Self::Regate => (
-                "re-run the gates on the existing candidate; add `--regate --verify '<COMMAND>'` to replace its declared verify commands, or `--regate --gate-timeout-seconds <SECONDS> --gate-no-progress-timeout-seconds <SECONDS>` to change its gate budgets".to_string(),
                 command(&["recover", run_id]),
             ),
             _ => (
@@ -815,6 +820,14 @@ impl CookRecoveryOverrides {
     }
 }
 
+/// Local account label for operator-authored recovery evidence.
+pub fn local_operator() -> String {
+    std::env::var("USER")
+        .ok()
+        .filter(|user| !user.trim().is_empty())
+        .unwrap_or_else(|| "local-operator".into())
+}
+
 /// An externally produced, candidate-bound promotion report a regate records
 /// instead of executing gates (`recover --regate --promotion`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -823,6 +836,12 @@ pub struct CookExternalProof {
     pub promotion: Box<crate::agent_task_promotion::AgentTaskPromotionReport>,
     /// Explicit operator authorization (`--reason`).
     pub authorization: String,
+    /// Invoking operator, captured before daemon admission.
+    #[serde(default)]
+    pub operator: String,
+    /// SHA-256 of the supplied report bytes.
+    #[serde(default)]
+    pub report_sha256: String,
 }
 
 /// Operator inputs for `recover --regate` (#17802). Empty inputs re-run the
@@ -1008,6 +1027,9 @@ fn regate_gate_placement(
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct CookPublishRequest {
+    /// Select publication even when no other publication inputs are supplied.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub publish: bool,
     /// Publish the agent's incomplete verdict unchanged and track remaining scope.
     pub partial: bool,
     /// Operator attestation that the incomplete acceptance has been verified.
@@ -1024,7 +1046,8 @@ pub struct CookPublishRequest {
 
 impl CookPublishRequest {
     pub fn is_empty(&self) -> bool {
-        !self.partial
+        !self.publish
+            && !self.partial
             && self.evidence.is_none()
             && self.review_form.is_none()
             && self.review_overrides.is_empty()
@@ -1141,12 +1164,7 @@ pub trait CookRecoveryPerformer {
             None
         };
         let report = match (stranded, &inputs.external_proof) {
-            (_, Some(proof)) => super::record_replacement_gate_proof(
-                run_id,
-                (*proof.promotion).clone(),
-                super::ReplacementGateProofKind::External,
-                proof.authorization.clone(),
-            )?,
+            (_, Some(proof)) => super::cook_promotion::record_external_gate_proof(run_id, proof)?,
             (Some(promoted), None)
                 if inputs.gates.is_none() || promoted.applied_with_passing_verdict() =>
             {
@@ -3458,8 +3476,36 @@ fn validate_step_inputs<'a>(
             }
         }
     }
+    if plan.step == CookRecoveryStep::Repair && publish.evidence.is_some() {
+        if let Some(record) = &record {
+            if super::cook_promotion::persisted_promotion_from_record(&plan.run_id, record)?
+                .is_some_and(|promotion| promotion.infrastructure_only_blocking_gates())
+            {
+                plan.step = selected;
+                return Ok(None);
+            }
+        }
+    }
     match &plan.step {
         step if *step == selected => Ok(None),
+        CookRecoveryStep::Repair | CookRecoveryStep::BaselineRed { .. } => {
+            let (command, guidance, suggestions) = if matches!(plan.step, CookRecoveryStep::BaselineRed { .. }) {
+                let command = baseline_red_regate_command(&plan.cook_id);
+                (command.clone(), baseline_red_next_steps(&plan.cook_id), vec![command])
+            } else {
+                let [local, external] = CookRecoveryStep::candidate_regate_actions(&plan.cook_id);
+                let guidance = format!("`{local}` (use `--placement lab` if a different runner is ready), or `{external}`");
+                (local.clone(), guidance, vec![local, external])
+            };
+            let mut error = Error::validation_invalid_argument(
+                field,
+                format!("the Cook's recovery step is `{}`; re-verify the existing candidate with {guidance}", plan.step.action_name().unwrap_or("none")),
+                Some(plan.run_id.clone()),
+                Some(suggestions),
+            );
+            error.details["next_command"] = Value::from(command);
+            Err(error)
+        }
         CookRecoveryStep::Continue { .. }
         | CookRecoveryStep::Regate
         | CookRecoveryStep::Blocked { .. }

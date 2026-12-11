@@ -1096,7 +1096,16 @@ fn attach_gate_recovery_action(
     plan: &agent_task_service::CookRecoveryPlan,
     prefix: &str,
 ) {
-    let mut action = cook_diagnose_next_action(&plan.step, prefix, &plan.run_id);
+    let candidate_regate = matches!(
+        plan.step,
+        CookRecoveryStep::Repair | CookRecoveryStep::Regate
+    );
+    let id = if candidate_regate {
+        &plan.cook_id
+    } else {
+        &plan.run_id
+    };
+    let mut action = cook_diagnose_next_action(&plan.step, prefix, id);
     let mut commands = Vec::new();
     if plan.step == CookRecoveryStep::Regate {
         if let Some(connect) = value["failure"]["next_action"].as_str() {
@@ -1108,6 +1117,10 @@ fn attach_gate_recovery_action(
     value["next_action"] = json!({"command": action.command, "description": action.label});
     if value["blocker"].is_object() {
         value["blocker"]["reason"] = json!(action.command);
+    }
+    if candidate_regate {
+        let [_, external] = CookRecoveryStep::candidate_regate_actions(&plan.cook_id);
+        commands.push(external);
     }
     value["next_commands"] = json!(commands);
     value["next_action_basis"] = json!(DIAGNOSE_ACTION_BASIS_DIAGNOSIS);
