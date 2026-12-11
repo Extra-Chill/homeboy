@@ -4,6 +4,14 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.544.5] - 2026-12-11
+
+### Changed
+- drop dead runner events and reclaim store space
+
+### Fixed
+- group Cook alerts by workflow pass and blocker
+
 ## [0.544.4] - 2026-12-11
 
 ### Fixed
