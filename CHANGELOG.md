@@ -4,6 +4,12 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.544.3] - 2026-12-11
+
+### Fixed
+- show meaningful failed gate output in status and diagnose
+- pause on environment failures without spending another attempt
+
 ## [0.544.2] - 2026-12-11
 
 ### Fixed
