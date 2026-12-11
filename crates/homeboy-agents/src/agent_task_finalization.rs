@@ -28,8 +28,10 @@ mod schemas;
 mod target;
 
 pub use backend::RealAgentTaskPrFinalizationBackend;
-pub(crate) use reverification::TARGET_CONTAINS_CANDIDATE_KEY;
+pub use reverification::TargetMove;
+pub(crate) use reverification::TargetMoveRefusal;
 use schemas::{finalization_outcome_schema, publication_intent_schema, publication_proof_schema};
+pub use target::{PublicationTarget, PublicationTargetKind};
 mod types;
 pub use types::*;
 
@@ -332,6 +334,7 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
     options.review_dossier.apply_overrides()?;
     let head = publication_head(&options, backend)?;
     refuse_protected_head(&head, &options.protected_branches)?;
+    options.head = Some(head.clone());
 
     let verified_base_sha = options.verified_base_sha.as_deref().ok_or_else(|| {
         Error::validation_invalid_argument(
@@ -378,8 +381,7 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
             sha: base.sha.clone(),
             publication_sha: None,
             behind_by: None,
-            reverified: None,
-            disjoint_commits: None,
+            base_move: None,
         },
     );
     options.review_dossier.evidence.sort_by(|left, right| {
@@ -472,7 +474,7 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
         if target.kind == target::PublicationTargetKind::PrHead {
             verified_base.branch.clone_from(&target.branch);
         }
-        verified_base.publication_sha = target.live_sha;
+        verified_base.publication_sha.clone_from(&target.live_sha);
         verified_base.behind_by = target.behind_by;
     }
     let dates = backend.candidate_dates(&options.path, &candidate.candidate_sha)?;
@@ -488,70 +490,76 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
         )
     })?;
     let mut published_sha = original_commit;
-    let live = intent.target.publication_base_sha.as_deref();
-    let disjoint = match (durable_promotion.as_ref(), live) {
-        (Some(_), Some(live)) if live != base.sha => {
-            backend.disjoint_publication(&options, &base.sha, live, &published_sha)?
+    if target.live_sha.is_some() {
+        let verdict = backend.reconcile_with_target(
+            &options,
+            &target,
+            &candidate,
+            &base.sha,
+            &published_sha,
+            durable_promotion.as_ref(),
+            lifecycle_store,
+        )?;
+        // A manual finalization records the verdict and publishes as before.
+        if durable_promotion.is_some() {
+            if let Some(refusal) =
+                verdict.refusal(&target, &candidate.candidate_sha, &options.run_id)
+            {
+                return Err(refusal);
+            }
         }
-        _ => None,
-    };
-    if let Some(disjoint) = disjoint {
-        // The target moved by commits that touch none of the candidate's
-        // files and merge cleanly: the gates already passed are its verdict.
-        published_sha = disjoint.commit_sha;
-        changed_files = disjoint.changed_files;
-        intent.changed_files.clone_from(&changed_files);
-        intent.target.publication_base_disjoint_commits = Some(disjoint.target_commits);
-    } else if let (Some(promotion), Some(live)) = (durable_promotion.as_ref(), live) {
-        intent.target.publication_base_reverified = Some(false);
-        if live != base.sha {
-            let run_id = options.run_id.clone();
-            let refreshed = backend
-                .reverify_on_publication_base(
-                    &options,
-                    promotion,
-                    live,
-                    &published_sha,
-                    lifecycle_store,
-                )
-                .and_then(|refreshed| {
-                    validate_reverified_gates(&refreshed.gate_results, &run_id)?;
-                    Ok(refreshed)
-                })
-                .map_err(|mut error| {
-                    error.message = format!(
-                        "gated on {}, target now {live}, re-verified: no; {}",
-                        base.sha, error.message
-                    );
-                    error
-                })?;
-            options.review_dossier.inherited_failures.clear();
-            options.review_dossier.verified_commands = refreshed.verified_commands;
-            options.evidence.verification.targeted_checks_run = options
-                .review_dossier
-                .verified_commands
-                .iter()
-                .map(|gate| gate.command.clone())
-                .collect();
-            enrich_dossier(
-                &mut options.review_dossier,
-                &options.evidence.artifact_refs,
-                &refreshed.gate_results,
-            );
-            published_sha = refreshed.commit_sha;
-            changed_files = refreshed.changed_files;
-            intent.changed_files.clone_from(&changed_files);
-            options.evidence.attempt_summary = format!(
-                "{} deterministic Cook gates passed on the current target tip",
-                refreshed.gate_results.len()
-            );
-            options.normalized_gate_results = refreshed.gate_results;
-            intent.target.publication_base_reverified = Some(true);
+        let base_move = match verdict {
+            TargetMove::Unmoved => Some(PublicationBaseMove::Unmoved),
+            TargetMove::Disjoint {
+                commit,
+                changed_files: disjoint_files,
+                target_commits,
+            } => {
+                published_sha = commit;
+                changed_files = disjoint_files;
+                intent.changed_files.clone_from(&changed_files);
+                Some(PublicationBaseMove::Disjoint { target_commits })
+            }
+            TargetMove::Reverified {
+                commit,
+                changed_files: reverified_files,
+                gates,
+                verified_commands,
+            } => {
+                options.review_dossier.inherited_failures.clear();
+                options.review_dossier.verified_commands = verified_commands;
+                options.evidence.verification.targeted_checks_run = options
+                    .review_dossier
+                    .verified_commands
+                    .iter()
+                    .map(|gate| gate.command.clone())
+                    .collect();
+                enrich_dossier(
+                    &mut options.review_dossier,
+                    &options.evidence.artifact_refs,
+                    &gates,
+                );
+                published_sha = commit;
+                changed_files = reverified_files;
+                intent.changed_files.clone_from(&changed_files);
+                options.evidence.attempt_summary = format!(
+                    "{} deterministic Cook gates passed on the current target tip",
+                    gates.len()
+                );
+                options.normalized_gate_results = gates;
+                Some(PublicationBaseMove::Reverified)
+            }
+            // Only a manual finalization publishes past a refusal; it reports
+            // the drift it did not reconcile, as before.
+            TargetMove::Contained { .. }
+            | TargetMove::Conflict { .. }
+            | TargetMove::Red { .. }
+            | TargetMove::Unverifiable { .. } => Some(PublicationBaseMove::NotReverified),
+        };
+        intent.target.publication_base_move = base_move;
+        if let Some(base) = options.review_dossier.verified_base.as_mut() {
+            base.base_move = base_move;
         }
-    }
-    if let Some(base) = options.review_dossier.verified_base.as_mut() {
-        base.reverified = intent.target.publication_base_reverified;
-        base.disjoint_commits = intent.target.publication_base_disjoint_commits;
     }
     if let Some(pr) = &existing {
         reconcile_existing_pr_body(backend, &mut options, pr)?;
@@ -1208,83 +1216,20 @@ pub(crate) fn validate_finalization_gates(gates: &[HomeboyGateResult]) -> Result
     Ok(())
 }
 
-/// How a publication on a moved target was re-verified: `yes`, `no`, or
-/// `skipped (disjoint, N commits)` (#20562). `None` when no decision was
-/// recorded. Every surface that reports the decision renders this.
-pub(crate) fn reverification_label(
-    reverified: Option<bool>,
-    disjoint_commits: Option<u64>,
-) -> Option<String> {
-    match (disjoint_commits, reverified) {
-        (Some(1), _) => Some("skipped (disjoint, 1 commit)".to_string()),
-        (Some(count), _) => Some(format!("skipped (disjoint, {count} commits)")),
-        (None, Some(true)) => Some("yes".to_string()),
-        (None, Some(false)) => Some("no".to_string()),
-        (None, None) => None,
-    }
-}
-
-/// The state a run is left in when re-verification on a moved target could not
-/// execute a gate: it has no verdict, so it is neither green nor red.
-pub const PUBLICATION_REVERIFICATION_UNAVAILABLE: &str = "publication_reverification_unavailable";
-
-/// Re-verification on a moved publication target. A gate that ran and failed
-/// keeps the red-gate refusal; a gate that never executed (`Blocked`) reached
-/// no verdict, so the refusal names each such gate's cause and the recovery
-/// state instead of calling it red (#20304).
-pub(crate) fn validate_reverified_gates(gates: &[HomeboyGateResult], run_id: &str) -> Result<()> {
-    let blocked: Vec<_> = gates
-        .iter()
-        .filter(|gate| gate.status == HomeboyGateStatus::Blocked)
-        .collect();
-    let judged_red = gates.iter().any(|gate| {
-        !matches!(
-            gate.status,
-            HomeboyGateStatus::Passed | HomeboyGateStatus::Blocked
-        )
-    });
-    if blocked.is_empty() || judged_red {
-        return validate_finalization_gates(gates);
-    }
-    let suffix = format!("; {}", crate::agent_task_gate::NON_EXECUTION_NEXT_STEP);
-    let causes: Vec<_> = blocked
-        .iter()
-        .map(|gate| {
-            let reason = gate.summary.trim_end_matches(suffix.as_str()).trim();
-            let reason = if reason.is_empty() {
-                "the gate did not execute and recorded no cause"
-            } else {
-                reason
-            };
-            json!({ "id": gate.id, "name": gate.name, "reason": reason })
-        })
-        .collect();
-    let named = causes
-        .iter()
-        .map(|cause| {
-            format!(
-                "{}: {}",
-                cause["name"].as_str().unwrap_or_default(),
-                cause["reason"].as_str().unwrap_or_default()
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("; ");
-    let next_command = format!("homeboy agent-task recover {run_id}");
-    let mut error = Error::validation_invalid_argument(
-        "publication_base_reverification",
-        format!(
-            "re-verification on the current target could not execute {} gate(s) and reached no verdict ({PUBLICATION_REVERIFICATION_UNAVAILABLE}): {named}; the candidate's original gates stay green. Resolve the cause, then run `{next_command}`",
-            blocked.len()
-        ),
-        Some(run_id.to_string()),
-        Some(vec![next_command.clone()]),
-    )
-    .with_retryable(true);
-    error.details["recovery_state"] = json!(PUBLICATION_REVERIFICATION_UNAVAILABLE);
-    error.details["blocked_gates"] = json!(causes);
-    error.details["next_command"] = json!(next_command);
-    Err(error)
+/// Render the recorded target move consistently across publication surfaces.
+pub(crate) fn reverification_label(base_move: PublicationBaseMove, tip: &str) -> String {
+    let reverified = match base_move {
+        PublicationBaseMove::Unmoved => return "unchanged".to_string(),
+        PublicationBaseMove::Disjoint { target_commits: 1 } => {
+            "skipped (disjoint, 1 commit)".to_string()
+        }
+        PublicationBaseMove::Disjoint { target_commits } => {
+            format!("skipped (disjoint, {target_commits} commits)")
+        }
+        PublicationBaseMove::Reverified => "yes".to_string(),
+        PublicationBaseMove::NotReverified => "no".to_string(),
+    };
+    format!("target now {tip}, re-verified: {reverified}")
 }
 
 fn is_green_status(status: &str) -> bool {
@@ -1473,8 +1418,7 @@ fn build_pr_publication_intent(
             verified_base_sha: Some(base.sha.clone()),
             publication_base_sha: None,
             publication_base_behind_by: None,
-            publication_base_reverified: None,
-            publication_base_disjoint_commits: None,
+            publication_base_move: None,
             head: Some(head.to_string()),
             url: None,
         },

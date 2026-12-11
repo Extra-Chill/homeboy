@@ -9,7 +9,7 @@ use super::{AgentTaskPrFinalizationBackend, AgentTaskPrFinalizationOptions};
 
 /// Which ref a candidate publishes onto.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PublicationTargetKind {
+pub enum PublicationTargetKind {
     /// The PR's base branch: a fresh head, or one this Cook published itself.
     BaseBranch,
     /// An existing PR head the candidate was cooked on: publication stacks
@@ -19,13 +19,25 @@ pub(crate) enum PublicationTargetKind {
 
 /// Where a candidate publishes, observed live just before publication.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PublicationTarget {
+pub struct PublicationTarget {
     pub(crate) kind: PublicationTargetKind,
     pub(crate) branch: String,
     /// The target ref's live tip; `None` when it could not be observed.
     pub(crate) live_sha: Option<String>,
     /// Commits the live tip holds beyond the gated base, when observable.
     pub(crate) behind_by: Option<u64>,
+    /// Commits of the gated base the live tip no longer holds, when
+    /// observable: nonzero when the target was rewritten, so its move is not
+    /// a delta on top of what was gated.
+    pub(crate) ahead: Option<u64>,
+}
+
+impl PublicationTarget {
+    /// The live tip when it moved away from `gated_base`; `None` when the
+    /// target still sits on the gated base or could not be observed.
+    pub(crate) fn moved_from(&self, gated_base: &str) -> Option<&str> {
+        self.live_sha.as_deref().filter(|live| *live != gated_base)
+    }
 }
 
 /// Observe the publication target for `head`, gated on `verified_base`.
@@ -53,6 +65,7 @@ pub(crate) fn observe_publication_target<B: AgentTaskPrFinalizationBackend + ?Si
                 branch: head.to_string(),
                 live_sha: Some(head_tip.clone()),
                 behind_by: Some(behind_by),
+                ahead: Some(0),
             };
             if head_tip == verified_base {
                 return Ok(pr_head(0));
@@ -71,18 +84,19 @@ pub(crate) fn observe_publication_target<B: AgentTaskPrFinalizationBackend + ?Si
         }
     }
     let live_sha = backend.publication_base_sha(path, &options.base)?;
-    let behind_by = match live_sha.as_deref() {
-        Some(live) if live == verified_base => Some(0),
-        Some(live) if !verified_base.is_empty() => backend
-            .publication_divergence(path, &options.base, verified_base, live)
-            .map(|(_, behind)| behind),
+    let divergence = match live_sha.as_deref() {
+        Some(live) if live == verified_base => Some((0, 0)),
+        Some(live) if !verified_base.is_empty() => {
+            backend.publication_divergence(path, &options.base, verified_base, live)
+        }
         _ => None,
     };
     Ok(PublicationTarget {
         kind: PublicationTargetKind::BaseBranch,
         branch: options.base.clone(),
         live_sha,
-        behind_by,
+        behind_by: divergence.map(|(_, behind)| behind),
+        ahead: divergence.map(|(ahead, _)| ahead),
     })
 }
 
