@@ -875,6 +875,8 @@ jobs:
 
       - name: Build artifacts
         shell: bash
+        env:
+          HOMEBOY_RELEASE_ARTIFACT: '1'
         run: |
           if ! grep -Fqx '[package.metadata.dist]' Cargo.toml; then
             printf '\n[package.metadata.dist]\ndist = true\n' >> Cargo.toml

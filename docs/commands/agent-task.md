@@ -1285,7 +1285,9 @@ the command reports only what the capacity result contains.
   - `routes[]`, each with `backend`, `selector`, `models[]`, `scope`, and
     `capacity`. `capacity` carries `state`, `remaining`, `limit`, `unit`,
     `reset_at`, and per-account `accounts[]`.
-  - `lab_routes` and `lab_capacity` report configured Lab runners only.
+  - `lab_routes` and `lab_capacity` report configured Lab runners only. Each
+    `lab_routes[]` entry carries `skew`, comparing controller and daemon
+    releases (null when unverified).
   - `local_capacity` reports the controller separately, as `Local` in the summary.
   - `next_reset`: the soonest reset among exhausted accounts.
 - The summary prints one block per pool and one line per account:
@@ -1297,6 +1299,10 @@ anthropic (4 plans): 75% remaining
 openai (2 plans): exhausted until 2026-09-27T15:26:10Z
 xai/grok-4.7: capacity not published
 ```
+
+Each `Lab/<runner>` capacity line shows release skew and the command to update
+whichever side is behind. Single-Cook `agent-task status` adds one warning
+and a `runner_skew` JSON field when its selected Lab runner has verified skew.
 
 ### Provider discovery is scope-sensitive
 

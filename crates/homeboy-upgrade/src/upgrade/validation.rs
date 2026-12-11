@@ -1,6 +1,7 @@
 use homeboy_core::build_identity;
 use homeboy_core::error::Result;
 
+use super::execution::{registered_source_workspace, source_rebuild_notice};
 use super::helpers::{current_version, detect_install_method};
 use super::release_catalog::{self, InstallableSelection, ReleaseEntry};
 use super::types::{InstallMethod, VersionCheck};
@@ -32,7 +33,7 @@ pub(crate) fn check_for_updates_with_catalog() -> Result<(VersionCheck, Vec<Rele
 }
 
 /// Verdict for install methods that do not download a release asset: the
-/// newest stable release is the answer, with no asset verification.
+/// newest stable release is a reference, with no asset verification.
 fn newest_release_check(
     install_method: InstallMethod,
     current: &str,
@@ -51,9 +52,17 @@ fn newest_release_check(
         target: release_catalog::running_target_triple().map(str::to_string),
         newest_version: Some(latest),
         uninstallable_versions: Vec::new(),
-        notice: None,
+        notice: (install_method == InstallMethod::Source).then(source_check_notice),
         runners: Vec::new(),
     })
+}
+
+fn source_check_notice() -> String {
+    match registered_source_workspace() {
+        Ok(Some(path)) => source_rebuild_notice(&path),
+        Ok(None) => "No registered Homeboy source checkout; register it or pass its path to homeboy upgrade --source-path <PATH>".to_string(),
+        Err(error) => format!("Could not read the registered Homeboy source checkout: {}", error.message),
+    }
 }
 
 /// `upgrade --check` with runner selection: the controller verdict plus a
@@ -342,10 +351,67 @@ mod tests {
             assert_eq!(check.latest_version.as_deref(), Some("99.0.0"));
             assert_eq!(check.newest_version.as_deref(), Some("99.0.0"));
             assert!(check.update_available);
-            assert!(check.notice.is_none());
+            assert!(check.notice.is_some());
             assert!(check.uninstallable_versions.is_empty());
         });
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn source_sha_check_reports_registered_checkout_rebuild() {
+        use crate::upgrade::helpers::detect_install_method_from_exe_path;
+        use homeboy_core::test_support::{with_isolated_home, write_component_registration};
+
+        with_isolated_home(|home| {
+            let checkout = home.path().join("homeboy checkout");
+            std::fs::create_dir(&checkout).unwrap();
+            std::fs::write(checkout.join("homeboy.json"), r#"{"id":"homeboy"}"#).unwrap();
+            std::fs::write(
+                checkout.join("Cargo.toml"),
+                "[package]\nname = \"homeboy\"\n",
+            )
+            .unwrap();
+            for args in [
+                &["init", "-b", "trunk"][..],
+                &[
+                    "symbolic-ref",
+                    "refs/remotes/origin/HEAD",
+                    "refs/remotes/origin/trunk",
+                ],
+            ] {
+                homeboy_core::git::run_git(&checkout, args, "set up source checkout").unwrap();
+            }
+            write_component_registration(home.path(), "homeboy", &checkout);
+            assert_eq!(
+                super::super::execution::resolve_source_workspace(None).unwrap(),
+                checkout
+            );
+            let build = "homeboy 0.542.2+abc1234";
+            let path = "/usr/local/bin/homeboy";
+            let method = detect_install_method_from_exe_path(path, build, false, |_, _| false);
+            let check = newest_release_check(
+                method,
+                "0.542.2",
+                &[ReleaseEntry {
+                    tag_name: "v0.543.0".into(),
+                    draft: false,
+                    prerelease: false,
+                    assets: Vec::new(),
+                    body: String::new(),
+                }],
+            )
+            .unwrap();
+            let result = serde_json::to_value(check).unwrap();
+            assert_eq!(result["install_method"], "source");
+            assert_eq!(result["notice"], format!(
+                "Update the Homeboy checkout on its default branch (trunk), then run: cargo install --locked --path '{}'",
+                checkout.display()
+            ));
+            assert_eq!(
+                detect_install_method_from_exe_path(path, build, true, |_, _| false),
+                InstallMethod::Binary
+            );
+        });
     }
 
     fn check(current: &str, latest: Option<&str>, update_available: bool) -> VersionCheck {

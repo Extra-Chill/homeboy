@@ -99,8 +99,13 @@ Homeboy detects how it was installed and uses the appropriate upgrade method:
 | Method | Detection | Upgrade Command |
 |--------|-----------|-----------------|
 | Homebrew | Binary path contains `/Cellar/` or `/homebrew/`, or `brew list homeboy` succeeds | `brew update && brew upgrade homeboy` |
-| Source | Binary path contains `/target/release/` or `/target/debug/` | `git pull && cargo build --release` |
-| Binary | Binary path contains `/bin/homeboy` (covers `~/bin/homeboy`, `/usr/local/bin/homeboy`, and `~/.cargo/bin/homeboy`) | Runs `homeboy-installer.sh` in stage-only mode, then verifies, admits, and promotes the staged release over the current binary |
+| Source | The version carries `+<sha>` without the official release build marker, or the executable is in `.cargo/bin`, `target/release`, or `target/debug` | Builds and promotes from a source checkout; never downloads a release binary |
+| Binary | Executable matches a binary install path such as `~/.local/bin/homeboy` or `/usr/local/bin/homeboy` and does not match a source or Homebrew install | Runs `homeboy-installer.sh` in stage-only mode, then verifies, admits, and promotes the staged release over the current binary |
+
+Source upgrades prefer the primary registered `homeboy` checkout. Keep that
+checkout on its default branch, or pass `--source-path <PATH>` to build an
+explicit checkout at its current revision. The source install's check notice
+prints `cargo install --locked --path <checkout>` for a manual rebuild.
 
 If the installation method cannot be detected, an error is returned with manual upgrade instructions. You can also override detection:
 
@@ -154,7 +159,7 @@ homeboy upgrade --upgrade-runner lab
 - `target`: Running target triple. Omitted when the OS/architecture pair could not be identified, which means asset availability was *not verified*
 - `newest_version`: Newest published release, whatever its asset inventory. Equal to `latest_version` on a healthy release train
 - `uninstallable_versions`: Releases newer than `latest_version` passed over for want of a `target` asset, newest first
-- `notice`: Plain-language explanation when `latest_version` is not the newest release, when nothing installable was found, or when the target could not be determined
+- `notice`: Includes the manual rebuild command for a registered source checkout, or explains release selection and target availability for binary installs
 
 `homeboy self status <ID>` returns the operation directly. Without an ID, `homeboy self status` includes the latest operation under `upgrade` when present. Operation fields:
 

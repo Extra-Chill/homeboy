@@ -172,6 +172,7 @@ pub(crate) fn capacity_with_catalog(
                 )
                 .ok()
                 .map(|snapshot| LabAdmissionFacts {
+                    skew: snapshot.status.version_skew(),
                     // Held slots exclude queued daemon jobs, matching the
                     // `capacity_reached` predicate (#19863).
                     active_slots: snapshot
@@ -228,6 +229,7 @@ pub(crate) fn capacity_with_catalog(
 /// The runner admission verdict `capacity` reports: the same readiness
 /// projection `runner status` and Cook admission read.
 struct LabAdmissionFacts {
+    skew: Option<homeboy::runner::runners::RunnerVersionSkew>,
     active_slots: Option<usize>,
     accepts_jobs: bool,
     readiness_state: Option<String>,
@@ -280,6 +282,7 @@ fn lab_route_value(
         });
     json!({
         "runner_id": runner_id,
+        "skew": admission.and_then(|facts| facts.skew.as_ref()),
         "active_slots": active,
         "slot_leak": slot_leak,
         "concurrency_limit": concurrency_limit,

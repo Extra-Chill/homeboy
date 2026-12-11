@@ -1530,12 +1530,44 @@ fn upgrade_failure_error(
     error
 }
 
+/// Use the primary registration, not an attachment in the active project.
+pub(super) fn registered_source_workspace() -> Result<Option<PathBuf>> {
+    Ok(
+        homeboy_core::component::inventory::registered_primary_by_id("homeboy")?
+            .filter(|component| !component.local_path.trim().is_empty())
+            .and_then(|component| find_homeboy_source_checkout(Path::new(&component.local_path))),
+    )
+}
+
+fn source_default_branch(workspace: &Path) -> String {
+    homeboy_core::git::default_branch_name(workspace).unwrap_or_else(|| "main".to_string())
+}
+
+pub(super) fn source_rebuild_notice(workspace: &Path) -> String {
+    let branch = source_default_branch(workspace);
+    let path = homeboy_engine_primitives::shell::shell_arg(&workspace.to_string_lossy());
+    format!("Update the Homeboy checkout on its default branch ({branch}), then run: cargo install --locked --path {path}")
+}
+
 pub(crate) fn resolve_source_workspace(source_path: Option<&Path>) -> Result<PathBuf> {
     let mut candidates = Vec::new();
 
     if let Some(path) = source_path {
         candidates.push(path.to_path_buf());
     } else {
+        if let Some(workspace) = registered_source_workspace()? {
+            let branch = source_default_branch(&workspace);
+            if homeboy_core::git::current_branch(&workspace).as_deref() != Some(branch.as_str()) {
+                return Err(Error::validation_invalid_argument(
+                    "source_path",
+                    format!("Switch the registered Homeboy checkout to its default branch ({branch}) before upgrading"),
+                    Some(workspace.display().to_string()),
+                    None,
+                )
+                .with_hint(source_rebuild_notice(&workspace)));
+            }
+            return Ok(workspace);
+        }
         if let Ok(current_dir) = std::env::current_dir() {
             candidates.push(current_dir);
         }
@@ -1567,7 +1599,7 @@ pub(crate) fn resolve_source_workspace(source_path: Option<&Path>) -> Result<Pat
         id,
         None,
     )
-    .with_hint("Run from the Homeboy source workspace, or pass: homeboy upgrade --method source --source-path <PATH>"))
+    .with_hint("Register the Homeboy checkout, run from it, or pass: homeboy upgrade --method source --source-path <PATH>"))
 }
 
 pub(crate) fn prepare_source_workspace_for_upgrade(

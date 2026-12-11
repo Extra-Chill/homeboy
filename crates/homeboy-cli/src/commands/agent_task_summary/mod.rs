@@ -76,8 +76,34 @@ pub(crate) fn render_agent_task_summary(
                 summary.push_str(&format!("\n  {id}: {}", super::run_placement::line(child)));
             }
         }
+        if kind == AgentTaskSummaryKind::Status {
+            if let (Some(runner), Some(skew)) = (
+                payload["placement"]["decided"]
+                    .as_str()
+                    .and_then(|decided| decided.strip_prefix("lab:")),
+                runner_skew(&payload["runner_skew"]).filter(|skew| skew.is_skewed()),
+            ) {
+                summary.truncate(summary.trim_end().len());
+                summary.push_str(&format!(
+                    "\nWarning: Lab/{runner} {}",
+                    skew_with_hint(runner, &skew)
+                ));
+            }
+        }
         summary
     })
+}
+
+fn runner_skew(value: &Value) -> Option<homeboy::runner::runners::RunnerVersionSkew> {
+    serde_json::from_value(value.clone()).ok()
+}
+
+fn skew_with_hint(runner: &str, skew: &homeboy::runner::runners::RunnerVersionSkew) -> String {
+    let mut label = format!("skew={skew}");
+    if let Some(command) = skew.next_action(runner) {
+        label.push_str(&format!("; run: {command}"));
+    }
+    label
 }
 
 fn render_recover_summary(payload: &Value) -> String {
@@ -148,6 +174,29 @@ fn render_recover_summary(payload: &Value) -> String {
         lines.push(format!("Reason: {reason}"));
     }
     lines.join("\n")
+}
+
+#[cfg(test)]
+#[test]
+fn status_warns_once_for_skew_on_the_cooks_lab_runner() {
+    use homeboy::runner::runners::RunnerVersionSkew;
+
+    let mut payload = serde_json::json!({
+        "schema": "homeboy/control-plane-run/v1",
+        "state": "running",
+        "run": "cook-1",
+        "placement": {"requested": "auto", "decided": "lab:homeboy-lab", "reason": "test", "decision_id": "d1"},
+    });
+    for (daemon, warning) in [
+        ("0.538.6", None),
+        ("0.542.2", Some("Warning: Lab/homeboy-lab skew=controller_behind (0.538.6 < 0.542.2); run: homeboy upgrade")),
+        ("0.538.5", Some("Warning: Lab/homeboy-lab skew=daemon_behind (0.538.6 > 0.538.5); run: homeboy runner refresh-homeboy homeboy-lab")),
+    ] {
+        payload["runner_skew"] = serde_json::json!(RunnerVersionSkew::compare("0.538.6", daemon));
+        let summary = render_agent_task_summary(AgentTaskSummaryKind::Status, &payload).unwrap();
+        let warnings: Vec<_> = summary.lines().filter(|line| line.starts_with("Warning: Lab/")).collect();
+        assert_eq!(warnings, warning.into_iter().collect::<Vec<_>>(), "{summary}");
+    }
 }
 
 #[cfg(test)]
@@ -438,6 +487,11 @@ fn render_capacity_summary(payload: &Value) -> Option<String> {
                 line.push_str(&format!(": {}", reasons.join(", ")));
             }
             line.push(')');
+        }
+        if let Some(skew) = runner_skew(&route["skew"]) {
+            line.push_str(&format!("; {}", skew_with_hint(runner, &skew)));
+        } else {
+            line.push_str("; skew=unknown");
         }
         lines.push(line);
         render_admission_hold(&mut lines, &next["hold"]);

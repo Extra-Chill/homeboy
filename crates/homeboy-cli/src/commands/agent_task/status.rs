@@ -234,6 +234,7 @@ fn status_once(args: StatusArgs) -> CmdResult<Value> {
             value["attempts"] = json!(attempts);
         }
     }
+    attach_runner_skew(&mut value);
     // A queued local gate names its host-wide queue standing (#18555), with
     // the same fields the Lab step queue publishes.
     let local = homeboy::core::local_gate_admission::snapshot().unwrap_or(Value::Null);
@@ -259,6 +260,30 @@ fn status_once(args: StatusArgs) -> CmdResult<Value> {
         });
     }
     Ok((value, code))
+}
+
+/// Only inspect the selected Lab runner's persisted session, with a short
+/// liveness budget. An unavailable comparison must not fail Cook status.
+fn attach_runner_skew(value: &mut Value) {
+    let Some(runner_id) = value["placement"]["decided"]
+        .as_str()
+        .and_then(|decided| decided.strip_prefix("lab:"))
+    else {
+        return;
+    };
+    if matches!(runner_id, "." | "..")
+        || homeboy_engine_primitives::identifier::validate_component_id(runner_id).is_err()
+    {
+        return;
+    }
+    let deadline = Instant::now() + Duration::from_millis(500);
+    if let Some(skew) = homeboy::runner::runners::persisted_status_until(runner_id, deadline)
+        .ok()
+        .and_then(|status| status.version_skew())
+        .filter(|skew| skew.is_skewed())
+    {
+        value["runner_skew"] = json!(skew);
+    }
 }
 
 fn status_without_feedback(args: StatusArgs) -> CmdResult<Value> {
