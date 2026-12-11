@@ -3,7 +3,9 @@ use serde::Serialize;
 use crate::error::Result;
 use crate::output::{CreateOutput, EntityCrudOutput, EntityRows, MergeOutput, RemoveResult};
 
+use super::readiness::ComponentDeployReadiness;
 use super::{calculate_deploy_readiness, list, load, Project};
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ProjectListItem {
@@ -17,9 +19,7 @@ pub struct ProjectShowReport {
     pub project: Project,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hint: Option<String>,
-    pub deploy_ready: bool,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub deploy_blockers: Vec<String>,
+    pub component_readiness: BTreeMap<String, ComponentDeployReadiness>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -52,9 +52,7 @@ pub struct ProjectReportExtra {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub removed: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub deploy_ready: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub deploy_blockers: Option<Vec<String>>,
+    pub component_readiness: Option<BTreeMap<String, ComponentDeployReadiness>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path_resolution: Option<ProjectPathResolutionReport>,
 }
@@ -96,16 +94,12 @@ pub fn show_report(project_id: &str) -> Result<ProjectShowReport> {
         None
     };
 
-    let (deploy_ready, mut deploy_blockers) = calculate_deploy_readiness(&project);
-    if project.server_id.is_some() && project.components.is_empty() {
-        deploy_blockers.clear();
-    }
+    let component_readiness = calculate_deploy_readiness(&project);
 
     Ok(ProjectShowReport {
         project,
         hint,
-        deploy_ready,
-        deploy_blockers,
+        component_readiness,
     })
 }
 
@@ -128,12 +122,7 @@ pub fn build_show_output(report: ProjectShowReport) -> ProjectReportOutput {
         entity: Some(report.project),
         hint: report.hint,
         extra: ProjectReportExtra {
-            deploy_ready: Some(report.deploy_ready),
-            deploy_blockers: if report.deploy_blockers.is_empty() {
-                None
-            } else {
-                Some(report.deploy_blockers)
-            },
+            component_readiness: Some(report.component_readiness),
             ..Default::default()
         },
         ..Default::default()
@@ -347,13 +336,11 @@ mod tests {
             let report = show_report("sandbox-project").expect("show report");
 
             assert!(report.hint.is_none());
-            assert!(!report.deploy_ready);
-            assert!(report.deploy_blockers.is_empty());
+            assert!(report.component_readiness.is_empty());
 
             let output = build_show_output(report);
             let json = serde_json::to_value(output).expect("serialize show output");
-            assert_eq!(json["deploy_ready"], false);
-            assert!(json.get("deploy_blockers").is_none());
+            assert_eq!(json["component_readiness"], serde_json::json!({}));
         });
     }
 }

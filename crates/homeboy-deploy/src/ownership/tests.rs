@@ -84,8 +84,12 @@ fn remote_path_ownership_is_enforced_by_deploy() {
             );
         }
         let readiness = project::calculate_deploy_readiness(&project);
-        assert!(!readiness.0);
-        assert!(readiness.1.contains(&conflict.to_string()));
+        for claim in &conflict.components {
+            assert!(!readiness[&claim.id].deploy_ready);
+            assert!(readiness[&claim.id]
+                .deploy_blockers
+                .contains(&conflict.to_string()));
+        }
 
         let targeted = |id: &str| DeployConfig {
             component_ids: vec![id.into()],

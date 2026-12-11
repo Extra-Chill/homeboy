@@ -113,6 +113,7 @@ impl Fixture {
             skip_permissions_fix: false,
             after_switch_command: None,
             release_layout: layout,
+            direct_install_cli_prefixes: Vec::new(),
         }
     }
 

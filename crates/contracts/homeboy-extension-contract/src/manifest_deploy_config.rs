@@ -22,6 +22,10 @@ pub struct DeployArchiveInstallPolicy {
     /// fails the component deploy and leaves the live target untouched.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release_layout: Option<DeployReleaseLayoutPolicy>,
+    /// Project CLI command prefixes whose runtimes require a direct install
+    /// without the release layout or its host-side cache refresh.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub direct_install_cli_prefixes: Vec<String>,
 }
 
 /// Versioned release layout for an archive install (#18365).

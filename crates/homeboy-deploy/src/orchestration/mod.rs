@@ -40,7 +40,7 @@ mod prepared_payloads;
 mod project_hooks;
 mod smoke_check;
 
-use modes::{extension_skipped_results, run_check_mode, run_dry_run_mode, CheckModeInput};
+use modes::{check_components, extension_skipped_results, run_dry_run_mode, CheckComponentsInput};
 use preflight::{
     check_uncommitted_changes, check_unreleased_commits, guard_checkout_required_selectors,
     guard_head_matches_invocation_checkout, guard_local_build_source_freshness,
@@ -122,7 +122,7 @@ pub(super) fn prepare_components(
     // root) must be reported and skipped, not abort the status/comparison of
     // every other component (#14813). A named/targeted deploy still fails
     // closed on the same failure.
-    if !config.check && config.has_requested_refs() {
+    if !config.check && !config.dry_run && config.has_requested_refs() {
         let snapshot = homeboy_core::project::StandaloneComponentConfigSnapshot::load();
         for attachment in &project.components {
             if project.remote_path_owner(&attachment.id) != attachment.id
@@ -155,7 +155,7 @@ pub(super) fn prepare_components(
     let mut loaded = load_project_components_with_projection(
         project,
         &config.component_ids,
-        config.check || config.outdated,
+        config.check || config.outdated || config.dry_run,
         config.prepared_projection.as_ref(),
     )?;
     let project = project_with_detected_path_roots(
@@ -169,7 +169,9 @@ pub(super) fn prepare_components(
         ownership::validate_selection(&project, base_path, &mut effective_config, &mut loaded)?;
     let config = &effective_config;
     validate_preflighted_component_identities(&loaded.deployable, config)?;
-    validate_supported_build_configs(&loaded.deployable)?;
+    if !config.dry_run || config.check {
+        validate_supported_build_configs(&loaded.deployable)?;
+    }
 
     // In check mode, components whose required extensions are missing are skipped
     // (not hard-failed) so the read-only diff still reports everything else.
@@ -203,7 +205,11 @@ pub(super) fn prepare_components(
     // silent false negative #14813 exists to kill for an unattended
     // `--outdated` poll. Fail loudly here instead, naming every component
     // that could not be resolved and why.
-    if config.outdated && loaded.deployable.is_empty() && !loaded.extension_skipped.is_empty() {
+    if !config.dry_run
+        && config.outdated
+        && loaded.deployable.is_empty()
+        && !loaded.extension_skipped.is_empty()
+    {
         let names: Vec<String> = loaded
             .extension_skipped
             .iter()
@@ -220,6 +226,17 @@ pub(super) fn prepare_components(
         ));
     }
 
+    // An unresolved destination cannot be compared by --outdated. Check the
+    // requested candidates before version-based selection can hide failures.
+    if config.dry_run && !config.check {
+        validate_dry_run_preconditions(
+            &loaded.deployable,
+            &loaded.extension_skipped,
+            &project,
+            base_path,
+            &ctx.client,
+        )?;
+    }
     if loaded.deployable.is_empty() {
         let unresolved: Vec<String> = loaded
             .extension_skipped
@@ -253,7 +270,7 @@ pub(super) fn prepare_components(
     // Exact-ref selection must inspect the requested tree, not the caller's
     // checkout. Defer outdated filtering until its payloads have been built.
     let mut selection_config = config.clone();
-    if config.outdated && config.has_requested_refs() {
+    if !config.check && config.outdated && config.has_requested_refs() {
         selection_config.outdated = false;
         selection_config.all = true;
     }
@@ -268,6 +285,26 @@ pub(super) fn prepare_components(
     let planned_remote_versions = planned.remote_versions;
     let components = planned.components;
 
+    if config.check {
+        let mut result = check_components(
+            CheckComponentsInput {
+                data_root,
+                components: &components,
+                project: &project,
+                base_path,
+                config,
+                client: &ctx.client,
+            },
+            &mut artifacts.release_artifacts,
+        )?;
+        let skipped = extension_skipped_results(&loaded.extension_skipped, &project, base_path);
+        result.summary.skipped = skipped.len() as u32;
+        result.summary.total += result.summary.skipped;
+        result.results.extend(skipped);
+        attach_version_sources(&mut result, &components);
+        ownership::append_conflicts(&mut result, conflicts);
+        return Ok(PreparedDeployment::Complete(result));
+    }
     if components.is_empty() {
         return Ok(PreparedDeployment::Complete(DeployOrchestrationResult {
             results: vec![],
@@ -295,50 +332,16 @@ pub(super) fn prepare_components(
         preflight::guard_deployment_provenance(&project, &components, &mut effective_config)?;
     let config = &effective_config;
 
-    // Remote-path resolution is a pre-mutation guard: it fails closed so a real
-    // deploy never writes to an unresolved destination. Read-only modes
-    // (`--check`, `--dry-run`) return before touching any remote, and a project
-    // can legitimately include a component whose remote path is not resolvable
-    // on this host (e.g. a CLI binary with no `remote_path`). Validating it there
-    // aborts the whole status probe with "Path cannot be empty" before checking
-    // anything. Skip the guard for non-mutating modes. (#8190)
-    if !config.check && !config.dry_run {
-        validate_effective_remote_paths(&components, &project, base_path)?;
+    if !config.dry_run {
+        for component in &components {
+            resolve_effective_remote_path(&project, component, base_path)?;
+        }
     }
-
-    // A valid receipt for the installed version is the canonical check
-    // authority. Do not even resolve a release download for those targets.
-    let mut release_components = components.clone();
-    if config.check {
-        let installed =
-            fetch_remote_versions_for_project(&components, Some(&project), base_path, &ctx.client)
-                .versions;
-        release_components.retain(|component| {
-            let target =
-                super::path_roots::resolve_effective_remote_path(&project, component, base_path)
-                    .unwrap_or_default();
-            let exclusions = resolve_component_scope(component, ScopeCommand::Deploy).exclude;
-            !installed.get(&component.id).is_some_and(|version| {
-                matches!(
-                    super::receipt::load(
-                        data_root,
-                        &project,
-                        &component.id,
-                        &target,
-                        version,
-                        &exclusions
-                    ),
-                    Ok(Some(_))
-                )
-            })
-        });
-    }
-    let (resolved_release_artifacts, unavailable_canonical_packages) =
-        resolve_release_artifacts_for_deploy(
-            &release_components,
-            config,
-            &mut artifacts.release_artifacts,
-        )?;
+    let (resolved_release_artifacts, _) = resolve_release_artifacts_for_deploy(
+        &components,
+        config,
+        &mut artifacts.release_artifacts,
+    )?;
 
     // Materialize exact source for real deploys and outdated previews, which
     // both need the package for content comparison.
@@ -346,28 +349,28 @@ pub(super) fn prepare_components(
     // other (repository, commit) pair is materialized once as a full tree.
     // Shared materialization time is attributed to every component it served.
     let mut timers: HashMap<String, PhaseTimer> = HashMap::new();
-    let exact_ref_checkouts =
-        if (!config.dry_run || config.outdated) && !config.check && config.has_requested_refs() {
-            let requests: Vec<ExactRefRequest<'_>> = components
-                .iter()
-                .filter_map(|component| {
-                    config
-                        .requested_ref_for(&component.id)
-                        .map(|requested_ref| ExactRefRequest {
-                            component,
-                            requested_ref,
-                            accepted_sha: config.resolved_ref_for(&component.id),
-                        })
-                })
-                .collect();
-            let started = Instant::now();
-            let checkouts =
-                ExactRefCheckout::materialize_all(&requests, Some(&project), InPlace::Allow)?;
-            record_materialize(&mut timers, &checkouts, started);
-            checkouts
-        } else {
-            Vec::new()
-        };
+    let exact_ref_checkouts = if (!config.dry_run || config.outdated) && config.has_requested_refs()
+    {
+        let requests: Vec<ExactRefRequest<'_>> = components
+            .iter()
+            .filter_map(|component| {
+                config
+                    .requested_ref_for(&component.id)
+                    .map(|requested_ref| ExactRefRequest {
+                        component,
+                        requested_ref,
+                        accepted_sha: config.resolved_ref_for(&component.id),
+                    })
+            })
+            .collect();
+        let started = Instant::now();
+        let checkouts =
+            ExactRefCheckout::materialize_all(&requests, Some(&project), InPlace::Allow)?;
+        record_materialize(&mut timers, &checkouts, started);
+        checkouts
+    } else {
+        Vec::new()
+    };
     let exact_ref_identities: HashMap<String, ExactRefIdentity> = exact_ref_checkouts
         .iter()
         .map(|checkout| (checkout.component.id.clone(), checkout.identity.clone()))
@@ -448,7 +451,6 @@ pub(super) fn prepare_components(
     } else if config.outdated
         || config.behind_upstream
         || config.dry_run
-        || config.check
         || !local_build_components.is_empty()
     {
         let started = Instant::now();
@@ -472,25 +474,7 @@ pub(super) fn prepare_components(
         warn_non_default_branch(&local_build_components, config)?;
     }
 
-    // Check and plan-only dry runs return early without building or deploying.
-    if config.check {
-        let mut result = run_check_mode(CheckModeInput {
-            data_root,
-            components: &components,
-            local_versions: &local_versions,
-            remote_versions: &remote_versions,
-            extension_skipped: &loaded.extension_skipped,
-            project: &project,
-            base_path,
-            config,
-            client: &ctx.client,
-            canonical_packages: &resolved_release_artifacts,
-            unavailable_canonical_packages: &unavailable_canonical_packages,
-        });
-        attach_version_sources(&mut result, &components);
-        ownership::append_conflicts(&mut result, conflicts);
-        return Ok(PreparedDeployment::Complete(result));
-    }
+    // Plan-only dry runs return early without building or deploying.
     if config.dry_run && !(config.outdated && config.has_requested_refs()) {
         let mut result = run_dry_run_mode(
             &components,
@@ -1472,16 +1456,41 @@ fn validate_supported_build_configs(components: &[Component]) -> Result<()> {
     Ok(())
 }
 
-fn validate_effective_remote_paths(
+fn validate_dry_run_preconditions(
     components: &[Component],
+    unresolved: &[ExtensionSkippedComponent],
     project: &Project,
     base_path: &str,
+    client: &homeboy_core::server::SshClient,
 ) -> Result<()> {
+    let mut failures: Vec<String> = unresolved
+        .iter()
+        .map(|skip| format!("{}: {}", skip.id, skip.reason))
+        .collect();
     for component in components {
-        resolve_effective_remote_path(project, component, base_path)?;
+        if let Err(error) = component.validate_supported_build_config() {
+            failures.push(super::content_manifest::diagnostic_text(&error));
+        }
+        match resolve_effective_remote_path(project, component, base_path) {
+            Ok(target) => {
+                if let Err(failure) = super::release_layout::check_precondition(
+                    project, component, base_path, &target, client,
+                ) {
+                    failures.push(failure);
+                }
+            }
+            Err(error) => failures.push(super::content_manifest::diagnostic_text(&error)),
+        }
     }
-
-    Ok(())
+    if failures.is_empty() {
+        return Ok(());
+    }
+    Err(Error::validation_invalid_argument(
+        "deploy_preconditions",
+        failures.join("\n"),
+        Some(project.id.clone()),
+        None,
+    ))
 }
 
 #[cfg(test)]
@@ -2224,30 +2233,6 @@ mod tests {
                 .as_str()
                 .is_some_and(|reason| reason.contains("no fallback")));
         });
-    }
-
-    #[test]
-    fn validate_effective_remote_paths_rejects_an_unresolvable_remote_path() {
-        // A component whose remote path cannot be resolved (empty, no root rule)
-        // makes the pre-mutation guard fail closed. Read-only modes gate this
-        // guard off so a project status probe is not aborted by it. (#8190)
-        let component = Component {
-            id: "cli-binary".to_string(),
-            remote_path: String::new(),
-            ..Default::default()
-        };
-        let project = Project {
-            id: "site".to_string(),
-            ..Default::default()
-        };
-
-        let err = validate_effective_remote_paths(&[component], &project, "/var/www/site")
-            .expect_err("an unresolvable remote path must fail the pre-mutation guard");
-        assert!(
-            err.message.contains("Path cannot be empty"),
-            "expected empty-path rejection, got: {}",
-            err.message
-        );
     }
 
     /// Write a component manifest that declares a (missing) required extension.

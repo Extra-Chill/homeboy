@@ -1,5 +1,6 @@
 <?php
 // Homeboy WordPress archive deploy: run a check or an action inside PHP-FPM.
+// Runtime selection happens before this script: Studio uses a direct install.
 // Source of truth for the archive_install after_switch_command and the
 // release_layout precondition_command in wordpress.json. Regenerate with:
 //   node scripts/deploy/archive-runtime-commands.js --write
@@ -26,8 +27,13 @@ $stop = function ($message) use ($precondition, $label) {
 };
 $target = rtrim((string) getenv('HOMEBOY_OPCACHE_TARGET'), '/');
 if ($precondition) {
-    // The target may not exist yet (first install); the worker lives beside it.
-    $dir = '' === $target ? false : realpath(dirname($target));
+    // In a dry run even the target parent may not exist. Use the nearest
+    // existing directory without creating any of the deployment directories.
+    $parent = dirname($target);
+    while (!is_dir($parent) && dirname($parent) !== $parent) {
+        $parent = dirname($parent);
+    }
+    $dir = '' === $target ? false : realpath($parent);
     if (false === $dir || !is_dir($dir)) {
         $stop("parent directory of '{$target}' not found");
     }
