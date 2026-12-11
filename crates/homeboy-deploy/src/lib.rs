@@ -26,6 +26,7 @@ pub mod provider_impl;
 mod receipt;
 mod release_layout;
 mod release_set_pin;
+mod release_source;
 mod route;
 mod safety_and_artifact;
 mod smoke;
