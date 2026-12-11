@@ -72,6 +72,9 @@ pub(super) enum RunsCommand {
     Distribution(RunsDistributionArgs),
     /// Show the latest persisted observation run matching filters
     LatestRun(RunsLatestRunArgs),
+    /// Resolve a PR URL, owner/repo#N, PR number, commit SHA prefix, branch or
+    /// worktree handle, or id fragment to persisted runs from the run index
+    Find(super::find::RunsFindArgs),
     /// Compare selected metrics across persisted run history, or two exact
     /// runs of one kind with `--from-run` / `--to-run`
     Compare(RunsCompareArgs),
@@ -274,6 +277,7 @@ pub enum RunsOutput {
     List(RunsListOutput),
     Distribution(RunsDistributionOutput),
     LatestRun(RunsLatestRunOutput),
+    Find(super::find::RunsFindOutput),
     Compare(RunsCompareOutput),
     Show(RunsShowOutput),
     Proof(RunsProofOutput),

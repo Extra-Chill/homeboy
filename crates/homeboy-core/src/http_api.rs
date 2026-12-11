@@ -55,6 +55,13 @@ pub fn route(method: HttpMethod, path: &str) -> Result<HttpEndpoint> {
             id: (*id).to_string(),
         }),
         (HttpMethod::Get, ["runs"]) => Ok(HttpEndpoint::Runs),
+        // Matched before `runs/<id>` so `find` is never read as a run id.
+        (HttpMethod::Get, ["runs", "find"]) => Ok(HttpEndpoint::RunsFind {
+            query: query_value(path, "q").unwrap_or_default(),
+            limit: query_value(path, "limit")
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or(crate::observation::runs_service::RUN_FIND_DEFAULT_LIMIT),
+        }),
         (HttpMethod::Get, ["runs", id]) => Ok(HttpEndpoint::Run {
             id: (*id).to_string(),
         }),
@@ -558,6 +565,10 @@ where
             "command": "api.runs.list",
             "runs": list_runs(&open_store()?, &request.path, None, job_store)?,
             "active_runner_jobs": active_runner_jobs_for_path(&request.path, job_store),
+        }),
+        HttpEndpoint::RunsFind { query, limit } => json!({
+            "command": "api.runs.find",
+            "report": crate::observation::runs_service::find_runs(&open_store()?, query, *limit)?,
         }),
         HttpEndpoint::Run { id } => json!({
             "command": "api.runs.show",

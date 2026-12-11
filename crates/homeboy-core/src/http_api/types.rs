@@ -45,6 +45,10 @@ pub enum HttpEndpoint {
         id: String,
     },
     Runs,
+    RunsFind {
+        query: String,
+        limit: usize,
+    },
     Run {
         id: String,
     },
@@ -219,6 +223,7 @@ impl HttpEndpoint {
             Self::Rig { .. } => "rigs.show",
             Self::RigCheck { .. } => "rigs.check",
             Self::Runs => "runs.list",
+            Self::RunsFind { .. } => "runs.find",
             Self::Run { .. } => "runs.show",
             Self::RunArtifacts { .. } => "runs.artifacts",
             Self::RunArtifactContent { .. } => "runs.artifact.content",

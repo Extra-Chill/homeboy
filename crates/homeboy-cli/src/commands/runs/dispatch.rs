@@ -91,6 +91,15 @@ impl RunsArgs {
             {
                 None
             }
+            (RunsCommand::Find(args), Some(runner_id)) if args.runner.is_none() => {
+                args.runner = Some(runner_id);
+                None
+            }
+            (RunsCommand::Find(args), Some(runner_id))
+                if args.runner.as_deref() == Some(runner_id.as_str()) =>
+            {
+                None
+            }
             (RunsCommand::Artifacts(args), Some(runner_id)) if args.runner.is_none() => {
                 args.runner = Some(runner_id);
                 None
@@ -121,6 +130,16 @@ impl RunsArgs {
 
     pub(crate) fn is_artifacts(&self) -> bool {
         matches!(self.command, RunsCommand::Artifacts(_))
+    }
+
+    pub(crate) fn is_find(&self) -> bool {
+        matches!(self.command, RunsCommand::Find(_))
+    }
+
+    /// Whether this is a `runs find` invocation eligible for the compact human
+    /// summary (the caller did not pass `--json`).
+    pub(crate) fn find_summary_eligible(&self) -> bool {
+        matches!(&self.command, RunsCommand::Find(args) if !args.json)
     }
 
     /// Split `runs compare --format=table` and markdown `runs report`
@@ -182,6 +201,9 @@ impl RunsArgs {
         matches!(
             self.command,
             RunsCommand::Artifacts(RunsArtifactsArgs {
+                runner: Some(_),
+                ..
+            }) | RunsCommand::Find(super::find::RunsFindArgs {
                 runner: Some(_),
                 ..
             }) | RunsCommand::Artifact(RunsArtifactArgs {
@@ -311,6 +333,7 @@ pub fn run(args: RunsArgs) -> CmdResult<RunsOutput> {
             distribution::runs_distribution(&store, args, "runs.distribution")
         }
         RunsCommand::LatestRun(args) => latest::latest_run(args),
+        RunsCommand::Find(args) => super::find::find(&store, args),
         RunsCommand::Compare(args) => compare::compare_runs(&store, args),
         RunsCommand::Hotspots(args) => hotspots::runs_hotspots(&store, args),
         RunsCommand::Profile(args) => super::profile::runs_profile(&store, args),
