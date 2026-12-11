@@ -1139,7 +1139,7 @@ homeboy_engine_primitives::provider_registry_arc! {
     provider: dyn LabGateTransport,
     noop: Unavailable,
     register: pub fn register_lab_gate_transport,
-    active: pub(crate) fn active_transport,
+    active: pub fn active_transport,
 }
 
 /// How many times a gate whose runner job never spawned is re-admitted before
@@ -1237,7 +1237,11 @@ fn execute_through_substrate_waits_within(
     supervision: Option<&GateSupervision>,
     deadline: Duration,
 ) -> Result<LabGateReceipt> {
-    let cancelled = || supervision.is_some_and(|policy| (policy.is_cancelled)());
+    let cancelled = || {
+        supervision.is_some_and(|policy| {
+            (policy.is_cancelled)() || policy.replaces_lab_runner(&request.runner_id)
+        })
+    };
     let mut never_spawned = Vec::new();
     let mut skewed = false;
     loop {
@@ -1268,6 +1272,13 @@ fn execute_through_substrate_waits_within(
             Ok(receipt) => return Ok(receipt),
             Err(error) => error,
         };
+        // An operator re-placed the gate while it waited for this runner:
+        // nothing started here, so the gate runs at its new placement (#20563).
+        if supervision.is_some_and(|policy| policy.replaces_lab_runner(&request.runner_id)) {
+            let mut error = error;
+            error.details[super::GATE_REPLACED_DETAIL] = serde_json::json!(true);
+            return Err(error);
+        }
         if !is_retryable_pre_spawn_failure(&error) {
             return Err(error);
         }
@@ -1331,6 +1342,9 @@ pub(super) fn dispatch(
         let result = match executed {
             Ok(receipt) => receipt,
             Err(error) if is_terminal_gate_validation_error(&error) => return Err(error),
+            // Withdrawn from the queue for the operator's new placement: the
+            // caller runs the gate there (#20563).
+            Err(error) if error.details[super::GATE_REPLACED_DETAIL] == true => return Err(error),
             Err(error) => {
                 let error = gate_execute_unavailable(error, "transport", None);
                 return Ok(non_execution_report(request, &error));
@@ -1961,6 +1975,7 @@ fn execute_with_context_and_resources(
         heartbeat_interval: Duration::from_secs(5),
         on_spawn: Arc::new(|_, _| Ok(())),
         on_heartbeat: Arc::new(|_| Ok(())),
+        placement_override: Arc::new(|| None),
         is_cancelled: Arc::new(|| false),
     };
     let run_dir = homeboy_core::engine::run_dir::RunDir::create()?;

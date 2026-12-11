@@ -603,6 +603,12 @@ fn cook_gate_supervision(
     let gate_store = lifecycle_store.clone();
     let cook_id = options.identity.cook_id.clone();
     crate::agent_task_gate::GateSupervision {
+        // `recover --regate --placement` re-places this attempt's queued
+        // gates while this driver runs them (#20563).
+        placement_override: agent_task_lifecycle::gate_placement_override_source(
+            &gate_store,
+            &run_id,
+        ),
         is_cancelled: Arc::new({
             let gate_store = gate_store.clone();
             let fenced = move || {

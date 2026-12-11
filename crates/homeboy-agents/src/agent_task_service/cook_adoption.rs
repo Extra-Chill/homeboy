@@ -445,6 +445,7 @@ pub fn adopt_cook_candidate(
                             )
                         }
                     }),
+                    placement_override: Arc::new(|| None),
                     is_cancelled: Arc::new({
                         let lifecycle_store = gate_lifecycle_store.clone();
                         move || {

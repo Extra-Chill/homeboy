@@ -499,6 +499,7 @@ pub(crate) fn run_with_cook_progress_and_provenance(
                 heartbeat_interval: gates.gate_heartbeat_interval(),
                 on_spawn: std::sync::Arc::new(|_, _| Ok(())),
                 on_heartbeat: std::sync::Arc::new(|_| Ok(())),
+                placement_override: std::sync::Arc::new(|| None),
                 is_cancelled: std::sync::Arc::new(|| false),
             };
             let runtime = tempfile::tempdir()

@@ -1989,14 +1989,32 @@ fn refuse_regate_over_live_gate(run_id: &str, cook_id: &str) -> Result<()> {
         "homeboy agent-task status {} --watch",
         homeboy_core::error::posix_quote_arg(cook_id)
     );
-    let mut error = Error::validation_invalid_argument(
-        "regate",
-        format!(
+    // A gate still queued on the Lab started nothing: the operator may move
+    // it instead of waiting (#20563).
+    let replace = agent_task_lifecycle::queued_lab_gate(&record).map(|queued| {
+        (
+            queued,
+            format!(
+                "homeboy --placement local agent-task recover {} --regate",
+                homeboy_core::error::posix_quote_arg(cook_id)
+            ),
+        )
+    });
+    let message = match &replace {
+        Some((queued, command)) => format!(
+            "the candidate's gate on attempt `{run_id}` is queued on the Lab (job `{}` waiting for {}); a regate would start a second gate run. Move the queued gate with `{command}` (or `--placement lab`), or watch it with `{watch}`",
+            queued.runner_job_id, queued.waiting_for
+        ),
+        None => format!(
             "the candidate's gates are still running on attempt `{run_id}` ({}); a regate would start a second gate run. Watch it with `{watch}` instead",
             gate.describe()
         ),
+    };
+    let mut error = Error::validation_invalid_argument(
+        "regate",
+        message,
         Some(run_id.to_string()),
-        None,
+        replace.as_ref().map(|(_, command)| vec![command.clone()]),
     );
     error.details["next_command"] = Value::String(watch.clone());
     error.details["live_gate"] = serde_json::json!({

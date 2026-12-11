@@ -10,6 +10,7 @@ fn timeout_is_distinct_from_no_progress() {
         heartbeat_interval: Duration::from_millis(10),
         on_spawn: Arc::new(|_, _| Ok(())),
         on_heartbeat: Arc::new(|_| Ok(())),
+        placement_override: Arc::new(|| None),
         is_cancelled: Arc::new(|| false),
     };
     let report = run_gate_command_with_supervision(

@@ -1595,6 +1595,19 @@ gates run. `--regate` explicitly selects the newest candidate-bearing
 attempt, even when a later attempt was cancelled; an exact attempt ID
 selects that candidate.
 
+A live Cook driver's gate that is still queued on a Lab runner can be
+moved off that runner: `homeboy --placement local agent-task recover
+<cook> --regate` (or `--placement lab`) records a `gate_replacement` on
+the attempt. The driver withdraws the queued job and runs that gate, and
+every later gate in the round, at the new placement on the same attempt.
+No new attempt starts and the provider does not run again. The report's
+`status` is `gate_replacement_requested`. A gate that already started
+cannot be moved. The refusal names the running gate, and its
+`next_actions` are `status --watch` and `agent-task cancel <cook>`.
+`recover` has no `--stop`: `recover <id> --stop` exits 2 and names
+`homeboy agent-task cancel <id>` to stop the Cook, and `recover <id>
+--cancel-step` to stop only a recovery step.
+
 Every regate outcome is persisted: a regate whose fresh gates fail or
 cannot execute becomes the attempt's latest promotion (the earlier one
 stays in promotion history), so `status` and `diagnose` show the new

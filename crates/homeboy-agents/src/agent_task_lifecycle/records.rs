@@ -317,6 +317,10 @@ pub struct AgentTaskRunRecord {
     /// (#20094); set only by the typed admission-wait takeover transition.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     admission_wait_takeover: Option<super::AdmissionWaitTakeover>,
+    /// The operator's re-placement of this attempt's queued gates (#20563);
+    /// set only by the typed gate-replacement transition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gate_replacement: Option<super::GateReplacement>,
     /// Controller-owned progress for an externally prepared candidate being
     /// verified against this durable cook run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -794,6 +798,7 @@ impl AgentTaskRunRecord {
             execution_placement_decision: None,
             lab_preacceptance: None,
             admission_wait_takeover: None,
+            gate_replacement: None,
             candidate_adoption: None,
             landing_events: Vec::new(),
             adoption_run_id: None,
@@ -1282,6 +1287,18 @@ impl AgentTaskRunRecord {
         takeover: super::AdmissionWaitTakeover,
     ) {
         self.admission_wait_takeover = Some(takeover);
+    }
+
+    pub fn gate_replacement(&self) -> Option<&super::GateReplacement> {
+        self.gate_replacement.as_ref()
+    }
+
+    pub(crate) fn set_gate_replacement(
+        &mut self,
+        _: &SealedWrite,
+        replacement: super::GateReplacement,
+    ) {
+        self.gate_replacement = Some(replacement);
     }
 
     pub(crate) fn execution_custody(&self) -> Option<&ExecutionCustody> {

@@ -4265,6 +4265,7 @@ fn run_declared_promotion_test(
         heartbeat_interval: supervision.heartbeat_interval,
         on_spawn: supervision.on_spawn.clone(),
         on_heartbeat: supervision.on_heartbeat.clone(),
+        placement_override: supervision.placement_override.clone(),
         is_cancelled: supervision.is_cancelled.clone(),
     });
     let fallback_supervision = crate::agent_task_gate::GateSupervision {
@@ -4273,6 +4274,7 @@ fn run_declared_promotion_test(
         heartbeat_interval: Duration::from_secs(5),
         on_spawn: Arc::new(|_, _| Ok(())),
         on_heartbeat: Arc::new(|_| Ok(())),
+        placement_override: Arc::new(|| None),
         is_cancelled: Arc::new(|| false),
     };
     let result = crate::agent_task_gate::run_declared_test_with_supervision(

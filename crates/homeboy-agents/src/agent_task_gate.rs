@@ -76,14 +76,40 @@ pub type AgentTaskGateRevealPolicy = HomeboyGateRevealPolicy;
 type GateSpawnCallback = Arc<dyn Fn(u32, &str) -> Result<()> + Send + Sync>;
 type GateHeartbeatCallback = Arc<dyn Fn(&AgentTaskGateLiveStatus) -> Result<()> + Send + Sync>;
 
+type GatePlacementOverrideCallback = Arc<
+    dyn Fn() -> Option<homeboy_control_plane_contract::ControlPlaneGatePlacement> + Send + Sync,
+>;
+
 pub struct GateSupervision {
     pub timeout: Duration,
     pub no_progress_timeout: Duration,
     pub heartbeat_interval: Duration,
     pub on_spawn: GateSpawnCallback,
     pub on_heartbeat: GateHeartbeatCallback,
+    /// The placement an operator re-placed these gates to while they ran
+    /// (`agent-task recover --regate --placement`, #20563). A Lab job still
+    /// queued for runner capacity is withdrawn and the gate runs there
+    /// instead; every later gate of the round starts there.
+    pub placement_override: GatePlacementOverrideCallback,
     pub is_cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
 }
+
+impl GateSupervision {
+    /// Whether an operator re-placed these gates off Lab runner `runner_id`,
+    /// so a job still queued there is withdrawn rather than waited on.
+    pub fn replaces_lab_runner(&self, runner_id: &str) -> bool {
+        (self.placement_override)().is_some_and(|placement| match placement {
+            homeboy_control_plane_contract::ControlPlaneGatePlacement::Local => true,
+            homeboy_control_plane_contract::ControlPlaneGatePlacement::Lab {
+                runner_id: target,
+            } => target != runner_id,
+        })
+    }
+}
+
+/// Error detail a Lab gate transport sets when it withdrew a still-queued job
+/// because the operator re-placed the gate (#20563).
+pub const GATE_REPLACED_DETAIL: &str = "gate_replaced";
 
 /// Process controls that differ between ordinary, durable, and immutable-base
 /// gate runs. Declared plans always supply a timeout at this boundary.
@@ -855,6 +881,7 @@ impl VerifyGateOptions {
             heartbeat_interval: self.gate_heartbeat_interval(),
             on_spawn: Arc::new(|_, _| Ok(())),
             on_heartbeat: Arc::new(|_| Ok(())),
+            placement_override: Arc::new(|| None),
             is_cancelled: Arc::new(|| false),
         }
     }

@@ -461,14 +461,33 @@ pub(super) fn run_gate_argv(
         .unwrap_or_else(|| {
             placement::declared_runner(command).map(|runner| runner.unwrap_or_default())
         })?;
+    // Call sites that do not thread explicit supervision (for example the
+    // verified-base differential replays) still run inside the declared
+    // `with_gate_supervision` scope. Fall back to that scope before any
+    // built-in default so the request the Lab runner enforces carries the
+    // operator's declared budgets instead of silently replacing them
+    // with 300s/1800s (#15856).
+    let scope = crate::agent_task_promotion::active_gate_supervision();
+    // An operator re-placement (#20563) decides where this gate runs: a
+    // local one keeps it off the Lab, a Lab one names the runner.
+    let placement_override = || {
+        execution
+            .supervision
+            .or(scope.as_deref())
+            .and_then(|policy| (policy.placement_override)())
+    };
+    let mut replaced_local = false;
+    let runner_id = match placement_override() {
+        Some(homeboy_control_plane_contract::ControlPlaneGatePlacement::Local) => {
+            replaced_local = true;
+            String::new()
+        }
+        Some(homeboy_control_plane_contract::ControlPlaneGatePlacement::Lab { runner_id }) => {
+            runner_id
+        }
+        None => runner_id,
+    };
     let dispatch_lab = |runner_id: String, command_vec: Vec<String>| {
-        // Call sites that do not thread explicit supervision (for example the
-        // verified-base differential replays) still run inside the declared
-        // `with_gate_supervision` scope. Fall back to that scope before any
-        // built-in default so the request the Lab runner enforces carries the
-        // operator's declared budgets instead of silently replacing them
-        // with 300s/1800s (#15856).
-        let scope = crate::agent_task_promotion::active_gate_supervision();
         let supervision = execution.supervision.or(scope.as_deref());
         let candidate =
             crate::agent_task_promotion::candidate_fingerprint(&cwd.display().to_string())?;
@@ -513,8 +532,27 @@ pub(super) fn run_gate_argv(
         placement::dispatch(cwd, &request, supervision)
     };
     if !runner_id.is_empty() {
-        return dispatch_lab(runner_id, command_vec);
+        // A job withdrawn from the Lab queue for a re-placement never ran:
+        // the same gate runs at the new placement on this attempt.
+        match dispatch_lab(runner_id, command_vec.clone()) {
+            Err(error) if error.details[super::GATE_REPLACED_DETAIL] == true => {
+                match placement_override() {
+                    Some(homeboy_control_plane_contract::ControlPlaneGatePlacement::Lab {
+                        runner_id,
+                    }) => return dispatch_lab(runner_id, command_vec),
+                    _ => replaced_local = true,
+                }
+            }
+            result => return result,
+        }
     }
+    let replaced_environment = replaced_local.then(|| {
+        let mut environment = gate_environment.clone();
+        environment.lab_runner = None;
+        environment.auto_offload = false;
+        environment
+    });
+    let gate_environment = replaced_environment.as_ref().unwrap_or(gate_environment);
     // Local placement queues through the host-wide gate admission the Lab
     // daemon on this host also charges (#18555), reserving the gate's
     // measured or declared CPU weight (#20171). Runner-admitted Lab gates
