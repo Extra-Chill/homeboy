@@ -14,6 +14,32 @@ pub fn gate_failure_projection(promotion: &Value, cancellation: Option<&Value>) 
     Some(project_gate(promotion, index, gate, cancellation))
 }
 
+/// Name the mutation independently of the process exit code or output tail.
+pub(super) fn workspace_mutation_summary(gate: &Value) -> Option<String> {
+    if gate["visibility"] == "private" {
+        return None;
+    }
+    let mutation = &gate["workspace_mutation"];
+    if mutation["expected_tree"] == mutation["actual_tree"] {
+        return None;
+    }
+    let paths = mutation["differing_paths"]
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .map(|path| path.replace(['\r', '\n'], " "))
+        .collect::<Vec<_>>();
+    let paths = if paths.is_empty() {
+        "unknown paths".into()
+    } else {
+        paths.join(", ")
+    };
+    Some(homeboy_core::redaction::redact_string(&format!(
+        "{} modified tracked files ({paths}); gates must leave the tree unchanged",
+        gate["id"].as_str().unwrap_or("gate"),
+    )))
+}
+
 /// The retained gate selected by the failure projection.
 pub fn first_rejecting_gate(promotion: &Value) -> Option<(usize, &Value)> {
     promotion
@@ -25,7 +51,8 @@ pub fn first_rejecting_gate(promotion: &Value) -> Option<(usize, &Value)> {
             matches!(
                 gate["status"].as_str(),
                 Some("failed" | "failure" | "unavailable" | "deferred")
-            )
+            ) || (gate["status"] == "accepted_inherited_failure"
+                && workspace_mutation_summary(gate).is_some())
         })
 }
 
@@ -191,6 +218,7 @@ fn project_gate(
             "reason": fence["reason"],
         })
     });
+    let mutation = workspace_mutation_summary(gate);
     let message = match (transport, cancelled.as_ref()) {
         (Some(cause), _) => cause["message"].as_str().map(str::to_owned),
         (None, Some(cancel)) => Some(format!(
@@ -199,20 +227,24 @@ fn project_gate(
             cancel["at"].as_str().unwrap_or("unknown time")
         )),
         (None, None) => {
-            let summary = text("/failure_evidence/summary")
-                .filter(|summary| !summary.trim().is_empty())
-                .map(homeboy_core::redaction::redact_string);
-            // An accepted inherited failure is one the baseline shares.
-            match (inherited, summary) {
-                (true, Some(summary)) => {
-                    Some(format!("the baseline failed the same way: {summary}"))
+            if let Some(summary) = &mutation {
+                Some(summary.clone())
+            } else {
+                let summary = text("/failure_evidence/summary")
+                    .filter(|summary| !summary.trim().is_empty())
+                    .map(homeboy_core::redaction::redact_string);
+                // An accepted inherited failure is one the baseline shares.
+                match (inherited, summary) {
+                    (true, Some(summary)) => {
+                        Some(format!("the baseline failed the same way: {summary}"))
+                    }
+                    (true, None) => Some("the baseline failed the same way".to_string()),
+                    (false, summary) => summary,
                 }
-                (true, None) => Some("the baseline failed the same way".to_string()),
-                (false, summary) => summary,
             }
         }
     };
-    let error_line = output_tail.as_deref().and_then(last_error_line);
+    let error_line = mutation.or_else(|| output_tail.as_deref().and_then(last_error_line));
     let test_counts = revealed
         .then(|| nested.as_ref().and_then(|nested| nested.counts.clone()))
         .flatten();

@@ -422,11 +422,15 @@ pub fn admit_recovery_execution_step(
         let result = (|| -> Result<Value> {
             if let Some(step) = open_recovery_step(&store, record)? {
                 if finished.as_deref() != Some(step.intent_id.as_str()) {
-                    return Ok(step_in_flight_receipt(
+                    let receipt = step_in_flight_receipt(
                         &report.run_id,
                         &step.intent_id,
                         step.job_id.as_deref(),
-                    ));
+                    );
+                    if report.step == super::CookRecoveryStep::Regate {
+                        return Err(regate_step_in_flight(&receipt));
+                    }
+                    return Ok(receipt);
                 }
             }
             prepare_execution_intent(&store, record, None)?;
@@ -484,6 +488,24 @@ pub fn admit_recovery_execution_step(
     bind_recovery_step_job(&store, &intent, &job_id)?;
     receipt["job_id"] = json!(job_id);
     Ok(receipt)
+}
+
+pub fn regate_step_in_flight(receipt: &Value) -> Error {
+    let run_id = receipt["run_id"].as_str().unwrap_or_default();
+    let id = homeboy_core::error::posix_quote_arg(run_id);
+    let owner = receipt["job_id"]
+        .as_str()
+        .or_else(|| receipt["intent_id"].as_str())
+        .or_else(|| receipt["step"].as_str())
+        .unwrap_or("recovery");
+    let next = format!("homeboy agent-task recover {id} --cancel-step");
+    let mut error = Error::invalid_argument_for(
+        "regate",
+        format!("step `{owner}` holds Cook attempt `{run_id}`"),
+        run_id,
+    );
+    error.details["next_command"] = json!(next);
+    error
 }
 
 /// Read ownership before planning or attempting any Cook driver lock.

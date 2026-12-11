@@ -87,6 +87,19 @@ pub(crate) fn gate_failure_evidence(
     });
     let missing_executable = gate_missing_executable(command, exit_code, stdout, stderr);
     let shell_rejection = gate_shell_rejection(exit_code, stderr);
+    let usage_error = (exit_code == 2)
+        .then(|| {
+            stderr.lines().map(str::trim).find(|line| {
+                [
+                    "error: unrecognized subcommand",
+                    "error: unknown subcommand",
+                    "error: unexpected argument",
+                ]
+                .iter()
+                .any(|prefix| line.starts_with(prefix))
+            })
+        })
+        .flatten();
     let target_unresolved = homeboy_gate_target_unresolved(stdout, stderr);
     // An unresolved target is a broken declaration; any other structured
     // Homeboy setup error is the gate environment failing before a verdict.
@@ -108,7 +121,11 @@ pub(crate) fn gate_failure_evidence(
         Some((_, FocusedCargoSelectionProblem::NoTests)) => {
             AgentTaskGateFailureClassification::ZeroTestsSelected
         }
-        None if missing_script.is_some() || shell_rejection.is_some() || target_unresolved => {
+        None if missing_script.is_some()
+            || shell_rejection.is_some()
+            || usage_error.is_some()
+            || target_unresolved =>
+        {
             AgentTaskGateFailureClassification::GateDeclaration
         }
         None => AgentTaskGateFailureClassification::CandidateCode,
@@ -129,6 +146,8 @@ pub(crate) fn gate_failure_evidence(
         format!("invalid_focused_cargo_selection: filter {filter:?} selected no tests")
     } else if let Some(bin) = missing_executable.as_deref() {
         format!("gate environment cannot run `{bin}`: executable not found")
+    } else if let Some(line) = usage_error {
+        format!("invalid gate declaration: {line}")
     } else {
         match (missing_script, shell_rejection.as_deref()) {
             (Some(script), _) => {
@@ -175,6 +194,8 @@ pub(crate) fn gate_failure_evidence(
             })
     } else if let Some(bin) = missing_executable.as_deref() {
         format!("Environment failure, not candidate-code feedback. The gate environment cannot run `{bin}`: executable not found. Repair the environment and re-gate the preserved candidate, or adopt locally. Check dependency hydration at the gate's component path, including Composer dev dependencies in subdirectories. Do not change candidate code to satisfy this gate.")
+    } else if let Some(line) = usage_error {
+        format!("Correct the gate command before retrying verification: {line}")
     } else {
         match (missing_script, shell_rejection.as_deref()) {
             (Some(script), _) => format!(

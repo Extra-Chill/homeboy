@@ -1759,6 +1759,13 @@ publication.
 identical text with the same author, source and candidate selection to retrieve
 the existing record (`created: false`).
 
+Use `cook-feedback <cook-id> --verify '<command>'` or `--verify-file <path>`
+to replace the public gates, with or without a finding. Homeboy validates the
+replacement before queuing it and records the old and new commands and the
+amendment time in review evidence. When the retained candidate is blocked by
+its gates, the feedback worker re-gates that candidate without a new provider
+attempt. Later attempts use the amended public gates too.
+
 An in-flight attempt can pick up the finding at dispatch. Otherwise the queued
 continuation waits for the live owner to finish before planning recovery. For
 published work, recovery checks that the PR is still open and reworks its

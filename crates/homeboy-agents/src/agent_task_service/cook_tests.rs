@@ -12282,6 +12282,194 @@ fn baseline_red_candidate_refuses_bare_recover_and_publishes_with_replacement_ga
     });
 }
 
+#[test]
+fn tracked_file_gate_amendment_rescues_the_same_candidate() {
+    use crate::agent_task_gate::{placement, AgentTaskGateRevealPolicy, AgentTaskGateVisibility};
+    use crate::agent_task_service as service;
+    use service::{
+        CookRecoveryPerformer, CookRecoveryRequest, CookRegateInputs, ExecutionStepMode,
+    };
+
+    for via_feedback in [false, true] {
+        with_corrected_gate_failure(false, |options, target| {
+            let cook = &options.identity.cook_id;
+            let run = &options.identity.initial_run_id;
+            let store = test_lifecycle_store();
+            let recipes = CookRecipeStore::for_lifecycle_store(&store);
+            let mut promotion = persisted_promotion_for_attempt(run).unwrap().unwrap();
+            let candidate = promotion.candidate.clone().unwrap();
+            let declared = "rm tracked.txt";
+            let fixed = "test \"$(cat tracked.txt)\" = promoted";
+            let mut recipe = recipes.load_recipe(cook).unwrap();
+            recipe.gate_policy["verify"] = serde_json::json!([declared]);
+            recipes.persist_recipe(&recipe).unwrap();
+
+            let workspace = tempfile::tempdir().unwrap();
+            let path = workspace.path().join("lab");
+            homeboy_test_support::git::run(
+                &target,
+                &[
+                    "worktree",
+                    "add",
+                    "--detach",
+                    path.to_str().unwrap(),
+                    &candidate.candidate_sha,
+                ],
+            );
+            let context = homeboy_core::runner_job_execution_context::RunnerJobExecutionContext::direct_daemon(
+                Some(run), "lab", "job", "homeboy", "reservation",
+            ).unwrap();
+            let gate = placement::execute_with_context(
+                placement::LabGateRequest {
+                    schema: placement::LabGateRequestSchema::V2,
+                    preflight_only: false,
+                    toolchains: vec![],
+                    runner_id: "lab".into(),
+                    candidate: crate::agent_task_promotion::candidate_fingerprint(
+                        path.to_str().unwrap(),
+                    )
+                    .unwrap(),
+                    index: 0,
+                    argv: vec!["sh".into(), "-c".into(), declared.into()],
+                    label: declared.into(),
+                    visibility: AgentTaskGateVisibility::Visible,
+                    reveal_policy: AgentTaskGateRevealPolicy::FullEvidence,
+                    environment: Default::default(),
+                    required_environment_features: vec![],
+                    package_artifacts: vec![],
+                    declared_plan: None,
+                    timeout_seconds: 30,
+                    no_progress_timeout_seconds: 30,
+                    candidate_subpath: None,
+                },
+                &path,
+                &context,
+            )
+            .unwrap()
+            .report;
+            assert_eq!(
+                gate.workspace_mutation.as_ref().unwrap().differing_paths,
+                ["tracked.txt"]
+            );
+            promotion.deterministic_gates = vec![gate];
+            promotion.normalize_gate_outcome();
+            store
+                .record_promotion(run, serde_json::to_value(&promotion).unwrap())
+                .unwrap();
+            let before = store.read_record(run).unwrap();
+            let summary = service::cook_summary(&before);
+            let why = summary.why_no_pr.unwrap();
+            assert!(
+                why.contains("modified tracked files (tracked.txt)"),
+                "{why}"
+            );
+            println!("{why}");
+
+            let gates = VerifyGateOptions {
+                verify: vec![fixed.into()],
+                ..Default::default()
+            };
+            let origin = candidate_continuation::publication_origin(&target);
+            let performer = candidate_continuation::PublishCandidate(Mutex::new(CaptureBackend {
+                hydrate_run_id: Some(run.clone()),
+                commit_real: true,
+                push_real: true,
+                ..Default::default()
+            }));
+            let (result, code) = if via_feedback {
+                let admitted = std::sync::Arc::new(std::sync::Mutex::new(None));
+                let capture = admitted.clone();
+                service::with_scheduling_daemon_start(
+                    || Ok(()),
+                    || {
+                        service::with_recovery_step_submit_for_test(
+                            move |intent| {
+                                *capture.lock().unwrap() = Some(intent.mode.clone());
+                                Ok("fixture-job".into())
+                            },
+                            || {
+                                let receipt =
+                                    service::submit_cook_gate_feedback(cook, None, gates).unwrap();
+                                let report = published_review_feedback::dispatch_feedback(&receipt);
+                                assert_eq!(report["step"]["kind"], "regate", "{report}");
+                            },
+                        );
+                    },
+                );
+                let Some(ExecutionStepMode::Recovery { regate, .. }) =
+                    admitted.lock().unwrap().take()
+                else {
+                    panic!("feedback must admit a regate, not a provider attempt");
+                };
+                performer.regate(run, &regate).unwrap()
+            } else {
+                let (report, code) = service::recover_cook(
+                    cook,
+                    CookRecoveryRequest {
+                        regate: true,
+                        regate_inputs: CookRegateInputs {
+                            gates: Some(gates),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    &performer,
+                )
+                .unwrap();
+                (
+                    report
+                        .result
+                        .clone()
+                        .unwrap_or_else(|| serde_json::to_value(report).unwrap()),
+                    code,
+                )
+            };
+            assert_eq!(code, 0, "{result}");
+            assert_eq!(result["status"], "draft_published", "{result}");
+            let backend = performer.0.lock().unwrap();
+            assert!(backend.created);
+            assert!(
+                backend.body.contains("Gate-policy amendment"),
+                "{}",
+                backend.body
+            );
+            candidate_continuation::assert_published_candidate(
+                &target,
+                origin.path(),
+                &backend,
+                &promotion,
+            );
+            let latest = persisted_promotion_for_attempt(run).unwrap().unwrap();
+            assert_eq!(latest.candidate, Some(candidate));
+            assert!(latest.applied_with_passing_verdict());
+            let after = store.read_record(run).unwrap();
+            assert_eq!(
+                after.provider_executions_consumed(),
+                before.provider_executions_consumed()
+            );
+            assert_eq!(
+                after.state(),
+                homeboy_lifecycle_contract::RunExecutionState::Succeeded
+            );
+            let recipe = recipes.load_recipe(cook).unwrap();
+            assert_eq!(recipe.attempts.len(), 1);
+            assert_eq!(recipe.gate_policy["verify"], serde_json::json!([fixed]));
+            let amendments = recipe.gate_policy["amendments"].as_array().unwrap();
+            assert_eq!(amendments.len(), 1);
+            assert_eq!(amendments[0]["old_commands"], serde_json::json!([declared]));
+            assert_eq!(amendments[0]["new_commands"], serde_json::json!([fixed]));
+            println!(
+                "{}: {result}",
+                if via_feedback {
+                    "cook-feedback --verify"
+                } else {
+                    "recover --regate --verify"
+                }
+            );
+        });
+    }
+}
+
 fn persist_deferred_fixture(run_id: &str) {
     let mut promotion = persisted_promotion_for_attempt(run_id).unwrap().unwrap();
     promotion.status = AgentTaskPromotionStatus::Gate(GateVerdict::GateEnvironmentUnavailable);
@@ -13873,16 +14061,23 @@ fn regate_reports_a_gate_the_daemon_admitted_after_its_controller_died() {
         };
 
         admitted(JobStatus::Running);
-        for preflight in [true, false] {
-            let (report, _) = recover_regate(&run_id, preflight);
-            let reason = match &report.step {
-                crate::agent_task_service::CookRecoveryStep::None { reason } => reason.clone(),
-                step => panic!("a running gate is not regated: {step:?}"),
-            };
-            assert!(reason.contains("job-7"), "{reason}");
-            let job = &report.result.as_ref().unwrap()["admitted_gate_job"];
-            assert_eq!(job["running"], true, "{report:#?}");
-        }
+        let (report, exit) = recover_regate(&run_id, true);
+        assert_eq!(exit, 0);
+        assert_eq!(report.result.unwrap()["admitted_gate_job"]["running"], true);
+        let error = crate::agent_task_service::recover_cook(
+            &run_id,
+            crate::agent_task_service::CookRecoveryRequest {
+                regate: true,
+                ..Default::default()
+            },
+            &ReplacementOnlyRecoveryPerformer,
+        )
+        .unwrap_err();
+        assert!(error.message.contains("job-7"), "{error:?}");
+        assert_eq!(
+            error.details["next_command"],
+            format!("homeboy agent-task status {run_id} --watch")
+        );
         assert!(
             !ledger.exists(),
             "no second gate ran beside the admitted one"

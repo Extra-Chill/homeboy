@@ -87,11 +87,9 @@ pub(crate) fn record_cook_delivery(
 /// The run state a delivery change moves its run to, if any.
 ///
 /// A delivery that becomes unverified or rejected makes its run recoverable.
-/// One that becomes verified returns a run to `Succeeded` only when the
-/// recoverable state was latched by an unverified candidate (pending or
-/// deferred gates) of the run's own progression: a gate failure stays a
-/// permanent scar on the run, and an active candidate adoption owns its own
-/// revert (homeboy#15008).
+/// A passing verdict releases a pending or deferred verification latch.
+/// A gate-rejected run stays recoverable until publication commits; an active
+/// candidate adoption owns its own revert.
 fn delivery_run_state(
     previous: Option<&CookDelivery>,
     next: Option<&CookDelivery>,

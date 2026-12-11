@@ -1016,7 +1016,8 @@ fn read_gates(promotion: &Value) -> Vec<CookDeliveryGate> {
             Some(CookDeliveryGate {
                 id: gate_name(gate),
                 state,
-                summary: string_at(gate, "/failure_evidence/summary")
+                summary: super::gate_failure::workspace_mutation_summary(gate)
+                    .or_else(|| string_at(gate, "/failure_evidence/summary"))
                     .or_else(|| string_at(gate, "/summary"))
                     .or_else(|| string_at(gate, "/message"))
                     .or_else(|| {
