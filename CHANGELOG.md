@@ -4,6 +4,12 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.543.1] - 2026-12-11
+
+### Fixed
+- store runner evidence previews by content hash
+- derive distinct heads for concurrent Cooks
+
 ## [0.543.0] - 2026-12-11
 
 ### Added
