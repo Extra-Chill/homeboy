@@ -1356,12 +1356,14 @@ impl CliRuntime {
             .flatten()
             .map(|path| path.to_string_lossy().to_string());
 
+        output::set_human_output(human_output_for_matches(&matches, || {
+            !homeboy::core::lab_routing::is_lab_offload_subprocess()
+                && std::io::stdout().is_terminal()
+        }));
         // `--human` only changes how this process prints its envelope. Strip it
         // before any routing so runners and detached children keep emitting
         // the JSON the controller parses.
-        let human = matches.try_get_one::<bool>("human").ok().flatten() == Some(&true);
-        crate::commands::utils::response::set_human_output(human);
-        if human {
+        if matches.try_get_one::<bool>("human").ok().flatten() == Some(&true) {
             strip_human_flag(&mut normalized);
         }
 
@@ -2232,6 +2234,19 @@ pub(crate) fn execution_step_cook_preflight(
     preflight::capture_result(result.clone());
     crate::commands::utils::execution_provenance::capture(&result);
     Ok(result)
+}
+
+fn human_output_for_matches(matches: &ArgMatches, is_terminal: impl FnOnce() -> bool) -> bool {
+    let explicit_human = matches.try_get_one::<bool>("human").ok().flatten() == Some(&true);
+    let diagnose = matches
+        .subcommand_matches("agent-task")
+        .and_then(|task| task.subcommand_matches("diagnose"));
+    let Some(diagnose) = diagnose else {
+        return explicit_human;
+    };
+    !diagnose.get_flag("diagnose_json")
+        && matches.get_one::<std::path::PathBuf>("output").is_none()
+        && (explicit_human || is_terminal())
 }
 
 fn strip_human_flag(args: &mut Vec<String>) {
@@ -4310,6 +4325,27 @@ mod tests {
     }
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn diagnose_human_defaults_to_terminal_unless_json_is_requested() {
+        for (verb, flags, tty, piped) in [
+            ("diagnose", &[][..], true, false),
+            ("diagnose", &["--human"], true, true),
+            ("diagnose", &["--json"], false, false),
+            ("diagnose", &["--output", "diagnosis.json"], false, false),
+            ("status", &[], false, false),
+        ] {
+            let matches = Cli::command_with_scoped_lab_args()
+                .try_get_matches_from(
+                    ["homeboy", "agent-task", verb, "run"]
+                        .into_iter()
+                        .chain(flags.iter().copied()),
+                )
+                .unwrap();
+            assert_eq!(human_output_for_matches(&matches, || true), tty);
+            assert_eq!(human_output_for_matches(&matches, || false), piped);
+        }
+    }
 
     #[cfg(unix)]
     #[test]

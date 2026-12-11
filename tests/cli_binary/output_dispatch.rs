@@ -207,6 +207,84 @@ fn artifact_get_and_show_leave_the_working_directory_untouched() {
     assert_eq!(cwd.path().read_dir().unwrap().count(), 0);
 }
 
+#[test]
+fn diagnose_human_prints_cause_chain_and_next_commands_without_json() {
+    use homeboy::agents::{agent_task_lifecycle, agent_task_schedule::AgentTaskPlan};
+
+    let context = HermeticTestContext::new();
+    let run_id = "diagnose-human-fixture";
+    let plan = AgentTaskPlan::new(
+        "diagnose-plan",
+        vec![serde_json::from_value(serde_json::json!({
+            "task_id": "fixture",
+            "executor": {"backend": "fixture"},
+            "instructions": "recorded failure fixture"
+        }))
+        .unwrap()],
+    );
+    let store = agent_task_lifecycle::AgentTaskLifecycleStore::new(context.path_roots());
+    store
+        .submit_plan_with_runtime_admission(&plan, run_id, |_| Ok(serde_json::json!({})))
+        .unwrap();
+    let aggregate = serde_json::from_value(serde_json::json!({
+        "plan_id": plan.plan_id,
+        "totals": {"failed": 1, "skipped": 0},
+        "outcomes": [{
+            "task_id": "fixture",
+            "status": "failed",
+            "summary": "provider rejected the fixture request",
+            "failure_classification": "invalid_input"
+        }]
+    }))
+    .unwrap();
+    agent_task_lifecycle::record_run_aggregate_in_store(&store, run_id, &plan, &aggregate).unwrap();
+
+    let invoke = || {
+        let mut command = context.command(TestBinary::HomeboyFixture);
+        command.args(["--placement", "local", "agent-task", "diagnose", run_id]);
+        command
+    };
+    let piped = invoke().output().unwrap();
+    assert!(piped.status.success(), "{piped:?}");
+    let json: Value = serde_json::from_slice(&piped.stdout).expect("piped diagnosis JSON");
+    let data = &json["data"];
+    let summary = data["summary"].as_str().unwrap();
+    let commands = data["next_commands"].as_array().unwrap();
+    assert!(!commands.is_empty());
+
+    let human = invoke().arg("--human").output().unwrap();
+    assert!(human.status.success(), "{human:?}");
+    let text = String::from_utf8(human.stdout).unwrap();
+    assert!(text.starts_with(summary), "{text}");
+    assert!(
+        text.contains("Causal chain:\n  fixture: failed (invalid_input)"),
+        "{text}"
+    );
+    for command in commands {
+        let next = format!("Next: {}", command.as_str().unwrap());
+        assert!(text.lines().any(|line| line == next), "{text}");
+    }
+    assert!(serde_json::from_str::<Value>(&text).is_err(), "{text}");
+
+    let forced = invoke().args(["--human", "--json"]).output().unwrap();
+    assert!(forced.status.success(), "{forced:?}");
+    let forced: Value = serde_json::from_slice(&forced.stdout).expect("forced JSON");
+    assert_eq!(forced["data"]["summary"], summary);
+
+    let path = context.root().join("diagnosis.json");
+    let saved = invoke()
+        .args(["--human", "--output"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(saved.status.success(), "{saved:?}");
+    let stdout: Value = serde_json::from_slice(&saved.stdout).expect("--output stdout JSON");
+    let file: Value =
+        serde_json::from_slice(&std::fs::read(path).unwrap()).expect("--output JSON file");
+    assert_eq!(stdout["data"]["summary"], summary);
+    assert_eq!(file["data"]["summary"], summary);
+}
+
 fn assert_canonical_self_identity_envelope(bytes: &[u8]) {
     let envelope: Value = serde_json::from_slice(bytes).expect("self identity JSON envelope");
     assert_eq!(envelope["command"], "self");

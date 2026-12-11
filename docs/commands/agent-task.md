@@ -1847,6 +1847,12 @@ publishes the actionable fields (`run`, `refs`, `next_actions`, `artifacts`,
 `evidence`) on the command-result envelope. `data.next_commands` is the
 command-only projection.
 
+For a run, `diagnose` shows a plain-text summary, a short causal chain when
+available, and runnable `Next:` commands when stdout is a terminal. Use
+`--human` to request that report when piping or redirecting stdout. The default
+for non-terminal stdout is JSON; `diagnose --json` forces JSON on a terminal,
+and `--output ./diagnosis.json` keeps JSON on stdout and writes it to the file.
+
 Diagnosis classifies failures from recorded evidence and never reruns gates.
 `gates` lists each failed gate once, rejecting gate first, with its label,
 reason, exit code, last error line (`error_line`), bounded output tail, artifact
