@@ -4,6 +4,12 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.542.3] - 2026-12-11
+
+### Fixed
+- align Cook placement with Lab handoff
+- bound runner terminal output in attempt records
+
 ## [0.542.2] - 2026-12-10
 
 ### Fixed
