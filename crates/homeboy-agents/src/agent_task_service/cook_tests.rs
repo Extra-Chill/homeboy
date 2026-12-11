@@ -9542,7 +9542,9 @@ fn pre_provider_retry_replaces_only_runner_side_losses() {
             if name == "expired-admission" {
                 assert_eq!(
                     report.value.stop_reason.as_deref(),
-                    Some("Lab admission wait expired: runner is at capacity")
+                    Some(
+                        "Stopped before the agent started: Lab admission wait expired: runner is at capacity. Inspect the failure with `homeboy agent-task diagnose cook-retry-class-expired-admission`."
+                    )
                 );
                 let record = agent_task_lifecycle::exact_record(&base).unwrap();
                 assert_eq!(record.provider_executions_consumed(), 0);
