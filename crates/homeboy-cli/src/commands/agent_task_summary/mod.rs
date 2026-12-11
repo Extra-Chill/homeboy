@@ -78,7 +78,9 @@ pub(crate) fn render_agent_task_summary(
         }
         if kind == AgentTaskSummaryKind::Status {
             if let (Some(runner), Some(skew)) = (
-                payload["placement"]["runner_id"].as_str(),
+                payload["placement"]["decided"]
+                    .as_str()
+                    .and_then(|decided| decided.strip_prefix("lab:")),
                 runner_skew(&payload["runner_skew"]).filter(|skew| skew.is_skewed()),
             ) {
                 summary.truncate(summary.trim_end().len());
