@@ -150,8 +150,8 @@ pub fn execute(id: &str, parameters: RecoverParameters) -> Result<(Value, i32)> 
     let regate = parameters.regate;
     let (report, code) = match execute_step(id, parameters) {
         Err(error)
-            if regate
-                && error.details["field"] == "regate"
+            if ((regate && error.details["field"] == "regate")
+                || error.details["field"] == "publish")
                 && error.details["next_command"].is_string() =>
         {
             (
@@ -182,6 +182,9 @@ fn execute_step(id: &str, parameters: RecoverParameters) -> Result<(Value, i32)>
     }
     if !parameters.preflight {
         if let Some(receipt) = service::recovery_step_in_flight(id)? {
+            if parameters.regate {
+                return Err(service::regate_step_in_flight(&receipt));
+            }
             return Ok((receipt, 0));
         }
     }

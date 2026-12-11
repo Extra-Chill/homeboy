@@ -527,12 +527,16 @@ fn terminal_payload(
             .state
             .as_ref()
             .map(|state| format!("Cook stopped at {}", state.phase.as_str()));
+        let mutation = metadata
+            .summary
+            .why_no_pr
+            .as_deref()
+            .filter(|reason| reason.contains("modified tracked files ("));
         payload = payload.with_fact(
             "Stop reason",
             terminal_work::stop_reason(
-                report
-                    .stop_reason
-                    .as_deref()
+                mutation
+                    .or(report.stop_reason.as_deref())
                     .or(observed.as_deref())
                     .unwrap_or("Cook stopped before completion"),
             ),
@@ -546,7 +550,7 @@ fn terminal_payload(
         if value.pointer("/publication_intent/target/publication_base_reverified")
             == Some(&Value::Bool(true))
         {
-            value["normalized_gate_results"].as_array()
+            crate::agent_task_finalization::finalization_gates(value)
         } else {
             None
         }
@@ -812,8 +816,7 @@ fn cook_terminal_in_store_with(
             NotificationRoute::from_metadata(&parent.metadata)
         });
     let payload = terminal_payload(report, component, exit_code);
-    // A batch member is announced once, with its siblings, by its workflow
-    // instance's summary at batch end.
+    // The workflow groups member outcomes by blocker when its pass closes.
     if homeboy_core::daemon::workflow_job::announced_by_live_instance(&report.cook_id) {
         suppress_terminal(
             lifecycle_store,
@@ -985,8 +988,11 @@ fn cook_continuation_failed_with(
         });
         return;
     }
-    // Unrouted continuation alerts keep their existing per-attempt policy.
-    if cook_terminal_announced(cook_id) {
+    // The parent also owns ambient continuation failures for its members.
+    // Unrouted standalone alerts keep their existing per-attempt policy.
+    if homeboy_core::daemon::workflow_job::announced_by_live_instance(cook_id)
+        || cook_terminal_announced(cook_id)
+    {
         return;
     }
     let claimed = lifecycle_store
@@ -1133,3 +1139,5 @@ pub(crate) mod tracker;
 #[cfg(test)]
 #[path = "agent_task_notify_tests.rs"]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::test_terminal_payload;

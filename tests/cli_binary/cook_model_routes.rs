@@ -183,7 +183,7 @@ fn cook_preview_reports_the_readiness_bound_rotation_route() {
 }
 
 /// Exercise the ordinary CLI -> Cook compile -> runtime provider wrapper ->
-/// actual `pi --mode json` argv boundary. The runtime adapter is the installed
+/// actual `pi --mode rpc` argv boundary. The runtime adapter is the installed
 /// Pi adapter; only the final Pi executable is replaced by a local
 /// argv recorder, so no inference or provider credentials are used.
 #[cfg(unix)]
@@ -252,9 +252,11 @@ if (args[0] === '--version') {{
     process.stdout.write('pi 1.0.0\n');
 }} else if (args[0] === '--list-models') {{
     process.stdout.write('provider model\nzai-coding-plan glm-5.3-flash\nanthropic claude-sonnet-5\n');
-}} else if (args.includes('--mode') && args[args.indexOf('--mode') + 1] === 'json') {{
+}} else if (args.includes('--mode') && args[args.indexOf('--mode') + 1] === 'rpc') {{
     fs.appendFileSync({capture:?}, JSON.stringify(args) + '\n');
-    process.stdout.write(JSON.stringify({{type: 'agent_end', messages: []}}) + '\n');
+    require('node:readline').createInterface({{input: process.stdin}}).once('line', () => {{
+        process.stdout.write(JSON.stringify({{type: 'agent_settled'}}) + '\n');
+    }});
 }} else {{
     console.error('Unexpected Pi invocation: ' + JSON.stringify(args));
     process.exit(1);
@@ -387,7 +389,7 @@ if (args[0] === '--version') {{
     let run = invocations
         .iter()
         .find(|argv| {
-            argv.windows(2).any(|pair| pair == ["--mode", "json"])
+            argv.windows(2).any(|pair| pair == ["--mode", "rpc"])
         })
         .unwrap_or_else(|| {
             panic!(
@@ -514,7 +516,6 @@ fn run_preview(home: &TempDir, model: &str, acknowledged: bool) -> Output {
         .expect("run isolated Cook preview")
 }
 
-/// Preview stdout is the human plan; `--output` carries the JSON envelope.
 fn preview_output_path(home: &TempDir) -> PathBuf {
     home.path().join("preview.json")
 }

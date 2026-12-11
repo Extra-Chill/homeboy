@@ -170,6 +170,9 @@ pub(super) fn prepare_components(
     let config = &effective_config;
     validate_preflighted_component_identities(&loaded.deployable, config)?;
     validate_supported_build_configs(&loaded.deployable)?;
+    if super::release_source::deploys_from_release(&project, config) {
+        super::release_source::bind_release_sources(&mut loaded.deployable)?;
+    }
 
     // In check mode, components whose required extensions are missing are skipped
     // (not hard-failed) so the read-only diff still reports everything else.
@@ -2404,6 +2407,7 @@ mod tests {
         };
         let skipped = vec![ExtensionSkippedComponent {
             id: "gated".to_string(),
+            skip_reason: crate::types::SkipReason::Misconfigured,
             reason: "missing extension rust".to_string(),
         }];
 
@@ -2412,6 +2416,14 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].id, "gated");
         assert_eq!(results[0].status, "skipped");
+        assert_eq!(
+            results[0].skip_reason,
+            Some(crate::types::SkipReason::Misconfigured)
+        );
+        assert_eq!(
+            results[0].skip_detail.as_deref(),
+            Some("missing extension rust")
+        );
         assert!(results[0]
             .warnings
             .iter()

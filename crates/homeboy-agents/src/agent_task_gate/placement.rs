@@ -419,6 +419,23 @@ impl LabGateRequest {
     /// is the repository root the fingerprint names, so a subdirectory
     /// candidate gates from its subpath inside it (#17235).
     pub fn pinned_candidate_checkout(&self, cwd: &Path) -> Result<PinnedCandidateCheckout> {
+        let checkout = self.pinned_candidate_repository(cwd)?;
+        let crate::agent_task_promotion::AgentTaskPromotionCandidate::Git { fingerprint } =
+            &self.candidate
+        else {
+            unreachable!("pinned repository requires a Git candidate");
+        };
+        homeboy_core::git::run_git(
+            &checkout.root,
+            &["read-tree", "--reset", "-u", &fingerprint.tree],
+            "check out pinned Lab gate candidate tree",
+        )
+        .map_err(|error| candidate_materialization_fault(fingerprint, None, error.message))?;
+        Ok(checkout)
+    }
+
+    /// Pin HEAD for bundle creation without writing a controller worktree.
+    pub fn pinned_candidate_repository(&self, cwd: &Path) -> Result<PinnedCandidateCheckout> {
         let AgentTaskPromotionCandidate::Git { fingerprint } = &self.candidate else {
             return Err(non_git_gate_candidate(&self.candidate, None));
         };
@@ -450,20 +467,12 @@ impl LabGateRequest {
             "create pinned Lab gate candidate checkout",
         )
         .map_err(|error| candidate_materialization_fault(fingerprint, None, error.message))?;
-        // Constructed before populating it, so a failed checkout is removed.
-        let checkout = PinnedCandidateCheckout {
+        Ok(PinnedCandidateCheckout {
             repository: cwd.to_path_buf(),
             root,
             _scratch: scratch,
             _bundling: bundling,
-        };
-        homeboy_core::git::run_git(
-            &checkout.root,
-            &["read-tree", "--reset", "-u", &fingerprint.tree],
-            "check out pinned Lab gate candidate tree",
-        )
-        .map_err(|error| candidate_materialization_fault(fingerprint, None, error.message))?;
-        Ok(checkout)
+        })
     }
 
     /// Runner side: the gate's working directory inside the materialized
@@ -770,7 +779,47 @@ impl LabGateAdmission {
     }
 }
 
+/// A remote runner that can accept a gate now, not merely queue it.
+pub struct ReadyLabGateRunner {
+    pub runner_id: String,
+    pub free_slots: usize,
+}
+
+pub(super) struct AutoLabGatePlacement {
+    pub runner_id: String,
+    pub reason: String,
+}
+
+/// Avoid moving gates for short, ordinary waits in the controller queue.
+const AUTO_GATE_MAX_LOCAL_ETA_SECONDS: u64 = 300;
+
+pub(super) fn auto_lab_placement(
+    observation: homeboy_core::local_gate_admission::LocalGateQueueObservation,
+    ready_runner: impl FnOnce() -> Option<ReadyLabGateRunner>,
+) -> Option<AutoLabGatePlacement> {
+    let trigger = if let Some(load) = observation
+        .load
+        .filter(|load| *load >= observation.max_load)
+    {
+        format!("controller load {load:.1} ≥ {}", observation.max_load)
+    } else {
+        let eta = observation
+            .eta_seconds
+            .filter(|eta| *eta > AUTO_GATE_MAX_LOCAL_ETA_SECONDS)?;
+        format!("local queue ETA {eta}s > {AUTO_GATE_MAX_LOCAL_ETA_SECONDS}s")
+    };
+    let runner = ready_runner().filter(|runner| runner.free_slots > 0)?;
+    Some(AutoLabGatePlacement {
+        runner_id: runner.runner_id,
+        reason: format!("auto: {trigger}, lab free {} → lab", runner.free_slots),
+    })
+}
+
 pub trait LabGateTransport: Send + Sync {
+    /// Find a remote runner eligible for this gate's environment, with free slots.
+    fn ready_auto_runner(&self, _features: &[String]) -> Option<ReadyLabGateRunner> {
+        None
+    }
     /// An admitted runner offered as an alternative to local disk pressure.
     fn recovery_runner(&self) -> Option<String> {
         None
@@ -1090,7 +1139,7 @@ homeboy_engine_primitives::provider_registry_arc! {
     provider: dyn LabGateTransport,
     noop: Unavailable,
     register: pub fn register_lab_gate_transport,
-    active: pub(crate) fn active_transport,
+    active: pub fn active_transport,
 }
 
 /// How many times a gate whose runner job never spawned is re-admitted before
@@ -1188,7 +1237,11 @@ fn execute_through_substrate_waits_within(
     supervision: Option<&GateSupervision>,
     deadline: Duration,
 ) -> Result<LabGateReceipt> {
-    let cancelled = || supervision.is_some_and(|policy| (policy.is_cancelled)());
+    let cancelled = || {
+        supervision.is_some_and(|policy| {
+            (policy.is_cancelled)() || policy.replaces_lab_runner(&request.runner_id)
+        })
+    };
     let mut never_spawned = Vec::new();
     let mut skewed = false;
     loop {
@@ -1219,6 +1272,13 @@ fn execute_through_substrate_waits_within(
             Ok(receipt) => return Ok(receipt),
             Err(error) => error,
         };
+        // An operator re-placed the gate while it waited for this runner:
+        // nothing started here, so the gate runs at its new placement (#20563).
+        if supervision.is_some_and(|policy| policy.replaces_lab_runner(&request.runner_id)) {
+            let mut error = error;
+            error.details[super::GATE_REPLACED_DETAIL] = serde_json::json!(true);
+            return Err(error);
+        }
         if !is_retryable_pre_spawn_failure(&error) {
             return Err(error);
         }
@@ -1282,6 +1342,9 @@ pub(super) fn dispatch(
         let result = match executed {
             Ok(receipt) => receipt,
             Err(error) if is_terminal_gate_validation_error(&error) => return Err(error),
+            // Withdrawn from the queue for the operator's new placement: the
+            // caller runs the gate there (#20563).
+            Err(error) if error.details[super::GATE_REPLACED_DETAIL] == true => return Err(error),
             Err(error) => {
                 let error = gate_execute_unavailable(error, "transport", None);
                 return Ok(non_execution_report(request, &error));
@@ -1912,6 +1975,7 @@ fn execute_with_context_and_resources(
         heartbeat_interval: Duration::from_secs(5),
         on_spawn: Arc::new(|_, _| Ok(())),
         on_heartbeat: Arc::new(|_| Ok(())),
+        placement_override: Arc::new(|| None),
         is_cancelled: Arc::new(|| false),
     };
     let run_dir = homeboy_core::engine::run_dir::RunDir::create()?;
@@ -1921,17 +1985,25 @@ fn execute_with_context_and_resources(
     // gate is about to execute in, so a gate that needs installed dependencies
     // finds them (#16262). The controller never hydrates its own checkout for
     // Lab placement; this receipt carries the setup evidence instead.
+    let mut materialize_timing = homeboy_engine_primitives::phase_timing::PhaseTimer::new();
     let setup = if request.preflight_only || !environment.hydrate_dependencies {
         Vec::new()
     } else {
-        match hydrate_lab_gate_workspace(cwd, &environment, &supervision, budget.limit, &request) {
+        match materialize_timing.time("gate.lab.materialize.dependency_hydration", || {
+            hydrate_lab_gate_workspace(cwd, &environment, &supervision, budget.limit, &request)
+        }) {
             Ok(mut setup) => {
                 budget.name_spent_setup(&mut setup);
                 setup
             }
             Err(error) => {
                 run_dir.finish(false);
-                return failed_lab_gate_setup_receipt(&request, context, Vec::new(), Some(error));
+                return failed_lab_gate_setup_receipt(&request, context, Vec::new(), Some(error))
+                    .map(|mut receipt| {
+                        receipt.materialization =
+                            Some(serde_json::json!({"phase_spans": materialize_timing.report()}));
+                        receipt
+                    });
             }
         }
     };
@@ -1953,6 +2025,8 @@ fn execute_with_context_and_resources(
         let timed_out =
             failed.termination == homeboy_core::deps::DependencyHydrationTermination::TimedOut;
         return failed_lab_gate_setup_receipt(&request, context, setup, None).map(|mut receipt| {
+            receipt.materialization =
+                Some(serde_json::json!({"phase_spans": materialize_timing.report()}));
             if timed_out {
                 receipt.report.timeout = Some(GateTimeoutEvidence::new(
                     budget.limit,
@@ -2083,7 +2157,8 @@ fn execute_with_context_and_resources(
     }
     Ok(LabGateReceipt {
         readiness,
-        materialization: None,
+        materialization: (!materialize_timing.is_empty())
+            .then(|| serde_json::json!({"phase_spans": materialize_timing.into_report()})),
         artifact_ref: None,
         schema: LAB_GATE_RECEIPT_SCHEMA.to_string(),
         request_sha256: request.identity()?,
@@ -2448,6 +2523,101 @@ mod tests {
         homeboy_test_support::git::run(root, &["commit", "-qm", "candidate"]);
     }
 
+    #[test]
+    fn auto_cook_gate_routes_under_controller_pressure_and_records_reason() {
+        struct ReadyRunner;
+        impl LabGateTransport for ReadyRunner {
+            fn ready_auto_runner(&self, _: &[String]) -> Option<ReadyLabGateRunner> {
+                Some(ReadyLabGateRunner {
+                    runner_id: "pressure-test-lab".into(),
+                    free_slots: 31,
+                })
+            }
+
+            fn execute(
+                &self,
+                cwd: &Path,
+                request: &LabGateRequest,
+                _: Option<&GateSupervision>,
+            ) -> Result<LabGateReceipt> {
+                assert_eq!(request.runner_id, "pressure-test-lab");
+                execute_with_context(request.clone(), cwd, &runner_context(&request.runner_id))
+            }
+        }
+
+        homeboy_core::test_support::with_isolated_home(|_| {
+            let previous = active_transport();
+            register_lab_gate_transport(Arc::new(ReadyRunner));
+            let temp = tempfile::tempdir().unwrap();
+            repository(temp.path());
+            let policy = AgentTaskGateEnvironmentPolicy {
+                auto_offload: true,
+                isolate_home: true,
+                isolate_xdg: true,
+                hydrate_dependencies: false,
+                ..Default::default()
+            };
+            let run = |load, eta_seconds, auto_offload| {
+                super::super::admission::TEST_QUEUE_OBSERVATION.set(Some(
+                    homeboy_core::local_gate_admission::LocalGateQueueObservation {
+                        load: Some(load),
+                        max_load: 18.0,
+                        eta_seconds,
+                    },
+                ));
+                let result = super::super::execution::run_gate_argv(
+                    temp.path(),
+                    1,
+                    legacy_gate_argv("true"),
+                    "true",
+                    AgentTaskGateVisibility::Visible,
+                    AgentTaskGateRevealPolicy::FullEvidence,
+                    GateExecution {
+                        runtime_tmpdir: None,
+                        timeout: Some(Duration::from_secs(30)),
+                        supervision: None,
+                        baseline_timeout_diagnostic: false,
+                        queued: Duration::ZERO,
+                        cpus: None,
+                    },
+                    &AgentTaskGateEnvironmentPolicy {
+                        auto_offload,
+                        ..policy.clone()
+                    },
+                    &[],
+                    None,
+                );
+                super::super::admission::TEST_QUEUE_OBSERVATION.set(None);
+                result.unwrap()
+            };
+            for (load, eta, auto, reason) in [
+                (
+                    31.66,
+                    None,
+                    true,
+                    Some("auto: controller load 31.7 ≥ 18, lab free 31 → lab"),
+                ),
+                (
+                    1.0,
+                    Some(301),
+                    true,
+                    Some("auto: local queue ETA 301s > 300s, lab free 31 → lab"),
+                ),
+                (1.0, Some(300), true, None),
+                (31.66, None, false, None),
+            ] {
+                let report = run(load, eta, auto);
+                assert_eq!(report.status, AgentTaskGateStatus::Succeeded, "{report:?}");
+                assert_eq!(
+                    report.environment.lab_runner.as_deref(),
+                    reason.map(|_| "pressure-test-lab")
+                );
+                assert_eq!(report.environment.placement_reason.as_deref(), reason);
+            }
+            register_lab_gate_transport(previous);
+        });
+    }
+
     /// #20319: a parallel batch of gates materializes and bundles its pinned
     /// candidates one at a time per controller, never simultaneously.
     #[test]
@@ -2786,7 +2956,7 @@ mod tests {
     }
 
     #[test]
-    fn cook_admission_retry_reuses_a_passing_preflight_without_a_new_lab_job() {
+    fn cook_preflight_reuse_avoids_a_new_lab_job_on_admission_retry() {
         // #20123: one Cook re-admitting with an unchanged requirement set must
         // not queue another readiness job behind full gates on the Lab.
         struct ReadyRunner {
@@ -2876,6 +3046,7 @@ mod tests {
                 artifacts[0].kind,
                 super::super::preflight_reuse::PREFLIGHT_REUSE_ARTIFACT
             );
+            assert_eq!(artifacts[0].mime.as_deref(), Some("application/json"));
             let evidence = &artifacts[0].metadata_json;
             assert_eq!(evidence["cook_id"], "cook-a");
             assert_eq!(evidence["runner_id"], "reuse-runner");

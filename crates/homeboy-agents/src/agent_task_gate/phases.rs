@@ -32,6 +32,12 @@ impl GateTestArtifact {
         self.reference.starts_with(GATE_OUTCOME_ARTIFACT_PREFIX)
     }
 
+    pub(crate) fn diagnoses_infrastructure(&self) -> bool {
+        !self.is_outcome()
+            && serde_json::from_str::<serde_json::Value>(&self.contents)
+                .is_ok_and(|diagnosis| diagnosis["category"] == "infrastructure")
+    }
+
     /// Extension-neutral diagnosis contract: JSON artifacts may supply short
     /// top-level cause/message/detail/reason/summary/remediation strings.
     /// Never scrape log text.

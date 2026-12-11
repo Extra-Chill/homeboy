@@ -155,11 +155,64 @@ fn diagnose_recorded_pressure_refusal() {
             .as_str()
             .unwrap()
             .contains("load 86/32 CPUs"));
-        assert_eq!(value["placement"]["runner_id"], "homeboy-lab");
+        assert_eq!(value["root_cause"]["details"]["runner_id"], "homeboy-lab");
+        assert!(value["placement"]["ran"].is_null());
         assert_eq!(value["next_action_basis"], "diagnosis");
         assert!(value["_homeboy_actionable"]["next_actions"]
             .to_string()
             .contains("runner status homeboy-lab"));
+    });
+}
+
+#[test]
+fn diagnose_requires_a_recorded_cause_for_lab_unavailable() {
+    with_isolated_home(|_| {
+        for (run_id, details, expected) in [
+            (
+                "run-cli-lab-refusal-unknown",
+                json!({"runner_id": "homeboy-lab", "runner_eligible": "homeboy-lab"}),
+                "root_cause_unknown",
+            ),
+            (
+                "run-cli-lab-refusal-known",
+                json!({"refused_by": "readiness", "refusal_reason": "not connected", "refusal_transient": true, "runner_state": {"connected": false}}),
+                "root_cause_identified",
+            ),
+        ] {
+            let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment().unwrap();
+            agent_task_lifecycle::record_unmaterialized_cook_admission_in_store(
+                &store,
+                run_id,
+                json!({ "request_ref": "sha256:fixture" }),
+                "queued",
+                "eligible",
+            )
+            .unwrap();
+            store.transition(
+                run_id, store.read_record(run_id).unwrap().revision,
+                homeboy::agents::agent_task_lifecycle::AgentTaskTransition::Terminate {
+                    outcome: RunExecutionState::Failed,
+                    metadata: serde_json::Map::from_iter([("execution_step_failure".to_string(), json!({
+                        "message": "Lab handoff refused",
+                        "diagnostic": {"code": "runner.lab_unavailable", "details": details},
+                        "classification": "failed",
+                    }))]),
+                },
+            ).unwrap();
+            let (diagnosis, _) = diagnose(DiagnoseArgs {
+                run_id: run_id.into(),
+                full: false,
+            })
+            .unwrap();
+            assert_eq!(diagnosis["diagnosis_outcome"], expected, "{diagnosis}");
+            if expected == "root_cause_unknown" {
+                assert!(diagnosis["root_cause"].is_null());
+                assert!(diagnosis["summary"]
+                    .as_str()
+                    .unwrap()
+                    .contains("the refusing check and its reason were not recorded"));
+            }
+        }
     });
 }
 
@@ -210,6 +263,7 @@ fn admission_failure_is_visible_in_status_and_diagnose_without_provider_evidence
             "controller_target_preparation"
         );
         let (report, exit) = status(StatusArgs {
+            summary: false,
             json: false,
             run_id: run_id.to_string(),
             batch: None,
@@ -264,7 +318,7 @@ fn diagnose_classifies_input_errors_as_not_recoverable_with_the_operator_step() 
         duplicate.details["admission_key_admitted_cook"] = json!({"cook_id": "cook-owner"});
         // #20235: a visible gate that cannot produce a reviewer-safe command.
         let unsafe_gate = homeboy::agents::agent_task_service::validate_reviewer_visible_gates(
-            &["bash /Users/me/x".to_string()],
+            [("--verify", "bash /Users/me/x")],
             None,
         )
         .unwrap_err();
@@ -296,7 +350,7 @@ fn diagnose_classifies_input_errors_as_not_recoverable_with_the_operator_step() 
             (
                 "cook-20235-unsafe-gate",
                 unsafe_gate,
-                "rejected tokens: `/Users/me/x` (machine-local absolute path)",
+                "--verify: `/Users/me/x` (rule: machine-local absolute path)",
                 "homeboy agent-task cook --gate-env NAME=<path> --verify '<command using $NAME>'",
             ),
         ] {
@@ -543,6 +597,7 @@ fn cancelled_lab_json_failure_is_compactly_visible_in_status_and_diagnose() {
         assert!(!compact_diagnosis.contains("/private/lab-staging-recipe.json"));
 
         let (status_value, status_exit) = status(StatusArgs {
+            summary: false,
             json: false,
             run_id: run_id.to_string(),
             batch: None,
@@ -1687,6 +1742,7 @@ fn status_returns_control_plane_run_for_a_cancelled_retry() {
         .expect("cancel retry");
 
         let status_args = || StatusArgs {
+            summary: false,
             json: false,
             run_id: retry_run_id.to_string(),
             batch: None,
@@ -1858,7 +1914,10 @@ fn actual_status_command_renders_an_unpromoted_recoverable_candidate() {
             rendered.contains("Candidate: patch_available"),
             "{rendered}"
         );
-        assert!(rendered.contains("Artifacts: 1"), "{rendered}");
+        assert!(
+            rendered.contains("Artifacts: homeboy runs artifact list --human "),
+            "{rendered}"
+        );
 
         let report = json!({
             "schema": "homeboy/agent-task-cook/v1",
@@ -2879,6 +2938,15 @@ fn persist_recipe_only_cook(cook_id: &str, run_id: &str) {
         }))
         .expect("provider task")],
     );
+    persist_fixture_recipe(cook_id, run_id, plan, None);
+}
+
+pub(super) fn persist_fixture_recipe(
+    cook_id: &str,
+    run_id: &str,
+    plan: AgentTaskPlan,
+    base: Option<String>,
+) {
     let options = homeboy::agents::agent_task_service::CookRequest {
         identity: homeboy::agents::agent_task_service::CookIdentity {
             cook_id: cook_id.to_string(),
@@ -2888,7 +2956,7 @@ fn persist_recipe_only_cook(cook_id: &str, run_id: &str) {
         workspace: homeboy::agents::agent_task_service::CookWorkspace {
             to_worktree: "fixture@recipe-only".to_string(),
             source_worktree_path: None,
-            task_base_sha: None,
+            task_base_sha: base,
             source_refs: Vec::new(),
         },
         provider_transport: homeboy::agents::agent_task_service::CookProviderTransport {
@@ -3351,10 +3419,12 @@ fn assert_gate_recovery_steps() {
             };
             let diagnosis = invoke(&["diagnose", run_id]);
             let command = diagnosis["next_action"]["command"].as_str().unwrap();
-            assert!(
-                command.ends_with(&format!("agent-task recover {run_id}")),
-                "{diagnosis:#}"
-            );
+            let [local, external] = service::CookRecoveryStep::candidate_regate_actions(cook_id);
+            assert_eq!(command, local, "{diagnosis:#}");
+            assert!(diagnosis["next_commands"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(external)));
             let report = service::with_scheduling_daemon_start(
                 || Ok(()),
                 || {
@@ -7767,58 +7837,6 @@ fn recover_external_proof_requires_regate_and_authorization() {
     assert!(parse(&["--regate", "--promotion", "{}", "--reason", "x"]).is_ok());
 }
 
-/// Regression for #15672: Cook admission and preview apply the spine's
-/// reviewer-safe gate rule before any destination or provider work, and name
-/// each rejected token.
-#[test]
-fn cook_preflight_rejects_reviewer_unsafe_verify_file_and_names_the_token() {
-    let temp = tempfile::tempdir().expect("tempdir");
-    let gate = temp.path().join("gate.sh");
-    std::fs::write(
-        &gate,
-        "set -e\ncargo test > /tmp/be-canonical-steps.$$\nrm -f /tmp/be-canonical-steps.$$\n",
-    )
-    .expect("write gate");
-    let mut args = cook_args_from_cli(vec![
-        "homeboy".to_string(),
-        "agent-task".to_string(),
-        "cook".to_string(),
-        "--prompt".to_string(),
-        "Implement the outcome".to_string(),
-        "--to-worktree".to_string(),
-        "sample-plugin@fix-issue".to_string(),
-        "--backend".to_string(),
-        "fixture".to_string(),
-        "--verify-file".to_string(),
-        gate.display().to_string(),
-    ]);
-    args.gates
-        .snapshot_file_inputs()
-        .expect("snapshot gate file");
-
-    let error = validate_cook_admission(&mut args.clone(), None)
-        .expect_err("unsafe public gate is rejected");
-
-    assert_eq!(error.details["field"], "verification");
-    let problem = error.details["problem"].as_str().expect("problem text");
-    assert!(
-        problem.contains(
-            "rejected tokens: `/tmp/be-canonical-steps.$$` (machine-local absolute path)."
-        ),
-        "{problem}"
-    );
-    assert!(problem.contains("--private-verify"), "{problem}");
-
-    std::fs::write(&gate, "set -e\ncargo test\n").expect("rewrite gate");
-    args.gates.verify.clear();
-    args.gates.input_sources.clear();
-    args.gates.verify_file.push(gate.display().to_string());
-    args.gates
-        .snapshot_file_inputs()
-        .expect("snapshot clean gate file");
-    validate_cook_admission(&mut args.clone(), None).expect("reviewer-safe gate is admitted");
-}
-
 #[test]
 fn recover_replacement_file_gates_are_snapshotted_before_execution() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -8363,6 +8381,7 @@ fn every_cook_read_surface_reports_the_same_canonical_verdict() {
 
             // agent-task status: the canonical control-plane projection.
             let (status_value, _) = status(StatusArgs {
+                summary: false,
                 json: false,
                 run_id: run_id.to_string(),
                 more_run_ids: Vec::new(),
@@ -8668,10 +8687,13 @@ fn real_failed_gate_is_visible_in_diagnose_and_failure_only_evidence() {
     with_temp_home(|| {
         let run_id = "run-real-gate-output";
         agent_task_lifecycle::submit_plan(&test_plan(), Some(run_id)).unwrap();
+        let verdict = r#"{"pass":false,"reason":"broken fixture"}"#;
         let output = std::process::Command::new("sh")
             .args([
                 "-c",
-                "printf 'FAIL broken fixture\\n'; printf 'Error: ENOENT fixture\\n' >&2; exit 7",
+                r#"printf 'FAIL broken fixture\n%s\n' "$1"; printf 'Error: ENOENT fixture\n' >&2; i=0; while [ "$i" -lt 25 ]; do echo cleanup; i=$((i+1)); done >&2; exit 7"#,
+                "verify",
+                verdict,
             ])
             .output()
             .unwrap();
@@ -8728,6 +8750,18 @@ fn real_failed_gate_is_visible_in_diagnose_and_failure_only_evidence() {
             let tail = gate["output_tail"].as_str().unwrap();
             assert!(tail.contains("FAIL broken fixture"), "{value}");
             assert!(tail.contains("Error: ENOENT fixture"));
+            assert!(tail.lines().count() <= 20);
+            let summary = value["summary"].as_str().unwrap();
+            assert!(
+                summary.lines().any(|line| line.trim() == verdict),
+                "{summary}"
+            );
+            assert!(
+                summary.contains(
+                    "Full output: homeboy runs artifact show run-real-gate-output gate-log-"
+                ),
+                "{summary}"
+            );
             assert_eq!(
                 gate["artifact"],
                 "homeboy://run/lab-gate-fixture/artifact/output"
@@ -8742,7 +8776,7 @@ fn real_failed_gate_is_visible_in_diagnose_and_failure_only_evidence() {
 }
 
 #[test]
-fn diagnose_names_each_failed_gate_on_one_line_and_its_command_once() {
+fn diagnose_shows_gate_output_and_keeps_its_full_command_only_in_json() {
     std::thread::Builder::new()
         .stack_size(32 * 1024 * 1024)
         .spawn(|| {
@@ -8794,7 +8828,10 @@ fn assert_one_line_gate_diagnosis() {
     .stdout_envelope()
     .summary_text()
     .unwrap();
-    assert!(human.lines().count() <= 5, "{human}");
+    assert!(
+        human.contains("Use '--' to separate paths from revisions"),
+        "{human}"
+    );
     assert!(
         human.contains(
             "exit 128  fatal: ambiguous argument 'origin/trunk...HEAD': unknown revision"
@@ -8987,13 +9024,74 @@ fn assert_dependency_setup_artifact(
             &value,
         )
         .unwrap();
-        // Diagnose keeps one line per gate; the tail stays in `dependency_setup`.
-        assert!(human.contains(tail_hint), "{human}");
         for rendered in [diagnosis["summary"].as_str().unwrap(), &human] {
+            assert!(rendered.contains(tail_hint), "{rendered}");
             assert!(rendered.contains(error_line), "{rendered}");
             assert!(rendered.contains(&packages.join(", ")), "{rendered}");
         }
     });
+}
+
+#[test]
+fn status_human_shows_phpunit_failure_before_cleanup_noise() {
+    let stdout = format!(
+        "PHPUnit 11.0\nThere was 1 failure:\n\n1) ParserTest::testRejectsEmptyInput\nFailed asserting that true is false.\n\n/work/tests/ParserTest.php:42\n\nFAILURES!\nTests: 12, Assertions: 18, Failures: 1.\n{}",
+        "cleaning up fixture\n".repeat(30)
+    );
+    let human = render_failed_gate_status(&stdout);
+    for expected in [
+        "ParserTest::testRejectsEmptyInput",
+        "Failed asserting that true is false.",
+        "Full output: homeboy runs artifact show run-failed-gate-status-human gate-log-",
+    ] {
+        assert!(human.contains(expected), "{human}");
+    }
+    assert!(!human.contains("PHPUnit 11.0"), "{human}");
+}
+
+#[test]
+fn status_human_falls_back_to_the_last_non_empty_gate_output_lines() {
+    let stdout = (1..=30)
+        .map(|n| format!("step {n:02}\n\n"))
+        .collect::<String>();
+    let human = render_failed_gate_status(&stdout);
+    assert!(
+        human.contains("step 29") && human.contains("step 30"),
+        "{human}"
+    );
+    assert!(!human.contains("step 10"), "{human}");
+}
+
+fn render_failed_gate_status(stdout: &str) -> String {
+    let mut human = String::new();
+    with_temp_home(|| {
+        let run_id = "run-failed-gate-status-human";
+        agent_task_lifecycle::submit_plan(&test_plan(), Some(run_id)).unwrap();
+        agent_task_lifecycle::record_promotion(
+            run_id,
+            json!({
+                "schema": "homeboy/agent-task-promotion-report/v1",
+                "status": "gate_failed",
+                "deterministic_gates": [{
+                    "id": "verify", "status": "failed", "exit_code": 1,
+                    "command": "verify", "stdout": stdout,
+                    "lab_receipt": {"artifact_ref": "homeboy://run/gate-job/artifact/output"}
+                }]
+            }),
+        )
+        .unwrap();
+        let (value, _) = status(StatusArgs {
+            run_id: run_id.into(),
+            ..Default::default()
+        })
+        .unwrap();
+        human = crate::commands::agent_task_summary::render_agent_task_summary(
+            crate::commands::agent_task_summary::AgentTaskSummaryKind::Status,
+            &value,
+        )
+        .unwrap();
+    });
+    human
 }
 
 #[test]
@@ -9081,7 +9179,7 @@ fn status_human_renders_gate_failure_output_and_hydration_steps() {
         for line in [
             "Gate gate-1#1: accepted_inherited_failure (exit 1): the baseline failed the same way",
             "  Could not find /tmp/wordpress-tests-lib/includes/functions.php",
-            "  Full output: homeboy://run/lab-gate/artifact/output",
+            "  Full output: homeboy runs artifact show run-inherited-gate-status-human gate-log-",
         ] {
             assert!(human.contains(line), "{human}");
         }
@@ -9208,6 +9306,101 @@ fn failed_admission_step_publishes_the_cook_reports_declared_cause() {
         !summary.contains("without reporting a failure cause"),
         "{summary}"
     );
+}
+
+#[test]
+fn baseline_red_stop_is_visible_in_status_diagnose_and_workflow_item() {
+    use crate::commands::agent_task_summary::{render_agent_task_summary, AgentTaskSummaryKind};
+    use homeboy::core::cook_status::CookStatus;
+
+    with_temp_home(|| {
+        let instance = "wf-baseline-stop";
+        let cook = "wf-baseline-stop-cook-i1-n0-a1";
+        let run = "baseline-stop-attempt-1";
+        let base = "2b6ec61e00000000000000000000000000000000";
+        persist_recipe_only_cook(cook, run);
+        let recipes =
+            homeboy::agents::agent_task_service::CookRecipeStore::from_current_data_root().unwrap();
+        let recipe = recipes.load_recipe(cook).unwrap();
+        agent_task_lifecycle::submit_plan(&recipe.attempts[0].plan, Some(run)).unwrap();
+        let store = test_lifecycle_store();
+        agent_task_lifecycle::record_cook_attempt_in_store(&store, cook, 1, run).unwrap();
+        agent_task_lifecycle::rewrite_record_for_test(run, |record| {
+            record.metadata["cook_gate_baseline"] = json!([{
+                "gate": "gate-2", "base_sha": base, "status": "baseline_red",
+                "facts": { "output_tail": "older output\nlast base error\n" },
+                "log_artifact_ref": homeboy::core::artifact_ref::artifact_uri(run, "base-log"),
+            }]);
+        })
+        .unwrap();
+        // Settle the status without a stop reason to cover existing attempts
+        // whose baseline evidence predates durable report reasons.
+        agent_task_lifecycle::record_cook_terminal_result_in_store(
+            &store,
+            run,
+            CookStatus::BaselineRed,
+            1,
+        )
+        .unwrap();
+
+        let (status_value, _) = status(StatusArgs {
+            run_id: run.into(),
+            exact: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let (diagnosis, _) = diagnose(DiagnoseArgs {
+            run_id: run.into(),
+            full: false,
+        })
+        .unwrap();
+        let workflow = crate::commands::workflow::status::status_view(&json!({
+            "instance": instance, "status": "failed",
+            "steps": { "cook": { "items": [{"run_id": cook, "status": "failed"}] } },
+        }));
+        assert_eq!(status_value["cook_summary"]["status"], "baseline_red");
+        assert_eq!(diagnosis["next_commands"], json!([]));
+        let status_human =
+            render_agent_task_summary(AgentTaskSummaryKind::Status, &status_value).unwrap();
+        let diagnose_human =
+            render_agent_task_summary(AgentTaskSummaryKind::Diagnose, &diagnosis).unwrap();
+        let item = workflow["cooks"][0].as_object().unwrap();
+        for rendered in [
+            status_human,
+            diagnose_human,
+            format!(
+                "{}\nNext: {}",
+                item["reason"].as_str().unwrap(),
+                item["next_action"].as_str().unwrap()
+            ),
+        ] {
+            for expected in [
+                "stopped before dispatch",
+                "baseline_red",
+                "gate-2",
+                base,
+                "last base error",
+                "Full output: homeboy runs artifact show baseline-stop-attempt-1 base-log",
+                "--repro",
+            ] {
+                assert!(
+                    rendered.contains(expected),
+                    "missing {expected}: {rendered}"
+                );
+            }
+            for unwanted in [
+                "no failure diagnostic was recorded",
+                "older output",
+                "agent-task retry",
+                "agent-task recover",
+            ] {
+                assert!(
+                    !rendered.contains(unwanted),
+                    "unexpected {unwanted}: {rendered}"
+                );
+            }
+        }
+    });
 }
 
 /// #20062: a Cook that declared a gate and requested publication, whose

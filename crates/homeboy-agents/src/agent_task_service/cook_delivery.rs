@@ -88,7 +88,7 @@ struct CookDeliveryRecord {
 /// carries only live progress; nothing reads a verdict from it. Every writer
 /// goes through [`CookOutcome::write`], which records the status the delivery
 /// reports in the same commit, so readers take `status` as the answer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CookOutcome {
     /// The settled Cook status, when one was recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -98,6 +98,9 @@ pub struct CookOutcome {
     /// Cook settled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
+    /// Why the terminal report stopped, when it supplied a reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<String>,
 }
 
 impl CookOutcome {
@@ -126,6 +129,7 @@ impl CookOutcome {
             Some(Self {
                 status: Some(status),
                 exit_code: None,
+                stop_reason: None,
             }),
         );
     }
@@ -150,7 +154,10 @@ impl CookOutcome {
         let Some(status) = delivery.and_then(|delivery| delivery.lifecycle().cook_status) else {
             return outcome;
         };
-        if outcome.is_some_and(|outcome| outcome.status == Some(status)) {
+        if outcome
+            .as_ref()
+            .is_some_and(|outcome| outcome.status == Some(status))
+        {
             return outcome;
         }
         Some(Self {
@@ -158,6 +165,7 @@ impl CookOutcome {
             exit_code: outcome
                 .and_then(|outcome| outcome.exit_code)
                 .map(|_| i32::from(!status.is_success_exit())),
+            stop_reason: None,
         })
     }
 
@@ -233,7 +241,7 @@ pub struct CookDeliveryArtifacts {
     /// kept as immutable recovery authority.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_checkpoint: Option<Value>,
-    /// The publication receipt exactly as the publisher recorded it.
+    /// The publication receipt, with shared gate evidence in `proof.gates`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finalization: Option<Value>,
     /// The lease-guarded push receipt.
@@ -354,6 +362,7 @@ pub enum CookDeliveryBlockerCode {
     /// immutable base, so re-running the declared gates cannot verify it
     /// (#19943, #20291).
     GateBaselineRed,
+    Environment,
     /// The candidate's gate verdict stopped delivery.
     #[serde(untagged)]
     Gate(GateVerdict),
@@ -373,6 +382,7 @@ impl CookDeliveryBlockerCode {
             Self::Cancelled => "cancelled",
             Self::ResolvedExternally => "resolved_externally",
             Self::GateBaselineRed => "gate_baseline_red",
+            Self::Environment => "environment",
         }
     }
 
@@ -467,6 +477,8 @@ pub struct CookPublishedRevision {
     /// Whether gates re-ran on the moved target before publication (#20070).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_reverified: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_disjoint_commits: Option<u64>,
 }
 
 impl CookPublishedRevision {
@@ -484,12 +496,16 @@ impl CookPublishedRevision {
             self.base,
             short_sha(&self.verified_base_sha),
         );
-        if let (Some(reverified), Some(tip)) = (self.base_reverified, self.base_tip_sha.as_deref())
-        {
+        if let (Some(reverified), Some(tip)) = (
+            crate::agent_task_finalization::reverification_label(
+                self.base_reverified,
+                self.base_disjoint_commits,
+            ),
+            self.base_tip_sha.as_deref(),
+        ) {
             line.push_str(&format!(
-                " · target now {}, re-verified: {}",
+                " · target now {}, re-verified: {reverified}",
                 short_sha(tip),
-                if reverified { "yes" } else { "no" }
             ));
         } else if let Some(behind) = self.base_behind_by.filter(|count| *count > 0) {
             line.push_str(&format!(" · base_behind_by: {behind}"));
@@ -662,6 +678,16 @@ impl CookDelivery {
             // A task resolved outside the Cook outranks its candidate's own
             // gate verdict: there is nothing left to repair (#20209).
             blocked(resolved)
+        } else if let Some(message) = promotion.and_then(promotion_environment_block) {
+            blocked(CookDeliveryBlocker {
+                code: CookDeliveryBlockerCode::Environment,
+                message,
+                paths: Vec::new(),
+                next_action: None,
+                cause: None,
+                evidence: "/cook_delivery/artifacts/promotion".to_string(),
+                output: None,
+            })
         } else if matches!(
             promotion_status,
             Some(
@@ -764,6 +790,9 @@ impl CookDelivery {
                 CookDeliveryState::Blocked,
                 Some(Code::ReviewFormIncomplete | Code::ReviewMissing | Code::FeedbackUnconsumed),
             ) => (recoverable, Some(CookStatus::CandidateRecoverable)),
+            (CookDeliveryState::Blocked, Some(Code::Environment)) => {
+                (recoverable, Some(CookStatus::BlockedEnvironment))
+            }
             (CookDeliveryState::Blocked, Some(Code::GateBaselineRed)) => {
                 (recoverable, Some(CookStatus::BaselineRed))
             }
@@ -790,10 +819,13 @@ impl CookDelivery {
 
     pub fn is_unverified(&self) -> bool {
         self.state == CookDeliveryState::Applied
-            || self.blocker_code()
-                == Some(CookDeliveryBlockerCode::Gate(
-                    GateVerdict::GateEnvironmentUnavailable,
-                ))
+            || matches!(
+                self.blocker_code(),
+                Some(
+                    CookDeliveryBlockerCode::Environment
+                        | CookDeliveryBlockerCode::Gate(GateVerdict::GateEnvironmentUnavailable)
+                )
+            )
     }
 
     pub fn blocker_code(&self) -> Option<CookDeliveryBlockerCode> {
@@ -952,6 +984,17 @@ fn read_destination(
 
 /// Detailed gate reports are authoritative; the normalized `gate_results`
 /// view is read only when a report carries no detailed gates.
+fn promotion_environment_block(promotion: &Value) -> Option<String> {
+    promotion
+        .get("deterministic_gates")?
+        .as_array()?
+        .iter()
+        .find_map(|gate| {
+            let gate = serde_json::from_value(gate.clone()).ok()?;
+            crate::agent_task_cook_loop::gate_environment_block(&gate)
+        })
+}
+
 fn read_gates(promotion: &Value) -> Vec<CookDeliveryGate> {
     promotion
         .get("deterministic_gates")
@@ -973,7 +1016,8 @@ fn read_gates(promotion: &Value) -> Vec<CookDeliveryGate> {
             Some(CookDeliveryGate {
                 id: gate_name(gate),
                 state,
-                summary: string_at(gate, "/failure_evidence/summary")
+                summary: super::gate_failure::workspace_mutation_summary(gate)
+                    .or_else(|| string_at(gate, "/failure_evidence/summary"))
                     .or_else(|| string_at(gate, "/summary"))
                     .or_else(|| string_at(gate, "/message"))
                     .or_else(|| {
@@ -1164,10 +1208,12 @@ fn read_publication(
             return None;
         }
         let target = &proof["target"];
-        let verification_passed = finalization
-            .get("normalized_gate_results")
+        let verification_passed = crate::agent_task_finalization::finalization_gates(finalization)
             .and_then(|gates| {
-                serde_json::from_value::<Vec<homeboy_core::gate::HomeboyGateResult>>(gates.clone())
+                gates
+                    .iter()
+                    .map(homeboy_core::gate::HomeboyGateResult::deserialize)
+                    .collect::<std::result::Result<Vec<_>, _>>()
                     .ok()
             })
             .is_some_and(|gates| {
@@ -1181,6 +1227,7 @@ fn read_publication(
             base_behind_by: target["publication_base_behind_by"].as_u64(),
             base_tip_sha: string_at(target, "/publication_base_sha"),
             base_reverified: target["publication_base_reverified"].as_bool(),
+            base_disjoint_commits: target["publication_base_disjoint_commits"].as_u64(),
         })
     })();
     CookDeliveryPublication {
@@ -1325,6 +1372,14 @@ impl<'a> CookDeliveryContext<'a, '_> {
         }
         // A refusal is decided from durable facts the next pass reads
         // unchanged: stop on it instead of re-running gates (#16441).
+        if let Some(repair) = super::cook_pre_execution::environment_repair(&error) {
+            let mut error = error;
+            error.message = format!(
+                "{}; repair the environment ({repair})",
+                super::cook_gate_setup::redact_diagnostic_text(&error.message)
+            );
+            return self.blocked(CookDeliveryBlockerCode::Environment, error);
+        }
         match CookDeliveryBlockerCode::of_error(&error) {
             Some(code) => self.blocked(code, error),
             None => Err(error),
@@ -1340,8 +1395,11 @@ impl<'a> CookDeliveryContext<'a, '_> {
     ) -> Result<CookDeliveryStep<T>> {
         // A red-gate refusal keeps its gates' output on the blocker (#20461).
         let output = crate::agent_task_finalization::red_gate_output_of(&error);
-        let next_action = (code == CookDeliveryBlockerCode::ReviewMissing)
-            .then(|| format!("homeboy agent-task recover {}", self.cook_id));
+        let next_action = matches!(
+            code,
+            CookDeliveryBlockerCode::ReviewMissing | CookDeliveryBlockerCode::Environment
+        )
+        .then(|| format!("homeboy agent-task recover {}", self.cook_id));
         let blocker = CookDeliveryBlocker {
             code,
             message: error.message,
@@ -1351,11 +1409,18 @@ impl<'a> CookDeliveryContext<'a, '_> {
             evidence: RECORDED_BLOCKER_EVIDENCE.to_string(),
             output,
         };
-        let stop_reason = format!("{}: {}", code.as_str(), blocker.message);
+        let mut stop_reason = format!("{}: {}", code.as_str(), blocker.message);
+        if code == CookDeliveryBlockerCode::Environment {
+            stop_reason.push_str(&format!(
+                "; then run `homeboy agent-task recover {}`",
+                self.cook_id
+            ));
+        }
         (self.lifecycle_store).record_cook_delivery_blocker(self.run_id, blocker)?;
         // A gate verdict ends the Cook under that verdict (`gate_failed`).
         let status = match code {
             CookDeliveryBlockerCode::Gate(verdict) => CookStatus::Gate(verdict),
+            CookDeliveryBlockerCode::Environment => CookStatus::BlockedEnvironment,
             _ => CookStatus::Blocked,
         };
         Ok(ControlFlow::Break(self.report(

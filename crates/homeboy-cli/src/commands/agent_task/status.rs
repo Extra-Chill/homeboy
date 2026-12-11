@@ -137,6 +137,20 @@ pub(super) fn status_with_workflow_reader(
     if let Some(instance) = &args.batch {
         return super::cook_batch::compact_batch_status(instance, read_workflow);
     }
+    if args.summary {
+        let report = agent_task_service::cook_status_summary(&args.run_id)?;
+        let line = format!(
+            "state={} phase={} stop_reason={} pr_url={} published_sha={}",
+            report.state,
+            report.phase,
+            report.stop_reason.as_deref().unwrap_or("-"),
+            report.pr_url.as_deref().unwrap_or("-"),
+            report.published_sha.as_deref().unwrap_or("-"),
+        );
+        let mut value = json!(report);
+        value["summary"] = json!(line);
+        return Ok((value, 0));
+    }
     if args.all || !args.more_run_ids.is_empty() {
         return batch_status(&args);
     }
@@ -213,6 +227,7 @@ fn status_once(args: StatusArgs) -> CmdResult<Value> {
         .unwrap_or_else(|| args.run_id.clone());
     let store = homeboy::agents::agent_task_feedback::CookFeedbackStore::from_current_data_root()?;
     value["cook_feedback"] = store.status_value(&cook_id)?;
+    super::feedback::attach_steers(&mut value, &cook_id);
     // Per-attempt wall time from recorded spans and gate reports (#17893).
     // An unreadable timeline is an absent observation, never a status error.
     if let Ok(attempts) = agent_task_service::cook_attempt_timeline(&cook_id) {
@@ -220,7 +235,7 @@ fn status_once(args: StatusArgs) -> CmdResult<Value> {
             value["attempts"] = json!(attempts);
         }
     }
-    value["placement"] = crate::commands::run_placement::placement(&value);
+    attach_runner_skew(&mut value);
     // A queued local gate names its host-wide queue standing (#18555), with
     // the same fields the Lab step queue publishes.
     let local = homeboy::core::local_gate_admission::snapshot().unwrap_or(Value::Null);
@@ -231,6 +246,30 @@ fn status_once(args: StatusArgs) -> CmdResult<Value> {
         value["local_admission"] = wait;
     }
     Ok((value, code))
+}
+
+/// Only inspect the selected Lab runner's persisted session, with a short
+/// liveness budget. An unavailable comparison must not fail Cook status.
+fn attach_runner_skew(value: &mut Value) {
+    let Some(runner_id) = value["placement"]["decided"]
+        .as_str()
+        .and_then(|decided| decided.strip_prefix("lab:"))
+    else {
+        return;
+    };
+    if matches!(runner_id, "." | "..")
+        || homeboy_engine_primitives::identifier::validate_component_id(runner_id).is_err()
+    {
+        return;
+    }
+    let deadline = Instant::now() + Duration::from_millis(500);
+    if let Some(skew) = homeboy::runner::runners::persisted_status_until(runner_id, deadline)
+        .ok()
+        .and_then(|status| status.version_skew())
+        .filter(|skew| skew.is_skewed())
+    {
+        value["runner_skew"] = json!(skew);
+    }
 }
 
 fn status_without_feedback(args: StatusArgs) -> CmdResult<Value> {
@@ -1592,8 +1631,8 @@ mod gate_failure_projection_tests {
             } else {
                 assert_eq!(failure["command"], "cargo test");
                 let tail = failure["output_tail"].as_str().unwrap();
-                assert_eq!(tail.lines().count(), 40);
-                assert!(tail.starts_with("line 11\n"));
+                assert_eq!(tail.lines().count(), 20);
+                assert!(tail.starts_with("line 31\n"));
             }
             let summary = diagnose_value["summary"].as_str().unwrap();
             assert!(summary.contains("verify#1"));

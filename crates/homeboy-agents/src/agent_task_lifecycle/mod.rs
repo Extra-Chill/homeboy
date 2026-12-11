@@ -52,6 +52,8 @@ mod durable_progress;
 #[cfg(any(test, feature = "test-support"))]
 mod durable_state_probe;
 mod failure_recording;
+pub(crate) mod gate_logs;
+mod gate_replacement;
 mod health;
 mod lab_handoff_reconciliation;
 mod lab_offload;
@@ -97,12 +99,13 @@ pub use cook_effects::*;
 pub use cook_liveness::*;
 pub use cook_run_state::{
     legal_actions, live_gate_owner, CookDeclaration, CookRunEvent, CookRunPhase, CookRunState,
-    CookRunStatus, LiveGateOwner, UnsettledSuccess, LIVE_GATE_HEARTBEAT_WINDOW_SECONDS,
+    CookRunStatus, LiveGateOwner, PublicationReverification, UnsettledSuccess,
+    LIVE_GATE_HEARTBEAT_WINDOW_SECONDS,
 };
 pub use detached_handoff::*;
 pub(crate) use durable_progress::{
-    durable_progress_gate_supervision, end_promotion_progress_in_store,
-    orphaned_promotion_progress, with_durable_promotion_progress,
+    begin_publication_reverification_in_store, durable_progress_gate_supervision,
+    end_promotion_progress_in_store, orphaned_promotion_progress, with_durable_promotion_progress,
 };
 pub use durable_progress::{
     record_promotion_gate_start_in_store, record_promotion_progress_in_store, PromotionGatePosition,
@@ -114,6 +117,7 @@ pub use durable_state_probe::{
 };
 pub use failure_recording::canonical_runner_artifact_ref;
 pub use failure_recording::*;
+pub use gate_replacement::*;
 pub(crate) use health::*;
 pub use lab_handoff_reconciliation::*;
 pub use lab_offload::*;
@@ -123,10 +127,10 @@ pub use lifecycle_record_ops::cook_attempt_run_id;
 pub use lifecycle_runner_projection::*;
 #[cfg(test)]
 pub(crate) use lifecycle_store::records_decoded_during_for_test;
+pub use lifecycle_store::{cook_index_from_observations, AgentTaskLifecycleStore, RecordMutation};
 #[cfg(any(test, feature = "test-support"))]
 pub use lifecycle_store::{observation_opens_for_test, record_reads_for_test};
 pub(crate) use lifecycle_store::{snapshot_from_run, AgentTaskRecordPageRecord, SealedWrite};
-pub use lifecycle_store::{AgentTaskLifecycleStore, RecordMutation};
 pub use lifecycle_transport_proxy::*;
 pub use logs_projection::*;
 pub use private_attachment::*;

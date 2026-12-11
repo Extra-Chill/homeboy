@@ -272,6 +272,9 @@ pub struct AgentTaskRunRecord {
     /// Provider response identities, in first-use order; never dispatch aliases.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub served_models: Vec<String>,
+    /// Append-only operator steer receipts. Prompt text is not part of this record.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steers: Vec<Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub artifact_refs: Vec<AgentTaskArtifactRef>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -317,6 +320,10 @@ pub struct AgentTaskRunRecord {
     /// (#20094); set only by the typed admission-wait takeover transition.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     admission_wait_takeover: Option<super::AdmissionWaitTakeover>,
+    /// The operator's re-placement of this attempt's queued gates (#20563);
+    /// set only by the typed gate-replacement transition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gate_replacement: Option<super::GateReplacement>,
     /// Controller-owned progress for an externally prepared candidate being
     /// verified against this durable cook run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -350,7 +357,7 @@ pub struct AgentTaskRunRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate: Option<crate::agent_task::AgentTaskCandidate>,
     /// The bounded terminal projection of this run's runner job (#20498);
-    /// read through [`super::RunnerJobTerminal::of`].
+    /// read through [`Self::runner_job_terminal`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) runner_job_terminal: Option<super::RunnerJobTerminal>,
     /// The stored record this copy was read from, so a commit that loses its
@@ -781,6 +788,7 @@ impl AgentTaskRunRecord {
             totals: None,
             tasks: Vec::new(),
             served_models: Vec::new(),
+            steers: Vec::new(),
             artifact_refs: Vec::new(),
             provider_handles: Vec::new(),
             latest_executor_evidence: None,
@@ -794,6 +802,7 @@ impl AgentTaskRunRecord {
             execution_placement_decision: None,
             lab_preacceptance: None,
             admission_wait_takeover: None,
+            gate_replacement: None,
             candidate_adoption: None,
             landing_events: Vec::new(),
             adoption_run_id: None,
@@ -1282,6 +1291,18 @@ impl AgentTaskRunRecord {
         takeover: super::AdmissionWaitTakeover,
     ) {
         self.admission_wait_takeover = Some(takeover);
+    }
+
+    pub fn gate_replacement(&self) -> Option<&super::GateReplacement> {
+        self.gate_replacement.as_ref()
+    }
+
+    pub(crate) fn set_gate_replacement(
+        &mut self,
+        _: &SealedWrite,
+        replacement: super::GateReplacement,
+    ) {
+        self.gate_replacement = Some(replacement);
     }
 
     pub(crate) fn execution_custody(&self) -> Option<&ExecutionCustody> {

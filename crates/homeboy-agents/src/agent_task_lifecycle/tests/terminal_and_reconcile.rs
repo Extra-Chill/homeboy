@@ -1381,6 +1381,78 @@ fn status_recovers_evicted_terminal_runner_job_from_durable_observation_once() {
     });
 }
 
+#[test]
+fn lifecycle_runner_projection_compacts_remote_result_after_crash_recovery() {
+    with_isolated_home(|_| {
+        let run_id = "cook-remote-result-crash-window";
+        let aggregate = succeeded_aggregate(&test_plan());
+        let snapshot = terminal_child_snapshot(&aggregate);
+        let job_id = snapshot.job.id;
+        record_detached_lab_run(DetachedLabRunRecord {
+            run_id,
+            runner_id: "homeboy-lab",
+            runner_job_id: &job_id.to_string(),
+            remote_workspace: "/runner/workspace/homeboy",
+            remote_command: &["homeboy".into(), "agent-task".into(), "run-plan".into()],
+        })
+        .expect("accepted remote runner job");
+
+        let stdout = serde_json::to_string_pretty(&json!({
+            "schema": "homeboy/command-result/v3",
+            "command": "agent-task",
+            "success": true,
+            "exit_code": 0,
+            "data": aggregate,
+            "runner_diagnostic_output": "runner diagnostic line\n".repeat(4000),
+        }))
+        .unwrap();
+        assert!(stdout.len() >= 80 * 1024);
+        let mut result = snapshot.events[0].clone();
+        result.kind = JobEventKind::Result;
+        result.data = Some(json!({"stdout": stdout, "exit_code": 0, "status": "succeeded"}));
+        rewrite_record_for_test(run_id, |record| {
+            record.metadata["runner_job_status"] = json!(snapshot.job.status);
+            record.observe_runner_job_events(std::slice::from_ref(&result));
+        })
+        .expect("persist terminal result before aggregate projection");
+
+        let store = test_lifecycle_store();
+        assert!(store.job_ledger().unwrap().job(job_id).unwrap().is_none());
+        assert!(store.read_aggregate(run_id).is_err());
+        let pending = store.read_record(run_id).unwrap();
+        let terminal = pending.runner_job_terminal().unwrap();
+        assert_eq!(
+            terminal.result.as_ref().unwrap().data.as_ref().unwrap()["stdout"],
+            stdout
+        );
+
+        let _provider = RunnerContinuationTestGuard::install(Box::new(ConnectedRunnerProvider));
+        assert_eq!(
+            reconcile_status(run_id).unwrap().state(),
+            RunExecutionState::Succeeded
+        );
+        assert_eq!(store.read_aggregate(run_id).unwrap(), aggregate);
+        let stored = store
+            .open_observation_readonly()
+            .unwrap()
+            .get_run(run_id)
+            .unwrap()
+            .unwrap();
+        let bytes = serde_json::to_vec(&stored.metadata_json).unwrap().len();
+        assert!(
+            bytes < 16 * 1024,
+            "recovered metadata_json is {bytes} bytes"
+        );
+        let settled = store.read_record(run_id).unwrap();
+        let terminal = settled.runner_job_terminal().unwrap();
+        let result = terminal.result.as_ref().unwrap().data.as_ref().unwrap();
+        assert_eq!(result["exit_code"], 0);
+        assert_eq!(result["status"], "succeeded");
+        let tail = result["stdout"].as_str().unwrap();
+        assert!(!tail.is_empty() && tail.len() <= 2048 && stdout.ends_with(tail));
+    });
+}
+
 fn typed_pre_provider_runner_failure_snapshot(
     status: homeboy_core::api_jobs::JobStatus,
 ) -> homeboy_core::api_jobs::RunnerJobLogSnapshot {
@@ -1463,7 +1535,8 @@ fn verified_pre_provider_runner_cancellation_terminalizes_and_replays_idempotent
     );
     assert!(record.state().is_terminal());
     assert_eq!(
-        crate::agent_task_lifecycle::RunnerJobTerminal::of(&record)
+        record
+            .runner_job_terminal()
             .expect("runner job terminal")
             .event_count,
         snapshot.events.len()
@@ -1737,7 +1810,8 @@ fn typed_pre_provider_failure_outranks_stale_runner_status_and_terminalizes_once
             aggregate
         );
         assert_eq!(
-            crate::agent_task_lifecycle::RunnerJobTerminal::of(&record)
+            record
+                .runner_job_terminal()
                 .expect("runner job terminal")
                 .event_count,
             1
@@ -1825,7 +1899,7 @@ fn restart_recovers_persisted_typed_runner_failure_before_live_reconciliation() 
             typed_pre_provider_runner_failure_snapshot(homeboy_core::api_jobs::JobStatus::Queued);
         rewrite_record_for_test(run_id, |record| {
             record.metadata["runner_job_status"] = json!(snapshot.job.status);
-            record.metadata["runner_job_events"] = json!(snapshot.events);
+            record.observe_runner_job_events(&snapshot.events);
             record.metadata["phase"] = json!("provider_start");
         })
         .expect("persist contradictory pre-restart observation");
@@ -2019,7 +2093,7 @@ fn accepted_runner_cancellation_does_not_signal_a_controller_local_pid() {
 }
 
 #[test]
-fn terminal_transport_recovery_replaces_lossy_aggregate_from_persisted_authoritative_result() {
+fn finished_lab_cook_attempt_fits_metadata_budget() {
     with_isolated_home(|_| {
         let run_id = "cook-ssi-510-after-9849-v5-attempt-1-4f0b66a4";
         let runner_job_id = "00000000-0000-0000-0000-000000000123";
@@ -2030,7 +2104,7 @@ fn terminal_transport_recovery_replaces_lossy_aggregate_from_persisted_authorita
             "--record-run-id".to_string(),
             run_id.to_string(),
         ];
-        let mut record = record_detached_lab_run(DetachedLabRunRecord {
+        record_detached_lab_run(DetachedLabRunRecord {
             run_id,
             runner_id: "homeboy-lab",
             runner_job_id,
@@ -2038,12 +2112,18 @@ fn terminal_transport_recovery_replaces_lossy_aggregate_from_persisted_authorita
             remote_command: &command,
         })
         .expect("accepted historical Lab handoff");
+        let lifecycle_store = test_lifecycle_store();
+        record_cook_attempt_in_store(&lifecycle_store, "cook-ssi-510-after-9849-v5", 1, run_id)
+            .expect("register Cook attempt");
+        let mut record = lifecycle_store
+            .read_record(run_id)
+            .expect("registered attempt");
         apply_runner_job_terminal_state(
             &mut record,
             homeboy_core::api_jobs::JobStatus::Succeeded,
             &[],
         );
-        test_lifecycle_store()
+        lifecycle_store
             .write_record(&record)
             .expect("legacy terminal controller projection");
 
@@ -2123,24 +2203,50 @@ fn terminal_transport_recovery_replaces_lossy_aggregate_from_persisted_authorita
         authoritative.outcomes[0].evidence_refs =
             serde_json::from_value(compact["tasks"][0]["evidence_refs"].clone())
                 .expect("authoritative evidence refs");
+        let retained_content = |kind: &str| {
+            if kind == "json" {
+                json!({"format": "json", "value": {"message": "retained evidence"}})
+            } else {
+                let line = match kind {
+                    "git-diff" => 'd',
+                    "pi-runtime-log" => 'l',
+                    _ => 'x',
+                };
+                json!({"format": "text", "text": line.to_string().repeat(16 * 1024)})
+            }
+        };
         for reference in &authoritative.outcomes[0].evidence_refs.clone() {
             let digest =
                 crate::agent_task_service::runner_evidence_digest(&reference.kind, &reference.uri);
-            authoritative.outcomes[0].metadata["runner_evidence_projection"][digest] =
-                json!({"content": {"fixture": reference.kind}});
+            authoritative.outcomes[0].metadata["runner_evidence_projection"][digest] = json!({
+                "content": retained_content(&reference.kind),
+                "truncated": true,
+                "bytes_read": 16 * 1024,
+                "omitted_bytes": 512,
+            });
         }
-        let mut snapshot = terminal_child_snapshot(&succeeded_aggregate(&test_plan()));
-        snapshot.events[0].kind = JobEventKind::Result;
-        snapshot.events[0].data = Some(json!({
-            "exit_code": 0,
-            "command": command,
-            "stdout": format!("HOMEBOY_RUNNER_PROGRESS {{\"phase\":\"finished\"}}\n{}", json!({
+        let stdout = format!(
+            "HOMEBOY_RUNNER_PROGRESS {{\"phase\":\"finished\"}}\n{}",
+            json!({
                 "schema": "homeboy/command-result/v3",
                 "command": "agent-task",
                 "success": true,
                 "exit_code": 0,
                 "data": authoritative,
-            })),
+            })
+        );
+        assert!(
+            stdout.len() >= 80 * 1024,
+            "run-plan stdout is only {} bytes",
+            stdout.len()
+        );
+        let mut snapshot = terminal_child_snapshot(&succeeded_aggregate(&test_plan()));
+        snapshot.events[0].kind = JobEventKind::Result;
+        snapshot.events[0].data = Some(json!({
+            "exit_code": 0,
+            "status": "succeeded",
+            "command": command,
+            "stdout": stdout,
             "stderr": "",
         }));
         rewrite_record_for_test(run_id, |record| {
@@ -2155,11 +2261,71 @@ fn terminal_transport_recovery_replaces_lossy_aggregate_from_persisted_authorita
         assert!(recover_terminal_transport_proxy_evidence(run_id)
             .expect("authenticated terminal evidence replayed"));
 
+        assert!(
+            !project_terminal_runner_result_in_store(&lifecycle_store, run_id, &snapshot)
+                .expect("repeated transport result matches the stored references")
+        );
+        let (finalization, expected_gates, expected_commands) =
+            crate::agent_task_finalization::tests::finalize_with_three_reverified_gates(
+                &lifecycle_store,
+                run_id,
+            );
+        let finished = record_cook_finalization_in_store(
+            &lifecycle_store,
+            run_id,
+            serde_json::to_value(finalization).expect("serialize finalization"),
+        )
+        .expect("persist Cook finalization");
+        assert_eq!(finished.state(), RunExecutionState::Succeeded);
+
+        let observation = lifecycle_store
+            .open_observation_readonly()
+            .expect("observations");
+        let stored = observation
+            .get_run(run_id)
+            .expect("read run")
+            .expect("stored run");
+        let bytes = stored.metadata_json.to_string().len();
+        // Measured 32,637 bytes with three verified commands whose output is
+        // bound to its proof gate rather than restated (39,203 bytes before #20564).
+        assert!(
+            bytes < 34 * 1024,
+            "finished attempt metadata_json is {bytes} bytes"
+        );
+        let stored_bytes = serde_json::to_vec(&stored.metadata_json["agent_task_aggregate"])
+            .expect("serialize stored aggregate")
+            .len();
+        assert!(
+            stored_bytes < 8 * 1024,
+            "stored aggregate is {stored_bytes} bytes"
+        );
         let aggregate = store::read_aggregate(run_id).expect("recovered aggregate persisted");
         assert_eq!(aggregate.outcomes.len(), 1);
         let review =
             crate::orchestration::review_from_current_environment(run_id, &Default::default())
                 .expect("review imported runner evidence");
+        let rendered_finalization =
+            &review.evidence["record"]["metadata"]["cook_delivery"]["artifacts"]["finalization"];
+        assert_eq!(
+            rendered_finalization["normalized_gate_results"],
+            expected_gates
+        );
+        assert_eq!(
+            rendered_finalization["review_dossier"]["verified_commands"],
+            expected_commands
+        );
+        assert_eq!(
+            rendered_finalization["publication_intent"]["proof"]["gates"],
+            expected_gates
+        );
+        let rendered = review.evidence["aggregate"]["outcomes"][0]["metadata"]
+            ["runner_evidence_projection"]
+            .as_object()
+            .expect("review renders the evidence projection");
+        assert_eq!(rendered.len(), aggregate.outcomes[0].evidence_refs.len());
+        assert!(rendered.values().all(|entry| {
+            entry["content"] == retained_content(entry["kind"].as_str().expect("kind"))
+        }));
         let mut uris = std::collections::HashSet::new();
         for evidence in &aggregate.outcomes[0].evidence_refs {
             let reference = review
@@ -2178,12 +2344,47 @@ fn terminal_transport_recovery_replaces_lossy_aggregate_from_persisted_authorita
                 Some(&aggregate),
             );
             assert_eq!(hydrated.status, "ok", "{}", evidence.uri);
-            assert_eq!(hydrated.content["fixture"], evidence.kind);
+            assert_eq!(hydrated.content, retained_content(&evidence.kind));
+            assert!(hydrated.truncated);
+            assert_eq!(hydrated.bytes_read, Some(16 * 1024));
+            assert_eq!(hydrated.omitted_bytes, Some(512));
         }
         let projections = aggregate.outcomes[0].metadata["runner_evidence_projection"]
             .as_object()
             .expect("runner evidence projection metadata");
         assert_eq!(projections.len(), 6);
+        let payloads = projections
+            .values()
+            .map(|projection| {
+                let payload = &projection["content"]["metadata_payload"];
+                let expected =
+                    retained_content(projection["kind"].as_str().expect("evidence kind"));
+                let bytes = serde_json::to_vec(&expected).expect("content bytes");
+                let sha = payload["sha256"].as_str().expect("content hash");
+                assert_eq!(payload["content_type"], expected["format"]);
+                assert_eq!(payload["bytes"], bytes.len());
+                assert_eq!(
+                    sha,
+                    homeboy_engine_primitives::content_hash::sha256_hex(&bytes)
+                );
+                assert_eq!(
+                    std::fs::read(
+                        lifecycle_store
+                            .artifact_root()
+                            .join("metadata-payloads")
+                            .join(sha)
+                    )
+                    .expect("retained blob"),
+                    bytes
+                );
+                sha
+            })
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(
+            payloads.len(),
+            4,
+            "identical evidence shares a content hash"
+        );
         assert!(projections.values().all(|projection| {
             projection["source_runner_id"] == "homeboy-lab"
                 && projection["source_runner_job_id"] == runner_job_id
@@ -2197,6 +2398,89 @@ fn terminal_transport_recovery_replaces_lossy_aggregate_from_persisted_authorita
         assert_eq!(
             report.artifacts[0].sha256.as_deref(),
             Some("b86157f2c3735b453880c486455b263dfdbd8e77541cb5846b89754065fc9d9a")
+        );
+
+        // A failed attempt stores the selected runner's status once, on the
+        // run-level failure; its outcome and its retry render or reference it.
+        let failed_run_id = "cook-ssi-510-after-9849-v5-attempt-2-4f0b66a4";
+        let plan = test_plan();
+        let failed = record_lab_offload_phase_with_submission_in_store(
+            &lifecycle_store,
+            LabOffloadPhaseRecord {
+                requested_run_id: failed_run_id,
+                runner_id: "homeboy-lab",
+                phase: "materializing",
+                remote_workspace: Some("pending"),
+                source_checkout: None,
+                provider_rotation: None,
+                durable_plan: Some(&plan),
+            },
+            &stub_lab_offload_submission,
+        )
+        .expect("pending Lab handoff");
+        let runner_status = json!({
+            "id": "homeboy-lab",
+            "daemon": "s".repeat(70 * 1024),
+        });
+        let error = Error::new(
+            homeboy_core::ErrorCode::ValidationInvalidArgument,
+            "Invalid argument 'runner': runner is stale",
+            json!({ "field": "runner", "runner_status": runner_status }),
+        );
+        record_pre_execution_failure_in_store(
+            &lifecycle_store,
+            &failed.run_id,
+            &plan,
+            "lab_handoff",
+            &error,
+        )
+        .expect("terminal handoff failure");
+        let retry = retry_with_runtime_admission_in_store(
+            &lifecycle_store,
+            &failed.run_id,
+            Some("cook-ssi-510-after-9849-v5-attempt-3-4f0b66a4"),
+            false,
+            false,
+            None,
+            |_| Ok(json!({})),
+        )
+        .expect("retry record");
+        let marker = "s".repeat(70 * 1024);
+        let stored_copies = [&failed.run_id, &retry.run_id]
+            .into_iter()
+            .map(|id| {
+                let run = observation
+                    .get_run(id)
+                    .expect("read run")
+                    .expect("stored run");
+                let mut stored = run.metadata_json.to_string();
+                if let Ok(aggregate) = lifecycle_store.read_aggregate(id) {
+                    stored.push_str(&serde_json::to_string(&aggregate).expect("aggregate"));
+                }
+                stored.matches(&marker).count()
+            })
+            .sum::<usize>();
+        assert_eq!(stored_copies, 1, "runner_status is stored once");
+        let failed_bytes = observation
+            .get_run(&failed.run_id)
+            .expect("read failed run")
+            .expect("stored failed run")
+            .metadata_json
+            .to_string()
+            .len();
+        // One runner_status (70 KiB) plus the record, not three copies.
+        assert!(
+            failed_bytes < 80 * 1024,
+            "failed attempt metadata_json is {failed_bytes} bytes"
+        );
+        let read = exact_durable_local_read_in_store(&lifecycle_store, &failed.run_id)
+            .expect("durable read");
+        let outcome = &read.aggregate.expect("failed aggregate").outcomes[0];
+        assert_eq!(outcome.outputs["details"], error.details);
+        assert_eq!(outcome.diagnostics[0].data["details"], error.details);
+        assert_eq!(
+            retry.metadata["retry_origin"]["pre_execution_failure"]["details"]["field"],
+            "runner"
         );
     });
 }

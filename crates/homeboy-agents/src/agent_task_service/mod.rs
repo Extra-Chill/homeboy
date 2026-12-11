@@ -31,6 +31,7 @@ pub use cook_ci::{
 pub(crate) mod cook_activity;
 mod cook_admission_key;
 mod cook_adoption;
+mod task_cook_reservation;
 pub use cook_admission_key::{
     acquire_cook_admission_key, precheck_cook_admission_key, CookAdmissionKeyClaim,
     COOK_ADMISSION_KEY_METADATA,
@@ -63,7 +64,9 @@ mod cook_delivery_artifacts;
 mod cook_external_resolution;
 mod cook_summary;
 pub(crate) use cook_summary::cook_summary_in_store;
-pub use cook_summary::{cook_summary, cook_summary_for_run};
+pub use cook_summary::{
+    cook_status_summary, cook_summary, cook_summary_for_run, CookStatusSummary,
+};
 mod cook_status_batch;
 pub use cook_status_batch::{
     cook_status_batch, cook_status_batch_in_store, CookStatusBatch, CookStatusBatchSelection,
@@ -73,10 +76,14 @@ mod cook_continuation;
 /// `agent-task cook-feedback`: record review feedback and queue its consumer.
 mod cook_feedback;
 mod cook_feedback_work;
+mod cook_steer;
 pub use cook_feedback::{
-    submit_cook_feedback, CookFeedbackSubmission, COOK_FEEDBACK_RESULT_SCHEMA,
+    submit_cook_feedback, submit_cook_gate_feedback, CookFeedbackSubmission,
+    COOK_FEEDBACK_RESULT_SCHEMA,
 };
 pub use cook_feedback_work::register_cook_feedback_work;
+pub(crate) use cook_steer::{amend_non_live_prompt, carry_admission_input, execution_mailbox};
+pub use cook_steer::{bind_runner_input, cook_steers, steer_cook};
 mod cook_lineage;
 pub(crate) mod cook_pre_execution;
 mod cook_prior_candidate;
@@ -112,6 +119,8 @@ pub use lab_admission::{
 mod execution;
 mod execution_step;
 mod gate_failure;
+mod gate_replacement;
+pub use gate_replacement::{replace_live_gate, GATE_REPLACEMENT_REPORT_SCHEMA};
 /// Read-only process-tree activity sampling for a running Cook.
 ///
 /// Lived in `homeboy-core` as a top-level module even though `cook_activity`
@@ -161,12 +170,13 @@ pub(crate) use cook_recovery::{
 };
 pub use cook_recovery::{
     cook_recovery_delegation, ensure_recover_failure_contract, is_store_contention,
-    is_store_contention_message, owned_pr_rework_admission, perform_admitted_continuation,
-    plan_cook_recovery, plan_cook_recovery_recorded, prepare_admitted_recovery_continuation,
-    published_feedback_admission, published_feedback_candidate, recover_cook, recovers_as_run,
-    resolve_recovery_target, with_store_contention_backoff, CookContinueNoProgressReason,
-    CookExternalProof, CookPublishRequest, CookRecoveryOverrides, CookRecoveryPerformer,
-    CookRecoveryPlan, CookRecoveryReport, CookRecoveryRequest, CookRecoveryStep, CookRegateInputs,
+    is_store_contention_message, local_operator, owned_pr_rework_admission,
+    perform_admitted_continuation, plan_cook_recovery, plan_cook_recovery_recorded,
+    prepare_admitted_recovery_continuation, published_feedback_admission,
+    published_feedback_candidate, recover_cook, recovers_as_run, resolve_recovery_target,
+    with_store_contention_backoff, CookContinueNoProgressReason, CookExternalProof,
+    CookPublishRequest, CookRecoveryOverrides, CookRecoveryPerformer, CookRecoveryPlan,
+    CookRecoveryReport, CookRecoveryRequest, CookRecoveryStep, CookRegateInputs,
     CONTINUE_NO_PROGRESS_CODE, COOK_RECOVERY_SCHEMA, RECOVER_UNDECLARED_FAILURE_CODE,
     STORE_BUSY_CODE,
 };

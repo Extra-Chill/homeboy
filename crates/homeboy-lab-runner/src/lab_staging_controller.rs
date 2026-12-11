@@ -3910,8 +3910,30 @@ impl LabStagingStageOperations for ProductionLabStagingOperations {
             ),
         );
         lab_metadata["execution_bundle"] = execution_bundle;
-        let (secret_handoff, env) =
+        let (secret_handoff, mut env) =
             durable_dispatch_env(request, &lab_metadata, runtime_env, &runtime.payload.output)?;
+        if homeboy_agents::agent_task_service::load_recipe_for_attempt(
+            &request.recipe.run_id,
+            None,
+        )?
+        .is_some()
+        {
+            use homeboy_core::provider_input::{MAILBOX_ENV, STEER_PATH};
+            let mailbox = homeboy_agents::agent_task_service::bind_runner_input(
+                &request.recipe.run_id,
+                &request.recipe.runner_id,
+                |relay| {
+                    crate::execution::daemon_api_post_json_for_session_with_timeout(
+                        session,
+                        STEER_PATH,
+                        &json!(relay),
+                        None,
+                        std::time::Duration::from_secs(10),
+                    )
+                },
+            )?;
+            env.insert(MAILBOX_ENV.into(), mailbox);
+        }
         // Fail before submission, not mid-continuation, when the daemon would
         // refuse this job's provenance references (#18206).
         crate::execution::preflight_provenance_build_skew(

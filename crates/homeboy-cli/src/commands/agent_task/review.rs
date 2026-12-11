@@ -10,7 +10,6 @@ use homeboy::agents::agent_task_finalization::{
     finalize_pr, AgentTaskGateResult, AgentTaskPrEvidence, AgentTaskPrFinalizationOptions,
     AgentTaskPrRuntimeGuardrails, AgentTaskPrSourceRelationship, AgentTaskPrVerification,
 };
-use homeboy::agents::agent_task_promotion::AgentTaskPromotionReport;
 use homeboy::agents::agent_task_provider::{
     evaluate_provider_dispatchability, resolve_provider_for_backend, AgentTaskExecutorProvider,
     AgentTaskProviderCatalog, ProviderResolution, ProviderRuntimeReadinessCache,
@@ -424,6 +423,7 @@ fn manual_finalization_options(
         base: args.base,
         verified_base_sha: args.verified_base_sha,
         head: args.head,
+        published_head_sha: None,
         title,
         cook_form_title: None,
         commit_message,
@@ -465,6 +465,7 @@ pub(crate) fn finalize_pull_request(args: FinalizePrArgs) -> CmdResult<Value> {
     };
 
     let mut value = serde_json::to_value(&report).unwrap_or(Value::Null);
+    homeboy::agents::agent_task_finalization::render_finalization_report(&mut value);
     value["handoff"] = finalization_handoff(report.status.as_str(), report.pr_url.as_deref());
 
     Ok((value, exit_code))
@@ -542,14 +543,23 @@ pub(crate) fn parse_review_overrides(
 /// Parse an externally produced replacement gate proof.
 pub(crate) fn replacement_gate_proof(
     spec: &str,
-) -> homeboy::core::Result<AgentTaskPromotionReport> {
-    serde_json::from_str(&config::read_json_spec_to_string(spec)?).map_err(|error| {
+    authorization: &str,
+) -> homeboy::core::Result<homeboy::agents::agent_task_service::CookExternalProof> {
+    use sha2::{Digest, Sha256};
+    let bytes = config::read_json_spec_to_string(spec)?;
+    let promotion = serde_json::from_str(&bytes).map_err(|error| {
         Error::validation_invalid_argument(
             "promotion",
             format!("replacement gate proof is not a valid promotion report: {error}"),
             None,
             None,
         )
+    })?;
+    Ok(homeboy::agents::agent_task_service::CookExternalProof {
+        promotion: Box::new(promotion),
+        authorization: authorization.to_string(),
+        operator: homeboy::agents::agent_task_service::local_operator(),
+        report_sha256: format!("{:x}", Sha256::digest(bytes.as_bytes())),
     })
 }
 
@@ -3295,6 +3305,12 @@ esac
             let preflight = dispatch_agent_task(&manual_argv);
             assert_eq!(preflight["status"], "validated");
             assert_eq!(preflight["normalized_gate_results"][0]["status"], "passed");
+            assert_eq!(
+                preflight["normalized_gate_results"],
+                preflight["proof"]["gates"]
+            );
+            assert_eq!(preflight["publication_intent"]["proof"], preflight["proof"]);
+            assert_eq!(preflight["publication_proof"]["proof"], preflight["proof"]);
             assert_eq!(
                 preflight["verification"]["targeted_checks_run"][0],
                 "test \"$(cat feature.txt)\" = feature"

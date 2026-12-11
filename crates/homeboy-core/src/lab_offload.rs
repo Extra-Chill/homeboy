@@ -60,10 +60,107 @@ impl LabOffloadCommand {
 pub type LabOffloadSourcePathMode = LabSourcePathMode;
 pub type LabOffloadWorkspaceModePolicy = LabWorkspaceModePolicy;
 
+/// The check that declined Lab execution, not the policy for what to do next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LabRefusingCheck {
+    Readiness,
+    Capacity,
+    Policy,
+    Capability,
+    PlacementContract,
+}
+
+/// Facts from the refusing check. Unknown fields are null, not false or zero.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LabRefusalRunnerState {
+    pub connected: Option<bool>,
+    pub ready: Option<bool>,
+    pub active_slots: Option<usize>,
+    pub free_slots: Option<usize>,
+    pub daemon_version: Option<String>,
+    pub last_seen_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LabRefusal {
+    pub refused_by: LabRefusingCheck,
+    /// Whether waiting alone can clear the refusal.
+    pub transient: bool,
+    pub reason: String,
+    pub runner_state: LabRefusalRunnerState,
+}
+
+impl LabRefusal {
+    pub fn new(refused_by: LabRefusingCheck, reason: impl Into<String>) -> Self {
+        Self {
+            refused_by,
+            transient: false,
+            reason: reason.into(),
+            runner_state: LabRefusalRunnerState::default(),
+        }
+    }
+
+    pub fn from_details(details: &serde_json::Value) -> Option<Self> {
+        Some(Self {
+            refused_by: serde_json::from_value(details.get("refused_by")?.clone()).ok()?,
+            transient: details["refusal_transient"].as_bool()?,
+            reason: details.get("refusal_reason")?.as_str()?.to_owned(),
+            runner_state: serde_json::from_value(details.get("runner_state")?.clone()).ok()?,
+        })
+    }
+
+    pub fn attach(self, mut error: Error, runner_id: Option<&str>) -> Error {
+        if !error.details.is_object() {
+            error.details = serde_json::json!({});
+        }
+        error.message = format!(
+            "{} refused: {}",
+            runner_id.unwrap_or("Lab"),
+            self.reason.split_whitespace().collect::<Vec<_>>().join(" "),
+        );
+        if let Some(last_seen) = self
+            .runner_state
+            .last_seen_at
+            .as_deref()
+            .filter(|_| self.runner_state.connected == Some(false))
+        {
+            error.message.push_str(&format!(" (last seen {last_seen})"));
+        }
+        error.details["refused_by"] = serde_json::json!(self.refused_by);
+        error.details["refusal_transient"] = serde_json::json!(self.transient);
+        error.details["refusal_reason"] = serde_json::json!(self.reason);
+        error.details["runner_state"] = serde_json::json!(self.runner_state);
+        error
+    }
+}
+
+pub(crate) fn refusal_placement_details(
+    decision: &homeboy_lab_contract::ExecutionPlacementDecision,
+) -> serde_json::Value {
+    use homeboy_lab_contract::Placement;
+    let kind = match decision.requested {
+        Placement::Auto => "auto",
+        Placement::Local => "local",
+        Placement::Lab => "lab",
+        Placement::LabOrLocal => "lab-or-local",
+    };
+    serde_json::json!({
+        "selected": decision.selected,
+        "effective": null,
+        "kind": kind,
+        "runner": decision.runner,
+        "required": decision.required,
+        "fallback": decision.fallback,
+        "decision_id": decision.decision_id,
+    })
+}
+
 /// The outcome of a Lab offload: a controller plan plus (for executed offloads)
 /// captured output.
 pub enum LabOffloadOutcome {
     RunLocal {
+        refusal: LabRefusal,
         plan: HomeboyPlan,
         metadata: Option<serde_json::Value>,
         messages: Vec<String>,
@@ -117,6 +214,10 @@ impl LabOffloadProvider for NoopProvider {
                 .build(),
             );
             return Ok(LabOffloadOutcome::RunLocal {
+                refusal: LabRefusal::new(
+                    LabRefusingCheck::PlacementContract,
+                    "placement decision selected local execution",
+                ),
                 plan,
                 metadata: None,
                 messages: Vec::new(),

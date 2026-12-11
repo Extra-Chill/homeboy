@@ -87,6 +87,19 @@ pub(crate) fn gate_failure_evidence(
     });
     let missing_executable = gate_missing_executable(command, exit_code, stdout, stderr);
     let shell_rejection = gate_shell_rejection(exit_code, stderr);
+    let usage_error = (exit_code == 2)
+        .then(|| {
+            stderr.lines().map(str::trim).find(|line| {
+                [
+                    "error: unrecognized subcommand",
+                    "error: unknown subcommand",
+                    "error: unexpected argument",
+                ]
+                .iter()
+                .any(|prefix| line.starts_with(prefix))
+            })
+        })
+        .flatten();
     let target_unresolved = homeboy_gate_target_unresolved(stdout, stderr);
     // An unresolved target is a broken declaration; any other structured
     // Homeboy setup error is the gate environment failing before a verdict.
@@ -108,13 +121,22 @@ pub(crate) fn gate_failure_evidence(
         Some((_, FocusedCargoSelectionProblem::NoTests)) => {
             AgentTaskGateFailureClassification::ZeroTestsSelected
         }
-        None if missing_script.is_some() || shell_rejection.is_some() || target_unresolved => {
+        None if missing_script.is_some()
+            || shell_rejection.is_some()
+            || usage_error.is_some()
+            || target_unresolved =>
+        {
             AgentTaskGateFailureClassification::GateDeclaration
         }
         None => AgentTaskGateFailureClassification::CandidateCode,
     };
     let summary = if let Some(line) = environment_error {
-        format!("gate environment failed: {line}")
+        match environment_repair_command(line) {
+            Some(command) => format!(
+                "gate environment failed: {line}; repair with `{command}` in the gate environment"
+            ),
+            None => format!("gate environment failed: {line}"),
+        }
     } else if let Some(setup_error) = setup_failure.as_deref() {
         format!(
             "gate environment unavailable: Homeboy gate setup failed before a candidate verdict: {setup_error}"
@@ -124,6 +146,8 @@ pub(crate) fn gate_failure_evidence(
         format!("invalid_focused_cargo_selection: filter {filter:?} selected no tests")
     } else if let Some(bin) = missing_executable.as_deref() {
         format!("gate environment cannot run `{bin}`: executable not found")
+    } else if let Some(line) = usage_error {
+        format!("invalid gate declaration: {line}")
     } else {
         match (missing_script, shell_rejection.as_deref()) {
             (Some(script), _) => {
@@ -170,6 +194,8 @@ pub(crate) fn gate_failure_evidence(
             })
     } else if let Some(bin) = missing_executable.as_deref() {
         format!("Environment failure, not candidate-code feedback. The gate environment cannot run `{bin}`: executable not found. Repair the environment and re-gate the preserved candidate, or adopt locally. Check dependency hydration at the gate's component path, including Composer dev dependencies in subdirectories. Do not change candidate code to satisfy this gate.")
+    } else if let Some(line) = usage_error {
+        format!("Correct the gate command before retrying verification: {line}")
     } else {
         match (missing_script, shell_rejection.as_deref()) {
             (Some(script), _) => format!(
@@ -501,6 +527,24 @@ pub(crate) fn gate_environment_error<'a>(stdout: &'a str, stderr: &'a str) -> Op
     environment_error_line(stdout, stderr, false)
 }
 
+/// A non-executed gate only blocks on environment when there is a concrete
+/// setup cause. Generic transport outages retain the unavailable verdict.
+pub(crate) fn gate_materialization_block(receipt: &serde_json::Value) -> bool {
+    ["/stage", "/diagnostic/details/stage"].iter().any(|path| {
+        receipt
+            .pointer(path)
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|stage| {
+                matches!(
+                    stage,
+                    "candidate_materialization"
+                        | "workspace_materialization"
+                        | "pre_handoff_failed"
+                ) || stage.starts_with("workspace_materialization.")
+            })
+    })
+}
+
 fn environment_error_line<'a>(
     stdout: &'a str,
     stderr: &'a str,
@@ -515,6 +559,7 @@ fn environment_error_line<'a>(
         let text = line.to_ascii_lowercase();
         (text.contains("spawn")
             && (text.contains("enoent") || text.contains("no such file or directory")))
+            || environment_repair_command(&text).is_some()
             || text.contains("no space left on device")
             || text.contains("enospc")
             || text.contains("inode exhaustion")
@@ -524,13 +569,37 @@ fn environment_error_line<'a>(
                     || text.contains("not found")
                     || text.contains("no default toolchain")))
             || text.contains("lab_workspace_dependency_hydration")
-            || text.contains("runner.lab_transport_failure")
-            || text.contains("gate_environment_unavailable")
+            || gate_transport_diagnostic(&text)
             || ((text.contains("dependency hydration")
                 || text.contains("workspace staging")
-                || text.contains("gate transport"))
+                || text.contains("runner handoff")
+                || text.contains("candidate materialization"))
                 && (text.contains("failed") || text.contains("error")))
     })
+}
+
+pub(crate) fn gate_transport_diagnostic(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    text.contains("runner.lab_transport_failure")
+        || (text.contains("gate transport") && (text.contains("failed") || text.contains("error")))
+}
+
+/// Known operator repairs. Only match diagnostic signatures, not bare HTTP
+/// numbers or a test assertion about a missing application file.
+pub(crate) fn environment_repair_command(message: &str) -> Option<&'static str> {
+    let text = message.to_ascii_lowercase();
+    if text.contains("executable doesn't exist")
+        && (text.contains("browser") || text.contains("playwright"))
+    {
+        Some("npx playwright install")
+    } else if text.contains("gh: http 401")
+        || text.contains("gh: http 403")
+        || text.contains("bad credentials")
+    {
+        Some("gh auth login")
+    } else {
+        None
+    }
 }
 
 /// One test-runner status line: a libtest outcome (`test x ... ok`), slow-test
@@ -599,6 +668,7 @@ fn explicit_environment_diagnostic(line: &str) -> bool {
         || text.contains("no space left on device")
         || text.contains("disk quota exceeded")
         || text.contains("inode exhaustion")
+        || environment_repair_command(&text).is_some()
         || (text.contains("spawn")
             && (text.contains("enoent") || text.contains("no such file or directory")))
 }
@@ -620,9 +690,12 @@ pub(crate) fn gate_missing_executable(
                 && line.contains(" handling the ")
                 && line.ends_with(" returned with error code 127")
         });
-    if exit_code == 127 || composer_missing_command {
-        for line in stderr.lines() {
+    if exit_code != 0 {
+        for line in stderr.lines().chain(stdout.lines()) {
             for suffix in [": command not found", ": not found"] {
+                if suffix == ": not found" && exit_code != 127 && !composer_missing_command {
+                    continue;
+                }
                 if let Some(prefix) = line.trim().strip_suffix(suffix) {
                     let bin = prefix
                         .rsplit(": ")

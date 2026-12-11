@@ -44,15 +44,27 @@ pub fn execute_lab_offload(request: LabOffloadRequest<'_>) -> Result<LabOffloadO
             .filter(|runner| runner.source == homeboy_lab_contract::RunnerSelectionSource::Explicit)
             .map(|runner| runner.runner_id.as_str())
     });
+    let selected_runner = request
+        .placement_decision
+        .runner
+        .as_ref()
+        .map(|runner| runner.runner_id.as_str());
+    let contract_refusal = |error: Error| {
+        homeboy_core::lab_offload::LabRefusal::new(
+            homeboy_core::lab_offload::LabRefusingCheck::PlacementContract,
+            error.details["problem"].as_str().unwrap_or(&error.message),
+        )
+        .attach(error, pinned_runner.or(selected_runner))
+    };
     let allow_local_fallback = request.placement_decision.permits_local_fallback();
     if request.placement_decision.selected
         == homeboy_lab_contract::EffectiveExecutionPlacement::Local
     {
         if !request.placement_decision.permits_local_execution() {
-            return Err(local_execution_denied_error(
+            return Err(contract_refusal(local_execution_denied_error(
                 "canonical placement decision does not authorize local execution",
                 None,
-            ));
+            )));
         }
         record_local_outcome(&request)?;
         let plan = with_step(
@@ -104,21 +116,27 @@ pub fn execute_lab_offload(request: LabOffloadRequest<'_>) -> Result<LabOffloadO
     let Some(mut contract) = request.command.clone() else {
         if let Some(runner_id) = pinned_runner {
             if is_build_command(request.normalized_args) {
-                return Err(unsupported_build_lab_error("runner", Some(runner_id)));
+                return Err(contract_refusal(unsupported_build_lab_error(
+                    "runner",
+                    Some(runner_id),
+                )));
             }
-            return Err(unsupported_runner_error(
+            return Err(contract_refusal(unsupported_runner_error(
                 runner_id,
                 resolve_lab_runner_hint().unsupported_message,
-            ));
+            )));
         }
         if placement == homeboy_lab_contract::Placement::Lab {
             if is_build_command(request.normalized_args) {
-                return Err(unsupported_build_lab_error("placement_lab", None));
+                return Err(contract_refusal(unsupported_build_lab_error(
+                    "placement_lab",
+                    None,
+                )));
             }
-            return Err(local_execution_denied_error(
+            return Err(contract_refusal(local_execution_denied_error(
                 "command has no Lab contract",
                 None,
-            ));
+            )));
         }
         record_local_outcome(&request)?;
         let reason = LocalFallbackReason::NoContract;
@@ -134,10 +152,12 @@ pub fn execute_lab_offload(request: LabOffloadRequest<'_>) -> Result<LabOffloadO
             let message = format!(
                 "--runner is unavailable for this local-only resource-pressure command. {reason}"
             );
-            return Err(unsupported_runner_error(runner_id, message));
+            return Err(contract_refusal(unsupported_runner_error(
+                runner_id, message,
+            )));
         }
         if placement == homeboy_lab_contract::Placement::Lab {
-            return Err(local_execution_denied_error(reason, None));
+            return Err(contract_refusal(local_execution_denied_error(reason, None)));
         }
         plan = disabled_select_runner_plan(plan, reason);
         record_local_outcome(&request)?;
@@ -240,7 +260,9 @@ pub fn execute_lab_offload(request: LabOffloadRequest<'_>) -> Result<LabOffloadO
             .build(),
         );
         if placement == homeboy_lab_contract::Placement::Lab || lab_required {
-            return Err(local_execution_denied_error(&reason, None));
+            return Err(contract_refusal(local_execution_denied_error(
+                &reason, None,
+            )));
         }
         // No runner was selected: record the skip reason as the fallback so the
         // selection metadata consistently explains why this ran locally.
@@ -341,8 +363,15 @@ pub fn execute_lab_offload(request: LabOffloadRequest<'_>) -> Result<LabOffloadO
                         .verifies_outcome(homeboy_lab_contract::EffectiveExecutionPlacement::Local)
                         && matches!(selection.source, LabRunnerSelectionSource::Default)
                     {
-                        let fallback_reason =
-                            LocalFallbackReason::RunnerUnavailable(&error.message);
+                        let refusal =
+                            homeboy_core::lab_offload::LabRefusal::from_details(&error.details)
+                                .unwrap_or_else(|| {
+                                    homeboy_core::lab_offload::LabRefusal::new(
+                                        homeboy_core::lab_offload::LabRefusingCheck::Readiness,
+                                        &error.message,
+                                    )
+                                });
+                        let fallback_reason = LocalFallbackReason::RunnerUnavailable(&refusal);
                         let reason = fallback_reason.diagnostic();
                         observation.set_fallback_reason(&reason);
                         record_local_outcome(&request)?;
@@ -366,7 +395,9 @@ pub fn execute_lab_offload(request: LabOffloadRequest<'_>) -> Result<LabOffloadO
                 PlanStep::ready("lab.connect_runner", "lab.connect_runner").build(),
             );
         }
-        LabRunnerPreparation::FallBackLocal { reason } => {
+        LabRunnerPreparation::FallBackLocal { refusal } => {
+            let reason = &refusal.reason;
+            let runner_id = Some(selection.runner_id.as_str());
             plan = with_step(
                 plan,
                 homeboy_core::plan::PlanStepBuilder::new(
@@ -389,36 +420,36 @@ pub fn execute_lab_offload(request: LabOffloadRequest<'_>) -> Result<LabOffloadO
             if contract.routing_policy.release_gate
                 && matches!(selection.source, LabRunnerSelectionSource::Default)
             {
-                return Err(release_gate_local_hot_denied_error(
+                let error = release_gate_local_hot_denied_error(
                     format!(
                         "Release gate `{}` selected default Lab runner `{}` but could not prepare it for remote execution ({}); release gates do not silently fall back to local execution",
                         contract.hot_label, selection.runner_id, reason
                     ),
                     "release_gate",
-                ));
+                );
+                return Err(refusal.attach(error, runner_id));
             }
             if placement == homeboy_lab_contract::Placement::Lab {
-                return Err(local_execution_denied_error(
-                    &reason,
-                    Some(&selection.runner_id),
-                ));
+                let error = local_execution_denied_error(reason, runner_id);
+                return Err(refusal.attach(error, runner_id));
             }
             if !allow_local_fallback {
-                return Err(selected_runner_fallback_error(
+                let error = selected_runner_fallback_error(
                     &selection,
                     "Lab offload selected a runner but could not prepare it for remote execution",
-                    &reason,
+                    reason,
                     vec![format!(
                         "Reconnect runner `{}` before retrying Lab offload.",
                         selection.runner_id
                     )],
-                ));
+                );
+                return Err(refusal.attach(error, runner_id));
             }
-            observation.set_fallback_reason(&reason);
+            observation.set_fallback_reason(reason);
             record_local_outcome(&request)?;
             return Ok(run_local(
                 plan,
-                LocalFallbackReason::PreparationFailed(&reason),
+                LocalFallbackReason::PreparationFailed(&refusal),
                 LocalFallbackContext {
                     source: Some(selection.source.metadata_value()),
                     runner_id: Some(&selection.runner_id),

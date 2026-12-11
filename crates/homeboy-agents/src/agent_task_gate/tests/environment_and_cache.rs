@@ -10,6 +10,7 @@ fn timeout_is_distinct_from_no_progress() {
         heartbeat_interval: Duration::from_millis(10),
         on_spawn: Arc::new(|_, _| Ok(())),
         on_heartbeat: Arc::new(|_| Ok(())),
+        placement_override: Arc::new(|| None),
         is_cancelled: Arc::new(|| false),
     };
     let report = run_gate_command_with_supervision(
@@ -889,8 +890,10 @@ fn replacing_gate_environment_preserves_declared_variables_and_reports_policy() 
     let policy = AgentTaskGateEnvironmentPolicy {
         timeout_source: None,
         lab_runner: None,
+        auto_offload: false,
         cpu_weights: BTreeMap::new(),
         base_ref: None,
+        lab_priority: None,
         mode: AgentTaskGateEnvironmentMode::Replace,
         variables: BTreeMap::from([("DECLARED_INPUT".to_string(), "kept".to_string())]),
         preserve: BTreeMap::new(),

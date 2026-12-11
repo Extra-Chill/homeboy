@@ -401,8 +401,152 @@ fn monorepo_outdated_ref_and_receipt_check() {
     println!("partial apply: alpha healed and receipt-verified without a recorded SHA");
 }
 
+/// A project-wide check reports a component whose deploy config cannot resolve
+/// as `skip_reason: "misconfigured"` and exits non-zero, while the healthy
+/// component is still checked. With every component misconfigured nothing is
+/// compared, and the run still exits non-zero with a reason per row.
+#[test]
+fn check_reports_misconfigured_skip_reason_and_fails() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let site = temp.path().join("site");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&site).unwrap();
+    let component_dir = |id: &str| {
+        let dir = temp.path().join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("main.php"), "<?php\n/* Version: 1.0.0 */\n").unwrap();
+        std::fs::write(
+            dir.join("homeboy.json"),
+            serde_json::json!({
+                "id": id,
+                "remote_path": format!("plugins/{id}"),
+                "build_artifact": format!("build/{id}.zip"),
+                "version_targets": [{"file": "main.php", "pattern": "Version:\\s*([0-9.]+)"}],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        dir
+    };
+    let healthy = component_dir("healthy");
+    let broken = component_dir("broken");
+    homeboy(
+        &home,
+        &[
+            "server",
+            "create",
+            "local",
+            "--host",
+            "localhost",
+            "--user",
+            "test",
+        ],
+    );
+    homeboy(
+        &home,
+        &[
+            "project",
+            "create",
+            "site",
+            "--server-id",
+            "local",
+            "--base-path",
+            site.to_str().unwrap(),
+        ],
+    );
+    for dir in [&healthy, &broken] {
+        homeboy(
+            &home,
+            &[
+                "project",
+                "components",
+                "attach-path",
+                "site",
+                dir.to_str().unwrap(),
+            ],
+        );
+    }
+    std::fs::remove_dir_all(&broken).unwrap();
+
+    let output = temp.path().join("check.json");
+    let check = |expected_ids: &[&str]| -> serde_json::Value {
+        let run = homeboy_unchecked(
+            &home,
+            &[
+                "deploy",
+                "site",
+                "--check",
+                "--output",
+                output.to_str().unwrap(),
+            ],
+        );
+        let result: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&output).unwrap()).unwrap();
+        assert!(
+            !run.status.success(),
+            "a misconfigured component must fail the run: {result}"
+        );
+        let rows = result["data"]["results"].as_array().unwrap();
+        let ids: Vec<_> = rows.iter().map(|row| row["id"].as_str().unwrap()).collect();
+        assert_eq!(ids.len(), expected_ids.len(), "{result}");
+        for id in expected_ids {
+            assert!(ids.contains(id), "{result}");
+        }
+        result
+    };
+    let row = |result: &serde_json::Value, id: &str| -> serde_json::Value {
+        result["data"]["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == id)
+            .cloned()
+            .unwrap()
+    };
+
+    let result = check(&["healthy", "broken"]);
+    assert_eq!(row(&result, "healthy")["status"], "checked", "{result}");
+    assert!(row(&result, "healthy")["skip_reason"].is_null(), "{result}");
+    let skipped = row(&result, "broken");
+    assert_eq!(skipped["status"], "skipped", "{result}");
+    assert_eq!(skipped["skip_reason"], "misconfigured", "{result}");
+    assert!(
+        skipped["skip_detail"]
+            .as_str()
+            .unwrap()
+            .contains("local_path"),
+        "{result}"
+    );
+
+    std::fs::remove_dir_all(&healthy).unwrap();
+    let result = check(&["healthy", "broken"]);
+    for id in ["healthy", "broken"] {
+        assert_eq!(row(&result, id)["status"], "skipped", "{result}");
+        assert_eq!(row(&result, id)["skip_reason"], "misconfigured", "{result}");
+    }
+
+    // #14813 regression: `--outdated` with nothing resolvable fails loudly
+    // instead of reading as "nothing to update".
+    let outdated = homeboy_unchecked(&home, &["deploy", "site", "--outdated", "--dry-run"]);
+    let stdout = String::from_utf8_lossy(&outdated.stdout);
+    assert!(!outdated.status.success(), "{stdout}");
+    assert!(stdout.contains("nothing was compared"), "{stdout}");
+}
+
 fn homeboy(home: &Path, args: &[&str]) -> Output {
-    let output = Command::new(homeboy_bin())
+    let output = homeboy_unchecked(home, args);
+    assert!(
+        output.status.success(),
+        "homeboy {args:?} failed:\n{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output
+}
+
+fn homeboy_unchecked(home: &Path, args: &[&str]) -> Output {
+    Command::new(homeboy_bin())
         .args(args)
         .env("HOME", home)
         .env_remove("XDG_DATA_HOME")
@@ -411,14 +555,7 @@ fn homeboy(home: &Path, args: &[&str]) -> Output {
         .env("HOMEBOY_NO_UPDATE_CHECK", "1")
         .env("HOMEBOY_STATUS", "1")
         .output()
-        .expect("run homeboy");
-    assert!(
-        output.status.success(),
-        "homeboy {args:?} failed:\n{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    output
+        .expect("run homeboy")
 }
 
 fn git(dir: &Path, args: &[&str]) -> Output {

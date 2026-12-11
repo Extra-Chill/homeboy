@@ -980,12 +980,12 @@ fn single_component_extension_test_gate_is_inferred_scoped_and_previewed() {
             "--to-worktree",
             workspace.to_str().unwrap(),
         ]);
-        let error = preview_cook(args.clone(), None).unwrap_err();
+        let (preview, code) =
+            preview_cook(args.clone(), None).expect("preview without a test gate");
+        assert_eq!(code, 0, "{preview}");
         assert!(
-            error
-                .message
-                .contains("requires at least one deterministic --verify"),
-            "{error:?}"
+            preview["resolved"]["gates"]["missing_gate_warning"].is_string(),
+            "{preview}"
         );
 
         fixture["test"] = json!({"extension_script":"test.sh"});
@@ -993,6 +993,10 @@ fn single_component_extension_test_gate_is_inferred_scoped_and_previewed() {
         std::fs::write(extension.join("test.sh"), "#!/bin/sh\nexit 0\n").unwrap();
         let (preview, code) = preview_cook(args.clone(), None).expect("preview with inferred gate");
         assert_eq!(code, 0, "{preview}");
+        assert!(
+            preview["resolved"]["gates"]["missing_gate_warning"].is_null(),
+            "{preview}"
+        );
         let command = "homeboy --placement local review test jetpack-repo --path projects/plugins/wpcomsh --extension wordpress";
         let inferred: Vec<_> = preview["resolved"]["gates"]["entries"]
             .as_array()

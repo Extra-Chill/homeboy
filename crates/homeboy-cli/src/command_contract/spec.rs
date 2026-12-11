@@ -674,7 +674,7 @@ const RUNS_SUBCOMMAND_SAFETY: &[CommandPathSafetySpec] = &[
         "reads persisted runs or controller-local workflow instances; workflow watch follows chains without mutations",
     ),
     paths_safety(
-        &["report failure-digest"],
+        &["report failure-digest", "artifact list"],
         CommandSafetySpec::read_only(),
         "renders read-only evidence projections from supplied or persisted artifacts",
     ),
@@ -757,11 +757,18 @@ const EXTENSION_SUBCOMMAND_SAFETY: &[CommandPathSafetySpec] = &[
     ),
 ];
 
-const CLEANUP_SUBCOMMAND_SAFETY: &[CommandPathSafetySpec] = &[paths_safety(
-    &["artifacts"],
-    guarded_mutating_safety(CLEANUP_DANGEROUS_FLAGS),
-    "default output is a non-mutating cleanup plan; pass --apply to remove artifacts",
-)];
+const CLEANUP_SUBCOMMAND_SAFETY: &[CommandPathSafetySpec] = &[
+    paths_safety(
+        &["artifacts"],
+        guarded_mutating_safety(CLEANUP_DANGEROUS_FLAGS),
+        "default output is a non-mutating cleanup plan; pass --apply to remove artifacts",
+    ),
+    paths_safety(
+        &["compact-store"],
+        operator_safety(None, &["compact-store"]),
+        "offline maintenance: rewrites the SQLite store when converting from legacy auto-vacuum mode",
+    ),
+];
 
 const SELF_SUBCOMMAND_SAFETY: &[CommandPathSafetySpec] = &[paths_safety(
     &["cleanup-runtime-tmp"],

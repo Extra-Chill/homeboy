@@ -250,8 +250,8 @@ impl AgentTaskLifecycleStore {
     /// resolution ambient, so a reader opened from injected roots reported
     /// artifacts against a different root than the database it read them from
     /// (#7505).
-    /// On an older v32 store the first lifecycle open repairs legacy Cook
-    /// scheduler payloads before returning the read-only handle.
+    /// On an older v32 store the first lifecycle open repairs legacy run
+    /// payloads before returning the read-only handle.
     pub fn open_observation_readonly(&self) -> Result<ObservationStore> {
         count_observation_open();
         ObservationStore::open_lifecycle_reader_in_roots(&self.roots)
@@ -697,8 +697,8 @@ impl AgentTaskLifecycleStore {
     }
 
     /// The single aggregate read: the aggregate committed with the run's
-    /// SQLite row. The observation database is opened read-only, so this never
-    /// initializes, migrates or re-enters lifecycle projection.
+    /// SQLite row. This uses the lifecycle reader without initializing an
+    /// empty store or re-entering lifecycle projection.
     pub fn read_aggregate(&self, run_id: &str) -> Result<AgentTaskAggregate> {
         let observations = self.open_observation_readonly()?;
         let run = observations.get_run(run_id)?.ok_or_else(|| {
@@ -1369,6 +1369,24 @@ impl AgentTaskLifecycleStore {
             )
         })?;
         snapshot_from_run(&resolve_run_payloads(&store, run)?)
+    }
+
+    /// Read the record named by a durable Cook alias or an exact attempt ID.
+    /// The compact delivery projection is inline; do not hydrate report artifacts.
+    pub(crate) fn read_cook_status_record(&self, id: &str) -> Result<AgentTaskRunRecord> {
+        let id = sanitize_run_id(id);
+        let store = self.open_observation_readonly()?;
+        let run = store
+            .get_run_by_alias(&id, "agent_task_run")?
+            .ok_or_else(|| {
+                Error::validation_invalid_argument(
+                    "run_id",
+                    format!("agent-task run record not found: {id}"),
+                    Some(id.clone()),
+                    None,
+                )
+            })?;
+        snapshot_from_run(&run)
     }
 
     /// Read only a run's execution state. The state lives in the record's typed
@@ -2330,6 +2348,17 @@ fn prepare_record_write(
         .map(serde_json::from_value::<AgentTaskRunRecord>)
         .transpose()
         .map_err(|error| Error::internal_json(error.to_string(), None))?;
+    // Steer receipts are append-only, including across plan materialization
+    // and runner projections that replace attempt metadata.
+    if let Some(stored) = &stored_record {
+        let mut receipts = stored.steers.clone();
+        for receipt in std::mem::take(&mut record.steers) {
+            if !receipts.iter().any(|old| old["id"] == receipt["id"]) {
+                receipts.push(receipt);
+            }
+        }
+        record.steers = receipts;
+    }
     // Unfenced test fixtures seed a state, rather than taking an edge.
     super::cook_run_state::transition_record(
         &record,
@@ -2791,9 +2820,15 @@ pub(super) fn projected_cook_index_in_store(
     store: &AgentTaskLifecycleStore,
     cook_id: &str,
 ) -> Result<Option<AgentTaskCookIndex>> {
-    let Some(projection) = store
-        .open_observation_without_repair()?
-        .control_plane_resource_projection("agent_task_run", cook_id)?
+    cook_index_from_observations(&store.open_observation_without_repair()?, cook_id)
+}
+
+/// Resolve an exact Cook alias using an already-open observation store.
+pub fn cook_index_from_observations(
+    store: &ObservationStore,
+    cook_id: &str,
+) -> Result<Option<AgentTaskCookIndex>> {
+    let Some(projection) = store.control_plane_resource_projection("agent_task_run", cook_id)?
     else {
         return Ok(None);
     };

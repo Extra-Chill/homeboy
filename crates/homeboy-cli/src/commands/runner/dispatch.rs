@@ -154,6 +154,7 @@ pub fn run(args: RunnerArgs) -> CmdResult<RunnerCommandOutput> {
             required_tools,
             scope,
             repair,
+            verbose,
             full,
             reason,
         } => {
@@ -168,6 +169,7 @@ pub fn run(args: RunnerArgs) -> CmdResult<RunnerCommandOutput> {
                     agent_selector: None,
                     scope: scope.into(),
                     repair,
+                    verbose,
                 },
             );
             if let Ok((report, _)) = &result {

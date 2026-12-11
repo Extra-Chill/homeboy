@@ -77,7 +77,7 @@ mod tests {
             (
                 "/Users/user/.cargo/bin/homeboy",
                 true,
-                InstallMethod::Binary,
+                InstallMethod::Source,
             ),
             ("/opt/homebrew/bin/homeboy", false, InstallMethod::Homebrew),
             (
@@ -86,9 +86,10 @@ mod tests {
                 InstallMethod::Homebrew,
             ),
         ] {
-            let method = helpers::detect_install_method_from_exe_path(exe, |cmd, args| {
-                brew_listed && brew_lists_homeboy(cmd, args)
-            });
+            let method =
+                helpers::detect_install_method_from_exe_path(exe, "0.542.2", false, |cmd, args| {
+                    brew_listed && brew_lists_homeboy(cmd, args)
+                });
             assert_eq!(method, expected, "{exe}");
         }
     }

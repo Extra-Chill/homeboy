@@ -272,15 +272,20 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
     // must report the state every other surface reports.
     // That projection plans the Cook's recovery; the recovery attachment
     // below reuses its plan (#20473).
-    let (verdict, projected_recovery_plan) =
+    let (verdict, projected_recovery_plan, placement, baseline_stop) =
         match homeboy::agents::orchestration::run_exact_with_recovery_plan_from_current_environment(
             run_id,
         ) {
             Ok((run, plan)) => (
                 Some(crate::commands::cook_verdict::cook_verdict(&run)),
                 plan,
+                run.placement,
+                run.blocker
+                    .as_ref()
+                    .and_then(|blocker| blocker.code.as_deref())
+                    == Some(crate::commands::cook_verdict::BASELINE_STOP_CODE),
             ),
-            Err(_) => (None, None),
+            Err(_) => (None, None, None, false),
         };
     let record_state = serde_json::to_value(record.state()).unwrap_or(Value::Null);
     let state = verdict
@@ -295,13 +300,45 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
     // reported". A Cook stopped short of publication without a recorded
     // failure is explained by its verdict, not reported as "no root cause".
     let verdict_reason = verdict.as_ref().and_then(|verdict| verdict.reason.clone());
-    let (diagnosis_outcome, summary) = match (ranked_reasons.first(), verdict_reason) {
+    let primary_diagnostic = (!baseline_stop).then(|| ranked_reasons.first()).flatten();
+    let (diagnosis_outcome, summary) = match (primary_diagnostic, verdict_reason) {
         // An `internal.unexpected` root cause is a classification diagnose
         // could not make; report it as such rather than as identified (#19593).
         (Some(diagnostic), _) if diagnostic.class == UNCLASSIFIED_ROOT_CAUSE => (
             "root_cause_unclassified",
             format!("{}: {}", diagnostic.class, diagnostic.message),
         ),
+        (Some(diagnostic), _)
+            if diagnostic.class == "runner.lab_unavailable"
+                && ![&diagnostic.data, &diagnostic.data["details"]]
+                    .into_iter()
+                    .any(|details| {
+                        (serde_json::from_value::<homeboy::core::lab_offload::LabRefusingCheck>(
+                            details["refused_by"].clone(),
+                        )
+                        .is_ok()
+                            && details["refusal_reason"]
+                                .as_str()
+                                .is_some_and(|reason| !reason.trim().is_empty()))
+                            || details["readiness_reasons"]
+                                .as_array()
+                                .is_some_and(|reasons| {
+                                    reasons.iter().any(|reason| {
+                                        reason
+                                            .as_str()
+                                            .is_some_and(|reason| !reason.trim().is_empty())
+                                    })
+                                })
+                    }) =>
+        {
+            (
+                "root_cause_unknown",
+                format!(
+                    "{}: {}; the refusing check and its reason were not recorded",
+                    diagnostic.class, diagnostic.message
+                ),
+            )
+        }
         (Some(diagnostic), _) => (
             "root_cause_identified",
             format!("{}: {}", diagnostic.class, diagnostic.message),
@@ -315,9 +352,9 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
             ),
         ),
     };
-    let declared_legal = ranked_reasons.first().and_then(declared_legal_set);
-    let root_cause = ranked_reasons
-        .first()
+    let declared_legal = primary_diagnostic.and_then(declared_legal_set);
+    let root_cause = primary_diagnostic
+        .filter(|_| diagnosis_outcome != "root_cause_unknown")
         .cloned()
         .map(|item| collected_diagnostic_value_with_details(item, args.full));
     let diagnostic_chain = ranked_reasons
@@ -349,9 +386,16 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
         }
     }
     let replay_record = record.clone();
-    let retry_probe = bounded_diagnostic_probe(DIAGNOSTIC_PROBE_TIMEOUT, move || {
-        retry_replay_action(&replay_record)
-    });
+    let retry_probe = if baseline_stop {
+        Some(RetryReplayAction::unavailable(
+            json!({ "runner_id": record.runner_id() }),
+            "the base gate is red",
+        ))
+    } else {
+        bounded_diagnostic_probe(DIAGNOSTIC_PROBE_TIMEOUT, move || {
+            retry_replay_action(&replay_record)
+        })
+    };
     let replay_probe_timed_out = retry_probe.is_none();
     let mut retry = retry_probe.unwrap_or_else(|| {
         RetryReplayAction::unavailable(
@@ -507,7 +551,12 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
         .flatten();
     let recovery_prefix = agent_task_service::cook_recovery_command_prefix_for_record(&record);
     attach_failed_gates(&mut value, &record, gate_failure.as_ref());
-    if let Some(failure) = gate_failure {
+    if baseline_stop {
+        value["next_commands"] = json!([]);
+        value["baseline_stop_remedy"] = value["cook_verdict"]["next_action"].clone();
+        value["next_action"] = json!({"description": value["baseline_stop_remedy"]});
+        value["next_action_basis"] = json!(DIAGNOSE_ACTION_BASIS_DIAGNOSIS);
+    } else if let Some(failure) = gate_failure {
         project_gate_failure(&mut value, Some(failure));
         summarize_failed_gates(&mut value, &record);
         if let Some(plan) = recovery_plan {
@@ -607,21 +656,7 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
         value["recovery_attempt"] = step;
     }
     preserve_controller_owner_placement_with_prefix(&mut value, run_id, &recovery_prefix);
-    // Placement is an observation: an unreadable control-plane projection
-    // reports `pending` rather than failing the diagnosis.
-    value["placement"] = crate::commands::run_placement::placement(
-        &homeboy::agents::orchestration::run_summary_from_current_environment(&record.run_id)
-            .ok()
-            .and_then(|run| serde_json::to_value(run).ok())
-            .unwrap_or(Value::Null),
-    );
-    if let Some(cause) = persisted_cook_failure_diagnostic(&record)
-        .filter(|cause| cause.class == "runner.capacity_busy")
-    {
-        if let Some(runner) = cause.data["runner_id"].as_str() {
-            value["placement"] = json!({"kind": "lab", "runner_id": runner});
-        }
-    }
+    value["placement"] = json!(placement);
     attach_verify_ci(&mut value, run_id);
     if let Some(line) = waiting_line {
         value["summary"] = json!(line);
@@ -639,6 +674,7 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
         };
         value["summary"] = json!(format!("{headline} (slowest gate phase: {slowest}){rest}"));
     }
+    attach_steers(&mut value, &record);
     Ok((value, 0))
 }
 
@@ -660,6 +696,7 @@ fn diagnose_live_cook(record: &AgentTaskRunRecord) -> CmdResult<Value> {
         "state": run.state,
         "phase": run.phase,
         "owner": run.owner,
+        "placement": run.placement,
         "summary": run.progress.as_deref().unwrap_or("Cook is still in flight"),
         "diagnosis_outcome": "cook_in_flight",
         "next_action": {"command": watch, "description": "Watch the current Cook attempt"},
@@ -672,7 +709,17 @@ fn diagnose_live_cook(record: &AgentTaskRunRecord) -> CmdResult<Value> {
         &mut value,
         Some(homeboy::agents::agent_task_service::cook_summary(record)),
     );
+    attach_steers(&mut value, record);
     Ok((value, 0))
+}
+
+fn attach_steers(value: &mut Value, record: &AgentTaskRunRecord) {
+    super::super::feedback::attach_steers(
+        value,
+        record.metadata["cook_id"]
+            .as_str()
+            .unwrap_or(&record.run_id),
+    );
 }
 
 const UNCLASSIFIED_ROOT_CAUSE: &str = "internal.unexpected";
@@ -904,9 +951,9 @@ fn attach_failed_gates(value: &mut Value, record: &AgentTaskRunRecord, failure: 
     }
 }
 
-/// The human diagnosis of a gate failure: one headline, then one line per
-/// failed gate (label, exit code, last error line). Full commands and output
-/// stay in `gates` and its artifacts (#20480).
+/// The human diagnosis of a gate failure: one headline per failed gate,
+/// followed by the bounded output and its full log retrieval command.
+/// Full gate commands stay in `gates` (#20480).
 fn summarize_failed_gates(value: &mut Value, record: &AgentTaskRunRecord) {
     if let Some(failure) = value["failure"].as_object_mut() {
         failure.remove("command");
@@ -943,6 +990,7 @@ fn summarize_failed_gates(value: &mut Value, record: &AgentTaskRunRecord) {
             "  {}{exit}  {cause}",
             gate["gate"].as_str().unwrap_or("gate")
         ));
+        lines.extend(crate::commands::agent_task_summary::gate_output_lines(gate));
     }
     value["summary"] = json!(lines.join("\n"));
 }
@@ -1095,7 +1143,16 @@ fn attach_gate_recovery_action(
     plan: &agent_task_service::CookRecoveryPlan,
     prefix: &str,
 ) {
-    let mut action = cook_diagnose_next_action(&plan.step, prefix, &plan.run_id);
+    let candidate_regate = matches!(
+        plan.step,
+        CookRecoveryStep::Repair | CookRecoveryStep::Regate
+    );
+    let id = if candidate_regate {
+        &plan.cook_id
+    } else {
+        &plan.run_id
+    };
+    let mut action = cook_diagnose_next_action(&plan.step, prefix, id);
     let mut commands = Vec::new();
     if plan.step == CookRecoveryStep::Regate {
         if let Some(connect) = value["failure"]["next_action"].as_str() {
@@ -1107,6 +1164,10 @@ fn attach_gate_recovery_action(
     value["next_action"] = json!({"command": action.command, "description": action.label});
     if value["blocker"].is_object() {
         value["blocker"]["reason"] = json!(action.command);
+    }
+    if candidate_regate {
+        let [_, external] = CookRecoveryStep::candidate_regate_actions(&plan.cook_id);
+        commands.push(external);
     }
     value["next_commands"] = json!(commands);
     value["next_action_basis"] = json!(DIAGNOSE_ACTION_BASIS_DIAGNOSIS);

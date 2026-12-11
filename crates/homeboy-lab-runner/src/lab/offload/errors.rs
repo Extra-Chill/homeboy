@@ -286,15 +286,23 @@ pub(crate) fn automatic_capability_fallback_or_error(
     placement_decision: &homeboy_lab_contract::ExecutionPlacementDecision,
     observation: &OffloadObservation,
 ) -> Result<LabOffloadOutcome> {
+    let runner_state = refusal_runner_state(runner_status, None, None);
     if !placement_decision
         .verifies_outcome(homeboy_lab_contract::EffectiveExecutionPlacement::Local)
     {
-        return Err(selected_runner_fallback_error(
+        let error = selected_runner_fallback_error(
             selection,
             "Lab offload selected a runner that is missing required capability parity",
             &reason,
             remediation,
-        ));
+        );
+        return Err(homeboy_core::lab_offload::LabRefusal {
+            refused_by: homeboy_core::lab_offload::LabRefusingCheck::Capability,
+            transient: false,
+            reason,
+            runner_state,
+        }
+        .attach(error, Some(&selection.runner_id)));
     }
 
     record_local_outcome(request)?;
@@ -304,6 +312,7 @@ pub(crate) fn automatic_capability_fallback_or_error(
         LocalFallbackContext {
             runner_id: Some(&selection.runner_id),
             mode: Some(status_tunnel_mode(runner_status).metadata_value()),
+            runner_state: Some(runner_state),
             observation: Some(observation),
             ..Default::default()
         },

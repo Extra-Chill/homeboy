@@ -253,6 +253,15 @@ pub fn run(args: CleanupArgs, placement: homeboy::cli_surface::Placement) -> Cmd
         }
         Some(CleanupCommand::RetainedStorage(args)) => bounded_retained_storage_report(args),
         Some(CleanupCommand::AutomaticRetention) => automatic_retention(),
+        Some(CleanupCommand::CompactStore) => {
+            let store =
+                homeboy::core::observation::ObservationStore::open_initialized_for_lifecycle()?;
+            let converted = store.enable_incremental_vacuum()?;
+            Ok((
+                serde_json::json!({"auto_vacuum": "incremental", "converted": converted}),
+                0,
+            ))
+        }
         Some(CleanupCommand::Status(args)) => {
             cleanup_job_status(&args.job_id, args.full).map(|output| (output, 0))
         }

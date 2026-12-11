@@ -4,6 +4,133 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.547.0] - 2026-12-11
+
+### Added
+- steer a queued or running Cook without cancelling it
+- deploy monorepo components from their own prefixed release assets
+
+### Fixed
+- machine-readable skip reasons and failing exit for misconfigured or all-skipped deploys
+- repair main build after #20541 + #20513 (validate_reviewer_visible_gates signature)
+
+## [0.546.2] - 2026-12-11
+
+### Fixed
+- replace a Cook's gate on regate and cook-feedback, name tracked-file gate mutations
+- validate Cook admission synchronously with precise errors
+- operator can publish a gate_failed Cook with recorded override evidence
+
+## [0.546.1] - 2026-12-11
+
+### Fixed
+- decide the publication target from recorded publication state and refuse when the PR head cannot be observed
+- do not treat the pushed publication branch as upstream in the delta-equivalence check
+- report baseline_red stops with the red gate and base in status, diagnose and workflow items
+
+## [0.546.0] - 2026-12-11
+
+### Added
+- move a queued gate off a saturated runner with recover --regate --placement
+
+## [0.545.1] - 2026-12-11
+
+### Fixed
+- read gate-tree validation dependencies from the manifest, not as the manifest
+- truncate the WAL after compact-store's VACUUM
+
+## [0.545.0] - 2026-12-11
+
+### Added
+- name the binding Lab admission hold in capacity and status
+
+## [0.544.8] - 2026-12-11
+
+### Changed
+- reuse the materialized base for Lab gates
+
+### Fixed
+- skip reverification when the target delta is disjoint and show it in status
+
+## [0.544.7] - 2026-12-11
+
+### Fixed
+- serialize task-URL Cook admission with durable slice reservations
+
+## [0.544.6] - 2026-12-11
+
+### Changed
+- store pre-execution runner status and finalization gate evidence once
+
+### Fixed
+- bound declared-base Git fetch by a stall deadline, not a wall clock
+- classify artifact list entries and keep gate logs as showable artifacts
+- make cook --preview a usable dry run
+
+## [0.544.5] - 2026-12-11
+
+### Changed
+- drop dead runner events and reclaim store space
+
+### Fixed
+- group Cook alerts by workflow pass and blocker
+
+## [0.544.4] - 2026-12-11
+
+### Fixed
+- explain runner refusals with placement and readiness evidence
+- keep missing artifact media types from blocking Cook handoffs
+
+## [0.544.3] - 2026-12-11
+
+### Fixed
+- show meaningful failed gate output in status and diagnose
+- pause on environment failures without spending another attempt
+
+## [0.544.2] - 2026-12-11
+
+### Fixed
+- show Lab version skew and preserve source installs
+- make admission stop reasons actionable
+
+## [0.544.1] - 2026-12-11
+
+### Changed
+- rewrite legacy run payloads once and drop their fallbacks
+
+### Fixed
+- surface actionable health verdicts in doctor and status
+
+## [0.544.0] - 2026-12-11
+
+### Changed
+- report consistent placement and configured Lab capacity
+- show compact workflow progress and bound JSON inputs
+
+### Fixed
+- offload heavy auto gates when the controller is under pressure
+- stop retrying exhausted Lab admission waits
+
+## [0.543.1] - 2026-12-11
+
+### Fixed
+- store runner evidence previews by content hash
+- derive distinct heads for concurrent Cooks
+
+## [0.543.0] - 2026-12-11
+
+### Added
+- report controller and daemon version skew
+
+### Changed
+- store finalization proof once per Cook attempt
+
+## [0.542.3] - 2026-12-11
+
+### Fixed
+- align Cook placement with Lab handoff
+- bound runner terminal output in attempt records
+
 ## [0.542.2] - 2026-12-10
 
 ### Fixed

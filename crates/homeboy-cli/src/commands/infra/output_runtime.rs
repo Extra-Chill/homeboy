@@ -525,6 +525,15 @@ impl<'a> OutputService<'a> {
         if let Some(stderr) = &run.presentation.stderr {
             eprint!("{}", stderr);
         }
+        if run.command == "agent-task" && run.operation.as_deref() == Some("cook") {
+            if let Err(error) = &run.stdout_result {
+                if let Some(problem) = error.details["problem"].as_str() {
+                    if error.details["rule"].is_string() && !output::human_output() {
+                        eprintln!("{problem}");
+                    }
+                }
+            }
+        }
         output::print_response(&run.stdout_envelope()).ok();
 
         exit_code

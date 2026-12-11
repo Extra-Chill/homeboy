@@ -231,6 +231,34 @@ fn controller_terminal_metadata_uses_exact_visual_artifact_shape_and_validates_b
 }
 
 #[test]
+fn mirror_terminal_metadata_defaults_missing_controller_mime() {
+    crate::test_support::with_isolated_home(|home| {
+        let store = ObservationStore::open_initialized().expect("store");
+        let run = store
+            .start_run(homeboy_core::observation::NewRunRecordBuilder::new("agent-task").build())
+            .expect("run");
+        let path = home.path().join("preflight-reuse");
+        fs::write(&path, b"{}").expect("artifact bytes");
+        let artifact = store
+            .record_artifact(
+                &run.id,
+                homeboy_agents::agent_task_gate::preflight_reuse::PREFLIGHT_REUSE_ARTIFACT,
+                &path,
+            )
+            .expect("legacy controller artifact");
+        assert_eq!(artifact.mime, None);
+
+        let metadata = controller_artifact_metadata(&[run]).expect("terminal metadata");
+        assert_eq!(metadata.len(), 1);
+        assert_eq!(metadata[0].id, artifact.id);
+        assert_eq!(
+            metadata[0].mime.as_deref(),
+            Some("application/octet-stream")
+        );
+    });
+}
+
+#[test]
 fn controller_terminal_metadata_keeps_fetch_fallback_without_public_origin() {
     crate::test_support::with_isolated_home(|home| {
         let prior_public_base = std::env::var("HOMEBOY_PUBLIC_ARTIFACT_BASE_URL").ok();

@@ -1,10 +1,8 @@
-//! Lazy base gate runs under `--baseline-policy new-failures-only` (#20058):
-//! a base gate runs only to classify a failing candidate gate, sibling Cooks on
-//! one base share that run, and strict admission is unchanged.
+//! Candidate comparison, including for candidates that predate base admission.
 use super::*;
 use crate::agent_task_gate::{
     AgentTaskGateDifferentialResult, AgentTaskGateEnvironmentPolicy, AgentTaskGateReport,
-    AgentTaskGateRevealPolicy, AgentTaskGateStatus, AgentTaskGateVisibility, BaselinePolicy,
+    AgentTaskGateRevealPolicy, AgentTaskGateStatus, AgentTaskGateVisibility,
 };
 
 /// Counts only gate runs inside a detached base checkout, in `$BASE_RUNS`.
@@ -105,43 +103,23 @@ fn classify(
 }
 
 #[test]
-fn lazy_baseline_passing_candidate_gate_dispatches_no_base_run() {
+fn passing_candidate_gate_needs_no_base_comparison() {
     homeboy_core::test_support::with_isolated_home(|_| {
-        let (repository, mut options, dispatches) =
-            repro_cook_fixture("lazy-baseline-passing", "true");
+        let (repository, base, worktrees) = sibling_cook_repository(1);
         let counter = repository.path().join("base-runs");
-        options.gates.repro = Vec::new();
-        options.gates.verify = vec![BASE_COUNTING_GATE.to_string()];
-        options.gates.hydrate_dependencies = false;
-        options.gates.gate_environment = counting_environment(&counter);
-        assert_eq!(
-            options.gates.baseline_policy,
-            BaselinePolicy::NewFailuresOnly
-        );
-
-        let _ = run_cook(CookContext::new(options, Arc::new(UnusedExecutor)));
-        assert_eq!(
-            dispatches.load(Ordering::SeqCst),
-            1,
-            "the provider dispatched"
-        );
-        assert_eq!(base_runs(&counter), 0, "no base gate ran before dispatch");
-
-        // A passing candidate gate never needs a base run, and says so.
-        let source = repository.path().join("source");
-        let mut promotion = promotion_with_existing_path("lazy-baseline-passing", &source);
+        let source = &worktrees[0];
+        let mut promotion = promotion_with_existing_path("comparison-passing", source);
         promotion.deterministic_gates[0].status = AgentTaskGateStatus::Succeeded;
         promotion.deterministic_gates[0].exit_code = 0;
         let store = homeboy_core::observation::store::ObservationStore::open_initialized_at(
             repository.path().join("baseline.sqlite"),
         )
         .unwrap();
-        let base = git(&source, &["rev-parse", "HEAD"]);
         crate::agent_task_service::compare_gate_failures_to_verified_base(
             &store,
             &mut promotion,
             &crate::agent_task_gate::VerifyGateOptions::default(),
-            &source,
+            source,
             &base,
             std::time::Duration::from_secs(30),
             None,
@@ -267,7 +245,7 @@ fn strict_baseline_policy_still_observes_base_and_stops_red_base_before_dispatch
             vec!["echo base >> \"$BASE_RUNS\"; printf 'test A ... FAILED\\n'; exit 1".to_string()];
         options.gates.hydrate_dependencies = false;
         options.gates.gate_environment = counting_environment(&counter);
-        options.gates.baseline_policy = BaselinePolicy::Strict;
+        options.gates.baseline_policy = crate::agent_task_gate::BaselinePolicy::Strict;
 
         let report = run_cook(CookContext::new(options, Arc::new(UnusedExecutor)))
             .expect("a red strict base is a typed Cook outcome");
@@ -277,6 +255,6 @@ fn strict_baseline_policy_still_observes_base_and_stops_red_base_before_dispatch
             .value
             .stop_reason
             .as_deref()
-            .is_some_and(|reason| reason.starts_with("baseline_red")));
+            .is_some_and(|reason| reason.starts_with("baseline red:")));
     });
 }

@@ -53,9 +53,9 @@ pub(crate) fn prepare_cook_request(
     args.gates.snapshot_file_inputs()?;
     args.repro.snapshot_file_inputs()?;
     // Admission judges the operator's request, exactly as the CLI entry check
-    // does, so preview and the real run share one verdict (#19773). Component
-    // default gates are added afterwards and never satisfy the publication
-    // gate requirement.
+    // does. Preview shares the checks except that it can disclose a missing
+    // publication gate without refusing to resolve the plan. Component default
+    // gates are added afterwards and never satisfy that requirement.
     let repository = validate_cook_admission(args, provenance)?;
     let component = repository.as_ref().map(|repo| &repo.component);
     super::run_linked_components::validate_cook_workspace_placeholders(
@@ -163,13 +163,27 @@ fn validate_existing_cook_destination(args: &AgentTaskCookArgs) -> homeboy::core
 /// The static reviewer-safe gate rule (#15672). The Cook spine enforces it too.
 fn validate_cook_reviewer_visible_gates(args: &AgentTaskCookArgs) -> homeboy::core::Result<()> {
     homeboy::agents::agent_task_service::validate_reviewer_visible_gates(
-        &args.gates.visible_programs()?,
+        args.gates
+            .visible_programs()?
+            .iter()
+            .map(|(flag, program)| (*flag, program.as_str())),
         None,
     )?;
     homeboy::agents::agent_task_service::validate_reviewer_visible_gates(
-        &args.repro.programs()?,
+        args.repro
+            .programs()?
+            .iter()
+            .map(|(flag, program)| (*flag, program.as_str())),
         None,
     )
+}
+
+/// Whether a finalizing Cook is missing a declared or inferable publication gate.
+pub(super) fn cook_needs_publication_gate(args: &AgentTaskCookArgs) -> bool {
+    !args.gates.has_deterministic_gate()
+        && !args.repro.is_declared()
+        && !args.no_finalize
+        && !super::run_test_gate::cook_infers_test_gate(args)
 }
 
 fn validate_cook_request(
@@ -264,11 +278,7 @@ fn validate_cook_request(
         &dispatch.tasks,
         dispatch.core.tasks_json.as_deref(),
     )?;
-    if !args.gates.has_deterministic_gate()
-        && !args.repro.is_declared()
-        && !args.no_finalize
-        && !super::run_test_gate::cook_infers_test_gate(args)
-    {
+    if !args.preview && cook_needs_publication_gate(args) {
         return Err(missing_cook_verify_gate_error());
     }
     validate_cook_reviewer_visible_gates(args)?;
@@ -517,15 +527,16 @@ pub(crate) fn precheck_cook_submission(
 /// prompt, no differing base or gates) follows the in-flight Cook. A Cook
 /// without `--head` whose prompt differs from theirs runs on its own derived
 /// slice head, which this sets; any other difference is refused.
-/// `--allow-concurrent-task` admits a second Cook intentionally, and a
-/// workflow Cook step (fanout) owns its per-item identity. The Cook's own
-/// identity never blocks itself, and a replayed pending admission is not
-/// re-judged.
+/// `--allow-concurrent-task` admits even an identical launch rather than
+/// following it, and derives a fresh slice head for an issue Cook without
+/// `--head`. Workflow Cook steps (fanout) keep their per-item identity. The
+/// Cook's own identity never blocks itself, and a replayed pending admission
+/// is not re-judged.
 pub(crate) fn admit_task_cook_slice(
     args: &mut AgentTaskCookArgs,
 ) -> homeboy::core::Result<agent_task_service::TaskCookAdmissionDecision> {
     let admit = agent_task_service::TaskCookAdmissionDecision::Admit(None);
-    if args.allow_concurrent_task || args.workflow_instance.is_some() {
+    if args.workflow_instance.is_some() {
         return Ok(admit);
     }
     let Some(task_url) = args.dispatch.task_url.clone() else {
@@ -541,6 +552,7 @@ pub(crate) fn admit_task_cook_slice(
         base: args.base.as_deref(),
         gates: &gates,
         slice_base: slice_base.as_deref(),
+        allow_concurrent_task: args.allow_concurrent_task,
         own_cook_id: args.dispatch.run_id.as_deref().or(args.cook_id.as_deref()),
     })?;
     if let agent_task_service::TaskCookAdmissionDecision::Admit(Some(head)) = &decision {
@@ -827,6 +839,16 @@ pub(super) fn run_preflight_cook_execution(
             let mut gates = args.dispatch.cook.values.gates.into();
             args.dispatch.cook.values.repro.apply_to(&mut gates);
             args.dispatch.cook.values.self_review.apply_to(&mut gates);
+            // Keep auto intent on the durable gate policy, even when the
+            // provider itself was admitted on the controller.
+            gates.gate_environment.auto_offload = linked_components.is_none()
+                && homeboy::core::parsed_command_preflight::captured_result().is_some_and(
+                    |result| {
+                        result.placement.requested == homeboy_lab_contract::Placement::Auto
+                            && result.placement.selected
+                                == homeboy_lab_contract::EffectiveExecutionPlacement::Local
+                    },
+                );
             gates.linked_components = linked_components;
             gates
         },

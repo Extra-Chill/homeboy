@@ -461,14 +461,33 @@ pub(super) fn run_gate_argv(
         .unwrap_or_else(|| {
             placement::declared_runner(command).map(|runner| runner.unwrap_or_default())
         })?;
-    if !runner_id.is_empty() {
-        // Call sites that do not thread explicit supervision (for example the
-        // verified-base differential replays) still run inside the declared
-        // `with_gate_supervision` scope. Fall back to that scope before any
-        // built-in default so the request the Lab runner enforces carries the
-        // operator's declared budgets instead of silently replacing them
-        // with 300s/1800s (#15856).
-        let scope = crate::agent_task_promotion::active_gate_supervision();
+    // Call sites that do not thread explicit supervision (for example the
+    // verified-base differential replays) still run inside the declared
+    // `with_gate_supervision` scope. Fall back to that scope before any
+    // built-in default so the request the Lab runner enforces carries the
+    // operator's declared budgets instead of silently replacing them
+    // with 300s/1800s (#15856).
+    let scope = crate::agent_task_promotion::active_gate_supervision();
+    // An operator re-placement (#20563) decides where this gate runs: a
+    // local one keeps it off the Lab, a Lab one names the runner.
+    let placement_override = || {
+        execution
+            .supervision
+            .or(scope.as_deref())
+            .and_then(|policy| (policy.placement_override)())
+    };
+    let mut replaced_local = false;
+    let runner_id = match placement_override() {
+        Some(homeboy_control_plane_contract::ControlPlaneGatePlacement::Local) => {
+            replaced_local = true;
+            String::new()
+        }
+        Some(homeboy_control_plane_contract::ControlPlaneGatePlacement::Lab { runner_id }) => {
+            runner_id
+        }
+        None => runner_id,
+    };
+    let dispatch_lab = |runner_id: String, command_vec: Vec<String>| {
         let supervision = execution.supervision.or(scope.as_deref());
         let candidate =
             crate::agent_task_promotion::candidate_fingerprint(&cwd.display().to_string())?;
@@ -477,6 +496,9 @@ pub(super) fn run_gate_argv(
             .or_else(|| supervision.map(|policy| policy.timeout))
             .unwrap_or(Duration::from_secs(1800))
             .as_secs();
+        let mut environment = with_controller_extension_sources(gate_environment, cwd);
+        // The auto policy belongs to the controller, not the runner request.
+        environment.auto_offload = false;
         let request = placement::LabGateRequest {
             schema: placement::LabGateRequestSchema::V2,
             preflight_only: false,
@@ -489,7 +511,7 @@ pub(super) fn run_gate_argv(
             label: command.to_string(),
             visibility,
             reveal_policy,
-            environment: with_controller_extension_sources(gate_environment, cwd),
+            environment,
             required_environment_features: placement::required_environment_features(
                 gate_environment,
             )?,
@@ -507,8 +529,30 @@ pub(super) fn run_gate_argv(
                 seconds => seconds,
             },
         };
-        return placement::dispatch(cwd, &request, supervision);
+        placement::dispatch(cwd, &request, supervision)
+    };
+    if !runner_id.is_empty() {
+        // A job withdrawn from the Lab queue for a re-placement never ran:
+        // the same gate runs at the new placement on this attempt.
+        match dispatch_lab(runner_id, command_vec.clone()) {
+            Err(error) if error.details[super::GATE_REPLACED_DETAIL] == true => {
+                match placement_override() {
+                    Some(homeboy_control_plane_contract::ControlPlaneGatePlacement::Lab {
+                        runner_id,
+                    }) => return dispatch_lab(runner_id, command_vec),
+                    _ => replaced_local = true,
+                }
+            }
+            result => return result,
+        }
     }
+    let replaced_environment = replaced_local.then(|| {
+        let mut environment = gate_environment.clone();
+        environment.lab_runner = None;
+        environment.auto_offload = false;
+        environment
+    });
+    let gate_environment = replaced_environment.as_ref().unwrap_or(gate_environment);
     // Local placement queues through the host-wide gate admission the Lab
     // daemon on this host also charges (#18555), reserving the gate's
     // measured or declared CPU weight (#20171). Runner-admitted Lab gates
@@ -520,6 +564,36 @@ pub(super) fn run_gate_argv(
         gate_environment,
         homeboy_core::local_dispatch_admission::host_cpu_count(),
     );
+    let recheck = (gate_environment.auto_offload
+        && !weight.light()
+        && !pins_local_gate(command)
+        && gate_environment.isolate_home
+        && gate_environment.isolate_xdg)
+        .then(|| {
+            let mut last_probe = None::<std::time::Instant>;
+            move |observation| {
+                placement::auto_lab_placement(observation, || {
+                    if last_probe.is_some_and(|last| last.elapsed() < Duration::from_secs(5)) {
+                        return None;
+                    }
+                    let git = homeboy_core::git::run_git(
+                        cwd,
+                        &["rev-parse", "--is-inside-work-tree"],
+                        "check auto Lab gate workspace",
+                    )
+                    .ok()?;
+                    if git.trim() != "true" {
+                        return None;
+                    }
+                    let features =
+                        placement::required_environment_features(gate_environment).ok()?;
+                    let runner = placement::active_transport().ready_auto_runner(&features);
+                    // Back off from the observation's end, including a slow probe.
+                    last_probe = Some(std::time::Instant::now());
+                    runner
+                })
+            }
+        });
     let (permit, wait) = match homeboy_engine_primitives::phase_timing::PhaseTimer::current().time(
         "stage.local_gate_admission",
         || {
@@ -550,6 +624,9 @@ pub(super) fn run_gate_argv(
                                     next_check_at: chrono::Utc::now() + poll,
                                     cpu_weight: Some(weight.cpus),
                                     weight_source: Some(weight.source),
+                                    runner_id: None,
+                                    detail: None,
+                                    waiting_since: None,
                                 }),
                                 ..Default::default()
                             })?;
@@ -558,10 +635,21 @@ pub(super) fn run_gate_argv(
                     }
                     Ok(())
                 },
+                recheck,
+                execution
+                    .timeout
+                    .or_else(|| execution.supervision.map(|policy| policy.timeout)),
             )
         },
     )? {
         admission::Admission::Admitted(permit, wait) => (permit, wait),
+        admission::Admission::Redirected(placement) => {
+            homeboy_core::log_status!("placement", "{}", placement.reason);
+            let mut report = dispatch_lab(placement.runner_id.clone(), command_vec)?;
+            report.environment.lab_runner = Some(placement.runner_id);
+            report.environment.placement_reason = Some(placement.reason);
+            return Ok(report);
+        }
         admission::Admission::Cancelled => {
             let mut report = placement::gate_cancelled_before_start_report(
                 index,
@@ -616,6 +704,14 @@ pub(super) fn run_gate_argv(
         report.environment.admission_wait_ms = Some(wait.as_millis());
     }
     Ok(report)
+}
+
+fn pins_local_gate(command: &str) -> bool {
+    let tokens = crate::agent_task::tokenize_command(command);
+    tokens.iter().any(|token| token == "--placement=local")
+        || tokens
+            .windows(2)
+            .any(|pair| pair[0] == "--placement" && pair[1] == "local")
 }
 
 #[expect(
@@ -1012,6 +1108,18 @@ pub(super) fn run_gate_argv_local(
                     &report.stderr,
                     report.cargo_selection.as_ref(),
                 ));
+            }
+        }
+        if report.status == AgentTaskGateStatus::Failed
+            && termination == AgentTaskGateTermination::Completed
+            && report
+                .test_artifacts
+                .iter()
+                .any(super::phases::GateTestArtifact::diagnoses_infrastructure)
+        {
+            if let Some(evidence) = &mut report.failure_evidence {
+                evidence.classification = AgentTaskGateFailureClassification::Environment;
+                evidence.agent_feedback = "The test harness did not execute tests. Repair the environment and re-gate the preserved candidate.".into();
             }
         }
         report.phases = std::mem::take(&mut *collector).finish();

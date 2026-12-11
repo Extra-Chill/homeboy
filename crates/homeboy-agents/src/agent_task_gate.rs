@@ -76,14 +76,40 @@ pub type AgentTaskGateRevealPolicy = HomeboyGateRevealPolicy;
 type GateSpawnCallback = Arc<dyn Fn(u32, &str) -> Result<()> + Send + Sync>;
 type GateHeartbeatCallback = Arc<dyn Fn(&AgentTaskGateLiveStatus) -> Result<()> + Send + Sync>;
 
+type GatePlacementOverrideCallback = Arc<
+    dyn Fn() -> Option<homeboy_control_plane_contract::ControlPlaneGatePlacement> + Send + Sync,
+>;
+
 pub struct GateSupervision {
     pub timeout: Duration,
     pub no_progress_timeout: Duration,
     pub heartbeat_interval: Duration,
     pub on_spawn: GateSpawnCallback,
     pub on_heartbeat: GateHeartbeatCallback,
+    /// The placement an operator re-placed these gates to while they ran
+    /// (`agent-task recover --regate --placement`, #20563). A Lab job still
+    /// queued for runner capacity is withdrawn and the gate runs there
+    /// instead; every later gate of the round starts there.
+    pub placement_override: GatePlacementOverrideCallback,
     pub is_cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
 }
+
+impl GateSupervision {
+    /// Whether an operator re-placed these gates off Lab runner `runner_id`,
+    /// so a job still queued there is withdrawn rather than waited on.
+    pub fn replaces_lab_runner(&self, runner_id: &str) -> bool {
+        (self.placement_override)().is_some_and(|placement| match placement {
+            homeboy_control_plane_contract::ControlPlaneGatePlacement::Local => true,
+            homeboy_control_plane_contract::ControlPlaneGatePlacement::Lab {
+                runner_id: target,
+            } => target != runner_id,
+        })
+    }
+}
+
+/// Error detail a Lab gate transport sets when it withdrew a still-queued job
+/// because the operator re-placed the gate (#20563).
+pub const GATE_REPLACED_DETAIL: &str = "gate_replaced";
 
 /// Process controls that differ between ordinary, durable, and immutable-base
 /// gate runs. Declared plans always supply a timeout at this boundary.
@@ -389,9 +415,12 @@ pub struct AgentTaskGateEnvironmentPolicy {
     /// Provenance of the wall-clock budget passed alongside this policy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_source: Option<GateTimeoutSource>,
-    /// Explicit controller-owned Lab placement. Omission preserves local gates.
+    /// Explicit controller-owned Lab placement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lab_runner: Option<String>,
+    /// A controller-local auto Cook may offload heavy gates under pressure.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_offload: bool,
     #[serde(default)]
     pub mode: AgentTaskGateEnvironmentMode,
     #[serde(default)]
@@ -450,6 +479,11 @@ pub struct AgentTaskGateEnvironmentPolicy {
     /// The Cook base the gate checkout carries as `origin/<branch>` (#16888).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_ref: Option<AgentTaskGateBaseRef>,
+    /// Lab admission lane for this gate's jobs. Unset follows the process's
+    /// `HOMEBOY_LAB_PRIORITY`; publication re-verification sets `high` so
+    /// work already paid for finishes ahead of first-run gates (#20562).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lab_priority: Option<homeboy_core::lab_capacity::LabPriority>,
 }
 
 /// The Cook's base branch and the commit its gates diff against. Every gate
@@ -603,6 +637,7 @@ impl Default for AgentTaskGateEnvironmentPolicy {
         Self {
             timeout_source: None,
             lab_runner: None,
+            auto_offload: false,
             mode: AgentTaskGateEnvironmentMode::Inherit,
             variables: BTreeMap::new(),
             preserve: BTreeMap::new(),
@@ -620,6 +655,7 @@ impl Default for AgentTaskGateEnvironmentPolicy {
             requirements: AgentTaskGateRequirements::default(),
             cpu_weights: BTreeMap::new(),
             base_ref: None,
+            lab_priority: None,
         }
     }
 }
@@ -845,6 +881,7 @@ impl VerifyGateOptions {
             heartbeat_interval: self.gate_heartbeat_interval(),
             on_spawn: Arc::new(|_, _| Ok(())),
             on_heartbeat: Arc::new(|_| Ok(())),
+            placement_override: Arc::new(|| None),
             is_cancelled: Arc::new(|| false),
         }
     }
@@ -1242,6 +1279,9 @@ pub struct AgentTaskGateEnvironment {
     pub host_pressure_end: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lab_runner: Option<String>,
+    /// Why an auto Cook moved this gate from the controller to Lab.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement_reason: Option<String>,
     #[serde(default)]
     pub mode: AgentTaskGateEnvironmentMode,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1423,6 +1463,7 @@ impl AgentTaskGateEnvironment {
             && self.cargo_target.is_none()
             && self.resources.is_none()
             && self.admission_wait_ms.is_none()
+            && self.placement_reason.is_none()
             && self.host_pressure_start.is_none()
             && self.host_pressure_end.is_none()
     }
@@ -1436,6 +1477,7 @@ impl AgentTaskGateEnvironment {
         AgentTaskGateEnvironmentPolicy {
             timeout_source: None,
             lab_runner: self.lab_runner.clone(),
+            auto_offload: false,
             requirements: AgentTaskGateRequirements {
                 host_tools: Vec::new(),
                 secrets: self.declared_secret_env.clone(),
@@ -1458,6 +1500,7 @@ impl AgentTaskGateEnvironment {
             component_cwd: self.component_cwd.clone(),
             cpu_weights: BTreeMap::new(),
             base_ref: self.base_ref.clone(),
+            lab_priority: None,
             data_inputs: self.data_inputs.clone(),
             extension_inputs: self
                 .extension_inputs
@@ -1606,6 +1649,35 @@ pub struct GateAdmissionWait {
     pub cpu_weight: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weight_source: Option<homeboy_core::lab_capacity::gate_weight::GateWeightSource>,
+    /// The Lab runner whose daemon holds the queued gate (#20561).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner_id: Option<String>,
+    /// The daemon's own account of the hold, such as
+    /// `held by homeboy-lab pressure (observed load 1.02/CPU ≥ budget 1.00/CPU)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// When the gate was first observed queued.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_since: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl GateAdmissionWait {
+    /// `gate queued on homeboy-lab 151m: held by homeboy-lab pressure (…)`:
+    /// where the gate waits, for how long, and on what (#20561).
+    pub fn status_line(&self, now: chrono::DateTime<chrono::Utc>) -> String {
+        let mut line = "gate queued".to_string();
+        if let Some(runner) = &self.runner_id {
+            line.push_str(&format!(" on {runner}"));
+        }
+        if let Some(since) = self.waiting_since {
+            line.push_str(&format!(" {}m", (now - since).num_minutes().max(0)));
+        }
+        line.push_str(&format!(
+            ": {}",
+            self.detail.as_deref().unwrap_or(&self.waiting_for)
+        ));
+        line
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -2350,7 +2422,8 @@ use preflight::*;
 mod failure_evidence;
 use failure_evidence::*;
 pub(crate) use failure_evidence::{
-    gate_environment_error, gate_failure_evidence, gate_missing_executable,
+    environment_repair_command, gate_environment_error, gate_failure_evidence,
+    gate_materialization_block, gate_missing_executable, gate_transport_diagnostic,
     homeboy_gate_setup_failure, text_tail,
 };
 

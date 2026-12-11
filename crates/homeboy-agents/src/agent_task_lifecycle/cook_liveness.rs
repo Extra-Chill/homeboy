@@ -20,6 +20,8 @@ use super::{AgentTaskRunRecord, CookRunState};
 
 pub const COOK_LIVE_PHASE_SCHEMA: &str = "homeboy/cook-live-phase/v1";
 pub const COOK_CONTINUATION_STALL_SCHEMA: &str = "homeboy/cook-continuation-stall/v1";
+/// Live phase of a driver re-verifying its candidate on a moved target.
+pub const PUBLICATION_REVERIFYING_PHASE: &str = "reverifying";
 
 /// How long a continuation owner may go without recording progress before it
 /// reads as stalled. Defaults to the gate no-progress timeout: a gate that
@@ -69,6 +71,10 @@ pub struct CookLivePhase {
     pub owner_live: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub admission_wait: Option<crate::agent_task_gate::GateAdmissionWait>,
+    /// `gate queued on homeboy-lab 151m: held by homeboy-lab pressure (…)`
+    /// while the gate waits for daemon admission (#20561).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub admission_wait_summary: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub runner_job_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -197,9 +203,20 @@ pub fn cook_live_phase_at(
     let phase_elapsed_seconds = seconds_since(phase_started_at.as_deref(), now);
     let admission_wait: Option<crate::agent_task_gate::GateAdmissionWait> = promotion
         .and_then(|progress| serde_json::from_value(progress["admission_wait"].clone()).ok());
-    let mut summary = match base_gate.as_ref().filter(|_| driver.is_none()) {
-        Some(base_gate) => base_gate.summary(now),
-        None => live_phase_summary(
+    // A publication re-verification names its runner, target and queue
+    // time instead of a generic gate phase (#20562).
+    let reverifying = super::cook_run_state::publication_reverification_at(record, now);
+    let phase = match &reverifying {
+        Some(_) => PUBLICATION_REVERIFYING_PHASE.to_string(),
+        None => phase,
+    };
+    let mut summary = match (
+        base_gate.as_ref().filter(|_| driver.is_none()),
+        &reverifying,
+    ) {
+        (Some(base_gate), _) => base_gate.summary(now),
+        (None, Some(reverifying)) => reverifying.describe(),
+        (None, None) => live_phase_summary(
             &phase,
             gate.as_deref(),
             gate_ordinal.zip(gate_total),
@@ -207,11 +224,9 @@ pub fn cook_live_phase_at(
             phase_elapsed_seconds,
         ),
     };
-    if let Some(wait) = &admission_wait {
-        summary.push_str(&format!(
-            "; waiting for {} (check by {})",
-            wait.waiting_for, wait.next_check_at
-        ));
+    let admission_wait_summary = admission_wait.as_ref().map(|wait| wait.status_line(now));
+    if let (Some(wait), Some(line)) = (&admission_wait, &admission_wait_summary) {
+        summary.push_str(&format!("; {line} (check by {})", wait.next_check_at));
     }
     let restarts = promotion
         .map(|progress| &progress["gate_restarts"])
@@ -244,6 +259,7 @@ pub fn cook_live_phase_at(
         owner_pid,
         owner_live,
         admission_wait,
+        admission_wait_summary,
         runner_job_id: if let Some(progress) = promotion {
             text(progress, "runner_job_id")
         } else if let Some(base_gate) = &base_gate {

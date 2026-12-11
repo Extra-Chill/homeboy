@@ -25,6 +25,7 @@ fn controls(
         heartbeat_interval: Duration::from_millis(100),
         on_spawn: Arc::new(|_, _| Ok(())),
         on_heartbeat: heartbeat,
+        placement_override: std::sync::Arc::new(|| None),
         is_cancelled: cancelled,
     }
 }

@@ -158,46 +158,50 @@ pub(crate) fn capacity_with_catalog(
         })
         .collect::<Vec<_>>();
 
-    let (lab_routes, lab_capacity): (Vec<_>, Vec<_>) = homeboy::runner::runners::list()?
-        .into_iter()
-        .map(|runner| {
-            let report = homeboy::runner::lab_capacity::report(&runner.id).unwrap_or_else(
-                |error| json!({ "runner_id": runner.id, "unavailable": error.to_string() }),
-            );
-            let admission = homeboy::runner::runners::runner_admission_snapshot(
-                &runner.id,
-                None,
-                homeboy::runner::runners::RunnerAdmissionReadiness::Configured,
-            )
-            .ok()
-            .map(|snapshot| LabAdmissionFacts {
-                // Held slots exclude queued daemon jobs, matching the
-                // `capacity_reached` predicate (#19863).
-                active_slots: snapshot
-                    .summary
-                    .held_slot_count
-                    .or(snapshot.summary.active_job_count),
-                accepts_jobs: snapshot
-                    .summary
-                    .accepts_jobs
-                    .unwrap_or(snapshot.summary.accepting_jobs),
-                readiness_state: snapshot.summary.readiness_state,
-                reasons: snapshot.summary.reasons,
-                pressure: serde_json::to_value(snapshot.summary.pressure).unwrap_or(Value::Null),
-            });
-            let route = lab_route_value(
-                &runner.id,
-                runner.settings.concurrency_limit,
-                report
-                    .pointer("/observation/capacity/effective_budget")
-                    .and_then(Value::as_u64)
-                    .map(|budget| budget as usize),
-                report.pointer("/observation/step_queue/holders"),
-                admission.as_ref(),
-            );
-            (route, report)
-        })
-        .unzip();
+    let (lab_routes, lab_capacity): (Vec<_>, Vec<_>) =
+        homeboy::runner::runners::list_configured_lab_runners()?
+            .into_iter()
+            .map(|runner| {
+                let report = homeboy::runner::lab_capacity::report(&runner.id).unwrap_or_else(
+                    |error| json!({ "runner_id": runner.id, "unavailable": error.to_string() }),
+                );
+                let admission = homeboy::runner::runners::runner_admission_snapshot(
+                    &runner.id,
+                    None,
+                    homeboy::runner::runners::RunnerAdmissionReadiness::Configured,
+                )
+                .ok()
+                .map(|snapshot| LabAdmissionFacts {
+                    skew: snapshot.status.version_skew(),
+                    // Held slots exclude queued daemon jobs, matching the
+                    // `capacity_reached` predicate (#19863).
+                    active_slots: snapshot
+                        .summary
+                        .held_slot_count
+                        .or(snapshot.summary.active_job_count),
+                    accepts_jobs: snapshot
+                        .summary
+                        .accepts_jobs
+                        .unwrap_or(snapshot.summary.accepting_jobs),
+                    queued_jobs: snapshot.summary.queued_job_count,
+                    readiness_state: snapshot.summary.readiness_state,
+                    reasons: snapshot.summary.reasons,
+                    pressure: serde_json::to_value(snapshot.summary.pressure)
+                        .unwrap_or(Value::Null),
+                });
+                let route = lab_route_value(
+                    &runner.id,
+                    runner.settings.concurrency_limit,
+                    report
+                        .pointer("/observation/capacity/effective_budget")
+                        .and_then(Value::as_u64)
+                        .map(|budget| budget as usize),
+                    report.pointer("/observation/step_queue/holders"),
+                    admission.as_ref(),
+                );
+                (route, report)
+            })
+            .unzip();
     let groups = group_outcomes_by_scope(outcomes);
     let next_reset = groups
         .iter()
@@ -226,7 +230,10 @@ pub(crate) fn capacity_with_catalog(
 /// The runner admission verdict `capacity` reports: the same readiness
 /// projection `runner status` and Cook admission read.
 struct LabAdmissionFacts {
+    skew: Option<homeboy::runner::runners::RunnerVersionSkew>,
     active_slots: Option<usize>,
+    /// Daemon jobs accepted but not yet admitted to a slot (#20561).
+    queued_jobs: Option<usize>,
     accepts_jobs: bool,
     readiness_state: Option<String>,
     reasons: Vec<String>,
@@ -251,18 +258,35 @@ fn lab_route_value(
     let slot_free = budget
         .zip(active)
         .map(|(budget, active)| budget.saturating_sub(active));
-    let refused = admission.is_some_and(|facts| !facts.accepts_jobs || slot_free == Some(0));
+    // The daemon's own pressure snapshot holds admission even when the
+    // readiness projection still accepts (#20561).
+    let pressure_held = admission.is_some_and(|facts| pressure_holds_admission(&facts.pressure));
+    let refused =
+        admission.is_some_and(|facts| !facts.accepts_jobs || pressure_held || slot_free == Some(0));
     // Effective: a slot that admission would refuse is not free (#19790).
     let free = slot_free.map(|free| if refused { 0 } else { free });
     let next_admission = admission.map(|facts| {
         let mut reasons = facts.reasons.clone();
+        if pressure_held && !reasons.iter().any(|reason| reason == "pressure") {
+            reasons.push("pressure".to_string());
+        }
         if slot_free == Some(0) && !reasons.iter().any(|reason| reason == "capacity_reached") {
             reasons.push("capacity_reached".to_string());
         }
+        let slots = LabSlots {
+            budget,
+            active,
+            free: slot_free,
+        };
+        let hold = if refused {
+            Some(lab_admission_hold(facts, &reasons, slots))
+        } else {
+            unadmitted_queue_hold(facts.queued_jobs, slots)
+        };
         json!({
             "refused": refused,
             "readiness_state": facts.readiness_state,
-            "hold": refused.then(|| lab_admission_hold(facts, &reasons, budget, active)),
+            "hold": hold,
             "reasons": reasons,
             "pressure": facts.pressure,
         })
@@ -278,25 +302,49 @@ fn lab_route_value(
         });
     json!({
         "runner_id": runner_id,
+        "skew": admission.and_then(|facts| facts.skew.as_ref()),
         "active_slots": active,
         "slot_leak": slot_leak,
         "concurrency_limit": concurrency_limit,
         "effective_budget": budget,
         "free_slots": free,
+        "queued_jobs": admission.and_then(|facts| facts.queued_jobs),
         "admissible": admission.map(|_| !refused),
         "next_admission": next_admission,
     })
 }
 
+/// The runner's slot accounting a hold explains itself against.
+#[derive(Clone, Copy)]
+struct LabSlots {
+    budget: Option<usize>,
+    active: Option<usize>,
+    free: Option<usize>,
+}
+
+fn count_or_unknown(count: Option<usize>) -> String {
+    count.map_or("unknown".to_string(), |n| n.to_string())
+}
+
+/// Whether the daemon's published pressure snapshot refuses admission: its own
+/// `admission_reason`, or [`RunnerPressure::above`] its paired thresholds.
+fn pressure_holds_admission(pressure: &Value) -> bool {
+    let Ok(pressure) =
+        serde_json::from_value::<homeboy::core::runner_pressure::RunnerPressure>(pressure.clone())
+    else {
+        return false;
+    };
+    pressure.admission_reason.as_deref() == Some("pressure")
+        || pressure
+            .pressure_thresholds
+            .as_ref()
+            .is_some_and(|thresholds| pressure.above(thresholds))
+}
+
 /// The constraint that refuses the next Lab admission: the binding reason
 /// `AdmissionVerdict::binding_reason` picks. The detail carries the measured
 /// value against its threshold.
-fn lab_admission_hold(
-    facts: &LabAdmissionFacts,
-    reasons: &[String],
-    budget: Option<usize>,
-    active: Option<usize>,
-) -> Value {
+fn lab_admission_hold(facts: &LabAdmissionFacts, reasons: &[String], slots: LabSlots) -> Value {
     let recheck = homeboy::core::runner_pressure::CAPACITY_RETRY_AFTER_SECONDS;
     let binding = homeboy::core::admission_verdict::AdmissionVerdict::binding_reason(
         reasons.iter().map(String::as_str),
@@ -304,10 +352,20 @@ fn lab_admission_hold(
     let label =
         binding.and_then(homeboy::core::admission_verdict::AdmissionVerdict::blocking_label);
     if label == Some("pressure") {
-        let detail = homeboy::core::runner_pressure::RunnerPressure::refusal_from_wait_context(
+        let mut detail = homeboy::core::runner_pressure::RunnerPressure::refusal_from_wait_context(
             &json!({ "pressure": facts.pressure }),
         )
         .unwrap_or_else(|| "host pressure above its admission threshold".to_string());
+        if facts.pressure["load_fallback"] == true && detail.starts_with("load ") {
+            detail.push_str(" (fallback threshold)");
+        }
+        // Free slots do not admit while pressure holds (#20561).
+        if let Some(free) = slots.free.filter(|free| *free > 0) {
+            detail.push_str(&format!(
+                " with {free}/{} slots free",
+                count_or_unknown(slots.budget)
+            ));
+        }
         return json!({
             "constraint": "pressure",
             "detail": detail,
@@ -320,8 +378,8 @@ fn lab_admission_hold(
             "constraint": "slots",
             "detail": format!(
                 "{} of {} slots held",
-                active.map_or("unknown".to_string(), |n| n.to_string()),
-                budget.map_or("unknown".to_string(), |n| n.to_string())
+                count_or_unknown(slots.active),
+                count_or_unknown(slots.budget)
             ),
             "clear_condition": "a running Lab job finishes",
             "recheck_seconds": recheck,
@@ -334,6 +392,23 @@ fn lab_admission_hold(
         "clear_condition": "the runner reports connected_ready",
         "recheck_seconds": recheck,
     })
+}
+
+/// Jobs the daemon still holds queued while slots look free: its own
+/// admission is the binding constraint, so free slots are not the answer
+/// (#20561).
+fn unadmitted_queue_hold(queued: Option<usize>, slots: LabSlots) -> Option<Value> {
+    let queued = queued.filter(|queued| *queued > 0)?;
+    let free = slots.free.filter(|free| *free > 0)?;
+    Some(json!({
+        "constraint": "daemon_admission",
+        "detail": format!(
+            "{queued} queued job(s) not admitted with {free}/{} slots free",
+            count_or_unknown(slots.budget)
+        ),
+        "clear_condition": "the runner daemon admits its queued jobs",
+        "recheck_seconds": homeboy::core::runner_pressure::CAPACITY_RETRY_AFTER_SECONDS,
+    }))
 }
 
 /// One walked rotation route: backend/selector/model identity plus the

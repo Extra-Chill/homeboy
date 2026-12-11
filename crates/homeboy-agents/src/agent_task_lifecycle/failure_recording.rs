@@ -329,6 +329,7 @@ fn record_interrupted_local_owner_locked(
         Some(crate::agent_task_service::CookOutcome {
             status: None,
             exit_code: Some(i32::from(!harvested)),
+            stop_reason: None,
         }),
     );
     // Decided under the lifecycle lock from the record read at `record.revision`;
@@ -896,6 +897,11 @@ pub(crate) fn build_pre_execution_failure_outcome(
     let failure_classification = pre_execution_failure_classification(error);
     let candidate_adoption_recovery = candidate_adoption_recovery(phase, error);
     let error_code = reported_error_code(error);
+    let mut details = error.details.clone();
+    if let Some(object) = details.as_object_mut() {
+        // The run-level failure owns this potentially large controller observation.
+        object.remove("runner_status");
+    }
     let diagnostic = AgentTaskDiagnostic {
         class: "pre_execution_failure".to_string(),
         message: error.message.clone(),
@@ -903,7 +909,7 @@ pub(crate) fn build_pre_execution_failure_outcome(
             "phase": phase,
             "error_code": error_code,
             "retryable": retryable,
-            "details": error.details.clone(),
+            "details": details,
             "hints": error.hints.iter().map(|hint| hint.message.as_str()).collect::<Vec<_>>(),
         }),
     };
@@ -942,7 +948,7 @@ pub(crate) fn build_pre_execution_failure_outcome(
             "error_code": error_code,
             "retryable": retryable,
             "message": error.message,
-            "details": error.details.clone(),
+            "details": details,
             "hints": error.hints.iter().map(|hint| hint.message.as_str()).collect::<Vec<_>>(),
         }),
         workflow: None,
@@ -956,6 +962,30 @@ pub(crate) fn build_pre_execution_failure_outcome(
             "candidate_adoption_recovery": candidate_adoption_recovery,
         }),
         candidate: None,
+    }
+}
+
+/// Restore the controller's runner observation on the historical outcome
+/// surfaces when a durable read renders this run's evidence.
+pub(crate) fn render_pre_execution_failure_evidence(
+    record: &AgentTaskRunRecord,
+    aggregate: &mut AgentTaskAggregate,
+) {
+    let Some(status) = record
+        .metadata
+        .pointer("/pre_execution_failure/details/runner_status")
+    else {
+        return;
+    };
+    for outcome in &mut aggregate.outcomes {
+        if outcome.outputs["schema"] == "homeboy/agent-task-pre-execution-failure/v1" {
+            outcome.outputs["details"]["runner_status"] = status.clone();
+            for diagnostic in &mut outcome.diagnostics {
+                if diagnostic.class == "pre_execution_failure" {
+                    diagnostic.data["details"]["runner_status"] = status.clone();
+                }
+            }
+        }
     }
 }
 

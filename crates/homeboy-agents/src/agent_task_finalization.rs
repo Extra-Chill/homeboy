@@ -8,12 +8,11 @@ use crate::agent_task_review_dossier::{
 };
 use homeboy_core::error::{Error, Result};
 use homeboy_core::gate::{HomeboyGateKind, HomeboyGateResult, HomeboyGateStatus};
-use homeboy_core::proof::HomeboyProof;
 use homeboy_core::run_lifecycle_record::{
     ProviderRuntimeState, RunExecutionState, RunLifecycleRecord,
 };
 
-pub const AGENT_TASK_PR_FINALIZATION_SCHEMA: &str = "homeboy/agent-task-pr-finalization/v1";
+pub use homeboy_core::observation::store::metadata_payloads::AGENT_TASK_PR_FINALIZATION_SCHEMA;
 pub const AGENT_TASK_PR_FINALIZATION_OUTCOME_SCHEMA: &str =
     "homeboy/agent-task-pr-finalization-outcome/v1";
 pub const AGENT_TASK_PUBLICATION_INTENT_SCHEMA: &str = "homeboy/agent-task-publication-intent/v1";
@@ -21,6 +20,8 @@ pub const AGENT_TASK_PUBLICATION_PROOF_SCHEMA: &str = "homeboy/agent-task-public
 
 mod backend;
 mod proof;
+pub use proof::render_finalization_report;
+pub(crate) use proof::{finalization_gates, store_finalization_report};
 mod publication_write;
 mod reverification;
 mod schemas;
@@ -378,6 +379,7 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
             publication_sha: None,
             behind_by: None,
             reverified: None,
+            disjoint_commits: None,
         },
     );
     options.review_dossier.evidence.sort_by(|left, right| {
@@ -392,10 +394,7 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
     options
         .review_dossier
         .validate_for_publication(&options.review_profile, options.draft_pr)?;
-    let mut proof =
-        proof::build_finalization_proof(&options, options.normalized_gate_results.clone());
-    let mut intent =
-        build_pr_publication_intent(&options, &head, &changed_files, proof.clone(), &base);
+    let mut intent = build_pr_publication_intent(&options, &head, &changed_files, &base);
     intent.target.publication_route = backend.publication_route(&options.path)?;
     validate_publication_intent(&intent)?;
 
@@ -411,7 +410,6 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
             None,
             None,
             changed_files,
-            Some(proof),
             false,
             false,
             None,
@@ -433,7 +431,6 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
             None,
             None,
             changed_files.clone(),
-            Some(proof),
             false,
             false,
             Some(git_identity),
@@ -485,13 +482,27 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
             &options.path,
             &candidate,
             &base.sha,
+            Some(&head),
             &options.commit_message,
             &dates,
         )
     })?;
     let mut published_sha = original_commit;
     let live = intent.target.publication_base_sha.as_deref();
-    if let (Some(promotion), Some(live)) = (durable_promotion.as_ref(), live) {
+    let disjoint = match (durable_promotion.as_ref(), live) {
+        (Some(_), Some(live)) if live != base.sha => {
+            backend.disjoint_publication(&options, &base.sha, live, &published_sha)?
+        }
+        _ => None,
+    };
+    if let Some(disjoint) = disjoint {
+        // The target moved by commits that touch none of the candidate's
+        // files and merge cleanly: the gates already passed are its verdict.
+        published_sha = disjoint.commit_sha;
+        changed_files = disjoint.changed_files;
+        intent.changed_files.clone_from(&changed_files);
+        intent.target.publication_base_disjoint_commits = Some(disjoint.target_commits);
+    } else if let (Some(promotion), Some(live)) = (durable_promotion.as_ref(), live) {
         intent.target.publication_base_reverified = Some(false);
         if live != base.sha {
             let run_id = options.run_id.clone();
@@ -535,13 +546,12 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
                 refreshed.gate_results.len()
             );
             options.normalized_gate_results = refreshed.gate_results;
-            proof =
-                proof::build_finalization_proof(&options, options.normalized_gate_results.clone());
             intent.target.publication_base_reverified = Some(true);
         }
     }
     if let Some(base) = options.review_dossier.verified_base.as_mut() {
         base.reverified = intent.target.publication_base_reverified;
+        base.disjoint_commits = intent.target.publication_base_disjoint_commits;
     }
     if let Some(pr) = &existing {
         reconcile_existing_pr_body(backend, &mut options, pr)?;
@@ -636,7 +646,6 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
         Some(pr.number),
         Some(pr.url),
         changed_files,
-        Some(proof),
         true,
         true,
         Some(git_identity),
@@ -899,8 +908,9 @@ fn validate_gate_proof_binding(
     use crate::agent_task_promotion::AgentTaskPromotionStatus;
     if options.gate_failed_draft
         && (options.manual_finalization
-            || gate_proof.promotion.status
+            || (gate_proof.promotion.status
                 != AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed)
+                && !gate_proof.promotion.infrastructure_only_blocking_gates())
             || gate_proof.promotion.changed_files.is_empty()
             || !gate_proof
                 .promotion
@@ -1198,6 +1208,22 @@ pub(crate) fn validate_finalization_gates(gates: &[HomeboyGateResult]) -> Result
     Ok(())
 }
 
+/// How a publication on a moved target was re-verified: `yes`, `no`, or
+/// `skipped (disjoint, N commits)` (#20562). `None` when no decision was
+/// recorded. Every surface that reports the decision renders this.
+pub(crate) fn reverification_label(
+    reverified: Option<bool>,
+    disjoint_commits: Option<u64>,
+) -> Option<String> {
+    match (disjoint_commits, reverified) {
+        (Some(1), _) => Some("skipped (disjoint, 1 commit)".to_string()),
+        (Some(count), _) => Some(format!("skipped (disjoint, {count} commits)")),
+        (None, Some(true)) => Some("yes".to_string()),
+        (None, Some(false)) => Some("no".to_string()),
+        (None, None) => None,
+    }
+}
+
 /// The state a run is left in when re-verification on a moved target could not
 /// execute a gate: it has no verdict, so it is neither green nor red.
 pub const PUBLICATION_REVERIFICATION_UNAVAILABLE: &str = "publication_reverification_unavailable";
@@ -1432,7 +1458,6 @@ fn build_pr_publication_intent(
     options: &AgentTaskPrFinalizationOptions,
     head: &str,
     changed_files: &[String],
-    proof: HomeboyProof,
     base: &AgentTaskPrResolvedBase,
 ) -> AgentTaskPublicationIntent {
     AgentTaskPublicationIntent {
@@ -1449,13 +1474,13 @@ fn build_pr_publication_intent(
             publication_base_sha: None,
             publication_base_behind_by: None,
             publication_base_reverified: None,
+            publication_base_disjoint_commits: None,
             head: Some(head.to_string()),
             url: None,
         },
         changed_files: changed_files.to_vec(),
         source_refs: options.evidence.source_refs.clone(),
         artifact_refs: options.evidence.artifact_refs.clone(),
-        proof,
     }
 }
 
@@ -1484,7 +1509,6 @@ fn publication_proof(
         git_identity,
         git_tracking,
         binding,
-        proof: intent.proof.clone(),
     }
 }
 
@@ -1494,14 +1518,13 @@ fn publication_proof(
 )]
 fn report(
     options: &AgentTaskPrFinalizationOptions,
-    mut publication_intent: AgentTaskPublicationIntent,
+    publication_intent: AgentTaskPublicationIntent,
     head: &str,
     status: homeboy_core::cook_status::CookStatus,
     pr_action: &str,
     pr_number: Option<u64>,
     pr_url: Option<String>,
     changed_files: Vec<String>,
-    proof: Option<HomeboyProof>,
     committed: bool,
     pushed: bool,
     git_identity: Option<homeboy_core::git::GitIdentityProof>,
@@ -1509,11 +1532,6 @@ fn report(
     binding: Option<AgentTaskPublicationBinding>,
     acceptance: Option<crate::agent_task_lifecycle::AgentTaskAcceptanceRecord>,
 ) -> AgentTaskPrFinalizationReport {
-    let normalized_gate_results = options.normalized_gate_results.clone();
-    let proof = proof.unwrap_or_else(|| {
-        proof::build_finalization_proof(options, normalized_gate_results.clone())
-    });
-    publication_intent.proof = proof.clone();
     let publication_proof = publication_proof(
         &publication_intent,
         status.as_str(),
@@ -1547,9 +1565,7 @@ fn report(
         pr_url,
         changed_files,
         gate_results: options.gate_results.clone(),
-        normalized_gate_results,
-
-        proof,
+        proof: proof::build_finalization_proof(options),
         publication_intent,
         publication_proof,
         finalization_outcome,
@@ -1596,8 +1612,11 @@ fn validate_durable_publication_eligibility(
     // The same passing verdict recovery step selection uses: a proven
     // inherited failure passes and stays recorded as evidence (#17508).
     let failed_draft = gate_failed_draft
-        && promotion.status
-            == crate::agent_task_promotion::AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed);
+        && (promotion.status
+            == crate::agent_task_promotion::AgentTaskPromotionStatus::Gate(
+                GateVerdict::GateFailed,
+            )
+            || promotion.infrastructure_only_blocking_gates());
     if failed_draft && !promotion.changed_files.is_empty() && promotion.candidate.is_some() {
         // The typed gated candidate is checked against the request and the
         // publication tree by the engine, including for failed-gate drafts.
@@ -1761,4 +1780,4 @@ fn finalization_outcome(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

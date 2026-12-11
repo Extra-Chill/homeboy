@@ -102,7 +102,9 @@ pub(super) fn cook_attempt_needs_execution_with_store(
 pub(super) fn cook_run_record_needs_execution(
     record: &agent_task_lifecycle::AgentTaskRunRecord,
 ) -> bool {
-    (!agent_task_lifecycle::CookRunState::of(record).terminal
+    !super::cook_admission::lab_admission_wait_exhausted(
+        &record.metadata["pre_execution_failure"]["details"],
+    ) && (!agent_task_lifecycle::CookRunState::of(record).terminal
         || retryable_pre_execution_failure(record))
         && !agent_task_lifecycle::CookRunState::accepted_lab_handoff(record)
 }

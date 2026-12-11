@@ -174,10 +174,22 @@ fn cook_batch(mut args: AgentTaskFanoutCookBatchArgs, placement: Placement) -> C
     // exists (#15672).
     let mut visible = args.cook.gates.clone();
     visible.snapshot_file_inputs()?;
-    homeboy::agents::agent_task_service::validate_reviewer_visible_gates(&visible.verify, None)?;
+    homeboy::agents::agent_task_service::validate_reviewer_visible_gates(
+        visible
+            .visible_programs()?
+            .iter()
+            .map(|(flag, program)| (*flag, program.as_str())),
+        None,
+    )?;
     let mut repro = args.cook.repro.clone();
     repro.snapshot_file_inputs()?;
-    homeboy::agents::agent_task_service::validate_reviewer_visible_gates(&repro.repro, None)?;
+    homeboy::agents::agent_task_service::validate_reviewer_visible_gates(
+        repro
+            .programs()?
+            .iter()
+            .map(|(flag, program)| (*flag, program.as_str())),
+        None,
+    )?;
     let (_, component) = super::run::cook_repository_names_for_selection(&selection)?;
     args.repo = Some(component.clone());
     let placement = child_placement(&args, placement, resolve_child_preflight)?;
@@ -1147,7 +1159,7 @@ fn project_batch_child(
     let cook_id = item["run_id"].as_str();
     let mut child = json!({
         "index": index,
-        "placement": crate::commands::run_placement::placement(&Value::Null),
+        "placement": null,
         "child_id": cook_id
             .map(str::to_string)
             .unwrap_or_else(|| declared_id.clone()),
@@ -1238,10 +1250,7 @@ pub(crate) fn child_run(cook_id: &str) -> Option<Vec<(&'static str, Value)>> {
         .or_else(|| verdict.candidate.as_ref().map(|state| json!(state)))
         .unwrap_or(Value::Null);
     Some(vec![
-        (
-            "placement",
-            crate::commands::run_placement::placement(&json!(run)),
-        ),
+        ("placement", json!(run.placement)),
         ("run_id", json!(record.run_id)),
         ("state", json!(verdict.state)),
         ("execution_phase", json!(verdict.phase)),
@@ -1336,6 +1345,7 @@ mod tests {
                 status: FinishedStatus::Succeeded,
                 output: Some(json!({"schema": BATCH_PREFLIGHT_SCHEMA, "status": "passed"})),
                 error: None,
+                blocker_code: None,
                 recovery: None,
                 outcome: None,
                 run_id: None,
@@ -1494,6 +1504,7 @@ mod tests {
                     status: FinishedStatus::Succeeded,
                     output: Some(json!({"base": "main"})),
                     error: None,
+                    blocker_code: None,
                     recovery: None,
                     outcome: None,
                     run_id: None,
@@ -1901,6 +1912,7 @@ mod tests {
                     }],
                 })),
                 error: None,
+                blocker_code: None,
                 recovery: None,
                 outcome: None,
                 run_id: None,
@@ -1957,7 +1969,9 @@ mod tests {
         let error = cook_batch(parse(&argv), Placement::Local).expect_err("unsafe gate");
         let problem = error.details["problem"].as_str().expect("problem text");
         assert!(
-            problem.contains("`/tmp/be-canonical-steps.$$` (machine-local absolute path)"),
+            problem.contains(
+                "--verify-file: `/tmp/be-canonical-steps.$$` (rule: machine-local absolute path)"
+            ),
             "{problem}"
         );
 
@@ -1973,8 +1987,15 @@ mod tests {
         let args = parse(&argv);
         let mut visible = args.cook.gates.clone();
         visible.snapshot_file_inputs().unwrap();
-        homeboy::agents::agent_task_service::validate_reviewer_visible_gates(&visible.verify, None)
-            .expect("a private gate is never published to reviewers");
+        homeboy::agents::agent_task_service::validate_reviewer_visible_gates(
+            visible
+                .visible_programs()
+                .unwrap()
+                .iter()
+                .map(|(flag, program)| (*flag, program.as_str())),
+            None,
+        )
+        .expect("a private gate is never published to reviewers");
     }
 
     /// #17708: a cancelled cook-batch lists every declared child. The child
@@ -2010,6 +2031,7 @@ mod tests {
                     key: prepare_key,
                     error: None,
                     status: homeboy::core::workflow::advance::FinishedStatus::Succeeded,
+                    blocker_code: None,
                     recovery: None,
                     outcome: None,
                     output: Some(json!({ "children": children })),
@@ -2111,6 +2133,7 @@ mod tests {
                         key: item.key.clone().unwrap(),
                         status: FinishedStatus::Failed,
                         error: Some(format!("Cook `{cook}` ended `candidate_recoverable`")),
+                        blocker_code: None,
                         recovery: Some(format!("homeboy agent-task recover {cook} --regate")),
                         outcome: Some("candidate_recoverable".to_string()),
                         output: None,

@@ -334,6 +334,7 @@ fn prompt_path_guard_allows_routes_and_urls_but_blocks_host_evidence() {
     let existing_prompt = format!("Read {}", evidence.display());
     for (prompt, blocked) in [
         ("Use /media", false),
+        ("Examples of host roots: /Users/, /home, /tmp.", false),
         ("Visit /blog/post-1", false),
         ("Visit /wp-json/wp/v2/posts", false),
         ("Visit https://x.com/media", false),
@@ -347,14 +348,6 @@ fn prompt_path_guard_allows_routes_and_urls_but_blocks_host_evidence() {
             "{prompt}"
         );
     }
-}
-
-#[test]
-fn scans_a_recognized_single_segment_root_path() {
-    assert_eq!(
-        absolute_host_paths_in_provider_prompt("Read /tmp.").expect("scan real path"),
-        vec!["/tmp".to_string()]
-    );
 }
 
 #[test]

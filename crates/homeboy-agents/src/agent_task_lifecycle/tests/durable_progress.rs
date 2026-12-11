@@ -840,7 +840,8 @@ fn changed_runner_event_content_is_recorded_and_replays_idempotently() {
         .read_record(&record.run_id)
         .expect("updated record");
     assert_eq!(
-        crate::agent_task_lifecycle::RunnerJobTerminal::of(&persisted)
+        persisted
+            .runner_job_terminal()
             .expect("runner job terminal")
             .event_count,
         1

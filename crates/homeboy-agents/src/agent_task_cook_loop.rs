@@ -91,6 +91,7 @@ pub enum AgentTaskCookLoopStatus {
     GateDeclarationInvalid,
     /// Verification was stopped by its supervisor budget, without a code verdict.
     GateBudgetExceeded,
+    BlockedEnvironment,
     RetryRequested,
     RetriesExhausted,
     /// The shared gate verdict. `NoChanges` and `NoChangesGateFailed` report a
@@ -292,20 +293,22 @@ pub fn evaluate_cook_loop(options: AgentTaskCookLoopOptions) -> AgentTaskCookLoo
                     | crate::agent_task_gate::AgentTaskGateTermination::NoProgress
             )
         });
-    let environment_failure = failed_gates
+    let environment_failure = options
+        .promotion_report
+        .deterministic_gates
         .iter()
-        .find(|gate| gate.classification == AgentTaskGateFailureClassification::Environment);
-    if let Some(gate) = environment_failure {
-        quality.summary = format!(
-            "stop: environment; gate `{}`: {}. Candidate preserved. After fixing the environment run `homeboy agent-task recover {} --regate` to re-gate, or `homeboy agent-task recover {} --candidate-ref HEAD` from the local candidate worktree.",
-            gate.gate_id, gate.summary, options.source_request.task_id, options.source_request.task_id
-        );
+        .find_map(gate_environment_block);
+    if let Some(reason) = &environment_failure {
+        quality.summary = reason.clone();
     }
     let known_flaky_candidate = options.promotion_report.candidate.is_some()
         && crate::agent_task_service::promotion_blocked_only_by_known_flakes(
             &options.promotion_report,
         );
-    let should_retry = environment_failure.is_none()
+    let unavailable = failed_gates
+        .iter()
+        .any(|gate| gate.classification == AgentTaskGateFailureClassification::Environment);
+    let should_retry = !unavailable && environment_failure.is_none()
         && !known_flaky_candidate
         && !gate_budget_exceeded
         && options.promotion_report.status == AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed)
@@ -374,6 +377,7 @@ pub fn evaluate_cook_loop(options: AgentTaskCookLoopOptions) -> AgentTaskCookLoo
             &failure_progression,
         ))
     } else if no_change_gap
+        && !unavailable
         && environment_failure.is_none()
         && !invalid_gate_declaration
         && !gate_budget_exceeded
@@ -389,6 +393,8 @@ pub fn evaluate_cook_loop(options: AgentTaskCookLoopOptions) -> AgentTaskCookLoo
     let status = if follow_up_request.is_some() {
         AgentTaskCookLoopStatus::RetryRequested
     } else if environment_failure.is_some() {
+        AgentTaskCookLoopStatus::BlockedEnvironment
+    } else if unavailable {
         AgentTaskCookLoopStatus::Gate(GateVerdict::GateEnvironmentUnavailable)
     } else if agent_reported_incomplete {
         AgentTaskCookLoopStatus::AgentReportedIncomplete
@@ -939,6 +945,33 @@ pub(crate) fn request_requires_substantive_candidate(
     request.policy.write == "patch"
 }
 
+pub(crate) fn gate_environment_block(gate: &AgentTaskGateReport) -> Option<String> {
+    let detail = match gate.status {
+        AgentTaskGateStatus::Failed => {
+            let failure = gate_failure(gate, None);
+            (failure.classification == AgentTaskGateFailureClassification::Environment
+                && !crate::agent_task_gate::gate_transport_diagnostic(&failure.summary))
+            .then_some(failure.summary)?
+        }
+        AgentTaskGateStatus::Unavailable
+            if gate
+                .lab_receipt
+                .as_ref()
+                .is_some_and(crate::agent_task_gate::gate_materialization_block) =>
+        {
+            let cause = crate::agent_task_gate::lab_non_execution_cause(gate.lab_receipt.as_ref()?)
+                .unwrap_or_else(|| "runner could not materialize the candidate".to_string());
+            format!("{cause}; inspect and repair the runner with `homeboy runner doctor <runner-id> --repair`")
+        }
+        _ => return None,
+    };
+    Some(format!(
+        "gate `{}`: {}",
+        gate.id,
+        homeboy_core::redaction::redact_string(&detail)
+    ))
+}
+
 fn gate_failure(
     gate: &AgentTaskGateReport,
     source_run_id: Option<&str>,
@@ -1020,7 +1053,12 @@ fn gate_failure(
         stdout_tail,
         stderr_tail,
         failure_excerpt: gate_failure_excerpt(gate).unwrap_or_default(),
-        summary: environment_error.unwrap_or(summary),
+        summary: environment_error.map_or(summary, |line| {
+            match crate::agent_task_gate::environment_repair_command(&line) {
+                Some(command) => format!("{line}; repair with `{command}` in the gate environment"),
+                None => line,
+            }
+        }),
         agent_feedback,
         diagnostics,
         full_evidence_ref,
@@ -1783,7 +1821,7 @@ mod tests {
                 "Lab workspace dependency hydration failed: provider `pnpm` exited 1 (stderr: ERR_PNPM_OUTDATED_LOCKFILE) in `/runner/workspace`",
                 true,
             ),
-            ("runner.lab_transport_failure: connection reset", true),
+            ("gh: HTTP 401: Bad credentials", true),
             ("workspace staging failed: connection closed", true),
             ("assertion failed: left == right", false),
             (
@@ -1823,17 +1861,13 @@ mod tests {
                 if environment {
                     assert_eq!(
                         report.status,
-                        AgentTaskCookLoopStatus::Gate(GateVerdict::GateEnvironmentUnavailable),
+                        AgentTaskCookLoopStatus::BlockedEnvironment,
                         "{output}"
                     );
                     assert!(report.follow_up_request.is_none());
                     assert_eq!(report.retry_budget_remaining, 2);
                     assert!(report.quality.summary.contains(output));
-                    assert!(report.quality.summary.contains("Candidate preserved"));
-                    assert!(report
-                        .quality
-                        .summary
-                        .contains("homeboy agent-task recover"));
+                    assert!(report.quality.summary.contains("gate `"));
                 } else {
                     assert_eq!(
                         report.status,
@@ -1859,6 +1893,7 @@ mod tests {
                 heartbeat_interval: Duration::from_millis(10),
                 on_spawn: Arc::new(|_, _| Ok(())),
                 on_heartbeat: Arc::new(|_| Ok(())),
+                placement_override: Arc::new(|| None),
                 is_cancelled: Arc::new(|| false),
             };
             let gate = run_gate_command_with_supervision(

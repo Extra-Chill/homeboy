@@ -437,19 +437,24 @@ fn declared_evidence_reaches_reading_provider_and_changes_candidate_commit() {
         let script = fixtures.path().join("reader.cjs");
         std::fs::write(&script, r#"
 const fs = require('fs'), path = require('path');
-const instructions = process.argv.at(-1);
-const inputs = JSON.parse(instructions.trim().split('\n').pop());
-if (inputs.length !== 2 || inputs.some(i => !i.read_only)) throw Error('missing read-only locations');
-if (instructions.includes('DO_NOT_FORWARD')) throw Error('private config leaked into instructions');
-const values = inputs.map(input => {
-  const file = fs.statSync(input.path).isDirectory() ? path.join(input.path, 'member.txt') : input.path;
-  return fs.readFileSync(file, 'utf8');
+const rpc = require('readline').createInterface({input: process.stdin});
+rpc.once('line', line => {
+  const {type, message: instructions} = JSON.parse(line);
+  if (type !== 'prompt') throw Error('expected a prompt RPC command');
+  const inputs = JSON.parse(instructions.trim().split('\n').pop());
+  if (inputs.length !== 2 || inputs.some(i => !i.read_only)) throw Error('missing read-only locations');
+  if (instructions.includes('DO_NOT_FORWARD')) throw Error('private config leaked into instructions');
+  const values = inputs.map(input => {
+    const file = fs.statSync(input.path).isDirectory() ? path.join(input.path, 'member.txt') : input.path;
+    return fs.readFileSync(file, 'utf8');
+  });
+  fs.writeFileSync('evidence-result.txt', values.join('|'));
+  process.stdout.write(JSON.stringify({type:'message_end',message:{role:'assistant',stopReason:'stop',content:[{type:'text',text:values.join('|')}]}}) + '\n');
+  process.stdout.write(JSON.stringify({type:'agent_settled'}) + '\n');
 });
-fs.writeFileSync('evidence-result.txt', values.join('|'));
-process.stdout.write(JSON.stringify({type:'message_end',message:{role:'assistant',stopReason:'stop',content:[{type:'text',text:values.join('|')}]}}));
 "#).unwrap();
         let fake = FakePi::with_probes(
-            &format!("exec node '{}' \"$@\"", script.display()),
+            &format!("exec node '{}'", script.display()),
             "printf 'test model\\n'",
         );
         fake.install_catalog_config();
@@ -1477,19 +1482,19 @@ fn cook_admission_rejects_verify_file_with_parent_escaping_path() {
         let Err(error) = prepare_cook_request(&mut args, None) else {
             panic!("parent-escaping gate path must fail at admission");
         };
-        assert_eq!(error.details["field"], "verification", "{error:?}");
+        assert_eq!(error.details["field"], "--verify-file", "{error:?}");
         assert!(
-            error.message.contains("`../../scripts/check.sh`"),
+            error
+                .message
+                .contains("`../../scripts/check.sh` (rule: path escapes the repository root)"),
             "{error:?}"
         );
     });
 }
 
-/// #19773: with no `--verify`, a component's default gates must not let
-/// `--preview` admit a finalizing Cook that the real run refuses. Both CLI
-/// routes reach the same admission verdict before any side effect.
+/// Component defaults can be previewed, but do not authorize publication.
 #[test]
-fn preview_and_real_cook_refuse_a_finalizing_cook_without_operator_gates_identically() {
+fn cook_preview_warns_and_live_cook_refuses_when_only_component_defaults_exist() {
     crate::test_support::with_isolated_home(|_| {
         let (repository, workspace) = linked_preview_workspace();
         let _capacity = declare_preview_fixture_capacity(repository.path());
@@ -1498,7 +1503,7 @@ fn preview_and_real_cook_refuse_a_finalizing_cook_without_operator_gates_identic
             &homeboy::core::component::Component {
                 id: "fixture-defaults".into(),
                 local_path: checkout.display().to_string(),
-                default_verify_gates: vec!["cargo test".to_string()],
+                default_verify_gates: vec!["true".to_string()],
                 ..Default::default()
             },
         )
@@ -1530,13 +1535,19 @@ fn preview_and_real_cook_refuse_a_finalizing_cook_without_operator_gates_identic
             crate::commands::agent_task::run_with_cook_progress_and_provenance(
                 agent_task, None, None,
             )
-            .expect_err("a finalizing Cook without --verify is refused")
         };
-        let (preview, real) = (run(true), run(false));
-        assert_eq!(preview.code, real.code);
-        assert_eq!(preview.message, real.message);
-        assert_eq!(preview.details, real.details);
-        assert_eq!(format!("{:?}", preview.hints), format!("{:?}", real.hints));
+        let (preview, code) = run(true).expect("preview resolves the plan");
+        assert_eq!(code, 0, "{preview}");
+        assert_eq!(preview["resolved"]["component"], "fixture-defaults");
+        assert_eq!(
+            preview["resolved"]["gates"]["entries"][0]["source"],
+            "component-default"
+        );
+        let real = run(false).expect_err("a finalizing Cook without an operator gate is refused");
+        assert_eq!(
+            preview["resolved"]["gates"]["missing_gate_warning"],
+            real.message
+        );
         assert!(
             real.message
                 .contains("requires at least one deterministic --verify"),

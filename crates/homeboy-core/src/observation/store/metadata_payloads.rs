@@ -1,5 +1,6 @@
-//! Content-addressed payloads for large run metadata: known Cook payloads
-//! above the threshold, and any other value needed to stay under the row cap.
+//! Content-addressed payloads for run metadata: runner evidence, known Cook
+//! payloads above the threshold, and values needed to stay under the row cap.
+use super::cook_scheduler_migration::inline_reference;
 use super::*;
 use rusqlite::OptionalExtension;
 use serde_json::Value;
@@ -11,6 +12,9 @@ use std::path::Path;
 pub const METADATA_PAYLOAD_THRESHOLD: usize = 16 * 1024;
 pub const RUN_METADATA_CAP: usize = 256 * 1024;
 pub const REFERENCE: &str = "metadata_payload";
+const RUNNER_EVIDENCE_PROJECTION: &str = "runner_evidence_projection";
+const DEFERRED: &str = "deferred";
+pub const AGENT_TASK_PR_FINALIZATION_SCHEMA: &str = "homeboy/agent-task-pr-finalization/v1";
 
 fn io(error: std::io::Error) -> Error {
     Error::internal_io(error.to_string(), Some("run metadata payload".into()))
@@ -33,21 +37,114 @@ fn externalize(value: &mut Value, root: PayloadRoot) -> Result<()> {
         return Ok(());
     }
     let sha256 = digest(&bytes);
+    write_payload(&bytes, &sha256, root)?;
+    *value = serde_json::json!({REFERENCE: {"sha256": sha256, "bytes": bytes.len()}});
+    Ok(())
+}
+
+fn write_payload(bytes: &[u8], sha256: &str, root: PayloadRoot) -> Result<()> {
     let directory = root()?.join("metadata-payloads");
     fs::create_dir_all(&directory).map_err(io)?;
-    let path = directory.join(&sha256);
+    let path = directory.join(sha256);
     if !path.exists() {
         let mut temporary = tempfile::NamedTempFile::new_in(&directory).map_err(io)?;
         use std::io::Write;
-        temporary.write_all(&bytes).map_err(io)?;
+        temporary.write_all(bytes).map_err(io)?;
         temporary.as_file().sync_all().map_err(io)?;
         temporary.persist(&path).map_err(|e| io(e.error))?;
         fs::File::open(&directory)
             .and_then(|f| f.sync_all())
             .map_err(io)?;
     }
-    *value = serde_json::json!({REFERENCE: {"sha256": sha256, "bytes": bytes.len()}});
     Ok(())
+}
+
+fn aggregate_outcome_metadata(aggregate: &mut Value) -> impl Iterator<Item = &mut Value> {
+    aggregate
+        .get_mut("outcomes")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+        .filter_map(|outcome| outcome.get_mut("metadata"))
+}
+
+fn runner_evidence_contents(projections: &mut Value) -> impl Iterator<Item = &mut Value> {
+    projections
+        .as_object_mut()
+        .into_iter()
+        .flat_map(|entries| entries.values_mut())
+        .filter_map(|entry| entry.get_mut("content"))
+}
+
+/// Compute the persisted projection shape without accessing the artifact store.
+/// Used to compare runner transport snapshots to already committed aggregates.
+pub fn normalize_runner_evidence_refs(metadata: &mut Value) {
+    if let Some(projections) = metadata.get_mut(RUNNER_EVIDENCE_PROJECTION) {
+        reference_runner_evidence(projections, None).expect("JSON values are serializable");
+    }
+}
+
+fn reference_runner_evidence(
+    projections: &mut Value,
+    root: Option<PayloadRoot<'_>>,
+) -> Result<bool> {
+    let mut changed = false;
+    for value in runner_evidence_contents(projections) {
+        if is_deferred(value) {
+            continue;
+        }
+        let bytes =
+            serde_json::to_vec(value).map_err(|e| Error::internal_json(e.to_string(), None))?;
+        let sha256 = digest(&bytes);
+        if let Some(root) = root {
+            write_payload(&bytes, &sha256, root)?;
+        }
+        *value = serde_json::json!({REFERENCE: {
+            "sha256": sha256,
+            "bytes": bytes.len(),
+            "content_type": value.get("format"),
+            DEFERRED: true,
+        }});
+        changed = true;
+    }
+    Ok(changed)
+}
+
+/// Restore the transport/display shape for one persisted outcome.
+pub fn resolve_runner_evidence(metadata: &mut Value, root: &Path) -> Result<()> {
+    if let Some(projections) = metadata.get_mut(RUNNER_EVIDENCE_PROJECTION) {
+        for content in runner_evidence_contents(projections) {
+            *content = resolve_runner_evidence_content(content, root)?;
+        }
+    }
+    Ok(())
+}
+
+/// Restore the aggregate's portable evidence content before exporting it.
+pub fn resolve_aggregate_runner_evidence(aggregate: &mut Value, root: &Path) -> Result<()> {
+    *aggregate = resolve_metadata_payload(aggregate, root)?;
+    for metadata in aggregate_outcome_metadata(aggregate) {
+        resolve_runner_evidence(metadata, root)?;
+    }
+    Ok(())
+}
+
+fn is_deferred(value: &Value) -> bool {
+    value
+        .get(REFERENCE)
+        .and_then(|reference| reference.get(DEFERRED))
+        .and_then(Value::as_bool)
+        == Some(true)
+}
+
+/// Evidence is opaque JSON, even if it contains names used by the store.
+pub fn resolve_runner_evidence_content(content: &Value, root: &Path) -> Result<Value> {
+    let payload = load_metadata_reference(content, root)?.ok_or_else(|| {
+        Error::internal_unexpected(
+            "Persisted runner evidence is missing its metadata payload reference",
+        )
+    })?;
+    Ok((*payload).clone())
 }
 
 fn prepare(value: &mut Value, root: PayloadRoot) -> Result<()> {
@@ -262,6 +359,11 @@ fn load_payload(
 /// Parsed payloads are cached process-wide by digest, so repeated resolution
 /// of the same immutable payload skips the file read, digest and parse.
 pub fn resolve_metadata_payload(value: &Value, root: &Path) -> Result<Value> {
+    // Evidence content has a dedicated on-demand renderer. Structural
+    // consumers (including lifecycle reads) keep the compact reference.
+    if is_deferred(value) {
+        return Ok(value.clone());
+    }
     if let Some(payload) = load_metadata_reference(value, root)? {
         return resolve_metadata_payload(&payload, root);
     }
@@ -321,11 +423,92 @@ impl ObservationStore {
         }
         Ok(file)
     }
+    /// Both the write path and migration canonicalize evidence here. Capped
+    /// rows may have structural references along the path to the preview.
+    pub(super) fn rewrite_run_runner_evidence(&self, document: &mut Value) -> Result<bool> {
+        let Some(aggregate) = document.get_mut("agent_task_aggregate") else {
+            return Ok(false);
+        };
+        inline_reference(self, aggregate)?;
+        if let Some(outcomes) = aggregate.get_mut("outcomes") {
+            inline_reference(self, outcomes)?;
+            for outcome in outcomes.as_array_mut().into_iter().flatten() {
+                inline_reference(self, outcome)?;
+                if let Some(metadata) = outcome.get_mut("metadata") {
+                    inline_reference(self, metadata)?;
+                }
+            }
+        }
+        let mut changed = false;
+        let root = || self.artifact_root();
+        for metadata in aggregate_outcome_metadata(aggregate) {
+            let Some(projections) = metadata.get_mut(RUNNER_EVIDENCE_PROJECTION) else {
+                continue;
+            };
+            inline_reference(self, projections)?;
+            for entry in projections
+                .as_object_mut()
+                .into_iter()
+                .flat_map(|v| v.values_mut())
+            {
+                inline_reference(self, entry)?;
+                if let Some(content) = entry.get_mut("content").filter(|v| !is_deferred(v)) {
+                    inline_reference(self, content)?;
+                }
+            }
+            changed |= reference_runner_evidence(projections, Some(&root))?;
+        }
+        Ok(changed)
+    }
+
+    /// Keep one proof on a persisted finalization report. Other receipt kinds
+    /// (such as preflight blockers) do not use this proof contract.
+    pub(super) fn rewrite_finalization_receipt(&self, metadata: &mut Value) -> Result<bool> {
+        let mut receipt = metadata;
+        for key in ["cook_delivery", "artifacts", "finalization"] {
+            let Some(child) = receipt.get_mut(key) else {
+                return Ok(false);
+            };
+            inline_reference(self, child)?;
+            receipt = child;
+        }
+        if receipt["schema"] != AGENT_TASK_PR_FINALIZATION_SCHEMA {
+            return Ok(false);
+        }
+        let Some(proof) = receipt.get_mut("proof") else {
+            return Ok(false);
+        };
+        inline_reference(self, proof)?;
+        if !proof.is_object() {
+            return Ok(false);
+        }
+        let mut changed = receipt
+            .as_object_mut()
+            .expect("finalization report")
+            .remove("normalized_gate_results")
+            .is_some();
+        for key in ["publication_intent", "publication_proof"] {
+            if let Some(publication) = receipt.get_mut(key) {
+                inline_reference(self, publication)?;
+                if let Some(publication) = publication.as_object_mut() {
+                    changed |= publication.remove("proof").is_some();
+                }
+            }
+        }
+        Ok(changed)
+    }
+
     /// Serialize a stored JSON document with its large values externalized:
     /// run metadata and control-plane effect terminal facts.
     pub(crate) fn serialize_with_payloads(&self, value: &Value) -> Result<String> {
         let mut value = value.clone();
         let root = || self.artifact_root();
+        // Both scheduler results and imported Lab results meet at this commit
+        // boundary. The payload lock covers the blob write and row commit.
+        self.rewrite_run_runner_evidence(&mut value)?;
+        if let Some(metadata) = value.pointer_mut("/agent_task_run/metadata") {
+            self.rewrite_finalization_receipt(metadata)?;
+        }
         prepare(&mut value, &root)?;
         let mut size = serialized_size(&value);
         // Replacing a subtree changes compact JSON length by exactly the
@@ -384,7 +567,12 @@ impl ObservationStore {
     /// Mark all surviving rows, including references nested in canonical reports.
     pub fn sweep_metadata_payloads(&self, apply: bool) -> Result<(usize, u64)> {
         let _guard = self.metadata_payload_lock(true)?;
-        fn mark(value: &Value, root: &Path, live: &mut HashSet<String>) -> Result<()> {
+        fn mark(
+            value: &Value,
+            root: &Path,
+            live: &mut HashSet<String>,
+            scanned: &mut HashSet<String>,
+        ) -> Result<()> {
             if let Some(sha) = value
                 .get(REFERENCE)
                 .and_then(|v| v.get("sha256"))
@@ -395,22 +583,27 @@ impl ObservationStore {
                         "Invalid metadata payload digest",
                     ));
                 }
-                if live.insert(sha.to_string()) {
+                live.insert(sha.to_string());
+                if is_deferred(value) {
+                    // Captured evidence is opaque, not a tree of store references.
+                    return Ok(());
+                }
+                if scanned.insert(sha.to_string()) {
                     let bytes = fs::read(root.join("metadata-payloads").join(sha)).map_err(io)?;
                     let nested = serde_json::from_slice(&bytes)
                         .map_err(|e| Error::internal_json(e.to_string(), None))?;
-                    mark(&nested, root, live)?;
+                    mark(&nested, root, live, scanned)?;
                 }
             }
             match value {
                 Value::Object(object) => {
                     for child in object.values() {
-                        mark(child, root, live)?;
+                        mark(child, root, live, scanned)?;
                     }
                 }
                 Value::Array(array) => {
                     for child in array {
-                        mark(child, root, live)?;
+                        mark(child, root, live, scanned)?;
                     }
                 }
                 _ => {}
@@ -423,6 +616,7 @@ impl ObservationStore {
             return Ok((0, 0));
         }
         let mut live = HashSet::new();
+        let mut scanned = HashSet::new();
         let mut statement = self
             .connection
             .prepare("SELECT metadata_json FROM runs")
@@ -434,7 +628,7 @@ impl ObservationStore {
             let raw = row.map_err(sqlite_error("read metadata payload references"))?;
             let value = serde_json::from_str(&raw)
                 .map_err(|e| Error::internal_json(e.to_string(), None))?;
-            mark(&value, &root, &mut live)?;
+            mark(&value, &root, &mut live, &mut scanned)?;
         }
         drop(statement);
         let mut statement = self
@@ -448,7 +642,7 @@ impl ObservationStore {
             let raw = row.map_err(sqlite_error("read effect terminal payload references"))?;
             let value = serde_json::from_str(&raw)
                 .map_err(|e| Error::internal_json(e.to_string(), None))?;
-            mark(&value, &root, &mut live)?;
+            mark(&value, &root, &mut live, &mut scanned)?;
         }
         let mut count = 0;
         let mut bytes = 0;
@@ -614,10 +808,10 @@ mod tests {
                 limit: 100,
                 terminal_only: true,
             };
-            super::super::super::runs_service::cleanup_persisted_artifacts_with_store(
-                &store, &root, options,
-            )
-            .unwrap();
+            assert!(root.join("metadata-payloads").join(first_sha).exists());
+            let outcome =
+                super::super::super::runs_service::cleanup_persisted_artifacts(options).unwrap();
+            assert_eq!(outcome.removed_file_count, 1);
             assert!(!root.join("metadata-payloads").join(first_sha).exists());
             assert!(root.join("metadata-payloads").join(second_sha).exists());
             assert_eq!(

@@ -4,6 +4,7 @@ use std::time::Duration;
 use crate::daemon_repair;
 use homeboy_core::daemon::DaemonRepairStep;
 use homeboy_core::error::{ActionSafety, ExecutableAction};
+use homeboy_core::lab_offload::{LabRefusal, LabRefusalRunnerState, LabRefusingCheck};
 use homeboy_core::runtime_promotion::RuntimePromotionWaitEvent;
 use homeboy_core::{Error, ErrorCode, Result};
 
@@ -48,7 +49,7 @@ pub(super) enum LabRunnerPreparation {
         connect_authority: Option<RunnerConnectReport>,
     },
     FallBackLocal {
-        reason: String,
+        refusal: LabRefusal,
     },
 }
 
@@ -56,7 +57,7 @@ impl PartialEq for LabRunnerPreparation {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Ready { .. }, Self::Ready { .. }) => true,
-            (Self::FallBackLocal { reason: left }, Self::FallBackLocal { reason: right }) => {
+            (Self::FallBackLocal { refusal: left }, Self::FallBackLocal { refusal: right }) => {
                 left == right
             }
             _ => false,
@@ -750,9 +751,12 @@ pub fn prepare_explicit_lab_runner_for_offload(runner_id: &str) -> Result<()> {
     };
     match prepare_lab_runner_for_offload(&selection)? {
         LabRunnerPreparation::Ready { .. } => Ok(()),
-        LabRunnerPreparation::FallBackLocal { reason } => Err(Error::internal_unexpected(format!(
-            "explicit Lab runner preparation unexpectedly requested local fallback: {reason}"
-        ))),
+        LabRunnerPreparation::FallBackLocal { refusal } => {
+            Err(Error::internal_unexpected(format!(
+                "explicit Lab runner preparation unexpectedly requested local fallback: {}",
+                refusal.reason
+            )))
+        }
     }
 }
 
@@ -1112,6 +1116,37 @@ pub(super) fn fail_if_no_default_runner_accepts_jobs_with(
     ))
 }
 
+pub(super) fn refusal_runner_state(
+    status: &RunnerStatusReport,
+    ready: Option<bool>,
+    capacity: Option<usize>,
+) -> LabRefusalRunnerState {
+    let active_slots = (status.active_job_state == crate::RunnerActiveJobState::Available)
+        .then(|| status.capacity_held_job_count());
+    LabRefusalRunnerState {
+        connected: Some(status.connected),
+        ready,
+        active_slots,
+        free_slots: capacity
+            .zip(active_slots)
+            .map(|(limit, active)| limit.saturating_sub(active)),
+        daemon_version: status
+            .daemon_freshness
+            .as_ref()
+            .and_then(|report| report.daemon_version.clone())
+            .or_else(|| {
+                status
+                    .session
+                    .as_ref()
+                    .map(|session| session.homeboy_version.clone())
+            }),
+        last_seen_at: status
+            .session
+            .as_ref()
+            .and_then(|session| session.last_seen_at.clone()),
+    }
+}
+
 pub(super) fn lab_runner_availability_error(
     command_label: &str,
     selected: Option<&RunnerAvailability>,
@@ -1144,6 +1179,35 @@ pub(super) fn lab_runner_availability_error(
         .and_then(|freshness| freshness.runtime_paths.as_ref())
         .and_then(|paths| paths.pressure.clone());
 
+    let refusal = LabRefusal {
+        transient: !reasons.is_empty()
+            && reasons.iter().all(|reason| {
+                reason == "not_connected"
+                    || homeboy_core::substrate_wait::TRANSIENT_ADMISSION_REASONS
+                        .contains(&reason.as_str())
+            }),
+        refused_by: if reasons
+            .iter()
+            .any(|reason| matches!(reason.as_str(), "not_connected" | "stale_daemon"))
+        {
+            LabRefusingCheck::Readiness
+        } else if reasons.iter().any(|reason| {
+            matches!(
+                reason.as_str(),
+                "pressure" | "capacity_reached" | "capacity_unknown"
+            )
+        }) {
+            LabRefusingCheck::Capacity
+        } else {
+            LabRefusingCheck::Readiness
+        },
+        reason: message.clone(),
+        runner_state: selected_status
+            .map(|status| {
+                refusal_runner_state(status, Some(false), selected.and_then(|row| row.capacity))
+            })
+            .unwrap_or_default(),
+    };
     if reasons.iter().any(|reason| reason == "pressure") {
         let mut error = pressure
             .unwrap_or_default()
@@ -1151,7 +1215,11 @@ pub(super) fn lab_runner_availability_error(
         error.details["runner_availability"] = serde_json::json!({
             "selected": selected, "eligible": eligible, "reasons": reasons,
         });
-        return error;
+        return LabRefusal {
+            reason: error.message.clone(),
+            ..refusal
+        }
+        .attach(error, selected_runner_id.as_deref());
     }
 
     let stale_daemon_recovery = selected_status
@@ -1206,7 +1274,7 @@ pub(super) fn lab_runner_availability_error(
     if transient {
         error.retryable = Some(true);
     }
-    error
+    refusal.attach(error, selected_runner_id.as_deref())
 }
 
 fn sanitized_status_for_output(status: &RunnerStatusReport) -> RunnerStatusReport {
@@ -1337,22 +1405,18 @@ pub(super) fn prepare_lab_runner_for_offload_with(
         status = status_fn(&selection.runner_id)?;
     }
     if status.connected {
-        if let Some(reason) = connected_runner_not_ready_reason(&selection.runner_id, &status) {
+        if let Some(refusal) = connected_runner_not_ready(&selection.runner_id, &status) {
             let retryable = observation_unavailable(&status);
             if retryable {
                 crate::observation_health::record_observation_failure(
                     &selection.runner_id,
                     crate::observation_health::OBSERVATION_UNAVAILABLE,
-                    &reason,
+                    &refusal.reason,
                 );
             }
             return automatic_fallback_or_explicit_error(
                 selection,
-                reason,
-                format!(
-                    "Lab offload runner `{}` is connected but is not ready for remote execution",
-                    selection.runner_id
-                ),
+                refusal,
                 daemon_repair_command(&selection.runner_id, &status),
                 daemon_repair_action(&selection.runner_id, &status),
             )
@@ -1386,7 +1450,8 @@ pub(super) fn prepare_lab_runner_for_offload_with(
     })?;
     // Another concurrent handoff may have connected the runner while this one
     // waited; always re-check before creating another tunnel/session.
-    if status_fn(&selection.runner_id)?.connected {
+    status = status_fn(&selection.runner_id)?;
+    if status.connected {
         return Ok(LabRunnerPreparation::Ready {
             connect_authority: None,
         });
@@ -1398,24 +1463,43 @@ pub(super) fn prepare_lab_runner_for_offload_with(
         });
     }
 
-    let reason = report
-        .failure_message
-        .unwrap_or_else(|| "runner connection did not become ready".to_string());
+    let transient = !matches!(
+        report.failure_kind,
+        Some(
+            crate::RunnerFailureKind::RunnerCapabilityMissing
+                | crate::RunnerFailureKind::MissingRemoteHomeboy
+        )
+    );
+    let reason = report.failure_message.map_or_else(
+        || "not connected".to_string(),
+        |message| format!("not connected ({message})"),
+    );
 
     automatic_fallback_or_explicit_error(
         selection,
-        reason,
-        format!(
-            "Lab offload could not connect runner `{}` before execution",
-            selection.runner_id
-        ),
+        LabRefusal {
+            refused_by: if transient {
+                LabRefusingCheck::Readiness
+            } else {
+                LabRefusingCheck::Capability
+            },
+            transient,
+            reason,
+            runner_state: refusal_runner_state(&status, Some(false), None),
+        },
         format!(
             "Run `homeboy runner connect {}` for full diagnostics.",
             selection.runner_id
         ),
         None,
     )
-    .map_err(transient_connect_refusal)
+    .map_err(|error| {
+        if transient {
+            transient_connect_refusal(error)
+        } else {
+            error
+        }
+    })
 }
 
 /// A runner that is configured but momentarily unreachable or unobserved is a
@@ -1441,17 +1525,16 @@ fn handoff_connect_lock(runner_id: &str) -> Result<Arc<Mutex<()>>> {
 
 fn automatic_fallback_or_explicit_error(
     selection: &LabRunnerSelection,
-    reason: String,
-    explicit_message: String,
+    refusal: LabRefusal,
     remediation: String,
     action: Option<ExecutableAction>,
 ) -> Result<LabRunnerPreparation> {
     match selection.source {
-        LabRunnerSelectionSource::Default => Ok(LabRunnerPreparation::FallBackLocal { reason }),
+        LabRunnerSelectionSource::Default => Ok(LabRunnerPreparation::FallBackLocal { refusal }),
         LabRunnerSelectionSource::Explicit => {
             let error = Error::validation_invalid_argument(
                 "runner",
-                format!("{explicit_message}: {reason}"),
+                &refusal.reason,
                 Some(selection.runner_id.clone()),
                 Some(vec![
                     remediation,
@@ -1459,6 +1542,7 @@ fn automatic_fallback_or_explicit_error(
                         .to_string(),
                 ]),
             );
+            let error = refusal.attach(error, Some(&selection.runner_id));
             Err(action.map_or(error.clone(), |action| error.with_action(action)))
         }
     }
@@ -1471,12 +1555,17 @@ fn observation_unavailable(status: &RunnerStatusReport) -> bool {
         .is_some_and(|report| report.is_observation_unavailable())
 }
 
-fn connected_runner_not_ready_reason(
-    runner_id: &str,
-    status: &RunnerStatusReport,
-) -> Option<String> {
+fn connected_runner_not_ready(runner_id: &str, status: &RunnerStatusReport) -> Option<LabRefusal> {
+    let refusal = |transient, reason| {
+        Some(LabRefusal {
+            refused_by: LabRefusingCheck::Readiness,
+            transient,
+            reason,
+            runner_state: refusal_runner_state(status, Some(false), None),
+        })
+    };
     if status.session.is_none() {
-        return Some(format!(
+        return refusal(true, format!(
             "connected runner `{runner_id}` has no connected daemon session; reconnect it with `homeboy runner connect {runner_id}`"
         ));
     }
@@ -1485,21 +1574,24 @@ fn connected_runner_not_ready_reason(
         .as_ref()
         .filter(|report| report.is_observation_unavailable())
     {
-        return Some(format!(
-            "connected runner `{runner_id}` is degraded: {}; {}",
-            crate::observation_health::OBSERVATION_UNAVAILABLE,
-            report
-                .ownership_evidence
-                .as_deref()
-                .unwrap_or("runner observation did not complete")
-        ));
+        return refusal(
+            true,
+            format!(
+                "connected runner `{runner_id}` is degraded: {}; {}",
+                crate::observation_health::OBSERVATION_UNAVAILABLE,
+                report
+                    .ownership_evidence
+                    .as_deref()
+                    .unwrap_or("runner observation did not complete")
+            ),
+        );
     }
     if let Some(report) = status
         .daemon_freshness
         .as_ref()
         .filter(|report| report.has_terminal_recovery_ownership_blocker())
     {
-        return Some(format!(
+        return refusal(false, format!(
             "connected runner `{runner_id}` daemon recovery is blocked because typed ownership evidence is insufficient: {}",
             report
                 .ownership_evidence
@@ -1510,11 +1602,11 @@ fn connected_runner_not_ready_reason(
     if let Some(warning) = status.admission_blocking_stale_daemon() {
         let restart = daemon_repair_command(runner_id, status);
         if !warning.stale_runtime_paths.is_empty() || !warning.changed_runtime_paths.is_empty() {
-            return Some(format!(
+            return refusal(false, format!(
                 "connected runner `{runner_id}` daemon runtime is stale after runner-side rebuilds or path changes; restart the active daemon with `{restart}`"
             ));
         }
-        return Some(format!(
+        return refusal(false, format!(
             "connected runner `{runner_id}` daemon is stale (severity={}): {}; refresh with `{restart}`",
             warning.severity, warning.message
         ));
@@ -1523,7 +1615,7 @@ fn connected_runner_not_ready_reason(
     let session = status.session.as_ref()?;
     match session.mode {
         RunnerTunnelMode::DirectSsh if session.local_url.as_deref().unwrap_or("").is_empty() => {
-            Some(format!(
+            refusal(true, format!(
                 "direct SSH runner `{runner_id}` has no local daemon URL; reconnect it with `homeboy runner connect {runner_id}`"
             ))
         }
@@ -1757,7 +1849,10 @@ mod daemon_repair_step_tests {
         );
 
         assert_eq!(error.code, ErrorCode::RunnerCapacityBusy);
-        assert!(error.message.starts_with("Lab homeboy-lab busy"));
+        assert!(error
+            .message
+            .starts_with("homeboy-lab refused: Lab homeboy-lab busy"));
+        assert_eq!(error.details["refused_by"], "capacity");
         assert_eq!(error.details["runner_id"], "homeboy-lab");
         assert_eq!(error.details["retry_after_seconds"], 30);
         let recorded = &error.details["runner_availability"];
@@ -1943,9 +2038,11 @@ mod daemon_repair_step_tests {
         // needs a real connected session to reach it.
         report.session = Some(crate::test_support::direct_ssh_session("lease-terminal"));
 
-        let reason = connected_runner_not_ready_reason("homeboy-lab", &report)
+        let refusal = connected_runner_not_ready("homeboy-lab", &report)
             .expect("terminal ownership blocks preparation");
 
+        assert!(!refusal.transient);
+        let reason = refusal.reason;
         assert!(reason.contains("typed ownership evidence is insufficient"));
         assert!(reason.contains("ambiguous remote daemon candidates"));
         assert!(!reason.contains("restart the active daemon"));

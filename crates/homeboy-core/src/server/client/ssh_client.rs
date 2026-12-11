@@ -337,14 +337,14 @@ impl SshClient {
         &self,
         per_probe: Duration,
         overall: Duration,
-        progress_prefix: impl Into<String>,
+        progress_prefix: Option<&str>,
     ) -> ProbeLimitsGuard {
         ACTIVE_PROBE_LIMITS.with(|limits| {
             limits.borrow_mut().push(ProbeLimits {
                 per_probe,
                 overall,
                 started: Instant::now(),
-                progress_prefix: progress_prefix.into(),
+                progress_prefix: progress_prefix.map(str::to_owned),
                 timed_out: Arc::new(Mutex::new(Vec::new())),
             });
         });
@@ -983,7 +983,7 @@ pub(crate) struct ProbeLimits {
     per_probe: Duration,
     overall: Duration,
     started: Instant,
-    progress_prefix: String,
+    progress_prefix: Option<String>,
     timed_out: Arc<Mutex<Vec<BoundedProbeTimeout>>>,
 }
 
@@ -1018,7 +1018,12 @@ impl ProbeLimits {
         } else {
             (self.per_probe, "runner_doctor.probe_timeout")
         };
-        eprintln!("[{}] probing: {}", self.progress_prefix, command);
+        if let Some(prefix) = &self.progress_prefix {
+            eprintln!(
+                "[{prefix}] probing: {}",
+                crate::redaction::redact_string(command)
+            );
+        }
         if timeout.is_zero() {
             self.record_timeout(command, reason_code);
             return CommandOutput {
@@ -1221,7 +1226,7 @@ mod bounded_probe_tests {
         let _limits = localhost_client().scoped_probe_limits(
             Duration::from_millis(50),
             Duration::from_secs(1),
-            "test doctor",
+            None,
         );
         let client = localhost_client();
 
@@ -1251,11 +1256,8 @@ mod bounded_probe_tests {
             .expect("create FIFO")
             .success());
         let client = localhost_client();
-        let _limits = client.scoped_probe_limits(
-            Duration::from_millis(50),
-            Duration::from_secs(1),
-            "test doctor",
-        );
+        let _limits =
+            client.scoped_probe_limits(Duration::from_millis(50), Duration::from_secs(1), None);
 
         let output = client.execute(&format!(
             "(exec 3<>{}; printf child-ready; read release <&3; touch {}) & wait",
@@ -1286,7 +1288,7 @@ mod bounded_probe_tests {
         let _limits = client.scoped_probe_limits(
             Duration::from_millis(100),
             Duration::from_millis(200),
-            "test doctor",
+            None,
         );
 
         let output = client.execute("printf unreachable");

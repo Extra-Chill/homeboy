@@ -24,6 +24,7 @@ fn workflow_job_stall_watchdog_reports_and_only_settles_proven_runs() {
             WorkflowRunOutcome::Settled {
                 outcome: "failed".into(),
                 reason: Some("budget_exhausted".into()),
+                blocker_code: None,
                 recovery: None,
             },
             1_801_000,
@@ -1088,7 +1089,7 @@ fn a_dead_daemons_workflow_is_adopted_once_and_resumes_in_place() {
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             let status = workflow_status(&restarted, &request.instance).unwrap();
-            if status["steps"]["hold"]["phase"] == "awaiting_approval" {
+            if status["steps"]["hold"]["status"] == "awaiting_approval" {
                 break;
             }
             assert!(Instant::now() < deadline, "{status}");
@@ -1240,7 +1241,7 @@ fn approval_waits_for_a_recorded_approval() {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let status = workflow_status(&store, &request.instance).unwrap();
-            if status["steps"]["ship"]["phase"] == "awaiting_approval" {
+            if status["steps"]["ship"]["status"] == "awaiting_approval" {
                 assert_eq!(
                     status["steps"]["ship"]["prompt"],
                     format!("ship {}?", request.instance)
@@ -1293,7 +1294,7 @@ fn approval_decisions_route_branches_and_template_feedback() {
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
                 let status = workflow_status(&store, &request.instance).unwrap();
-                if status["steps"]["review"]["phase"] == "awaiting_approval" {
+                if status["steps"]["review"]["status"] == "awaiting_approval" {
                     break;
                 }
                 assert!(Instant::now() < deadline, "{status}");
@@ -1572,6 +1573,7 @@ fn a_cook_step_that_exits_without_recording_its_run_fails() {
             Some(WorkflowRunOutcome::Settled {
                 outcome: "succeeded".to_string(),
                 reason: None,
+                blocker_code: None,
                 recovery: None,
             }),
             FinishedStatus::Succeeded
@@ -1638,7 +1640,7 @@ fn workflow_recovery_settles_a_terminal_foreach_job_with_a_pending_cook() {
         let after = workflow_status(&restarted, &request.instance).unwrap();
         assert_eq!(after["steps"]["cook"]["items"][0]["phase"], "done");
         assert_eq!(after["steps"]["cook"]["items"][0]["outcome"], "failed");
-        assert_eq!(after["steps"]["cook"]["phase"], "done");
+        assert_eq!(after["steps"]["cook"]["status"], "failed");
         assert_eq!(after["steps"]["after"]["outcome"], "succeeded");
     });
 }
@@ -1674,6 +1676,7 @@ fn a_failed_cook_item_error_carries_the_cooks_terminal_reason() {
                 WorkflowRunOutcome::Settled {
                     outcome: "failed".to_string(),
                     reason: Some("gate `cargo-test` failed".to_string()),
+                    blocker_code: None,
                     recovery: None,
                 }
             } else {
@@ -1699,27 +1702,39 @@ fn a_failed_cook_item_error_carries_the_cooks_terminal_reason() {
 
 /// #20478: a batch whose member Cooks all end recoverable ends `recoverable`,
 /// not `failed`: each member keeps the command that recovers it, members stay
-/// silent while their instance runs, and the instance's end is the one
-/// notification, naming every member and its recover command.
+/// silent while their instance runs, and the instance's end announces one
+/// notification per blocker, naming every affected Cook and its recover command.
 #[test]
-fn a_workflow_whose_cooks_are_all_recoverable_ends_recoverable_with_one_notification() {
-    with_isolated_home(|_| {
+fn a_recoverable_cook_batch_announces_each_blocker_once() {
+    with_isolated_home(|home| {
         let store = JobStore::open_without_reconciliation(crate::paths::observation_db().unwrap())
             .unwrap()
             .with_daemon_lease("workflow-recoverable-test".to_string());
-        let request = request(
+        let delivered = home.path().join("deliveries.jsonl");
+        let mut manifest: homeboy_extension_contract::ExtensionManifest = serde_json::from_value(json!({
+            "name": "Batch transport", "version": "1.0.0",
+            "notification_transports": [{
+                "schema": homeboy_extension_contract::notification_transport_config::NOTIFICATION_TRANSPORT_SCHEMA,
+                "id": "batch.test",
+                "command": ["/bin/sh", "-c", format!("printf '%s\\n' \"$HOMEBOY_NOTIFY_PAYLOAD\" >> '{}'", delivered.display())]
+            }]
+        })).unwrap();
+        manifest.id = "batch-test".into();
+        crate::config::save(&manifest).unwrap();
+        let mut request = request(
             json!({
                 "schema": "homeboy/workflow/v1",
                 "id": "cook-recoverable",
                 "steps": [
-                    {"id": "prepare", "exec": sh(
-                        "printf '{\"children\":[{\"n\":1},{\"n\":2}]}' > \"$HOMEBOY_STEP_OUTPUT\"")},
-                    {"id": "cook", "needs": ["prepare"],
-                     "foreach": "{{steps.prepare.output/children}}",
-                     "cook": {"prompt": "fix {{item.n}}"}}
+                    {"id": "cook", "max_parallel": 1,
+                     "foreach": (1..=4).map(|n| json!({"task_url": format!("https://example.test/issues/{n}")})).collect::<Vec<_>>(),
+                     "cook": {"prompt": "fix {{item.task_url}}"}}
                 ]
             }),
             Path::new("/"),
+        );
+        request.notification_route = Some(
+            crate::notification_route::NotificationRoute::new("batch.test", "thread").unwrap(),
         );
         let instance = request.instance.clone();
         let prefix = instance.clone();
@@ -1727,14 +1742,21 @@ fn a_workflow_whose_cooks_are_all_recoverable_ends_recoverable_with_one_notifica
             if cook_id.starts_with(&prefix) {
                 WorkflowRunOutcome::Settled {
                     outcome: "candidate_recoverable".to_string(),
-                    reason: Some("gate_baseline_red".to_string()),
+                    reason: Some(format!("{cook_id}: recovery required")),
+                    blocker_code: Some(
+                        match cook_id.ends_with("-n3-a1") {
+                            true => "base_conflict",
+                            false => "gate_baseline_red",
+                        }
+                        .into(),
+                    ),
                     recovery: Some(format!("homeboy agent-task recover {cook_id} --regate")),
                 }
             } else {
                 WorkflowRunOutcome::Unknown
             }
         }));
-        let members = [0, 1].map(|index| format!("{instance}-cook-i1-n{index}-a1"));
+        let members = [0, 1, 2, 3].map(|index| format!("{instance}-cook-i1-n{index}-a1"));
         let job_id = admit(&store, &request);
         assert!(announced_by_live_instance(&members[0]));
         crate::daemon::start_controller_job(job_id, &store).unwrap();
@@ -1764,24 +1786,40 @@ fn a_workflow_whose_cooks_are_all_recoverable_ends_recoverable_with_one_notifica
             .get_run(&instance)
             .unwrap()
             .expect("the instance records its run");
-        let notifications =
-            crate::daemon::completion_notifications(vec![(instance.clone(), Some(run))]);
-        assert_eq!(notifications.len(), 1);
-        let payload = notifications[0].0.payload.clone().expect("payload");
-        let recovers = payload
-            .actions
-            .iter()
-            .filter(|action| action.command.ends_with("--regate"))
-            .map(|action| action.command.clone())
-            .collect::<Vec<_>>();
-        assert_eq!(
-            recovers,
-            members.map(|member| format!("homeboy agent-task recover {member} --regate"))
-        );
-        assert!(payload
-            .facts
-            .iter()
-            .any(|fact| fact.label == "Stopped as" && fact.value == "recoverable"));
+        // Replaying the terminal checkpoint cannot resend either group, and
+        // the generic notifier must not also send a pass-wide alert.
+        let messages = std::fs::read_to_string(&delivered).unwrap();
+        super::super::workflow_notify::announce_cook_attention(&run);
+        assert_eq!(std::fs::read_to_string(delivered).unwrap(), messages);
+        assert!(crate::daemon::completion_notifications(vec![(instance, Some(run))]).is_empty());
+        let payloads: Vec<crate::notification_payload::NotifyPayload> = messages
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(payloads.len(), 2, "{messages}");
+        for (payload, expected) in payloads.iter().zip([&members[3..], &members[..3]]) {
+            assert_eq!(
+                payload.kind,
+                crate::notification_payload::NotifyEventKind::NeedsAttention
+            );
+            let body = payload.render_body();
+            for (index, member) in members.iter().enumerate() {
+                let included = expected.contains(member);
+                assert_eq!(body.contains(member), included, "{body}");
+                assert_eq!(
+                    body.contains(&format!("https://example.test/issues/{}", index + 1)),
+                    included,
+                    "{body}"
+                );
+            }
+            for member in expected {
+                let command = format!("homeboy agent-task recover {member} --regate");
+                assert!(payload
+                    .actions
+                    .iter()
+                    .any(|action| action.command == command));
+            }
+        }
     });
 }
 
@@ -2054,7 +2092,7 @@ fn upgrade_runs_the_edited_step_without_rerunning_completed_steps() {
         let job = admit(&store, &admitted);
         crate::daemon::start_controller_job(job, &store).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
-        while workflow_status(&store, &admitted.instance).unwrap()["steps"]["one"]["phase"]
+        while workflow_status(&store, &admitted.instance).unwrap()["steps"]["one"]["status"]
             != "running"
         {
             assert!(Instant::now() < deadline, "step `one` never started");

@@ -114,6 +114,10 @@ pub(super) enum PreProviderRetry {
     Stop,
 }
 
+pub(super) fn lab_admission_wait_exhausted(details: &Value) -> bool {
+    details["lab_admission_wait_exhausted"] == true
+}
+
 /// Durable evidence is stronger than an exit code: only a failed attempt
 /// with no provider or remote owner may be automatically replaced.
 pub(super) fn durable_transient_pre_execution_failure(
@@ -121,6 +125,7 @@ pub(super) fn durable_transient_pre_execution_failure(
 ) -> bool {
     let failure = &record.metadata["pre_execution_failure"];
     record.state() == homeboy_lifecycle_contract::RunExecutionState::Failed
+        && !lab_admission_wait_exhausted(&failure["details"])
         && failure["retryable"] == true
         && failure["failure_classification"] == "transient"
         && failure["provider_executions_consumed"] == 0
@@ -149,7 +154,9 @@ pub(super) fn pre_provider_retry(
     error: &Error,
     failure: &PreExecutionFailureDetails,
 ) -> PreProviderRetry {
-    if homeboy_runner_contract::find_resource_guard_stop(&error.details).is_some() {
+    if lab_admission_wait_exhausted(&error.details)
+        || homeboy_runner_contract::find_resource_guard_stop(&error.details).is_some()
+    {
         PreProviderRetry::Stop
     } else if transient_infrastructure_failure(error) {
         PreProviderRetry::Wait
@@ -305,7 +312,8 @@ pub(super) fn pre_artifact_interruption_phase(
 /// command's terminal result with a zero exit code.
 pub(super) fn runner_reported_success(record: &agent_task_lifecycle::AgentTaskRunRecord) -> bool {
     record.metadata["runner_job_status"] == "succeeded"
-        && agent_task_lifecycle::RunnerJobTerminal::of(record)
+        && record
+            .runner_job_terminal()
             .is_some_and(|terminal| terminal.result_exit_succeeded())
 }
 
@@ -651,6 +659,23 @@ mod tests {
         let context = homeboy_core::test_support::HermeticTestContext::new();
         let store = AgentTaskLifecycleStore::new(context.path_roots());
         let command = vec!["homeboy".to_string(), "agent-task".to_string()];
+        // Project a real aggregate from large run-plan stdout. The diagnostic
+        // padding belongs only to the transport payload, not the aggregate.
+        let stdout = serde_json::to_string_pretty(&json!({
+            "schema": "homeboy/command-result/v3",
+            "command": "agent-task",
+            "success": true,
+            "exit_code": 0,
+            "data": {
+                "schema": "homeboy/agent-task-aggregate/v1",
+                "plan_id": "cook-homeboy",
+                "totals": {"queued": 1, "succeeded": 1, "skipped": 0},
+                "outcomes": [{"task_id": "cook-homeboy", "status": "succeeded"}],
+                "runner_diagnostic_output": "runner diagnostic line\n".repeat(4000),
+            },
+        }))
+        .unwrap();
+        assert!(stdout.len() >= 80 * 1024);
         let cases = [
             (
                 "lab-run-20498-failed",
@@ -669,7 +694,10 @@ mod tests {
                 "lab-run-20498-succeeded",
                 runner_snapshot(
                     JobStatus::Succeeded,
-                    (JobEventKind::Result, json!({"exit_code": 0, "stdout": ""})),
+                    (
+                        JobEventKind::Result,
+                        json!({"exit_code": 0, "status": "succeeded", "stdout": stdout}),
+                    ),
                 ),
             ),
         ];
@@ -710,6 +738,12 @@ mod tests {
         );
         assert!(!super::runner_reported_success(&failed));
         let succeeded = store.read_record("lab-run-20498-succeeded").unwrap();
+        assert_eq!(
+            succeeded.state(),
+            homeboy_lifecycle_contract::RunExecutionState::Succeeded
+        );
+        let aggregate = store.read_aggregate("lab-run-20498-succeeded").unwrap();
+        assert_eq!(aggregate.outcomes[0].task_id, "cook-homeboy");
         assert!(super::runner_reported_success(&succeeded));
         assert!(crate::orchestration::runner_job_failure_blocker(&succeeded).is_none());
     }

@@ -39,6 +39,7 @@ pub struct RunnerDoctorOptions {
     pub agent_selector: Option<String>,
     pub scope: RunnerDoctorScope,
     pub repair: bool,
+    pub verbose: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -262,15 +263,76 @@ pub(crate) fn output_projection(mut report: RunnerDoctorOutput, full: bool) -> s
     ensure_failure(&mut report);
     let environment =
         homeboy::runner::runners::RunnerDiscoveryService::environment(&report.runner_id).ok();
-    let mut value = serde_json::to_value(&report).unwrap_or(serde_json::Value::Null);
+    let mut value = if full {
+        serde_json::to_value(&report).unwrap_or(serde_json::Value::Null)
+    } else {
+        compact_projection(&report)
+    };
     value["environment"] = serde_json::json!(environment);
+    value["verdict"] = serde_json::json!(health_verdict(&report));
     if full {
-        return homeboy::core::redaction::redact_json(&value);
+        homeboy::core::redaction::redact_json(&value)
+    } else {
+        bounded_projection_envelope(value)
     }
+}
 
-    let mut compact = compact_projection(&report);
-    compact["environment"] = serde_json::json!(environment);
-    bounded_projection_envelope(compact)
+fn health_verdict(report: &RunnerDoctorOutput) -> String {
+    use super::health;
+
+    let id = &report.runner_id;
+    if report.status == RunnerDoctorStatus::Error {
+        let check = report
+            .checks
+            .iter()
+            .find(|check| check.status == RunnerDoctorStatus::Error);
+        let fix = report
+            .failure
+            .as_ref()
+            .and_then(|failure| failure.next_actions.first());
+        return health::unhealthy_verdict(
+            id,
+            check.map_or("readiness", |check| check.id.as_str()),
+            check.map_or("Runner readiness could not be verified", |check| {
+                check.message.as_str()
+            }),
+            &fix.map_or_else(
+                || health::inspect_command(id),
+                |action| action.command.clone(),
+            ),
+        );
+    }
+    if let Some(summary) = &report.admission_summary {
+        let version = report
+            .daemon_recovery
+            .as_ref()
+            .and_then(|report| report.daemon_version.as_deref());
+        let capacity = report
+            .runner
+            .registry
+            .as_ref()
+            .and_then(|runner| runner.concurrency_limit);
+        return health::admission_verdict(summary, version, capacity);
+    }
+    if report.runner.target_type == "local" {
+        health::local_verdict(id)
+    } else {
+        health::unhealthy_verdict(
+            id,
+            "connection",
+            "Runner daemon connection could not be verified",
+            &health::inspect_command(id),
+        )
+    }
+}
+
+fn lab_capacity_observation(report: &RunnerDoctorOutput) -> Option<serde_json::Value> {
+    report
+        .checks
+        .iter()
+        .find(|check| check.id == "lab_capacity")
+        .and_then(|check| check.details.get("observation"))
+        .and_then(|value| serde_json::from_str(value).ok())
 }
 
 fn compact_projection(report: &RunnerDoctorOutput) -> serde_json::Value {
@@ -345,10 +407,7 @@ fn compact_projection(report: &RunnerDoctorOutput) -> serde_json::Value {
         .collect::<Vec<_>>();
     let projection = serde_json::json!({
         "schema": "homeboy/runner-doctor/v1",
-        "lab_capacity": report.checks.iter().find(|check| check.id == "lab_capacity")
-            .and_then(|check| check.details.get("observation"))
-            .and_then(|value| serde_json::from_str::<serde_json::Value>(value).ok())
-            .map(|value| compact_lab_capacity(&value)),
+        "lab_capacity": lab_capacity_observation(report).map(|value| compact_lab_capacity(&value)),
         "command": report.command,
         "runner_id": runner_id,
         "runner": compact_runner_summary(&report.runner),
@@ -653,6 +712,7 @@ fn bounded_projection_envelope(projection: serde_json::Value) -> serde_json::Val
             "command": "runner.doctor",
             "status": "error",
             "failure": failure,
+            "verdict": projection.get("verdict"),
             "operator_summary": {
                 "identity": "runner doctor",
                 "state": "blocked",
@@ -703,7 +763,23 @@ fn projection_envelope_bytes(payload: &serde_json::Value) -> homeboy::core::Resu
     run.stdout_bytes()
 }
 
-pub(crate) fn compact_command_run(
+pub(crate) fn command_run(
+    stdout_result: homeboy::core::Result<serde_json::Value>,
+    exit_code: i32,
+) -> CommandRun {
+    if crate::commands::utils::response::human_output() {
+        if let Some(text) = stdout_result.as_ref().ok().and_then(render_verdict) {
+            return CommandRun::from_raw_stdout("runner", Ok(text), exit_code, Some(stdout_result));
+        }
+    }
+    compact_command_run(stdout_result, exit_code)
+}
+
+fn render_verdict(payload: &serde_json::Value) -> Option<String> {
+    Some(format!("{}\n", payload.get("verdict")?.as_str()?))
+}
+
+fn compact_command_run(
     stdout_result: homeboy::core::Result<serde_json::Value>,
     exit_code: i32,
 ) -> CommandRun {
@@ -941,6 +1017,7 @@ fn runner_summary(
         registry: runner.map(|runner| types::RunnerRegistrySummary {
             id: runner.id.clone(),
             kind: runner.kind.clone(),
+            concurrency_limit: runner.settings.concurrency_limit,
         }),
         server: server.map(|server| types::RunnerServerSummary {
             id: server.id.clone(),

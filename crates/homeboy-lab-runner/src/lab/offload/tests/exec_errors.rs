@@ -316,11 +316,16 @@ fn capability_fallback_with_opt_in_runs_locally_and_persists_the_outcome() {
         .expect("explicit fallback opt-in allows a local run");
 
         let LabOffloadOutcome::RunLocal {
-            messages, metadata, ..
+            refusal,
+            messages,
+            metadata,
+            ..
         } = outcome
         else {
             panic!("expected local fallback");
         };
+        assert!(!refusal.transient);
+        assert_eq!(refusal.reason, "runner capability preflight failed");
         assert!(messages[0].contains("running locally"));
         assert_eq!(metadata.expect("metadata")["status"], "fallback");
         let record = homeboy_agents::agent_task_lifecycle::reconcile_status("fallback-run")
@@ -437,7 +442,7 @@ fn timed_fallback_preserves_agent_task_target_for_the_verified_local_outcome() {
 
         assert!(matches!(
             outcome,
-            homeboy_core::lab_routing::LabRouteOutcome::RunLocal
+            homeboy_core::lab_routing::LabRouteOutcome::RunLocal(_)
         ));
         let record = homeboy_agents::agent_task_lifecycle::reconcile_status("timed-fallback")
             .expect("durable fallback run");

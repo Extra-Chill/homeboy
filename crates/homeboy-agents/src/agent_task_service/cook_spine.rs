@@ -1,6 +1,7 @@
 //! Cook orchestration spine, moved whole without reordering.
 
 use super::cook::*;
+use super::cook_pre_execution::{cook_stop_reason, refusal_message};
 use homeboy_core::cook_status::GateVerdict;
 
 /// What Cook admission hands the attempt loop: the effective request and
@@ -65,7 +66,14 @@ fn resolve_cook_admission(
     project_controller_owned_gate_contract(&mut options);
     project_initial_finalizing_review_form_contract(&mut options)?;
     project_attempt_prompt_template(&mut options);
-    validate_reviewer_visible_gates(&options.gates.verify, Some(&options.identity.cook_id))?;
+    validate_reviewer_visible_gates(
+        options
+            .gates
+            .verify
+            .iter()
+            .map(|program| ("--verify", program.as_str())),
+        Some(&options.identity.cook_id),
+    )?;
     // A configured provider is controller authority. Resolve it before an
     // external runner can spend a provider attempt; explicit transports are
     // caller-owned overrides and retain their existing behavior.
@@ -676,7 +684,11 @@ fn admit_cook_spine(
                     disposition: CookDisposition::Terminal,
                     attempts: Vec::new(),
                     finalization: None,
-                    stop_reason: Some(error.to_string()),
+                    stop_reason: Some(cook_stop_reason(
+                        "Cook cancelled before the agent started",
+                        &refusal_message(&error),
+                        "No recovery is needed unless you want to restart the task",
+                    )),
                     exit_code: 1,
                     invocation_latest_run_id: Some(&options.identity.initial_run_id),
                 })));
@@ -871,18 +883,33 @@ fn admit_cook_spine(
             )));
         }
     }
-    // Only strict policy needs a baseline verdict before provider dispatch.
-    if options.gates.baseline_policy == crate::agent_task_gate::BaselinePolicy::Strict
+    if !persisted_finalization && !verification_pending_continuation {
+        let run_id = &options.identity.initial_run_id;
+        if let Ok(record) = lifecycle_store.read_record(run_id) {
+            let evidence = &record.metadata["cook_gate_baseline"];
+            if let Some(reason) = evidence.as_array().into_iter().flatten().find_map(|gate| {
+                super::cook_baseline::baseline_red_reason(gate, gate["base_sha"].as_str()?)
+            }) {
+                return Ok(ControlFlow::Break(stop_on_red_base(
+                    stores,
+                    &options,
+                    run_id,
+                    Vec::new(),
+                    evidence,
+                    reason,
+                )?));
+            }
+        }
+    }
+    if !persisted_finalization
         && !verification_pending_continuation
-        && (options
-            .gates
-            .verify
-            .iter()
-            .any(|command| crate::agent_task_gate::base_explainable(command, &options.gates.repro))
-            || !options.gates.private_verify.is_empty()
-            || options.gates.test_execution_plan.is_some())
+        && cook_attempt_needs_execution_with_store(
+            lifecycle_store,
+            &options.identity.initial_run_id,
+        )
+        && super::cook_baseline::has_base_gates(&options.gates)
     {
-        if let Some(base) = pinned_cook_base_sha(&options) {
+        if let Some(base) = cook_gate_base_sha(&options) {
             let admission = run_cook_startup_phase(
                 lifecycle_store,
                 durable_observer,
@@ -919,14 +946,21 @@ fn admit_cook_spine(
                 },
             );
             let admission = match admission {
-                Err(error) if error.code == homeboy_core::ErrorCode::DependencyHydrationFailed => {
+                Err(error) => {
+                    let phase = if error.code == homeboy_core::ErrorCode::DependencyHydrationFailed
+                    {
+                        "dependency_hydration"
+                    } else {
+                        "baseline_gate_admission"
+                    };
+                    let error = with_pre_execution_phase(error, phase);
                     let run_id = &options.identity.initial_run_id;
                     record_pre_execution_failure(
                         lifecycle_store,
                         &options.identity.initial_plan,
                         run_id,
                         &error,
-                        "dependency_hydration",
+                        phase,
                     )?;
                     let record = lifecycle_store.read_record(run_id)?;
                     return Ok(ControlFlow::Break(pre_execution_failure_report(
@@ -938,33 +972,28 @@ fn admit_cook_spine(
                         Some(run_id),
                     )));
                 }
-                result => result?,
+                Ok(admission) => admission,
             };
+            if let Some(reason) = admission
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find_map(|gate| super::cook_baseline::baseline_red_reason(gate, &base))
+            {
+                return Ok(ControlFlow::Break(stop_on_red_base(
+                    stores,
+                    &options,
+                    &options.identity.initial_run_id,
+                    Vec::new(),
+                    &admission,
+                    reason,
+                )?));
+            }
             lifecycle_store.record_metadata_value(
                 &options.identity.initial_run_id,
                 "cook_gate_baseline",
-                admission.clone(),
+                admission,
             )?;
-            if admission
-                .as_array()
-                .is_some_and(|gates| gates.iter().any(|gate| gate["status"] == "baseline_red"))
-            {
-                return Ok(ControlFlow::Break(
-                    stores.report(CookReportInput {
-                        cook_id: options.identity.cook_id.clone(),
-                        status: CookStatus::Failed,
-                        disposition: CookDisposition::Terminal,
-                        attempts: Vec::new(),
-                        finalization: None,
-                        stop_reason: Some(
-                            "baseline_red: strict baseline policy stopped before provider dispatch"
-                                .to_string(),
-                        ),
-                        exit_code: 1,
-                        invocation_latest_run_id: Some(&options.identity.initial_run_id),
-                    }),
-                ));
-            }
         }
     }
     // A repro must fail on the pinned base before any provider work starts;
@@ -1144,6 +1173,41 @@ fn admit_cook_spine(
         admission_identities,
         _materialization_capacity,
         _runtime_generation,
+    }))
+}
+
+fn cook_gate_base_sha(options: &CookRequest) -> Option<String> {
+    // A local checkout without an origin has no remote base pin. Its
+    // committed HEAD, not its dirty candidate, is the provider's base.
+    pinned_cook_base_sha(options).or_else(|| {
+        options
+            .workspace
+            .source_worktree_path
+            .as_deref()
+            .and_then(homeboy_core::git::head_sha)
+    })
+}
+
+fn stop_on_red_base(
+    stores: CookStores<'_>,
+    options: &CookRequest,
+    run_id: &str,
+    attempts: Vec<AgentTaskCookAttemptReport>,
+    evidence: &Value,
+    reason: String,
+) -> Result<AgentTaskRunResult<AgentTaskCookReport>> {
+    stores
+        .lifecycle
+        .record_metadata_value(run_id, "cook_gate_baseline", evidence.clone())?;
+    Ok(stores.report(CookReportInput {
+        cook_id: options.identity.cook_id.clone(),
+        status: CookStatus::BaselineRed,
+        disposition: CookDisposition::Terminal,
+        attempts,
+        finalization: None,
+        stop_reason: Some(reason),
+        exit_code: 1,
+        invocation_latest_run_id: Some(run_id),
     }))
 }
 
@@ -1880,13 +1944,18 @@ pub(super) fn run_cook_spine(
         &mut crate::agent_task_finalization::RealAgentTaskPrFinalizationBackend,
         stores,
     )?;
+    let reason = cook_stop_reason(
+        "Cook stopped retrying",
+        "the configured attempt budget ran out",
+        &format!("Inspect the last attempt with `homeboy agent-task diagnose {cook_id}`"),
+    );
     Ok(stores.report(CookReportInput {
         cook_id,
         status: CookStatus::RetriesExhausted,
         disposition: CookDisposition::Terminal,
         attempts,
         finalization: None,
-        stop_reason: Some("cook attempt budget exhausted".to_string()),
+        stop_reason: Some(reason),
         exit_code: 1,
         invocation_latest_run_id: Some(&run_id),
     }))
@@ -1971,7 +2040,8 @@ fn settle_failed_dispatch(
         // in-process admission wait is a wait, never a terminal failure
         // (#19858): the zero-execution attempt returns to resource admission
         // without spending provider or recovery budget.
-        _ if error.details.get("substrate_waited_seconds").is_some()
+        _ if !lab_admission_wait_exhausted(&error.details)
+            && error.details.get("substrate_waited_seconds").is_some()
             && homeboy_core::admission_verdict::AdmissionVerdict::for_error(&error).is_wait()
             && !provider_lookup_cancelled(lifecycle_store, &cook_id, &run_id)
             && agent_task_lifecycle::defer_cook_runtime_admission_in_store(
@@ -2012,7 +2082,9 @@ fn settle_failed_dispatch(
     });
     // A dispatch error can arrive after the agent's result. Do
     // not spend a transport retry on an already-executed attempt.
-    let retry = if super::cook_pre_execution::cook_attempt_reached_agent(lifecycle_store, &run_id) {
+    let retry = if super::cook_pre_execution::environment_repair(&error).is_some() {
+        PreProviderRetry::Stop
+    } else if super::cook_pre_execution::cook_attempt_reached_agent(lifecycle_store, &run_id) {
         if record
             .as_ref()
             .is_some_and(|record| record.state().is_terminal() && record.has_cook_agent_progress())
@@ -2026,16 +2098,17 @@ fn settle_failed_dispatch(
             record_pre_execution_failure(lifecycle_store, &plan, &run_id, &error, phase)?;
         }
         PreProviderRetry::Stop
-    } else if record
-        .as_ref()
-        .is_some_and(durable_transient_pre_execution_failure)
+    } else if !lab_admission_wait_exhausted(&error.details)
+        && record
+            .as_ref()
+            .is_some_and(durable_transient_pre_execution_failure)
         && (!transient_infrastructure_failure(&error)
             || error.details["observation_unavailable"] == true
                 && error.details.get("substrate_waited_seconds").is_some())
     {
         // A durable transient refusal (including one reported as
-        // validation) gets a bounded replacement. Do not restart
-        // an exhausted admission wait on the same run.
+        // validation) gets a bounded replacement, unless the Lab
+        // handoff already spent its admission budget.
         PreProviderRetry::Replace
     } else {
         pre_provider_retry(&error, &pre_execution_failure)
@@ -2057,20 +2130,35 @@ fn settle_failed_dispatch(
     };
     if transient {
         if !wait_out_transient_failure(lifecycle_store, &cook_id, started, exempt, &error) {
-            return Ok(ControlFlow::Break(pre_execution_failure_report(stores,
-                cook_id.clone(),
+            if provider_lookup_cancelled(lifecycle_store, &cook_id, &run_id) {
+                return Ok(ControlFlow::Break(stores.report(CookReportInput {
+                    cook_id,
+                    status: CookStatus::Cancelled,
+                    disposition: CookDisposition::Terminal,
+                    attempts,
+                    finalization: None,
+                    stop_reason: Some(cook_stop_reason(
+                        "Cook cancelled before the agent started",
+                        "the admission wait was cancelled",
+                        "No recovery is needed unless you want to restart the task",
+                    )),
+                    exit_code: 1,
+                    invocation_latest_run_id: Some(&run_id),
+                })));
+            }
+            let exhausted = cook_admission_exhausted(
+                format!(
+                    "the admission wait timed out after {}",
+                    super::cook_activity::format_duration(started.elapsed().as_secs())
+                ),
+                error,
+            );
+            return Ok(ControlFlow::Break(pre_execution_failure_report(
+                stores,
+                cook_id,
                 attempts,
                 pre_execution_failure,
-                Error::validation_invalid_argument(
-                    "transport_retry",
-                    format!(
-                        "semantic Cook attempt {attempt} waited {}s through transient infrastructure failures before provider start ({}); run `homeboy agent-task recover {cook_id}` once the substrate recovers",
-                        started.elapsed().as_secs(),
-                        error.message,
-                    ),
-                    Some(run_id.clone()),
-                    None,
-                ),
+                exhausted,
                 Some(&run_id),
             )));
         }
@@ -2078,18 +2166,13 @@ fn settle_failed_dispatch(
     } else if !transport_retry_available(store, &cook_id, attempt, exempt)?
         && !transport_admission_reset_available(record.as_ref())
     {
-        return Ok(ControlFlow::Break(pre_execution_failure_report(stores,
+        let exhausted = cook_admission_exhausted("no transport retries remain", error);
+        return Ok(ControlFlow::Break(pre_execution_failure_report(
+            stores,
             cook_id,
             attempts,
             pre_execution_failure,
-            Error::validation_invalid_argument(
-                "transport_retry",
-                format!(
-                    "pre-provider transport retry is exhausted for semantic Cook attempt {attempt}; repair the runner or controller transport before continuing"
-                ),
-                Some(run_id.clone()),
-                None,
-            ),
+            exhausted,
             Some(&run_id),
         )));
     }
@@ -2108,6 +2191,35 @@ fn settle_failed_dispatch(
         remediation_category_usage,
         transient_failures,
     }))
+}
+
+/// Report the end of admission without replacing the attempt's durable refusal.
+fn cook_admission_exhausted(outcome: impl std::fmt::Display, refusal: Error) -> Error {
+    let mut error = Error::new(
+        homeboy_core::ErrorCode::CookAdmissionExhausted,
+        format!("{outcome}; last refusal: {}", refusal_message(&refusal)),
+        Value::Null,
+    );
+    error.hints = refusal.hints;
+    if refusal.details["substrate_wait"] == "runner_connect" {
+        let runner_id = refusal.details["runner_id"].as_str().or_else(|| {
+            (refusal.details["field"] == "runner")
+                .then_some(refusal.details["id"].as_str())
+                .flatten()
+        });
+        if let Some(runner_id) = runner_id {
+            let command = format!("homeboy runner connect {runner_id}");
+            if !error.message.contains(&command)
+                && !error
+                    .hints
+                    .iter()
+                    .any(|hint| hint.message.contains(&command))
+            {
+                error = error.with_hint(format!("Reconnect the runner with `{command}`"));
+            }
+        }
+    }
+    error
 }
 
 /// A dispatched attempt's durable outcome, read back for its decision.
@@ -2136,6 +2248,32 @@ fn settle_cook_attempt(
     cursor: CookAttemptCursor,
 ) -> Result<ControlFlow<AgentTaskRunResult<AgentTaskCookReport>, CookAttemptCursor>> {
     let record = read_dispatched_attempt_record(scope, &cursor)?;
+    // Do not interrupt an accepted provider job. Consume a sibling's red
+    // verdict as soon as this attempt returns, before any follow-up dispatch.
+    if record.state().is_terminal() && !scope.verification_pending_continuation {
+        if let Some((gate, reason)) = super::cook_baseline::workflow_red_base(
+            scope.options,
+            scope.stores.lifecycle,
+            cook_gate_base_sha,
+        )? {
+            let mut attempts = cursor.attempts;
+            attempts.push(AgentTaskCookAttemptReport {
+                attempt: cursor.attempt,
+                run_id: cursor.run_id.clone(),
+                run_state: format!("{:?}", record.state()),
+                promotion: None,
+                feedback: None,
+            });
+            return Ok(ControlFlow::Break(stop_on_red_base(
+                scope.stores,
+                scope.options,
+                &cursor.run_id,
+                attempts,
+                &serde_json::json!([gate]),
+                reason,
+            )?));
+        }
+    }
     match observe_cook_attempt(scope, cursor, record)? {
         CookAttemptObservation::Settled(step) => Ok(step),
         CookAttemptObservation::Observed(cursor, observed) => {
@@ -2310,15 +2448,27 @@ fn observe_cook_attempt(
         )));
     }
     let failure = &record.metadata["pre_execution_failure"];
-    if failure["error_code"] == homeboy_core::ErrorCode::DependencyHydrationFailed.as_str() {
-        let error = Error::new(
+    let failure_code =
+        homeboy_core::ErrorCode::from_str(failure["error_code"].as_str().unwrap_or_default());
+    let terminal_dispatch_failure = if lab_admission_wait_exhausted(&failure["details"]) {
+        Some((
+            failure_code.unwrap_or(homeboy_core::ErrorCode::RunnerLabUnavailable),
+            "Lab admission wait expired",
+        ))
+    } else if failure_code == Some(homeboy_core::ErrorCode::DependencyHydrationFailed) {
+        Some((
             homeboy_core::ErrorCode::DependencyHydrationFailed,
-            failure["message"]
-                .as_str()
-                .unwrap_or("Lab dependency hydration failed"),
+            "Lab dependency hydration failed",
+        ))
+    } else {
+        None
+    };
+    if let Some((code, default_message)) = terminal_dispatch_failure {
+        let error = Error::new(
+            code,
+            failure["message"].as_str().unwrap_or(default_message),
             failure["details"].clone(),
-        )
-        .with_retryable(false);
+        );
         attempts.push(AgentTaskCookAttemptReport {
             attempt,
             run_id: run_id.clone(),
@@ -2826,6 +2976,28 @@ fn decide_cook_attempt(
                 crate::agent_task_provider::is_cargo_admission_failure(&diagnostic.class)
                     && diagnostic.data["pre_provider"] == Value::Bool(true)
             });
+        let credentials_rejected = record.state()
+            != homeboy_lifecycle_contract::RunExecutionState::Cancelled
+            && aggregate
+                .outcomes
+                .iter()
+                .any(crate::agent_task_provider::credentials_rejected);
+        if credentials_rejected {
+            lifecycle_store.mutate_record(&run_id, |record| {
+                record.metadata["cook_provider_auth_blocked"] = Value::Bool(true);
+                true
+            })?;
+            return Ok(ControlFlow::Break(stores.report(CookReportInput {
+                status: CookStatus::BlockedEnvironment,
+                disposition: CookDisposition::Terminal,
+                stop_reason: Some(format!("provider credentials were rejected; repair the configured credentials with `homeboy agent-task auth` (see `--help`), then run `homeboy agent-task recover {cook_id}`")),
+                cook_id,
+                attempts,
+                finalization: None,
+                exit_code: 1,
+                invocation_latest_run_id: Some(&run_id),
+            })));
+        }
         let status = if recorded_status == Some(CookStatus::PreExecutionFailure)
             || cargo_admission_failure.is_some()
         {
@@ -3315,24 +3487,42 @@ fn decide_cook_attempt(
         // differential-baseline comparison (no failure exists to
         // compare). Retry re-verifies from the existing candidate rather
         // than spending another provider execution.
-        // A gate that ran but failed for environment reasons names that
-        // gate and the recovery commands instead.
-        AgentTaskCookLoopStatus::Gate(GateVerdict::GateEnvironmentUnavailable) => {
+        AgentTaskCookLoopStatus::BlockedEnvironment
+        | AgentTaskCookLoopStatus::Gate(GateVerdict::GateEnvironmentUnavailable) => {
+            let blocked = feedback_status == AgentTaskCookLoopStatus::BlockedEnvironment;
             let environment_failure = feedback.failed_gates.iter().find(|gate| {
                 gate.classification
                     == crate::agent_task_gate::AgentTaskGateFailureClassification::Environment
             });
-            let stop_reason = match environment_failure {
-                    Some(failure) => format!(
-                        "stop: environment; gate `{}`: {}. Candidate preserved. After fixing the environment run `homeboy agent-task recover {cook_id} --regate` to re-gate, or `homeboy agent-task recover {cook_id} --candidate-ref HEAD` from the local candidate worktree.",
-                        failure.gate_id, failure.summary
+            let (status, stop_reason) = if blocked {
+                (
+                    CookStatus::BlockedEnvironment,
+                    cook_stop_reason(
+                        "Cook paused for an environment repair and kept the candidate",
+                        &feedback.quality.summary,
+                        &format!("After repairing the gate environment, run `homeboy agent-task recover {cook_id} --regate`"),
                     ),
-                    None => gate_environment_unavailable_stop_reason(&promotion, &cook_id),
-                };
+                )
+            } else {
+                (
+                    CookStatus::Gate(GateVerdict::GateEnvironmentUnavailable),
+                    match environment_failure {
+                        Some(failure) => cook_stop_reason(
+                            "Cook stopped verification and kept the candidate",
+                            &format!(
+                                "gate `{}` hit an environment failure: {}",
+                                failure.gate_id, failure.summary
+                            ),
+                            &format!("After fixing the environment, run `homeboy agent-task recover {cook_id} --regate`, or run `homeboy agent-task recover {cook_id} --candidate-ref HEAD` from the local candidate worktree"),
+                        ),
+                        None => gate_environment_unavailable_stop_reason(&promotion, &cook_id),
+                    },
+                )
+            };
             requeue_unpublished_feedback(lifecycle_store, &cook_id, &run_id)?;
             return Ok(ControlFlow::Break(stores.report(CookReportInput {
                 cook_id,
-                status: CookStatus::Gate(GateVerdict::GateEnvironmentUnavailable),
+                status,
                 disposition: CookDisposition::Terminal,
                 attempts,
                 finalization: None,
@@ -3389,6 +3579,20 @@ fn decide_cook_attempt(
                     invocation_latest_run_id: Some(&run_id),
                 })));
             };
+            if let Some((gate, reason)) = super::cook_baseline::workflow_red_base(
+                options,
+                lifecycle_store,
+                cook_gate_base_sha,
+            )? {
+                return Ok(ControlFlow::Break(stop_on_red_base(
+                    stores,
+                    options,
+                    &run_id,
+                    attempts,
+                    &serde_json::json!([gate]),
+                    reason,
+                )?));
+            }
             let budget_limit = budget_limit
                 .as_ref()
                 .expect("budget is initialized from the loaded attempt plan");
@@ -3455,32 +3659,37 @@ fn decide_cook_attempt(
                 &mut crate::agent_task_finalization::RealAgentTaskPrFinalizationBackend,
                 stores,
             )?;
-            return Ok(ControlFlow::Break(
-                stores.report(CookReportInput {
-                    cook_id,
-                    status: CookStatus::RetriesExhausted,
-                    disposition: CookDisposition::Terminal,
-                    attempts,
-                    finalization: None,
-                    stop_reason: Some(
-                        "deterministic gates stayed red after the configured attempt budget"
-                            .to_string(),
-                    ),
-                    exit_code: 1,
-                    invocation_latest_run_id: Some(&run_id),
-                }),
-            ));
+            let reason = cook_stop_reason(
+                "Cook stopped retrying",
+                "the gates still failed after the configured attempt budget ran out",
+                &format!("Inspect the gate failures with `homeboy agent-task diagnose {cook_id}`"),
+            );
+            return Ok(ControlFlow::Break(stores.report(CookReportInput {
+                cook_id,
+                status: CookStatus::RetriesExhausted,
+                disposition: CookDisposition::Terminal,
+                attempts,
+                finalization: None,
+                stop_reason: Some(reason),
+                exit_code: 1,
+                invocation_latest_run_id: Some(&run_id),
+            })));
         }
         // The cook loop reports a red patched candidate as a retry
         // decision; a bare gate-failed verdict is terminal.
         AgentTaskCookLoopStatus::Gate(GateVerdict::GateFailed) => {
+            let reason = cook_stop_reason(
+                "Cook stopped without publishing",
+                "deterministic gates rejected the candidate",
+                &format!("Inspect the gate failures with `homeboy agent-task diagnose {cook_id}`"),
+            );
             return Ok(ControlFlow::Break(stores.report(CookReportInput {
                 cook_id,
                 status: CookStatus::Gate(GateVerdict::GateFailed),
                 disposition: CookDisposition::Terminal,
                 attempts,
                 finalization: None,
-                stop_reason: Some("deterministic gates rejected the candidate".to_string()),
+                stop_reason: Some(reason),
                 exit_code: 1,
                 invocation_latest_run_id: Some(&run_id),
             })));
@@ -3608,6 +3817,85 @@ mod provider_lookup_wait_tests {
         .expect_err("deterministic failure surfaces");
         assert_eq!(attempts.get(), 1);
         assert!(error.message.contains("exact Cook handle"));
+    }
+
+    #[test]
+    fn exhausted_admission_wait_reports_cause_and_recovery() {
+        homeboy_core::test_support::with_isolated_home(|_| {
+            let cook_id = "cook-admission-deadline";
+            let options = super::super::cook::tests::compile_options(cook_id);
+            let lifecycle = AgentTaskLifecycleStore::from_environment().unwrap();
+            let recipe = CookRecipeStore::for_lifecycle_store(&lifecycle);
+            recipe.persist_initial_recipe(&options).unwrap();
+            let stores = CookStores {
+                recipe: &recipe,
+                lifecycle: &lifecycle,
+            };
+            let plan = options.identity.initial_plan.clone();
+            let run_id = options.identity.initial_run_id.clone();
+            materialize_cook_attempt_with_stores(&recipe, &lifecycle, cook_id, &run_id, &plan)
+                .unwrap();
+            let mut refusal = Error::invalid_argument_for(
+                "runner",
+                "homeboy-lab is not connected",
+                "homeboy-lab",
+            );
+            refusal.details["substrate_wait"] = serde_json::json!("runner_connect");
+            let executor: SharedAgentTaskExecutor =
+                std::sync::Arc::new(super::super::cook::tests::UnusedExecutor);
+            let scope = CookAttemptScope {
+                stores,
+                options: &options,
+                executor: &executor,
+                durable_observer: None,
+                cook_id,
+                verification_pending_continuation: false,
+                attempt_limit: 1,
+            };
+            let cursor = CookAttemptCursor {
+                run_id,
+                attempt: 1,
+                attempts: Vec::new(),
+                next_plan: None,
+                budget_limit: None,
+                observed_budget_used: Default::default(),
+                remediation_category_usage: Default::default(),
+                transient_failures: Some((
+                    1,
+                    std::time::Instant::now()
+                        - homeboy_core::substrate_wait::SUBSTRATE_WAIT_DEADLINE,
+                    0,
+                )),
+            };
+            let ControlFlow::Break(report) =
+                settle_failed_dispatch(&scope, cursor, plan, None, refusal).unwrap()
+            else {
+                panic!("exhausted wait should stop Cook");
+            };
+            assert_eq!(report.value.status, CookStatus::PreExecutionFailure);
+            assert_eq!(
+                report.value.terminal_failure_classification.as_deref(),
+                Some("cook.admission_exhausted")
+            );
+            let reason = report.value.stop_reason.unwrap();
+            assert!(
+                reason.starts_with("Stopped before the agent started:"),
+                "{reason}"
+            );
+            assert!(reason.contains("timed out after 30m"), "{reason}");
+            assert!(reason.contains("homeboy-lab is not connected"), "{reason}");
+            assert!(
+                reason.contains("homeboy runner connect homeboy-lab"),
+                "{reason}"
+            );
+            assert!(
+                reason.contains("homeboy agent-task recover cook-admission-deadline"),
+                "{reason}"
+            );
+            for machine_text in ["Invalid argument", "transport_retry", "classified as"] {
+                assert!(!reason.contains(machine_text), "{reason}");
+            }
+        });
     }
 
     #[test]

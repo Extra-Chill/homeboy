@@ -7,7 +7,7 @@ use std::sync::Arc;
 use homeboy_agents::agent_task_gate::placement::{
     require_environment_features, seal_extension_resources_with_features, GateRunnerCapabilities,
     LabGateAdmission, LabGateFreshness, LabGateJobState, LabGateReceipt, LabGateRequest,
-    LabGateSubmittedJob, LabGateTransport, RunnerBuildSkew,
+    LabGateSubmittedJob, LabGateTransport, ReadyLabGateRunner, RunnerBuildSkew,
 };
 use homeboy_agents::agent_task_gate::GateSupervision;
 use homeboy_core::{Error, Result};
@@ -15,6 +15,52 @@ use homeboy_core::{Error, Result};
 struct NativeLabGateTransport;
 
 impl LabGateTransport for NativeLabGateTransport {
+    fn ready_auto_runner(&self, features: &[String]) -> Option<ReadyLabGateRunner> {
+        let preferred = crate::defaults::load_config().lab.preferred_runner;
+        let mut runners = crate::lab_runners().ok()?;
+        runners.sort_by_key(|runner| preferred.as_deref() != Some(runner.id.as_str()));
+        runners.into_iter().find_map(|runner| {
+            // This is a pressure escape hatch, not another route to this host.
+            if runner.kind != crate::RunnerKind::Ssh || runner.workspace_root.is_none() {
+                return None;
+            }
+            let (admission, snapshot) = observe_gate_admission(&runner.id).ok()?;
+            if !admission.accepts_jobs || admission.freshness != LabGateFreshness::Fresh {
+                return None;
+            }
+            if !features.is_empty() {
+                let capabilities =
+                    observe_gate_runner_capabilities(snapshot.status.session.as_ref());
+                require_environment_features(&runner.id, features, &capabilities).ok()?;
+            }
+            let capacity = crate::lab_capacity::observe(&runner, &snapshot.status).ok()?;
+            let budget = capacity.pointer("/capacity/effective_budget")?.as_u64()? as usize;
+            let owners = capacity
+                .pointer("/capacity/active_slots_by_owner")?
+                .as_object()?;
+            let step_slots = owners.values().try_fold(0usize, |total, slots| {
+                Some(total.saturating_add(slots.as_u64()? as usize))
+            })?;
+            let local_slots = capacity.pointer("/capacity/local_gate_holders")?.as_u64()? as usize;
+            let held = snapshot
+                .summary
+                .held_slot_count
+                .or(snapshot.summary.active_job_count)?;
+            let free_slots =
+                budget.saturating_sub(held.max(step_slots).saturating_add(local_slots));
+            let reserve = capacity.get("gate_reserve")?;
+            let slots = reserve.get("slots")?.as_u64()? as usize;
+            let free_slots = if slots > 0 {
+                free_slots.min(slots.saturating_sub(reserve.get("active")?.as_array()?.len()))
+            } else {
+                free_slots
+            };
+            (free_slots > 0).then_some(ReadyLabGateRunner {
+                runner_id: runner.id,
+                free_slots,
+            })
+        })
+    }
     fn recovery_runner(&self) -> Option<String> {
         crate::list().ok()?.into_iter().find_map(|runner| {
             let admission = observe_gate_admission(&runner.id).ok()?.0;
@@ -657,7 +703,15 @@ fn observation_failure_cancels_job(
 /// state is never observed.
 struct GateWorkspace {
     sync: crate::RunnerWorkspaceSyncOutput,
-    handle: crate::MaterializedWorkspace,
+    handle: Option<crate::MaterializedWorkspace>,
+    cleanup_phase: String,
+}
+
+impl Drop for GateWorkspace {
+    fn drop(&mut self) {
+        homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+            .time_ok(self.cleanup_phase.clone(), || drop(self.handle.take()));
+    }
 }
 
 impl GateWorkspace {
@@ -665,12 +719,17 @@ impl GateWorkspace {
     /// Until its terminal state is observed, the live job keeps the workspace.
     fn admitted(&mut self, job_id: &str, daemon_generation: Option<&str>) {
         self.handle
+            .as_mut()
+            .expect("active workspace")
             .retain_for_reconciliation(job_id, daemon_generation);
     }
 
     /// The accepted gate job reached an authoritatively observed terminal state.
     fn terminal(&mut self, outcome: crate::WorkspaceTerminalOutcome) {
-        self.handle.set_terminal_outcome(outcome);
+        self.handle
+            .as_mut()
+            .expect("active workspace")
+            .set_terminal_outcome(outcome);
     }
 }
 
@@ -689,13 +748,29 @@ fn materialize_gate_workspace(
         },
         &crate::WorkspaceControl::default(),
     )?;
+    Ok(owned_gate_workspace(
+        runner_id,
+        sync,
+        "gate.lab.materialize",
+    ))
+}
+
+fn owned_gate_workspace(
+    runner_id: &str,
+    sync: crate::RunnerWorkspaceSyncOutput,
+    phase: &str,
+) -> GateWorkspace {
     let handle = crate::MaterializedWorkspace::new(
         runner_id.to_string(),
         sync.remote_path.clone(),
         None,
         crate::WorkspaceCleanupPolicy::DeleteAlways,
     );
-    Ok(GateWorkspace { sync, handle })
+    GateWorkspace {
+        sync,
+        handle: Some(handle),
+        cleanup_phase: format!("{phase}.cleanup"),
+    }
 }
 
 /// Materialize the gate's candidate workspace from a private checkout of
@@ -704,25 +779,42 @@ fn materialize_gate_workspace(
 /// fingerprinted cannot change what the gate sees (#20079). The checkout is
 /// the repository root the fingerprint names; a subdirectory candidate gates
 /// from its subpath inside it (#17235).
+fn gate_materialize_phase(request: &LabGateRequest) -> &'static str {
+    if request.preflight_only {
+        "stage.gate_toolchain_preflight.lab.materialize"
+    } else {
+        "gate.lab.materialize"
+    }
+}
+
 fn materialize_gate_candidate(
     request: &LabGateRequest,
     cwd: &Path,
     run_id: &str,
 ) -> Result<GateWorkspace> {
-    let checkout = request.pinned_candidate_checkout(cwd)?;
-    materialize_gate_workspace(
-        &request.runner_id,
-        checkout.root(),
-        run_id,
-        crate::RunnerWorkspaceSyncOptions {
-            mode: crate::RunnerWorkspaceSyncMode::SnapshotGit,
-            changed_since_base: homeboy_agents::agent_task_gate::component_lint_base(
-                &request.label,
-            )
-            .map(str::to_owned),
-            ..Default::default()
-        },
-    )
+    let phase = gate_materialize_phase(request);
+    if let Some(sync) = crate::workspace::sync_gate_tree(request, cwd, run_id, phase)? {
+        return Ok(owned_gate_workspace(&request.runner_id, sync, phase));
+    }
+    let mut timer = homeboy_engine_primitives::phase_timing::PhaseTimer::current();
+    let checkout = timer.time(format!("{phase}.checkout"), || {
+        request.pinned_candidate_checkout(cwd)
+    })?;
+    timer.time(format!("{phase}.transfer.snapshot_fallback"), || {
+        materialize_gate_workspace(
+            &request.runner_id,
+            checkout.root(),
+            run_id,
+            crate::RunnerWorkspaceSyncOptions {
+                mode: crate::RunnerWorkspaceSyncMode::SnapshotGit,
+                changed_since_base: homeboy_agents::agent_task_gate::component_lint_base(
+                    &request.label,
+                )
+                .map(str::to_owned),
+                ..Default::default()
+            },
+        )
+    })
 }
 
 fn materialize_gate_resources(runner_id: &str, path: &Path, run_id: &str) -> Result<GateWorkspace> {
@@ -1029,11 +1121,9 @@ fn execute_owned(
         }
         advertised = Some(capabilities);
     }
-    let phase = if request.preflight_only {
-        "stage.gate_toolchain_preflight.lab.materialize"
-    } else {
-        "gate.lab.materialize"
-    };
+    let phase = gate_materialize_phase(request);
+    let mut timer = homeboy_engine_primitives::phase_timing::PhaseTimer::current();
+    let mut resource_timing = timer.clone().into_guard(format!("{phase}.resources"));
     let mut materialization_timing = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
         .into_guard(phase)
         .with_child_run(Some(run_id.to_string()));
@@ -1064,7 +1154,9 @@ fn execute_owned(
         require_environment_features(&request.runner_id, &sealed.required_features, &advertised)?;
     }
     let sealed_provenance = sealed.provenance;
-    let input_store = materialize_gate_inputs(&runner, &request.environment.data_inputs)?;
+    let input_store = timer.time(format!("{phase}.cache_hydration"), || {
+        materialize_gate_inputs(&runner, &request.environment.data_inputs)
+    })?;
     // This non-secret descriptor makes an empty closure a normal owned
     // snapshot too. Private request files are never put in the source tree.
     std::fs::write(resource_root.join("resources.json"), b"{}")
@@ -1072,6 +1164,7 @@ fn execute_owned(
     let mut resources = sealed.inputs;
     let mut snapshot_workspace =
         materialize_gate_resources(&request.runner_id, &resource_root, run_id)?;
+    snapshot_workspace.cleanup_phase = format!("{phase}.cleanup");
     let snapshot = snapshot_workspace.sync.clone();
     for resource in &mut resources {
         let relative = Path::new(&resource.source)
@@ -1087,6 +1180,7 @@ fn execute_owned(
             .display()
             .to_string();
     }
+    resource_timing.complete(false);
     let mut candidate_workspace = materialize_gate_candidate(request, cwd, run_id)?;
     let candidate = candidate_workspace.sync.clone();
     let binary = runner.settings.homeboy_path.as_deref().ok_or_else(|| {
@@ -1133,7 +1227,9 @@ fn execute_owned(
     for spec in &mut at_files {
         spec.require_private();
     }
-    crate::lab::offload::materialize_lab_at_files_on_runner(&request.runner_id, &at_files)?;
+    timer.time(format!("{phase}.transfer.private_inputs"), || {
+        crate::lab::offload::materialize_lab_at_files_on_runner(&request.runner_id, &at_files)
+    })?;
     materialization_timing.complete(false);
     command = crate::lab_args::remap_lab_at_file_args(&command, &at_files);
     let secret_env_names = gate_test_secret_env_names(
@@ -1154,11 +1250,13 @@ fn execute_owned(
         .env
         .extend(homeboy_core::lab_capacity::runner_job_claim_env(
             &homeboy_agents::agent_task_gate::lab_admission_owner(&cwd.display().to_string()),
-            homeboy_core::lab_capacity::LabPriority::from_env_value(
-                std::env::var(homeboy_core::lab_capacity::LAB_PRIORITY_ENV)
-                    .ok()
-                    .as_deref(),
-            ),
+            request.environment.lab_priority.unwrap_or_else(|| {
+                homeboy_core::lab_capacity::LabPriority::from_env_value(
+                    std::env::var(homeboy_core::lab_capacity::LAB_PRIORITY_ENV)
+                        .ok()
+                        .as_deref(),
+                )
+            }),
             Some(request.timeout_seconds),
             homeboy_agents::agent_task_gate::lab_parent_job_id().as_deref(),
         ));
@@ -1192,6 +1290,7 @@ fn execute_owned(
             .map(|(_, evidence)| evidence.clone())
             .unwrap_or_default(),
         "candidate_snapshot": candidate.snapshot_identity,
+        "candidate_workspace": candidate.workspace_cleanliness,
         "resource_snapshot": snapshot.snapshot_identity,
         "private_input_sha256": at_files.iter().map(|spec| &spec.content_sha256).collect::<Vec<_>>(),
     });
@@ -1273,23 +1372,33 @@ fn execute_owned(
     let stop_requested = std::cell::Cell::new(false);
     let job_start = GateJobStart::new(&request.runner_id, job_id);
     let previous_wait = std::cell::RefCell::new(None::<String>);
-    let capacity_wait = std::cell::RefCell::new(None);
+    let admission_wait = std::cell::RefCell::new(None::<(&'static str, _)>);
+    let waiting_since = std::cell::Cell::new(None::<chrono::DateTime<chrono::Utc>>);
     let activity = LabGateActivity::default();
-    let on_status = |job: &homeboy_core::api_jobs::Job, waiting_for: Option<&str>| -> Result<()> {
+    let on_status = |job: &homeboy_core::api_jobs::Job,
+                     waiting_for: Option<&str>,
+                     admission: &serde_json::Value|
+     -> Result<()> {
         let elapsed = job_start.elapsed_through(job.status);
         if job.status == homeboy_core::api_jobs::JobStatus::Queued {
-            capacity_wait.borrow_mut().get_or_insert_with(|| {
-                let phase = if request.preflight_only {
-                    "stage.gate_toolchain_preflight.lab.capacity_wait"
-                } else {
-                    "gate.lab.capacity_wait"
-                };
-                homeboy_engine_primitives::phase_timing::PhaseTimer::current()
-                    .into_guard(phase)
-                    .with_child_run(Some(run_id.to_string()))
-            });
+            let phase = lab_admission_wait_phase(request.preflight_only, waiting_for);
+            let mut current = admission_wait.borrow_mut();
+            if current.as_ref().is_none_or(|(timed, _)| *timed != phase) {
+                // Close the previous wait before timing the next one.
+                drop(current.take());
+                *current = Some((
+                    phase,
+                    homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+                        .into_guard(phase)
+                        .with_child_run(Some(run_id.to_string())),
+                ));
+            }
+            if waiting_since.get().is_none() {
+                waiting_since.set(Some(chrono::Utc::now()));
+            }
         } else {
-            drop(capacity_wait.borrow_mut().take());
+            drop(admission_wait.borrow_mut().take());
+            waiting_since.set(None);
         }
         let last_progress_ms_ago = activity.last_progress_ms_ago(job, std::time::Instant::now());
         if let Some(policy) = supervision {
@@ -1315,6 +1424,9 @@ fn execute_owned(
                                 + crate::execution::DAEMON_TERMINAL_WAIT_MAX_BACKOFF,
                             cpu_weight: weight.as_ref().map(|weight| weight.cpus),
                             weight_source: weight.as_ref().map(|weight| weight.source.clone()),
+                            runner_id: Some(request.runner_id.clone()),
+                            detail: lab_admission_wait_detail(admission),
+                            waiting_since: waiting_since.get(),
                         }
                     }),
                     output_tail: String::new(),
@@ -1337,7 +1449,12 @@ fn execute_owned(
         })
     };
     let cancelled = || {
-        let cancelled = gate_stop_requested(supervision);
+        // A job still queued here started nothing; an operator who re-placed
+        // the gate withdraws it so the gate runs at its new placement (#20563).
+        let cancelled = gate_stop_requested(supervision)
+            || (!job_start.admitted()
+                && supervision
+                    .is_some_and(|policy| policy.replaces_lab_runner(&request.runner_id)));
         if cancelled {
             stop_requested.set(true);
         }
@@ -1351,7 +1468,7 @@ fn execute_owned(
         &cancelled,
         &on_status,
     );
-    drop(capacity_wait.into_inner());
+    drop(admission_wait.into_inner());
     let terminal = match terminal {
         Ok(terminal) => terminal,
         Err(error)
@@ -1424,6 +1541,11 @@ fn execute_owned(
             if !job_start.admitted() {
                 // Withdrawn while still queued: no gate process ever started.
                 error.details["withdrawn_before_start"] = serde_json::json!(true);
+                if supervision.is_some_and(|policy| policy.replaces_lab_runner(&request.runner_id))
+                {
+                    error.details[homeboy_agents::agent_task_gate::GATE_REPLACED_DETAIL] =
+                        serde_json::json!(true);
+                }
             }
             return Err(error);
         }
@@ -1453,6 +1575,28 @@ fn execute_owned(
     )?;
     resource_run.finish(true);
     Ok(receipt)
+}
+
+/// The phase a queued Lab gate's wait is timed under (#20561): a daemon hold
+/// on host load/IO/memory pressure is `pressure_wait`, any slot or lane hold
+/// is `capacity_wait`.
+fn lab_admission_wait_phase(preflight_only: bool, waiting_for: Option<&str>) -> &'static str {
+    let pressure = waiting_for
+        .is_some_and(homeboy_core::pending_admission::PendingAdmission::is_pressure_reason);
+    match (preflight_only, pressure) {
+        (true, true) => "stage.gate_toolchain_preflight.lab.pressure_wait",
+        (true, false) => "stage.gate_toolchain_preflight.lab.capacity_wait",
+        (false, true) => "gate.lab.pressure_wait",
+        (false, false) => "gate.lab.capacity_wait",
+    }
+}
+
+/// The daemon's own account of a queued job's hold, from its pending
+/// admission report: `held by homeboy-lab pressure (observed load …)`.
+fn lab_admission_wait_detail(admission: &serde_json::Value) -> Option<String> {
+    let message = admission["message"].as_str()?.trim();
+    let message = message.strip_prefix("queued: ").unwrap_or(message);
+    (!message.is_empty()).then(|| message.to_string())
 }
 
 /// What a later controller needs to read a submitted job's receipt back and
@@ -1658,6 +1802,35 @@ fn settle_terminal_gate_job(
         }
     }
     let mut materialization = job.materialization;
+    if let Some(spans) = receipt
+        .materialization
+        .as_ref()
+        .and_then(|value| value.get("phase_spans"))
+    {
+        type Report = homeboy_engine_primitives::phase_timing::PhaseTimingReport;
+        if let Ok(report) = serde_json::from_value::<Report>(spans.clone()) {
+            if let Some((path, owner)) = homeboy_core::observation::phase_context::current() {
+                if let Err(error) =
+                    homeboy_core::observation::ObservationStore::open_initialized_at(path).and_then(
+                        |store| {
+                            store.record_phase_spans(
+                                &owner,
+                                &format!("gate-hydration:{job_id}"),
+                                &report,
+                            )
+                        },
+                    )
+                {
+                    homeboy_core::log_status!(
+                        "observe",
+                        "gate hydration timing persistence failed: {}",
+                        error
+                    );
+                }
+            }
+            materialization["phase_spans"] = spans.clone();
+        }
+    }
     materialization["runner_extension_sources"] = actual_sources;
     receipt.materialization = Some(materialization);
     let run_id = job.evidence_run_id.ok_or_else(|| {
@@ -2574,5 +2747,45 @@ mod public_error_tests {
             false,
         );
         assert!(plain.message.contains("exit code 137") && plain.message.contains("Killed"));
+    }
+}
+
+#[cfg(test)]
+mod admission_wait_tests {
+    use super::*;
+
+    /// #20561: pressure holds and slot holds are timed as distinct phases, and
+    /// the daemon's hold message becomes the wait detail.
+    #[test]
+    fn queued_gate_times_pressure_apart_from_slots_and_keeps_the_daemon_reason() {
+        assert_eq!(
+            lab_admission_wait_phase(false, Some("pressure")),
+            "gate.lab.pressure_wait"
+        );
+        assert_eq!(
+            lab_admission_wait_phase(false, Some("gate_load")),
+            "gate.lab.pressure_wait"
+        );
+        assert_eq!(
+            lab_admission_wait_phase(false, Some("gate_slot")),
+            "gate.lab.capacity_wait"
+        );
+        assert_eq!(
+            lab_admission_wait_phase(false, None),
+            "gate.lab.capacity_wait"
+        );
+        assert_eq!(
+            lab_admission_wait_phase(true, Some("pressure")),
+            "stage.gate_toolchain_preflight.lab.pressure_wait"
+        );
+        let admission = serde_json::json!({
+            "pending_admission_reason": "pressure",
+            "message": "queued: held by homeboy-lab pressure (observed load 1.02/CPU ≥ budget 1.00/CPU)",
+        });
+        assert_eq!(
+            lab_admission_wait_detail(&admission).as_deref(),
+            Some("held by homeboy-lab pressure (observed load 1.02/CPU ≥ budget 1.00/CPU)")
+        );
+        assert_eq!(lab_admission_wait_detail(&serde_json::Value::Null), None);
     }
 }

@@ -113,6 +113,13 @@ impl AgentTaskPromotionReport {
             .filter(|gate| !gate_finalization_eligible(gate))
     }
 
+    /// Explicit operator evidence may waive completed infrastructure failures,
+    /// never a code verdict or a timeout/unavailable gate.
+    pub(crate) fn infrastructure_only_blocking_gates(&self) -> bool {
+        let mut blocking = self.finalization_blocking_gates().peekable();
+        blocking.peek().is_some() && blocking.all(AgentTaskGateReport::environment_unavailable)
+    }
+
     /// Gates that failed on the candidate and failed the same way on the
     /// immutable base (#19943).
     pub fn baseline_red_gates(&self) -> impl Iterator<Item = &AgentTaskGateReport> {

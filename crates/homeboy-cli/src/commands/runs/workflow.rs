@@ -4,9 +4,9 @@ use std::time::{Duration, Instant};
 use homeboy::core::daemon::workflow_job::{chain_successor, read_workflow_status};
 use homeboy::core::daemon::LocalControllerJobClient;
 use homeboy::core::{Error, Result};
-use serde_json::Value;
+use serde_json::{json, Value};
 
-use super::types::{RunsCommand, RunsOutput};
+use super::types::{RunsCommand, RunsFieldSelectionOutput, RunsOutput, RunsSelectedField};
 use super::{CmdResult, RunsArgs, RunsListArgs};
 
 impl RunsArgs {
@@ -19,6 +19,12 @@ impl RunsArgs {
         // A workflow-launched Cook or attempt (`wf-…-cook-i1-n1-a1…`) reads
         // as its durable run record, like `agent-task status` (#17758).
         crate::commands::agent_task::cook_batch::is_workflow_instance(id).then_some(id.as_str())
+    }
+
+    pub(crate) fn workflow_show_summary_eligible(&self) -> bool {
+        matches!(&self.command, RunsCommand::Show { run_id, json, presentation, field }
+            if self.workflow_reader_id().is_some() && !run_id.contains("-cook-i")
+                && field.is_empty() && !presentation.json_or_flag(*json))
     }
 
     pub(crate) fn workflow_discovery(&self) -> bool {
@@ -67,7 +73,7 @@ pub(crate) fn run(args: RunsArgs) -> CmdResult<RunsOutput> {
     }
     let (view, code) = match args.command {
         RunsCommand::List(_) => (LocalControllerJobClient::connect()?.workflow_list()?, 0),
-        RunsCommand::Show { run_id, .. } => {
+        RunsCommand::Show { run_id, field, .. } => {
             if run_id.contains("-cook-i") {
                 let (view, code) =
                     crate::commands::agent_task::cook_batch::batch_rollup_from_store(
@@ -93,6 +99,22 @@ pub(crate) fn run(args: RunsArgs) -> CmdResult<RunsOutput> {
                     object.insert("resources".to_string(), resources);
                 }
             }
+            if !field.is_empty() {
+                let fields = super::common::select_fields(&view, &field)?
+                    .into_iter()
+                    .map(|(field, value)| RunsSelectedField { field, value })
+                    .collect();
+                return Ok((
+                    RunsOutput::FieldSelection(RunsFieldSelectionOutput {
+                        command: "runs.field",
+                        run_id,
+                        artifact_id: None,
+                        fields,
+                    }),
+                    code,
+                ));
+            }
+            summarize_inputs(&mut view, &run_id);
             (view, code)
         }
         RunsCommand::Watch(args) => {
@@ -105,6 +127,110 @@ pub(crate) fn run(args: RunsArgs) -> CmdResult<RunsOutput> {
         _ => unreachable!("workflow reader dispatch"),
     };
     Ok((RunsOutput::Cook(view), code))
+}
+
+const MAX_INLINE_INPUT_BYTES: usize = 8 * 1024;
+
+fn summarize_inputs(view: &mut Value, instance: &str) {
+    let Some(inputs) = view.get_mut("inputs") else {
+        return;
+    };
+    let instance = homeboy_engine_primitives::shell::shell_arg(instance);
+    let summarize = |value: &mut Value, field: &str, pointer: &str| {
+        let bytes = value.to_string().len();
+        if bytes > MAX_INLINE_INPUT_BYTES {
+            *value = json!({
+                "omitted": true,
+                "bytes": bytes,
+                "pointer": pointer,
+                "command": format!("homeboy runs show {instance} -q '{field}'"),
+            });
+        }
+    };
+    if let Some(previous) = inputs.get_mut("previous") {
+        summarize(previous, "$.inputs.previous", "/inputs/previous");
+    }
+    summarize(inputs, "$.inputs", "/inputs");
+}
+
+/// Render the controller snapshot without printing step outputs or item payloads.
+pub(crate) fn render_show(view: &Value) -> Option<String> {
+    use std::fmt::Write as _;
+
+    let instance = view["instance"].as_str()?;
+    let status = view["status"].as_str()?;
+    let iteration = view["iteration"].as_u64().unwrap_or_default();
+    let mut text = format!("{instance}  {status}  iteration {iteration}");
+    let now = chrono::Utc::now().timestamp_millis().max(0) as u64;
+    for (id, step) in view["steps"].as_object().into_iter().flatten() {
+        let status = step["status"].as_str().unwrap_or("unknown");
+        let items = step["items"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let elapsed = step_elapsed(step, items, now)
+            .map(|ms| format!("{:.1}s", Duration::from_millis(ms).as_secs_f64()))
+            .unwrap_or_else(|| "—".to_string());
+        let _ = write!(text, "\n  {id}  {status}  {elapsed}");
+        if !items.is_empty() {
+            let settled = items.iter().filter(|item| item["phase"] == "done");
+            let finished = settled.clone().count();
+            let failed = settled
+                .filter(|item| {
+                    item["outcome"].as_str().is_some_and(|outcome| {
+                        homeboy::core::workflow::advance::FAILURE_OUTCOMES.contains(&outcome)
+                    }) && item["recovery"].is_null()
+                })
+                .count();
+            let _ = write!(
+                text,
+                "  {finished}/{} items, {} done, {failed} failed",
+                items.len(),
+                finished - failed
+            );
+        }
+        let active = std::iter::once(step)
+            .filter(|_| status == "running")
+            .chain(items.iter().filter(|item| item["phase"] == "running"));
+        let children = active
+            .filter_map(|entry| {
+                entry["run_id"]
+                    .as_str()
+                    .or_else(|| entry["job"]["job_id"].as_str())
+            })
+            .collect::<Vec<_>>();
+        if !children.is_empty() {
+            let _ = write!(text, "  children: {}", children.join(", "));
+        }
+    }
+    Some(text)
+}
+
+fn step_elapsed(step: &Value, items: &[Value], now: u64) -> Option<u64> {
+    if let Some(ms) = step["elapsed_ms"].as_u64() {
+        return Some(ms);
+    }
+    let start = timing_ms(step, "started_at")
+        .or_else(|| step["started_at_ms"].as_u64())
+        .or_else(|| {
+            items
+                .iter()
+                .filter_map(|item| item["started_at_ms"].as_u64())
+                .min()
+        })?;
+    if step["status"] == "running" {
+        return Some(now.saturating_sub(start));
+    }
+    let end = items
+        .iter()
+        .filter_map(|item| timing_ms(item, "finished_at"))
+        .max()?;
+    Some(end.saturating_sub(start))
+}
+
+fn timing_ms(entry: &Value, field: &str) -> Option<u64> {
+    let time = chrono::DateTime::parse_from_rfc3339(entry[field].as_str()?).ok()?;
+    u64::try_from(time.timestamp_millis()).ok()
 }
 
 /// Shared by `runs watch` and `workflow run --wait`. A chain shares one
@@ -190,10 +316,7 @@ fn progress_line(view: &Value) -> String {
             steps
                 .iter()
                 .map(|(id, step)| {
-                    let state = step["outcome"]
-                        .as_str()
-                        .filter(|_| step["phase"] == "done")
-                        .unwrap_or_else(|| step["phase"].as_str().unwrap_or("?"));
+                    let state = step["status"].as_str().unwrap_or("?");
                     let items = step["items"].as_array().filter(|items| !items.is_empty());
                     match items {
                         Some(items) => format!(
@@ -251,6 +374,22 @@ mod tests {
     use crate::cli_surface::{Cli, Commands};
     use clap::Parser;
     use serde_json::json;
+
+    #[test]
+    fn large_previous_does_not_hide_small_inputs() {
+        let mut view = json!({"inputs": {
+            "iteration": 2,
+            "previous": {"outputs": {"collect": "x".repeat(MAX_INLINE_INPUT_BYTES)}}
+        }});
+        summarize_inputs(&mut view, "wf-chain");
+        assert_eq!(view["inputs"]["iteration"], 2);
+        assert_eq!(view["inputs"]["previous"]["pointer"], "/inputs/previous");
+        assert_eq!(
+            view["inputs"]["previous"]["command"],
+            "homeboy runs show wf-chain -q '$.inputs.previous'"
+        );
+        assert!(view.to_string().len() < MAX_INLINE_INPUT_BYTES);
+    }
 
     #[test]
     fn cook_watch_line_shows_admission_wait() {

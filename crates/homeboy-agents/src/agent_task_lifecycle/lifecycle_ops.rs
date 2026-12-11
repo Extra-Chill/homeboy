@@ -1633,14 +1633,10 @@ pub fn record_execution_placement_outcome_in_store(
                     None,
                 )
             })?;
-            if decision.decision_id != outcome.decision_id
-                || !decision.verifies_outcome(outcome.effective)
-                || (outcome.effective == homeboy_lab_contract::EffectiveExecutionPlacement::Lab
-                    && decision
-                        .runner
-                        .as_ref()
-                        .map(|runner| runner.runner_id.as_str())
-                        != outcome.runner_id.as_deref())
+            if decision
+                .outcome(outcome.effective, outcome.runner_id.clone())
+                .as_ref()
+                != Some(&outcome)
             {
                 return Err(Error::validation_invalid_argument(
                     "execution_placement_outcome",
@@ -3576,6 +3572,22 @@ pub fn record_cook_terminal_result_in_store(
     status: CookStatus,
     exit_code: i32,
 ) -> Result<AgentTaskRunRecord> {
+    record_cook_terminal_result_with_reason_in_store(
+        lifecycle_store,
+        run_id,
+        status,
+        exit_code,
+        None,
+    )
+}
+
+pub fn record_cook_terminal_result_with_reason_in_store(
+    lifecycle_store: &AgentTaskLifecycleStore,
+    run_id: &str,
+    status: CookStatus,
+    exit_code: i32,
+    stop_reason: Option<&str>,
+) -> Result<AgentTaskRunRecord> {
     let run_id = sanitize_run_id(run_id);
     let record = lifecycle_store.with_store_lock(|| {
         let mut outcome = RunExecutionState::Unknown;
@@ -3594,6 +3606,7 @@ pub fn record_cook_terminal_result_in_store(
                 Some(crate::agent_task_service::CookOutcome {
                     status: Some(status),
                     exit_code: Some(exit_code),
+                    stop_reason: stop_reason.map(homeboy_core::redaction::redact_string),
                 }),
             );
             // A controller error after a completed provider is a Cook failure,
@@ -5004,11 +5017,9 @@ fn reconcile_resolved_run_state_in_store(
     {
         record = lifecycle_store.read_record(resolved_run_id)?;
     }
-    // A daemon can evict a completed job from its active store before a restarted
-    // controller observes it. The terminal event log already mirrored into this
-    // observation record is sufficient to recover the aggregate and artifacts.
-    // Consume it before querying the live runner, which is no longer authority
-    // once its active entry has been evicted.
+    // The remote daemon can evict a completed job before a restarted controller
+    // projects it. Recover the aggregate and artifacts from the terminal result
+    // retained on the run record before querying the live runner.
     if project_persisted_terminal_runner_events_in_store(lifecycle_store, &mut record)? {
         record = lifecycle_store.read_record(resolved_run_id)?;
     }
@@ -5966,7 +5977,7 @@ where
             serde_json::to_value(route).expect("notification route is serializable"),
         );
     }
-    let retry_origin = [
+    let mut retry_origin = [
         "runner_id",
         "runner_job_id",
         "remote_workspace",
@@ -5981,13 +5992,21 @@ where
             .get(key)
             .map(|value| (key.to_string(), value.clone()))
     })
-    .chain(RunnerJobTerminal::of(&source).map(|terminal| {
+    .chain(source.runner_job_terminal().map(|terminal| {
         (
             super::runner_job_terminal::RUNNER_JOB_TERMINAL_KEY.to_string(),
             serde_json::to_value(terminal).expect("runner job terminal serializes"),
         )
     }))
     .collect::<serde_json::Map<_, _>>();
+    // The source attempt (identified by retry_of) owns the runner observation.
+    if let Some(details) = retry_origin
+        .get_mut("pre_execution_failure")
+        .and_then(|failure| failure.get_mut("details"))
+        .and_then(Value::as_object_mut)
+    {
+        details.remove("runner_status");
+    }
     if !retry_origin.is_empty() {
         metadata.insert("retry_origin".to_string(), Value::Object(retry_origin));
     }
@@ -6380,7 +6399,8 @@ fn durable_local_read_record_in_store(
 ) -> Result<AgentTaskDurableLocalRead> {
     let (record, mirrored_aggregate) =
         lifecycle_store.read_record_with_aggregate_bounded(run_id)?;
-    if let Some(aggregate) = mirrored_aggregate {
+    if let Some(mut aggregate) = mirrored_aggregate {
+        render_pre_execution_failure_evidence(&record, &mut aggregate);
         return Ok(AgentTaskDurableLocalRead {
             record,
             aggregate: Some(aggregate),
@@ -6602,6 +6622,9 @@ pub(crate) fn record_cook_attempt_locked_in_store(
             Some(cook_id),
             None,
         ));
+    }
+    if attempt == 1 && !lifecycle_store.cook_index_exists(&cook_id) {
+        crate::agent_task_service::carry_admission_input(lifecycle_store, &cook_id, &run_id)?;
     }
     // The attempt carries what its Cook declared, read from the recipe this
     // lifecycle store owns (#20062).
@@ -7386,6 +7409,7 @@ pub fn record_promotion_in_store(
             title.as_deref(),
         )?;
     }
+    super::gate_logs::retain(lifecycle_store, &run_id, &mut promotion)?;
     // The run state follows the delivery this promotion produces (see
     // `CookDelivery::lifecycle`): a candidate that has not completed
     // controller-owned verification is recoverable evidence, not a successful
@@ -7404,7 +7428,24 @@ pub fn record_promotion_in_store(
         if promotion.get("status").and_then(Value::as_str) == Some("verification_pending") {
             artifacts
                 .source_checkpoint
-                .get_or_insert_with(|| promotion.clone());
+                .get_or_insert_with(|| {
+                    // Recovery replays the full report from promotion history. This
+                    // checkpoint only binds the delivery's proof of application.
+                    json!({
+                        "candidate": promotion["candidate"],
+                        "target": {
+                            "worktree": promotion.pointer("/target/worktree"),
+                            "path": promotion.pointer("/target/path"),
+                        },
+                        "to_worktree": promotion["to_worktree"],
+                        "verified_base": { "sha": promotion.pointer("/verified_base/sha") },
+                        "provenance": {
+                            "post_apply": promotion.pointer("/provenance/post_apply"),
+                            "resumed_post_apply_promotion": promotion.pointer("/provenance/resumed_post_apply_promotion"),
+                            "candidate": promotion.pointer("/provenance/candidate").map(|candidate| !candidate.is_null()).filter(|present| *present),
+                        },
+                    })
+                });
         }
         artifacts.promotions.push(promotion.clone());
         artifacts.promotion = Some(promotion.clone());
@@ -7686,8 +7727,9 @@ fn promotion_is_applied(metadata: &Value) -> bool {
 pub fn record_cook_finalization_in_store(
     lifecycle_store: &AgentTaskLifecycleStore,
     run_id: &str,
-    finalization: Value,
+    mut finalization: Value,
 ) -> Result<AgentTaskRunRecord> {
+    crate::agent_task_finalization::store_finalization_report(&mut finalization);
     let record = record_cook_delivery(lifecycle_store, run_id, |_, draft| {
         draft.artifacts.finalization = Some(finalization.clone());
         Some(CookDeliveryCommit::FollowDelivery)

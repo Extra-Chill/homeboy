@@ -24,23 +24,23 @@ use homeboy_control_plane_contract::{
     ControlPlaneOwner, ControlPlaneProviderSummary, ControlPlaneRecovery, ControlPlaneRef,
     ControlPlaneReference, ControlPlaneReferencePage, ControlPlaneReferenceRegistration,
     ControlPlaneReferenceType, ControlPlaneResource, ControlPlaneRun, ControlPlaneRunListRequest,
-    ControlPlaneRunPage, ControlPlaneRunPlacement, ControlPlaneRunPlacementEffective,
-    ControlPlaneRunPlacementRequested, ControlPlaneRunPlacementSelected, ControlPlaneRunReview,
-    ControlPlaneRunReviewRequest, ControlPlaneRuntime, ControlPlaneState, ControlPlaneStateSummary,
-    ControlPlaneSubmissionAcknowledgement, ControlPlaneSubmissionRequest, ControlPlaneTask,
-    ControlPlaneTaskListRequest, ControlPlaneTaskPage, EffectId, EventCursor, ExecutionId,
-    MissionCursor, MissionId, ProviderSessionId, ReferenceId, RunCursor, RunId, TaskCursor, TaskId,
-    CONTROL_PLANE_ACTION_ACKNOWLEDGEMENT_SCHEMA, CONTROL_PLANE_ACTION_FENCE_SCHEMA,
-    CONTROL_PLANE_ACTION_INTENT_SCHEMA, CONTROL_PLANE_ATTEMPT_PAGE_SCHEMA,
-    CONTROL_PLANE_ATTEMPT_SCHEMA, CONTROL_PLANE_CANCEL_RESULT_SCHEMA,
-    CONTROL_PLANE_EFFECT_AUDIT_SCHEMA, CONTROL_PLANE_EFFECT_STATUS_SCHEMA,
-    CONTROL_PLANE_EFFECT_TERMINAL_SCHEMA, CONTROL_PLANE_EVENT_APPEND_REQUEST_SCHEMA,
-    CONTROL_PLANE_EVENT_RETENTION_SCHEMA, CONTROL_PLANE_EXECUTION_PAGE_SCHEMA,
-    CONTROL_PLANE_EXECUTION_SCHEMA, CONTROL_PLANE_MISSION_PAGE_SCHEMA,
-    CONTROL_PLANE_MISSION_SCHEMA, CONTROL_PLANE_PLACEMENT_UPDATE_RESULT_SCHEMA,
-    CONTROL_PLANE_REFERENCE_PAGE_SCHEMA, CONTROL_PLANE_REFERENCE_SCHEMA,
-    CONTROL_PLANE_RESUME_RESULT_SCHEMA, CONTROL_PLANE_RETRY_RESULT_SCHEMA,
-    CONTROL_PLANE_RUN_PAGE_SCHEMA, CONTROL_PLANE_TASK_PAGE_SCHEMA, CONTROL_PLANE_TASK_SCHEMA,
+    ControlPlaneRunPage, ControlPlaneRunPlacement, ControlPlaneRunPlacementRequested,
+    ControlPlaneRunReview, ControlPlaneRunReviewRequest, ControlPlaneRuntime, ControlPlaneState,
+    ControlPlaneStateSummary, ControlPlaneSubmissionAcknowledgement, ControlPlaneSubmissionRequest,
+    ControlPlaneTask, ControlPlaneTaskListRequest, ControlPlaneTaskPage, EffectId, EventCursor,
+    ExecutionId, MissionCursor, MissionId, ProviderSessionId, ReferenceId, RunCursor, RunId,
+    TaskCursor, TaskId, CONTROL_PLANE_ACTION_ACKNOWLEDGEMENT_SCHEMA,
+    CONTROL_PLANE_ACTION_FENCE_SCHEMA, CONTROL_PLANE_ACTION_INTENT_SCHEMA,
+    CONTROL_PLANE_ATTEMPT_PAGE_SCHEMA, CONTROL_PLANE_ATTEMPT_SCHEMA,
+    CONTROL_PLANE_CANCEL_RESULT_SCHEMA, CONTROL_PLANE_EFFECT_AUDIT_SCHEMA,
+    CONTROL_PLANE_EFFECT_STATUS_SCHEMA, CONTROL_PLANE_EFFECT_TERMINAL_SCHEMA,
+    CONTROL_PLANE_EVENT_APPEND_REQUEST_SCHEMA, CONTROL_PLANE_EVENT_RETENTION_SCHEMA,
+    CONTROL_PLANE_EXECUTION_PAGE_SCHEMA, CONTROL_PLANE_EXECUTION_SCHEMA,
+    CONTROL_PLANE_MISSION_PAGE_SCHEMA, CONTROL_PLANE_MISSION_SCHEMA,
+    CONTROL_PLANE_PLACEMENT_UPDATE_RESULT_SCHEMA, CONTROL_PLANE_REFERENCE_PAGE_SCHEMA,
+    CONTROL_PLANE_REFERENCE_SCHEMA, CONTROL_PLANE_RESUME_RESULT_SCHEMA,
+    CONTROL_PLANE_RETRY_RESULT_SCHEMA, CONTROL_PLANE_RUN_PAGE_SCHEMA,
+    CONTROL_PLANE_TASK_PAGE_SCHEMA, CONTROL_PLANE_TASK_SCHEMA,
 };
 use homeboy_control_plane_contract::{
     ControlPlanePlacementUpdateParameters, ControlPlaneRetryParameters,
@@ -1578,7 +1578,11 @@ impl OrchestrationService<LifecycleStoreLookup> {
         let record = &snapshot.record;
         let run_id = record.run_id.as_str();
         let resource = project_snapshot(&snapshot, false)?;
-        let aggregate = durable_read.aggregate;
+        let mut aggregate = durable_read.aggregate;
+        if let Some(aggregate) = &mut aggregate {
+            crate::agent_task_artifacts::resolve_aggregate_runner_evidence(aggregate, &root)
+                .map_err(map_lifecycle_error)?;
+        }
         let aggregate_review = aggregate.as_ref().map(|aggregate| {
             crate::agent_task_aggregate::AgentTaskAggregateReport::from(aggregate.outcomes.clone())
         });
@@ -3520,6 +3524,9 @@ fn review_next_actions(
 
 fn review_record_projection(record: &AgentTaskRunRecord) -> (Value, Vec<Value>) {
     let mut value = serde_json::to_value(record).unwrap_or(Value::Null);
+    if let Some(receipt) = value.pointer_mut("/metadata/cook_delivery/artifacts/finalization") {
+        crate::agent_task_finalization::render_finalization_report(receipt);
+    }
     let Some(metadata) = value.get_mut("metadata").and_then(Value::as_object_mut) else {
         return (value, Vec::new());
     };
@@ -4002,7 +4009,7 @@ pub fn run_exact_with_recovery_plan_from_current_environment(
 /// one id to two different resources (#13697: CLI JSON and daemon routes are
 /// projections of one contract).
 pub fn run_from_current_environment(run_id: &str) -> homeboy_core::Result<ControlPlaneRun> {
-    canonical_run_from_current_environment(run_id, false).map(|(run, _)| run)
+    run_with_recovery_plan_from_current_environment(run_id).map(|(run, _)| run)
 }
 
 /// [`run_from_current_environment`] and the Cook recovery plan its projection
@@ -4010,21 +4017,8 @@ pub fn run_from_current_environment(run_id: &str) -> homeboy_core::Result<Contro
 pub fn run_with_recovery_plan_from_current_environment(
     run_id: &str,
 ) -> homeboy_core::Result<(ControlPlaneRun, ProjectedCookRecoveryPlan)> {
-    canonical_run_from_current_environment(run_id, false)
-}
-
-/// The run-list row shape of [`run_from_current_environment`]: the same
-/// subject without `recovery` or `action_eligibility`, so it plans nothing.
-pub fn run_summary_from_current_environment(run_id: &str) -> homeboy_core::Result<ControlPlaneRun> {
-    canonical_run_from_current_environment(run_id, true).map(|(run, _)| run)
-}
-
-fn canonical_run_from_current_environment(
-    run_id: &str,
-    summary: bool,
-) -> homeboy_core::Result<(ControlPlaneRun, ProjectedCookRecoveryPlan)> {
     let requested_id = parse_run_id(run_id)?;
-    canonical_run(&requested_id, summary)
+    canonical_run(&requested_id)
         .map_err(|error| run_boundary_error_to_homeboy(error, "run_id", Some(run_id)))
 }
 
@@ -4272,7 +4266,8 @@ fn project_snapshot_with_recovery_plan(
             .aggregate
             .as_ref()
             .and_then(recorded_failure_blocker)
-            .or_else(|| recorded_terminal_cause_blocker(&snapshot.record));
+            .or_else(|| recorded_terminal_cause_blocker(&snapshot.record))
+            .or_else(|| cook_outcome_blocker(&snapshot.record));
     }
     if resource.state == ControlPlaneState::CandidateRecoverable {
         if let Some(reason) = snapshot.aggregate.as_ref().and_then(|aggregate| {
@@ -4362,7 +4357,7 @@ fn project_summary_fields(
     resource.blocker = if resource.state == ControlPlaneState::Succeeded && step_wait.is_none() {
         None
     } else {
-        blocker(record, delivery.as_ref(), step_wait)
+        baseline_stop_blocker(record).or_else(|| blocker(record, delivery.as_ref(), step_wait))
     };
     resource.owner = Some(owner(record));
     resource.runtime = runtime(record);
@@ -4643,6 +4638,10 @@ fn projected_cook_recovery(
             None,
             crate::agent_task_service::baseline_red_regate_command(&plan.cook_id),
         ),
+        step @ (crate::agent_task_service::CookRecoveryStep::Repair
+        | crate::agent_task_service::CookRecoveryStep::Regate) => {
+            (None, step.next_action("homeboy", &plan.cook_id).command)
+        }
         step if step.is_none() => (
             None,
             format!("homeboy agent-task diagnose {}", quote(&plan.cook_id)),
@@ -4901,7 +4900,7 @@ fn location(record: &AgentTaskRunRecord) -> Option<ControlPlaneLocation> {
 pub(crate) fn placement(record: &AgentTaskRunRecord) -> Option<ControlPlaneRunPlacement> {
     use homeboy_lab_contract::{EffectiveExecutionPlacement, Placement};
 
-    let decision = record.execution_placement_decision()?.clone();
+    let decision = record.execution_placement_decision()?;
     if !decision.is_valid() {
         return None;
     }
@@ -4919,54 +4918,99 @@ pub(crate) fn placement(record: &AgentTaskRunRecord) -> Option<ControlPlaneRunPl
                 .unmaterialized_admission()
                 .and_then(|admission| admission.binding["placement"]["requested"].as_str())
             {
-                Some("lab") => ControlPlaneRunPlacementRequested::Runner,
+                Some("lab") => ControlPlaneRunPlacementRequested::Lab,
                 Some("lab_or_local") => ControlPlaneRunPlacementRequested::LabOrLocal,
-                _ => ControlPlaneRunPlacementRequested::Automatic,
+                Some("local") => ControlPlaneRunPlacementRequested::Local,
+                _ => ControlPlaneRunPlacementRequested::Auto,
             };
             return ControlPlaneRunPlacement::new(
                 format!("unmaterialized-cook-{}", record.run_id),
                 requested,
-                ControlPlaneRunPlacementSelected::Runner,
+                format!("lab:{runner_id}"),
+                "durable Lab admission binding".to_string(),
                 None,
-                Some(runner_id.to_string()),
             )
             .ok();
         }
     }
-    let selected = match decision.selected {
-        EffectiveExecutionPlacement::Local if decision.runner.is_none() => {
-            ControlPlaneRunPlacementSelected::Controller
-        }
-        EffectiveExecutionPlacement::Lab if decision.runner.is_some() => {
-            ControlPlaneRunPlacementSelected::Runner
-        }
-        _ => return None,
-    };
     let outcome = record
         .metadata
         .get("execution_placement_outcome")
         .and_then(|value| serde_json::from_value(value.clone()).ok())
         .filter(
             |outcome: &homeboy_lab_contract::ExecutionPlacementOutcome| {
-                outcome.decision_id == decision.decision_id
-                    && decision.outcome(outcome.effective, outcome.runner_id.clone())
-                        == Some(outcome.clone())
+                decision
+                    .outcome(outcome.effective, outcome.runner_id.clone())
+                    .as_ref()
+                    == Some(outcome)
             },
         );
+    let local_fallback = decision.selected == EffectiveExecutionPlacement::Lab
+        && outcome
+            .as_ref()
+            .is_some_and(|outcome| outcome.effective == EffectiveExecutionPlacement::Local);
+    let preacceptance = local_fallback
+        && record.lab_preacceptance().is_some_and(|receipt| {
+            receipt.decision.decision_id == decision.decision_id && receipt.fallback.is_some()
+        });
+    let runner = decision.runner.as_ref();
+    let (decided, reason) = match runner {
+        Some(runner) if local_fallback => (
+            "local".to_string(),
+            if preacceptance {
+                format!(
+                    "Lab preacceptance failed on {}; fell back to local",
+                    runner.runner_id
+                )
+            } else {
+                format!(
+                    "routing fell back to local from Lab runner {}",
+                    runner.runner_id
+                )
+            },
+        ),
+        Some(runner) => (
+            format!("lab:{}", runner.runner_id),
+            match runner.source {
+                homeboy_lab_contract::RunnerSelectionSource::Explicit => {
+                    "explicit runner selection"
+                }
+                homeboy_lab_contract::RunnerSelectionSource::Policy => {
+                    "policy selected the Lab runner"
+                }
+            }
+            .to_string(),
+        ),
+        None => (
+            "local".to_string(),
+            decision
+                .fallback
+                .reason
+                .as_ref()
+                .or(decision.override_authorization.authority.as_ref())
+                .cloned()
+                .unwrap_or_else(|| format!("{} selected local", decision.policy_id)),
+        ),
+    };
+    // A preacceptance fallback pins the destination before provisioning, not
+    // proof of a provider execution. Other outcomes are recorded by routing.
+    let ran = (if decided == "local" && (preacceptance || outcome.is_none()) {
+        !record.is_runner_backed() && record.provider_executions_consumed() > 0
+    } else {
+        outcome.is_some()
+    })
+    .then(|| decided.clone());
     ControlPlaneRunPlacement::new(
-        decision.decision_id,
+        &decision.decision_id,
         match decision.requested {
-            Placement::Auto => ControlPlaneRunPlacementRequested::Automatic,
-            Placement::Local => ControlPlaneRunPlacementRequested::Controller,
-            Placement::Lab => ControlPlaneRunPlacementRequested::Runner,
+            Placement::Auto => ControlPlaneRunPlacementRequested::Auto,
+            Placement::Local => ControlPlaneRunPlacementRequested::Local,
+            Placement::Lab => ControlPlaneRunPlacementRequested::Lab,
             Placement::LabOrLocal => ControlPlaneRunPlacementRequested::LabOrLocal,
         },
-        selected,
-        outcome.map(|outcome| match outcome.effective {
-            EffectiveExecutionPlacement::Local => ControlPlaneRunPlacementEffective::Controller,
-            EffectiveExecutionPlacement::Lab => ControlPlaneRunPlacementEffective::Runner,
-        }),
-        decision.runner.map(|runner| runner.runner_id),
+        decided,
+        reason,
+        ran,
     )
     .ok()
 }
@@ -5352,6 +5396,83 @@ fn superseded_blocker(successor: &str) -> ControlPlaneBlocker {
     }
 }
 
+pub const BASELINE_STOP_CODE: &str = "outcome.baseline_gate_admission";
+
+// Admission evidence is distinct from a retained candidate's baseline-red
+// promotion, whose replacement-gate recovery path is still available.
+pub(crate) fn baseline_stop_blocker(record: &AgentTaskRunRecord) -> Option<ControlPlaneBlocker> {
+    use crate::agent_task_service::CookOutcome;
+    use homeboy_core::cook_status::CookStatus;
+    let outcome = CookOutcome::from_run_metadata(&record.metadata)?;
+    if !record.state().is_terminal() || outcome.status != Some(CookStatus::BaselineRed) {
+        return None;
+    }
+    let gate = record.metadata["cook_gate_baseline"]
+        .as_array()?
+        .iter()
+        .find(|gate| gate["status"] == "baseline_red")?;
+    let gate_id = gate["gate"].as_str().unwrap_or("gate");
+    let base_sha = gate["base_sha"].as_str().unwrap_or("unknown");
+    let when = if record.provider_executions_consumed() == 0 {
+        "before dispatch"
+    } else {
+        "before another dispatch"
+    };
+    let output = gate["facts"]["output_tail"].as_str().and_then(|tail| {
+        let plain = crate::agent_task_review_dossier::plain_text(tail);
+        plain
+            .lines()
+            .map(str::trim)
+            .rfind(|line| !line.is_empty())
+            .map(|line| redacted_bounded(line, MESSAGE_BOUND))
+    });
+    Some(ControlPlaneBlocker {
+        code: Some(BASELINE_STOP_CODE.into()),
+        message: format!("stopped {when}: {gate_id} is red on base {base_sha} (baseline_red)"),
+        reason: Some("Fix the gate on base, or declare it with --repro if the change is meant to turn it green.".into()),
+        details: Some(serde_json::json!({
+            "gate": gate_id,
+            "base_sha": base_sha,
+            "log_artifact": gate["log_artifact_ref"],
+        })),
+        output,
+        state: None,
+        retry: None,
+        daemon: None,
+    })
+}
+
+fn cook_outcome_blocker(record: &AgentTaskRunRecord) -> Option<ControlPlaneBlocker> {
+    let outcome = crate::agent_task_service::CookOutcome::from_run_metadata(&record.metadata)?;
+    let status = outcome.status.filter(|status| !status.is_in_flight())?;
+    // The candidate projection already gives this outcome a more useful
+    // explanation and points to the agent's review summary.
+    if status
+        == homeboy_core::cook_status::CookStatus::Gate(
+            homeboy_core::cook_status::GateVerdict::NoChanges,
+        )
+        && outcome.stop_reason.is_none()
+    {
+        return None;
+    }
+    let message = outcome
+        .stop_reason
+        .as_deref()
+        .filter(|reason| !reason.trim().is_empty())
+        .map(|reason| format!("{status}: {reason}"))
+        .unwrap_or_else(|| format!("Cook ended as {status}; inspect execution evidence"));
+    Some(ControlPlaneBlocker {
+        code: Some(format!("outcome.{status}")),
+        message: redacted_bounded(&message, MESSAGE_BOUND),
+        details: None,
+        state: None,
+        reason: None,
+        retry: None,
+        daemon: None,
+        output: None,
+    })
+}
+
 fn recorded_terminal_cause_blocker(record: &AgentTaskRunRecord) -> Option<ControlPlaneBlocker> {
     match record.state() {
         RunExecutionState::Failed | RunExecutionState::PartialFailure => {
@@ -5368,16 +5489,10 @@ pub(crate) fn runner_job_failure_blocker(
     record: &AgentTaskRunRecord,
 ) -> Option<ControlPlaneBlocker> {
     const STDERR_TAIL_LINES: usize = 5;
-    let terminal = crate::agent_task_lifecycle::RunnerJobTerminal::of(record)?;
+    let terminal = record.runner_job_terminal()?;
     let data = terminal.error_data()?;
     let details = &data["error_details"];
-    let envelope = details["stdout"].as_str().and_then(|stdout| {
-        let start = stdout
-            .rfind("\n{\n")
-            .map(|index| index + 1)
-            .unwrap_or_else(|| stdout.find('{').unwrap_or(0));
-        serde_json::from_str::<Value>(&stdout[start..]).ok()
-    });
+    let envelope = terminal.error_command_envelope();
     let declared = envelope.as_ref().and_then(|envelope| {
         let message = envelope["diagnostics"]["message"]
             .as_str()
@@ -6248,11 +6363,8 @@ fn generic_observation_execution(
 /// The one canonical run read: generic observation run, or agent-task
 /// lifecycle record. Every control-plane read
 /// of a single run, from the CLI or the daemon, resolves through here.
-/// The canonical single-run read. `summary` projects the run-list row shape,
-/// which plans no Cook recovery.
 fn canonical_run(
     requested_id: &RunId,
-    summary: bool,
 ) -> Result<(ControlPlaneRun, ProjectedCookRecoveryPlan), ControlPlaneError> {
     let store = AgentTaskLifecycleStore::from_environment()
         .map_err(|error| ControlPlaneError::unavailable(error.attributed_message()))?;
@@ -6273,16 +6385,10 @@ fn canonical_run(
                     "control-plane run not found: {requested_id}"
                 )));
             }
-            let run = if summary {
-                generic_observation_run_summary(&observation, &record)?
-            } else {
-                generic_observation_run(&observation, &record)?
-            };
-            return Ok((run, None));
+            return Ok((generic_observation_run(&observation, &record)?, None));
         }
     }
-    OrchestrationService::new(LifecycleStoreLookup::new(store))
-        .run_projection(requested_id, summary)
+    OrchestrationService::new(LifecycleStoreLookup::new(store)).run_projection(requested_id, false)
 }
 
 struct RegisteredProvider;
@@ -6323,7 +6429,7 @@ impl ControlPlaneProvider for RegisteredProvider {
     }
 
     fn run(&self, requested_id: &RunId) -> Result<ControlPlaneRun, ControlPlaneError> {
-        canonical_run(requested_id, false).map(|(run, _)| run)
+        canonical_run(requested_id).map(|(run, _)| run)
     }
 
     fn mission(&self, requested_id: &MissionId) -> Result<ControlPlaneMission, ControlPlaneError> {
@@ -7853,6 +7959,7 @@ mod tests {
         let mut snapshot = bare_terminal_snapshot("lab-offload-failed", RunExecutionState::Failed);
         let stdout = serde_json::to_string_pretty(&json!({
             "success": false,
+            "data": {"setup_log": "npm ci: fetching package\n".repeat(500)},
             "summary": "Dependency step 'dependency.setup' failed for component 'demo'",
             "diagnostics": {
                 "code": "dependency_step_failed",
@@ -7872,14 +7979,18 @@ mod tests {
                 .accepted("job-1", "2026-01-01T00:01:00Z".to_string()),
             ),
         );
-        snapshot.record.metadata["runner_job_events"] = json!([
-            {"kind": "stdout", "message": "{}"},
-            {"kind": "error", "message": "Remote command failed", "data": {
+        snapshot.record.observe_runner_job_events(&[homeboy_core::api_jobs::JobEvent {
+            sequence: 1,
+            job_id: uuid::Uuid::nil(),
+            kind: homeboy_core::api_jobs::JobEventKind::Error,
+            timestamp_ms: 0,
+            message: None,
+            data: Some(json!({
                 "error": "Remote command failed",
                 "error_code": "remote.command_failed",
-                "error_details": {"exit_code": 20, "stdout": format!("{stdout}\n"), "stderr": "HOMEBOY_PROGRESS {}\n"},
-            }},
-        ]);
+                "error_details": {"exit_code": 20, "stdout": format!("HOMEBOY_PROGRESS {{}}\n{stdout}\n"), "stderr": "HOMEBOY_PROGRESS {}\n"},
+            })),
+        }]);
         for summary in [false, true] {
             let blocker = project_snapshot(&snapshot, summary)
                 .unwrap()
@@ -7897,12 +8008,19 @@ mod tests {
         }
 
         // Without an envelope, the error and its stderr tail are the cause.
-        snapshot.record.metadata["runner_job_events"] = json!([
-            {"kind": "error", "data": {
-                "error": "Remote command failed",
-                "error_details": {"exit_code": 2, "stderr": "fatal: no such checkout\n"},
-            }},
-        ]);
+        snapshot
+            .record
+            .observe_runner_job_events(&[homeboy_core::api_jobs::JobEvent {
+                sequence: 1,
+                job_id: uuid::Uuid::nil(),
+                kind: homeboy_core::api_jobs::JobEventKind::Error,
+                timestamp_ms: 0,
+                message: None,
+                data: Some(json!({
+                    "error": "Remote command failed",
+                    "error_details": {"exit_code": 2, "stderr": "fatal: no such checkout\n"},
+                })),
+            }]);
         let blocker = project_snapshot(&snapshot, false).unwrap().blocker.unwrap();
         assert_eq!(
             blocker.message,
@@ -10298,7 +10416,7 @@ mod tests {
                 ))),
                 None,
                 None,
-                json!({"requested": "controller", "selected": "controller", "runner_id": null, "effective": null}),
+                json!({"requested": "local", "decided": "local", "reason": "operator --placement local", "ran": null}),
             ),
             (
                 "ready Lab admission before materialization",
@@ -10311,35 +10429,35 @@ mod tests {
                 ))),
                 None,
                 Some(ready_admission),
-                json!({"requested": "automatic", "selected": "runner", "runner_id": "homeboy-lab", "effective": null}),
+                json!({"requested": "auto", "decided": "lab:homeboy-lab", "reason": "durable Lab admission binding", "ran": null}),
             ),
             (
                 "lab-or-local request",
                 Some(to_value(&lab_or_local)),
                 None,
                 None,
-                json!({"requested": "lab_or_local", "selected": "runner"}),
+                json!({"requested": "lab_or_local", "decided": "lab:runner-1", "ran": null}),
             ),
             (
                 "correlated runner outcome",
                 Some(to_value(&lab)),
                 Some(to_value(&lab_outcome)),
                 None,
-                json!({"requested": "runner", "selected": "runner", "effective": "runner", "runner_id": "runner-1"}),
+                json!({"requested": "lab", "decided": "lab:runner-1", "ran": "lab:runner-1"}),
             ),
             (
                 "verified controller fallback",
                 Some(to_value(&lab_or_local)),
                 Some(to_value(&fallback)),
                 None,
-                json!({"selected": "runner", "effective": "controller"}),
+                json!({"requested": "lab_or_local", "decided": "local", "reason": "routing fell back to local from Lab runner runner-1", "ran": "local"}),
             ),
             (
                 "outcome with a mismatched decision id",
                 Some(to_value(&lab)),
                 Some(to_value(&mismatched_outcome)),
                 None,
-                json!({"effective": null}),
+                json!({"decided": "lab:runner-1", "ran": null}),
             ),
             ("runner id alone", None, None, None, Value::Null),
             (
@@ -10382,6 +10500,9 @@ mod tests {
             };
             for (key, value) in expected {
                 assert_eq!(&placement[key], value, "{case}: {key} in {placement}");
+            }
+            for retired in ["kind", "selected", "effective", "runner_id"] {
+                assert!(placement.get(retired).is_none(), "{case}: {placement}");
             }
         }
     }
@@ -10901,24 +11022,21 @@ mod tests {
             .remove("cook_controller_failure");
         let rss_bytes: u64 = 13_173_456_896;
         let rss_limit_bytes: u64 = 17_179_869_184;
-        failed.metadata["runner_job_events"] = json!([{
-            "kind": "result",
-            "data": {
-                "exit_code": 1,
-                "metrics": {
-                    "guard_violation": {
-                        "reason": "process_count_limit_exceeded",
-                        "message": "runner job resource guard stopped process tree after rss_bytes=13173456896, process_count=141; limits rss_bytes=17179869184, process_count=128",
-                        "rss_bytes": rss_bytes,
-                        "rss_limit_bytes": rss_limit_bytes,
-                        "process_count": 141,
-                        "process_count_limit": 128,
-                        "process_count_limit_source": "default",
-                        "top_processes": [{"name": "rustc", "count": 32}]
-                    }
+        failed.metadata["runner_failure_diagnostics"] = json!({
+            "exit_code": 1,
+            "metrics": {
+                "guard_violation": {
+                    "reason": "process_count_limit_exceeded",
+                    "message": "runner job resource guard stopped process tree after rss_bytes=13173456896, process_count=141; limits rss_bytes=17179869184, process_count=128",
+                    "rss_bytes": rss_bytes,
+                    "rss_limit_bytes": rss_limit_bytes,
+                    "process_count": 141,
+                    "process_count_limit": 128,
+                    "process_count_limit_source": "default",
+                    "top_processes": [{"name": "rustc", "count": 32}]
                 }
             }
-        }]);
+        });
 
         let resource = project_record(&failed, None, None).expect("project guard stop");
         let blocker = resource.blocker.expect("typed blocker");

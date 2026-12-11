@@ -1,7 +1,9 @@
 //! The one observation of where a candidate publishes: which ref, its live
 //! tip, and how far that tip moved from the gated base.
 
-use homeboy_core::error::Result;
+use homeboy_core::error::{Error, Result};
+
+use crate::agent_task_service::CookDeliveryBlockerCode;
 
 use super::{AgentTaskPrFinalizationBackend, AgentTaskPrFinalizationOptions};
 
@@ -30,11 +32,13 @@ pub(crate) struct PublicationTarget {
 ///
 /// A candidate cooked on an existing PR head has the head's tip as its gated
 /// base. While the live head still sits on that base, publication is a
-/// fast-forward however far the PR's base branch moved (#20338). When the head
-/// grew on top of it, the target is the moved head, never the base branch: a
-/// moved PR reconciled against `main` would be flattened onto it (#20361). A
-/// head whose gated base is already on the base branch is this Cook's own
-/// earlier publication, so its target is the base branch.
+/// fast-forward however far the PR's base branch moved (#20338). A head whose
+/// live tip is the commit this Cook recorded publishing
+/// (`options.published_head_sha`), or a manual finalization's checked-out
+/// branch, is the publisher's own, so its target is the base branch. Any other head that grew on top of the gated base is the target,
+/// never the base branch: a moved PR reconciled against `main` would be
+/// flattened onto it (#20361). A head that cannot be measured from the gated
+/// base refuses publication rather than falling back to the base branch.
 pub(crate) fn observe_publication_target<B: AgentTaskPrFinalizationBackend + ?Sized>(
     backend: &mut B,
     options: &AgentTaskPrFinalizationOptions,
@@ -42,7 +46,6 @@ pub(crate) fn observe_publication_target<B: AgentTaskPrFinalizationBackend + ?Si
     verified_base: &str,
 ) -> Result<PublicationTarget> {
     let path = options.path.as_str();
-    let mut observed_base_tip = None;
     if !verified_base.is_empty() {
         if let Some(head_tip) = backend.publication_head_sha(path, head)? {
             let pr_head = |behind_by| PublicationTarget {
@@ -54,26 +57,20 @@ pub(crate) fn observe_publication_target<B: AgentTaskPrFinalizationBackend + ?Si
             if head_tip == verified_base {
                 return Ok(pr_head(0));
             }
-            if let Some((0, behind_by)) =
-                backend.publication_divergence(path, head, verified_base, &head_tip)
-            {
-                let base_tip = backend.publication_base_sha(path, &options.base)?;
-                let on_base_branch = base_tip.as_deref().is_some_and(|tip| {
-                    backend
-                        .publication_divergence(path, &options.base, verified_base, tip)
-                        .is_some_and(|(ahead, _)| ahead == 0)
-                });
-                if !on_base_branch {
-                    return Ok(pr_head(behind_by));
-                }
-                observed_base_tip = Some(base_tip);
+            // Manual finalization republishes the operator's own checked-out
+            // branch, so its head is never someone else's PR head.
+            let own_head = options.manual_finalization
+                || options.published_head_sha.as_deref() == Some(head_tip.as_str());
+            if !own_head {
+                return match backend.publication_divergence(path, head, verified_base, &head_tip) {
+                    Some((0, behind_by)) => Ok(pr_head(behind_by)),
+                    Some(_) => Err(rewritten_head(head, verified_base, &head_tip)),
+                    None => Err(unobservable_head(head, verified_base, &head_tip)),
+                };
             }
         }
     }
-    let live_sha = match observed_base_tip {
-        Some(tip) => tip,
-        None => backend.publication_base_sha(path, &options.base)?,
-    };
+    let live_sha = backend.publication_base_sha(path, &options.base)?;
     let behind_by = match live_sha.as_deref() {
         Some(live) if live == verified_base => Some(0),
         Some(live) if !verified_base.is_empty() => backend
@@ -87,4 +84,34 @@ pub(crate) fn observe_publication_target<B: AgentTaskPrFinalizationBackend + ?Si
         live_sha,
         behind_by,
     })
+}
+
+/// The PR head no longer contains the gated base: it was force-pushed, so
+/// neither stacking onto it nor the base branch publishes what was verified.
+fn rewritten_head(head: &str, verified_base: &str, head_tip: &str) -> Error {
+    let mut error = Error::validation_invalid_argument(
+        "head",
+        format!(
+            "publication target `{head}` was rewritten: its live tip {head_tip} no longer contains the gated base {verified_base}; publication refused"
+        ),
+        Some(head.to_string()),
+        None,
+    );
+    error.details["publication_target"] = serde_json::json!({
+        "branch": head, "live_sha": head_tip, "verified_base_sha": verified_base,
+    });
+    CookDeliveryBlockerCode::PublishRefused.mark(error)
+}
+
+/// The PR head moved but its distance from the gated base could not be
+/// measured (fetch failure or unknown object): retry once it is observable.
+fn unobservable_head(head: &str, verified_base: &str, head_tip: &str) -> Error {
+    let mut error = Error::git_command_failed(format!(
+        "could not observe publication target `{head}` (live tip {head_tip}) from the gated base {verified_base}; publication refused until the target is observable"
+    ));
+    error.details["publication_target"] = serde_json::json!({
+        "branch": head, "live_sha": head_tip, "verified_base_sha": verified_base,
+    });
+    error.retryable = Some(true);
+    CookDeliveryBlockerCode::Environment.mark(error)
 }

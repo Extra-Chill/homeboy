@@ -570,6 +570,65 @@ fn second_submit_beside_a_pending_admission_follows_or_slices_or_is_refused() {
 }
 
 #[test]
+fn admit_task_cook_with_concurrent_flag_slices_identical_prompts() {
+    with_isolated_home(|_| {
+        use crate::commands::agent_task::run_execution::{
+            cook_prompt_ref, precheck_cook_submission,
+        };
+
+        let launch = [
+            "--allow-concurrent-task",
+            "--prompt",
+            "slice the lint gate",
+            "--repo",
+            "blocks-engine",
+            "--base",
+            "main",
+        ];
+        let resolve = |args| {
+            crate::commands::agent_task::run_destination::resolve_cook_destination(args, None)
+                .expect("resolve Cook destination")
+        };
+        let mut first = cook_args(&launch);
+        assert!(precheck_cook_submission(&mut first, &mut Vec::new())
+            .expect("first Cook admits")
+            .is_none());
+        let prompt_ref = cook_prompt_ref(&first);
+        let first = resolve(first);
+        agent_task_lifecycle::prepare_unmaterialized_cook_admission(
+            "pending-cook",
+            json!({
+                "source": { "task_refs": [ISSUE_URL] },
+                "head": first.head,
+                "task": { "prompt_ref": prompt_ref },
+            }),
+            "queued",
+            "waiting for runner",
+        )
+        .expect("first Cook pending admission");
+
+        let mut second = cook_args(&launch);
+        let mut replay = Vec::new();
+        assert!(
+            precheck_cook_submission(&mut second, &mut replay)
+                .expect("second Cook admits")
+                .is_none(),
+            "the override admits rather than follows"
+        );
+        let second = resolve(second);
+        assert_ne!(
+            first.head, second.head,
+            "concurrent Cooks need distinct heads"
+        );
+        assert_ne!(first.to_worktree, second.to_worktree);
+        assert_eq!(
+            replay,
+            ["--head", second.head.as_deref().expect("resolved head")]
+        );
+    });
+}
+
+#[test]
 fn cook_admits_a_fresh_cook_when_the_prior_task_cook_is_terminal() {
     with_isolated_home(|_| {
         for (run, state) in [

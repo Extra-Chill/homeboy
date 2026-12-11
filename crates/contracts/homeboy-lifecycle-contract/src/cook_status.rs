@@ -76,6 +76,8 @@ pub enum CookStatus {
     AwaitingAcceptance,
     AwaitingCi,
     CandidateRecoverable,
+    /// An operator must repair the execution environment before Cook can resume.
+    BlockedEnvironment,
     Blocked,
     Cancelled,
     TimedOut,
@@ -123,6 +125,7 @@ impl CookStatus {
             Self::AwaitingAcceptance => "awaiting_acceptance",
             Self::AwaitingCi => "awaiting_ci",
             Self::CandidateRecoverable => "candidate_recoverable",
+            Self::BlockedEnvironment => "blocked_environment",
             Self::Blocked => "blocked",
             Self::Cancelled => "cancelled",
             Self::TimedOut => "timed_out",

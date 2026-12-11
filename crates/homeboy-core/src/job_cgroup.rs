@@ -451,12 +451,20 @@ impl JobCgroup {
     /// Report only after successful teardown, never claim a failed kill succeeded.
     pub fn stop_with_evidence(&self) -> io::Result<Option<String>> {
         let members = self.members();
+        let descriptions = members
+            .iter()
+            .map(|pid| {
+                let comm = fs::read_to_string(format!("/proc/{pid}/comm"))
+                    .unwrap_or_else(|_| "unknown".to_string());
+                format!("{pid} {}", comm.trim().replace(['\n', '\r'], " "))
+            })
+            .collect::<Vec<_>>();
         self.stop()?;
         Ok((!members.is_empty()).then(|| {
             format!(
-                "killed {} leftover process(es) in job cgroup",
-                members.len()
-            )
+            "killed {} leftover process(es) in job cgroup: {}; use --detach for long-running work",
+            members.len(), descriptions.join(", ")
+        )
         }))
     }
 

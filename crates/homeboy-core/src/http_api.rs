@@ -1866,12 +1866,20 @@ fn active_runner_job_run_summary_if_durable(job: ActiveRunnerJobSummary) -> Opti
 }
 
 fn show_run(store: &ObservationStore, run_id: &str, job_store: &JobStore) -> Result<RunDetail> {
-    if let Some(run) = store.get_run(run_id)? {
+    if let Some(mut run) = store.get_run(run_id)? {
         if let Some(job) = active_runner_job_for_durable_run(job_store, run_id) {
             if run.status != RunStatus::Running.as_str() || run_claims_other_runner_job(&run, &job)
             {
                 return Ok(active_runner_job_run_detail(run_id, &job, Some(&run)));
             }
+        }
+        // Run detail also transports durable results across Lab roots. Only
+        // the source can resolve its store-local evidence references.
+        if let Some(aggregate) = run.metadata_json.get_mut("agent_task_aggregate") {
+            crate::observation::store::metadata_payloads::resolve_aggregate_runner_evidence(
+                aggregate,
+                &store.artifact_root()?,
+            )?;
         }
         return Ok(RunDetail {
             summary: run_summary(run.clone()),

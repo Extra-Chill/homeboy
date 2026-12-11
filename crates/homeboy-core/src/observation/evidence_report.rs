@@ -1955,9 +1955,7 @@ mod tests {
         run.metadata_json = serde_json::json!({
             "agent_task_run": {
                 "metadata": {
-                    "runner_job_events": [{
-                        "kind": "result",
-                        "data": {
+                    "runner_failure_diagnostics": {
                             "exit_code": 1,
                             "metrics": {
                                 "guard_violation": {
@@ -1975,7 +1973,6 @@ mod tests {
                                 }
                             }
                         }
-                    }]
                 }
             }
         });

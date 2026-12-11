@@ -40,6 +40,7 @@ fn foreach_per_item_pipelines_without_changing_join() {
                 &Event::StepFinished(StepResult {
                     key: state.steps[step].items[index].key.clone().unwrap(),
                     status: FinishedStatus::Succeeded,
+                    blocker_code: None,
                     recovery: None,
                     outcome: None,
                     error: None,
@@ -98,6 +99,7 @@ fn foreach_failure_keeps_item_error_and_first_failure_reason() {
                 key,
                 status: FinishedStatus::Failed,
                 error: Some(error.clone()),
+                blocker_code: None,
                 recovery: None,
                 outcome: None,
                 output: None,
@@ -148,6 +150,7 @@ fn foreach_with_a_terminally_failed_item_still_fails_beside_recoverable_ones() {
                 key,
                 status: FinishedStatus::Failed,
                 error: Some(format!("ended {outcome}")),
+                blocker_code: None,
                 recovery,
                 outcome: Some(outcome.to_string()),
                 output: None,
@@ -275,6 +278,7 @@ fn succeeded_steps_and_items_discard_process_errors() {
             &Event::StepFinished(StepResult {
                 key,
                 status: FinishedStatus::Failed,
+                blocker_code: None,
                 recovery: None,
                 outcome: Some("succeeded".into()),
                 error: Some("process exited 1".into()),
@@ -508,6 +512,7 @@ fn world(submission: &StepSubmission) -> StepResult {
         error: None,
         key: submission.key.clone(),
         status,
+        blocker_code: None,
         recovery: None,
         outcome,
         output,
@@ -585,6 +590,7 @@ fn fan_out_scenario() -> Scenario {
             } else {
                 FinishedStatus::Succeeded
             },
+            blocker_code: None,
             recovery: None,
             outcome: run_id
                 .as_ref()
@@ -718,6 +724,7 @@ fn drive(scenario: &Scenario, crash: Option<(usize, Crash)>) -> Ledger {
                     error: None,
                     key: key.clone(),
                     status: FinishedStatus::Cancelled,
+                    blocker_code: None,
                     recovery: None,
                     outcome: None,
                     output: None,
@@ -902,6 +909,7 @@ fn terminal_instances_ignore_every_event() {
             error: None,
             key: "wf-golden/fix/1/2".into(),
             status: FinishedStatus::Succeeded,
+            blocker_code: None,
             recovery: None,
             outcome: None,
             output: None,

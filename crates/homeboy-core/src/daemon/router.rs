@@ -323,6 +323,15 @@ where
             400,
             renew_admission(path, body, job_store),
         ),
+        ("POST", crate::provider_input::STEER_PATH)
+            if broker_auth.loopback_bind || broker_auth.trusted_local =>
+        {
+            endpoint(
+                "runner.provider_input",
+                400,
+                crate::provider_input::receive(body),
+            )
+        }
         ("POST", "/jobs/reconcile-terminal") => endpoint(
             "jobs.reconcile_terminal",
             400,

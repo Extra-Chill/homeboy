@@ -99,6 +99,9 @@ pub(super) struct MockBackend {
     /// The outcome of re-verifying the candidate on a moved publication base.
     reverified: Option<AgentTaskReverifiedPublication>,
     reverify_calls: u8,
+    /// A moved target whose delta is disjoint from the candidate.
+    disjoint: Option<AgentTaskDisjointPublication>,
+    disjoint_calls: u8,
 }
 
 impl AgentTaskPrFinalizationBackend for MockBackend {
@@ -138,12 +141,13 @@ impl AgentTaskPrFinalizationBackend for MockBackend {
         _path: &str,
         _candidate: &crate::agent_task::AgentTaskCandidate,
         _parent: &str,
+        _head: Option<&str>,
         _message: &str,
         _dates: &(String, String),
     ) -> Result<String> {
         if self.real_git {
             return RealAgentTaskPrFinalizationBackend
-                .publish_tree(_path, _candidate, _parent, _message, _dates);
+                .publish_tree(_path, _candidate, _parent, _head, _message, _dates);
         }
         self.committed = true;
         self.commit_calls += 1;
@@ -254,6 +258,25 @@ impl AgentTaskPrFinalizationBackend for MockBackend {
             );
         }
         self.publication_base_behind_by.map(|behind| (0, behind))
+    }
+
+    fn disjoint_publication(
+        &mut self,
+        options: &AgentTaskPrFinalizationOptions,
+        gated_base: &str,
+        live_base: &str,
+        original_commit: &str,
+    ) -> Result<Option<AgentTaskDisjointPublication>> {
+        self.disjoint_calls += 1;
+        if self.real_git {
+            return RealAgentTaskPrFinalizationBackend.disjoint_publication(
+                options,
+                gated_base,
+                live_base,
+                original_commit,
+            );
+        }
+        Ok(self.disjoint.take())
     }
 
     fn reverify_on_publication_base(
@@ -1343,6 +1366,191 @@ fn moved_target_finalizes_after_green_reverification() {
     );
 }
 
+/// #20562: a target that has not moved since the gated base publishes the
+/// gated candidate as is: no promotion gate runs during finalization.
+#[test]
+fn unmoved_target_runs_no_promotion_gates_during_finalization() {
+    // Re-verification would come back red if it ran.
+    let mut backend = moved_target_backend(HomeboyGateStatus::Failed, "tests failed");
+    let options = durable_options();
+    backend.publication_base_sha = options.verified_base_sha.clone();
+    let report = finalize_pr_with_backend(options, &mut backend)
+        .expect("a gated candidate on an unmoved target finalizes");
+    assert_eq!(backend.reverify_calls, 0);
+    assert_eq!(backend.disjoint_calls, 0);
+    assert!(backend.pushed && backend.created);
+    assert_eq!(backend.pushed_commit_sha.as_deref(), Some("candidate-sha"));
+    assert_eq!(
+        report
+            .publication_intent
+            .target
+            .publication_base_disjoint_commits,
+        None
+    );
+}
+
+/// #20562: a target that moved only by commits disjoint from the candidate
+/// publishes the clean merge without re-running gates, and records why.
+#[test]
+fn disjoint_target_delta_skips_reverification_and_records_it() {
+    let mut backend = moved_target_backend(HomeboyGateStatus::Failed, "tests failed");
+    backend.disjoint = Some(AgentTaskDisjointPublication {
+        commit_sha: "merged-sha".to_string(),
+        changed_files: vec!["src/lib.rs".to_string()],
+        target_commits: 2,
+    });
+    backend.remote_ref_unchanged = Some("merged-sha".to_string());
+    let report = finalize_pr_with_backend(durable_options(), &mut backend)
+        .expect("a disjoint target delta finalizes without re-verification");
+    assert_eq!(backend.disjoint_calls, 1);
+    assert_eq!(backend.reverify_calls, 0);
+    assert_eq!(backend.pushed_commit_sha.as_deref(), Some("merged-sha"));
+    let target = &report.publication_intent.target;
+    assert_eq!(target.publication_base_disjoint_commits, Some(2));
+    assert_eq!(target.publication_base_reverified, None);
+    assert!(
+        backend
+            .last_body
+            .contains("re-verified: skipped (disjoint, 2 commits)"),
+        "{}",
+        backend.last_body
+    );
+}
+
+pub(crate) fn finalize_with_three_reverified_gates(
+    store: &crate::agent_task_lifecycle::AgentTaskLifecycleStore,
+    run_id: &str,
+) -> (
+    AgentTaskPrFinalizationReport,
+    serde_json::Value,
+    serde_json::Value,
+) {
+    let mut options = durable_options();
+    options.run_id = run_id.to_string();
+    options.gate_results.clear(); // Automatic Cook uses normalized gates only.
+    let mut backend = moved_target_backend(HomeboyGateStatus::Passed, "cargo test passed");
+    backend.remote_ref_unchanged = Some("reverified-sha".to_string());
+    let proof = backend.gate_proof.as_mut().unwrap();
+    proof.run_id = run_id.to_string();
+    proof.promotion.source.run_id = Some(run_id.to_string());
+    let gates = &mut backend.reverified.as_mut().unwrap().gate_results;
+    for (id, name) in [("reverified-lint", "lint"), ("reverified-build", "build")] {
+        gates.push(HomeboyGateResult::new(
+            id,
+            name,
+            HomeboyGateKind::Command,
+            HomeboyGateStatus::Passed,
+        ));
+    }
+    for (gate, command) in gates.iter_mut().zip(["test", "clippy", "build"]) {
+        gate.evidence = serde_json::json!({
+            "command": ["cargo", command],
+            "exit_code": 0,
+            "stdout": (0..100).map(|i| format!("cargo {command}: fixture crate {i:03} ... done\n")).collect::<String>(),
+            "stderr": "",
+        });
+    }
+    let expected_gates = serde_json::to_value(&*gates).unwrap();
+    let verified_commands: Vec<_> = gates
+        .iter()
+        .map(
+            |gate| crate::agent_task_review_dossier::AgentTaskReviewVerifiedCommand {
+                elapsed_ms: None,
+                command: format!("cargo {}", gate.evidence["command"][1].as_str().unwrap()),
+                label: Some(gate.name.clone()),
+                status: "succeeded".to_string(),
+                test_execution_outcome: None,
+                candidate_commit: "reverified-sha".to_string(),
+                candidate_tree: "reverified-tree".to_string(),
+                evidence_ref: gate.id.clone(),
+                output: crate::agent_task_review_dossier::published_gate_output(
+                    gate.evidence["stdout"].as_str().unwrap(),
+                    "",
+                ),
+                total: None,
+                passed: None,
+                failed: None,
+                ignored: None,
+            },
+        )
+        .collect();
+    let expected_commands = serde_json::to_value(&verified_commands).unwrap();
+    backend.reverified.as_mut().unwrap().verified_commands = verified_commands;
+    let report = super::finalize_pr_with_backend(options, &mut backend, store).unwrap();
+    (report, expected_gates, expected_commands)
+}
+
+#[test]
+fn finalization_stores_one_proof_and_renders_reverified_gates() {
+    homeboy_core::test_support::with_isolated_home(|_| {
+        let store = ambient_store().unwrap();
+        let run_id = "cook-3678-attempt-1-4f0b66a4";
+        let plan = AgentTaskPlan::new("finalization-plan", Vec::new());
+        crate::agent_task_lifecycle::submit_plan_in_store(&store, &plan, Some(run_id)).unwrap();
+        let (report, expected_gates, expected_commands) =
+            finalize_with_three_reverified_gates(&store, run_id);
+        let proof_id = report.proof.id.clone();
+        let finalized = report.clone();
+        crate::agent_task_lifecycle::record_cook_finalization_in_store(
+            &store,
+            run_id,
+            serde_json::to_value(report).unwrap(),
+        )
+        .unwrap();
+
+        let record = store.read_record(run_id).unwrap();
+        let stored =
+            crate::agent_task_service::recorded_finalization_receipt(&record.metadata).unwrap();
+        let json = stored.to_string();
+        assert_eq!(json.matches(&proof_id).count(), 1);
+        // Each gate's evidence, including its output, is stored once: the
+        // verified commands bind to the gate rather than restating it.
+        for gate in expected_gates.as_array().unwrap() {
+            let stdout = serde_json::to_string(&gate["evidence"]["stdout"]).unwrap();
+            assert_eq!(json.matches(stdout.trim_matches('"')).count(), 1);
+            assert_eq!(json.matches(gate["id"].as_str().unwrap()).count(), 1);
+        }
+        assert_eq!(stored["review_dossier"]["verified_commands"], json!([]));
+        assert_eq!(stored["verification"]["targeted_checks_run"], json!([]));
+        assert!(
+            crate::agent_task_service::publication_receipt(stored)
+                .revision
+                .unwrap()
+                .verification_passed
+        );
+
+        let mut rendered = stored.clone();
+        render_finalization_report(&mut rendered);
+        assert_eq!(rendered["normalized_gate_results"], expected_gates);
+        assert_eq!(rendered["proof"]["gates"], expected_gates);
+        assert_eq!(
+            rendered["review_dossier"]["verified_commands"],
+            expected_commands
+        );
+        assert_eq!(
+            rendered["verification"]["targeted_checks_run"],
+            json!(["cargo test", "cargo clippy", "cargo build"])
+        );
+        assert_eq!(rendered["publication_intent"]["proof"], rendered["proof"]);
+        assert_eq!(rendered["publication_proof"]["proof"], rendered["proof"]);
+        assert_eq!(
+            serde_json::from_value::<AgentTaskPrFinalizationReport>(rendered.clone()).unwrap(),
+            finalized
+        );
+
+        let payload = crate::agent_task_notify::test_terminal_payload(stored.clone());
+        let legacy_payload = crate::agent_task_notify::test_terminal_payload(rendered);
+        assert_eq!(
+            serde_json::to_value(&payload).unwrap(),
+            serde_json::to_value(legacy_payload).unwrap()
+        );
+        assert!(payload
+            .facts
+            .iter()
+            .any(|fact| fact.label == "Gates" && fact.value == "3/3 passed"));
+    });
+}
+
 /// #20338: a candidate cooked on an existing PR head whose head branch has not
 /// moved fast-forwards that branch even though the PR's base branch moved. It
 /// is neither re-verified against the base branch nor reported as red gates.
@@ -1374,11 +1582,33 @@ fn pr_head_candidate_fast_forwards_when_only_the_base_branch_moved() {
     // Once the PR head itself moved, the target moved: re-verification runs.
     let mut backend = moved_target_backend(HomeboyGateStatus::Failed, "tests failed");
     backend.publication_head_sha = Some("someone-else-pushed".to_string());
+    backend.publication_base_behind_by = Some(1);
     let mut options = durable_options();
     options.head = Some("pr-branch".to_string());
     finalize_pr_with_backend(options, &mut backend).expect_err("red re-verification refuses");
     assert_eq!(backend.reverify_calls, 1);
     assert!(!backend.pushed);
+}
+
+/// #20405: a moved PR head whose distance from the gated base cannot be
+/// measured refuses publication with a typed, retryable blocker instead of
+/// re-verifying onto the base branch.
+#[test]
+fn unobservable_pr_head_refuses_instead_of_publishing_onto_the_base_branch() {
+    let mut backend = moved_target_backend(HomeboyGateStatus::Passed, "ok");
+    backend.publication_head_sha = Some("someone-else-pushed".to_string());
+    let mut options = durable_options();
+    options.head = Some("pr-branch".to_string());
+    let error = finalize_pr_with_backend(options, &mut backend)
+        .expect_err("an unobservable PR head refuses publication");
+    assert_eq!(
+        crate::agent_task_service::CookDeliveryBlockerCode::of_error(&error),
+        Some(crate::agent_task_service::CookDeliveryBlockerCode::Environment)
+    );
+    assert_eq!(error.retryable, Some(true));
+    assert_eq!(error.details["publication_target"]["branch"], "pr-branch");
+    assert_eq!(backend.reverify_calls, 0);
+    assert!(!backend.pushed && !backend.created);
 }
 
 /// #20304: a re-verification gate that never executed reached no verdict. The
@@ -2613,6 +2843,7 @@ pub(super) fn options() -> AgentTaskPrFinalizationOptions {
         base: "main".to_string(),
         verified_base_sha: Some("verified-base".to_string()),
         head: None,
+        published_head_sha: None,
         title: "Cook issue #3678".to_string(),
         cook_form_title: None,
         commit_message: "finalize cook loop PR plumbing".to_string(),

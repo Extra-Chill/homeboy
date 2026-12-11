@@ -249,9 +249,9 @@ pub(crate) fn run_command_output(
         Commands::Runner(args) if runner::refresh_homeboy_uses_bounded_output(&args) => {
             refresh_homeboy_command_run(args, output_file)
         }
-        Commands::Runner(args) if runner::is_compact_doctor_stdout(&args) => {
+        Commands::Runner(args) if runner::doctor_uses_presentation(&args) => {
             let result = dispatch(Commands::Runner(args), spec, placement);
-            super::runner::doctor::compact_command_run(result.0, result.1)
+            super::runner::doctor::command_run(result.0, result.1)
         }
         Commands::Runner(args) => runner::run_command_output(args),
         Commands::Rig(args) if args.source_list_json() == Some(false) => {
@@ -276,15 +276,20 @@ pub(crate) fn run_command_output(
             let operator_output = !homeboy::core::lab_routing::is_lab_offload_subprocess();
             let summarize_logs = args.logs_run_id().is_some() && operator_output;
             let summarize_show = args.show_summary_eligible() && operator_output;
+            let summarize_workflow = args.workflow_show_summary_eligible()
+                && super::utils::response::human_output()
+                && operator_output;
             let summarize_dossier = args.dossier_summary_eligible() && operator_output;
             let summarize_proof = args.proof_summary_eligible() && operator_output;
             let result = dispatch(Commands::Runs(args), spec, placement);
             if summarize_show {
                 runs_show_command_run(result)
+            } else if summarize_workflow {
+                workflow_show_command_run(result)
             } else {
                 command_run_with_summary(result, |payload, _| {
-                    if let Some(rendered) =
-                        super::runs_summary::render_runs_field_selection(payload)
+                    if let Some(rendered) = super::runs::artifact_list::render_table(payload)
+                        .or_else(|| super::runs_summary::render_runs_field_selection(payload))
                     {
                         Some(rendered)
                     } else if operator_output
@@ -296,8 +301,6 @@ pub(crate) fn run_command_output(
                             super::agent_task_summary::AgentTaskSummaryKind::Logs,
                             payload,
                         )
-                    } else if summarize_show {
-                        super::runs_summary::render_runs_show_summary(payload)
                     } else if summarize_dossier {
                         super::runs_dossier_summary::render_runs_dossier_summary(payload)
                     } else if summarize_proof {
@@ -343,6 +346,18 @@ fn terminalize_cook_output_bootstrap_failure(
         error,
     )?;
     Ok(())
+}
+
+fn workflow_show_command_run((result, exit_code): JsonRun) -> CommandRun {
+    if let Some(text) = result
+        .as_ref()
+        .ok()
+        .and_then(super::runs::workflow::render_show)
+    {
+        CommandRun::from_raw_stdout("runs", Ok(format!("{text}\n")), exit_code, Some(result))
+    } else {
+        CommandRun::from_stdout_result(result, exit_code)
+    }
 }
 
 fn runs_show_command_run((output_file_result, exit_code): JsonRun) -> CommandRun {

@@ -257,74 +257,67 @@ pub struct ControlPlaneRecovery {
     pub command: String,
 }
 
-/// A runtime-neutral projection of an immutable execution-placement decision.
-/// Routing policy, capacity, workspace, and fallback authorization remain owned
-/// by the runtime that produced the durable decision.
+/// The final routing choice and its verified execution location (if known).
+/// A fallback changes the routing choice before execution; the original
+/// request is retained, and `decision_id` identifies the source evidence.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(try_from = "ControlPlaneRunPlacementWire")]
 pub struct ControlPlaneRunPlacement {
-    pub decision_id: String,
-    pub requested: ControlPlaneRunPlacementRequested,
-    pub selected: ControlPlaneRunPlacementSelected,
+    decision_id: String,
+    requested: ControlPlaneRunPlacementRequested,
+    decided: String,
+    reason: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub effective: Option<ControlPlaneRunPlacementEffective>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub runner_id: Option<String>,
+    ran: Option<String>,
 }
 
 impl ControlPlaneRunPlacement {
     pub fn new(
         decision_id: impl Into<String>,
         requested: ControlPlaneRunPlacementRequested,
-        selected: ControlPlaneRunPlacementSelected,
-        effective: Option<ControlPlaneRunPlacementEffective>,
-        runner_id: Option<String>,
+        decided: String,
+        reason: String,
+        ran: Option<String>,
     ) -> Result<Self, ControlPlaneError> {
-        let placement = Self {
-            decision_id: validate_placement_id(decision_id.into())?,
-            requested,
-            selected,
-            effective,
-            runner_id: runner_id.map(validate_placement_id).transpose()?,
-        };
-        placement.validate()?;
-        Ok(placement)
-    }
-
-    pub fn validate(&self) -> Result<(), ControlPlaneError> {
-        match self.selected {
-            ControlPlaneRunPlacementSelected::Controller => {
-                if self.runner_id.is_some()
-                    || self.effective == Some(ControlPlaneRunPlacementEffective::Runner)
-                {
-                    return Err(ControlPlaneError::invalid_argument(
-                        "controller placement cannot identify or execute on a runner",
-                    ));
-                }
-            }
-            ControlPlaneRunPlacementSelected::Runner => {
-                if self.runner_id.is_none() {
-                    return Err(ControlPlaneError::invalid_argument(
-                        "runner placement requires a runner identity",
-                    ));
-                }
+        if decided != "local" {
+            let runner = decided.strip_prefix("lab:").ok_or_else(|| {
+                ControlPlaneError::invalid_argument("placement must be local or lab:<runner>")
+            })?;
+            validate_placement_id(runner)?;
+            if requested == ControlPlaneRunPlacementRequested::Local {
+                return Err(ControlPlaneError::invalid_argument(
+                    "an explicit local request cannot decide on a Lab runner",
+                ));
             }
         }
-        Ok(())
+        if ran.as_ref().is_some_and(|ran| ran != &decided) {
+            return Err(ControlPlaneError::invalid_argument(
+                "execution location contradicts the placement decision",
+            ));
+        }
+        if reason.trim().is_empty() {
+            return Err(ControlPlaneError::invalid_argument(
+                "placement decision requires a reason",
+            ));
+        }
+        Ok(Self {
+            decision_id: validate_placement_id(&decision_id.into())?,
+            requested,
+            decided,
+            reason,
+            ran,
+        })
     }
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ControlPlaneRunPlacementWire {
-    #[serde(deserialize_with = "deserialize_placement_id")]
     decision_id: String,
     requested: ControlPlaneRunPlacementRequested,
-    selected: ControlPlaneRunPlacementSelected,
-    #[serde(default)]
-    effective: Option<ControlPlaneRunPlacementEffective>,
-    #[serde(default, deserialize_with = "deserialize_optional_placement_id")]
-    runner_id: Option<String>,
+    decided: String,
+    reason: String,
+    ran: Option<String>,
 }
 
 impl TryFrom<ControlPlaneRunPlacementWire> for ControlPlaneRunPlacement {
@@ -334,9 +327,9 @@ impl TryFrom<ControlPlaneRunPlacementWire> for ControlPlaneRunPlacement {
         Self::new(
             value.decision_id,
             value.requested,
-            value.selected,
-            value.effective,
-            value.runner_id,
+            value.decided,
+            value.reason,
+            value.ran,
         )
     }
 }
@@ -344,50 +337,19 @@ impl TryFrom<ControlPlaneRunPlacementWire> for ControlPlaneRunPlacement {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ControlPlaneRunPlacementRequested {
-    Automatic,
-    Controller,
-    Runner,
+    Auto,
+    Local,
+    Lab,
     LabOrLocal,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum ControlPlaneRunPlacementSelected {
-    Controller,
-    Runner,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum ControlPlaneRunPlacementEffective {
-    Controller,
-    Runner,
-}
-
-fn deserialize_placement_id<'de, D>(deserializer: D) -> Result<String, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    validate_placement_id(String::deserialize(deserializer)?).map_err(serde::de::Error::custom)
-}
-
-fn deserialize_optional_placement_id<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Option::<String>::deserialize(deserializer)?
-        .map(validate_placement_id)
-        .transpose()
-        .map_err(serde::de::Error::custom)
-}
-
-fn validate_placement_id(value: String) -> Result<String, ControlPlaneError> {
+fn validate_placement_id(value: &str) -> Result<String, ControlPlaneError> {
     if value.trim().is_empty() || value.len() > CONTROL_PLANE_RUN_PLACEMENT_ID_BOUND {
         return Err(ControlPlaneError::invalid_argument(format!(
             "control-plane run placement identity must be nonempty and at most {CONTROL_PLANE_RUN_PLACEMENT_ID_BOUND} bytes"
         )));
     }
-    Ok(value)
+    Ok(value.to_owned())
 }
 
 /// Generic, bounded discovery parameters. Product-specific selectors remain
@@ -946,6 +908,7 @@ impl From<&homeboy_lifecycle_contract::CookStatus> for ControlPlaneState {
             | NoCandidate
             | AwaitingAcceptance
             | Blocked
+            | BlockedEnvironment
             | RetriesExhausted
             | ExecutionBudgetExhausted
             | PolicyFailure
@@ -1004,8 +967,7 @@ mod tests {
         ControlPlaneLiveness, ControlPlaneLocation, ControlPlaneMissionListRequest,
         ControlPlaneOwner, ControlPlaneProviderSummary, ControlPlaneReferenceRegistration,
         ControlPlaneResult, ControlPlaneRun, ControlPlaneRunListRequest, ControlPlaneRunPlacement,
-        ControlPlaneRunPlacementEffective, ControlPlaneRunPlacementRequested,
-        ControlPlaneRunPlacementSelected, ControlPlaneRuntime, ControlPlaneState,
+        ControlPlaneRunPlacementRequested, ControlPlaneRuntime, ControlPlaneState,
         ControlPlaneStateSummary, ControlPlaneTaskListRequest,
         CONTROL_PLANE_ACTION_ELIGIBILITY_SCHEMA, CONTROL_PLANE_REFERENCE_REGISTRATION_SCHEMA,
         CONTROL_PLANE_RESULT_SCHEMA, CONTROL_PLANE_RUN_SCHEMA,
@@ -1100,58 +1062,33 @@ mod tests {
     }
 
     #[test]
-    fn run_placement_rejects_unbounded_or_unknown_data() {
-        let valid = ControlPlaneRunPlacement::new(
-            "decision-1",
-            ControlPlaneRunPlacementRequested::Runner,
-            ControlPlaneRunPlacementSelected::Runner,
-            Some(ControlPlaneRunPlacementEffective::Runner),
-            Some("runner-1".to_string()),
-        )
-        .expect("valid placement");
-        assert_eq!(valid.decision_id, "decision-1");
-        assert!(ControlPlaneRunPlacement::new(
-            " ",
-            ControlPlaneRunPlacementRequested::Automatic,
-            ControlPlaneRunPlacementSelected::Controller,
-            None,
-            None,
-        )
-        .is_err());
-        assert!(
-            serde_json::from_value::<ControlPlaneRunPlacement>(serde_json::json!({
-                "decision_id": "decision-1",
-                "requested": "runner",
-                "selected": "runner",
-                "unexpected": true,
-            }))
-            .is_err()
-        );
-        assert!(ControlPlaneRunPlacement::new(
-            "decision-1",
-            ControlPlaneRunPlacementRequested::Automatic,
-            ControlPlaneRunPlacementSelected::Controller,
-            None,
-            Some("runner-1".to_string()),
-        )
-        .is_err());
-        assert!(
-            serde_json::from_value::<ControlPlaneRunPlacement>(serde_json::json!({
-                "decision_id": "decision-1",
-                "requested": "runner",
-                "selected": "runner"
-            }))
-            .is_err()
-        );
-        assert!(
-            serde_json::from_value::<ControlPlaneRunPlacement>(serde_json::json!({
-                "decision_id": "decision-1",
-                "requested": "controller",
-                "selected": "controller",
-                "effective": "runner"
-            }))
-            .is_err()
-        );
+    fn run_placement_rejects_contradictory_or_invalid_data() {
+        use ControlPlaneRunPlacementRequested::{Auto, Local};
+        for (id, requested, decided, ran) in [
+            (" ", Auto, "local", None),
+            ("decision-1", Auto, "lab:", None),
+            ("decision-1", Local, "lab:runner-1", None),
+            ("decision-1", Auto, "lab:runner-1", Some("local")),
+            ("decision-1", Auto, "lab:runner-1", Some("lab:runner-2")),
+            ("decision-1", Auto, "local", Some("lab:runner-1")),
+        ] {
+            assert!(ControlPlaneRunPlacement::new(
+                id,
+                requested,
+                decided.into(),
+                "routing policy".into(),
+                ran.map(str::to_string),
+            )
+            .is_err());
+        }
+        let mut wire = serde_json::json!({
+            "decision_id": "decision-1", "requested": "auto", "decided": "local",
+            "reason": "fell back to local", "ran": "local"
+        });
+        let valid = serde_json::from_value::<ControlPlaneRunPlacement>(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(valid).unwrap(), wire);
+        wire["ran"] = serde_json::json!("lab:runner-1");
+        assert!(serde_json::from_value::<ControlPlaneRunPlacement>(wire).is_err());
     }
 
     #[test]

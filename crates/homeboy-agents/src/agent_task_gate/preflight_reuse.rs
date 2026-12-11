@@ -16,6 +16,41 @@ use serde::{Deserialize, Serialize};
 use super::placement::LabGateRequest;
 use homeboy_core::{Error, Result};
 
+// Baseline verdicts (including red) live in the observation store, not in
+// the expiring Lab readiness cache. This scope supplies their workflow key.
+thread_local! {
+    static WORKFLOW_INSTANCE: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn workflow_instance(cook_id: &str) -> Option<String> {
+    WORKFLOW_INSTANCE
+        .with(|slot| slot.borrow().clone())
+        .or_else(|| {
+            std::env::var(homeboy_core::daemon::workflow_job::WORKFLOW_INSTANCE_ENV)
+                .ok()
+                .filter(|instance| !instance.is_empty())
+        })
+        .or_else(|| homeboy_core::workflow::advance::cook_step_instance(cook_id).map(str::to_owned))
+}
+
+pub(crate) fn baseline_scope(cook_id: &str) -> serde_json::Value {
+    match workflow_instance(cook_id) {
+        Some(instance) => serde_json::json!({"instance": instance}),
+        None => serde_json::json!({"cook": cook_id}),
+    }
+}
+
+pub(crate) fn with_workflow_instance<T>(instance: Option<String>, run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<String>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            WORKFLOW_INSTANCE.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let _restore = Restore(WORKFLOW_INSTANCE.with(|slot| slot.replace(instance)));
+    run()
+}
+
 /// How long a passing preflight stands for the Cook that ran it.
 pub const PREFLIGHT_REUSE_WINDOW: Duration = Duration::from_secs(30 * 60);
 
@@ -176,7 +211,9 @@ fn record_evidence(
     evidence: serde_json::Value,
 ) -> Result<()> {
     let store = homeboy_core::observation::ObservationStore::open_initialized_at(observation)?;
-    let file = tempfile::NamedTempFile::new()
+    let file = tempfile::Builder::new()
+        .suffix(".json")
+        .tempfile()
         .map_err(|error| Error::internal_io(error.to_string(), None))?;
     serde_json::to_writer(file.as_file(), &evidence)
         .map_err(|error| Error::internal_json(error.to_string(), None))?;

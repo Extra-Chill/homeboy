@@ -304,7 +304,7 @@ pub(super) fn compact_control_plane_status(value: Value) -> Value {
         "local_dispatch_wait": bounded_control_plane_value(&value["local_dispatch_wait"]),
         "blocker": blocker,
         "owner": bounded_control_plane_value(value.get("owner").unwrap_or(&Value::Null)),
-        "placement": crate::commands::run_placement::placement(&value),
+        "placement": value.get("placement"),
         "candidate": bounded_control_plane_value(value.get("candidate").unwrap_or(&Value::Null)),
         "gates": value.get("gates").and_then(Value::as_array)
             .map(|gates| gates.iter().take(COMPACT_REF_LIMIT).map(bounded_control_plane_value).collect::<Vec<_>>())

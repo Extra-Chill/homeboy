@@ -76,6 +76,28 @@ fn fixture() -> HermeticTestContext {
 }
 
 #[test]
+fn summary_prints_one_line_for_a_durable_cook_alias() {
+    let context = fixture();
+    let output = context
+        .command(TestBinary::HomeboyFixture)
+        .args(["agent-task", "status", COOK, "--summary"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        output.status.success(),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        stdout,
+        format!(
+            "state=review_ready phase=succeeded stop_reason=- pr_url={PR} published_sha={SHA}\n"
+        )
+    );
+}
+
+#[test]
 fn human_status_and_latest_cooks() {
     let context = fixture();
     let run = |args: &[&str]| {

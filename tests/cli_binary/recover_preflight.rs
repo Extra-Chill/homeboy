@@ -31,7 +31,7 @@ fn finalized_receipt_fixture(
                 "status": "review_ready",
                 "pr_number": 13968,
                 "pr_url": "https://example.invalid/pull/13968",
-                "normalized_gate_results": [{"id": "test", "name": "test", "kind": "command", "status": "passed"}],
+                "proof": {"gates": [{"id": "test", "name": "test", "kind": "command", "status": "passed"}]},
                 "publication_proof": {
                     "publication_sha": "cccccccccccccccccccccccccccccccccccccccc",
                     "target": {

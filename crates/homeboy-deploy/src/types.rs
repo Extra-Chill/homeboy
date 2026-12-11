@@ -575,12 +575,54 @@ pub(crate) struct VersionSources {
     pub(crate) remote: Option<VersionSource>,
 }
 
+/// Machine-readable cause of a `status: "skipped"` result, so consumers gate
+/// on a code instead of parsing warning prose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkipReason {
+    /// The component's deploy config cannot be resolved: a missing extension,
+    /// an artifact-pattern conflict, an absent checkout with no release
+    /// fallback, or otherwise invalid config. Fails the run.
+    Misconfigured,
+    /// The component's source could not be reached on this host right now
+    /// (network, rate limit, remote I/O). The config itself may be valid.
+    Unavailable,
+}
+
+impl SkipReason {
+    /// Classify the error that made a component unresolvable.
+    pub(crate) fn from_error(error: &homeboy_core::error::Error) -> Self {
+        use homeboy_core::error::ErrorCode;
+        match error.code {
+            ErrorCode::ConfigMissingKey
+            | ErrorCode::ConfigInvalidJson
+            | ErrorCode::ConfigInvalidValue
+            | ErrorCode::ConfigIdCollision
+            | ErrorCode::ValidationMissingArgument
+            | ErrorCode::ValidationInvalidArgument
+            | ErrorCode::ValidationInvalidJson
+            | ErrorCode::ValidationMultipleErrors
+            | ErrorCode::ComponentNotFound
+            | ErrorCode::ComponentNotAttached
+            | ErrorCode::ExtensionNotFound
+            | ErrorCode::ExtensionUnsupported => Self::Misconfigured,
+            _ => Self::Unavailable,
+        }
+    }
+}
+
 /// Result for a single component deployment.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 
 pub struct ComponentDeployResult {
     pub id: String,
     pub(crate) status: String,
+    /// Set exactly when `status` is `skipped`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) skip_reason: Option<SkipReason>,
+    /// Operator-facing detail for `skip_reason`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) skip_detail: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) deploy_reason: Option<DeployReason>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -737,6 +779,8 @@ impl ComponentDeployResult {
         Self {
             id: component.id.clone(),
             status: String::new(),
+            skip_reason: None,
+            skip_detail: None,
             deploy_reason: None,
             component_status: None,
             content_manifest: None,
@@ -817,6 +861,15 @@ impl ComponentDeployResult {
 
     pub(super) fn with_status(mut self, status: &str) -> Self {
         self.status = status.to_string();
+        self
+    }
+
+    /// A component that was neither compared nor deployed, with its cause.
+    pub(super) fn skipped(mut self, reason: SkipReason, detail: &str) -> Self {
+        self.status = "skipped".to_string();
+        self.skip_reason = Some(reason);
+        self.skip_detail = Some(detail.to_string());
+        self.warnings.push(format!("skipped: {detail}"));
         self
     }
 
@@ -1095,6 +1148,31 @@ mod tests {
 
     fn deploy_result() -> ComponentDeployResult {
         ComponentDeployResult::new(&component(), "/var/www/example")
+    }
+
+    /// A run where every component was only unavailable (no misconfiguration)
+    /// compared nothing and must not exit 0; one compared component keeps it green.
+    #[test]
+    fn exit_code_fails_when_every_component_is_skipped() {
+        let run = |results: Vec<ComponentDeployResult>| super::DeployOrchestrationResult {
+            summary: super::DeploySummary {
+                total: results.len() as u32,
+                succeeded: 0,
+                failed: 0,
+                skipped: 0,
+            },
+            results,
+            deploy_run_id: None,
+        };
+        let unavailable =
+            || deploy_result().skipped(super::SkipReason::Unavailable, "rate limited");
+
+        assert_eq!(run(vec![unavailable(), unavailable()]).exit_code(), 1);
+        assert_eq!(
+            run(vec![unavailable(), deploy_result().with_status("checked")]).exit_code(),
+            0
+        );
+        assert_eq!(run(vec![]).exit_code(), 0);
     }
 
     fn release_state() -> ReleaseState {
@@ -1509,4 +1587,20 @@ pub struct DeployOrchestrationResult {
     pub summary: DeploySummary,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deploy_run_id: Option<String>,
+}
+
+impl DeployOrchestrationResult {
+    /// The run's process exit code. Non-zero when any component failed, any
+    /// component was skipped as misconfigured, or every reported component was
+    /// skipped, so nothing was compared or deployed. Components that did
+    /// deploy are unaffected; this only decides how the run is reported.
+    pub fn exit_code(&self) -> i32 {
+        let misconfigured = self
+            .results
+            .iter()
+            .any(|row| row.skip_reason == Some(SkipReason::Misconfigured));
+        let nothing_compared =
+            !self.results.is_empty() && self.results.iter().all(|row| row.skip_reason.is_some());
+        i32::from(self.summary.failed > 0 || misconfigured || nothing_compared)
+    }
 }

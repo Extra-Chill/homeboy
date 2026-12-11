@@ -15,6 +15,7 @@ mod dispatch;
 mod env;
 mod exec;
 mod exec_args;
+mod health;
 mod jobs;
 mod lifecycle;
 mod log_projection;
@@ -32,8 +33,9 @@ pub(crate) use dispatch::{run, run_command_output};
 pub(crate) use status::reconciliation_outcome;
 pub use types::RunnerToolDiagnostics;
 
-pub(crate) fn is_compact_doctor_stdout(args: &RunnerArgs) -> bool {
-    args.compact_doctor_stdout()
+pub(crate) fn doctor_uses_presentation(args: &RunnerArgs) -> bool {
+    matches!(&args.command, cli::RunnerCommand::Doctor { full, .. }
+        if !full || super::utils::response::human_output())
 }
 
 pub(crate) fn refresh_homeboy_uses_bounded_output(args: &RunnerArgs) -> bool {

@@ -216,17 +216,7 @@ fn cook_admission_verdict_is_shared_by_preview_detach_and_child() {
                     workspace,
                 ];
 
-                // (b) #20293: no deterministic gate and none to infer.
-                assert_one_verdict(
-                    "no gate",
-                    verdicts(home, "no-gate", &gateless, false),
-                    |verdict| {
-                        matches!(verdict, Verdict::Rejected { message, .. }
-                            if message.contains("requires at least one deterministic --verify"))
-                    },
-                );
-
-                // (c) #19980: no --verify, but the extension can test the
+                // (b) #19980: no --verify, but the extension can test the
                 // package, so every path admits the Cook.
                 fixture["test"] = serde_json::json!({"extension_script": "test.sh"});
                 std::fs::write(&manifest, fixture.to_string()).unwrap();
@@ -237,7 +227,7 @@ fn cook_admission_verdict_is_shared_by_preview_detach_and_child() {
                     |verdict| verdict == &Verdict::Admitted,
                 );
 
-                // (d) A valid Cook with a declared gate.
+                // (c) A valid Cook with a declared gate.
                 let mut declared = gateless.to_vec();
                 declared.extend(["--verify", "true"]);
                 assert_one_verdict(

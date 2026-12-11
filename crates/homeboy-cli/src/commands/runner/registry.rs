@@ -185,7 +185,17 @@ fn runner_inventory_summary(
     let identity = bounded_list_text(&configured.runner_id);
     let is_local = configured.kind == RunnerKind::Local
         && !runner::is_host_daemon_runner(&configured.runner_id);
-    let operator = status.map(super::status::operator_summary);
+    let (skew, next_action) = match status {
+        Some(status) => {
+            let operator = super::status::operator_summary(status, None);
+            (operator.skew, operator.next_action)
+        }
+        None if is_local => (
+            None,
+            format!("homeboy runner show {}", shell_arg(&configured.runner_id)),
+        ),
+        None => (None, "homeboy runner status --full".to_string()),
+    };
     let admission = status.map(|status| {
         homeboy::runner::runners::runner_admission_snapshot_for_status(
             status.clone(),
@@ -241,16 +251,8 @@ fn runner_inventory_summary(
             }
         }
         .to_string(),
-        next_action: operator
-            .as_ref()
-            .map(|summary| summary.next_action.clone())
-            .unwrap_or_else(|| {
-                if is_local {
-                    format!("homeboy runner show {}", shell_arg(&configured.runner_id))
-                } else {
-                    "homeboy runner status --full".to_string()
-                }
-            }),
+        skew,
+        next_action,
         evidence: RunnerInventoryEvidence {
             environment_ref: format!("runner:{}:environment", configured.runner_id),
             environment_command: format!("homeboy runner env {}", shell_arg(&configured.runner_id)),
@@ -314,8 +316,11 @@ pub(crate) fn render_list_summary(payload: &Value) -> Option<String> {
         summaries.map_or(0, Vec::len)
     );
     for summary in summaries.into_iter().flatten() {
+        let skew: Option<runner::RunnerVersionSkew> =
+            serde_json::from_value(summary.get("skew")?.clone()).ok()?;
+        let skew = super::status::skew_label(skew.as_ref());
         rendered.push_str(&format!(
-            "\n{} | {} | connection={} | admission={} | concurrency={}/{} | drift={}\nNext: {}",
+            "\n{} | {} | connection={} | admission={} | concurrency={}/{} | drift={} | skew={skew}\nNext: {}",
             summary.get("identity")?.as_str()?,
             summary.get("kind")?.as_str()?,
             summary.get("connection_state")?.as_str()?,
@@ -877,6 +882,79 @@ mod tests {
             let full = serde_json::to_value(full_list_output(Vec::new(), Vec::new()))
                 .expect("full list serializes");
             assert_eq!(full["entities"], serde_json::json!([]));
+        }
+
+        #[test]
+        fn inventory_renders_version_skew() {
+            let mut configured = configured_runner("lab");
+            configured.kind = RunnerKind::Ssh;
+            let descriptor = descriptor(&configured);
+            let controller = homeboy_product_identity::product_version();
+            for (daemon, state, label, next) in [
+                (
+                    "999.0.0",
+                    "controller_behind",
+                    format!("controller_behind ({controller} < 999.0.0)"),
+                    Some("homeboy upgrade"),
+                ),
+                (
+                    "0.0.0",
+                    "daemon_behind",
+                    format!("daemon_behind ({controller} > 0.0.0)"),
+                    Some("homeboy runner refresh-homeboy lab"),
+                ),
+                (controller, "none", "none".to_string(), None),
+            ] {
+                let mut status = ssh_status("lab", runner::RunnerActiveJobState::Available);
+                status.daemon_freshness = Some(homeboy::core::daemon::DaemonFreshnessReport {
+                    fresh: true,
+                    stale_reason_code: None,
+                    restartable: false,
+                    lease_id: Some("lease-live".to_string()),
+                    pid: Some(42),
+                    recovery_evidence: None,
+                    ownership_evidence: None,
+                    daemon_version: Some(daemon.to_string()),
+                    daemon_build_identity: None,
+                    runtime_paths: None,
+                    active_jobs: 0,
+                    termination_evidence: None,
+                    repair_plan: Vec::new(),
+                });
+                let output = bounded_list_output(compact_list_output(
+                    std::slice::from_ref(&descriptor),
+                    &[status],
+                ));
+                let data = serde_json::to_value(output).expect("serialize inventory");
+                assert_eq!(
+                    data["entities"][0]["skew"],
+                    serde_json::json!({
+                        "state": state,
+                        "controller_version": controller,
+                        "daemon_version": daemon,
+                    })
+                );
+                let run = compact_list_command_run(Ok(data), 0);
+                let envelope =
+                    serde_json::to_value(run.stdout_envelope()).expect("serialize envelope");
+                let text = envelope["presentation"]["stdout"]
+                    .as_str()
+                    .expect("human summary");
+                assert!(
+                    text.contains(&format!("drift=none | skew={label}\n")),
+                    "{text}"
+                );
+                if let Some(next) = next {
+                    assert_eq!(text.lines().last(), Some(format!("Next: {next}").as_str()));
+                } else {
+                    assert!(!text.contains("Next: homeboy upgrade"), "{text}");
+                    assert!(
+                        !text.contains("Next: homeboy runner refresh-homeboy"),
+                        "{text}"
+                    );
+                }
+                println!("{text}");
+            }
         }
 
         #[test]

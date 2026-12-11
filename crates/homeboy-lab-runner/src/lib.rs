@@ -499,8 +499,8 @@ pub use evidence::{
 };
 pub(crate) use execution::exec_with_status_snapshot;
 pub use execution::{
-    cancel_attached_execs_on_interrupt, daemon_api_get, daemon_api_post,
-    ensure_runner_extension_parity, exec, exec_request,
+    cancel_attached_execs_on_interrupt, canonical_daemon_body, daemon_api_get, daemon_api_post,
+    daemon_api_post_json, ensure_runner_extension_parity, exec, exec_request,
     finish_scheduled_terminal_runner_exec_recovery, probe_extension_parity_from_show,
     promote_runner_exec_artifact_dirs_in_store, promote_runner_exec_artifacts_in_store,
     promote_runner_exec_summaries_in_store, promoted_output,
@@ -580,7 +580,7 @@ pub use session::{
     RunnerMutationArtifacts, RunnerNamedWorkspaceLease, RunnerRecoveryState, RunnerResult,
     RunnerSession, RunnerSessionRole, RunnerSessionState, RunnerStaleDaemonWarning,
     RunnerStaleRuntimePath, RunnerStatusReport, RunnerTunnelMode, RunnerTunnelProcessStartIdentity,
-    RunnerWorkspaceLease, RunnerWorkspaceLeaseSet,
+    RunnerVersionSkew, RunnerWorkspaceLease, RunnerWorkspaceLeaseSet,
 };
 pub use tool_registry::{RunnerToolRegistry, RunnerToolSpec};
 pub use transport::RunnerTransport;
@@ -1026,12 +1026,7 @@ pub fn list() -> Result<Vec<Runner>> {
             .filter(|runner| runner.kind == RunnerKind::Local)
             .filter(|runner| runner.id != "local"),
     );
-    runners.extend(
-        server::list()?
-            .into_iter()
-            .filter(|server| server.runner.is_some())
-            .map(|server| runner_from_server(&server.id, server.runner.expect("checked above"))),
-    );
+    runners.extend(list_configured_lab_runners()?);
     if let Some(runner) = homeboy_core::resource_policy_context::lab_execution_runner_id()
         .and_then(|runner_id| execution_context_runner(&runner_id))
         .filter(|runner| !runners.iter().any(|configured| configured.id == runner.id))
@@ -1043,6 +1038,21 @@ pub fn list() -> Result<Vec<Runner>> {
     {
         runners.push(runner);
     }
+    runners.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(runners)
+}
+
+/// Lab runners backed by the server registry, excluding built-in and
+/// execution-context aliases and the controller's own daemon.
+pub fn list_configured_lab_runners() -> Result<Vec<Runner>> {
+    let mut runners: Vec<_> = server::list()?
+        .into_iter()
+        .filter_map(|server| {
+            server
+                .runner
+                .map(|runner| runner_from_server(&server.id, runner))
+        })
+        .collect();
     runners.sort_by(|a, b| a.id.cmp(&b.id));
     Ok(runners)
 }

@@ -102,6 +102,15 @@ pub struct CookRecoveryNextAction {
 }
 
 impl CookRecoveryStep {
+    /// Explicit candidate-bound alternatives to provider repair.
+    pub fn candidate_regate_actions(run_id: &str) -> [String; 2] {
+        let id = homeboy_core::error::posix_quote_arg(run_id);
+        [
+            format!("homeboy agent-task recover {id} --regate --placement local"),
+            format!("homeboy agent-task recover {id} --regate --promotion @FILE --reason '<TEXT>'"),
+        ]
+    }
+
     /// Render the next command with the runner-aware `prefix`.
     pub fn next_action(&self, prefix: &str, run_id: &str) -> CookRecoveryNextAction {
         let command = |args: &[&str]| super::cook_recovery_command_with_prefix(prefix, args);
@@ -140,18 +149,14 @@ impl CookRecoveryStep {
                 "requeue the Cook from its recorded admission inputs (same task and notification route, fresh run id)".to_string(),
                 command(&["recover", run_id]),
             ),
-            Self::Repair => (
-                "start a new provider attempt with the retained gate feedback".to_string(),
-                command(&["recover", run_id]),
-            ),
+            Self::Repair | Self::Regate => {
+                let [local, external] = Self::candidate_regate_actions(run_id);
+                (format!("re-verify the existing candidate locally (use `--placement lab` if a different runner is ready), or record candidate-bound proof with `{external}`"), local)
+            }
             Self::Retry {
                 replaces_checkpoint: true,
             } => (
                 "the exact checkpoint no longer matches its destination; retry with a replacement attempt that preserves the evidence".to_string(),
-                command(&["recover", run_id]),
-            ),
-            Self::Regate => (
-                "re-run the gates on the existing candidate; add `--regate --verify '<COMMAND>'` to replace its declared verify commands, or `--regate --gate-timeout-seconds <SECONDS> --gate-no-progress-timeout-seconds <SECONDS>` to change its gate budgets".to_string(),
                 command(&["recover", run_id]),
             ),
             _ => (
@@ -332,6 +337,11 @@ pub(crate) fn cook_recovery_step(inputs: &CookRecoveryInputs<'_>) -> CookRecover
     {
         return step;
     }
+    // The operator can change this environment without changing candidate
+    // identity. An unsuccessful probe must not fence the next recovery.
+    if CookStatus::from_status(inputs.status) == Some(CookStatus::BlockedEnvironment) {
+        return step;
+    }
     match (inputs.no_progress, step.action_name()) {
         // A reproduced deterministic blocker blocks every step that would act
         // on the same candidate again; only reconciling a held claim is not a
@@ -394,6 +404,19 @@ format!(
     // or continuation changes the input (#20075).
     if let Some(error) = &inputs.input_error {
         return CookRecoveryStep::not_recoverable(error);
+    }
+    if status == Some(CookStatus::BlockedEnvironment) {
+        if inputs.applied_gate_failure || inputs.regate_ready {
+            return CookRecoveryStep::Regate;
+        }
+        if inputs.verified_unpublished {
+            return CookRecoveryStep::Publish;
+        }
+        if inputs.retry_admitted {
+            return CookRecoveryStep::Retry {
+                replaces_checkpoint: false,
+            };
+        }
     }
     if inputs.pending_operator_feedback
         && !matches!(
@@ -714,6 +737,15 @@ pub(crate) fn baseline_red_cause(
         .filter_map(|gate| {
             let comparison = gate.baseline_comparison.as_ref()?;
             let visible = gate.visibility == homeboy_core::gate::HomeboyGateVisibility::Visible;
+            if let Some(summary) = comparison
+                .diagnostic
+                .as_deref()
+                .filter(|_| visible)
+                .and_then(|diagnostic| diagnostic.strip_prefix("workspace mutation: "))
+                .and_then(|diagnostic| diagnostic.lines().next())
+            {
+                return Some(summary.to_string());
+            }
             let command = visible
                 .then(|| gate.invocation().ok())
                 .flatten()
@@ -797,6 +829,14 @@ impl CookRecoveryOverrides {
     }
 }
 
+/// Local account label for operator-authored recovery evidence.
+pub fn local_operator() -> String {
+    std::env::var("USER")
+        .ok()
+        .filter(|user| !user.trim().is_empty())
+        .unwrap_or_else(|| "local-operator".into())
+}
+
 /// An externally produced, candidate-bound promotion report a regate records
 /// instead of executing gates (`recover --regate --promotion`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -805,6 +845,12 @@ pub struct CookExternalProof {
     pub promotion: Box<crate::agent_task_promotion::AgentTaskPromotionReport>,
     /// Explicit operator authorization (`--reason`).
     pub authorization: String,
+    /// Invoking operator, captured before daemon admission.
+    #[serde(default)]
+    pub operator: String,
+    /// SHA-256 of the supplied report bytes.
+    #[serde(default)]
+    pub report_sha256: String,
 }
 
 /// Operator inputs for `recover --regate` (#17802). Empty inputs re-run the
@@ -878,6 +924,13 @@ impl CookRegateInputs {
         );
         let mut gates = self.apply(recorded);
         if self.gates.is_some() {
+            super::validate_reviewer_visible_gates(
+                gates
+                    .verify
+                    .iter()
+                    .map(|program| ("--verify", program.as_str())),
+                Some(&recipe.cook_id),
+            )?;
             gates.select_extension_inputs()?;
             gates.validate_extension_inputs()?;
         }
@@ -891,14 +944,24 @@ impl CookRegateInputs {
         mut recorded: crate::agent_task_gate::VerifyGateOptions,
     ) -> crate::agent_task_gate::VerifyGateOptions {
         if let Some(replacement) = &self.gates {
-            recorded.verify = replacement.verify.clone();
-            recorded.private_verify = replacement.private_verify.clone();
-            recorded.input_sources = replacement.input_sources.clone();
-            recorded.private_gate_reveal = replacement.private_gate_reveal;
-            recorded.execution_policy = replacement.execution_policy;
-            // Explicit commands replace every recorded command source.
-            recorded.repro = Vec::new();
-            recorded.test_execution_plan = None;
+            if !replacement.verify.is_empty() {
+                recorded.verify = replacement.verify.clone();
+                recorded.repro.clear();
+                recorded.test_execution_plan = None;
+                recorded.input_sources.retain(|source| {
+                    source.visibility != homeboy_core::gate::HomeboyGateVisibility::Visible
+                });
+            }
+            if !replacement.private_verify.is_empty() {
+                recorded.private_verify = replacement.private_verify.clone();
+                recorded.private_gate_reveal = replacement.private_gate_reveal;
+                recorded.input_sources.retain(|source| {
+                    source.visibility != homeboy_core::gate::HomeboyGateVisibility::Private
+                });
+            }
+            recorded
+                .input_sources
+                .extend(replacement.input_sources.clone());
         }
         if let Some(seconds) = self.gate_timeout_seconds {
             recorded.gate_timeout_seconds = seconds;
@@ -911,6 +974,7 @@ impl CookRegateInputs {
         match &self.placement {
             Some(homeboy_control_plane_contract::ControlPlaneGatePlacement::Local) => {
                 recorded.gate_environment.lab_runner = None;
+                recorded.gate_environment.auto_offload = false;
             }
             Some(homeboy_control_plane_contract::ControlPlaneGatePlacement::Lab { runner_id }) => {
                 recorded.gate_environment.lab_runner = Some(runner_id.clone());
@@ -989,6 +1053,9 @@ fn regate_gate_placement(
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct CookPublishRequest {
+    /// Select publication even when no other publication inputs are supplied.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub publish: bool,
     /// Publish the agent's incomplete verdict unchanged and track remaining scope.
     pub partial: bool,
     /// Operator attestation that the incomplete acceptance has been verified.
@@ -1005,7 +1072,8 @@ pub struct CookPublishRequest {
 
 impl CookPublishRequest {
     pub fn is_empty(&self) -> bool {
-        !self.partial
+        !self.publish
+            && !self.partial
             && self.evidence.is_none()
             && self.review_form.is_none()
             && self.review_overrides.is_empty()
@@ -1103,38 +1171,39 @@ pub trait CookRecoveryPerformer {
                 None,
             )
         })?;
-        // A committed candidate whose gate dispatch failed before promotion
-        // persisted has no applied promotion to replay: promote it again from
-        // its recorded candidate with its recorded gates (#19427). Operator
-        // replacement commands then run through the normal regate below, so
-        // their proof records the operator authorization and the candidate is
-        // never presented as having passed its declared gates.
+        let gates = inputs.recipe_gates(&recipe)?;
+        // A stranded candidate has no promotion against which to bind an
+        // authorized replacement proof. Establish it with the original policy.
         let stranded = if persisted.is_none() && inputs.external_proof.is_none() {
-            let recorded_gates = CookRegateInputs {
+            let declared = CookRegateInputs {
                 gates: None,
                 ..inputs.clone()
             };
             Some(super::cook_promotion::regate_stranded_candidate(
                 run_id,
-                |gates| recorded_gates.apply(gates),
+                declared.recipe_gates(&recipe)?,
             )?)
         } else {
             None
         };
+        if inputs.gates.is_some() {
+            super::CookRecipeStore::from_current_data_root()?.amend_gate_policy(
+                &recipe.cook_id,
+                inputs,
+                inputs
+                    .interrupted_rerun_authorization
+                    .as_deref()
+                    .unwrap_or("recover --regate"),
+            )?;
+        }
         let report = match (stranded, &inputs.external_proof) {
-            (_, Some(proof)) => super::record_replacement_gate_proof(
-                run_id,
-                (*proof.promotion).clone(),
-                super::ReplacementGateProofKind::External,
-                proof.authorization.clone(),
-            )?,
+            (_, Some(proof)) => super::cook_promotion::record_external_gate_proof(run_id, proof)?,
             (Some(promoted), None)
                 if inputs.gates.is_none() || promoted.applied_with_passing_verdict() =>
             {
                 promoted
             }
             _ => {
-                let gates = inputs.recipe_gates(&recipe)?;
                 // A failing or unavailable regate is persisted as the latest gate run
                 // and returned here, so the report names the fresh gates (#18315).
                 super::cook_promotion::regate_candidate_gates(
@@ -1171,7 +1240,7 @@ pub trait CookRecoveryPerformer {
                         // candidate; operator-supplied gates are its way forward (#19572).
                         "next_command": if let Some(timeout) = promotion_timeout(&report) {
                             timeout_recovery_command(run_id, &report, &timeout)
-                        } else if report.status.gate_deferred() {
+                        } else if report.status.gate_deferred() || report.deterministic_gates.iter().any(|gate| crate::agent_task_cook_loop::gate_environment_block(gate).is_some()) {
                             regate_recovery_command(run_id)
                         } else {
                             format!("homeboy agent-task status {run_id}")
@@ -1235,6 +1304,8 @@ pub trait CookRecoveryPerformer {
                     "review_ready" | "draft_published" | "succeeded_partial" | "validated"
                 )
             });
+        let mut value = value;
+        crate::agent_task_finalization::render_finalization_report(&mut value);
         Ok((value, i32::from(!success)))
     }
 }
@@ -1968,14 +2039,32 @@ fn refuse_regate_over_live_gate(run_id: &str, cook_id: &str) -> Result<()> {
         "homeboy agent-task status {} --watch",
         homeboy_core::error::posix_quote_arg(cook_id)
     );
-    let mut error = Error::validation_invalid_argument(
-        "regate",
-        format!(
+    // A gate still queued on the Lab started nothing: the operator may move
+    // it instead of waiting (#20563).
+    let replace = agent_task_lifecycle::queued_lab_gate(&record).map(|queued| {
+        (
+            queued,
+            format!(
+                "homeboy --placement local agent-task recover {} --regate",
+                homeboy_core::error::posix_quote_arg(cook_id)
+            ),
+        )
+    });
+    let message = match &replace {
+        Some((queued, command)) => format!(
+            "the candidate's gate on attempt `{run_id}` is queued on the Lab (job `{}` waiting for {}); a regate would start a second gate run. Move the queued gate with `{command}` (or `--placement lab`), or watch it with `{watch}`",
+            queued.runner_job_id, queued.waiting_for
+        ),
+        None => format!(
             "the candidate's gates are still running on attempt `{run_id}` ({}); a regate would start a second gate run. Watch it with `{watch}` instead",
             gate.describe()
         ),
+    };
+    let mut error = Error::validation_invalid_argument(
+        "regate",
+        message,
         Some(run_id.to_string()),
-        None,
+        replace.as_ref().map(|(_, command)| vec![command.clone()]),
     );
     error.details["next_command"] = Value::String(watch.clone());
     error.details["live_gate"] = serde_json::json!({
@@ -2182,17 +2271,17 @@ pub fn published_feedback_candidate(id: &str) -> Result<Option<String>> {
     let Some((_, _, record)) = latest_published_attempt_before(&store, &recipe, u32::MAX)? else {
         return Ok(None);
     };
-    let publication = super::CookDelivery::from_run_metadata(&record.metadata)
-        .and_then(|delivery| delivery.publication);
-    Ok(publication
-        .as_ref()
-        .and_then(|publication| {
-            publication
-                .pushed_sha
-                .clone()
-                .or(publication.commit.clone())
-        })
-        .or_else(|| crate::agent_task_feedback::candidate_sha(&record)))
+    Ok(published_head_sha(&record).or_else(|| crate::agent_task_feedback::candidate_sha(&record)))
+}
+
+/// The head commit `record`'s publication receipt pushed to its PR.
+pub(super) fn published_head_sha(
+    record: &agent_task_lifecycle::AgentTaskRunRecord,
+) -> Option<String> {
+    super::CookDelivery::from_run_metadata(&record.metadata)?
+        .publication?
+        .head_sha()
+        .map(str::to_string)
 }
 
 /// `Ok(None)`: no publication. `Ok(Some(pr))`: a review rework of `pr` is
@@ -2846,6 +2935,16 @@ fn plan_recovery_step(
         !crate::agent_task_feedback::has_pending(&lifecycle, ci["cook_id"].as_str().unwrap_or(id))
     });
     if let Some(ci) = ci_receipt {
+        if regate && !preflight && ci["status"] != super::cook_ci::CI_RETRYING_STATUS {
+            return Err(regate_refusal(
+                id,
+                super::cook_ci::cook_ci_reason(&ci),
+                format!(
+                    "homeboy agent-task recover {}",
+                    homeboy_core::error::posix_quote_arg(id)
+                ),
+            ));
+        }
         if corrected_gates.is_some() {
             return Err(Error::validation_invalid_argument(
                 "verify",
@@ -3085,12 +3184,25 @@ fn plan_recovery_step(
                 "in_flight"
             };
             let next_action = format!("homeboy agent-task status {} --watch", plan.cook_id);
+            let pid = owner
+                .and_then(|owner| owner.owner_pid())
+                .unwrap_or_default();
+            if regate && !preflight {
+                if let Some(receipt) = super::recovery_step_in_flight(&plan.run_id)? {
+                    return Err(super::regate_step_in_flight(&receipt));
+                }
+                return Err(regate_refusal(
+                    id,
+                    format!(
+                        "continuation owner pid {pid} holds Cook attempt `{}`",
+                        plan.run_id
+                    ),
+                    next_action,
+                ));
+            }
             let step = if stall.is_some() {
                 plan.step
             } else {
-                let pid = owner
-                    .and_then(|owner| owner.owner_pid())
-                    .unwrap_or_default();
                 CookRecoveryStep::none(format!(
                     "Continuation owner pid {pid} is in flight; {next_action}"
                 ))
@@ -3191,12 +3303,20 @@ fn plan_recovery_step(
         if let Some(job) = super::cook_promotion::admitted_replacement_gate_job(run_id) {
             if job["running"] == true {
                 report.status = "in_flight".into();
-                report.step = CookRecoveryStep::none(format!(
+                let blocker = format!(
                     "Lab gate job `{}` on runner `{}` was admitted by the daemon and is still running; wait for it: {}",
                     job["job_id"].as_str().unwrap_or_default(),
                     job["runner_id"].as_str().unwrap_or_default(),
                     job["logs_command"].as_str().unwrap_or_default(),
-                ));
+                );
+                if regate && !preflight {
+                    return Err(regate_refusal(
+                        id,
+                        blocker,
+                        format!("homeboy agent-task status {run_id} --watch"),
+                    ));
+                }
+                report.step = CookRecoveryStep::none(blocker);
             }
             // A finished job's receipt is adopted by the regate when it is
             // bound to the recorded candidate and gate commands (#18727).
@@ -3437,8 +3557,36 @@ fn validate_step_inputs<'a>(
             }
         }
     }
+    if plan.step == CookRecoveryStep::Repair && publish.evidence.is_some() {
+        if let Some(record) = &record {
+            if super::cook_promotion::persisted_promotion_from_record(&plan.run_id, record)?
+                .is_some_and(|promotion| promotion.infrastructure_only_blocking_gates())
+            {
+                plan.step = selected;
+                return Ok(None);
+            }
+        }
+    }
     match &plan.step {
         step if *step == selected => Ok(None),
+        CookRecoveryStep::Repair | CookRecoveryStep::BaselineRed { .. } => {
+            let (command, guidance, suggestions) = if matches!(plan.step, CookRecoveryStep::BaselineRed { .. }) {
+                let command = baseline_red_regate_command(&plan.cook_id);
+                (command.clone(), baseline_red_next_steps(&plan.cook_id), vec![command])
+            } else {
+                let [local, external] = CookRecoveryStep::candidate_regate_actions(&plan.cook_id);
+                let guidance = format!("`{local}` (use `--placement lab` if a different runner is ready), or `{external}`");
+                (local.clone(), guidance, vec![local, external])
+            };
+            let mut error = Error::validation_invalid_argument(
+                field,
+                format!("the Cook's recovery step is `{}`; re-verify the existing candidate with {guidance}", plan.step.action_name().unwrap_or("none")),
+                Some(plan.run_id.clone()),
+                Some(suggestions),
+            );
+            error.details["next_command"] = Value::from(command);
+            Err(error)
+        }
         CookRecoveryStep::Continue { .. }
         | CookRecoveryStep::Regate
         | CookRecoveryStep::Blocked { .. }

@@ -32,9 +32,17 @@ pub(super) fn prepare_publication_scope(
     let form = super::super::cook::review_form_from_aggregate(&aggregate)?
         .ok_or_else(|| invalid("a recorded review form is required"))?;
     form.validate(title_policy_for_recipe(recipe, id))?;
-    let reason = form
-        .incomplete_reason()
-        .ok_or_else(|| invalid("the agent must declare incomplete with remaining scope"))?;
+    let infrastructure_waiver =
+        proof.gates == super::super::CandidateGateProof::InfrastructureWaiver;
+    let reason = match form.incomplete_reason() {
+        Some(reason) => reason,
+        None if infrastructure_waiver => "",
+        None => {
+            return Err(invalid(
+                "the agent must declare incomplete with remaining scope",
+            ))
+        }
+    };
     let record = store.read_record(id)?;
     if let RecoveryScope::OperatorAccepted(evidence) = scope {
         if proof.scope == super::super::CandidateScope::Partial {
@@ -42,7 +50,7 @@ pub(super) fn prepare_publication_scope(
                 "an already partially published candidate cannot be attested as complete",
             ));
         }
-        let receipt = RecoveryPublicationReceipt {
+        let mut receipt = RecoveryPublicationReceipt {
             key: "operator_acceptance",
             excludes: "partial_delivery",
             value: json!({
@@ -51,6 +59,29 @@ pub(super) fn prepare_publication_scope(
                 "promotion": proof.promotion,
             }),
         };
+        if infrastructure_waiver {
+            let gates = proof
+                .promotion
+                .finalization_blocking_gates()
+                .map(|gate| &gate.id)
+                .collect::<Vec<_>>();
+            receipt.value["gate_ids"] = json!(gates);
+            receipt.value["infrastructure_gates"] = json!(gates
+                .iter()
+                .map(|id| json!({"id": id, "classification": "environment"}))
+                .collect::<Vec<_>>());
+            receipt.value["candidate_sha"] = json!(proof
+                .promotion
+                .candidate
+                .as_ref()
+                .map(|candidate| &candidate.candidate_sha));
+            let previous = &record.metadata[receipt.key];
+            receipt.value["operator"] = json!(previous["operator"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(super::super::cook_recovery::local_operator));
+            receipt.value["reason"] = json!(evidence);
+        }
         if record
             .metadata
             .get(receipt.key)

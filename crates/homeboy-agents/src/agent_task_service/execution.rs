@@ -2387,7 +2387,10 @@ fn retryable_cook_attempt(
     // durable recipe replays it as the same attempt whatever its transient
     // classification (#16441).
     let replaces_source_attempt =
-        super::cook_pre_execution::can_replace_pre_execution_attempt(source);
+        super::cook_pre_execution::can_replace_pre_execution_attempt(source)
+            || (source.metadata["cook_provider_auth_blocked"] == true
+                && source.state() == homeboy_lifecycle_contract::RunExecutionState::Failed
+                && !source.has_harvested_candidate());
     let retryable_pre_execution_failure =
         replaces_source_attempt || super::retryable_pre_execution_failure(source);
     agent_task_lifecycle::admit_lab_pre_execution_replay(source, &source_recipe_attempt.plan)?;

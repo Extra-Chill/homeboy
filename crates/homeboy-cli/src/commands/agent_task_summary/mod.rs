@@ -14,22 +14,26 @@ pub(crate) enum AgentTaskSummaryKind {
     Status,
     StatusLine,
     List,
+    Diagnose,
     Logs,
     Review,
     Providers,
     Capacity,
+    Steer,
 }
 
 pub(crate) fn agent_task_summary_kind(args: &AgentTaskArgs) -> Option<AgentTaskSummaryKind> {
     match &args.command {
         AgentTaskCommand::Cook(_) => Some(AgentTaskSummaryKind::Cook),
+        AgentTaskCommand::Steer(_) => Some(AgentTaskSummaryKind::Steer),
         AgentTaskCommand::Recover(_) => Some(AgentTaskSummaryKind::Recover),
-        AgentTaskCommand::Status(args) if args.json => None,
+        AgentTaskCommand::Status(args) if args.json || args.summary => None,
         AgentTaskCommand::Status(args) if args.full || args.watch => {
             Some(AgentTaskSummaryKind::Status)
         }
         AgentTaskCommand::Status(_) => Some(AgentTaskSummaryKind::StatusLine),
         AgentTaskCommand::List(args) if !args.json => Some(AgentTaskSummaryKind::List),
+        AgentTaskCommand::Diagnose(_) => Some(AgentTaskSummaryKind::Diagnose),
         AgentTaskCommand::Review(_) => Some(AgentTaskSummaryKind::Review),
         AgentTaskCommand::Providers(_) => Some(AgentTaskSummaryKind::Providers),
         AgentTaskCommand::Capacity(_) => Some(AgentTaskSummaryKind::Capacity),
@@ -49,10 +53,27 @@ pub(crate) fn render_agent_task_summary(
             cook_lines::status(payload).or_else(|| render_batch_status_summary(payload))
         }
         AgentTaskSummaryKind::List => cook_lines::list(payload),
+        AgentTaskSummaryKind::Diagnose => render_baseline_stop_diagnosis(payload),
         AgentTaskSummaryKind::Logs => render_logs_summary(payload),
         AgentTaskSummaryKind::Review => render_review_summary(payload),
         AgentTaskSummaryKind::Providers => render_providers_summary(payload),
         AgentTaskSummaryKind::Capacity => render_capacity_summary(payload),
+        AgentTaskSummaryKind::Steer => {
+            let effect = match payload["delivery_mode"].as_str()? {
+                "amended_prompt" => "prompt amended",
+                "live_session" => "queued in live session",
+                _ => "queued as continuation input",
+            };
+            let position = payload["queue_position"]
+                .as_u64()
+                .map(|n| format!(", position {n}"))
+                .unwrap_or_default();
+            Some(format!(
+                "steered {} ({}): {effect}{position}",
+                payload["run_id"].as_str()?,
+                payload["state"].as_str()?
+            ))
+        }
     };
     summary.map(|mut summary| {
         let revision = match kind {
@@ -90,11 +111,58 @@ pub(crate) fn render_agent_task_summary(
                 summary.push_str(&format!("\n  {id}: {}", super::run_placement::line(child)));
             }
         }
+        if kind == AgentTaskSummaryKind::Status {
+            if let (Some(runner), Some(skew)) = (
+                payload["placement"]["decided"]
+                    .as_str()
+                    .and_then(|decided| decided.strip_prefix("lab:")),
+                runner_skew(&payload["runner_skew"]).filter(|skew| skew.is_skewed()),
+            ) {
+                summary.truncate(summary.trim_end().len());
+                summary.push_str(&format!(
+                    "\nWarning: Lab/{runner} {}",
+                    skew_with_hint(runner, &skew)
+                ));
+            }
+        }
         summary
     })
 }
 
+fn runner_skew(value: &Value) -> Option<homeboy::runner::runners::RunnerVersionSkew> {
+    serde_json::from_value(value.clone()).ok()
+}
+
+fn skew_with_hint(runner: &str, skew: &homeboy::runner::runners::RunnerVersionSkew) -> String {
+    let mut label = format!("skew={skew}");
+    if let Some(command) = skew.next_action(runner) {
+        label.push_str(&format!("; run: {command}"));
+    }
+    label
+}
+
 fn render_recover_summary(payload: &Value) -> String {
+    if payload
+        .pointer("/failure/regate_refused")
+        .and_then(Value::as_bool)
+        == Some(true)
+        || payload
+            .pointer("/failure/details/field")
+            .and_then(Value::as_str)
+            == Some("regate")
+    {
+        if let (Some(message), Some(next)) = (
+            payload.pointer("/failure/message").and_then(Value::as_str),
+            payload
+                .pointer("/failure/next_command")
+                .and_then(Value::as_str),
+        ) {
+            return format!(
+                "Refused: {} Next: {next}",
+                message.split_whitespace().collect::<Vec<_>>().join(" ")
+            );
+        }
+    }
     let run_id = string_value(payload, &["run_id"]).unwrap_or("unknown");
     let mut lines = vec![
         format!(
@@ -162,6 +230,29 @@ fn render_recover_summary(payload: &Value) -> String {
         lines.push(format!("Reason: {reason}"));
     }
     lines.join("\n")
+}
+
+#[cfg(test)]
+#[test]
+fn status_warns_once_for_skew_on_the_cooks_lab_runner() {
+    use homeboy::runner::runners::RunnerVersionSkew;
+
+    let mut payload = serde_json::json!({
+        "schema": "homeboy/control-plane-run/v1",
+        "state": "running",
+        "run": "cook-1",
+        "placement": {"requested": "auto", "decided": "lab:homeboy-lab", "reason": "test", "decision_id": "d1"},
+    });
+    for (daemon, warning) in [
+        ("0.538.6", None),
+        ("0.542.2", Some("Warning: Lab/homeboy-lab skew=controller_behind (0.538.6 < 0.542.2); run: homeboy upgrade")),
+        ("0.538.5", Some("Warning: Lab/homeboy-lab skew=daemon_behind (0.538.6 > 0.538.5); run: homeboy runner refresh-homeboy homeboy-lab")),
+    ] {
+        payload["runner_skew"] = serde_json::json!(RunnerVersionSkew::compare("0.538.6", daemon));
+        let summary = render_agent_task_summary(AgentTaskSummaryKind::Status, &payload).unwrap();
+        let warnings: Vec<_> = summary.lines().filter(|line| line.starts_with("Warning: Lab/")).collect();
+        assert_eq!(warnings, warning.into_iter().collect::<Vec<_>>(), "{summary}");
+    }
 }
 
 #[cfg(test)]
@@ -357,6 +448,7 @@ fn render_local_holders(lines: &mut Vec<String>, local: &Value) {
 /// waiters in admission order with the Lab step queue's line shape.
 fn render_local_capacity(lines: &mut Vec<String>, local: &Value) {
     if local["available"].as_bool() != Some(true) {
+        lines.push("Local: capacity unavailable".to_string());
         return;
     }
     let pressure = &local["pressure"];
@@ -487,6 +579,14 @@ fn render_capacity_summary(payload: &Value) -> Option<String> {
                 line.push_str(&format!(": {}", reasons.join(", ")));
             }
             line.push(')');
+        }
+        if let Some(queued) = route.get("queued_jobs").and_then(Value::as_u64) {
+            line.push_str(&format!("; queued jobs: {queued}"));
+        }
+        if let Some(skew) = runner_skew(&route["skew"]) {
+            line.push_str(&format!("; {}", skew_with_hint(runner, &skew)));
+        } else {
+            line.push_str("; skew=unknown");
         }
         lines.push(line);
         render_admission_hold(&mut lines, &next["hold"]);
@@ -939,6 +1039,12 @@ fn render_cook_preview_summary(payload: &Value) -> Option<String> {
             ));
         }
     }
+    if let Some(warning) = resolved
+        .pointer("/gates/missing_gate_warning")
+        .and_then(Value::as_str)
+    {
+        lines.push(format!("Warning: {warning}"));
+    }
     if let Some(check) = resolved.pointer("/gates/base_check") {
         lines.push(format!(
             "Base gates: {} green on {} ({}) in {}ms",
@@ -1295,7 +1401,12 @@ fn render_status_summary(payload: &Value) -> Option<String> {
         lines.push(format!("Cook ID: {cook_id}"));
     }
     if let Some(phase) = string_value(payload, &["phase"]) {
-        lines.push(format!("Phase: {phase}"));
+        let qualifier = if payload["provisional"] == true {
+            " (provisional)"
+        } else {
+            ""
+        };
+        lines.push(format!("Phase: {phase}{qualifier}"));
     }
     if string_value(payload, &["owner", "kind"]) == Some("cook_continuation") {
         if let Some(pid) = payload["live_phase"]["owner_pid"].as_u64() {
@@ -1311,6 +1422,10 @@ fn render_status_summary(payload: &Value) -> Option<String> {
         ) {
             lines.push(format!("Continuation retry: {retry} of {limit}"));
         }
+    }
+    // A gate queued in Lab daemon admission names what holds it (#20561).
+    if let Some(wait) = string_value(payload, &["live_phase", "admission_wait_summary"]) {
+        lines.push(format!("Gate admission: {wait}"));
     }
     // What the Cook is waiting on before its provider starts (#19554).
     if let Some(line) = payload
@@ -1405,10 +1520,16 @@ fn render_status_summary(payload: &Value) -> Option<String> {
         } else {
             lines.push(format!("Blocker: {blocker}"));
         }
-        // A failed gate's bounded output excerpt (#16218): the command alone
-        // does not say why it failed.
-        if let Some(output) =
-            string_value(payload, &["blocker", "output"]).filter(|output| !output.trim().is_empty())
+        if payload["blocker"]["code"] == crate::commands::cook_verdict::BASELINE_STOP_CODE {
+            lines.extend(baseline_stop_output_lines(&payload["blocker"]));
+        // A blocker excerpt may repeat recorded per-gate output above.
+        } else if let Some(output) = string_value(payload, &["blocker", "output"])
+            .filter(|output| !output.trim().is_empty())
+            .filter(|_| {
+                payload["gate_failures"]
+                    .as_array()
+                    .is_none_or(Vec::is_empty)
+            })
         {
             lines.push("Output:".to_string());
             lines.extend(output.lines().map(|line| format!("  {line}")));
@@ -1456,14 +1577,15 @@ fn render_status_summary(payload: &Value) -> Option<String> {
             lines.push(format!("Retry: {retry}; waiting is recommended"));
         }
     }
+    let artifact_scope = string_value(payload, &["cook_id"]).unwrap_or(run_id);
+    let separator = if artifact_scope.starts_with('-') {
+        "-- "
+    } else {
+        ""
+    };
     lines.push(format!(
-        "Artifacts: {}",
-        payload
-            .get("artifacts_count")
-            .and_then(Value::as_u64)
-            .map(|count| count as usize)
-            .or_else(|| array_len(payload, &["artifacts"]))
-            .unwrap_or(0)
+        "Artifacts: homeboy runs artifact list --human {separator}{}",
+        homeboy::core::error::posix_quote_arg(artifact_scope)
     ));
     if let Some(replay) = payload.get("replay_argv").and_then(Value::as_array) {
         let replay = replay
@@ -1476,10 +1598,19 @@ fn render_status_summary(payload: &Value) -> Option<String> {
             homeboy::core::engine::shell::quote_args(&replay)
         ));
     }
-    lines.push(format!(
-        "Next: {}",
-        control_plane_next_action(payload, run_id)
-    ));
+    let next = control_plane_next_action(payload, run_id);
+    lines.push(format!("Next: {next}"));
+    if matches!(
+        string_value(payload, &["recovery", "step"]),
+        Some("repair" | "regate")
+    ) {
+        let id = string_value(payload, &["recovery", "cook_id"]).unwrap_or(run_id);
+        let [local, external] =
+            homeboy::agents::agent_task_service::CookRecoveryStep::candidate_regate_actions(id);
+        if next == local {
+            lines.push(format!("  Or record candidate-bound proof: {external}"));
+        }
+    }
     Some(finish(lines))
 }
 
@@ -1495,12 +1626,7 @@ fn recorded_gate_and_hydration_lines(payload: &Value) -> Vec<String> {
             lines.extend(tail.lines().map(|line| format!("  {line}")));
         }
     }
-    for failure in payload
-        .get("gate_failures")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
+    for failure in payload["gate_failures"].as_array().into_iter().flatten() {
         let exit = failure["exit_code"]
             .as_i64()
             .map(|code| format!(" (exit {code})"))
@@ -1513,11 +1639,19 @@ fn recorded_gate_and_hydration_lines(payload: &Value) -> Vec<String> {
             string_value(failure, &["gate"]).unwrap_or("gate"),
             string_value(failure, &["reason"]).unwrap_or("failed"),
         ));
-        if let Some(tail) = string_value(failure, &["output_tail"]) {
-            lines.extend(tail.lines().map(|line| format!("  {line}")));
-        }
-        if let Some(artifact) = string_value(failure, &["artifact"]) {
-            lines.push(format!("  Full output: {artifact}"));
+        lines.extend(gate_output_lines(failure));
+    }
+    // A rejecting gate that never ran can still have a diagnostic artifact.
+    if payload["gate_failures"].as_array().is_none_or(|failures| {
+        !failures
+            .iter()
+            .any(|gate| gate["gate"] == payload["failure"]["gate"])
+    }) {
+        if let Some(command) = gate_output_command(&payload["failure"]) {
+            lines.push(format!(
+                "Gate {} output: {command}",
+                payload["failure"]["gate"].as_str().unwrap_or("verify")
+            ));
         }
     }
     for step in payload
@@ -1540,6 +1674,46 @@ fn recorded_gate_and_hydration_lines(payload: &Value) -> Vec<String> {
         ));
     }
     lines
+}
+
+fn render_baseline_stop_diagnosis(payload: &Value) -> Option<String> {
+    let remedy = string_value(payload, &["baseline_stop_remedy"])?;
+    let summary = string_value(payload, &["summary"])?;
+    Some(format!("{summary}\nNext: {remedy}"))
+}
+
+pub(crate) fn baseline_stop_output_lines(blocker: &Value) -> Vec<String> {
+    gate_output_lines(&serde_json::json!({
+        "output_tail": blocker["output"],
+        "log_artifact": blocker["details"]["log_artifact"],
+    }))
+}
+
+/// Render the excerpt and a full output retrieval command, when recorded.
+pub(crate) fn gate_output_lines(gate: &Value) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(tail) = string_value(gate, &["output_tail"]) {
+        lines.extend(tail.lines().map(|line| format!("    {line}")));
+    }
+    if let Some(command) = gate_output_command(gate) {
+        lines.push(format!("    Full output: {command}"));
+    }
+    lines
+}
+
+/// The local gate log when Cook kept one, else the gate's artifact handle.
+fn gate_output_command(gate: &Value) -> Option<String> {
+    if let Some((run, id)) = string_value(gate, &["log_artifact"])
+        .and_then(homeboy::core::artifact_ref::parse_artifact_uri)
+    {
+        return Some(super::runs::artifact_list::show_command(&run, &id));
+    }
+    let artifact = string_value(gate, &["artifact"])
+        .filter(|artifact| homeboy::core::artifact_ref::parse_artifact_uri(artifact).is_some())?;
+    Some(format!(
+        "homeboy runs artifact get-handle {}",
+        homeboy::core::error::posix_quote_arg(artifact)
+    ))
 }
 
 /// The latest admitted recovery step and its recorded outcome (#18657): an
@@ -3322,7 +3496,10 @@ mod tests {
                 summary.starts_with(&format!("Agent task {state}\nRun: homeboy-4345")),
                 "{summary}"
             );
-            assert!(summary.contains("Artifacts: 0\n"), "{summary}");
+            assert!(
+                summary.contains("Artifacts: homeboy runs artifact list --human homeboy-4345\n"),
+                "{summary}"
+            );
             assert!(
                 summary.contains("Next: homeboy runs evidence homeboy-4345\n"),
                 "{summary}"
@@ -3521,7 +3698,10 @@ mod tests {
             summary.contains("Blocker: finalization failed\n"),
             "{summary}"
         );
-        assert!(summary.contains("Artifacts: 1\n"), "{summary}");
+        assert!(
+            summary.contains("Artifacts: homeboy runs artifact list --human "),
+            "{summary}"
+        );
         assert!(
             summary.contains("Next: homeboy agent-task review agent-task-cook-attempt-1\n"),
             "{summary}"

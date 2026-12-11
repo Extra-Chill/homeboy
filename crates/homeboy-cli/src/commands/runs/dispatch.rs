@@ -302,7 +302,16 @@ pub fn run(args: RunsArgs) -> CmdResult<RunsOutput> {
     // below so a single command never resolves several independent stores
     // (#7505).
     let roots = PathRoots::from_environment()?;
-    let store = ObservationStore::open_initialized_in_roots(&roots)?;
+    let store = if matches!(
+        &args.command,
+        RunsCommand::Artifact(RunsArtifactArgs {
+            command: RunsArtifactCommand::List(_),
+        })
+    ) {
+        ObservationStore::open_readonly_in_roots(&roots)?
+    } else {
+        ObservationStore::open_initialized_in_roots(&roots)?
+    };
     match args.command {
         RunsCommand::Interventions { .. } => unreachable!("interventions dispatched above"),
         RunsCommand::Logs(_) => unreachable!("durable logs dispatched before opening the store"),

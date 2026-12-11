@@ -1,6 +1,7 @@
 //! `agent-task history --task-url`: every Cook and attempt for one task, read
 //! from the durable run store rather than tracker comments (#18451).
 
+use super::super::task_cook_reservation::{self, TaskCookReservation, TaskCookReservationLock};
 use super::{
     decode_page_cursor, discovery_identity, discovery_task_source, encode_page_cursor,
     is_fixture_runner_record, AgentTaskDiscoveryPageScope, AgentTaskDiscoverySearchStatus,
@@ -63,6 +64,8 @@ pub struct AgentTaskHistoryEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pr_url: Option<String>,
     pub summary: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub steers: Vec<Value>,
 }
 
 /// A run belongs to a task's history when it was admitted for that task URL
@@ -181,6 +184,8 @@ pub struct TaskCookAdmission<'a> {
     pub gates: &'a [String],
     /// The task's default branch, from which a distinct slice head derives.
     pub slice_base: Option<&'a str>,
+    /// Admit intentionally, deriving a fresh slice when no head was supplied.
+    pub allow_concurrent_task: bool,
     pub own_cook_id: Option<&'a str>,
 }
 
@@ -206,12 +211,56 @@ pub enum TaskCookAdmissionDecision {
 ///   gates is the same Cook launched again: the decision follows it.
 /// - A conflicting Cook without `--head` whose prompt differs from every
 ///   conflicting Cook gets `<slice_base>-<prompt hash>` as its head.
+/// - An intentional concurrent launch does not follow or refuse a sibling. If
+///   no head was supplied and a slice base is available, it derives a fresh
+///   head even if no sibling is visible yet.
 /// - Otherwise the Cook is refused, naming the input that differs.
 /// - A Cook whose submission was already admitted (a pending resource
 ///   admission being replayed) passed this decision at submit and is not
 ///   re-judged, so a sibling cannot fail it later.
+///
+/// Admissions for one task URL serialize on its reservation lock, and an
+/// admitted Cook records its slice identity before the lock is released, so a
+/// launch that races a `--detach` sibling with no history record yet still
+/// sees it (#20565).
 pub fn admit_task_cook(request: TaskCookAdmission<'_>) -> Result<TaskCookAdmissionDecision> {
+    let query = request.task_url.trim();
+    if query.is_empty() {
+        return Ok(TaskCookAdmissionDecision::Admit(None));
+    }
     let lifecycle = AgentTaskLifecycleStore::from_environment()?;
+    let lock = TaskCookReservationLock::acquire(&pr_url_path(query).to_ascii_lowercase())?;
+    let reservations = lock.held(&lifecycle);
+    let decision = decide_task_cook(&lifecycle, &reservations, request)?;
+    if let (TaskCookAdmissionDecision::Admit(derived), Some(cook)) =
+        (&decision, request.own_cook_id)
+    {
+        lock.record(
+            &lifecycle,
+            TaskCookReservation {
+                cook_id: cook.to_string(),
+                // A Cook without a head starts on the task's default branch.
+                head: derived
+                    .clone()
+                    .or_else(|| request.head.or(request.slice_base).map(str::to_string)),
+                prompt_ref: request.prompt_ref.map(str::to_string),
+                base: request.base.map(str::to_string),
+                gates: request.gates.to_vec(),
+                reserved_at: task_cook_reservation::now_secs(),
+            },
+        )?;
+    }
+    Ok(decision)
+}
+
+fn decide_task_cook(
+    lifecycle: &AgentTaskLifecycleStore,
+    reservations: &[(TaskCookReservation, Value)],
+    request: TaskCookAdmission<'_>,
+) -> Result<TaskCookAdmissionDecision> {
+    if request.allow_concurrent_task && (request.head.is_some() || request.slice_base.is_none()) {
+        return Ok(TaskCookAdmissionDecision::Admit(None));
+    }
     if request.own_cook_id.is_some_and(|own| {
         lifecycle
             .read_record(own)
@@ -219,33 +268,59 @@ pub fn admit_task_cook(request: TaskCookAdmission<'_>) -> Result<TaskCookAdmissi
     }) {
         return Ok(TaskCookAdmissionDecision::Admit(None));
     }
-    let conflicts = in_flight_task_cooks(&lifecycle, &request)?;
-    let Some(first) = conflicts.first() else {
-        return Ok(TaskCookAdmissionDecision::Admit(None));
-    };
-    if let Some(same) = conflicts
-        .iter()
-        .find(|cook| differing_input(cook, &request).is_none())
-    {
-        return Ok(TaskCookAdmissionDecision::AlreadyRunning(
-            already_running_cook(request.task_url, same.status.clone()),
-        ));
+    let conflicts = in_flight_task_cooks(lifecycle, reservations, &request)?;
+    if !request.allow_concurrent_task {
+        if conflicts.is_empty() {
+            return Ok(TaskCookAdmissionDecision::Admit(None));
+        }
+        if let Some(same) = conflicts
+            .iter()
+            .find(|cook| differing_input(cook, &request).is_none())
+        {
+            return Ok(TaskCookAdmissionDecision::AlreadyRunning(
+                already_running_cook(request.task_url, same.status.clone()),
+            ));
+        }
     }
-    if let (None, Some(prompt), Some(base)) = (request.head, request.prompt_ref, request.slice_base)
-    {
-        let distinct = |cook: &InFlightTaskCook| {
-            cook.slice
+    if let (None, Some(base)) = (request.head, request.slice_base) {
+        let slice_head = |suffix: &str| format!("{base}-{suffix}");
+        let head = if request.allow_concurrent_task {
+            // Launches can race before either is recorded, even with the same
+            // prompt. Give each an independent identity.
+            Some(loop {
+                let head = slice_head(&uuid::Uuid::new_v4().simple().to_string()[..8]);
+                if !conflicts
+                    .iter()
+                    .any(|cook| cook.slice.head.as_deref().map(str::trim) == Some(head.as_str()))
+                {
+                    break head;
+                }
+            })
+        } else {
+            request
                 .prompt_ref
-                .as_deref()
-                .is_some_and(|existing| existing != prompt)
+                .filter(|prompt| {
+                    conflicts.iter().all(|cook| {
+                        cook.slice
+                            .prompt_ref
+                            .as_deref()
+                            .is_some_and(|existing| existing != *prompt)
+                    })
+                })
+                .map(|prompt| {
+                    let hash = prompt.strip_prefix("sha256:").unwrap_or(prompt);
+                    slice_head(&hash[..hash.len().min(8)])
+                })
         };
-        if conflicts.iter().all(distinct) {
-            let hash = prompt.strip_prefix("sha256:").unwrap_or(prompt);
-            let head = format!("{base}-{}", &hash[..hash.len().min(8)]);
-            return match admit_task_cook(TaskCookAdmission {
-                head: Some(&head),
-                ..request
-            })? {
+        if let Some(head) = head {
+            return match decide_task_cook(
+                lifecycle,
+                reservations,
+                TaskCookAdmission {
+                    head: Some(&head),
+                    ..request
+                },
+            )? {
                 TaskCookAdmissionDecision::Admit(_) => {
                     Ok(TaskCookAdmissionDecision::Admit(Some(head)))
                 }
@@ -253,6 +328,9 @@ pub fn admit_task_cook(request: TaskCookAdmission<'_>) -> Result<TaskCookAdmissi
             };
         }
     }
+    let Some(first) = conflicts.first() else {
+        return Ok(TaskCookAdmissionDecision::Admit(None));
+    };
     let existing = conflicts
         .iter()
         .find(|cook| cook.slice.prompt_ref.as_deref() == request.prompt_ref)
@@ -313,21 +391,38 @@ struct InFlightTaskCook {
     slice: SliceIdentity,
 }
 
-/// Every in-flight Cook admitted for the request's task URL, newest first,
-/// whose head conflicts with the request's. Terminal Cooks, including a
-/// `candidate_recoverable` Cook with no live owner, do not count (#19372). A
-/// Cook still pending resource admission does (#19799).
+/// Every in-flight Cook admitted for the request's task URL whose head
+/// conflicts with the request's: the held reservations, which cover Cooks
+/// with no history record yet (#20565), then the rest of the history, newest
+/// first. Terminal Cooks, including a `candidate_recoverable` Cook with no
+/// live owner, do not count (#19372). A Cook still pending resource admission
+/// does (#19799).
 fn in_flight_task_cooks(
     lifecycle: &AgentTaskLifecycleStore,
+    reservations: &[(TaskCookReservation, Value)],
     request: &TaskCookAdmission<'_>,
 ) -> Result<Vec<InFlightTaskCook>> {
     let query = request.task_url.trim();
-    if query.is_empty() {
-        return Ok(Vec::new());
-    }
     let recipes = CookRecipeStore::from_current_data_root()?;
     let mut seen = std::collections::BTreeSet::new();
     let mut found = Vec::new();
+    for (reservation, status) in reservations {
+        if request.own_cook_id == Some(reservation.cook_id.as_str())
+            || !seen.insert(reservation.cook_id.clone())
+            || distinct_slice(reservation.head.as_deref(), request.head)
+        {
+            continue;
+        }
+        found.push(InFlightTaskCook {
+            status: status.clone(),
+            slice: SliceIdentity {
+                head: reservation.head.clone(),
+                prompt_ref: reservation.prompt_ref.clone(),
+                base: reservation.base.clone(),
+                gates: Some(reservation.gates.clone()),
+            },
+        });
+    }
     walk_history(None, |record, _| {
         let cook = cook_id(&record).to_owned();
         if request.own_cook_id == Some(cook.as_str())
@@ -600,6 +695,7 @@ fn history_entry(record: AgentTaskRunRecord, task_url: Option<String>) -> AgentT
     };
     let cook_id = cook_id(&record).to_owned();
     AgentTaskHistoryEntry {
+        steers: record.steers.clone(),
         kind: if cook_id == record.run_id {
             "cook"
         } else {
@@ -758,6 +854,53 @@ mod tests {
             assert_eq!(
                 replay.expect("submit already admitted it"),
                 TaskCookAdmissionDecision::Admit(None)
+            );
+        });
+    }
+
+    /// `--detach` returns before the Cook writes any history record. A second
+    /// launch for the task URL in that window still sees the first Cook's
+    /// reservation and takes its own slice head; once the first Cook is
+    /// terminal its reservation no longer holds the task URL (#20565).
+    #[test]
+    fn admit_task_cook_reserves_slice_heads_before_history_exists() {
+        homeboy_core::test_support::with_isolated_home(|_| {
+            const BASE: &str = "fix/issue-19715-homeboy";
+            let submit = |cook: &str, prompt: &str| {
+                let prompt = task_prompt_ref(prompt);
+                match admit_task_cook(TaskCookAdmission {
+                    task_url: ROLL_UP,
+                    prompt_ref: Some(&prompt),
+                    slice_base: Some(BASE),
+                    own_cook_id: Some(cook),
+                    ..Default::default()
+                })
+                .expect("admitted")
+                {
+                    TaskCookAdmissionDecision::Admit(head) => head,
+                    other => panic!("{cook} was not admitted: {other:?}"),
+                }
+            };
+
+            let first = submit("detached-a", "slice the lint gate");
+            let second = submit("detached-b", "slice the test gate");
+            assert_ne!(first, second, "racing launches share a slice head");
+            assert!(second.is_some_and(|head| head.starts_with(&format!("{BASE}-"))));
+
+            in_flight_slice("detached-a", None);
+            AgentTaskLifecycleStore::from_environment()
+                .unwrap()
+                .mutate_record("detached-a", |record| {
+                    record.set_state_for_test(
+                        homeboy_lifecycle_contract::RunExecutionState::Cancelled,
+                    );
+                    true
+                })
+                .unwrap();
+            let relaunch = submit("detached-c", "slice the lint gate");
+            assert!(
+                relaunch.is_some(),
+                "a terminal Cook's reservation is not followed"
             );
         });
     }

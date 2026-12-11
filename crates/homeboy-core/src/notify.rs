@@ -293,6 +293,9 @@ pub fn run_completed_payload(run: &crate::observation::RunRecord) -> NotifyPaylo
             member["run_id"].as_str().unwrap_or("?"),
             member["outcome"].as_str().unwrap_or("unknown")
         );
+        if let Some(task_url) = member["task_url"].as_str().filter(|url| !url.is_empty()) {
+            line.push_str(&format!(" ({task_url})"));
+        }
         if let Some(error) = member["error"].as_str() {
             line.push_str(&format!(": {error}"));
         }

@@ -1280,6 +1280,8 @@ pub(crate) fn artifact_register(args: &RunsArtifactRegisterArgs) -> CmdResult<Ru
 
 pub fn artifact_command(store: &ObservationStore, args: RunsArtifactArgs) -> CmdResult<RunsOutput> {
     match args.command {
+        RunsArtifactCommand::List(args) => super::artifact_list::list(store, args)
+            .map(|(output, code)| (RunsOutput::ArtifactList(output), code)),
         RunsArtifactCommand::Attach(args) => remote_artifact::attach(store, args),
         RunsArtifactCommand::Register(_) => Err(Error::internal_unexpected(
             "artifact register is dispatched before opening the observation store",
@@ -1521,8 +1523,18 @@ pub(super) fn run_detail(
     store: &ObservationStore,
     run_id: &str,
 ) -> homeboy::core::Result<RunDetail> {
-    let (run, artifacts) = runs_service::load_run_with_artifacts(store, run_id)?;
-    let cook = crate::commands::cook_verdict::cook_verdict_for_observation_run(&run);
+    let (mut run, artifacts) = runs_service::load_run_with_artifacts(store, run_id)?;
+    if let Some(aggregate) = run.metadata_json.get_mut("agent_task_aggregate") {
+        homeboy::core::observation::store::metadata_payloads::resolve_aggregate_runner_evidence(
+            aggregate,
+            &store.artifact_root()?,
+        )?;
+    }
+    let control_plane_run = crate::commands::cook_verdict::agent_task_run_id(&run)
+        .and_then(|id| homeboy::agents::orchestration::run_from_current_environment(id).ok());
+    let cook = control_plane_run
+        .as_ref()
+        .map(crate::commands::cook_verdict::cook_verdict);
     let mut summary = run_summary(run.clone());
     let observation_status = cook.as_ref().map(|cook| {
         // An agent-task run reports the canonical Cook state, never the
@@ -1545,6 +1557,7 @@ pub(super) fn run_detail(
         summary,
         observation_status,
         cook,
+        placement: control_plane_run.and_then(|run| run.placement),
         homeboy_version: run.homeboy_version,
         resources: homeboy::core::performance_hotspots::run_resources(store, run_id)
             .unwrap_or_else(|error| {

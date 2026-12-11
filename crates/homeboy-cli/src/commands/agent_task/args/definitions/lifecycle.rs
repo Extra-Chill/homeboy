@@ -70,6 +70,9 @@ pub struct StatusArgs {
         conflicts_with_all = ["run_id", "more_run_ids", "all", "full", "exact", "watch", "strict_subject_exit"]
     )]
     pub batch: Option<String>,
+    /// Print one line from the durable lifecycle record. Use a full Cook or run ID.
+    #[arg(long, conflicts_with_all = ["all", "batch", "more_run_ids", "full", "exact", "watch", "strict_subject_exit", "json"])]
+    pub summary: bool,
     /// Print the complete structured status instead of the human status line.
     #[arg(long)]
     pub json: bool,
@@ -237,6 +240,9 @@ mod tests {
 }
 #[derive(Args, Debug, Default)]
 pub struct RecoverArgs {
+    /// Publish the retained candidate without another provider attempt.
+    #[arg(long, conflicts_with_all = ["regate", "candidate_ref", "cancel_step", "publish_partial"])]
+    pub publish: bool,
     /// Publish a green incomplete candidate unchanged and file remaining scope on its tracker.
     #[arg(long, conflicts_with_all = ["review_form", "regate", "candidate_ref", "review_overrides"])]
     pub publish_partial: bool,
@@ -273,6 +279,10 @@ pub struct RecoverArgs {
         conflicts_with_all = ["preflight", "replace", "wait", "regate", "evidence", "publish_partial", "candidate_ref"]
     )]
     pub cancel_step: bool,
+    /// Not a recover operation: `recover --stop` is refused with the supported
+    /// stop commands (`agent-task cancel`, `recover --cancel-step`).
+    #[arg(long, hide = true)]
+    pub stop: bool,
     /// Supersede an in-flight or blocked recovery step, or a stale candidate adoption.
     #[arg(long, requires = "reason", conflicts_with = "preflight")]
     pub replace: bool,
@@ -302,7 +312,9 @@ pub struct RecoverArgs {
     /// operator authority in the gate evidence. `--placement local` runs the
     /// gates on this controller and `--placement lab` on a ready Lab runner,
     /// replacing the recorded placement; without it the regate keeps the
-    /// Cook's recorded gate placement.
+    /// Cook's recorded gate placement. While a live driver's gate is still
+    /// queued on a Lab runner, `--placement` alone withdraws that job and the
+    /// driver runs the gate at the new placement on the same attempt.
     #[arg(long)]
     pub regate: bool,
     /// Durable run ID, Cook ID, Cook attempt ID or batch-child run ID.

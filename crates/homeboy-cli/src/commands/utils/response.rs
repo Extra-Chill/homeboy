@@ -553,6 +553,7 @@ pub(crate) fn exit_code_for_error(code: ErrorCode) -> i32 {
         | ErrorCode::RunnerMachineAlreadyRegistered
         | ErrorCode::RuntimePromotionContended
         | ErrorCode::RuntimePromotionWaitTimeout
+        | ErrorCode::CookAdmissionExhausted
         | ErrorCode::DependencyStepFailed
         | ErrorCode::DependencyHydrationFailed
         | ErrorCode::DependencyOutputMissing => 20,

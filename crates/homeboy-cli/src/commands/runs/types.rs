@@ -283,6 +283,7 @@ pub enum RunsOutput {
     EvidenceSummary(RunsEvidenceSummaryOutput),
     Env(RunsEnvOutput),
     Artifacts(RunsArtifactsOutput),
+    ArtifactList(super::artifact_list::ArtifactListOutput),
     ArtifactAttach(RunsArtifactAttachOutput),
     ArtifactRegister(RunsArtifactRegisterOutput),
     ArtifactGet(RunsArtifactGetOutput),
@@ -728,6 +729,8 @@ pub struct RunsArtifactArgs {
 
 #[derive(Subcommand, Clone)]
 pub(super) enum RunsArtifactCommand {
+    /// List recorded artifacts for a run or all attempts of a Cook.
+    List(super::artifact_list::ArtifactListArgs),
     /// Attach an existing runner-side output file to a persisted run
     Attach(RunsArtifactAttachArgs),
     /// Register local command-step evidence with the enclosing rig run.
@@ -1091,6 +1094,8 @@ pub struct RunDetail {
     /// gate result and next action `agent-task status` reports (#15885).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cook: Option<crate::commands::cook_verdict::CookVerdict>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub placement: Option<homeboy::core::control_plane_contract::ControlPlaneRunPlacement>,
     pub homeboy_version: Option<String>,
     /// CPU, wall time and peak memory per step or phase, sorted by CPU.
     #[serde(skip_serializing_if = "Option::is_none")]

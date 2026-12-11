@@ -156,6 +156,8 @@ pub enum AgentTaskCommand {
     Cook(Box<AgentTaskCookArgs>),
     /// Save review findings and queue their continuation on an existing Cook.
     CookFeedback(CookFeedbackArgs),
+    /// Amend a queued Cook, steer its live provider, or queue continuation input.
+    Steer(SteerArgs),
     /// Ship one or more published Cook PRs, with bounded flake retries and repair feedback.
     Ship(super::super::super::landing::ShipArgs),
     /// Run an `AgentTaskPlan` through the built-in Pi provider.
@@ -328,6 +330,12 @@ pub struct CookFeedbackArgs {
     /// Read Markdown feedback from stdin.
     #[arg(long, conflicts_with_all = ["text", "file"])]
     pub stdin: bool,
+    /// Replace the Cook's public deterministic gate commands (repeatable).
+    #[arg(long, conflicts_with = "status")]
+    pub verify: Vec<String>,
+    /// Replace the Cook's public gates with a shell program read from a file (repeatable).
+    #[arg(long, conflicts_with = "status", value_name = "PATH")]
+    pub verify_file: Vec<String>,
     /// Reviewer identity retained with the finding.
     #[arg(long, default_value = "operator")]
     pub author: String,
@@ -340,6 +348,15 @@ pub struct CookFeedbackArgs {
     /// Read the durable feedback ledger instead of submitting a finding.
     #[arg(long)]
     pub status: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct SteerArgs {
+    /// Cook ID to steer.
+    pub cook_id: String,
+    /// Inline text, @file, or - for stdin.
+    #[arg(long, value_name = "TEXT|@FILE|-")]
+    pub message: String,
 }
 
 #[cfg(test)]

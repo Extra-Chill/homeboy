@@ -34,11 +34,12 @@ pub(super) fn list(payload: &Value) -> Option<String> {
 }
 
 fn row(id: &str, payload: &Value) -> String {
-    let placement = super::super::run_placement::placement(payload);
-    let location = placement["runner_id"]
+    let placement = &payload["placement"];
+    let location = placement["ran"]
         .as_str()
-        .or_else(|| placement["kind"].as_str())
-        .unwrap_or("-");
+        .or_else(|| placement["decided"].as_str())
+        .map(|decided| decided.strip_prefix("lab:").unwrap_or(decided))
+        .unwrap_or("pending");
     let pr = payload["pr_url"]
         .as_str()
         .or_else(|| {

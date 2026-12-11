@@ -10,6 +10,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 
 use super::metadata_payloads::{load_metadata_reference, REFERENCE};
+use super::run_payload_migration::REPAIRED_VERSION;
 use super::{begin_control_plane_write, sqlite_error, ObservationStore};
 use crate::api_jobs::JobStatus;
 use crate::process::{recorded_process_identity_state, ProcessIdentityState, ProcessStartIdentity};
@@ -17,25 +18,41 @@ use crate::{Error, Result};
 
 // The schema version lives in schema_migrations. Reserve user_version for
 // within-schema data repairs, which must commit with their rewritten rows.
-const REPAIRED_VERSION: i64 = 3;
+const COOK_SCHEDULER_VERSION: i64 = 3;
 const OPERATION: &str = "repair legacy agent-task lifecycle payloads";
 
 pub(super) fn mark_repaired(connection: &Connection) -> Result<()> {
-    connection
-        .pragma_update(None, "user_version", REPAIRED_VERSION)
-        .map_err(sqlite_error(OPERATION))
+    mark_version(connection, REPAIRED_VERSION)
 }
 
 pub(super) fn needs_repair(connection: &Connection) -> rusqlite::Result<bool> {
-    connection.pragma_query_value(None, "user_version", |row| {
-        Ok(row.get::<_, i64>(0)? < REPAIRED_VERSION)
-    })
+    Ok(data_version(connection)? < REPAIRED_VERSION)
+}
+
+pub(super) fn mark_version(connection: &Connection, version: i64) -> Result<()> {
+    connection
+        .pragma_update(None, "user_version", version)
+        .map_err(sqlite_error(OPERATION))
+}
+
+pub(super) fn data_version(connection: &Connection) -> rusqlite::Result<i64> {
+    connection.pragma_query_value(None, "user_version", |row| row.get(0))
 }
 
 impl ObservationStore {
-    pub(super) fn migrate_cook_schedulers(&self) -> Result<()> {
+    pub(super) fn migrate_lifecycle_payloads(&self) -> Result<()> {
         if !needs_repair(&self.connection).map_err(sqlite_error(OPERATION))?
             || !super::schema::is_current_schema(&self.connection)?
+        {
+            return Ok(());
+        }
+        self.migrate_cook_schedulers()?;
+        self.migrate_run_payloads()
+    }
+
+    fn migrate_cook_schedulers(&self) -> Result<()> {
+        if data_version(&self.connection).map_err(sqlite_error(OPERATION))?
+            >= COOK_SCHEDULER_VERSION
         {
             return Ok(());
         }
@@ -43,7 +60,7 @@ impl ObservationStore {
         // the transaction that references them has committed.
         let _payload_guard = self.metadata_payload_lock(false)?;
         let tx = begin_control_plane_write(&self.connection, OPERATION)?;
-        if needs_repair(&tx).map_err(sqlite_error(OPERATION))? {
+        if data_version(&tx).map_err(sqlite_error(OPERATION))? < COOK_SCHEDULER_VERSION {
             let mut candidates = tx.prepare(
                 "SELECT id, metadata_json FROM runs WHERE kind = 'agent-task' AND (
                     json_extract(metadata_json, '$.agent_task_run.cook_continuation.scheduler.status') = 'scheduled'
@@ -101,13 +118,13 @@ impl ObservationStore {
                 )
                 .map_err(sqlite_error(OPERATION))?;
             }
-            mark_repaired(&tx)?;
+            mark_version(&tx, COOK_SCHEDULER_VERSION)?;
         }
         tx.commit().map_err(sqlite_error(OPERATION))
     }
 }
 
-fn inline_reference(store: &ObservationStore, value: &mut Value) -> Result<()> {
+pub(super) fn inline_reference(store: &ObservationStore, value: &mut Value) -> Result<()> {
     if value.get(REFERENCE).is_some() {
         if let Some(payload) = load_metadata_reference(value, &store.artifact_root()?)? {
             *value = (*payload).clone();

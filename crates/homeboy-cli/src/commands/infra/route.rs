@@ -263,15 +263,11 @@ pub(crate) fn route_after_parse_with_provenance(
     // a local fallback.
     let preflight = authoritative_preflight()?;
     let lab_readiness = preflight.lab_readiness.as_ref();
-    let inferred_runner_id = supports_lab
-        .then(|| {
-            preflight
-                .placement
-                .runner
-                .as_ref()
-                .map(|runner| runner.runner_id.clone())
-        })
-        .flatten();
+    let inferred_runner_id = if supports_lab {
+        selected_lab_runner(&preflight.placement)
+    } else {
+        None
+    };
     if cook_requires_unmaterialized_admission(cli, &preflight) {
         // Persist before provider execution. The scoped replay selector owns
         // ready-runner admission after this durable boundary.
@@ -298,7 +294,7 @@ pub(crate) fn route_after_parse_with_provenance(
     if fanout_batch_awaits_lab_admission(
         &cli.command,
         cli.placement,
-        inferred_runner_id.as_deref(),
+        inferred_runner_id,
         lab_readiness,
     ) {
         return Ok(None);
@@ -310,7 +306,7 @@ pub(crate) fn route_after_parse_with_provenance(
     if let Some(error) = split_placement_lab_runner_unavailable_error(
         &cli.command,
         cli.placement,
-        inferred_runner_id.as_deref(),
+        inferred_runner_id,
         lab_readiness,
     ) {
         return Err(error);
@@ -333,7 +329,7 @@ pub(crate) fn route_after_parse_with_provenance(
     // Cooks must resolve provider ownership before the launcher can acknowledge
     // or observe them. Auto without a runner is a local provider placement and
     // needs the same daemon-owned supervision as explicit local execution.
-    if needs_provider_resolved_cook_interception(cli, inferred_runner_id.as_deref()) {
+    if needs_provider_resolved_cook_interception(cli, inferred_runner_id) {
         let provider_placement = if inferred_runner_id.is_some() {
             "lab"
         } else {
@@ -345,20 +341,15 @@ pub(crate) fn route_after_parse_with_provenance(
             output_file,
             false,
             Some(provider_placement),
-            inferred_runner_id.as_deref(),
+            inferred_runner_id,
         )? {
             return Ok(Some(exit_code));
         }
     }
 
-    if let Some(exit_code) = run_split_placement_cook(
-        cli,
-        &normalized_args,
-        output_file,
-        inferred_runner_id.as_deref(),
-        &preflight.placement,
-        provenance,
-    )? {
+    if let Some(exit_code) =
+        run_split_placement_cook(cli, output_file, &preflight.placement, provenance)?
+    {
         return Ok(Some(exit_code));
     }
 
@@ -605,13 +596,10 @@ fn dispatch_materialized_lab_command(
     })?;
 
     match outcome {
-        LabRouteOutcome::RunLocal => {
+        LabRouteOutcome::RunLocal(route) => {
             if let Some(key) = preflight.local_execution_denial.as_deref() {
-                return Err(lab_policy_unavailable(
-                    key,
-                    route_runner_id,
-                    Some("Lab dispatch did not run the command"),
-                ));
+                let error = lab_policy_unavailable(key, route_runner_id, None);
+                return Err(route.into_refusal_error(error, route_runner_id));
             }
             if let Some(warning) = agent_task_local_fanout_warning(&cli.command, lab_readiness) {
                 eprintln!("{warning}");
@@ -1164,6 +1152,10 @@ fn admit_unmaterialized_cook(
             &replay_args,
             &cook_id,
             current_notification.as_ref(),
+            resolved
+                .prompt_snapshot
+                .as_ref()
+                .map(|snapshot| snapshot.content.as_str()),
         )?)
     } else {
         None
@@ -1360,7 +1352,7 @@ pub(crate) fn build_cook_admission_inputs(
     cook_id: &str,
     notification: Option<&homeboy::core::notification_route::NotificationRoute>,
 ) -> homeboy::core::Result<CookAdmissionInputs> {
-    stage_cook_admission_inputs(normalized_args, cook_id, notification)?.publish()
+    stage_cook_admission_inputs(normalized_args, cook_id, notification, None)?.publish()
 }
 
 struct StagedCookAdmissionInputs {
@@ -1433,6 +1425,7 @@ fn stage_cook_admission_inputs(
     normalized_args: &[String],
     cook_id: &str,
     notification: Option<&homeboy::core::notification_route::NotificationRoute>,
+    stdin_prompt: Option<&str>,
 ) -> homeboy::core::Result<StagedCookAdmissionInputs> {
     let published_root = admission_inputs_storage_root(cook_id)?;
     let admission_dir = published_root.parent().ok_or_else(|| {
@@ -1505,7 +1498,7 @@ fn stage_cook_admission_inputs(
                 "--prompt" | "--verify" | "--private-verify" | "--repro"
             ) {
                 let (replacement_flag, reference) =
-                    snapshot_admission_input(&root, cook_id, flag, value, input_refs.len())?;
+                    snapshot_admission_input(&root, flag, value, input_refs.len(), stdin_prompt)?;
                 let replay_value = if replacement_flag == "--prompt" {
                     reference
                         .argv_token
@@ -1552,7 +1545,7 @@ fn stage_cook_admission_inputs(
         ) {
             let value = require_admission_value(normalized_args, index, arg)?;
             let (replacement_flag, reference) =
-                snapshot_admission_input(&root, cook_id, arg, value, input_refs.len())?;
+                snapshot_admission_input(&root, arg, value, input_refs.len(), stdin_prompt)?;
             argv.push(replacement_flag.to_string());
             argv.push(if replacement_flag == "--prompt" {
                 reference
@@ -1579,12 +1572,17 @@ fn stage_cook_admission_inputs(
         if arg == "--run-id" || arg.starts_with("--run-id=") {
             has_run_id = true;
         }
+        let flag = if arg.starts_with('-') {
+            arg.split('=').next().unwrap_or(arg)
+        } else {
+            argv.last()
+                .filter(|previous| previous.starts_with('-'))
+                .map_or("argv", String::as_str)
+        };
+        reject_inline_credentials(flag, arg)?;
         if homeboy::core::redaction::redact_string(arg) != *arg {
-            return Err(unsafe_inline_admission_error(
-                arg.split('=').next().unwrap_or(arg),
-            ));
+            return Err(unsafe_inline_admission_error(flag));
         }
-        reject_credential_bearing_url(arg)?;
         argv.push(arg.clone());
         index += 1;
     }
@@ -1613,12 +1611,10 @@ fn stage_cook_admission_inputs(
     // provider receives exactly what it was given. Secret and credential
     // rejection still applies: a secret is no less secret past the separator.
     for argument in &normalized_args[owned..] {
+        reject_inline_credentials("provider argv", argument)?;
         if homeboy::core::redaction::redact_string(argument) != *argument {
-            return Err(unsafe_inline_admission_error(
-                argument.split('=').next().unwrap_or(argument),
-            ));
+            return Err(unsafe_inline_admission_error("provider argv"));
         }
-        reject_credential_bearing_url(argument)?;
         argv.push(argument.clone());
     }
     let staging_prefix = root.display().to_string();
@@ -1684,11 +1680,11 @@ fn require_admission_value<'a>(
     flag: &str,
 ) -> homeboy::core::Result<&'a str> {
     args.get(index + 1).map(String::as_str).ok_or_else(|| {
-        Error::validation_invalid_argument(
-            "cook_admission.admission_inputs",
-            format!("{flag} requires a replayable value"),
-            None,
-            None,
+        admission_input_error(
+            flag,
+            "<missing>",
+            "bind replay input",
+            "is not a replayable value",
         )
     })
 }
@@ -1700,17 +1696,30 @@ fn unsafe_inline_admission_flag(flag: &str) -> bool {
     )
 }
 
+fn admission_input_error(
+    flag: &str,
+    token: impl std::fmt::Display,
+    rule: &str,
+    reason: &str,
+) -> Error {
+    let summary = format!("{flag}: `{token}` {reason} (rule: {rule})").replace(['\n', '\r'], " ");
+    let mut error = Error::invalid_argument(flag, &summary);
+    error.message = summary;
+    error.details["rule"] = rule.into();
+    error
+}
+
 fn unsafe_inline_admission_error(flag: &str) -> Error {
-    Error::validation_invalid_argument(
-        "cook_admission.admission_inputs",
-        format!(
-            "detached unmaterialized Cook admission refuses unsafe inline value `{flag}`"
-        ),
-        None,
-        Some(vec![
-            "Use --runner-secret-env/--secret-env names, --gate-env-from references, @file provider/client configuration, and file-backed prompt/gate inputs.".to_string(),
-        ]),
-    )
+    admission_input_error(flag, "[redacted]", "replay input must not embed credentials", "is an unsafe inline value")
+        .with_hint("Use --runner-secret-env/--secret-env names, --gate-env-from references, or @file provider/client configuration.")
+}
+
+fn safe_input_label(value: &str) -> String {
+    value
+        .chars()
+        .take(160)
+        .flat_map(char::escape_debug)
+        .collect()
 }
 
 fn admission_file_reference_flag(flag: &str) -> bool {
@@ -1765,20 +1774,22 @@ fn canonical_admission_file_reference(
     if path_value == "-" || path_value.starts_with("prompt:") {
         return Err(unsafe_inline_admission_error(flag));
     }
-    let source = std::fs::canonicalize(path_value).map_err(|error| {
-        Error::validation_invalid_argument(
-            "cook_admission.admission_inputs",
-            format!("cannot bind replay input `{path_value}`: {error}"),
-            Some(path_value.to_string()),
-            None,
-        )
-    })?;
-    let content = std::fs::read_to_string(&source).map_err(|error| {
-        Error::internal_io(error.to_string(), Some(source.display().to_string()))
-    })?;
-    if requires_at {
+    let content = if requires_at {
+        let content = std::fs::read_to_string(path_value).map_err(|error| {
+            admission_input_error(
+                flag,
+                safe_input_label(path_value),
+                "bind replay input",
+                &format!("cannot be read: {error}"),
+            )
+        })?;
         reject_secret_bearing_admission_content(flag, &content, true)?;
-    }
+        content
+    } else {
+        let content = crate::commands::agent_task::args::read_cook_gate_file(flag, path_value)?;
+        reject_secret_bearing_admission_content(flag, &content, false)?;
+        content
+    };
     let reference =
         persist_admission_input(root, flag.trim_start_matches('-'), &content, index, None)?;
     let rendered = if requires_at {
@@ -1791,24 +1802,36 @@ fn canonical_admission_file_reference(
 
 fn snapshot_admission_input(
     root: &Path,
-    _cook_id: &str,
     flag: &str,
     value: &str,
     index: usize,
+    stdin_prompt: Option<&str>,
 ) -> homeboy::core::Result<(&'static str, CookAdmissionInputRef)> {
     let (replacement, kind, content) = match flag {
         "--prompt" => (
             "--prompt",
             "prompt",
-            homeboy::agents::agent_task_prompts::read_prompt_input(value)?,
+            match stdin_prompt.filter(|_| value.trim() == "-") {
+                Some(content) => content.to_string(),
+                None => homeboy::agents::agent_task_prompts::read_prompt_input(value).map_err(
+                    |error| {
+                        admission_input_error(
+                            flag,
+                            safe_input_label(value),
+                            "bind replay input",
+                            &error.message,
+                        )
+                    },
+                )?,
+            },
         ),
         "--verify" => ("--verify-file", "verify", value.to_string()),
         "--private-verify" => ("--private-verify-file", "private-verify", value.to_string()),
         "--repro" => ("--repro-file", "repro", value.to_string()),
         _ => unreachable!("snapshot input flag is closed"),
     };
-    if flag != "--prompt" && homeboy::core::redaction::redact_string(&content) != content {
-        return Err(unsafe_inline_admission_error(flag));
+    if flag != "--prompt" {
+        reject_secret_bearing_admission_content(flag, &content, false)?;
     }
     let argv_token = (flag == "--prompt").then(|| {
         format!(
@@ -1847,14 +1870,22 @@ fn reject_secret_bearing_admission_content(
     content: &str,
     require_json: bool,
 ) -> homeboy::core::Result<()> {
+    if matches!(
+        flag,
+        "--goal" | "--title" | "--task" | "--commit-message" | "--command-policy-reason"
+    ) {
+        reject_inline_credentials(flag, content)?;
+        return reject_high_entropy_value(flag, content);
+    }
+    reject_inline_credentials(flag, content)?;
     let policy = RedactionPolicy::default();
     let parsed = serde_json::from_str::<serde_json::Value>(content);
     if require_json && parsed.is_err() {
-        return Err(Error::validation_invalid_argument(
-            "cook_admission.admission_inputs",
-            format!("{flag} replay input must contain valid JSON"),
-            None,
-            None,
+        return Err(admission_input_error(
+            flag,
+            "<file contents>",
+            "JSON replay input",
+            "is not valid JSON",
         ));
     }
     if let Ok(value) = parsed {
@@ -1940,12 +1971,9 @@ fn persist_admission_input(
     })
 }
 
-fn reject_credential_bearing_url(value: &str) -> homeboy::core::Result<()> {
-    if !value.contains("://") {
-        return Ok(());
-    }
+fn credential_bearing_url(value: &str) -> bool {
     let Some((_, remainder)) = value.split_once("://") else {
-        return Ok(());
+        return false;
     };
     let authority = remainder.split(['/', '?', '#']).next().unwrap_or_default();
     let credential_query = value
@@ -1960,8 +1988,89 @@ fn reject_credential_bearing_url(value: &str) -> homeboy::core::Result<()> {
                 "token" | "secret" | "password" | "authorization" | "auth" | "api_key" | "apikey"
             )
         });
-    if authority.contains('@') || credential_query {
-        return Err(unsafe_inline_admission_error("credential-bearing URL"));
+    authority.contains('@') || credential_query
+}
+
+// Admission recognizes credentials in prose without interpreting key/value
+// pairs. Structured replay inputs still use the stricter redaction policy.
+fn reject_inline_credentials(flag: &str, content: &str) -> homeboy::core::Result<()> {
+    use std::sync::LazyLock;
+    static SHAPES: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"\b(?:(?P<github>(?:gh[pousr]_|github_pat_)[\w-]+)",
+            r"|(?P<openai>sk-[A-Za-z0-9_-]{12,})",
+            r"|(?P<slack>xox[baprs]-[A-Za-z0-9-]+)",
+            r"|(?P<aws>(?:AKIA|ASIA)[A-Z0-9]{16})",
+            r"|(?i:Bearer)[ \t]+(?P<bearer>[A-Za-z0-9_~+/.=-]{8,}))"
+        ))
+        .expect("valid credential regex")
+    });
+    if let Some(captures) = SHAPES.captures(content) {
+        for (name, label, prefix) in [
+            ("github", "is a GitHub token", 7),
+            ("openai", "is an API token", 3),
+            ("slack", "is a Slack token", 5),
+            ("aws", "is an AWS access key", 4),
+            ("bearer", "is a Bearer token", 0),
+        ] {
+            if let Some(token) = captures.name(name) {
+                // Keep at least one character private regardless of match length.
+                let prefix = prefix.min(token.as_str().chars().count() - 1);
+                let preview: String = token.as_str().chars().take(prefix).collect();
+                return Err(admission_input_error(
+                    flag,
+                    format!("{preview}…"),
+                    "inline credential",
+                    label,
+                ));
+            }
+        }
+    }
+    for word in
+        content.split(|ch: char| ch.is_whitespace() || matches!(ch, '\'' | '"' | '`' | '<' | '>'))
+    {
+        if credential_bearing_url(word) {
+            return Err(admission_input_error(
+                flag,
+                "<redacted URL>",
+                "inline credential",
+                "is a credential-bearing URL",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn reject_high_entropy_value(flag: &str, content: &str) -> homeboy::core::Result<()> {
+    for word in
+        content.split(|ch: char| !ch.is_ascii_alphanumeric() && !matches!(ch, '_' | '-' | '+'))
+    {
+        if word.len() < 32
+            || !word.bytes().any(|ch| ch.is_ascii_digit())
+            || !word.bytes().any(|ch| ch.is_ascii_alphabetic())
+        {
+            continue;
+        }
+        let mut counts = [0u32; 128];
+        for byte in word.bytes() {
+            counts[byte as usize] += 1;
+        }
+        let entropy: f64 = counts
+            .into_iter()
+            .filter(|count| *count != 0)
+            .map(|count| {
+                let frequency = f64::from(count) / word.len() as f64;
+                -frequency * frequency.log2()
+            })
+            .sum();
+        if entropy >= 4.2 {
+            return Err(admission_input_error(
+                flag,
+                "<redacted value>",
+                "inline credential",
+                "is a long high-entropy value",
+            ));
+        }
     }
     Ok(())
 }
@@ -2664,19 +2773,9 @@ pub(crate) fn execute_admitted_cook_arguments(
         crate::cli_runtime::execution_step_cook_preflight(&cli, &argv, selected_runner.as_deref())?;
     // The Cook report is returned with its exit code so the execution step can
     // publish the report's declared failure as its own cause (#19411).
-    if let Some(reported) = run_split_placement_cook_with_runtime(
-        &cli,
-        None,
-        preflight
-            .placement
-            .runner
-            .as_ref()
-            .map(|runner| runner.runner_id.as_str()),
-        &preflight.placement,
-        None,
-        None,
-        None,
-    )? {
+    if let Some(reported) =
+        run_split_placement_cook_with_runtime(&cli, None, &preflight.placement, None, None, None)?
+    {
         return Ok(reported);
     }
     let Commands::AgentTask(args) = cli.command else {
@@ -3144,34 +3243,33 @@ fn reject_contradictory_cook_arguments(cli: &Cli) -> homeboy::core::Result<()> {
     Ok(())
 }
 
+fn selected_lab_runner(
+    directive: &homeboy::core::parsed_command_preflight::PlacementDirective,
+) -> Option<&str> {
+    directive
+        .runner
+        .as_ref()
+        .filter(|_| directive.selected == homeboy_lab_contract::EffectiveExecutionPlacement::Lab)
+        .map(|runner| runner.runner_id.as_str())
+}
+
 /// Cook owns controller-local target resolution, promotion, gates, retries, and
 /// finalization. Its provider attempt is the only portable unit: a materialized
 /// typed run-plan that mirrors its aggregate and artifacts back into the same
 /// durable attempt record before this controller resumes.
 fn run_split_placement_cook(
     cli: &Cli,
-    _normalized_args: &[String],
     output_file: Option<&str>,
-    runner_id: Option<&str>,
     directive: &homeboy::core::parsed_command_preflight::PlacementDirective,
     provenance: Option<&crate::cli_surface::CommandArgumentProvenance>,
 ) -> homeboy::core::Result<Option<i32>> {
-    run_split_placement_cook_with_runtime(
-        cli,
-        output_file,
-        runner_id,
-        directive,
-        provenance,
-        None,
-        None,
-    )
-    .map(|reported| reported.map(|(_, exit_code)| exit_code))
+    run_split_placement_cook_with_runtime(cli, output_file, directive, provenance, None, None)
+        .map(|reported| reported.map(|(_, exit_code)| exit_code))
 }
 
 fn run_split_placement_cook_with_runtime(
     cli: &Cli,
     output_file: Option<&str>,
-    runner_id: Option<&str>,
     directive: &homeboy::core::parsed_command_preflight::PlacementDirective,
     provenance: Option<&crate::cli_surface::CommandArgumentProvenance>,
     dispatcher_override: Option<
@@ -3195,7 +3293,7 @@ fn run_split_placement_cook_with_runtime(
     if cli.placement == homeboy::cli_surface::Placement::Local {
         return Ok(None);
     }
-    let Some(runner_id) = runner_id else {
+    let Some(runner_id) = selected_lab_runner(directive) else {
         if cli.detach_after_handoff() {
             return Err(Error::validation_invalid_argument(
                 "runner",
@@ -3538,42 +3636,48 @@ impl crate::agents::agent_task_service::AgentTaskCookAttemptDispatcher
                     );
                 }
             });
-            let outcome = await_controller_lab_admission(run_id, &self.runner_id, || {
-                Ok(lab_routing::dispatch_lab_offload(
-                    LabRoutingRequest {
-                        placement_decision: placement_decision.clone(),
-                        command: lab_offload_command(&provider_cli.command)?,
-                        normalized_args: &provider_args,
-                        explicit_runner: Some(&self.runner_id),
-                        placement: homeboy::cli_surface::Placement::Lab,
-                        allow_local_fallback: self.allow_local_fallback,
-                        allow_dirty_lab_workspace: self.allow_dirty_lab_workspace,
-                        skip_deps_hydration: self.skip_deps_hydration,
-                        delete_workspace_on_failure: false,
-                        capture_patch: false,
-                        mutation_flag: None,
-                        timeout: None,
-                        placement_outcome_target: Some(
-                            ExecutionPlacementOutcomeTarget::AgentTaskLifecycle { run_id },
-                        ),
-                        detach_after_handoff: self.detach_after_handoff,
-                        output_file_requested: false,
-                        read_only_polling: false,
-                        require_controller_git_bundle: false,
-                        local_output_file: None,
-                        durable_agent_task_plan: Some(&durable_agent_task_plan),
-                        durable_run_id: None,
-                        // A retry's baseline is controller-owned capability, not plan
-                        // data. Stage that exact clean checkout; never substitute the
-                        // controller's original workspace during nested Lab dispatch.
-                        source_path: source_path.as_deref(),
-                        expected_source_snapshot_identity: None,
-                        verified_cook_baseline: verified_cook_baseline.as_ref(),
-                        job_overrides: self.job_overrides.clone(),
-                    },
-                    Some(&self.runner_id),
-                ))
-            });
+            let outcome = await_controller_lab_admission(
+                run_id,
+                &self.runner_id,
+                &placement_decision,
+                homeboy::core::substrate_wait::SUBSTRATE_WAIT_DEADLINE,
+                |decision| {
+                    Ok(lab_routing::dispatch_lab_offload(
+                        LabRoutingRequest {
+                            placement_decision: decision.clone(),
+                            command: lab_offload_command(&provider_cli.command)?,
+                            normalized_args: &provider_args,
+                            explicit_runner: Some(&self.runner_id),
+                            placement: homeboy::cli_surface::Placement::Lab,
+                            allow_local_fallback: self.allow_local_fallback,
+                            allow_dirty_lab_workspace: self.allow_dirty_lab_workspace,
+                            skip_deps_hydration: self.skip_deps_hydration,
+                            delete_workspace_on_failure: false,
+                            capture_patch: false,
+                            mutation_flag: None,
+                            timeout: None,
+                            placement_outcome_target: Some(
+                                ExecutionPlacementOutcomeTarget::AgentTaskLifecycle { run_id },
+                            ),
+                            detach_after_handoff: self.detach_after_handoff,
+                            output_file_requested: false,
+                            read_only_polling: false,
+                            require_controller_git_bundle: false,
+                            local_output_file: None,
+                            durable_agent_task_plan: Some(&durable_agent_task_plan),
+                            durable_run_id: None,
+                            // A retry's baseline is controller-owned capability, not plan
+                            // data. Stage that exact clean checkout; never substitute the
+                            // controller's original workspace during nested Lab dispatch.
+                            source_path: source_path.as_deref(),
+                            expected_source_snapshot_identity: None,
+                            verified_cook_baseline: verified_cook_baseline.as_ref(),
+                            job_overrides: self.job_overrides.clone(),
+                        },
+                        Some(&self.runner_id),
+                    ))
+                },
+            );
             let _ = heartbeat_stop.send(());
             outcome
         });
@@ -3624,9 +3728,10 @@ impl crate::agents::agent_task_service::AgentTaskCookAttemptDispatcher
                     "Inspect the controller-owned attempt with `homeboy agent-task status {run_id}`."
                 )]),
             )),
-            LabRouteOutcome::RunLocal => Err(controller_attempt_runner_unavailable(
+            LabRouteOutcome::RunLocal(route) => Err(controller_lab_local_refusal(
                 run_id,
                 &self.runner_id,
+                *route,
             )),
             LabRouteOutcome::InFlight(_) => Ok(()),
         }
@@ -3638,15 +3743,44 @@ impl crate::agents::agent_task_service::AgentTaskCookAttemptDispatcher
 ///
 /// A queued attempt waits through transient substrate refusals (pressure,
 /// readiness, runtime promotion, runner connect) instead of terminalizing
-/// (#17765). A `RunLocal` fallback means no Lab runner was eligible; a
-/// controller-owned attempt cannot run on the controller, so it waits for
-/// runner eligibility the same way rather than failing as invalid input
-/// (#20467).
+/// (#17765). A controller-owned attempt cannot run locally: only transient
+/// `RunLocal` refusals are polled, and an exhausted wait cannot trigger
+/// another automatic transport attempt.
 fn await_controller_lab_admission(
     run_id: &str,
     runner_id: &str,
-    mut dispatch: impl FnMut() -> homeboy::core::Result<homeboy::core::Result<LabRouteOutcome>>,
+    decision: &homeboy_lab_contract::ExecutionPlacementDecision,
+    wait_budget: Duration,
+    mut dispatch: impl FnMut(
+        &homeboy_lab_contract::ExecutionPlacementDecision,
+    ) -> homeboy::core::Result<homeboy::core::Result<LabRouteOutcome>>,
 ) -> homeboy::core::Result<LabRouteOutcome> {
+    if decision.selected != homeboy_lab_contract::EffectiveExecutionPlacement::Lab
+        || decision
+            .runner
+            .as_ref()
+            .map(|runner| runner.runner_id.as_str())
+            != Some(runner_id)
+    {
+        use homeboy::core::lab_offload::{LabRefusal, LabRefusingCheck};
+        let reason = if decision.selected != homeboy_lab_contract::EffectiveExecutionPlacement::Lab
+        {
+            "placement decision selected local execution"
+        } else {
+            "placement decision does not select the target runner"
+        };
+        let error = Error::validation_invalid_argument(
+            "execution_placement_decision",
+            reason,
+            Some(run_id.to_string()),
+            None,
+        );
+        let route = lab_routing::LabLocalRoute::new(
+            LabRefusal::new(LabRefusingCheck::PlacementContract, reason),
+            decision.clone(),
+        );
+        return Err(route.into_refusal_error(error.with_retryable(false), Some(runner_id)));
+    }
     agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?.mutate_record(
         run_id,
         |record| {
@@ -3657,7 +3791,7 @@ fn await_controller_lab_admission(
     )?;
     homeboy::core::substrate_wait::wait_through(
         "Lab handoff",
-        homeboy::core::substrate_wait::SUBSTRATE_WAIT_DEADLINE,
+        wait_budget,
         || false,
         |error, _| {
             if let Ok(store) = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment() {
@@ -3668,35 +3802,48 @@ fn await_controller_lab_admission(
                 });
             }
         },
-        || match dispatch()? {
-            Ok(LabRouteOutcome::RunLocal) => {
-                Err(controller_attempt_runner_unavailable(run_id, runner_id))
+        || match dispatch(decision)? {
+            Ok(LabRouteOutcome::RunLocal(route)) => {
+                let transient = route.is_transient();
+                let error = controller_lab_local_refusal(run_id, runner_id, *route);
+                if transient {
+                    Err(error)
+                } else {
+                    Ok(Err(error))
+                }
             }
             Err(error) if agent_task_lifecycle::preacceptance_retry_safe(run_id)? => Err(error),
             outcome => Ok(outcome),
         },
     )
+    .map_err(|mut error| {
+        if error.details["substrate_wait_exhausted"] == true {
+            error.details["lab_admission_wait_exhausted"] = serde_json::json!(true);
+            error.message = format!("Lab admission wait expired: {}", error.message);
+        }
+        error
+    })
     .and_then(|outcome| outcome)
 }
 
-/// The refusal for a controller-owned attempt that Lab could not place on an
-/// eligible runner. It is a retryable runner-ineligibility wait, never invalid
-/// input.
-fn controller_attempt_runner_unavailable(run_id: &str, runner_id: &str) -> Error {
-    Error::new(
-        homeboy::core::ErrorCode::RunnerLabUnavailable,
-        format!(
-            "no eligible Lab runner is currently available for controller-owned provider attempt {run_id}"
-        ),
-        serde_json::json!({
-            "run_id": run_id,
-            "runner_id": runner_id,
-            "runner_eligible": runner_id,
-            "blocker_code": "blocked_runner_unavailable",
-            "execution_step_disposition": "runner_ineligible",
-        }),
-    )
-    .with_retryable(true)
+fn controller_lab_local_refusal(
+    run_id: &str,
+    runner_id: &str,
+    route: lab_routing::LabLocalRoute,
+) -> Error {
+    use homeboy::core::ErrorCode;
+    let transient = route.is_transient();
+    let mut details = serde_json::json!({ "run_id": run_id, "runner_id": runner_id });
+    let code = if transient {
+        details["blocker_code"] = serde_json::json!("blocked_runner_unavailable");
+        details["execution_step_disposition"] = serde_json::json!("runner_ineligible");
+        ErrorCode::RunnerLabUnavailable
+    } else {
+        details["field"] = serde_json::json!("placement_lab");
+        ErrorCode::ValidationInvalidArgument
+    };
+    let error = Error::new(code, "Lab handoff refused", details).with_retryable(transient);
+    route.into_refusal_error(error, Some(runner_id))
 }
 
 fn finalize_replacement_attempt(
@@ -3706,13 +3853,16 @@ fn finalize_replacement_attempt(
     source_path: Option<&Path>,
 ) -> homeboy_lab_contract::ExecutionPlacementDecision {
     let mut directive = homeboy::core::parsed_command_preflight::PlacementDirective::from(prior);
+    // This dispatcher already owns a Lab route. Rebinding the runner on a
+    // replayed local decision must also replace the selected placement.
+    directive.selected = homeboy_lab_contract::EffectiveExecutionPlacement::Lab;
     directive.runner = Some(homeboy_lab_contract::ExecutionPlacementRunnerSelection {
         runner_id: runner_id.to_string(),
         source: prior
             .runner
             .as_ref()
             .map(|runner| runner.source)
-            .unwrap_or(homeboy_lab_contract::RunnerSelectionSource::Explicit),
+            .unwrap_or(homeboy_lab_contract::RunnerSelectionSource::Policy),
     });
     directive.finalize(homeboy_lab_contract::ExecutionPlacementIdentity {
         repository: source_path
@@ -3789,11 +3939,28 @@ fn offer_routed_placement(
     run_id: &str,
     decision: &homeboy_lab_contract::ExecutionPlacementDecision,
 ) -> homeboy::core::Result<()> {
-    agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?.adopt_execution_placement(
+    if !decision.is_valid() {
+        return Err(Error::validation_invalid_argument(
+            "execution_placement_decision",
+            "the routed placement decision is invalid",
+            Some(run_id.to_string()),
+            None,
+        ));
+    }
+    let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
+    if !store.adopt_execution_placement(
         run_id,
         decision,
         agent_task_lifecycle::ExecutionPlacementSource::Route,
-    )?;
+    )? && store.read_record(run_id)?.execution_placement_decision() != Some(decision)
+    {
+        return Err(Error::validation_invalid_argument(
+            "execution_placement_decision",
+            "the routed placement does not match the durable attempt decision",
+            Some(run_id.to_string()),
+            None,
+        ));
+    }
     Ok(())
 }
 
@@ -4701,7 +4868,10 @@ fn durable_lab_preacceptance_transport_error(
     selected_runner: &str,
     mut error: Error,
 ) -> Error {
-    if error.code == homeboy::core::ErrorCode::DependencyHydrationFailed {
+    if error.code == homeboy::core::ErrorCode::DependencyHydrationFailed
+        || error.details["lab_admission_wait_exhausted"] == true
+        || error.retryable == Some(false)
+    {
         return error;
     }
     error.retryable = Some(true);

@@ -1,3 +1,4 @@
+use homeboy_core::proof::HomeboyProof;
 use serde::{Deserialize, Serialize};
 
 use super::*;
@@ -48,10 +49,10 @@ pub struct AgentTaskPrFinalizationReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pr_url: Option<String>,
     pub changed_files: Vec<String>,
+    /// Manual/inherited check summaries, with caller-supplied status and detail.
+    /// Automatic Cook publication leaves this empty; its gate evidence is in `proof.gates`.
     pub gate_results: Vec<AgentTaskGateResult>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub normalized_gate_results: Vec<HomeboyGateResult>,
-
+    /// Shared by the publication intent and proof receipt in this report.
     pub proof: HomeboyProof,
     pub publication_intent: AgentTaskPublicationIntent,
     pub publication_proof: AgentTaskPublicationProof,
@@ -108,7 +109,6 @@ pub struct AgentTaskPublicationIntent {
     pub source_refs: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub artifact_refs: Vec<String>,
-    pub proof: HomeboyProof,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -133,6 +133,11 @@ pub struct AgentTaskPublicationTarget {
     pub publication_base_behind_by: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub publication_base_reverified: Option<bool>,
+    /// Commits the moved target gained, none of which touch a file the
+    /// candidate changes, when re-verification was skipped because the
+    /// delta is disjoint and the merge clean (#20562).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publication_base_disjoint_commits: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -160,7 +165,6 @@ pub struct AgentTaskPublicationProof {
     pub git_tracking: Option<AgentTaskPublicationGitTracking>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binding: Option<AgentTaskPublicationBinding>,
-    pub proof: HomeboyProof,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -309,6 +313,10 @@ pub struct AgentTaskPrFinalizationOptions {
     /// Immutable commit SHA recorded before the declared verification gates ran.
     pub verified_base_sha: Option<String>,
     pub head: Option<String>,
+    /// The commit this Cook's latest durable publication receipt pushed to its
+    /// head; `None` when it never published. A live head at exactly this commit
+    /// is the Cook's own, so finalization targets the base branch (#20405).
+    pub published_head_sha: Option<String>,
     pub title: String,
     /// Validated Cook form title when no operator title was supplied.
     pub cook_form_title: Option<String>,
@@ -384,6 +392,17 @@ pub struct AgentTaskReverifiedPublication {
     pub verified_commands: Vec<crate::agent_task_review_dossier::AgentTaskReviewVerifiedCommand>,
 }
 
+/// The candidate merged onto a moved target without re-running its gates:
+/// the target delta and the candidate's changed files share no path and the
+/// merge is clean (#20562).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentTaskDisjointPublication {
+    pub commit_sha: String,
+    pub changed_files: Vec<String>,
+    /// Commits the target gained since the gated base.
+    pub target_commits: u64,
+}
+
 pub trait AgentTaskPrFinalizationBackend {
     fn publication_route(&mut self, _path: &str) -> Result<Option<AgentTaskPublicationRoute>> {
         Ok(None)
@@ -429,12 +448,14 @@ pub trait AgentTaskPrFinalizationBackend {
     ) -> Result<(crate::agent_task::AgentTaskCandidate, Vec<String>)>;
     fn candidate_dates(&mut self, path: &str, candidate_sha: &str) -> Result<(String, String)>;
     /// Commit `candidate`'s tree on `parent`, keeping what the candidate
-    /// merged since `parent` as later parents (#17346).
+    /// merged since `parent` as later parents (#17346). Commits already pushed
+    /// to the publication branch `head` are the candidate's own (#20406).
     fn publish_tree(
         &mut self,
         path: &str,
         candidate: &crate::agent_task::AgentTaskCandidate,
         parent: &str,
+        head: Option<&str>,
         message: &str,
         dates: &(String, String),
     ) -> Result<String>;
@@ -474,6 +495,18 @@ pub trait AgentTaskPrFinalizationBackend {
         _live_sha: &str,
     ) -> Option<(u64, u64)> {
         None
+    }
+    /// The commit to push without re-verification when the target moved by
+    /// a delta disjoint from the candidate, or `None` when it must be
+    /// re-verified.
+    fn disjoint_publication(
+        &mut self,
+        _options: &AgentTaskPrFinalizationOptions,
+        _gated_base: &str,
+        _live_base: &str,
+        _original_commit: &str,
+    ) -> Result<Option<AgentTaskDisjointPublication>> {
+        Ok(None)
     }
     /// Prepare and verify the exact commit to push when the Cook target has moved.
     fn reverify_on_publication_base(

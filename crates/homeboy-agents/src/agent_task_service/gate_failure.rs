@@ -11,13 +11,33 @@ use serde_json::{json, Value};
 /// its environment.
 pub fn gate_failure_projection(promotion: &Value, cancellation: Option<&Value>) -> Option<Value> {
     let (index, gate) = first_rejecting_gate(promotion)?;
-    Some(project_gate(
-        promotion,
-        index,
-        gate,
-        cancellation,
-        GATE_FAILURE_OUTPUT_TAIL_LINES,
-    ))
+    Some(project_gate(promotion, index, gate, cancellation))
+}
+
+/// Name the mutation independently of the process exit code or output tail.
+pub(super) fn workspace_mutation_summary(gate: &Value) -> Option<String> {
+    if gate["visibility"] == "private" {
+        return None;
+    }
+    let mutation = &gate["workspace_mutation"];
+    if mutation["expected_tree"] == mutation["actual_tree"] {
+        return None;
+    }
+    let paths = mutation["differing_paths"]
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .map(|path| path.replace(['\r', '\n'], " "))
+        .collect::<Vec<_>>();
+    let paths = if paths.is_empty() {
+        "unknown paths".into()
+    } else {
+        paths.join(", ")
+    };
+    Some(homeboy_core::redaction::redact_string(&format!(
+        "{} modified tracked files ({paths}); gates must leave the tree unchanged",
+        gate["id"].as_str().unwrap_or("gate"),
+    )))
 }
 
 /// The retained gate selected by the failure projection.
@@ -31,18 +51,13 @@ pub fn first_rejecting_gate(promotion: &Value) -> Option<(usize, &Value)> {
             matches!(
                 gate["status"].as_str(),
                 Some("failed" | "failure" | "unavailable" | "deferred")
-            )
+            ) || (gate["status"] == "accepted_inherited_failure"
+                && workspace_mutation_summary(gate).is_some())
         })
 }
 
-/// Output lines the rejecting gate's projection retains.
-const GATE_FAILURE_OUTPUT_TAIL_LINES: usize = 40;
-
-/// Output lines each gate in [`gate_failure_summaries`] retains.
-const GATE_FAILURE_SUMMARY_TAIL_LINES: usize = 10;
-
-/// Characters each gate in [`gate_failure_summaries`] retains of its tail.
-const GATE_FAILURE_SUMMARY_TAIL_CHARS: usize = 1024;
+const GATE_FAILURE_TAIL_LINES: usize = 20;
+const GATE_FAILURE_LINE_CHARS: usize = 300;
 
 /// Every failed or `accepted_inherited_failure` gate, projected like
 /// [`gate_failure_projection`] but bounded to what a status line needs: the
@@ -62,29 +77,19 @@ pub fn gate_failure_summaries(promotion: &Value) -> Vec<Value> {
             )
         })
         .map(|(index, gate)| {
-            let failure = project_gate(
-                promotion,
-                index,
-                gate,
-                None,
-                GATE_FAILURE_SUMMARY_TAIL_LINES,
-            );
-            let tail = failure["output_tail"].as_str().map(|tail| {
-                let skip = tail
-                    .chars()
-                    .count()
-                    .saturating_sub(GATE_FAILURE_SUMMARY_TAIL_CHARS);
-                tail.chars().skip(skip).collect::<String>()
-            });
+            let failure = project_gate(promotion, index, gate, None);
             let mut output = json!({
                 "gate": failure["gate"],
                 "reason": failure["reason"],
                 "command": failure["command"],
                 "message": failure["message"],
-                "output_tail": tail,
+                "output_tail": failure["output_tail"],
                 "error_line": failure["error_line"],
                 "artifact": failure["artifact"],
             });
+            if let Some(log) = failure.get("log_artifact") {
+                output["log_artifact"] = log.clone();
+            }
             if let Some(code) = failure.get("exit_code") {
                 output["exit_code"] = code.clone();
             }
@@ -98,7 +103,6 @@ fn project_gate(
     index: usize,
     gate: &Value,
     cancellation: Option<&Value>,
-    tail_lines: usize,
 ) -> Value {
     let text = |path: &str| gate.pointer(path).and_then(Value::as_str);
     let inherited = text("/status") == Some("accepted_inherited_failure");
@@ -183,10 +187,7 @@ fn project_gate(
             combined
         };
         let plain = strip_escaped_ansi(&crate::agent_task_review_dossier::plain_text(&combined));
-        let lines = plain.lines().collect::<Vec<_>>();
-        homeboy_core::redaction::redact_string(
-            &lines[lines.len().saturating_sub(tail_lines)..].join("\n"),
-        )
+        meaningful_output_tail(&homeboy_core::redaction::redact_string(&plain))
     });
     let transport = (unavailable && fenced.is_none())
         .then(|| transport_diagnostic(&gate["lab_receipt"]))
@@ -217,6 +218,7 @@ fn project_gate(
             "reason": fence["reason"],
         })
     });
+    let mutation = workspace_mutation_summary(gate);
     let message = match (transport, cancelled.as_ref()) {
         (Some(cause), _) => cause["message"].as_str().map(str::to_owned),
         (None, Some(cancel)) => Some(format!(
@@ -225,20 +227,24 @@ fn project_gate(
             cancel["at"].as_str().unwrap_or("unknown time")
         )),
         (None, None) => {
-            let summary = text("/failure_evidence/summary")
-                .filter(|summary| !summary.trim().is_empty())
-                .map(homeboy_core::redaction::redact_string);
-            // An accepted inherited failure is one the baseline shares.
-            match (inherited, summary) {
-                (true, Some(summary)) => {
-                    Some(format!("the baseline failed the same way: {summary}"))
+            if let Some(summary) = &mutation {
+                Some(summary.clone())
+            } else {
+                let summary = text("/failure_evidence/summary")
+                    .filter(|summary| !summary.trim().is_empty())
+                    .map(homeboy_core::redaction::redact_string);
+                // An accepted inherited failure is one the baseline shares.
+                match (inherited, summary) {
+                    (true, Some(summary)) => {
+                        Some(format!("the baseline failed the same way: {summary}"))
+                    }
+                    (true, None) => Some("the baseline failed the same way".to_string()),
+                    (false, summary) => summary,
                 }
-                (true, None) => Some("the baseline failed the same way".to_string()),
-                (false, summary) => summary,
             }
         }
     };
-    let error_line = output_tail.as_deref().and_then(last_error_line);
+    let error_line = mutation.or_else(|| output_tail.as_deref().and_then(last_error_line));
     let test_counts = revealed
         .then(|| nested.as_ref().and_then(|nested| nested.counts.clone()))
         .flatten();
@@ -257,6 +263,9 @@ fn project_gate(
         "error_line": error_line,
         "artifact": gate.pointer("/lab_receipt/artifact_ref").or_else(|| gate.get("artifact_ref")),
     });
+    if let Some(log) = gate.get("log_artifact_ref").filter(|_| revealed) {
+        failure["log_artifact"] = log.clone();
+    }
     if !unavailable && gate.pointer("/lab_receipt/executed") != Some(&Value::Bool(false)) {
         if let Some(code) = [
             "/exit_code",
@@ -270,6 +279,66 @@ fn project_gate(
         }
     }
     failure
+}
+
+/// Prefer failure headers and their context over later progress/cleanup noise.
+/// Reserve space for a JSON verdict even when stderr follows it.
+fn meaningful_output_tail(output: &str) -> String {
+    let lines = output
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect::<Vec<_>>();
+    let verdict = lines.iter().rposition(|line| {
+        let line = line.trim();
+        line.starts_with('{') && serde_json::from_str::<Value>(line).is_ok_and(|v| v.is_object())
+    });
+    let mut selected = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        if is_failure_output_line(line) {
+            let start = index.saturating_sub(1);
+            let end = (index + 6).min(lines.len());
+            selected.extend(start.max(selected.last().map_or(0, |last| last + 1))..end);
+        }
+    }
+    if selected.is_empty() {
+        selected.extend(lines.len().saturating_sub(GATE_FAILURE_TAIL_LINES)..lines.len());
+    }
+    selected.retain(|index| Some(*index) != verdict);
+    let budget = GATE_FAILURE_TAIL_LINES - usize::from(verdict.is_some());
+    selected.drain(..selected.len().saturating_sub(budget));
+    if let Some(index) = verdict {
+        selected.push(index);
+        selected.sort_unstable();
+    }
+    selected
+        .into_iter()
+        .map(|index| {
+            homeboy_engine_primitives::text::truncate_chars(
+                lines[index],
+                GATE_FAILURE_LINE_CHARS,
+                "…",
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn is_failure_output_line(line: &str) -> bool {
+    let line = line.trim_start();
+    let lower = line.to_ascii_lowercase();
+    // PHPUnit's numbered failures, cargo's test headers, Jest's FAIL and
+    // Playwright's failed-test banners all carry names near the assertion.
+    line.split_once(") ")
+        .is_some_and(|(number, _)| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+        || line.starts_with("FAIL")
+        || line.starts_with('●')
+        || line.starts_with('✘')
+        || line.starts_with('×')
+        || line.starts_with("---- ") && line.ends_with(" stdout ----")
+        || line.starts_with("test ") && line.ends_with(" ... FAILED")
+        || lower.starts_with("error:")
+        || lower.starts_with("fatal:")
+        || lower.starts_with("assertion failed")
 }
 
 /// Characters of a gate's [`last_error_line`] kept for a one-line summary.

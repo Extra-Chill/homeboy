@@ -469,6 +469,7 @@ fn published_revision_headline_reports_base_reverification() {
         base_behind_by: Some(3),
         base_tip_sha: Some("693009d07d01bbbbbbbbbbbbbbbbbbbbbbbbbbbb".into()),
         base_reverified: reverified,
+        base_disjoint_commits: None,
     };
     assert_eq!(
         revision(Some(true)).headline(),
@@ -481,5 +482,12 @@ fn published_revision_headline_reports_base_reverification() {
     assert_eq!(
         revision(None).headline(),
         "published cccccccccccc · verified against main@fef1e29be4c1 · base_behind_by: 3 (main tip 693009d07d01)"
+    );
+    // #20562: a disjoint target delta records the skipped re-verification.
+    let mut skipped = revision(None);
+    skipped.base_disjoint_commits = Some(3);
+    assert_eq!(
+        skipped.headline(),
+        "published cccccccccccc · verified against main@fef1e29be4c1 · target now 693009d07d01, re-verified: skipped (disjoint, 3 commits)"
     );
 }

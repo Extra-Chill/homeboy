@@ -16,12 +16,6 @@ pub struct RunnerArgs {
     pub(super) command: RunnerCommand,
 }
 
-impl RunnerArgs {
-    pub(crate) fn compact_doctor_stdout(&self) -> bool {
-        matches!(&self.command, RunnerCommand::Doctor { full: false, .. })
-    }
-}
-
 #[derive(Subcommand)]
 pub(super) enum RunnerCommand {
     /// Check sealed Lab source-package admissibility without staging resources
@@ -113,6 +107,9 @@ pub(super) enum RunnerCommand {
         artifact_policy: Option<String>,
     },
     /// List all configured runners
+    #[command(
+        after_help = "drift: daemon vs. its configured build\nskew: daemon version vs. controller version"
+    )]
     List {
         /// Include full runner configuration, sessions, and environment.
         ///
@@ -244,6 +241,10 @@ Replace or clear the whole environment map:
         /// Safely repair issues in the selected scope, such as reconnecting a stale Lab daemon. Without --scope, repairs use lab-offload.
         #[arg(long)]
         repair: bool,
+
+        /// Print remote probe progress to stderr.
+        #[arg(long)]
+        verbose: bool,
 
         /// Return complete, redacted probe evidence and resource maps.
         #[arg(long)]

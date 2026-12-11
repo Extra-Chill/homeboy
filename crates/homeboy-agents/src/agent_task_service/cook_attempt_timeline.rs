@@ -709,6 +709,11 @@ mod tests {
                     ("stage.gate_toolchain_preflight.lab", 0, 600_000),
                     ("admit.runner.wait", 0, 60_000),
                     ("gate.replay", 600_000, 100_000),
+                    ("gate.lab.materialize", 600_000, 70_000),
+                    ("gate.lab.materialize.transfer", 600_000, 30_000),
+                    ("gate.lab.materialize.checkout", 630_000, 20_000),
+                    ("gate.lab.materialize.dependency_hydration", 650_000, 20_000),
+                    ("gate.lab.materialize.cleanup", 690_000, 10_000),
                     ("terminal.decision", 700_000, 750_000),
                     ("publish.finalization.push", 710_000, 120_000),
                     ("publish.finalization.pr", 830_000, 600_000),
@@ -736,7 +741,21 @@ mod tests {
                 ])
             );
             let line = timing.summary_line();
-            assert!(line.contains("gate wall (gate.replay 1.7m)"), "{line}");
+            assert_eq!(timing.gate_ms, Some(100_000));
+            assert_eq!(
+                projected["phase_steps"]["gate"],
+                json!([
+                    {"id": "gate.lab.materialize.transfer", "wall_ms": 30_000},
+                    {"id": "gate.lab.materialize.checkout", "wall_ms": 20_000},
+                    {"id": "gate.lab.materialize.dependency_hydration", "wall_ms": 20_000},
+                    {"id": "gate.replay", "wall_ms": 20_000},
+                    {"id": "gate.lab.materialize.cleanup", "wall_ms": 10_000}
+                ])
+            );
+            assert!(
+                line.contains("gate wall (gate.lab.materialize.transfer"),
+                "{line}"
+            );
             assert!(
                 line.contains("finalize 12.5m (publish.finalization.pr 10.0m)"),
                 "{line}"

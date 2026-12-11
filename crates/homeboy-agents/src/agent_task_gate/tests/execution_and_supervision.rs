@@ -19,6 +19,7 @@ fn declared_test_executor_reports_its_suite_deadline() {
         heartbeat_interval: Duration::from_millis(1),
         on_spawn: Arc::new(|_, _| Ok(())),
         on_heartbeat: Arc::new(|_| Ok(())),
+        placement_override: Arc::new(|| None),
         is_cancelled: Arc::new(|| false),
     };
 
@@ -60,6 +61,7 @@ fn a_failed_gate_is_rerun_once_and_a_recovered_failure_is_recorded_as_flaky() {
         heartbeat_interval: Duration::from_millis(10),
         on_spawn: Arc::new(|_, _| Ok(())),
         on_heartbeat: Arc::new(|_| Ok(())),
+        placement_override: Arc::new(|| None),
         is_cancelled: Arc::new(|| false),
     };
     for (script, supervision, status, flaky, regated, expected_runs) in [
@@ -513,6 +515,7 @@ fn legacy_gate_runs_unchanged_action_release_wrapper_suite() {
         heartbeat_interval: Duration::from_secs(1),
         on_spawn: Arc::new(|_, _| Ok(())),
         on_heartbeat: Arc::new(|_| Ok(())),
+        placement_override: Arc::new(|| None),
         is_cancelled: Arc::new(|| false),
     };
     let versions = run_gate_command_with_supervision(&action, 1,
@@ -1327,6 +1330,7 @@ fn failed_durable_spawn_registration_reaps_the_isolated_gate_group() {
             }
         }),
         on_heartbeat: Arc::new(|_| Ok(())),
+        placement_override: Arc::new(|| None),
         is_cancelled: Arc::new(|| false),
     };
     assert!(run_gate_command_with_supervision(
@@ -1374,6 +1378,7 @@ fn supervised_gate_heartbeats_with_a_bounded_live_output_tail() {
                     Ok(())
                 }
             }),
+            placement_override: Arc::new(|| None),
             is_cancelled: Arc::new(|| false),
         };
         run_gate_command_with_supervision(
@@ -1469,6 +1474,7 @@ fn silent_gate_stall_is_not_a_semantic_command_failure() {
         heartbeat_interval: Duration::from_millis(10),
         on_spawn: Arc::new(|_, _| Ok(())),
         on_heartbeat: Arc::new(|_| Ok(())),
+        placement_override: Arc::new(|| None),
         is_cancelled: Arc::new(|| false),
     };
     let report = run_gate_command_with_supervision(
@@ -1517,6 +1523,7 @@ fn progress_markers_keep_an_active_gate_alive_and_are_persisted() {
                 Ok(())
             }
         }),
+        placement_override: Arc::new(|| None),
         is_cancelled: Arc::new(|| false),
     };
     let report = run_gate_command_with_supervision(
@@ -1544,6 +1551,7 @@ pub(super) fn chatty_gate_supervision() -> GateSupervision {
         heartbeat_interval: Duration::from_millis(10),
         on_spawn: Arc::new(|_, _| Ok(())),
         on_heartbeat: Arc::new(|_| Ok(())),
+        placement_override: Arc::new(|| None),
         is_cancelled: Arc::new(|| false),
     }
 }

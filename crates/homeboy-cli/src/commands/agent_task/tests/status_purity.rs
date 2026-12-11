@@ -18,6 +18,7 @@ fn status_args(run_id: &str, full: bool, exact: bool, strict_subject_exit: bool)
         more_run_ids: Vec::new(),
         batch: None,
         all: false,
+        summary: false,
         json: false,
         full,
         exact,

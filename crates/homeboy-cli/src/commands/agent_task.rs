@@ -366,6 +366,7 @@ pub(crate) fn run_with_cook_progress_and_provenance(
             .map(|(value, exit_code)| (with_top_level_cook_run_id(value), exit_code))
         }
         AgentTaskCommand::CookFeedback(args) => feedback::feedback(args),
+        AgentTaskCommand::Steer(args) => feedback::steer(args),
         AgentTaskCommand::Ship(args) => landing::land(args),
         AgentTaskCommand::RunPlan(run_args) => run::run_plan(run_args),
         AgentTaskCommand::ExecutionStep { intent_id } => {
@@ -499,6 +500,7 @@ pub(crate) fn run_with_cook_progress_and_provenance(
                 heartbeat_interval: gates.gate_heartbeat_interval(),
                 on_spawn: std::sync::Arc::new(|_, _| Ok(())),
                 on_heartbeat: std::sync::Arc::new(|_| Ok(())),
+                placement_override: std::sync::Arc::new(|| None),
                 is_cancelled: std::sync::Arc::new(|| false),
             };
             let runtime = tempfile::tempdir()

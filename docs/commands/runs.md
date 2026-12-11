@@ -52,7 +52,7 @@ homeboy runs hotspots <run-id>... [--limit <count>]
 homeboy runs hotspots --coverage <run-id>... [--limit <count>]
 homeboy runs hotspots --baseline-run <run-id> --candidate-run <run-id> [--limit <count>]
 homeboy runs logs <run-id> [--cursor <cursor>]
-homeboy runs show <run-id> [--format json|--json]
+homeboy runs show <run-id> [--human | --format json | --json]
 homeboy runs evidence <run-id> [--proof|--dossier] [--full] [--kind <kind>] [--task <task-id>] [--failure-only] [--format json|--json] [-q <jsonpath>...]
 homeboy runs artifacts <run-id> [--runner <runner-id>] [--pull] [--pull-dir <dir>] [--limit <count>] [--offset <count>] [--full]
 homeboy runs refs [--kind bench] [--component <id>] [--rig <id>] [--status <status>] [--since 24h] [--artifact-kind <kind>] [--aggregate-artifact-kind <kind>]
@@ -60,6 +60,7 @@ homeboy runs artifact attach <run-id> --runner <runner-id> --path <runner-path> 
 homeboy runs artifact register --kind <kind> --path <file-or-directory> [--schema <format-id>]
 homeboy runs artifact get <run-id> <artifact-id-or-name> [--runner <runner-id>] [--to <path>]
 homeboy runs artifact get <homeboy://run/<run-id>/artifact/<artifact-id>> [--to <path>]
+homeboy runs artifact list <run-or-cook-id> [--human]
 homeboy runs artifact show <run-id> <artifact-id-or-name> [--tail N | --grep PATTERN]
 homeboy runs artifact get-handle <opaque-handle-or-artifact-uri> [--to <path>]
 homeboy runs artifact preview-handle <opaque-handle> [--port <port>]
@@ -99,11 +100,22 @@ store-wide, not filtered by the selected run cohort. The bounded SQLite sidecar
 writer can persist its diagnostic even while that lock is held. Recording is
 best-effort and never changes the outcome of the original write.
 
-Terminal retention commits child deletions individually and reclaims at most 32
-free pages per pass. It also externalizes up to 32 oversized terminal legacy
-metadata rows per pass, with payload IO outside the writer transaction. Active
-rows are untouched. `runs reconcile --compact-metadata` has been removed;
-routine retention replaces it without a whole-store `VACUUM`.
+Terminal retention deletes runs and their child rows in short transactions and
+reclaims at most 32 free pages per pass on incremental auto-vacuum stores. It
+also externalizes up to 32 oversized terminal legacy metadata rows per pass
+with deletions, with payload IO outside the writer transaction. Active rows
+are untouched by retention. Store repair v5 separately removes unused top-level
+`runner_job_events` from `runner_execution` rows while keeping their terminal
+projections. Older stores that do not reclaim free pages can be converted with
+[`cleanup compact-store`](cleanup.md#homeboy-cleanup-compact-store).
+
+The unfiltered persisted-artifact sweep (also in aggregate and automatic
+retention cleanup) collects content-addressed blobs in `artifacts/metadata-payloads`
+after their references are gone. It keeps blobs referenced by any surviving run
+or control-plane action terminal record, including transitive references, and
+shares a lock with payload writers. Running only the `terminal-runs` category
+deletes the rows, not those shared blobs; run the `persisted-run-artifacts`
+category to collect them.
 
 ### Durable logs
 
@@ -121,11 +133,11 @@ Use `homeboy runs list --running` for in-flight observation runs, `homeboy runs 
 
 The JSON output includes stable run fields: run id, kind, status, timestamps, component id, rig id, git SHA, command, cwd, metadata, and artifact records where relevant.
 
-Workflow instance ids (`wf-…`) are a controller-local run kind: `runs show <wf-id>` returns the workflow view read from the durable job store (it never starts or waits on the daemon), and `runs watch <wf-id>` streams step progress to stderr and follows chain successors. Watch honors `--interval`, `--timeout` (default `5m`), and `--forever`; workflow notifications via `--notify` are not supported. `runs list --kind workflow` returns the daemon's workflow instances; observation/Cook discovery filters are rejected. Use `workflow list` for registered definitions and daemon cadences, and keep mutations under `workflow`.
+Workflow instance ids (`wf-…`) are a controller-local run kind: `runs show <wf-id>` returns JSON read from the durable job store (it never starts or waits on the daemon). Add `--human` for the instance status, iteration, and one line per step with its status, elapsed time when known, and any active child run or job ids. Fanout lines also count settled items out of the total, with separate done and failed counts. Large `inputs` or `inputs.previous` values (over 8 KiB of compact JSON) are replaced with a byte count, pointer and `-q` command for retrieving the original value; for example, `homeboy runs show <wf-id> -q '$.inputs.previous'`. `runs watch <wf-id>` streams step progress to stderr and follows chain successors. Watch honors `--interval`, `--timeout` (default `5m`), and `--forever`; workflow notifications via `--notify` are not supported. `runs list --kind workflow` returns the daemon's workflow instances; observation/Cook discovery filters are rejected. Use `workflow list` for registered definitions and daemon cadences, and keep mutations under `workflow`.
 
 For cook-batch instances, `runs show <wf-cook-batch-id>` and `agent-task status <wf-cook-batch-id>` include `counts` by phase and one `children` row per declared issue. Rows include `phase`, `elapsed_ms` (null when unavailable), PR URL, recorded merged state (null when unknown), and recovery/diagnose commands. A declared child without a durable Cook record is `pending_admission`, including when addressed directly with `agent-task status <child-id>`. Workflow chain successors are retained as `workflow_children`. `runs watch <batch-id>` streams changed counts and child phases until `all-terminal=true`, using the same timeout controls as other workflows.
 
-`homeboy runs show <run-id>` prints a bounded, action-first human summary by default: terminal status, failure digest, recorded recovery commands, run identity, key case artifacts, and up to eight primary artifact locators with concise `homeboy runs artifact get <run-id> <artifact-id>` commands. Its default command-result data is bounded too: it retains phase/state, root cause, the authoritative runner terminal projection, legal recovery, artifact refs, and explicit detail refs instead of embedding handoff, event, source-snapshot, transcript, or runtime payloads. Cleanup-inventory artifacts are omitted whenever primary evidence exists, and every omission is declared with the `runs artifacts` command for the complete inventory. The summary always ends with explicit refs for the full run JSON, failure/evidence detail, and full artifacts. This makes failures and their recovery path visible without spelunking temp directories while preserving all persisted evidence behind explicit detail commands. Coverage rendering is schema-blind and only uses generic metadata fields such as `coverage_summary`, `coverage_gaps`, `surface_count`, `operation_count`, `exercised_count`, `skipped_count`, `failed_count`, `declared_count`, `executable_count`, `proven_count`, `skipped_reason_counts`, and `skipped_reasons`; key case artifact detection uses generic artifact id/kind/name markers such as `key_case`, `fuzz_case`, `failing_case`, `case_artifact`, and `repro_case`. Pass `--format json` (or the equivalent legacy `--json`) for the full structured payload on stdout; it is also always written to `--output <file>`.
+For observation runs, `homeboy runs show <run-id>` provides a bounded, action-first human summary: terminal status, failure digest, recorded recovery commands, run identity, key case artifacts, and up to eight primary artifact locators with concise `homeboy runs artifact get <run-id> <artifact-id>` commands. Its default command-result data is bounded too: it retains phase/state, root cause, the authoritative runner terminal projection, legal recovery, artifact refs, and explicit detail refs instead of embedding handoff, event, source-snapshot, transcript, or runtime payloads. Cleanup-inventory artifacts are omitted whenever primary evidence exists, and every omission is declared with the `runs artifacts` command for the complete inventory. The summary always ends with explicit refs for the full run JSON, failure/evidence detail, and full artifacts. This makes failures and their recovery path visible without spelunking temp directories while preserving all persisted evidence behind explicit detail commands. Coverage rendering is schema-blind and only uses generic metadata fields such as `coverage_summary`, `coverage_gaps`, `surface_count`, `operation_count`, `exercised_count`, `skipped_count`, `failed_count`, `declared_count`, `executable_count`, `proven_count`, `skipped_reason_counts`, and `skipped_reasons`; key case artifact detection uses generic artifact id/kind/name markers such as `key_case`, `fuzz_case`, `failing_case`, `case_artifact`, and `repro_case`. Pass `--format json` (or the equivalent legacy `--json`) for the full structured payload on stdout; it is also always written to `--output <file>`.
 
 `homeboy runs evidence <run-id> --dossier` aggregates the existing read-only run inspection surfaces into one actionable report. It includes status and stale/failure category, failure/gate data when recorded, run/job/handoff/result refs when present in generic metadata, redacted environment provenance counts, artifact/evidence refs with reviewer-visible versus operator-local hints, inspection commands, and repair/next commands only when existing data supports them. The command reads the observation store and artifact registry; it does not mutate runs, artifacts, or external systems. Pass `--format json` (or the equivalent legacy `--json`) for the full structured payload.
 
@@ -206,6 +218,12 @@ bytes; replace the former artifact `--output` spelling with `--to` or `-o`.
 Both files can be requested together, but an explicit artifact destination must
 be different from the JSON output path. For example:
 `homeboy runs artifact get-handle <handle> -o ./artifact.txt --output ./result.json`.
+
+`homeboy runs artifact list <run-or-cook-id>` lists artifacts recorded in the local
+observation store. A Cook ID includes its indexed attempts. The JSON envelope
+lists each artifact's owning run, ID, handle, kind, recorded step or gate, size,
+and a copyable `show_command`. Pass `--human` for a table. Visible Cook gates
+with captured output retain a redacted text log (up to the last 1 MiB).
 
 `homeboy runs artifact show <run-id> <artifact-id-or-name>` prints a UTF-8 text
 excerpt directly to stdout without saving a download. It prints the last 40

@@ -20,10 +20,15 @@ For submission, status, evidence, and publication examples, see the
 [Cook workflow](../workflows/cook-a-change.md). Use `--no-finalize` to stop
 before publication. Reworking a PR preserves its observed draft or ready state.
 
-`agent-task cook --preview` resolves the plan without creating a run and prints
-the human plan (placement, provider, model, destination, gates, replay) on
-stdout. `--output <path>` writes the full JSON command envelope; the preview's
-fields named below (`resolved.*`, `replay_argv`) are read from that file.
+`agent-task cook --preview` resolves the component, provider, placement, and
+workspace capacity without creating a run. Stdout contains one JSON command
+envelope; progress events go to stderr. The preview fields (`resolved.*`,
+`replay_argv`) are under `data`. Use `--human` for the text summary or
+`--output <path>` to also write the JSON envelope to a file.
+
+`--verify` is not required to preview. If a finalizing Cook would be refused
+because it has no qualifying gate, `data.resolved.gates.missing_gate_warning`
+explains what to add before running it for real.
 
 `--preview --check-gates` also runs the declared gates once on the resolved
 base, in a throwaway checkout, before any provider work. Repro and bench gates
@@ -139,8 +144,17 @@ differing input (`prompt`, `base`, or `gates`; a prompt the in-flight Cook did
 not record counts as different), and the validation error's
 `details.concurrent_task_cook` names that Cook's `cook_id`, `run_id`, `status`,
 `phase`, `differing_input`, `status_command`, and `cancel_command`. Pass
-`--allow-concurrent-task` to admit an intentional second Cook. Fanout workflow
-Cook steps own their per-item identity and are not checked.
+`--allow-concurrent-task` to admit an intentional concurrent Cook even with the
+same prompt. For an issue URL without `--head`, each launch with this flag gets
+its own derived slice head. An explicitly supplied head is left unchanged.
+Fanout workflow Cook steps own their per-item identity and are not checked.
+
+Admissions for one task URL serialize on a per-task-URL lock under the data
+root (`agent-task-task-reservations/`), and each admitted Cook records its head
+and prompt identity there before the submitting process returns, including
+under `--detach`. A second launch seconds later therefore sees the first Cook
+before it has any history record. A reservation stops counting once its Cook
+is terminal, or after 15 minutes if the Cook never wrote a lifecycle record.
 
 ### Workspaces
 
@@ -312,6 +326,7 @@ Choosing between the commands that act on an existing run:
 | `run <run-id>` | Execute one exact durable run id, bypassing older queued work. |
 | `status <run-id\|cook-id\|pr-url> [--exact] [--watch]` | Read durable run status. A GitHub PR URL resolves to its recorded publishing Cook; `--exact` requires a concrete run ID and bypasses alias resolution. `--watch` emits changed snapshots and exits when terminal or timed out. |
 | `status --batch <workflow-instance>` | Read one compact row per declared child of a cook-batch instance. `status <id> <id> ...` and `status --all` use the same columns. |
+| `status <cook-id\|run-id> --summary` | Print one line from the local durable store, without runner probes. Use a full ID; Cook IDs follow the latest recorded attempt. |
 | `reconcile <run-id>\|--all [--dry-run\|--apply]` | Preview one durable run/group or the active fleet; mutate only with `--apply`. |
 | `artifacts <run-id>` | List artifacts and evidence refs recorded for a completed run. |
 | `cancel <run-id>` | Mark a queued or stale-running durable run as cancelled. Retains the writing process's PID and redacted argv in `metadata.cancellation_actor`, visible through status and independent of daemon job retention. |
@@ -321,6 +336,8 @@ Choosing between the commands that act on an existing run:
 | `list [--active] [--repo R] [--task-url U] [--limit N] [--json]` | One row per Cook, newest first. Without `--active`, finished Cooks are included. |
 
 `agent-task status <id>` prints `id state phase placement elapsed pr-url` (`-` when a value is unavailable). A capacity-blocked Cook adds a `waiting:` line with the admission reason, queue position, ETA, and holder when observed. Use `--json` for the full structured report, or `--output` to save a structured report to a file.
+
+`agent-task status --summary` prints `state`, `phase`, `stop_reason`, `pr_url`, and `published_sha` (`-` when absent). It is a snapshot, not a live runner check. Use `--output` to save the structured fields as JSON.
 
 `agent-task list --task-url <url>` matches the original task URL or the URL of a PR the Cook published. `--repo` can narrow either search. `agent-task list --active` reads the same indexed active set as `runs list --kind agent-task --active` in one pass, without recomputing per-Cook status. Attempt records fold into the Cook named by their `cook_id`, so each row under `data.entities` is one Cook: `cook_id`, `repo`, `task_url`, the Cook `phase` (for example `gating`, `publishing`, or a controller setup phase such as `workspace_base_capture`) rather than the lifecycle state, `waiting_for` and `waiting_detail` when the Cook is held, `liveness`, the folded `attempts`, `age_seconds` since admission, and `last_update_age_seconds`. By default, each Cook prints as one status line, with any capacity wait appended on that line. `--limit N` selects the newest N matching Cooks. Use `--json` for the structured list.
 
@@ -338,7 +355,9 @@ Paged `runs list --kind agent-task` and `runs list --kind agent-task --active` i
 (`homeboy/control-plane-run/v1`) without reconciling the runner. A PR URL selects
 its recorded publishing Cook, not a later task that merely targets the PR.
 See the [Cook workflow](../workflows/cook-a-change.md#2-follow-the-cook-and-inspect-the-attempt)
-for inspection commands. When recorded, `attempts[]` includes per-attempt
+for inspection commands. `agent-task status --human` prints the artifact list
+command and, for failed gates with retained output, a command to open the log.
+When recorded, `attempts[]` includes per-attempt
 `queued_ms`, `agent_ms`, `gate_ms`, `slowest_gate_phase`, `finalize_ms`, and
 `outcome`. Reused gate verdicts add no execution time; absent timings are not zero.
 Each attempt's `phase_steps` groups recorded `{id, wall_ms}` entries by phase
@@ -410,6 +429,7 @@ Machine-readable `cook`, `recover`, and `recover --candidate-ref` responses defa
 | `recover <run-or-cook-id> --candidate-ref <sha>` | Adopt an immutable commit candidate through the recorded cook gates and finalization policy. |
 | `finalize-pr` | Finalize a green manual-finalization candidate. A stopped Cook publishes through `recover`. |
 | `accept <run-id> --verdict accepted\|rejected --token <token> --evidence-ref <ref>` | Record an independently verified acceptance decision for an applied candidate. |
+| `steer <cook-id> --message <text\|@file\|->` | Amend a waiting Cook, steer live Pi, or queue a continuation. |
 | `cook-feedback <cook-id>` | Record review feedback for an existing Cook, or read its feedback ledger with `--status`. |
 
 ### Cook batch
@@ -449,9 +469,9 @@ the submission.
   `candidate_recoverable` ends `recoverable`, not `failed`: its status lists
   each such child under `recoverable` with its `blocker` and the one
   `next_action` command (for example `homeboy agent-task recover <id>
-  --regate`), and `runs watch` exits 3 instead of 1. The batch sends one
-  summary notification at its end covering every child; children send none
-  of their own.
+  --regate`), and `runs watch` exits 3 instead of 1. The batch groups
+  needs-attention notifications by blocker when the pass closes; children
+  do not send their own terminal notifications while the batch owns them.
 
 Every child needs a deterministic gate from `--verify`, `--verify-file`,
 `--private-verify`, `--private-verify-file`, `--verify-bench`, `--repro`, or
@@ -552,8 +572,9 @@ Pre-defined multi-step and repeating agent work (a command gate that launches a 
 - `transport.chat_state_required: false`, making Homeboy the source of truth.
 
 Runner evidence links identify individual entries. `homeboy runs evidence`
-shows their retained previews; older runs that did not retain the original
-content can only show the evidence reference and its provenance.
+loads the retained, redacted previews from the content-addressed artifact store
+on demand. Older inline previews still render; if no preview was retained,
+only the evidence reference and its provenance are available.
 
 This is the terminal/daemon-owned review surface for fleet cooking. A chat UI
 should submit, poll, render, and call these commands rather than
@@ -944,8 +965,11 @@ base, the observed target tip, and whether Cook re-verified.
 Status and diagnose expose the first rejecting gate as `failure` (or `null`
 when none rejected the candidate), including its label, termination, failure
 reason, exit code, output tail, and artifact ref when available. The redacted
-output tail is bounded to 40 lines. Private gate policy may withhold both the
-command and its output. For `dependency_step_failed`, `failure.dependency_setup`
+excerpt keeps up to 20 non-empty lines, preferring test failures, error context,
+and a JSON verdict over routine output. If nothing is recognized, it shows the
+last non-empty lines. Human status and diagnosis include a `runs artifact
+get-handle` command when the full log has a recorded artifact URI. Private gate
+policy may withhold both the command and its output. For `dependency_step_failed`, `failure.dependency_setup`
 identifies the adapter, install command and exit code, failing package(s), and
 bounded error output when visible. The install exit code is not a gate verdict:
 the gate command did not run.
@@ -1238,6 +1262,16 @@ are separate arrays so an hour of quiet samples cannot evict the decision that
 explains a stop. `agent-task status` projects both under
 `liveness.supervision`.
 
+### Attempt placement
+
+Run status reports one `placement` when routing is known. `requested` preserves
+`auto`, `lab`, `local`, or `lab_or_local`; `decided` is `local` or
+`lab:<runner-id>` and `reason` explains that choice. `ran` names the same
+location once execution is recorded and is omitted while it is unknown. For
+example, an automatic Lab fallback can report `requested: auto`,
+`decided: local`, and `ran: local`. The placement no longer exposes separate
+`kind`, `selected`, `effective`, or `runner_id` fields.
+
 ### Capacity
 
 `agent-task capacity` reports live plan capacity for every configured route:
@@ -1271,6 +1305,10 @@ the command reports only what the capacity result contains.
   - `routes[]`, each with `backend`, `selector`, `models[]`, `scope`, and
     `capacity`. `capacity` carries `state`, `remaining`, `limit`, `unit`,
     `reset_at`, and per-account `accounts[]`.
+  - `lab_routes` and `lab_capacity` report configured Lab runners only. Each
+    `lab_routes[]` entry carries `skew`, comparing controller and daemon
+    releases (null when unverified).
+  - `local_capacity` reports the controller separately, as `Local` in the summary.
   - `next_reset`: the soonest reset among exhausted accounts.
 - The summary prints one block per pool and one line per account:
 
@@ -1281,6 +1319,10 @@ anthropic (4 plans): 75% remaining
 openai (2 plans): exhausted until 2026-09-27T15:26:10Z
 xai/grok-4.7: capacity not published
 ```
+
+Each `Lab/<runner>` capacity line shows release skew and the command to update
+whichever side is behind. Single-Cook `agent-task status` adds one warning
+and a `runner_skew` JSON field when its selected Lab runner has verified skew.
 
 ### Provider discovery is scope-sensitive
 
@@ -1363,6 +1405,15 @@ lab …`). When no
 Lab runner is ready, these commands report the runner readiness verdict and its
 remediation commands rather than claiming Lab placement is unsupported. Use
 `--placement lab-or-local` to authorize controller execution as a fallback.
+
+When `--placement auto` resolves a Cook to the controller, Homeboy can still
+send an eligible heavy gate to a ready remote Lab runner with free slots. It
+checks before local admission and again while the gate is queued. Either the
+local load reaching `HOMEBOY_LOCAL_GATE_MAX_LOAD` (by default, the number of
+logical CPUs) or a local queue ETA above five minutes can trigger the move.
+The gate report records the runner and `environment.placement_reason`. Without
+a trigger or eligible Lab capacity the gate stays local. Explicit local
+placement is not moved by this policy.
 
 When Cook selects Lab, it records the placement decision and runs
 `lab_preacceptance` before provisioning a managed worktree. If preacceptance
@@ -1547,6 +1598,19 @@ gates run. `--regate` explicitly selects the newest candidate-bearing
 attempt, even when a later attempt was cancelled; an exact attempt ID
 selects that candidate.
 
+A live Cook driver's gate that is still queued on a Lab runner can be
+moved off that runner: `homeboy --placement local agent-task recover
+<cook> --regate` (or `--placement lab`) records a `gate_replacement` on
+the attempt. The driver withdraws the queued job and runs that gate, and
+every later gate in the round, at the new placement on the same attempt.
+No new attempt starts and the provider does not run again. The report's
+`status` is `gate_replacement_requested`. A gate that already started
+cannot be moved. The refusal names the running gate, and its
+`next_actions` are `status --watch` and `agent-task cancel <cook>`.
+`recover` has no `--stop`: `recover <id> --stop` exits 2 and names
+`homeboy agent-task cancel <id>` to stop the Cook, and `recover <id>
+--cancel-step` to stop only a recovery step.
+
 Every regate outcome is persisted: a regate whose fresh gates fail or
 cannot execute becomes the attempt's latest promotion (the earlier one
 stays in promotion history), so `status` and `diagnose` show the new
@@ -1559,8 +1623,14 @@ re-dispatch a continuation with an explicit provider override.
 `--regate` with `--verify`/`--verify-file`/`--private-verify`
 re-verifies an applied candidate whose gates failed, deferred or timed
 out, with those commands recorded as the operator authorization;
-`--regate --promotion <SPEC> --reason <TEXT>` records external
-candidate-bound proof instead, and `--regate --reason <TEXT>` records
+`--regate --promotion @REPORT.json --reason <TEXT>` records passing external
+proof for the exact retained candidate instead, then publishes without another
+provider attempt (an incomplete review form still requires a publication decision).
+The receipt and PR evidence name the overridden gate IDs, operator, reason,
+report SHA-256, and candidate SHA. For a `gate_failed` Cook, run
+`recover <ID> --regate --placement local` to re-run its gates on the controller,
+or use `--placement lab` if another runner is ready.
+`--regate --reason <TEXT>` records
 the operator's authorization when the regate reruns gates after an
 interrupted execution; `--review-form <SPEC>` with top-level `tool`,
 `model` (a concrete model), and `author` document fields, plus
@@ -1613,7 +1683,9 @@ that cannot be read or names another candidate or command is not
 adopted: a fresh gate requires `--reason`, and the receipt rejection
 is recorded in `replacement_gate_job_adoptions`.
 
-`status` and `diagnose` use the Cook recovery plan for their next action. For a retained candidate-code verdict, `homeboy agent-task recover <run>` submits the failure as candidate-bound Cook feedback to start a provider repair. Environment failures and unavailable verdicts can re-run gates without a provider attempt. Use `--regate` to re-verify with corrected gate commands or budgets; `--gate-no-progress-timeout-seconds 0` disables the no-progress limit. A Lab gate job cancelled on the runner never judged the candidate: it leaves the Cook `candidate_recoverable` with that gate unavailable (`runner.job_cancelled`), not blocked on Lab transport. Other supervision stops (`no_progress`) and `baseline_red` also suggest `homeboy agent-task recover <run> --regate`.
+`status` and `diagnose` use the Cook recovery plan for their next action. For a retained candidate-code verdict, `homeboy agent-task recover <run>` submits the failure as candidate-bound Cook feedback to start a provider repair. A concrete environment failure (such as a missing Playwright browser, rejected credentials, or failed runner workspace materialization) stops Cook as `blocked_environment`, separate from a candidate verdict or a transient runner outage. Repair the environment named in the diagnostic, then run `homeboy agent-task recover <run>` (`--regate` for explicit gate recovery). Gate recovery keeps the same candidate and attempt, reuses passing evidence for the unchanged gate contract, and does not dispatch the agent again. If credentials were rejected before the provider could do work, recovery retries that provider step on the same Cook attempt. Use `--regate` to re-verify with corrected gate commands or budgets; `--gate-no-progress-timeout-seconds 0` disables the no-progress limit. A Lab gate job cancelled on the runner never judged the candidate: it leaves the Cook `candidate_recoverable` with that gate unavailable (`runner.job_cancelled`), not blocked on Lab transport. Other supervision stops (`no_progress`) and baseline failures on a retained candidate can also call for re-gating.
+
+A `baseline_red` stop during base admission is different: Cook has stopped dispatch because a declared gate already fails on the pinned base. Status, diagnose, and workflow item summaries name the gate and base SHA and show the last output line and log command when available under the gate’s reveal policy. Fix the gate on base, or declare it with `--repro` if the change is supposed to turn it green.
 
 If the recorded destination for a rebased PR continuation is back at the exact, clean PR head it started from, recovery reapplies the attempt's harvested candidate before running gates. It does not reset a dirty destination or a destination that moved to another branch or commit.
 
@@ -1658,6 +1730,12 @@ commit, push, or pull-request mutation.
 
 When the operator has verified the acceptance that an agent could not reach, use `homeboy agent-task recover <attempt> --evidence 'Live acceptance passed with this candidate build: …'` (or `--evidence @evidence.txt`). This requires a valid recorded incomplete form and passing candidate gates. Homeboy retains the original form, binds the operator attestation to the candidate and gate proof, and includes it under `## Evidence` as operator-verified. It publishes as complete without filing a follow-up; the lifecycle state is `succeeded` and the publication summary is `review_ready`. `--preflight` validates without recording an attestation or publishing. This cannot be combined with partial publication, form replacements, or regating.
 
+If the candidate's only blocking gates are classified as infrastructure failures,
+`recover <ID> --publish --evidence @FILE` can publish it as a draft. The original
+failures stay in the receipt and the PR identifies the waived gates and operator
+evidence. Free-text evidence cannot waive a code failure, baseline-red gate, or
+timeout.
+
 For a green candidate whose agent explicitly declares `completion: incomplete`, use `homeboy agent-task recover <attempt> --publish-partial`. This preserves the recorded form, quotes its remaining scope in a draft PR, files a follow-up on the source task's GitHub tracker, and links the PR and both tracker entries. Status and batch summaries report `succeeded_partial`; the source task is referenced rather than closed unless the task explicitly requests closure. `--preflight` validates without publishing or filing issues. Both publication
 routes record their receipts only after the candidate and PR dossier pass
 validation and the body has rendered.
@@ -1680,9 +1758,26 @@ publication.
 
 ### Cook feedback
 
+Use `homeboy agent-task steer <cook-id> --message 'Also update the migration guide'`
+while a Cook is in flight. Use `--message @notes.md` to read a file or
+`--message -` to read stdin. Before provider start the message is appended to
+the prompt without replacing the attempt or moving it in the queue. A running
+Pi session accepts the message at a turn boundary. If live input is unavailable
+or the attempt has finished while the Cook is still open, `steer` queues the
+message through the Cook feedback ledger. Terminal Cooks reject `steer` and
+suggest a follow-up command. Use `--json` for the receipt; status, diagnose,
+and review evidence show the author, timestamp, state, mode, and SHA-256.
+
 `cook-feedback` records a finding without waiting for Lab or recovery. Resubmit
 identical text with the same author, source and candidate selection to retrieve
 the existing record (`created: false`).
+
+Use `cook-feedback <cook-id> --verify '<command>'` or `--verify-file <path>`
+to replace the public gates, with or without a finding. Homeboy validates the
+replacement before queuing it and records the old and new commands and the
+amendment time in review evidence. When the retained candidate is blocked by
+its gates, the feedback worker re-gates that candidate without a new provider
+attempt. Later attempts use the amended public gates too.
 
 An in-flight attempt can pick up the finding at dispatch. Otherwise the queued
 continuation waits for the live owner to finish before planning recovery. For
@@ -1754,6 +1849,16 @@ Cook already owning the work, `recovery_step.kind` is `not_recoverable`. Its
 `reason` explains what blocked the Cook, and its `operator_step` points to
 correcting the base, handling the pull request, changing the gate, or following
 the owning Cook instead of replaying the same inputs with `recover`.
+
+A Lab handoff refusal names the check (`refused_by`) and the reason it
+refused. The refusal details distinguish the selected placement from any
+verified effective placement and include the runner state observed by the
+check. Unobserved fields are `null`. A controller-owned Cook stops immediately
+on a permanent refusal; a transient refusal can wait, but an exhausted
+admission wait does not trigger another automatic transport attempt. For a
+recorded `runner.lab_unavailable`
+without a concrete cause, diagnose reports `root_cause_unknown` and explains
+what evidence was missing instead of treating the refusal itself as the cause.
 
 After a failed Lab Cook handoff, `recovery_placement` shows the recorded
 placement decision and runner, plus bounded observations of runner readiness
@@ -1992,6 +2097,10 @@ record. A rejection preserves its evidence and permits one repair continuation.
 - `finalization_outcome`: `homeboy/agent-task-pr-finalization-outcome/v1`, tying
   the terminal finalization status to publication status/action, branch refs, PR
   refs, changed files, and commit/push/publish booleans.
+
+Cook attempt records keep one `proof` with gate evidence in `proof.gates`.
+Command output still includes the proof under both publication fields and
+renders `normalized_gate_results` from `proof.gates` when gates are present.
 
 Extensions and lab runners should delegate PR creation/update and proof assembly
 to this command instead of recreating GitHub publication logic locally.

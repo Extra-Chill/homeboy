@@ -194,8 +194,10 @@
             "phase": "terminal",
             "placement": {
               "decision_id": "epd-e781c6208bb72c57",
-              "requested": "controller",
-              "selected": "controller"
+              "requested": "local",
+              "decided": "local",
+              "reason": "operator --placement local",
+              "ran": "local"
             },
             "provider": {
               "id": "opencode"
@@ -421,9 +423,9 @@
             "phase": "in_flight",
             "placement": {
               "decision_id": "epd-056a7fcf7a11874e",
-              "requested": "automatic",
-              "runner_id": "homeboy-lab",
-              "selected": "runner"
+              "requested": "auto",
+              "decided": "lab:homeboy-lab",
+              "reason": "policy selected the Lab runner"
             },
             "provider": {
               "id": "opencode"

@@ -144,23 +144,26 @@ pub fn controller_artifact_metadata(runs: &[RunRecord]) -> Result<Vec<JobArtifac
     artifacts
         .into_iter()
         .map(|artifact| {
-            validate_controller_artifact(&artifact)?;
-            let controller_run_id = artifact.run_id.clone();
-            let url = homeboy_core::artifact_links::controller_artifact_url(&artifact)?;
-            let fetch_command = format!(
-                "homeboy runs artifact get {} {} -o <path>",
-                controller_run_id, artifact.id
-            );
+            validate_controller_artifact_bytes(&artifact)?;
+            let mut metadata = json!({
+                "controller_run_id": artifact.run_id,
+                "controller_owned": true,
+            });
+            // Verified directories have a retained path but no file download.
+            let url = if artifact.artifact_type == "file" {
+                metadata["fetch_command"] = json!(format!(
+                    "homeboy runs artifact get {} {} -o <path>",
+                    artifact.run_id, artifact.id
+                ));
+                homeboy_core::artifact_links::controller_artifact_url(&artifact)?
+            } else {
+                None
+            };
             let unreachable_aliases =
                 homeboy_core::artifact_links::unreachable_public_artifact_aliases(&artifact)
                     .iter()
                     .map(homeboy_core::artifact_links::public_artifact_url_validation_json)
                     .collect::<Vec<_>>();
-            let mut metadata = json!({
-                "controller_run_id": controller_run_id,
-                "controller_owned": true,
-                "fetch_command": fetch_command,
-            });
             if !unreachable_aliases.is_empty() {
                 metadata["unreachable_aliases"] = json!(unreachable_aliases);
             }
@@ -169,7 +172,12 @@ pub fn controller_artifact_metadata(runs: &[RunRecord]) -> Result<Vec<JobArtifac
                 name: None,
                 path: Some(artifact.path),
                 url,
-                mime: artifact.mime,
+                mime: Some(
+                    artifact
+                        .mime
+                        .filter(|mime| !mime.is_empty())
+                        .unwrap_or_else(|| "application/octet-stream".to_string()),
+                ),
                 size_bytes: artifact
                     .size_bytes
                     .and_then(|size| u64::try_from(size).ok()),
@@ -178,18 +186,6 @@ pub fn controller_artifact_metadata(runs: &[RunRecord]) -> Result<Vec<JobArtifac
             })
         })
         .collect()
-}
-
-pub(crate) fn validate_controller_artifact(artifact: &ArtifactRecord) -> Result<()> {
-    if artifact.mime.as_deref().is_none_or(str::is_empty) {
-        return Err(Error::validation_invalid_argument(
-            "artifact.mime",
-            "terminal artifact is missing controller media type metadata",
-            Some(artifact.id.clone()),
-            None,
-        ));
-    }
-    validate_controller_artifact_bytes(artifact)
 }
 
 fn validate_controller_artifact_bytes(artifact: &ArtifactRecord) -> Result<()> {

@@ -107,9 +107,10 @@ pub(super) fn promote_with_gate_setup_retries(
             // bounds the wait.
             Ok(mut report)
                 if report.status.gate_deferred()
-                    && !report
-                        .finalization_blocking_gates()
-                        .any(|gate| gate.non_retryable_lab_failure())
+                    && !report.finalization_blocking_gates().any(|gate| {
+                        gate.non_retryable_lab_failure()
+                            || crate::agent_task_cook_loop::gate_environment_block(gate).is_some()
+                    })
                     && regate < GATE_UNAVAILABLE_REGATES
                     && expired_cook_deadline().is_none() =>
             {

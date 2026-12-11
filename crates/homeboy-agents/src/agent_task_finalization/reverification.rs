@@ -4,8 +4,8 @@ use homeboy_core::git::{run_git, run_git_trimmed};
 use homeboy_core::{Error, Result};
 
 use super::{
-    AgentTaskPrFinalizationBackend, AgentTaskPrFinalizationOptions, AgentTaskReverifiedPublication,
-    RealAgentTaskPrFinalizationBackend,
+    AgentTaskDisjointPublication, AgentTaskPrFinalizationBackend, AgentTaskPrFinalizationOptions,
+    AgentTaskReverifiedPublication, RealAgentTaskPrFinalizationBackend,
 };
 use crate::agent_task::AgentTaskCandidate;
 use crate::agent_task_lifecycle::AgentTaskLifecycleStore;
@@ -35,23 +35,12 @@ pub(super) fn reverify(
         &options.path,
         &candidate,
         live_base,
+        options.head.as_deref(),
         &options.commit_message,
         &dates,
     )?;
     candidate.candidate_sha.clone_from(&commit_sha);
-    let changed_files = run_git_trimmed(
-        root,
-        &[
-            "diff",
-            "--no-renames",
-            "--name-only",
-            live_base,
-            &commit_sha,
-        ],
-    )?
-    .lines()
-    .map(str::to_string)
-    .collect::<Vec<_>>();
+    let changed_files = changed_paths(root, live_base, &commit_sha)?;
     if changed_files.is_empty() {
         // The target already holds the candidate: a resolution of the task,
         // not a publication failure. The Cook settles it as superseded with
@@ -96,6 +85,14 @@ pub(super) fn reverify(
         ],
         "materialize publication candidate",
     )?;
+    // Read surfaces report the live driver as re-verifying, never as a
+    // publication that was not attempted (#20562).
+    crate::agent_task_lifecycle::begin_publication_reverification_in_store(
+        lifecycle_store,
+        &options.run_id,
+        live_base,
+        gates.gate_environment.lab_runner.as_deref(),
+    )?;
     let verified = crate::agent_task_promotion::verify_publication_candidate(
         promotion,
         gates,
@@ -120,6 +117,88 @@ pub(super) fn reverify(
         ),
         gate_results: verified.gate_results,
     })
+}
+
+/// The candidate `original_commit` (gated on `gated_base`) merged onto the
+/// moved target tip `live_base` without re-running its gates, when that is
+/// safe to skip (#20562): the target only advanced past `gated_base`, none of
+/// its commits touch a file the candidate changes, and the merge is clean.
+/// `None` sends the publication through re-verification instead, including
+/// whenever the decision cannot be read.
+pub(super) fn disjoint_publication(
+    options: &AgentTaskPrFinalizationOptions,
+    gated_base: &str,
+    live_base: &str,
+    original_commit: &str,
+) -> Result<Option<AgentTaskDisjointPublication>> {
+    let root = Path::new(&options.path);
+    let Some((target_commits, tree)) = disjoint_merge(root, gated_base, live_base, original_commit)
+    else {
+        return Ok(None);
+    };
+    let candidate = AgentTaskCandidate {
+        base_sha: live_base.to_string(),
+        candidate_sha: original_commit.to_string(),
+        tree_sha: tree,
+    };
+    let dates =
+        RealAgentTaskPrFinalizationBackend.candidate_dates(&options.path, original_commit)?;
+    let commit_sha = RealAgentTaskPrFinalizationBackend.publish_tree(
+        &options.path,
+        &candidate,
+        live_base,
+        options.head.as_deref(),
+        &options.commit_message,
+        &dates,
+    )?;
+    let changed_files = changed_paths(root, live_base, &commit_sha)?;
+    if changed_files.is_empty() {
+        // The target already holds the candidate; re-verification owns that
+        // resolution (#20302).
+        return Ok(None);
+    }
+    Ok(Some(AgentTaskDisjointPublication {
+        commit_sha,
+        changed_files,
+        target_commits,
+    }))
+}
+
+/// The number of commits the target gained and the clean merged tree, when
+/// the target delta and the candidate share no changed path.
+fn disjoint_merge(
+    root: &Path,
+    gated_base: &str,
+    live_base: &str,
+    commit: &str,
+) -> Option<(u64, String)> {
+    let count = |range: String| -> Option<u64> {
+        run_git_trimmed(root, &["rev-list", "--count", &range])
+            .ok()?
+            .parse()
+            .ok()
+    };
+    // A rewritten target (the gated base is no longer on it) is not a delta.
+    if count(format!("{live_base}..{gated_base}"))? != 0 {
+        return None;
+    }
+    let target_commits = count(format!("{gated_base}..{live_base}"))?;
+    let target = changed_paths(root, gated_base, live_base).ok()?;
+    let candidate = changed_paths(root, gated_base, commit).ok()?;
+    if target_commits == 0 || target.iter().any(|path| candidate.contains(path)) {
+        return None;
+    }
+    let tree = merge_onto_live_base(root, live_base, commit).ok()?;
+    Some((target_commits, tree))
+}
+
+fn changed_paths(root: &Path, from: &str, to: &str) -> Result<Vec<String>> {
+    Ok(
+        run_git_trimmed(root, &["diff", "--no-renames", "--name-only", from, to])?
+            .lines()
+            .map(str::to_string)
+            .collect(),
+    )
 }
 
 /// The tree of `commit` merged onto the moved target tip `live_base`.
@@ -178,6 +257,9 @@ fn publication_gate_contract(
                 .map(str::to_owned);
         }
     }
+    // Re-verification finishes work whose gates already passed once: its Lab
+    // jobs are admitted ahead of first-run gates (#20562).
+    gates.gate_environment.lab_priority = Some(homeboy_core::lab_capacity::LabPriority::High);
     if gates.gate_environment.lab_runner.is_none() {
         let mut runners = promotion
             .deterministic_gates

@@ -282,6 +282,7 @@ pub(super) fn workflow_cook_outcome(cook_id: &str) -> WorkflowRunOutcome {
                         "superseded_by_active_cook: owner Cook {current} was cancelled: {}",
                         fence["reason"].as_str().unwrap_or("cancel requested")
                     )),
+                    blocker_code: None,
                     recovery: None,
                 };
             }
@@ -339,6 +340,10 @@ fn settled_cook_outcome(
             reason: (outcome != "succeeded")
                 .then(|| cook_terminal_reason(&run))
                 .flatten(),
+            blocker_code: run
+                .blocker
+                .as_ref()
+                .and_then(|blocker| blocker.code.clone()),
             recovery: cook_recovery(cook_id, &run),
             outcome,
         },

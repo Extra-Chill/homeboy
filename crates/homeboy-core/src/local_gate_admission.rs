@@ -26,6 +26,7 @@ use fs4::fs_std::FileExt;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
+use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -440,7 +441,38 @@ pub struct LocalGatePermit {
     _lease: File,
 }
 
+/// Live controller conditions for a queued gate before it is admitted.
+#[derive(Clone, Copy)]
+pub struct LocalGateQueueObservation {
+    pub load: Option<f64>,
+    pub max_load: f64,
+    pub eta_seconds: Option<u64>,
+}
+
 impl LocalGatePermit {
+    fn queue_observation(&self, load: Option<f64>) -> LocalGateQueueObservation {
+        let entries = live_entries(&self.registry.root);
+        let limit = self.registry.limit;
+        let (order, _) = ranked_waiters(&entries, limit, false);
+        let eta_seconds = order
+            .iter()
+            .position(|index| entries[*index].ticket == self.ticket)
+            .and_then(|position| {
+                let now = homeboy_engine_primitives::clock::now_ms();
+                let remaining = entries
+                    .iter()
+                    .filter(|entry| !entry.light && entry.started_at_ms.is_some())
+                    .map(|entry| entry.remaining(now))
+                    .collect::<Vec<_>>();
+                eta_upper_bound_seconds(&remaining, position + 1, limit)
+            });
+        LocalGateQueueObservation {
+            load,
+            max_load: self.registry.max_load,
+            eta_seconds,
+        }
+    }
+
     /// Admit when this waiter heads its lane's ranked queue and
     /// [`admission_hold`] names no constraint.
     fn try_admit(&self, load: Option<f64>) -> Result<std::result::Result<(), &'static str>> {
@@ -499,22 +531,33 @@ impl LocalGatePermit {
         )
     }
 
-    /// Wait for admission, polling `cancelled`. Returns the time spent queued,
-    /// or `None` when cancelled first (the queue entry is released on drop).
-    pub fn wait(
+    /// Wait for admission. A caller may withdraw the still-queued gate before
+    /// the first admission check or any subsequent poll. The caller owns the
+    /// permit and drops it before dispatching elsewhere.
+    pub fn wait_with_recheck<T>(
         &self,
         cancelled: impl Fn() -> bool,
         mut on_wait: impl FnMut(&str, Duration) -> Result<()>,
-    ) -> Result<Option<Duration>> {
+        mut before_admission: Option<impl FnMut(LocalGateQueueObservation) -> Option<T>>,
+    ) -> Result<ControlFlow<T, Option<Duration>>> {
         let started = Instant::now();
         loop {
             if cancelled() {
-                return Ok(None);
+                return Ok(ControlFlow::Continue(None));
             }
-            match self.try_admit(
-                homeboy_engine_primitives::host_telemetry::load_average().map(|load| load.one),
-            )? {
-                Ok(()) => return Ok(Some(started.elapsed())),
+            let load = homeboy_engine_primitives::host_telemetry::load_average().map(|l| l.one);
+            if let Some(recheck) = &mut before_admission {
+                let redirect = recheck(self.queue_observation(load));
+                // Remote observations may take time; cancellation still wins.
+                if cancelled() {
+                    return Ok(ControlFlow::Continue(None));
+                }
+                if let Some(redirect) = redirect {
+                    return Ok(ControlFlow::Break(redirect));
+                }
+            }
+            match self.try_admit(load)? {
+                Ok(()) => return Ok(ControlFlow::Continue(Some(started.elapsed()))),
                 Err(reason) => on_wait(reason, ADMISSION_POLL)?,
             }
             std::thread::sleep(ADMISSION_POLL);
@@ -737,6 +780,44 @@ mod tests {
             weight,
             ..claim(owner, owner, "gate-1")
         }
+    }
+
+    #[test]
+    fn queued_gate_can_withdraw_before_local_admission() {
+        let root = tempfile::tempdir().unwrap();
+        let reg = || registry(root.path(), 1);
+        let holder = reg()
+            .enqueue(LocalGateClaim {
+                budget: Some(Duration::from_secs(600)),
+                ..claim("holder", "holder", "gate-1")
+            })
+            .unwrap();
+        assert_eq!(holder.try_admit(Some(1.0)).unwrap(), Ok(()));
+        let waiter = reg().enqueue(claim("waiter", "waiter", "gate-1")).unwrap();
+        let mut saw_wait = false;
+        let mut polls = 0;
+        let decision = waiter
+            .wait_with_recheck(
+                || false,
+                |_, _| {
+                    saw_wait = true;
+                    Ok(())
+                },
+                Some(|observation: LocalGateQueueObservation| {
+                    assert!(observation.eta_seconds.is_some_and(|eta| eta > 300));
+                    polls += 1;
+                    (polls == 2).then_some("lab")
+                }),
+            )
+            .unwrap();
+        assert!(saw_wait);
+        assert_eq!(decision, ControlFlow::Break("lab"));
+        assert_eq!(waiter.slot(), None);
+        drop(waiter);
+        assert!(snapshot_for(&reg(), Some(1.0)).unwrap()["waiting"]
+            .as_array()
+            .unwrap()
+            .is_empty());
     }
 
     /// #20171: a gate measured at ~0.1 CPU is admitted beside running heavy
