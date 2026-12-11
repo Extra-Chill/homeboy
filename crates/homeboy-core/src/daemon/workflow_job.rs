@@ -1446,12 +1446,32 @@ fn progress_summary(state: &InstanceState) -> Value {
                 items.insert(key, json!(count + 1));
             }
             (id.clone(), json!({
-                "phase": step.phase,
+                "status": step_status(step.phase, step.outcome.as_deref()),
                 "attempt": step.attempt,
                 "items": items,
             }))
         }).collect::<serde_json::Map<_, _>>(),
     })
+}
+
+/// Present settled steps in the same vocabulary as the instance. Keep the
+/// exact result (such as `timed_out`, `skipped`, or `rejected`) in `outcome`.
+fn step_status(phase: StepPhase, outcome: Option<&str>) -> &'static str {
+    match phase {
+        StepPhase::Pending => "pending",
+        StepPhase::AwaitingApproval => "awaiting_approval",
+        StepPhase::Running => InstanceStatus::Running.as_str(),
+        StepPhase::Done => match outcome {
+            Some("cancelled" | crate::workflow::advance::NEVER_STARTED) => {
+                InstanceStatus::Cancelled.as_str()
+            }
+            Some(crate::workflow::advance::RECOVERABLE) => InstanceStatus::Recoverable.as_str(),
+            Some(outcome) if !crate::workflow::advance::FAILURE_OUTCOMES.contains(&outcome) => {
+                InstanceStatus::Succeeded.as_str()
+            }
+            _ => InstanceStatus::Failed.as_str(),
+        },
+    }
 }
 
 /// A pure projection of the instance for status.
@@ -1496,7 +1516,8 @@ pub fn projection(state: &InstanceState, store: Option<&JobStore>) -> Value {
         "reason": state.reason,
         "steps": state.steps.iter().map(|(id, step)| {
             (id.clone(), json!({
-                "phase": step.phase,
+                "status": step_status(step.phase, step.outcome.as_deref()),
+                "started_at_ms": step.started_at_ms,
                 "reused": step.reused,
                 "launched": !step.reused && step.attempt > 0,
                 "attempt": step.attempt,
