@@ -2291,6 +2291,11 @@ impl ObservationStore {
             self.connection
                 .execute_batch("VACUUM")
                 .map_err(sqlite_error(OPERATION))?;
+            // VACUUM rewrites the whole database through the WAL; truncate it
+            // so the reclaimed space returns to the filesystem.
+            self.connection
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+                .map_err(sqlite_error(OPERATION))?;
         }
         Ok(true)
     }
@@ -3619,6 +3624,13 @@ mod tests {
                 "normal opens do not convert"
             );
             assert!(store.enable_incremental_vacuum().unwrap());
+            let mut wal = store.path.clone().into_os_string();
+            wal.push("-wal");
+            assert_eq!(
+                std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0),
+                0,
+                "conversion returns the VACUUM's WAL space"
+            );
             assert!(!store.enable_incremental_vacuum().unwrap());
             assert_eq!(pragma(&store, "auto_vacuum"), 2);
             let padding = "x".repeat(64 * 1024);
