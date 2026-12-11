@@ -317,7 +317,7 @@ fn diagnose_classifies_input_errors_as_not_recoverable_with_the_operator_step() 
         duplicate.details["admission_key_admitted_cook"] = json!({"cook_id": "cook-owner"});
         // #20235: a visible gate that cannot produce a reviewer-safe command.
         let unsafe_gate = homeboy::agents::agent_task_service::validate_reviewer_visible_gates(
-            &["bash /Users/me/x".to_string()],
+            [("--verify", "bash /Users/me/x")],
             None,
         )
         .unwrap_err();
@@ -349,7 +349,7 @@ fn diagnose_classifies_input_errors_as_not_recoverable_with_the_operator_step() 
             (
                 "cook-20235-unsafe-gate",
                 unsafe_gate,
-                "rejected tokens: `/Users/me/x` (machine-local absolute path)",
+                "--verify: `/Users/me/x` (rule: machine-local absolute path)",
                 "homeboy agent-task cook --gate-env NAME=<path> --verify '<command using $NAME>'",
             ),
         ] {
@@ -7823,58 +7823,6 @@ fn recover_external_proof_requires_regate_and_authorization() {
     assert!(parse(&["--promotion", "{}", "--reason", "x"]).is_err());
     assert!(parse(&["--regate", "--promotion", "{}", "--reason", " "]).is_err());
     assert!(parse(&["--regate", "--promotion", "{}", "--reason", "x"]).is_ok());
-}
-
-/// Regression for #15672: Cook admission and preview apply the spine's
-/// reviewer-safe gate rule before any destination or provider work, and name
-/// each rejected token.
-#[test]
-fn cook_preflight_rejects_reviewer_unsafe_verify_file_and_names_the_token() {
-    let temp = tempfile::tempdir().expect("tempdir");
-    let gate = temp.path().join("gate.sh");
-    std::fs::write(
-        &gate,
-        "set -e\ncargo test > /tmp/be-canonical-steps.$$\nrm -f /tmp/be-canonical-steps.$$\n",
-    )
-    .expect("write gate");
-    let mut args = cook_args_from_cli(vec![
-        "homeboy".to_string(),
-        "agent-task".to_string(),
-        "cook".to_string(),
-        "--prompt".to_string(),
-        "Implement the outcome".to_string(),
-        "--to-worktree".to_string(),
-        "sample-plugin@fix-issue".to_string(),
-        "--backend".to_string(),
-        "fixture".to_string(),
-        "--verify-file".to_string(),
-        gate.display().to_string(),
-    ]);
-    args.gates
-        .snapshot_file_inputs()
-        .expect("snapshot gate file");
-
-    let error = validate_cook_admission(&mut args.clone(), None)
-        .expect_err("unsafe public gate is rejected");
-
-    assert_eq!(error.details["field"], "verification");
-    let problem = error.details["problem"].as_str().expect("problem text");
-    assert!(
-        problem.contains(
-            "rejected tokens: `/tmp/be-canonical-steps.$$` (machine-local absolute path)."
-        ),
-        "{problem}"
-    );
-    assert!(problem.contains("--private-verify"), "{problem}");
-
-    std::fs::write(&gate, "set -e\ncargo test\n").expect("rewrite gate");
-    args.gates.verify.clear();
-    args.gates.input_sources.clear();
-    args.gates.verify_file.push(gate.display().to_string());
-    args.gates
-        .snapshot_file_inputs()
-        .expect("snapshot clean gate file");
-    validate_cook_admission(&mut args.clone(), None).expect("reviewer-safe gate is admitted");
 }
 
 #[test]

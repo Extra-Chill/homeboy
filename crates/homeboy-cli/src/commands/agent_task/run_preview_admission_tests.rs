@@ -1477,9 +1477,11 @@ fn cook_admission_rejects_verify_file_with_parent_escaping_path() {
         let Err(error) = prepare_cook_request(&mut args, None) else {
             panic!("parent-escaping gate path must fail at admission");
         };
-        assert_eq!(error.details["field"], "verification", "{error:?}");
+        assert_eq!(error.details["field"], "--verify-file", "{error:?}");
         assert!(
-            error.message.contains("`../../scripts/check.sh`"),
+            error
+                .message
+                .contains("`../../scripts/check.sh` (rule: path escapes the repository root)"),
             "{error:?}"
         );
     });

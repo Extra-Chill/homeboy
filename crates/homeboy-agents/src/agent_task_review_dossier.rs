@@ -2230,7 +2230,7 @@ fn redact_inline_environment_paths(value: &str) -> String {
                 && name
                     .chars()
                     .all(|ch| ch.is_ascii_uppercase() || ch.is_ascii_digit() || ch == '_')
-                && (assigned.starts_with('/') || assigned.starts_with("~/"))
+                && machine_local_gate_path(normalize_reviewer_token(assigned))
             {
                 format!("{name}=\"${{{name}}}\"")
             } else {
@@ -2248,7 +2248,13 @@ fn contains_operator_only_reference(value: &str) -> bool {
 /// the rule each one violates. This is the single reviewer-safety rule set.
 fn operator_only_tokens(value: &str) -> impl Iterator<Item = (&str, &'static str)> {
     value.split_whitespace().filter_map(|word| {
-        let normalized = normalize_reviewer_token(word);
+        let operand = word.trim_start_matches(|ch: char| ch.is_ascii_digit());
+        let operand = if operand.starts_with(['<', '>']) {
+            operand.trim_start_matches(['<', '>'])
+        } else {
+            word
+        };
+        let normalized = normalize_reviewer_token(operand);
         if reviewer_credential_flag(normalized) {
             Some((word, RULE_CREDENTIAL))
         } else {
@@ -2265,12 +2271,10 @@ const RULE_RUN_ID: &str = "internal run identifier";
 const RULE_URL: &str = "URL must be public HTTPS without credentials, query, or local/IP host";
 
 fn normalize_reviewer_token(value: &str) -> &str {
-    value.trim_matches(|character: char| {
-        matches!(
-            character,
-            '(' | ')' | '[' | ']' | ',' | '.' | ':' | ';' | '\'' | '"'
-        )
-    })
+    let punctuation = |ch| matches!(ch, '(' | ')' | '[' | ']' | ',' | ':' | ';' | '\'' | '"');
+    value
+        .trim_start_matches(punctuation)
+        .trim_end_matches(|ch| ch == '.' || punctuation(ch))
 }
 
 fn reviewer_credential_flag(value: &str) -> bool {
@@ -2329,18 +2333,11 @@ fn operator_only_reference_rule(value: &str) -> Option<&'static str> {
     {
         return Some(RULE_OPERATOR_URI);
     }
-    let portable_device = portable_device_path(value)
-        || value
-            .split_once('=')
-            .is_some_and(|(_, assigned)| portable_device_path(normalize_reviewer_token(assigned)));
-    if !portable_device
-        && (lower.starts_with('/')
-            || lower.starts_with("~/")
-            || lower.contains("/users/")
-            || lower.contains("=/")
-            || lower.contains("=~/"))
-    {
+    if machine_local_gate_path(value) {
         return Some(RULE_LOCAL_PATH);
+    }
+    if value.starts_with("../") {
+        return Some("path escapes the repository root");
     }
     if [
         "token=",
@@ -2375,6 +2372,33 @@ fn operator_only_reference_rule(value: &str) -> Option<&'static str> {
         || host.ends_with(".test")
         || host_ip_literal(host).is_some())
     .then_some(RULE_URL)
+}
+
+fn machine_local_gate_path(value: &str) -> bool {
+    use std::path::Path;
+
+    if value.starts_with("~/") {
+        return true;
+    }
+    let path = Path::new(value);
+    path.is_absolute()
+        && !portable_device_path(value)
+        && ([
+            "/Users",
+            "/home",
+            "/root",
+            "/tmp",
+            "/var/tmp",
+            "/private",
+            "/var/folders",
+        ]
+        .iter()
+        .any(|root| path.starts_with(root))
+            || homeboy_core::paths::homeboy_data()
+                .is_ok_and(|root| path.starts_with(root.join("controller-scratch")))
+            || std::env::current_dir()
+                .is_ok_and(|root| root.parent().is_some() && path.starts_with(root))
+            || path.exists())
 }
 
 /// Device paths every supported runner provides, so a gate naming one (as a
@@ -4656,21 +4680,9 @@ mod tests {
             );
             assert_eq!(reviewer_safe_command(value).as_deref(), Some(value));
         }
-        for (value, token) in [
-            ("cat /dev/sda", "/dev/sda"),
-            ("cargo test > /dev/fd/x", "/dev/fd/x"),
-            ("cargo test > /dev/null/x", "/dev/null/x"),
-            ("bash /Users/x", "/Users/x"),
-        ] {
-            assert_eq!(
-                reviewer_unsafe_tokens(value),
-                vec![ReviewerUnsafeToken {
-                    token: token.into(),
-                    rule: RULE_LOCAL_PATH,
-                }],
-                "{value}"
-            );
-        }
+        let path = tempfile::NamedTempFile::new().unwrap();
+        let command = format!("cargo test 2>{}", path.path().display());
+        assert!(reviewer_safe_command(&command).is_none(), "{command}");
     }
 
     /// #18515: a heredoc body is another program's stdin, so its comments,

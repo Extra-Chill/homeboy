@@ -262,6 +262,9 @@ pub(super) fn classify_absolute_host_path(
     if assignment {
         return Some("explicit-path-assignment");
     }
+    if trimmed.trim_end_matches('/') == root {
+        return None;
+    }
     if matches!(
         root,
         "bin"

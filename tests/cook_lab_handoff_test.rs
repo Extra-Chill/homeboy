@@ -416,6 +416,125 @@ fn cook_detach_returns_a_durable_id_before_waiting_for_lab() {
 }
 
 #[test]
+fn detached_cook_validates_inputs_before_receipt() {
+    let context = HermeticTestContext::new();
+    let (_checkout_guard, checkout) =
+        homeboy_core::test_support::shared_committed_git_repo_fixture("admission-validation");
+    let (_, worktree) = native_task_worktree(&context, "admission-validation", &checkout, "cook");
+    let store = AgentTaskLifecycleStore::new(context.path_roots());
+    let gate_file = context.root().join("local-gate.sh");
+    std::fs::write(&gate_file, "cat /Users/example/private.txt\n").unwrap();
+    for (case, goal, gate_flag, gate, rejection) in [
+        (
+            "prose",
+            "studio-session: drive WordPress Studio from any ref with prebaked deps",
+            "--verify",
+            "true",
+            None,
+        ),
+        (
+            "github-token",
+            "fix this with ghp_abc0123456789TEST",
+            "--verify",
+            "true",
+            Some("--goal: `ghp_abc…` is a GitHub token (rule: inline credential)"),
+        ),
+        (
+            "repo-relative",
+            "check the script",
+            "--verify",
+            "node --experimental-strip-types ./scripts/download-wp-server-files.ts",
+            None,
+        ),
+        (
+            "rest-pattern",
+            "check the route",
+            "--verify",
+            r#"grep -nE "'/actions/summary'" file.php"#,
+            None,
+        ),
+        (
+            "local-file",
+            "check the file",
+            "--verify-file",
+            gate_file.to_str().unwrap(),
+            Some("--verify-file: `/Users/example/private.txt` (rule: machine-local absolute path)"),
+        ),
+        (
+            "missing-file",
+            "check the file",
+            "--verify-file",
+            "missing-admission-gate.sh",
+            Some("--verify-file: cannot read `missing-admission-gate.sh`"),
+        ),
+        (
+            "local-repro",
+            "check the repro",
+            "--repro",
+            "cat /Users/example/private.txt",
+            Some("--repro: `/Users/example/private.txt` (rule: machine-local absolute path)"),
+        ),
+    ] {
+        let mut command = context.command(TestBinary::HomeboyFixture);
+        command.args([
+            "--placement",
+            "lab",
+            "agent-task",
+            "cook",
+            "--detach",
+            "--backend",
+            "fixture",
+            "--run-id",
+            case,
+            "--goal",
+            goal,
+            "--repo",
+            "admission-validation",
+            "--base",
+            "main",
+            "--cwd",
+            worktree.to_str().unwrap(),
+            "--to-worktree",
+            worktree.to_str().unwrap(),
+            gate_flag,
+            gate,
+            "--no-finalize",
+        ]);
+        let output = bounded_output(command);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let result: serde_json::Value = serde_json::from_str(&stdout).expect(&stdout);
+        if let Some(summary) = rejection {
+            assert!(!output.status.success(), "{case}: {stdout}");
+            assert!(
+                stderr
+                    .lines()
+                    .next()
+                    .is_some_and(|line| line.starts_with(summary)),
+                "{case}: {stderr}\n{stdout}"
+            );
+            assert!(!stdout.contains("\"task_id\""), "{case}: {stdout}");
+            assert!(!stdout.contains("abc0123456789TEST") && !stderr.contains("abc0123456789TEST"));
+            assert!(
+                store.read_record_bounded(case).is_err(),
+                "{case}: unexpected run"
+            );
+        } else {
+            assert!(output.status.success(), "{case}: {stdout}\n{stderr}");
+            assert_eq!(result["task_id"], case);
+        }
+        println!(
+            "{case}: {}",
+            stderr
+                .lines()
+                .next()
+                .filter(|_| rejection.is_some())
+                .unwrap_or(stdout.trim())
+        );
+    }
+}
+
+#[test]
 fn cook_accepts_local_detachment_after_materializing_an_executable_attempt() {
     assert_detached_cook_materializes_attempt(false);
 }

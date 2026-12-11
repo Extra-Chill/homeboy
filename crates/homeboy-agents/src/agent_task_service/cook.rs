@@ -1551,38 +1551,34 @@ pub(super) fn record_cook_disk_pressure_advisory(
 /// admission and preview call this before any workspace or provider work, and
 /// the spine re-checks it for every Cook it runs. The error names each rejected
 /// token and the rule it hit.
-pub fn validate_reviewer_visible_gates(verify: &[String], cook_id: Option<&str>) -> Result<()> {
-    if verify.is_empty()
-        || verify.iter().any(|command| {
-            crate::agent_task_review_dossier::reviewer_safe_command(command).is_some()
-        })
-    {
-        return Ok(());
-    }
-    let mut rejected: Vec<String> = Vec::new();
-    for command in verify {
-        for unsafe_token in crate::agent_task_review_dossier::reviewer_unsafe_tokens(command) {
-            let entry = format!("`{}` ({})", unsafe_token.token, unsafe_token.rule);
+pub fn validate_reviewer_visible_gates<'a>(
+    programs: impl IntoIterator<Item = (&'a str, &'a str)>,
+    cook_id: Option<&str>,
+) -> Result<()> {
+    let mut rejected = Vec::new();
+    let mut first = None;
+    for (flag, program) in programs {
+        if crate::agent_task_review_dossier::reviewer_safe_command(program).is_some() {
+            return Ok(());
+        }
+        first.get_or_insert(flag);
+        for unsafe_token in crate::agent_task_review_dossier::reviewer_unsafe_tokens(program) {
+            let token = unsafe_token.token.escape_debug();
+            let entry = format!("{flag}: `{token}` (rule: {})", unsafe_token.rule);
             if !rejected.contains(&entry) {
                 rejected.push(entry);
             }
         }
     }
-    let rejected_tokens = rejected.clone();
-    let rejected = if rejected.is_empty() {
-        "the gate command is empty".to_string()
-    } else {
-        format!("rejected tokens: {}", rejected.join(", "))
-    };
-    let mut error = Error::validation_invalid_argument(
-        "verification",
-        format!(
-            "Cook has no visible gate that can produce a reviewer-safe command; {rejected}. Pass machine-local values as `--gate-env NAME=<path>` and reference \"$NAME\" in --verify, or assign them inline in the gate (`NAME=<path> && bash \"$NAME\"`); move checks that need runtime-computed local values into --private-verify, before provider work"
-        ),
-        cook_id.map(str::to_string),
-        None,
-    );
-    error.details[super::cook_input_error::REVIEWER_UNSAFE_GATE_DETAIL] = rejected_tokens.into();
+    let Some(flag) = first else { return Ok(()) };
+    let summary = rejected.first().cloned().unwrap_or_else(|| {
+        format!("{flag}: `<empty>` is not a reviewer-safe command (rule: non-empty gate)")
+    });
+    let mut error = Error::validation_invalid_argument(flag, &summary, cook_id.map(str::to_string), None)
+        .with_hint("No visible gate can produce a reviewer-safe command. Use --gate-env NAME=<path> and reference \"$NAME\", or use --private-verify for operator-only checks.");
+    error.message = summary;
+    error.details["rule"] = "reviewer-safe gate".into();
+    error.details[super::cook_input_error::REVIEWER_UNSAFE_GATE_DETAIL] = rejected.into();
     Err(error)
 }
 

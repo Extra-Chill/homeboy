@@ -174,10 +174,22 @@ fn cook_batch(mut args: AgentTaskFanoutCookBatchArgs, placement: Placement) -> C
     // exists (#15672).
     let mut visible = args.cook.gates.clone();
     visible.snapshot_file_inputs()?;
-    homeboy::agents::agent_task_service::validate_reviewer_visible_gates(&visible.verify, None)?;
+    homeboy::agents::agent_task_service::validate_reviewer_visible_gates(
+        visible
+            .visible_programs()?
+            .iter()
+            .map(|(flag, program)| (*flag, program.as_str())),
+        None,
+    )?;
     let mut repro = args.cook.repro.clone();
     repro.snapshot_file_inputs()?;
-    homeboy::agents::agent_task_service::validate_reviewer_visible_gates(&repro.repro, None)?;
+    homeboy::agents::agent_task_service::validate_reviewer_visible_gates(
+        repro
+            .programs()?
+            .iter()
+            .map(|(flag, program)| (*flag, program.as_str())),
+        None,
+    )?;
     let (_, component) = super::run::cook_repository_names_for_selection(&selection)?;
     args.repo = Some(component.clone());
     let placement = child_placement(&args, placement, resolve_child_preflight)?;
@@ -1957,7 +1969,9 @@ mod tests {
         let error = cook_batch(parse(&argv), Placement::Local).expect_err("unsafe gate");
         let problem = error.details["problem"].as_str().expect("problem text");
         assert!(
-            problem.contains("`/tmp/be-canonical-steps.$$` (machine-local absolute path)"),
+            problem.contains(
+                "--verify-file: `/tmp/be-canonical-steps.$$` (rule: machine-local absolute path)"
+            ),
             "{problem}"
         );
 
@@ -1973,8 +1987,15 @@ mod tests {
         let args = parse(&argv);
         let mut visible = args.cook.gates.clone();
         visible.snapshot_file_inputs().unwrap();
-        homeboy::agents::agent_task_service::validate_reviewer_visible_gates(&visible.verify, None)
-            .expect("a private gate is never published to reviewers");
+        homeboy::agents::agent_task_service::validate_reviewer_visible_gates(
+            visible
+                .visible_programs()
+                .unwrap()
+                .iter()
+                .map(|(flag, program)| (*flag, program.as_str())),
+            None,
+        )
+        .expect("a private gate is never published to reviewers");
     }
 
     /// #17708: a cancelled cook-batch lists every declared child. The child

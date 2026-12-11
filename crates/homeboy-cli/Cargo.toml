@@ -57,13 +57,13 @@ clap = { version = "4.5", features = ["derive", "env", "string"] }
 sha2 = "0.10.9"
 fs4 = "0.13"
 shlex = "1.3"
+regex = "1"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
 pulldown-cmark = { version = "0.13", default-features = false }
-regex = "1"
 homeboy-test-support = { path = "../homeboy-test-support" }
 # Enable homeboy-core's shared hermetic test fixtures for this crate's test build.
 homeboy-core = { version = "0.1.0", path = "../homeboy-core", features = ["test-support"] }
