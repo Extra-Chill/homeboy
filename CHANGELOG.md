@@ -4,6 +4,12 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.544.4] - 2026-12-11
+
+### Fixed
+- explain runner refusals with placement and readiness evidence
+- keep missing artifact media types from blocking Cook handoffs
+
 ## [0.544.3] - 2026-12-11
 
 ### Fixed
