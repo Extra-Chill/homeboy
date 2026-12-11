@@ -64,6 +64,11 @@ pub use unrecorded::{remove_linked_checkout, UNRECORDED_WORKTREE_LIVENESS};
 /// to guess the slug rule.
 pub use queue_ops::worktree_handle as handle_for_branch;
 
+/// Resolve the same source checkout native worktree creation uses, without creating it.
+pub fn create_source_checkout(component_id: &str) -> Result<PathBuf> {
+    source_checkout_for_worktree(&resolve_create_target(component_id, None)?)
+}
+
 pub fn create(options: WorktreeCreateOptions) -> Result<WorktreeCreateOutput> {
     create_with_store(options, &metadata_dir()?)
 }

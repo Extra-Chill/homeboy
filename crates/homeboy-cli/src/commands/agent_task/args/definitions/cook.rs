@@ -2076,6 +2076,10 @@ pub struct AgentTaskCookArgs {
     /// the preview, naming the gate and its last error line.
     #[arg(long = "check-gates", requires = "preview")]
     pub check_gates: bool,
+    /// With --preview, report each base-comparable gate's result on the resolved
+    /// base without admitting a Cook. Exits nonzero if any gate does not pass.
+    #[arg(long, requires = "preview", conflicts_with = "check_gates")]
+    pub run_base_gates: bool,
     /// Print Cook ID and status command.
     #[arg(long, conflicts_with_all = ["preview", "cook_id"])]
     pub detach: bool,

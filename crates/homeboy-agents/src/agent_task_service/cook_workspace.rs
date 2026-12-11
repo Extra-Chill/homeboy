@@ -328,16 +328,6 @@ pub(super) fn record_cook_workspace_base_convergence(
     Ok(())
 }
 
-/// Capture the base once before a new Cook recipe freezes its execution
-/// lineage. Existing recipes retain their recorded boundary on every retry.
-pub(super) fn pin_initial_cook_workspace_base(options: &mut CookRequest) -> Result<()> {
-    let workspace = cook_startup_workspace(options);
-    let Some(workspace) = workspace.map(Path::to_path_buf) else {
-        return Ok(());
-    };
-    pin_cook_workspace_base_at(options, &workspace)
-}
-
 /// The local tree whose base and projected capacity Cook validates before it
 /// dispatches. A pending runner-owned workspace intentionally has no local path.
 pub(super) fn cook_startup_workspace(options: &CookRequest) -> Option<&Path> {
@@ -361,11 +351,29 @@ pub(super) fn cook_startup_workspace(options: &CookRequest) -> Option<&Path> {
         })
 }
 
+/// Resolve a gate source without ensuring the task worktree.
+pub(super) fn cook_baseline_startup_source(options: &CookRequest) -> Result<Option<PathBuf>> {
+    if !cook_workspace_lookup_pending(&options.identity.initial_plan) {
+        return Ok(options.workspace.source_worktree_path.clone());
+    }
+    let provision = &options.identity.initial_plan.metadata["cook_provision"];
+    provision["provision_intent"]["repo"]
+        .as_str()
+        .map(homeboy_core::worktree::create_source_checkout)
+        .transpose()
+}
+
 pub(super) fn pin_and_persist_initial_cook_workspace_base(
     store: &CookRecipeStore,
     lifecycle_store: &AgentTaskLifecycleStore,
     options: &mut CookRequest,
 ) -> Result<()> {
+    let workspace = if super::cook_baseline::has_base_gates(&options.gates) {
+        cook_baseline_startup_source(options)?
+    } else {
+        None
+    }
+    .or_else(|| cook_startup_workspace(options).map(Path::to_path_buf));
     let cook_id = options.identity.cook_id.clone();
     store.with_workspace_base_capture_lock(&cook_id, || {
         let mut recipe = store.load_recipe(&options.identity.cook_id)?;
@@ -377,8 +385,9 @@ pub(super) fn pin_and_persist_initial_cook_workspace_base(
         // its persisted pre-dispatch boundary is the only base it will ever
         // have. Re-entry (daemon restart, recovery) must reuse it rather than
         // fail resolving a remote that does not exist.
-        let remote_pinnable =
-            cook_startup_workspace(options).is_some_and(workspace_has_origin_remote);
+        let remote_pinnable = workspace
+            .as_deref()
+            .is_some_and(workspace_has_origin_remote);
         if recipe.finalization["task_base_sha"].is_string()
             && (captured
                 || !remote_pinnable
@@ -388,7 +397,9 @@ pub(super) fn pin_and_persist_initial_cook_workspace_base(
             return reconcile_persisted_task_base_plan(lifecycle_store, options, &recipe);
         }
 
-        pin_initial_cook_workspace_base(options)?;
+        if let Some(workspace) = workspace.as_deref() {
+            pin_cook_workspace_base_at(options, workspace)?;
+        }
         let Some(task_base_sha) = options.workspace.task_base_sha.as_ref() else {
             return Ok(());
         };
@@ -846,27 +857,7 @@ pub fn prepare_cook_workspace_base(
         });
     }
     let origin = String::from_utf8_lossy(&origin.stdout).trim().to_string();
-    let graph = tempfile::tempdir().map_err(|error| {
-        Error::internal_io(
-            error.to_string(),
-            Some("create isolated Cook base preparation repository".to_string()),
-        )
-    })?;
-    homeboy_core::git::run_git(
-        graph.path(),
-        &["init", "--bare", "--quiet"],
-        "initialize isolated Cook base preparation repository",
-    )?;
-    homeboy_core::git::run_git(
-        graph.path(),
-        &["remote", "add", "origin", &origin],
-        "configure isolated Cook base preparation origin",
-    )?;
-    let common_dir = homeboy_core::git::git_common_dir(target, None)?;
-    let alternates = graph.path().join("objects/info/alternates");
-    std::fs::write(&alternates, format!("{}/objects\n", common_dir.display())).map_err(
-        |error| Error::internal_io(error.to_string(), Some(alternates.display().to_string())),
-    )?;
+    let graph = isolated_cook_base_repository(target, &origin)?;
     let Some(resolved) =
         tolerate_retryable_cook_base_resolution(homeboy_core::worktree::convergence::retry_fetch(
             || crate::agent_task_promotion::capture_declared_base(graph.path(), Some(base)),
@@ -891,6 +882,34 @@ pub fn prepare_cook_workspace_base(
         remote_freshness: "checked",
         topology,
     })
+}
+
+pub(super) fn isolated_cook_base_repository(
+    target: &Path,
+    origin: &str,
+) -> Result<tempfile::TempDir> {
+    let graph = tempfile::tempdir().map_err(|error| {
+        Error::internal_io(
+            error.to_string(),
+            Some("create isolated Cook base preparation repository".to_string()),
+        )
+    })?;
+    homeboy_core::git::run_git(
+        graph.path(),
+        &["init", "--bare", "--quiet"],
+        "initialize isolated Cook base preparation repository",
+    )?;
+    homeboy_core::git::run_git(
+        graph.path(),
+        &["remote", "add", "origin", origin],
+        "configure isolated Cook base preparation origin",
+    )?;
+    let common_dir = homeboy_core::git::git_common_dir(target, None)?;
+    let alternates = graph.path().join("objects/info/alternates");
+    std::fs::write(&alternates, format!("{}/objects\n", common_dir.display())).map_err(
+        |error| Error::internal_io(error.to_string(), Some(alternates.display().to_string())),
+    )?;
+    Ok(graph)
 }
 
 pub(super) fn deferred_cook_base_preparation(base: &str) -> CookBasePreparation {

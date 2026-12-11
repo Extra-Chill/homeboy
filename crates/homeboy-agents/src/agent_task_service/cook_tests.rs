@@ -5553,6 +5553,66 @@ fn cook_persists_controller_admission_timeout_before_provider_execution() {
 }
 
 #[test]
+fn red_base_gate_stops_cook_before_native_workspace_or_provider_starts() {
+    homeboy_core::test_support::with_isolated_home(|home| {
+        let source = home.path().join("Developer/fixture");
+        std::fs::create_dir_all(&source).unwrap();
+        for args in [
+            vec!["init", "--quiet", "-b", "main"],
+            vec!["config", "user.email", "test@example.com"],
+            vec!["config", "user.name", "Homeboy Test"],
+        ] {
+            homeboy_test_support::git::run(&source, &args);
+        }
+        std::fs::write(source.join("homeboy.json"), r#"{"id":"fixture"}"#).unwrap();
+        homeboy_test_support::git::run(&source, &["add", "."]);
+        homeboy_test_support::git::run(&source, &["commit", "--quiet", "-m", "base"]);
+        let base = homeboy_core::git::head_sha(&source).unwrap();
+        let dispatches = Arc::new(AtomicUsize::new(0));
+        let lifecycle = test_lifecycle_store();
+        let recipes = CookRecipeStore::for_lifecycle_store(&lifecycle);
+        let mut options = batch_cook_options(
+            "red-base-before-workspace",
+            Arc::new(BatchAttemptDispatcher {
+                barrier: Arc::new(Barrier::new(1)),
+                entered: dispatches.clone(),
+                fail: true,
+            }),
+        );
+        let handle = options.workspace.to_worktree.clone();
+        options.identity.initial_plan.metadata["cook_provision"] = serde_json::json!({
+            "action": "lookup_pending", "kind": "native", "handle": handle,
+            "provision_intent": { "repo": source, "base": "main", "head": "red-base-before-workspace" },
+            "lifecycle_intent": { "purpose": "agent_task_cook", "cleanup_policy": "remove_on_success" },
+        });
+        let command = "printf 'fixture is red\\nmore detail\\n' >&2; exit 1";
+        options.gates.verify = vec![command.into()];
+        options.gates.hydrate_dependencies = false;
+        options.gates.gate_environment.hydrate_dependencies = false;
+        let result = super::super::CookService::run(
+            options,
+            super::super::CookRuntime::production(Arc::new(UnusedExecutor), &recipes, &lifecycle),
+        )
+        .unwrap();
+        // No native worktree and no provider work exist before the base check.
+        assert!(!source.parent().unwrap().join(&handle).exists());
+        assert!(homeboy_core::worktree::resolve_if_present(&handle)
+            .unwrap()
+            .is_none());
+        assert_eq!(dispatches.load(Ordering::SeqCst), 0);
+        let record = lifecycle
+            .read_record(result.value.latest_run_id.as_deref().unwrap())
+            .unwrap();
+        assert_eq!(record.provider_executions_consumed(), 0);
+        assert_eq!(result.value.status, CookStatus::BaselineRed);
+        assert_eq!(
+            result.value.stop_reason.as_deref(),
+            Some(format!("baseline red: {command} on {base} (exit 1): fixture is red").as_str())
+        );
+    });
+}
+
+#[test]
 fn pending_cook_ensures_native_destination_after_durable_admission_idempotently() {
     homeboy_core::test_support::with_isolated_home(|home| {
         let recipe_context = homeboy_core::test_support::HermeticTestContext::new();
