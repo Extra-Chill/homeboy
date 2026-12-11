@@ -107,13 +107,13 @@ pub fn calculate_deploy_readiness(project: &Project) -> (bool, Vec<String>) {
             let has_provider = project.components.iter().any(|attachment| {
                 attachment.id == comp.id && attachment.selects_deployment_provider()
             });
-            let is_git = matches!(comp.deploy_strategy.as_deref(), Some("git" | "file"));
+            let needs_artifact = comp.deploy_config().uses_build_artifact();
             // An ambiguous artifact owner is an authoring error, not a
             // readiness signal, and this closure has no error channel. Treat
             // it as "not deployable" here; `build`/`deploy` surface the
             // actionable ambiguity error when the component is used.
             let has_artifact = component::resolve_artifact(comp).ok().flatten().is_some();
-            has_provider || is_git || has_artifact
+            has_provider || !needs_artifact || has_artifact
         });
 
         if !has_deployable {

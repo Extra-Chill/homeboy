@@ -18,9 +18,9 @@ use super::types::DeployConfig;
 
 /// Whether this deploy installs project components from their latest release.
 ///
-/// An explicit source selector (`--ref`, `--head`, `--tagged`), a release-set
+/// An explicit source selector (`--ref`, `--head`, `--tagged`), a prepared
 /// projection, or a caller-prepared artifact overrides the project default.
-pub(crate) fn deploys_from_release(project: &Project, config: &DeployConfig) -> bool {
+fn deploys_from_release(project: &Project, config: &DeployConfig) -> bool {
     project.deploy_source == ProjectDeploySource::Release
         && !config.head
         && !config.tagged
@@ -30,26 +30,46 @@ pub(crate) fn deploys_from_release(project: &Project, config: &DeployConfig) -> 
         && config.prepared_projection.is_none()
 }
 
+/// Preview the complete published package set for the project-wide latest-release selection.
+pub(crate) fn previews_release_packages(project: &Project, config: &DeployConfig) -> bool {
+    config.dry_run
+        && config.outdated
+        && !config.check
+        && !config.all
+        && config.component_ids.is_empty()
+        && config.expected_version.is_none()
+        && config.pinned_release_assets.is_empty()
+        && deploys_from_release(project, config)
+}
+
+pub(crate) fn uses_release_package(component: &Component) -> bool {
+    component.deploy_config().uses_build_artifact() && !component.is_file_component()
+}
+
 /// Detach each artifact component from its checkout so every deploy decision
 /// reads the component's GitHub releases instead of the source tree.
 ///
 /// The repository is the component's `remote_url`, or the checkout's `origin`.
 /// A component with no GitHub repository fails closed rather than silently
 /// falling back to a checkout build.
-pub(crate) fn bind_release_sources(components: &mut [Component]) -> Result<()> {
-    for component in components.iter_mut() {
-        let deploy = component.deploy_config();
-        if deploy.is_git_deploy() || component.is_file_component() {
+pub(crate) fn bind_release_sources(
+    project: &Project,
+    config: &DeployConfig,
+    components: &mut [Component],
+) -> Result<()> {
+    if !deploys_from_release(project, config) {
+        return Ok(());
+    }
+    for component in components {
+        if config.pinned_release_asset(&component.id).is_some()
+            || !uses_release_package(component)
+            || !component.has_local_checkout()
+        {
             continue;
         }
-        if !component.has_local_checkout() {
-            continue;
-        }
-        let remote_url = component
-            .remote_url
-            .clone()
-            .or_else(|| homeboy_core::git::remote_origin_url(Path::new(&component.local_path)));
-        let Some(remote_url) = remote_url.filter(|url| parse_github_url(url).is_some()) else {
+        let Some(remote_url) =
+            release_remote_url(component, true).filter(|url| parse_github_url(url).is_some())
+        else {
             return Err(Error::validation_invalid_argument(
                 "deploy_source",
                 format!(
@@ -68,6 +88,17 @@ pub(crate) fn bind_release_sources(components: &mut [Component]) -> Result<()> {
         component.local_path = String::new();
     }
     Ok(())
+}
+
+/// Use checkout origin only when release sourcing has been explicitly selected.
+pub(crate) fn release_remote_url(component: &Component, allow_origin: bool) -> Option<String> {
+    component.remote_url.clone().or_else(|| {
+        if allow_origin && component.has_local_checkout() {
+            homeboy_core::git::remote_origin_url(Path::new(&component.local_path))
+        } else {
+            None
+        }
+    })
 }
 
 #[cfg(test)]
@@ -162,7 +193,12 @@ mod tests {
         );
         let mut components = vec![monorepo_component(repo.path(), "extrachill-users")];
 
-        bind_release_sources(&mut components).expect("bind");
+        bind_release_sources(
+            &release_project(),
+            &DeployConfig::default(),
+            &mut components,
+        )
+        .expect("bind");
 
         let component = &components[0];
         assert!(!component.has_local_checkout());
@@ -178,7 +214,12 @@ mod tests {
         git(repo.path(), &["init", "--quiet"]);
         let mut components = vec![monorepo_component(repo.path(), "extrachill-users")];
 
-        let error = bind_release_sources(&mut components).expect_err("must fail");
+        let error = bind_release_sources(
+            &release_project(),
+            &DeployConfig::default(),
+            &mut components,
+        )
+        .expect_err("must fail");
         assert!(error.message.contains("extrachill-users"), "{error:?}");
         assert!(components[0].has_local_checkout());
     }
@@ -212,7 +253,12 @@ mod tests {
             remote_url: Some("https://github.com/Extra-Chill-Test/release-source-monorepo".into()),
             ..monorepo_component(repo.path(), "rel-users")
         }];
-        bind_release_sources(&mut components).expect("bind");
+        bind_release_sources(
+            &release_project(),
+            &DeployConfig::default(),
+            &mut components,
+        )
+        .expect("bind");
         let component = &components[0];
 
         assert_eq!(
@@ -236,8 +282,11 @@ mod tests {
         for (installed, ready) in [("0.88.0", false), ("0.87.0", true)] {
             let remote =
                 std::collections::HashMap::from([(component.id.clone(), installed.to_string())]);
-            let steps =
-                crate::planning::plan_outdated_steps(std::slice::from_ref(component), &remote);
+            let steps = crate::planning::plan_outdated_steps(
+                std::slice::from_ref(component),
+                &remote,
+                &Default::default(),
+            );
             assert_eq!(
                 steps[0].status == homeboy_core::plan::PlanStepStatus::Ready,
                 ready,

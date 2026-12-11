@@ -3,12 +3,13 @@ use std::path::Path;
 
 use homeboy_core::component::{resolve_component_scope, Component, ScopeCommand};
 use homeboy_core::error::{Error, Result};
-use homeboy_core::git::release_download::ReleaseArtifactLease;
+use homeboy_core::git::release_download::{ReleaseArtifactLease, ReleaseArtifactStore};
 use homeboy_core::project::Project;
 use homeboy_core::server::SshClient;
 
 use super::super::execution::{
-    rejects_unbound_artifact, release_artifact_plan, ReleaseArtifactPlan, UNBOUND_ARTIFACT,
+    rejects_unbound_artifact, release_artifact_plan, resolve_planned_release_artifact,
+    ReleaseArtifactPlan, UNBOUND_ARTIFACT,
 };
 use super::super::orchestration_ref_checkout::resolve_exact_ref;
 use super::super::orchestration_tag_checkout::{
@@ -16,11 +17,11 @@ use super::super::orchestration_tag_checkout::{
 };
 use super::super::planning::{
     calculate_component_status_with_git_cache, calculate_release_state, ExtensionSkippedComponent,
-    GitProbeCache,
+    GitProbeCache, PlannedComponents,
 };
 use super::super::types::{
-    ComponentDeployResult, ComponentStatus, DeployArtifactSource, DeployConfig,
-    DeployOrchestrationResult, DeploySummary,
+    compare_deployed_versions, ComponentDeployResult, ComponentStatus, DeployArtifactSource,
+    DeployConfig, DeployOrchestrationResult, DeploySummary,
 };
 
 /// Check mode: return component status without building or deploying.
@@ -59,6 +60,15 @@ pub(super) fn run_check_mode(input: CheckModeInput<'_>) -> DeployOrchestrationRe
     let mut results: Vec<ComponentDeployResult> = components
         .iter()
         .map(|c| {
+            if c.deploy_config().is_command_deploy() {
+                let local = local_versions.get(&c.id).cloned();
+                let remote = remote_versions.get(&c.id).cloned();
+                let status = super::super::types::compare_deployed_versions(local.as_deref(), remote.as_deref());
+                return ComponentDeployResult::new_for_project(c, project, base_path)
+                    .with_status("checked")
+                    .with_versions(local, remote)
+                    .with_component_status(status);
+            }
             let mut status =
                 calculate_component_status_with_git_cache(c, remote_versions, &mut git_probe_cache);
             let release_state = calculate_release_state(c);
@@ -303,6 +313,105 @@ fn export_preview_package(
     destination.canonicalize().map_err(io_error)
 }
 
+/// Export release packages without running the build or apply lifecycle.
+pub(super) fn run_release_package_preview(
+    planned: &PlannedComponents,
+    project: &Project,
+    base_path: &str,
+    config: &DeployConfig,
+    store: &mut ReleaseArtifactStore,
+    command_targets: &crate::command_target::CommandTargets,
+) -> Result<DeployOrchestrationResult> {
+    let mut results = Vec::with_capacity(planned.components.len());
+    for component in &planned.components {
+        let local = super::super::planning::local_deploy_version(component);
+        let remote = planned
+            .remote_versions
+            .as_ref()
+            .and_then(|versions| versions.get(&component.id));
+        if !super::super::release_source::uses_release_package(component) {
+            results.extend(
+                run_dry_run_mode(
+                    std::slice::from_ref(component),
+                    &local
+                        .map(|version| (component.id.clone(), version))
+                        .into_iter()
+                        .collect(),
+                    &remote
+                        .map(|version| (component.id.clone(), version.clone()))
+                        .into_iter()
+                        .collect(),
+                    project,
+                    base_path,
+                    config,
+                    command_targets,
+                )?
+                .results,
+            );
+            continue;
+        }
+        let not_shipping = planned.preview_only.get(&component.id);
+        let tag = if let Some(installed) = remote.filter(|version| {
+            compare_deployed_versions(local.as_deref(), Some(version))
+                == ComponentStatus::BehindRemote
+        }) {
+            // A remote ahead of the latest release will not be downgraded.
+            // Preview the package that will still be installed after deploy.
+            deploy_tag_for_version(component, installed)?
+        } else {
+            match release_artifact_plan(component, config, false, false) {
+                ReleaseArtifactPlan::Reuse { tag, .. } => tag,
+                ReleaseArtifactPlan::LocalBuild { reason } => {
+                    return Err(Error::invalid_argument_for(
+                        "deploy_source",
+                        reason,
+                        &component.id,
+                    ));
+                }
+            }
+        };
+        let artifact = resolve_planned_release_artifact(component, config, &tag, store)?;
+        let root = homeboy_core::extension::build::cache::directory()
+            .ok_or_else(|| Error::internal_io("Build cache directory is unavailable", None))?;
+        let path = export_preview_package(&root, &artifact.path, &artifact.sha256)?;
+        let mut row = ComponentDeployResult::new_for_project(component, project, base_path)
+            .with_status(if not_shipping.is_some() {
+                "current"
+            } else {
+                "planned"
+            })
+            .with_versions(local, remote.cloned())
+            .with_deployed_ref(artifact.tag.clone())
+            .with_artifact_source(DeployArtifactSource::ReleaseAsset)
+            .with_artifact_path(Some(path.display().to_string()));
+        row.content_key = Some(artifact.sha256.clone());
+        if crate::route::resolve(project, &component.id, config)
+            == crate::route::DeployTarget::Server
+        {
+            if let Some(disclosure) =
+                crate::route::server_route_disclosure(component, project, config)
+            {
+                row.warnings.push(disclosure);
+            }
+        }
+        if let Some(reason) = not_shipping {
+            row.warnings.push(format!("outdated selection: {reason}"));
+        } else {
+            row = row.with_deployment_log(component, remote.cloned(), Some(&path));
+        }
+        results.push(row);
+    }
+    Ok(DeployOrchestrationResult {
+        summary: DeploySummary {
+            total: results.len() as u32,
+            failed: results.iter().filter(|row| row.status == "failed").count() as u32,
+            ..DeploySummary::default()
+        },
+        results,
+        deploy_run_id: None,
+    })
+}
+
 /// Plan-only dry-run mode: return planned results without building or deploying.
 pub(super) fn run_dry_run_mode(
     components: &[Component],
@@ -311,6 +420,7 @@ pub(super) fn run_dry_run_mode(
     project: &Project,
     base_path: &str,
     config: &DeployConfig,
+    command_targets: &crate::command_target::CommandTargets,
 ) -> Result<DeployOrchestrationResult> {
     let mut git_probe_cache = GitProbeCache::default();
     let results: Vec<ComponentDeployResult> = components
@@ -361,7 +471,12 @@ pub(super) fn run_dry_run_mode(
                     result.remote_path.as_deref().unwrap_or("unresolved")
                 ));
             }
-            if let Some(deploy_ref) = planned_deploy_ref(c, config)? {
+            let deploy_ref = if let Some(target) = command_targets.get(&c.id) {
+                Some(target.tag.clone())
+            } else {
+                planned_deploy_ref(c, config)?
+            };
+            if let Some(deploy_ref) = deploy_ref {
                 result = result.with_deployed_ref(deploy_ref);
             }
             if config.expected_version.is_some() && config.requested_ref_for(&c.id).is_none() {
@@ -421,7 +536,7 @@ fn with_dry_run_artifact_plan(
     let deploy_config = component.deploy_config();
     let is_git_deploy = deploy_config.is_git_deploy();
     let is_file_deploy = deploy_config.is_file_deploy();
-    if is_git_deploy || is_file_deploy {
+    if !deploy_config.uses_build_artifact() {
         return result;
     }
 
@@ -604,6 +719,7 @@ mod tests {
             &Project::default(),
             "/srv/site",
             &config,
+            &HashMap::new(),
         )
         .expect("dry-run plan");
         let evidence = &result.results[0];
@@ -672,6 +788,7 @@ mod tests {
                 &Project::default(),
                 "/srv/site",
                 &config,
+                &HashMap::new(),
             )
             .expect("dry-run plan")
             .results
@@ -739,6 +856,7 @@ mod tests {
                 &project,
                 "/srv/site",
                 config,
+                &HashMap::new(),
             )
             .expect("dry-run plan")
         };
@@ -810,6 +928,7 @@ mod tests {
             &Project::default(),
             "/srv/site",
             &config,
+            &HashMap::new(),
         )
         .expect("multi-ref dry-run plan");
 
@@ -833,6 +952,7 @@ mod tests {
             &Project::default(),
             "/srv/site",
             &invalid_config,
+            &HashMap::new(),
         )
         .expect_err("an unresolved member ref must fail before any mutation");
         assert!(error.message.contains("missing-ref"));
@@ -900,6 +1020,7 @@ mod tests {
             &Project::default(),
             "/srv/site",
             &config,
+            &HashMap::new(),
         )
         .expect("dry-run plan");
         let evidence = &result.results[0];
@@ -981,6 +1102,7 @@ mod tests {
                     }),
                     ..Default::default()
                 },
+                &HashMap::new(),
             )
             .expect("changelog lookup must not fail planning");
             let row = &result.results[0];
@@ -1114,6 +1236,7 @@ mod tests {
             &Project::default(),
             "/srv/site",
             &config,
+            &HashMap::new(),
         )
         .expect("dry-run must report rather than refuse a remote-newer version");
         assert_eq!(planned.results[0].status, "failed");
@@ -1139,6 +1262,7 @@ mod tests {
                 allow_downgrade: true,
                 ..config
             },
+            &HashMap::new(),
         )
         .expect("explicit rollback can be planned");
         assert_eq!(allowed.results[0].status, "planned");

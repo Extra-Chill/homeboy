@@ -140,6 +140,8 @@ pub struct ComponentOverrideConfig {
     pub deploy_strategy: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub git_deploy: Option<GitDeployConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command_deploy: Option<CommandDeployConfig>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub hooks: HashMap<homeboy_extension_contract::HookEvent, Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -175,6 +177,9 @@ impl ComponentOverrideConfig {
         }
         if let Some(git_deploy) = &self.git_deploy {
             component.git_deploy = Some(git_deploy.clone());
+        }
+        if let Some(command_deploy) = &self.command_deploy {
+            component.command_deploy = Some(command_deploy.clone());
         }
         if !self.hooks.is_empty() {
             component.hooks = self.hooks.clone();
@@ -699,6 +704,7 @@ pub struct ComponentDeployConfig<'a> {
     pub remote_owner: Option<&'a str>,
     pub deploy_strategy: Option<&'a str>,
     pub git_deploy: Option<&'a GitDeployConfig>,
+    pub command_deploy: Option<&'a CommandDeployConfig>,
     pub remote_url: Option<&'a str>,
     pub cli_path: Option<&'a str>,
     pub artifact_inputs: &'a [ArtifactInput],
@@ -726,6 +732,20 @@ impl ComponentDeployConfig<'_> {
     pub fn is_file_deploy(&self) -> bool {
         self.deploy_strategy == Some("file")
     }
+
+    pub fn is_command_deploy(&self) -> bool {
+        self.deploy_strategy == Some("command")
+    }
+
+    pub fn uses_build_artifact(&self) -> bool {
+        !(self.is_git_deploy() || self.is_file_deploy() || self.is_command_deploy())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommandDeployConfig {
+    /// Host-owned command run over SSH; `{{version}}` is the selected release version.
+    pub apply: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -777,7 +797,33 @@ pub(super) fn is_false(value: &bool) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::ComponentReleaseConfig;
+    use super::{ComponentOverrideConfig, ComponentReleaseConfig};
+    use crate::component::Component;
+
+    #[test]
+    fn component_command_deploy_config_round_trips_and_supports_overrides() {
+        let mut component: Component = serde_json::from_value(serde_json::json!({
+            "deploy_strategy": "command",
+            "command_deploy": {"apply": "upgrade {{version}}"}
+        }))
+        .expect("component");
+        assert!(component.deploy_config().is_command_deploy());
+        let encoded = serde_json::to_value(&component).expect("serialize");
+        assert_eq!(encoded["command_deploy"]["apply"], "upgrade {{version}}");
+
+        let overrides: ComponentOverrideConfig = serde_json::from_value(serde_json::json!({
+            "command_deploy": {"apply": "/usr/local/sbin/upgrade {{version}}"}
+        }))
+        .expect("override");
+        overrides.apply_to_component(&mut component);
+        let deploy = component.deploy_config();
+        assert!(deploy.is_command_deploy());
+        assert!(!deploy.uses_build_artifact());
+        assert_eq!(
+            deploy.command_deploy.unwrap().apply,
+            "/usr/local/sbin/upgrade {{version}}"
+        );
+    }
 
     /// Release config is written back into `homeboy.json`, so undeclared
     /// policy must not materialize as keys the operator never wrote, and

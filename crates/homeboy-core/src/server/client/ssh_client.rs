@@ -627,6 +627,11 @@ impl SshClient {
         self.execute_with_stdin(&effective, SshStdin::None)
     }
 
+    /// Execute a mutation once, without replaying it after an ambiguous SSH failure.
+    pub fn execute_without_retry(&self, command: &str) -> CommandOutput {
+        self.execute_once(&self.prepend_env(command), SshStdin::None)
+    }
+
     /// Execute a command with bytes read directly from the controller's stdin.
     ///
     /// This is intentionally separate from [`execute`]: callers must opt in

@@ -278,11 +278,9 @@ pub struct AgentTaskReviewVerifiedBase {
     /// Commits the live base holds beyond `sha` at publication (#17610).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub behind_by: Option<u64>,
+    /// How publication reconciled with the target's move (#20389).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reverified: Option<bool>,
-    /// Target commits re-verification skipped as disjoint (#20562).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub disjoint_commits: Option<u64>,
+    pub base_move: Option<crate::agent_task_finalization::PublicationBaseMove>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1630,22 +1628,21 @@ fn render_verification(dossier: &AgentTaskReviewDossier) -> Option<String> {
         .verified_base
         .as_ref()
         .map(|base| {
-            if let (Some(tip), Some(reverified)) = (
-                &base.publication_sha,
-                crate::agent_task_finalization::reverification_label(
-                    base.reverified,
-                    base.disjoint_commits,
-                ),
-            ) {
+            if let (Some(tip), Some(base_move)) = (&base.publication_sha, base.base_move) {
                 return format!(
-                    "Base `{}`: gated on `{}`, target now `{}`, re-verified: {reverified}.",
-                    code(&base.branch), reviewer_commit(&base.sha), reviewer_commit(tip),
+                    "Base `{}`@`{}` {}.",
+                    code(&base.branch),
+                    reviewer_commit(&base.sha),
+                    crate::agent_task_finalization::reverification_label(
+                        base_move,
+                        &format!("`{}`", reviewer_commit(tip)),
+                    ),
                 );
             }
             let advanced = match base.publication_sha.as_deref() {
                 Some(observed) if observed != base.sha => match base.behind_by {
                     Some(count) => format!(
-                        " advanced to `{}` (base_behind_by: {count}; rebase onto the current base before merging)",
+                        " advanced to `{}` (base_behind_by: {count})",
                         reviewer_commit(observed)
                     ),
                     None => format!(" advanced to `{}`", reviewer_commit(observed)),
@@ -3588,8 +3585,7 @@ mod tests {
             sha: base_sha.into(),
             publication_sha: None,
             behind_by: None,
-            reverified: None,
-            disjoint_commits: None,
+            base_move: None,
         });
         let body = render_review_dossier(&value, &default_profile());
         let verification = body
@@ -3889,8 +3885,7 @@ mod tests {
             sha: "6229120662bb1f753d8e8657c391d4875a31273f".into(),
             publication_sha: Some("6229120662bb1f753d8e8657c391d4875a31273f".into()),
             behind_by: None,
-            reverified: None,
-            disjoint_commits: None,
+            base_move: None,
         });
         value
             .validate(&default_profile())
@@ -4249,8 +4244,7 @@ mod tests {
             sha: inherited.base_sha.clone(),
             publication_sha: Some(inherited.base_sha.clone()),
             behind_by: None,
-            reverified: None,
-            disjoint_commits: None,
+            base_move: None,
         });
         value.verified_commands = vec![passed, unconfirmed];
 
@@ -4298,8 +4292,7 @@ mod tests {
             sha: "6229120662bb1f753d8e8657c391d4875a31273f".into(),
             publication_sha: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()),
             behind_by: None,
-            reverified: None,
-            disjoint_commits: None,
+            base_move: None,
         });
         let body = render_review_dossier(&value, &default_profile());
         assert!(
@@ -4314,7 +4307,7 @@ mod tests {
         let body = render_review_dossier(&value, &default_profile());
         assert!(
             body.contains(
-                "Base `main`@`6229120662bb` advanced to `aaaaaaaaaaaa` (base_behind_by: 19; rebase onto the current base before merging)."
+                "Base `main`@`6229120662bb` advanced to `aaaaaaaaaaaa` (base_behind_by: 19)."
             ),
             "{body}"
         );

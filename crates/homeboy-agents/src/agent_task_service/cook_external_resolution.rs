@@ -15,9 +15,9 @@
 //!
 //! Each probe fails open: an unanswerable question keeps the Cook going.
 //!
-//! Finalization asks the same question of the live target when it re-verifies
-//! a moved base: a target that already contains the candidate settles the Cook
-//! as superseded instead of failing its publication (#20302).
+//! Finalization asks the same question of the live publication target when it
+//! moved: a target that already contains the candidate settles the Cook as
+//! superseded instead of failing its publication (#20302, #20389).
 
 use super::cook::*;
 use homeboy_core::git::run_git_trimmed;
@@ -117,19 +117,6 @@ fn candidate_on_base(
             base_sha,
             candidate_sha: candidate.candidate_sha.clone(),
         })
-}
-
-/// The resolution a finalization error carries when re-verification found the
-/// live tip of `base` already containing the candidate (#20302).
-pub(super) fn target_contains_candidate(error: &Error, base: &str) -> Option<ExternalResolution> {
-    let evidence = error
-        .details
-        .get(crate::agent_task_finalization::TARGET_CONTAINS_CANDIDATE_KEY)?;
-    Some(ExternalResolution::CandidateOnBase {
-        base: base.to_string(),
-        base_sha: evidence["base_sha"].as_str()?.to_string(),
-        candidate_sha: evidence["candidate_sha"].as_str()?.to_string(),
-    })
 }
 
 /// Whether a terminal continuation of `run_id` resumes a Cook whose task was

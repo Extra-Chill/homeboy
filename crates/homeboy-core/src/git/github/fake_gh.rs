@@ -2,18 +2,32 @@
 //! [`super::pulls`] and [`super::issues`].
 //!
 //! Registers a component whose `remote_url` points at `github.com/example/<id>`
-//! and puts a caller-supplied `gh` shell script first on `PATH`. The script is
-//! expected to append `"$*"` to `$HOMEBOY_FAKE_GH_LOG` so tests can assert the
-//! exact argv each mutation produced.
+//! and installs a caller-supplied `gh` shell script. The script is expected to
+//! append `"$*"` to `$HOMEBOY_FAKE_GH_LOG` so tests can assert the exact argv
+//! each mutation produced.
+//!
+//! The fixture never touches the process-wide environment: parallel tests that
+//! set or restore `PATH` would otherwise race it and run the real `gh`. Instead
+//! the fixture is registered for the current test thread, and
+//! [`route_client`] (called from component GitHub resolution) points that
+//! thread's resolved [`GhClient`] at the fixture's bin dir and log.
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 
-use crate::test_support::EnvVarGuard;
+use super::super::gh_client::GhClient;
+
+struct FakeGhRoute {
+    bin: PathBuf,
+    log: PathBuf,
+}
+
+thread_local! {
+    static ACTIVE_ROUTE: RefCell<Option<FakeGhRoute>> = const { RefCell::new(None) };
+}
 
 pub(super) struct FakeGhFixture {
     pub(super) log: PathBuf,
-    _path_env: EnvVarGuard,
-    _log_env: EnvVarGuard,
 }
 
 pub(super) fn fake_gh_component(home: &Path, id: &str, gh_script: &str) -> FakeGhFixture {
@@ -37,20 +51,31 @@ pub(super) fn fake_gh_component(home: &Path, id: &str, gh_script: &str) -> FakeG
     homeboy_test_support::write_executable(&gh, gh_script, 0o755).expect("write fake gh");
 
     let log = home.join("gh.log");
-    let path_env = EnvVarGuard::set(
-        "PATH",
-        format!(
-            "{}:{}",
-            bin.display(),
-            std::env::var("PATH").unwrap_or_default()
-        ),
-    );
-    let log_env = EnvVarGuard::set("HOMEBOY_FAKE_GH_LOG", &log);
+    ACTIVE_ROUTE.with(|route| {
+        *route.borrow_mut() = Some(FakeGhRoute {
+            bin,
+            log: log.clone(),
+        });
+    });
 
-    FakeGhFixture {
-        log,
-        _path_env: path_env,
-        _log_env: log_env,
+    FakeGhFixture { log }
+}
+
+/// Point a resolved client at this thread's active fake `gh`, if any. The
+/// client's `PATH` is the fixture bin dir alone, so a missing fixture can never
+/// fall through to the real, possibly unauthenticated, `gh`.
+pub(in crate::git) fn route_client(client: GhClient) -> GhClient {
+    ACTIVE_ROUTE.with(|route| match route.borrow().as_ref() {
+        Some(route) => client
+            .with_test_path(&route.bin)
+            .with_test_env("HOMEBOY_FAKE_GH_LOG", &route.log),
+        None => client,
+    })
+}
+
+impl Drop for FakeGhFixture {
+    fn drop(&mut self) {
+        ACTIVE_ROUTE.with(|route| route.borrow_mut().take());
     }
 }
 

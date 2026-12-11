@@ -2,6 +2,7 @@ pub(crate) mod binding;
 #[cfg(test)]
 mod test_support;
 
+mod command_target;
 mod content_manifest;
 mod deploy_order;
 mod effect;
@@ -137,7 +138,15 @@ pub fn verify_deployed(project_id: &str, result: &mut DeployOrchestrationResult)
     let component_ids: Vec<String> = result
         .results
         .iter()
-        .filter(|entry| entry.status == "deployed")
+        // Command deploys already verified the selected version in the apply path;
+        // there is no uploaded package or receipt to compare.
+        .filter(|entry| {
+            entry.status == "deployed"
+                && !entry
+                    .build_provenance
+                    .as_ref()
+                    .is_some_and(|provenance| provenance.source == types::BuildSource::HostCommand)
+        })
         .map(|entry| entry.id.clone())
         .collect();
     if component_ids.is_empty() {
@@ -1068,6 +1077,162 @@ mod tests {
             dry_run: true,
             ..Default::default()
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_deploy_through_public_run() {
+        with_isolated_home(|home| {
+            let root = home.path();
+            let install = root.join("installed");
+            std::fs::create_dir(&install).expect("install directory");
+            let version_file = install.join("VERSION");
+            let attempts = root.join("attempts");
+            let response = root.join("response");
+            let upgrader = root.join("upgrade");
+            let quote =
+                |path: &Path| homeboy_core::error::posix_quote_arg(&path.display().to_string());
+            homeboy_test_support::write_executable(&upgrader, &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$1\" >> {}\nread code version < {}\nif [ -n \"$version\" ]; then printf '%s\\n' \"$version\" > {}; fi\necho updater-output\necho updater-error >&2\nexit \"$code\"\n",
+                quote(&attempts), quote(&response), quote(&version_file),
+            ), 0o755).expect("write upgrader");
+
+            let components = root.join(".config/homeboy/components");
+            std::fs::create_dir_all(&components).expect("registry");
+            std::fs::write(
+                components.join("service.json"),
+                r#"{"remote_url":"https://github.com/example/service"}"#,
+            )
+            .expect("register release source");
+            let manifest = serde_json::json!({
+                "id": "service",
+                "deploy_strategy": "command",
+                "command_deploy": {"apply": format!("{} {{{{version}}}}", quote(&upgrader))},
+                "version_targets": [{"file": "VERSION", "pattern": r"(\d+\.\d+\.\d+)"}],
+                "changelog_target": "CHANGELOG.md"
+            });
+            let changelog = "# Changelog\n\n## [1.2.0]\n### Added\n- New release\n\n## [1.1.0]\n### Fixed\n- Earlier fix\n";
+            let _github = crate::test_support::OfflineGithub::with_binaries(
+                "#!/bin/sh\necho fixture-token\n",
+                &format!("#!/bin/sh\ncat >/dev/null\nfor arg in \"$@\"; do last=\"$arg\"; done\ncase \"$last\" in\n  *git/matching-refs/tags/*) printf '[]\\n200' ;;\n  *releases/latest) printf '%s\\n200' '{{\"tag_name\":\"v1.2.0\"}}' ;;\n  *releases/tags/v1.1.0) printf '%s\\n200' '{{\"tag_name\":\"v1.1.0\"}}' ;;\n  */v1.2.0/homeboy.json) printf '%s\\n200' {} ;;\n  */v1.2.0/CHANGELOG.md) printf '%s\\n200' {} ;;\n  *) printf '\\n404' ;;\nesac\n",
+                    homeboy_core::error::posix_quote_arg(&manifest.to_string()),
+                    homeboy_core::error::posix_quote_arg(changelog),
+                ),
+            );
+            let client = crate::test_support::local_client();
+            server::save(&Server {
+                id: "local".into(),
+                host: client.host,
+                user: client.user,
+                port: client.port,
+                identity_file: None,
+                aliases: vec![],
+                kind: None,
+                auth: None,
+                env: Default::default(),
+                runner: None,
+            })
+            .expect("save local server");
+            project::save(&Project {
+                id: "site".into(),
+                server_id: Some("local".into()),
+                base_path: Some(root.display().to_string()),
+                components: vec![ProjectComponentAttachment {
+                    id: "service".into(),
+                    remote_path: Some(install.display().to_string()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .expect("save project");
+            std::fs::write(&version_file, "1.0.0\n").expect("initial install");
+            let config = DeployConfig {
+                outdated: true,
+                ..Default::default()
+            };
+            let checked = run(
+                "site",
+                &DeployConfig {
+                    check: true,
+                    ..config.clone()
+                },
+            )
+            .expect("check");
+            assert_eq!(
+                checked.results[0].status, "checked",
+                "{:?}",
+                checked.results[0].warnings
+            );
+            assert_eq!(
+                checked.results[0].component_status,
+                Some(ComponentStatus::NeedsUpdate)
+            );
+            let preview = run(
+                "site",
+                &DeployConfig {
+                    dry_run: true,
+                    ..config.clone()
+                },
+            )
+            .expect("preview");
+            let planned = &preview.results[0];
+            assert_eq!(planned.status, "planned");
+            assert_eq!(planned.previous_version.as_deref(), Some("1.0.0"));
+            assert_eq!(planned.changes.len(), 2, "{:?}", planned.warnings);
+            let pinned = run(
+                "site",
+                &DeployConfig {
+                    dry_run: true,
+                    expected_version: Some("1.1.0".into()),
+                    ..config.clone()
+                },
+            )
+            .expect("pinned preview");
+            assert_eq!(pinned.results[0].local_version.as_deref(), Some("1.1.0"));
+            assert_eq!(pinned.results[0].deployed_ref.as_deref(), Some("v1.1.0"));
+            assert!(!attempts.exists(), "read-only commands must not apply");
+            let error = run(
+                "site",
+                &DeployConfig {
+                    dry_run: true,
+                    requested_ref: Some("main".into()),
+                    ..config.clone()
+                },
+            )
+            .expect_err("command strategy rejects exact refs");
+            assert!(error.message.contains("does not support --ref"), "{error}");
+
+            for (response_text, exit, status, failed) in [
+                ("75\n", 75, "deferred", 0),
+                ("42\n", 42, "failed", 1),
+                ("0\n", 0, "applied_unverified", 1),
+                ("0 1.3.0\n", 0, "deployed", 0),
+            ] {
+                std::fs::write(&response, response_text).expect("host response");
+                let result = run("site", &config).expect("deployment result");
+                let row = &result.results[0];
+                assert_eq!(row.status, status, "{:?}", row.error);
+                assert_eq!(row.deploy_exit_code, Some(exit));
+                assert_eq!(result.summary.failed, failed);
+                assert_eq!(result.exit_code(), failed as i32);
+                assert!(row.artifact_path.is_none());
+                if status == "failed" {
+                    let error = row.error.as_deref().expect("failure evidence");
+                    assert!(error.contains("updater-output") && error.contains("updater-error"));
+                }
+                if status == "deployed" {
+                    assert_eq!(row.remote_version.as_deref(), Some("1.3.0"));
+                    assert_eq!(row.previous_version, planned.previous_version);
+                    assert_eq!(row.changes.len(), planned.changes.len());
+                }
+            }
+            assert_eq!(
+                std::fs::read_to_string(&attempts).expect("apply log"),
+                "1.2.0\n".repeat(4)
+            );
+            let current = run("site", &config).expect("current install");
+            assert!(current.results.is_empty());
+        });
     }
 
     #[test]

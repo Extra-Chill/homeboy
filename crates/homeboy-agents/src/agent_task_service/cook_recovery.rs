@@ -4195,14 +4195,14 @@ mod tests {
     use super::*;
 
     /// #20304: a publication re-verification whose gate never executed fails
-    /// the publish step with the gate's cause and an actionable recovery
-    /// state, never the generic red-gate refusal, and stays retryable.
+    /// the publish step with the gate's cause and recovery command, never the
+    /// generic red-gate refusal, and stays retryable.
     #[test]
     fn blocked_publication_reverification_names_its_cause_and_recovery_state() {
         use homeboy_core::gate::{HomeboyGateKind, HomeboyGateResult, HomeboyGateStatus};
         let cause =
             "Lab gate did not execute: [runner.lab_transport_failure] stage admission; retryable";
-        let gates = vec![HomeboyGateResult::new(
+        let blocked = vec![HomeboyGateResult::new(
             "gate-1",
             "1-verify-0924c888.txt",
             HomeboyGateKind::Command,
@@ -4212,8 +4212,16 @@ mod tests {
             "{cause}; {}",
             crate::agent_task_gate::NON_EXECUTION_NEXT_STEP
         ))];
-        let error = crate::agent_task_finalization::validate_reverified_gates(&gates, "run-1")
-            .expect_err("a gate that never executed refuses publication");
+        let target = crate::agent_task_finalization::PublicationTarget {
+            kind: crate::agent_task_finalization::PublicationTargetKind::BaseBranch,
+            branch: "main".to_string(),
+            live_sha: Some("moved-tip".to_string()),
+            behind_by: Some(1),
+            ahead: Some(0),
+        };
+        let error = crate::agent_task_finalization::TargetMove::Unverifiable { blocked }
+            .refusal(&target, "candidate", "run-1")
+            .expect("a gate that never executed refuses publication");
         let (report, exit_code) =
             finish_performed_step(no_step_report("durable_failure", "publish"), Err(error));
         let failure = report.failure.as_ref().unwrap();
@@ -4227,8 +4235,8 @@ mod tests {
         );
         assert!(!message.contains("--regate"), "{message}");
         assert_eq!(
-            failure["details"]["recovery_state"],
-            crate::agent_task_finalization::PUBLICATION_REVERIFICATION_UNAVAILABLE
+            failure["details"]["target_move"]["cause"],
+            "target_move.unverifiable"
         );
         assert_eq!(failure["details"]["blocked_gates"][0]["reason"], cause);
         assert_eq!(
