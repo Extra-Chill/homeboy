@@ -249,9 +249,9 @@ pub(crate) fn run_command_output(
         Commands::Runner(args) if runner::refresh_homeboy_uses_bounded_output(&args) => {
             refresh_homeboy_command_run(args, output_file)
         }
-        Commands::Runner(args) if runner::is_compact_doctor_stdout(&args) => {
+        Commands::Runner(args) if runner::doctor_uses_presentation(&args) => {
             let result = dispatch(Commands::Runner(args), spec, placement);
-            super::runner::doctor::compact_command_run(result.0, result.1)
+            super::runner::doctor::command_run(result.0, result.1)
         }
         Commands::Runner(args) => runner::run_command_output(args),
         Commands::Rig(args) if args.source_list_json() == Some(false) => {

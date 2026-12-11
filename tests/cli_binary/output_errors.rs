@@ -162,6 +162,64 @@ fn local_runner_status_separates_placement_from_lab_connection() {
 }
 
 #[test]
+fn disconnected_runner_health_verdict_is_shared_by_human_stdout_and_json() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    register_lab_runner(dir.path());
+    let run = |args: &[&str]| {
+        homeboy_command()
+            .args(args)
+            .current_dir(dir.path())
+            .env("HOME", dir.path())
+            .output()
+            .expect("run homeboy")
+    };
+
+    let status = run(&["runner", "status", "lab-local"]);
+    assert!(status.status.success());
+    let wire: Value = serde_json::from_slice(&status.stdout).expect("status JSON");
+    let data = &wire["data"];
+    assert_eq!(data["connected"], false);
+    assert_eq!(data["eligible"], false);
+    assert_eq!(data["ineligible_reason"], "not_connected");
+    assert!(data.get("daemon_version").is_some_and(Value::is_null));
+    assert!(data["controller_version"].is_string());
+    assert_eq!(data["healthy"], false);
+
+    let human = run(&["runner", "status", "lab-local", "--human"]);
+    let text = String::from_utf8(human.stdout).expect("status text");
+    let verdict = data["verdict"].as_str().expect("status verdict");
+    assert_eq!(text.lines().last(), Some(verdict));
+    assert_eq!(text.matches(verdict).count(), 1);
+
+    let doctor_args = [
+        "runner",
+        "doctor",
+        "lab-local",
+        "--scope",
+        "lab-offload",
+        "--human",
+    ];
+    let quiet = run(&doctor_args);
+    assert_eq!(quiet.status.code(), Some(1));
+    let text = String::from_utf8(quiet.stdout).expect("doctor text");
+    assert_eq!(text.lines().count(), 1, "{text}");
+    assert!(
+        text.starts_with("lab-local: unhealthy: daemon.recovery ("),
+        "{text}"
+    );
+    assert!(
+        text.contains("; fix: homeboy runner doctor lab-local --full"),
+        "{text}"
+    );
+    assert!(!String::from_utf8_lossy(&quiet.stderr).contains("[runner doctor] probing:"));
+
+    let verbose = run(&[doctor_args.as_slice(), &["--verbose", "--full"]].concat());
+    assert_eq!(verbose.status.code(), Some(1));
+    assert_eq!(String::from_utf8_lossy(&verbose.stdout), text);
+    assert!(String::from_utf8_lossy(&verbose.stderr).contains("[runner doctor] probing:"));
+}
+
+#[test]
 fn explicit_json_path_is_allowed() {
     let dir = tempfile::tempdir().expect("tempdir");
     register_local_runner(dir.path());
@@ -207,7 +265,12 @@ fn homeboy_bin() -> PathBuf {
 
 fn homeboy_command() -> Command {
     let mut command = Command::new(homeboy_bin());
-    command.env("HOMEBOY_NO_UPDATE_CHECK", "1");
+    command
+        .env("HOMEBOY_NO_UPDATE_CHECK", "1")
+        .env_remove("HOMEBOY_CONFIG_ROOT")
+        .env_remove("HOMEBOY_DATA_DIR")
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_DATA_HOME");
     command
 }
 
