@@ -195,10 +195,8 @@ pub(super) fn extension_skipped_results(
                 id: skip.id.clone(),
                 ..Default::default()
             };
-            let mut result = ComponentDeployResult::new_for_project(&component, project, base_path)
-                .with_status("skipped");
-            result.warnings.push(format!("skipped: {}", skip.reason));
-            result
+            ComponentDeployResult::new_for_project(&component, project, base_path)
+                .skipped(skip.skip_reason, &skip.reason)
         })
         .collect()
 }

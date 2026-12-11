@@ -76,11 +76,14 @@ mod cook_continuation;
 /// `agent-task cook-feedback`: record review feedback and queue its consumer.
 mod cook_feedback;
 mod cook_feedback_work;
+mod cook_steer;
 pub use cook_feedback::{
     submit_cook_feedback, submit_cook_gate_feedback, CookFeedbackSubmission,
     COOK_FEEDBACK_RESULT_SCHEMA,
 };
 pub use cook_feedback_work::register_cook_feedback_work;
+pub(crate) use cook_steer::{amend_non_live_prompt, carry_admission_input, execution_mailbox};
+pub use cook_steer::{bind_runner_input, cook_steers, steer_cook};
 mod cook_lineage;
 pub(crate) mod cook_pre_execution;
 mod cook_prior_candidate;

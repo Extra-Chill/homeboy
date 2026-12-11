@@ -1,4 +1,5 @@
 //! Pi's native CLI contract. Process supervision remains in command_runner.
+use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -36,12 +37,23 @@ pub(super) fn command(config: &Value) -> Result<(String, Vec<String>), String> {
                 .and_then(|s| serde_json::from_str::<Value>(&s).ok())
                 .filter(Value::is_array)
         })
-        .unwrap_or(json!(["--mode", "json"]));
+        .unwrap_or(json!([]));
     let args = args
         .as_array()
-        .and_then(|a| a.iter().map(|v| v.as_str().map(str::to_string)).collect())
         .ok_or("executor.config.command_args must be an array of strings when provided.")?;
-    Ok((program, args))
+    let mut normalized = vec!["--mode".into(), "rpc".into()];
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let arg = arg
+            .as_str()
+            .ok_or("executor.config.command_args must contain strings")?;
+        if arg == "--mode" {
+            args.next();
+        } else if !arg.starts_with("--mode=") {
+            normalized.push(arg.to_owned());
+        }
+    }
+    Ok((program, normalized))
 }
 
 pub(super) fn agent_dir(config: &Value, env: &[(String, String)]) -> String {
@@ -123,10 +135,9 @@ pub(super) fn args(
     request: &Value,
     artifacts: &Path,
     mut args: Vec<String>,
-) -> Result<Vec<String>, String> {
+) -> Result<(Vec<String>, String), String> {
     let config = &request["executor"]["config"];
     let task_id = request["task_id"].as_str().unwrap_or_default();
-    let task = safe_segment(task_id);
     if artifacts.as_os_str().is_empty() {
         args.push("--no-session".into());
     } else {
@@ -153,19 +164,7 @@ pub(super) fn args(
         prompt.push_str("\n\n");
         prompt.push_str(&suffix);
     }
-    if prompt.len() > 100 * 1024 {
-        let dir = if artifacts.as_os_str().is_empty() {
-            std::env::temp_dir().join(format!("homeboy-pi-{}", uuid::Uuid::new_v4()))
-        } else {
-            artifacts.to_path_buf()
-        };
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let file = dir.join(format!("{task}-pi-instructions.md"));
-        std::fs::write(&file, prompt).map_err(|e| e.to_string())?;
-        prompt = format!("Your full task instructions are in {}. Read that file first, then carry out the instructions exactly.", file.display());
-    }
-    args.push(prompt);
-    Ok(args)
+    Ok((args, prompt))
 }
 
 /// The prompt suffix asking for the request's declared outputs, if any.
@@ -190,8 +189,8 @@ fn output_instructions(request: &Value) -> String {
 /// The session that did the work can restate or correct it in one turn; a
 /// fresh attempt has to re-read the repository and often fails (#16821).
 /// `invalid` lists `(output, error)` pairs for present-but-invalid outputs and
-/// re-checks the resumed reply. `args` are the first run's arguments, ending
-/// with its prompt; `command` builds each resume process. Any failure leaves
+/// re-checks the resumed reply. `args` are the first run's arguments;
+/// `command` builds each resume process. Any failure leaves
 /// `result` unchanged.
 ///
 /// An output restated for an omission faces the same contract as a first
@@ -307,13 +306,11 @@ fn resume_turn(
             "Your output `{name}` was rejected: {error} Re-emit it corrected; keep everything else."
         ));
     }
-    let mut resume_args = args[..args.len() - 1].to_vec();
-    resume_args.push("--no-tools".into());
-    resume_args.push(format!(
+    let prompt = format!(
         "{}\n\n{}",
         feedback.join("\n"),
         output_instructions(request)
-    ));
+    );
     let task = safe_segment(request["task_id"].as_str().unwrap_or_default());
     let suffix = if turn == 1 {
         String::new()
@@ -321,18 +318,36 @@ fn resume_turn(
         format!("-{turn}")
     };
     let stdout_path = artifacts.join(format!("{task}-pi-resume{suffix}.jsonl"));
-    let Ok(stdout) = std::fs::File::create(&stdout_path) else {
-        return false;
-    };
     let Ok(mut child) = command
-        .args(&resume_args)
-        .stdin(Stdio::null())
-        .stdout(stdout)
+        .args(args)
+        .arg("--no-tools")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
     else {
         return false;
     };
+    let (stdin, stdout) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
+    let reader = std::thread::spawn(move || {
+        let mut retained = std::fs::File::create(stdout_path).ok();
+        let mut stream = String::new();
+        let mut input = Some(stdin);
+        if let Some(stdin) = input.as_mut() {
+            let _ = write_rpc(stdin, "prompt", "initial", &prompt);
+        }
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if let Some(file) = &mut retained {
+                let _ = writeln!(file, "{line}");
+            }
+            if rpc_settled(&line) {
+                input.take();
+            }
+            stream.push_str(&line);
+            stream.push('\n');
+        }
+        stream
+    });
     let deadline = Instant::now() + RESUME_TIMEOUT;
     let status = loop {
         match child.try_wait() {
@@ -345,7 +360,7 @@ fn resume_turn(
             }
         }
     };
-    let stream = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+    let stream = reader.join().unwrap_or_default();
     let resumed = outcome(request, &stream, "", status.code(), "", None);
     let Value::Object(supplied) = resumed.outputs.clone() else {
         return false;
@@ -410,6 +425,71 @@ fn resume_turn(
         });
     }
     true
+}
+
+pub(super) fn write_rpc(
+    out: &mut impl Write,
+    kind: &str,
+    id: &str,
+    text: &str,
+) -> std::io::Result<()> {
+    writeln!(out, "{}", json!({"type": kind, "id": id, "message": text}))
+}
+
+pub(super) fn drive_input(
+    mut stdin: impl Write,
+    prompt: &str,
+    mailbox: Option<&(std::path::PathBuf, String)>,
+    stop: std::sync::mpsc::Receiver<()>,
+    mut settled: impl FnMut(&mut usize) -> bool,
+) {
+    use homeboy_core::provider_input::transaction;
+    if write_rpc(&mut stdin, "prompt", "initial", prompt).is_err() {
+        return;
+    }
+    let mut offset = 0;
+    loop {
+        let done = settled(&mut offset);
+        let messages = mailbox
+            .map(|(root, id)| {
+                transaction(root, id, |box_| {
+                    Ok(if done {
+                        box_.close()
+                    } else {
+                        std::mem::take(&mut box_.pending)
+                    })
+                })
+            })
+            .transpose()
+            .unwrap_or_default()
+            .unwrap_or_default();
+        if done && messages.is_empty() {
+            return;
+        }
+        for message in messages {
+            // A message crossing the settled event starts one more turn in
+            // this session instead of being stranded in an idle steer queue.
+            let kind = if done { "prompt" } else { "steer" };
+            if write_rpc(&mut stdin, kind, &message.id.to_string(), &message.text).is_err() {
+                return;
+            }
+        }
+        if !matches!(
+            stop.recv_timeout(Duration::from_millis(100)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ) {
+            return;
+        }
+    }
+}
+
+pub(super) fn rpc_settled(line: &str) -> bool {
+    serde_json::from_str::<Value>(line).is_ok_and(|event| {
+        event["type"] == "agent_settled"
+            || (event["type"] == "response"
+                && event["command"] == "prompt"
+                && (event["success"] == false || event["data"]["disposition"] == "handled"))
+    })
 }
 
 fn structured_answer(text: &str) -> Option<Value> {
@@ -595,7 +675,7 @@ pub(super) fn outcome(
             "agent_task.pi_no_result",
             "Pi exited without producing an assistant message.".into(),
             if events == 0 {
-                "Pi produced no JSON events; check that command_args include --mode json."
+                "Pi produced no RPC events."
             } else {
                 "Pi produced events but no completed assistant message."
             }

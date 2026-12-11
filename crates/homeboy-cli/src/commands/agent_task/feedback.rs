@@ -67,6 +67,53 @@ pub(crate) fn feedback(args: CookFeedbackArgs) -> CmdResult<Value> {
     Ok((result, 0))
 }
 
+pub(crate) fn steer(args: super::args::SteerArgs) -> CmdResult<Value> {
+    use homeboy::core::provider_input::STEER_PATH;
+    let text = if args.message == "-" {
+        let mut text = String::new();
+        std::io::stdin()
+            .read_to_string(&mut text)
+            .map_err(|error| homeboy::core::Error::internal_io(error.to_string(), None))?;
+        text
+    } else if let Some(path) = args.message.strip_prefix('@') {
+        std::fs::read_to_string(path).map_err(|error| {
+            homeboy::core::Error::internal_io(error.to_string(), Some(path.into()))
+        })?
+    } else {
+        args.message
+    };
+    let mut record = homeboy::agents::agent_task_service::steer_cook(
+        &args.cook_id,
+        std::env::var("USER").unwrap_or_else(|_| "operator".into()),
+        text,
+        |runner, relay| {
+            let response = homeboy::runner::daemon_api_post_json(
+                runner,
+                STEER_PATH,
+                &serde_json::json!(relay),
+            )?;
+            Ok(homeboy::runner::canonical_daemon_body(&response, "provider input")?.clone())
+        },
+    )?;
+    if record["delivery_mode"] == "continuation" {
+        if let Err(error) = wake_feedback_scheduler() {
+            record["scheduler_warning"] = serde_json::json!(error.to_string());
+        }
+    }
+    Ok((record, 0))
+}
+
+pub(super) fn attach_steers(value: &mut Value, cook_id: &str) {
+    if let Ok(store) =
+        homeboy::agents::agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()
+    {
+        let records = homeboy::agents::agent_task_service::cook_steers(&store, cook_id);
+        if !records.is_empty() {
+            value["steers"] = serde_json::json!(records);
+        }
+    }
+}
+
 fn wake_feedback_scheduler() -> homeboy::core::Result<()> {
     use std::process::{Command, Stdio};
 

@@ -272,6 +272,9 @@ pub struct AgentTaskRunRecord {
     /// Provider response identities, in first-use order; never dispatch aliases.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub served_models: Vec<String>,
+    /// Append-only operator steer receipts. Prompt text is not part of this record.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steers: Vec<Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub artifact_refs: Vec<AgentTaskArtifactRef>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -785,6 +788,7 @@ impl AgentTaskRunRecord {
             totals: None,
             tasks: Vec::new(),
             served_models: Vec::new(),
+            steers: Vec::new(),
             artifact_refs: Vec::new(),
             provider_handles: Vec::new(),
             latest_executor_evidence: None,

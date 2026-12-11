@@ -43,7 +43,7 @@ pub use types::{
     compare_deployed_versions, parse_bulk_component_ids, ComponentDeployResult, ComponentStatus,
     DeployConfig, DeployControlPlaneLineage, DeployOrchestrationResult, DeploySummary,
     MultiDeployResult, MultiDeploySummary, PinnedReleaseAsset, PreparedDeployArtifact,
-    PreparedDeployProjection, ProjectDeployResult, ReleaseState, ReleaseStateStatus,
+    PreparedDeployProjection, ProjectDeployResult, ReleaseState, ReleaseStateStatus, SkipReason,
 };
 // `homeboy project status` classifies a component's release state from cached git data.
 pub use planning::calculate_release_state;

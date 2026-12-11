@@ -276,7 +276,7 @@ fn run_deploy(mut args: DeployArgs) -> CmdResult<DeployOutput> {
         .as_deref()
         .map(|path| emit_release_set(path, &project_id, &config, &result))
         .transpose()?;
-    let exit_code = if result.summary.failed > 0 { 1 } else { 0 };
+    let exit_code = result.exit_code();
 
     Ok((
         DeployOutput {

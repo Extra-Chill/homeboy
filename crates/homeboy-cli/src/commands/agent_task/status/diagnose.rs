@@ -654,6 +654,7 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
         };
         value["summary"] = json!(format!("{headline} (slowest gate phase: {slowest}){rest}"));
     }
+    attach_steers(&mut value, &record);
     Ok((value, 0))
 }
 
@@ -688,7 +689,17 @@ fn diagnose_live_cook(record: &AgentTaskRunRecord) -> CmdResult<Value> {
         &mut value,
         Some(homeboy::agents::agent_task_service::cook_summary(record)),
     );
+    attach_steers(&mut value, record);
     Ok((value, 0))
+}
+
+fn attach_steers(value: &mut Value, record: &AgentTaskRunRecord) {
+    super::super::feedback::attach_steers(
+        value,
+        record.metadata["cook_id"]
+            .as_str()
+            .unwrap_or(&record.run_id),
+    );
 }
 
 const UNCLASSIFIED_ROOT_CAUSE: &str = "internal.unexpected";
