@@ -2921,7 +2921,7 @@ mod tests {
     }
 
     #[test]
-    fn cook_admission_retry_reuses_a_passing_preflight_without_a_new_lab_job() {
+    fn cook_preflight_reuse_avoids_a_new_lab_job_on_admission_retry() {
         // #20123: one Cook re-admitting with an unchanged requirement set must
         // not queue another readiness job behind full gates on the Lab.
         struct ReadyRunner {
@@ -3011,6 +3011,7 @@ mod tests {
                 artifacts[0].kind,
                 super::super::preflight_reuse::PREFLIGHT_REUSE_ARTIFACT
             );
+            assert_eq!(artifacts[0].mime.as_deref(), Some("application/json"));
             let evidence = &artifacts[0].metadata_json;
             assert_eq!(evidence["cook_id"], "cook-a");
             assert_eq!(evidence["runner_id"], "reuse-runner");

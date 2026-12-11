@@ -176,7 +176,9 @@ fn record_evidence(
     evidence: serde_json::Value,
 ) -> Result<()> {
     let store = homeboy_core::observation::ObservationStore::open_initialized_at(observation)?;
-    let file = tempfile::NamedTempFile::new()
+    let file = tempfile::Builder::new()
+        .suffix(".json")
+        .tempfile()
         .map_err(|error| Error::internal_io(error.to_string(), None))?;
     serde_json::to_writer(file.as_file(), &evidence)
         .map_err(|error| Error::internal_json(error.to_string(), None))?;
