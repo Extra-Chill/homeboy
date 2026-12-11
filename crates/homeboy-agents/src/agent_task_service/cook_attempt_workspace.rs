@@ -243,9 +243,13 @@ pub(crate) fn checkout_candidate_on_base(
     )?;
     // A candidate whose history carries upstream commits above the base
     // (#19697) contributes only its own delta, replayed onto the base.
-    let advance =
-        crate::agent_task_scheduler::upstream_advance(workspace, &base_sha, &candidate_commit)
-            .map_err(|error| candidate_base_advanced(workspace, error))?;
+    let advance = crate::agent_task_scheduler::upstream_advance(
+        workspace,
+        &base_sha,
+        &candidate_commit,
+        None,
+    )
+    .map_err(|error| candidate_base_advanced(workspace, error))?;
     let target_tree = match advance.as_ref() {
         Some(advance) => crate::agent_task_scheduler::replay_agent_delta(
             workspace,

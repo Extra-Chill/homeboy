@@ -35,6 +35,7 @@ pub(super) fn reverify(
         &options.path,
         &candidate,
         live_base,
+        options.head.as_deref(),
         &options.commit_message,
         &dates,
     )?;
@@ -146,6 +147,7 @@ pub(super) fn disjoint_publication(
         &options.path,
         &candidate,
         live_base,
+        options.head.as_deref(),
         &options.commit_message,
         &dates,
     )?;

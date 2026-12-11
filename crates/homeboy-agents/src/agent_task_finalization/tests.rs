@@ -141,12 +141,13 @@ impl AgentTaskPrFinalizationBackend for MockBackend {
         _path: &str,
         _candidate: &crate::agent_task::AgentTaskCandidate,
         _parent: &str,
+        _head: Option<&str>,
         _message: &str,
         _dates: &(String, String),
     ) -> Result<String> {
         if self.real_git {
             return RealAgentTaskPrFinalizationBackend
-                .publish_tree(_path, _candidate, _parent, _message, _dates);
+                .publish_tree(_path, _candidate, _parent, _head, _message, _dates);
         }
         self.committed = true;
         self.commit_calls += 1;
