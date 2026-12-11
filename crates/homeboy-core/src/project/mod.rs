@@ -138,6 +138,12 @@ pub struct Project {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deployment_provenance: Option<DeploymentProvenancePolicy>,
 
+    /// Where a default deploy (no `--ref`, `--head`, or `--tagged`) takes each
+    /// attached artifact component from. `release` installs the component's
+    /// own latest published release asset instead of building its checkout.
+    #[serde(default, skip_serializing_if = "ProjectDeploySource::is_checkout")]
+    pub deploy_source: ProjectDeploySource,
+
     /// Lifecycle hooks declared on the deploy target itself, rather than on a
     /// component or an extension.
     ///
@@ -152,6 +158,24 @@ pub struct Project {
     /// every component or smuggled into a generic extension.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub hooks: HashMap<homeboy_extension_contract::HookEvent, Vec<String>>,
+}
+
+/// Source a project's default deploy installs components from.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectDeploySource {
+    /// Build each component from its configured checkout (latest tag).
+    #[default]
+    Checkout,
+    /// Install each component's latest published release asset, resolved from
+    /// its own `<component-id>-vX.Y.Z` tag namespace on its repository.
+    Release,
+}
+
+impl ProjectDeploySource {
+    pub fn is_checkout(&self) -> bool {
+        *self == Self::Checkout
+    }
 }
 
 /// Project-scoped deployment source policy.

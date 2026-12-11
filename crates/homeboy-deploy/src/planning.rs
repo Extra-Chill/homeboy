@@ -239,7 +239,7 @@ pub(super) fn local_deploy_version(component: &Component) -> Option<String> {
     })
 }
 
-fn plan_outdated_steps(
+pub(super) fn plan_outdated_steps(
     all_components: &[Component],
     remote_versions: &HashMap<String, String>,
 ) -> Vec<PlanStep> {
