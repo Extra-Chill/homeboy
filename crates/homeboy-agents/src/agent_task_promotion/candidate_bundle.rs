@@ -264,8 +264,9 @@ pub(crate) fn fetch_run_candidates(
                 if spans.span("promote.acquire").is_some() {
                     return Ok(());
                 }
-                let event_terminal = crate::agent_task_lifecycle::RunnerJobTerminal::of(record)
-                    .and_then(|terminal| terminal.result)
+                let event_terminal = record
+                    .runner_job_terminal()
+                    .and_then(|terminal| terminal.result.as_ref())
                     .map(|result| result.timestamp_ms)
                     // An untyped legacy event carries no timestamp.
                     .filter(|ms| *ms > 0)

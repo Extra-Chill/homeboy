@@ -228,7 +228,7 @@ fn store_repair_closes_orphaned_promotion_progress_of_settled_runs() {
     let version: i64 = db
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 3);
+    assert_eq!(version, 4);
     // The repair runs once: a later open leaves the rows as they are.
     let live = store.read_record("live-promotion").unwrap();
     let raw =
@@ -238,6 +238,166 @@ fn store_repair_closes_orphaned_promotion_progress_of_settled_runs() {
     store.open_observation_initialized().unwrap();
     assert_eq!(store.read_record("live-promotion").unwrap(), live);
     assert_eq!(raw.get_run("unsettled").unwrap().unwrap(), unsettled);
+}
+
+#[test]
+fn runner_job_terminal_and_other_legacy_run_payloads_migrate_once() {
+    use crate::orchestration::{LifecycleStoreLookup, OrchestrationService};
+    use homeboy_control_plane_contract::RunId;
+    use homeboy_core::api_jobs::{JobEvent, JobEventKind, RunnerJobTerminal};
+    use rusqlite::{params, Connection};
+    use serde_json::Value;
+
+    let context = homeboy_core::test_support::HermeticTestContext::new();
+    let store = AgentTaskLifecycleStore::new(context.path_roots());
+    let db_path = store.observation_db_path();
+    for id in ["runner", "evidence", "receipt", "current"] {
+        let mut attempt = record(&store, id, id);
+        attempt.set_state_for_test(if id == "runner" {
+            RunExecutionState::Failed
+        } else {
+            RunExecutionState::Succeeded
+        });
+        store.write_record(&attempt).unwrap();
+    }
+    let db = Connection::open(db_path).unwrap();
+    // Put legacy records on both sides of a batch boundary.
+    db.execute_batch(
+        "WITH RECURSIVE pages(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM pages WHERE n<32)
+         INSERT INTO runs(id, kind, started_at, status)
+         SELECT 'filler-' || n, 'test', '2026-08-13', 'pass' FROM pages",
+    )
+    .unwrap();
+    let raw = |id: &str| -> String {
+        db.query_row(
+            "SELECT metadata_json FROM runs WHERE id = ?1",
+            [id],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+    let seed = |id: &str, path: &str, payload: Value| {
+        db.execute(
+            "UPDATE runs SET metadata_json = json_set(metadata_json, ?1, json(?2)) WHERE id = ?3",
+            params![path, payload.to_string(), id],
+        )
+        .unwrap();
+    };
+    let job_id = uuid::Uuid::new_v4();
+    let mut events = (0..120)
+        .map(|sequence| JobEvent {
+            sequence,
+            job_id,
+            kind: JobEventKind::Progress,
+            timestamp_ms: sequence,
+            message: None,
+            data: Some(json!({"command": "runner --workspace /fixture ".repeat(32)})),
+        })
+        .collect::<Vec<_>>();
+    events.push(JobEvent {
+        sequence: 120,
+        job_id,
+        kind: JobEventKind::Result,
+        timestamp_ms: 120,
+        message: None,
+        data: Some(
+            json!({"exit_code": 1, "status": "failed", "stdout": "output\n".repeat(12_000)}),
+        ),
+    });
+    events.push(JobEvent {
+        sequence: 121, job_id, kind: JobEventKind::Error, timestamp_ms: 121, message: None,
+        data: Some(json!({"error": "Runner command failed", "error_details": {"exit_code": 1, "stderr": "missing checkout"}})),
+    });
+    seed(
+        "runner",
+        "$.agent_task_run.metadata.runner_job_events",
+        json!(events),
+    );
+
+    let mut aggregate = succeeded_aggregate(&test_plan());
+    let preview = json!({"format": "text", "text": "line of gate output\n".repeat(1024)});
+    aggregate.outcomes[0].metadata["runner_evidence_projection"] = json!({
+        "digest": {"kind": "stdout", "bytes_read": 16_384, "truncated": true, "content": preview}
+    });
+    seed("evidence", "$.agent_task_aggregate", json!(aggregate));
+
+    let proof = json!({"gates": [
+        {"id": "lint", "evidence": {"stdout": "lint diagnostic\n".repeat(1024)}},
+        {"id": "test", "evidence": {"stdout": "test progress\n".repeat(1024)}}
+    ]});
+    let receipt = json!({
+        "schema": crate::agent_task_finalization::AGENT_TASK_PR_FINALIZATION_SCHEMA,
+        "status": "review_ready", "proof": proof,
+        "normalized_gate_results": proof["gates"],
+        "publication_intent": {"action": "create", "proof": proof},
+        "publication_proof": {"status": "review_ready", "proof": proof}
+    });
+    seed(
+        "receipt",
+        "$.agent_task_run.metadata.cook_delivery.artifacts.finalization",
+        receipt.clone(),
+    );
+
+    let ids = ["runner", "evidence", "receipt", "current"];
+    let before = ids.map(raw);
+    db.pragma_update(None, "user_version", 3).unwrap();
+
+    // A normal status open applies pending data repairs before decoding.
+    let runner = crate::agent_task_lifecycle::status_in_store(&store, "runner").unwrap();
+    let after = ids.map(raw);
+    for (before, after) in before[..3].iter().zip(&after[..3]) {
+        assert!(after.len() < before.len() / 2);
+    }
+    assert_eq!(after[3], before[3]);
+    assert_eq!(
+        runner.runner_job_terminal(),
+        Some(&RunnerJobTerminal::compact_from_events(&events))
+    );
+    assert!(runner.metadata.get("runner_job_events").is_none());
+    let blocker = crate::orchestration::runner_job_failure_blocker(&runner).unwrap();
+    assert_eq!(
+        blocker.message,
+        "Runner command failed (exit 1): missing checkout"
+    );
+
+    let stored = store.read_aggregate("evidence").unwrap();
+    assert!(
+        stored.outcomes[0].metadata["runner_evidence_projection"]["digest"]["content"]
+            ["metadata_payload"]
+            .is_object()
+    );
+    let service = OrchestrationService::new(LifecycleStoreLookup::new(store.clone()));
+    let review = |id| {
+        service
+            .review(&RunId::new(id).unwrap(), &Default::default())
+            .unwrap()
+    };
+    assert_eq!(
+        review("evidence").evidence["aggregate"]["outcomes"][0]["metadata"]
+            ["runner_evidence_projection"]["digest"]["content"],
+        preview
+    );
+    let record = store.read_record("receipt").unwrap();
+    let stored = &record.metadata["cook_delivery"]["artifacts"]["finalization"];
+    assert!(stored.get("normalized_gate_results").is_none());
+    assert!(stored["publication_intent"].get("proof").is_none());
+    assert!(stored["publication_proof"].get("proof").is_none());
+    assert_eq!(
+        review("receipt").evidence["record"]["metadata"]["cook_delivery"]["artifacts"]
+            ["finalization"],
+        receipt
+    );
+
+    db.execute_batch(
+        "CREATE TRIGGER reject_migration_update BEFORE UPDATE ON runs
+         BEGIN SELECT RAISE(ABORT, 'migration rewrote a current row'); END;",
+    )
+    .unwrap();
+    assert!(store.open_observation_readonly().unwrap().is_readonly());
+    // Even if interrupted before marking completion, re-scanning is a no-op.
+    db.pragma_update(None, "user_version", 3).unwrap();
+    assert!(store.open_observation_readonly().unwrap().is_readonly());
+    assert_eq!(ids.map(raw), after);
 }
 
 #[test]

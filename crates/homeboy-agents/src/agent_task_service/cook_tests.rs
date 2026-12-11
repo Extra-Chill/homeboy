@@ -1270,10 +1270,14 @@ fn unprojected_successful_runner_result_does_not_rerun_the_provider() {
                     metadata.retain(|key, _| !key.starts_with("cancel"));
                 }
                 record.metadata["runner_job_status"] = serde_json::json!("succeeded");
-                record.metadata["runner_job_events"] = serde_json::json!([
-                    {"kind": "progress", "data": {"phase": "running"}},
-                    {"kind": "result", "data": {"exit_code": 0, "stdout": "{unparseable"}},
-                ]);
+                record.observe_runner_job_events(&[homeboy_core::api_jobs::JobEvent {
+                    sequence: 1,
+                    job_id: uuid::Uuid::nil(),
+                    kind: homeboy_core::api_jobs::JobEventKind::Result,
+                    timestamp_ms: 0,
+                    message: None,
+                    data: Some(serde_json::json!({"exit_code": 0, "stdout": "{unparseable"})),
+                }]);
             })
             .unwrap();
             let record = agent_task_lifecycle::reconcile_status(&run_id).unwrap();
@@ -1318,27 +1322,24 @@ fn a_resource_guard_stop_before_the_aggregate_fails_the_attempt_without_transpor
                 metadata.retain(|key, _| !key.starts_with("cancel"));
             }
             record.metadata["runner_job_status"] = serde_json::json!("failed");
-            record.metadata["runner_job_events"] = serde_json::json!([{
-                "kind": "result",
-                "data": {
-                    "exit_code": 137,
-                    "metrics": {
-                        "isolation": "cgroup",
-                        "guard_violation": {
-                            "reason": "memory_limit_exceeded",
-                            "message": "runner job cgroup hit its kernel limit",
-                            "rss_bytes": 17_179_869_184_u64,
-                            "rss_limit_bytes": 17_179_869_184_u64,
-                            "process_count": 41,
-                            "process_count_limit": 1024,
-                            "top_processes": [
-                                {"name": "rustc", "count": 30},
-                                {"name": "cc", "count": 9}
-                            ]
-                        }
+            record.metadata["runner_failure_diagnostics"] = serde_json::json!({
+                "exit_code": 137,
+                "metrics": {
+                    "isolation": "cgroup",
+                    "guard_violation": {
+                        "reason": "memory_limit_exceeded",
+                        "message": "runner job cgroup hit its kernel limit",
+                        "rss_bytes": 17_179_869_184_u64,
+                        "rss_limit_bytes": 17_179_869_184_u64,
+                        "process_count": 41,
+                        "process_count_limit": 1024,
+                        "top_processes": [
+                            {"name": "rustc", "count": 30},
+                            {"name": "cc", "count": 9}
+                        ]
                     }
                 }
-            }]);
+            });
         })
         .unwrap();
         let record = agent_task_lifecycle::reconcile_status(&run_id).unwrap();

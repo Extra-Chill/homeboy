@@ -250,8 +250,8 @@ impl AgentTaskLifecycleStore {
     /// resolution ambient, so a reader opened from injected roots reported
     /// artifacts against a different root than the database it read them from
     /// (#7505).
-    /// On an older v32 store the first lifecycle open repairs legacy Cook
-    /// scheduler payloads before returning the read-only handle.
+    /// On an older v32 store the first lifecycle open repairs legacy run
+    /// payloads before returning the read-only handle.
     pub fn open_observation_readonly(&self) -> Result<ObservationStore> {
         count_observation_open();
         ObservationStore::open_lifecycle_reader_in_roots(&self.roots)
@@ -697,8 +697,8 @@ impl AgentTaskLifecycleStore {
     }
 
     /// The single aggregate read: the aggregate committed with the run's
-    /// SQLite row. The observation database is opened read-only, so this never
-    /// initializes, migrates or re-enters lifecycle projection.
+    /// SQLite row. This uses the lifecycle reader without initializing an
+    /// empty store or re-entering lifecycle projection.
     pub fn read_aggregate(&self, run_id: &str) -> Result<AgentTaskAggregate> {
         let observations = self.open_observation_readonly()?;
         let run = observations.get_run(run_id)?.ok_or_else(|| {

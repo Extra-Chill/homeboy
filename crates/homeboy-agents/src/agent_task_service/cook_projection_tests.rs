@@ -143,9 +143,7 @@ fn resource_guard_stop_becomes_the_cook_result_blocker() {
             "plan_path": "/plan",
             "metadata": {
                 "runner_id": "homeboy-lab",
-                "runner_job_events": [{
-                    "kind": "result",
-                    "data": {
+                "runner_failure_diagnostics": {
                         "exit_code": 1,
                         "metrics": {
                             "guard_violation": {
@@ -158,7 +156,6 @@ fn resource_guard_stop_becomes_the_cook_result_blocker() {
                             }
                         }
                     }
-                }]
             }
         }))
         .expect("record");

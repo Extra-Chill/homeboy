@@ -12,21 +12,16 @@ pub(crate) fn finalization_gates(report: &Value) -> Option<&Vec<Value>> {
 }
 
 /// Restore the historical command output fields without storing another proof
-/// or gate list. Already-expanded reports and other receipt kinds are unchanged.
+/// or gate list. Other receipt kinds do not use the finalization proof contract.
 pub fn render_finalization_report(report: &mut Value) {
     if report["schema"] != super::AGENT_TASK_PR_FINALIZATION_SCHEMA {
         return;
     }
-    if report.get("normalized_gate_results").is_none() {
-        if let Some(gates) = finalization_gates(report).filter(|gates| !gates.is_empty()) {
-            report["normalized_gate_results"] = Value::Array(gates.clone());
-        }
+    if let Some(gates) = finalization_gates(report).filter(|gates| !gates.is_empty()) {
+        report["normalized_gate_results"] = Value::Array(gates.clone());
     }
     for key in ["publication_intent", "publication_proof"] {
-        if report[key].is_object()
-            && report[key].get("proof").is_none()
-            && report["proof"].is_object()
-        {
+        if report[key].is_object() && report["proof"].is_object() {
             report[key]["proof"] = report["proof"].clone();
         }
     }

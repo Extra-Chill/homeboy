@@ -5,6 +5,8 @@ mod runner_job_preparation;
 pub(crate) mod sql_store;
 #[cfg(test)]
 pub(crate) use sql_store::{ACTIVE_JOBS_QUERY, PENDING_STEP_DELIVERY_COUNT_QUERY};
+mod runner_job_terminal;
+pub use runner_job_terminal::{record_runner_guard_diagnostic, RunnerJobTerminal};
 mod store;
 mod summary;
 mod types;

@@ -12,7 +12,7 @@ use homeboy_core::run_lifecycle_record::{
     ProviderRuntimeState, RunExecutionState, RunLifecycleRecord,
 };
 
-pub const AGENT_TASK_PR_FINALIZATION_SCHEMA: &str = "homeboy/agent-task-pr-finalization/v1";
+pub use homeboy_core::observation::store::metadata_payloads::AGENT_TASK_PR_FINALIZATION_SCHEMA;
 pub const AGENT_TASK_PR_FINALIZATION_OUTCOME_SCHEMA: &str =
     "homeboy/agent-task-pr-finalization-outcome/v1";
 pub const AGENT_TASK_PUBLICATION_INTENT_SCHEMA: &str = "homeboy/agent-task-publication-intent/v1";

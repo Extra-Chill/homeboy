@@ -448,7 +448,7 @@ impl ObservationStore {
             readonly: false,
             roots,
         };
-        store.migrate_cook_schedulers()?;
+        store.migrate_lifecycle_payloads()?;
         if maintain_artifacts {
             static RECONCILED_PATHS: std::sync::OnceLock<
                 std::sync::Mutex<std::collections::HashSet<PathBuf>>,
@@ -541,7 +541,7 @@ impl ObservationStore {
                 readonly: false,
                 roots: store.roots.clone(),
             }
-            .migrate_cook_schedulers()?;
+            .migrate_lifecycle_payloads()?;
         }
         Ok(store)
     }

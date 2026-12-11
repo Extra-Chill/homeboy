@@ -5407,7 +5407,7 @@ pub(crate) fn runner_job_failure_blocker(
     record: &AgentTaskRunRecord,
 ) -> Option<ControlPlaneBlocker> {
     const STDERR_TAIL_LINES: usize = 5;
-    let terminal = crate::agent_task_lifecycle::RunnerJobTerminal::of(record)?;
+    let terminal = record.runner_job_terminal()?;
     let data = terminal.error_data()?;
     let details = &data["error_details"];
     let envelope = terminal.error_command_envelope();
@@ -7897,14 +7897,18 @@ mod tests {
                 .accepted("job-1", "2026-01-01T00:01:00Z".to_string()),
             ),
         );
-        snapshot.record.metadata["runner_job_events"] = json!([
-            {"kind": "stdout", "message": "{}"},
-            {"kind": "error", "message": "Remote command failed", "data": {
+        snapshot.record.observe_runner_job_events(&[homeboy_core::api_jobs::JobEvent {
+            sequence: 1,
+            job_id: uuid::Uuid::nil(),
+            kind: homeboy_core::api_jobs::JobEventKind::Error,
+            timestamp_ms: 0,
+            message: None,
+            data: Some(json!({
                 "error": "Remote command failed",
                 "error_code": "remote.command_failed",
                 "error_details": {"exit_code": 20, "stdout": format!("HOMEBOY_PROGRESS {{}}\n{stdout}\n"), "stderr": "HOMEBOY_PROGRESS {}\n"},
-            }},
-        ]);
+            })),
+        }]);
         for summary in [false, true] {
             let blocker = project_snapshot(&snapshot, summary)
                 .unwrap()
@@ -7922,12 +7926,19 @@ mod tests {
         }
 
         // Without an envelope, the error and its stderr tail are the cause.
-        snapshot.record.metadata["runner_job_events"] = json!([
-            {"kind": "error", "data": {
-                "error": "Remote command failed",
-                "error_details": {"exit_code": 2, "stderr": "fatal: no such checkout\n"},
-            }},
-        ]);
+        snapshot
+            .record
+            .observe_runner_job_events(&[homeboy_core::api_jobs::JobEvent {
+                sequence: 1,
+                job_id: uuid::Uuid::nil(),
+                kind: homeboy_core::api_jobs::JobEventKind::Error,
+                timestamp_ms: 0,
+                message: None,
+                data: Some(json!({
+                    "error": "Remote command failed",
+                    "error_details": {"exit_code": 2, "stderr": "fatal: no such checkout\n"},
+                })),
+            }]);
         let blocker = project_snapshot(&snapshot, false).unwrap().blocker.unwrap();
         assert_eq!(
             blocker.message,
@@ -10929,24 +10940,21 @@ mod tests {
             .remove("cook_controller_failure");
         let rss_bytes: u64 = 13_173_456_896;
         let rss_limit_bytes: u64 = 17_179_869_184;
-        failed.metadata["runner_job_events"] = json!([{
-            "kind": "result",
-            "data": {
-                "exit_code": 1,
-                "metrics": {
-                    "guard_violation": {
-                        "reason": "process_count_limit_exceeded",
-                        "message": "runner job resource guard stopped process tree after rss_bytes=13173456896, process_count=141; limits rss_bytes=17179869184, process_count=128",
-                        "rss_bytes": rss_bytes,
-                        "rss_limit_bytes": rss_limit_bytes,
-                        "process_count": 141,
-                        "process_count_limit": 128,
-                        "process_count_limit_source": "default",
-                        "top_processes": [{"name": "rustc", "count": 32}]
-                    }
+        failed.metadata["runner_failure_diagnostics"] = json!({
+            "exit_code": 1,
+            "metrics": {
+                "guard_violation": {
+                    "reason": "process_count_limit_exceeded",
+                    "message": "runner job resource guard stopped process tree after rss_bytes=13173456896, process_count=141; limits rss_bytes=17179869184, process_count=128",
+                    "rss_bytes": rss_bytes,
+                    "rss_limit_bytes": rss_limit_bytes,
+                    "process_count": 141,
+                    "process_count_limit": 128,
+                    "process_count_limit_source": "default",
+                    "top_processes": [{"name": "rustc", "count": 32}]
                 }
             }
-        }]);
+        });
 
         let resource = project_record(&failed, None, None).expect("project guard stop");
         let blocker = resource.blocker.expect("typed blocker");

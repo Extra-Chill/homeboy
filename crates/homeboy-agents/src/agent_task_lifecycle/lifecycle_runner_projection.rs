@@ -781,8 +781,9 @@ pub(crate) fn project_persisted_terminal_runner_events_in_store(
     let Some(runner_job_id) = record.runner_job_id() else {
         return Ok(false);
     };
-    let Some(terminal) =
-        RunnerJobTerminal::of(record).filter(|terminal| terminal.belongs_to(runner_job_id))
+    let Some(terminal) = record
+        .runner_job_terminal()
+        .filter(|terminal| terminal.belongs_to(runner_job_id))
     else {
         return Ok(false);
     };
@@ -832,6 +833,7 @@ pub(crate) fn project_persisted_terminal_runner_events_in_store(
     }
 
     // The stored projection already reached the ledger when it was observed.
+    let terminal = terminal.clone();
     project_terminal_runner_pre_provider_failure_in_store(lifecycle_store, record, &terminal, &[])
 }
 
