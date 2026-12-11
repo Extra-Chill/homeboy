@@ -424,6 +424,7 @@ fn manual_finalization_options(
         base: args.base,
         verified_base_sha: args.verified_base_sha,
         head: args.head,
+        published_head_sha: None,
         title,
         cook_form_title: None,
         commit_message,

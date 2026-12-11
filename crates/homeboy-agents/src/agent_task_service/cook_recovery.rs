@@ -2221,17 +2221,17 @@ pub fn published_feedback_candidate(id: &str) -> Result<Option<String>> {
     let Some((_, _, record)) = latest_published_attempt_before(&store, &recipe, u32::MAX)? else {
         return Ok(None);
     };
-    let publication = super::CookDelivery::from_run_metadata(&record.metadata)
-        .and_then(|delivery| delivery.publication);
-    Ok(publication
-        .as_ref()
-        .and_then(|publication| {
-            publication
-                .pushed_sha
-                .clone()
-                .or(publication.commit.clone())
-        })
-        .or_else(|| crate::agent_task_feedback::candidate_sha(&record)))
+    Ok(published_head_sha(&record).or_else(|| crate::agent_task_feedback::candidate_sha(&record)))
+}
+
+/// The head commit `record`'s publication receipt pushed to its PR.
+pub(super) fn published_head_sha(
+    record: &agent_task_lifecycle::AgentTaskRunRecord,
+) -> Option<String> {
+    super::CookDelivery::from_run_metadata(&record.metadata)?
+        .publication?
+        .head_sha()
+        .map(str::to_string)
 }
 
 /// `Ok(None)`: no publication. `Ok(Some(pr))`: a review rework of `pr` is

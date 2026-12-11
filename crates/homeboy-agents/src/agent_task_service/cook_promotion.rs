@@ -2879,6 +2879,7 @@ fn cook_finalization_options_with_receipt(
         base: options.finalization.base.clone(),
         verified_base_sha: Some(verified_base.sha.clone()),
         head: options.finalization.head.clone(),
+        published_head_sha: cook_published_head(store, lifecycle_store, &options.identity.cook_id)?,
         title: pr_title,
         cook_form_title: form_title,
         commit_message,
@@ -2928,6 +2929,23 @@ fn cook_finalization_options_with_receipt(
                 ),
         repository_integrity_evidence: promotion.repository_integrity_evidence.clone(),
     })
+}
+
+/// The commit the Cook's latest publication pushed to its head, from its
+/// durable receipt; `None` before the Cook first publishes.
+fn cook_published_head(
+    store: &super::cook_recipe::CookRecipeStore,
+    lifecycle_store: &agent_task_lifecycle::AgentTaskLifecycleStore,
+    cook_id: &str,
+) -> Result<Option<String>> {
+    if !store.recipe_exists(cook_id) {
+        return Ok(None);
+    }
+    let recipe = store.load_recipe(cook_id)?;
+    Ok(
+        super::cook_recovery::latest_published_attempt(lifecycle_store, &recipe)?
+            .and_then(|(_, record)| super::cook_recovery::published_head_sha(&record)),
+    )
 }
 
 /// Source relationships for the Cook PR: the task's source refs mapped against

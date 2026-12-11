@@ -313,6 +313,10 @@ pub struct AgentTaskPrFinalizationOptions {
     /// Immutable commit SHA recorded before the declared verification gates ran.
     pub verified_base_sha: Option<String>,
     pub head: Option<String>,
+    /// The commit this Cook's latest durable publication receipt pushed to its
+    /// head; `None` when it never published. A live head at exactly this commit
+    /// is the Cook's own, so finalization targets the base branch (#20405).
+    pub published_head_sha: Option<String>,
     pub title: String,
     /// Validated Cook form title when no operator title was supplied.
     pub cook_form_title: Option<String>,
