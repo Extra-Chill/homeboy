@@ -555,8 +555,9 @@ Pre-defined multi-step and repeating agent work (a command gate that launches a 
 - `transport.chat_state_required: false`, making Homeboy the source of truth.
 
 Runner evidence links identify individual entries. `homeboy runs evidence`
-shows their retained previews; older runs that did not retain the original
-content can only show the evidence reference and its provenance.
+loads the retained, redacted previews from the content-addressed artifact store
+on demand. Older inline previews still render; if no preview was retained,
+only the evidence reference and its provenance are available.
 
 This is the terminal/daemon-owned review surface for fleet cooking. A chat UI
 should submit, poll, render, and call these commands rather than

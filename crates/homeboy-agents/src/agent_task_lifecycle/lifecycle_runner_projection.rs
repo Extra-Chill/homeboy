@@ -293,7 +293,7 @@ pub(crate) fn reconcile_runner_job_snapshot_in_store(
         // when it proves the same controller run rather than losing its patch.
         if let Some(event) = terminal_runner_lifecycle_event(record, &snapshot.events)? {
             let aggregate = projected_runner_aggregate(record, &event.aggregate);
-            if lifecycle_store.read_aggregate(&record.run_id).ok().as_ref() != Some(&aggregate) {
+            if !matches_committed_runner_aggregate(lifecycle_store, &record.run_id, &aggregate) {
                 project_terminal_runner_lifecycle_event_in_store(
                     lifecycle_store,
                     record,
@@ -535,7 +535,7 @@ pub fn project_terminal_runner_result_in_store(
     }
     if let Some(event) = terminal_runner_lifecycle_event(&record, &snapshot.events)? {
         let aggregate = projected_runner_aggregate(&record, &event.aggregate);
-        if lifecycle_store.read_aggregate(&record.run_id).ok().as_ref() == Some(&aggregate) {
+        if matches_committed_runner_aggregate(lifecycle_store, &record.run_id, &aggregate) {
             return Ok(false);
         }
         project_terminal_runner_lifecycle_event_in_store(
@@ -793,13 +793,16 @@ pub(crate) fn project_persisted_terminal_runner_events_in_store(
     } {
         validate_terminal_child_event_identity(record, &event)?;
         let aggregate = projected_runner_aggregate(record, &event.aggregate);
-        if lifecycle_store.read_aggregate(&record.run_id).ok().as_ref() == Some(&aggregate) {
+        if matches_committed_runner_aggregate(lifecycle_store, &record.run_id, &aggregate) {
             // Older records can still carry a full result after projection.
             // Recheck both the revision and aggregate under the store lock.
             if let Some(compacted) = lifecycle_store.mutate_record(&record.run_id, |stored| {
                 if stored.revision != record.revision
-                    || lifecycle_store.read_aggregate(&stored.run_id).ok().as_ref()
-                        != Some(&aggregate)
+                    || !matches_committed_runner_aggregate(
+                        lifecycle_store,
+                        &stored.run_id,
+                        &aggregate,
+                    )
                 {
                     return false;
                 }
@@ -1058,6 +1061,25 @@ fn record_verified_lab_placement_outcome(record: &mut AgentTaskRunRecord) -> Res
         })?,
     );
     Ok(())
+}
+
+/// Compare the transport snapshots and stored references by content identity,
+/// without reading evidence blobs during reconciliation.
+fn matches_committed_runner_aggregate(
+    lifecycle_store: &AgentTaskLifecycleStore,
+    run_id: &str,
+    aggregate: &AgentTaskAggregate,
+) -> bool {
+    use homeboy_core::observation::store::metadata_payloads::normalize_runner_evidence_refs;
+
+    let Ok(mut stored) = lifecycle_store.read_aggregate(run_id) else {
+        return false;
+    };
+    let mut incoming = aggregate.clone();
+    for outcome in stored.outcomes.iter_mut().chain(&mut incoming.outcomes) {
+        normalize_runner_evidence_refs(&mut outcome.metadata);
+    }
+    stored == incoming
 }
 
 fn projected_runner_aggregate(
