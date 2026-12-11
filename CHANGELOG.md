@@ -4,6 +4,16 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.544.6] - 2026-12-11
+
+### Changed
+- store pre-execution runner status and finalization gate evidence once
+
+### Fixed
+- bound declared-base Git fetch by a stall deadline, not a wall clock
+- classify artifact list entries and keep gate logs as showable artifacts
+- make cook --preview a usable dry run
+
 ## [0.544.5] - 2026-12-11
 
 ### Changed
