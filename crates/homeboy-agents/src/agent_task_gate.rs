@@ -1108,6 +1108,9 @@ pub struct AgentTaskGateReport {
     pub cwd: Option<AgentTaskGateCwdEvidence>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_evidence: Option<AgentTaskGateFailureEvidence>,
+    /// Literal statement observed at a failing legacy shell exit, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failing_statement: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub test_result: Option<AgentTaskGateTestResult>,
     /// Cargo filter provenance for reviewer-visible focused gate evidence.
@@ -2005,6 +2008,7 @@ impl AgentTaskGateReport {
             capture: AgentTaskGateCapture::default(),
             cwd: None,
             failure_evidence,
+            failing_statement: None,
             test_result: None,
             cargo_selection: None,
             skip_reason: None,
@@ -2080,6 +2084,7 @@ impl AgentTaskGateReport {
             capture: AgentTaskGateCapture::default(),
             cwd: None,
             failure_evidence: None,
+            failing_statement: None,
             test_result: None,
             cargo_selection: None,
             skip_reason: Some(skip_reason),
@@ -2404,6 +2409,7 @@ use failure_records::*;
 pub(crate) use failure_records::{failure_fingerprint, failure_records};
 
 mod execution;
+mod shell_failure;
 use execution::*;
 pub(crate) use execution::{
     cached_gate, run_declared_test_with_timeout,

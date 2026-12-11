@@ -186,9 +186,10 @@ fn project_gate(
         } else {
             combined
         };
-        let plain = strip_escaped_ansi(&crate::agent_task_review_dossier::plain_text(&combined));
-        meaningful_output_tail(&homeboy_core::redaction::redact_string(&plain))
+        clean_gate_output(&combined)
     });
+    let first_error_line = output_tail.as_deref().and_then(first_error_line);
+    let output_tail = output_tail.as_deref().map(meaningful_output_tail);
     let transport = (unavailable && fenced.is_none())
         .then(|| transport_diagnostic(&gate["lab_receipt"]))
         .flatten();
@@ -261,6 +262,8 @@ fn project_gate(
         "reason": reason,
         "output_tail": output_tail,
         "error_line": error_line,
+        "first_error_line": first_error_line,
+        "failing_statement": revealed.then(|| text("/failing_statement")).flatten(),
         "artifact": gate.pointer("/lab_receipt/artifact_ref").or_else(|| gate.get("artifact_ref")),
     });
     if let Some(log) = gate.get("log_artifact_ref").filter(|_| revealed) {
@@ -279,6 +282,33 @@ fn project_gate(
         }
     }
     failure
+}
+
+fn clean_gate_output(output: &str) -> String {
+    let plain = strip_escaped_ansi(&crate::agent_task_review_dossier::plain_text(output));
+    homeboy_core::redaction::redact_string(&plain)
+}
+
+pub(super) fn first_error_line(output: &str) -> Option<String> {
+    let lines = || {
+        output
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+    };
+    let line = lines()
+        .find(|line| is_failure_output_line(line))
+        .or_else(|| lines().find(|line| reads_as_error(line)))
+        .or_else(|| lines().last())?;
+    Some(homeboy_engine_primitives::text::truncate_chars(
+        line,
+        GATE_ERROR_LINE_MAX_CHARS,
+        "…",
+    ))
+}
+
+pub(super) fn gate_notification_error(output: &str) -> Option<String> {
+    first_error_line(&clean_gate_output(output))
 }
 
 /// Prefer failure headers and their context over later progress/cleanup noise.
@@ -352,14 +382,19 @@ fn last_error_line(tail: &str) -> Option<String> {
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .collect::<Vec<_>>();
-    let is_error = |line: &&&str| {
-        let lower = line.to_ascii_lowercase();
-        ["fatal", "error", "fail", "panicked"]
-            .iter()
-            .any(|marker| lower.contains(marker))
-    };
-    let line = lines.iter().rev().find(is_error).or_else(|| lines.last())?;
+    let line = lines
+        .iter()
+        .rev()
+        .find(|line| reads_as_error(line))
+        .or_else(|| lines.last())?;
     Some(line.chars().take(GATE_ERROR_LINE_MAX_CHARS).collect())
+}
+
+fn reads_as_error(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    ["fatal", "error", "fail", "panicked"]
+        .iter()
+        .any(|marker| lower.contains(marker))
 }
 
 /// Maximum failing test ids surfaced on the failure projection.

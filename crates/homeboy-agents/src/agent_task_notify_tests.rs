@@ -306,6 +306,46 @@ fn disconnected_lab_notification_names_connect_then_regate() {
     assert!(body.contains("homeboy agent-task recover cook-abc --regate"));
 }
 
+/// #20630: without an isolated statement, a red gate is named by its label and
+/// its first error line, never by the flattened program.
+#[test]
+fn gate_failed_notification_names_the_gate_label_and_first_error_line() {
+    let promotion = serde_json::from_value(json!({
+        "status": "gate_failed",
+        "source": {"kind": "aggregate", "task_id": "task", "run_id": "run-1"},
+        "to_worktree": "fixture", "target": {"worktree": "fixture", "path": "/fixture"},
+        "candidate": null,
+        "deterministic_gates": [{"id": "gate-1", "status": "failed", "label": "verify.sh",
+            "command": ["sh", "-c", "npm ci\nnpx tsc\nnpx eslint ."], "exit_code": 1,
+            "stdout": "added 12 packages\n",
+            "stderr": "Error: all files matched by 'src' are ignored\nError: later noise\n"}],
+        "operator_notification": {"status": "completed", "message": "red"}
+    }))
+    .unwrap();
+    let mut failed = report("gate_failed", None);
+    failed.stop_reason =
+        Some("Cook stopped without publishing: npm ci npx tsc npx eslint .".into());
+    failed
+        .attempts
+        .push(crate::agent_task_service::AgentTaskCookAttemptReport {
+            attempt: 1,
+            run_id: "run-1".into(),
+            run_state: "failed".into(),
+            promotion: Some(promotion),
+            feedback: None,
+        });
+    let body = terminal_payload(&failed, None, 1).render_body();
+    assert!(
+        body.contains("Stop reason: gate_failed: verify.sh#1"),
+        "{body}"
+    );
+    assert!(
+        body.contains("Error: Error: all files matched by 'src' are ignored"),
+        "{body}"
+    );
+    assert!(!body.contains("npx tsc"), "{body}");
+}
+
 #[test]
 fn rotation_exhaustion_notification_preserves_the_terminal_cause() {
     let mut report = report("provider_failure", None);

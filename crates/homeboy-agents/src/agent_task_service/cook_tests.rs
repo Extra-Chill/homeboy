@@ -4701,7 +4701,7 @@ impl CandidateAdoptionFixture {
 }
 
 #[test]
-fn workflow_siblings_stop_on_one_red_baseline_without_dispatch() {
+fn baseline_notification_names_the_third_verify_command_and_its_first_error() {
     homeboy_core::test_support::with_isolated_home(|home| {
         let (_remote, _source, root, destination) = behind_explicit_cwd_destination();
         let _capacity =
@@ -4710,7 +4710,9 @@ fn workflow_siblings_stop_on_one_red_baseline_without_dispatch() {
             );
         let counter = home.path().join("baseline-counter");
         let base = homeboy_core::git::head_sha(&destination).unwrap();
-        let command = "echo run >> \"$BASELINE_COUNTER\"; echo fixture-red >&2; exit 1".to_string();
+        let third =
+            r#"sh -c 'echo run >> "$BASELINE_COUNTER"; echo "$BASELINE_ERRORS" >&2; exit 1'"#;
+        let command = format!("echo first-step\necho second-step\n{third}");
         let dispatches = Arc::new(AtomicUsize::new(0));
         let lifecycle = test_lifecycle_store();
         let recipes = CookRecipeStore::for_lifecycle_store(&lifecycle);
@@ -4730,11 +4732,13 @@ fn workflow_siblings_stop_on_one_red_baseline_without_dispatch() {
             options.identity.initial_plan.tasks[0].metadata =
                 serde_json::json!({"worktree_provision": {"kind": "explicit_cwd"}});
             options.gates.verify = vec![command.clone()];
-            options
-                .gates
-                .gate_environment
-                .variables
-                .insert("BASELINE_COUNTER".into(), counter.display().to_string());
+            options.gates.gate_environment.variables.extend([
+                ("BASELINE_COUNTER".into(), counter.display().to_string()),
+                (
+                    "BASELINE_ERRORS".into(),
+                    "Error: fixture-red\nError: cleanup failed".into(),
+                ),
+            ]);
             options.gates.hydrate_dependencies = false;
             options.gates.gate_environment.hydrate_dependencies = false;
             let result = super::super::CookService::run(
@@ -4753,12 +4757,22 @@ fn workflow_siblings_stop_on_one_red_baseline_without_dispatch() {
                 "{:#?}",
                 result.value
             );
-            let reason = result.value.stop_reason.unwrap();
+            let payload = crate::agent_task_notify::terminal_payload(&result.value, None, 1);
+            let body = payload.render_body();
             assert!(
-                reason.starts_with(&format!("baseline red: {command} on {base}")),
+                body.contains(&format!("Stop reason: baseline_red: {third}")),
+                "{body}"
+            );
+            assert!(body.contains("Error: Error: fixture-red"), "{body}");
+            assert!(!body.contains("cleanup failed"), "{body}");
+            assert!(!serde_json::to_string(&payload)
+                .unwrap()
+                .contains("first-step"));
+            let reason = result.value.stop_reason.as_deref().unwrap();
+            assert!(
+                reason.starts_with(&format!("baseline red: {third} on {base}")),
                 "{reason}"
             );
-            assert!(reason.ends_with("fixture-red"), "{reason}");
             let attempt = lifecycle
                 .read_record(result.value.latest_run_id.as_deref().unwrap())
                 .unwrap();

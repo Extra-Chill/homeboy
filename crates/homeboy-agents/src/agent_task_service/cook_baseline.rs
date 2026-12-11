@@ -792,18 +792,39 @@ pub(super) fn has_base_gates(gates: &VerifyGateOptions) -> bool {
 
 pub(super) fn baseline_red_reason(gate: &Value, base_sha: &str) -> Option<String> {
     (gate["status"] == "baseline_red").then(|| {
-        let command = gate["command"].as_str().unwrap_or("gate");
-        let line = gate["summary_line"]
-            .as_str()
-            .or_else(|| first_output_line(gate["facts"]["output_tail"].as_str()?))
-            .unwrap_or("no output available");
+        let command = baseline_failure_name(gate);
+        let error = baseline_failure_error(gate);
         let exit_code = gate["facts"]["exit_code"].as_i64().unwrap_or(1);
-        format!("baseline red: {command} on {base_sha} (exit {exit_code}): {line}")
+        format!(
+            "baseline red: {command} on {base_sha} (exit {exit_code}): {}",
+            error.as_deref().unwrap_or("no output available")
+        )
     })
 }
 
 fn first_output_line(output: &str) -> Option<&str> {
     output.lines().map(str::trim).find(|line| !line.is_empty())
+}
+
+pub(crate) fn baseline_failure_name(gate: &Value) -> &str {
+    gate["failing_statement"]
+        .as_str()
+        .or_else(|| gate["command"].as_str())
+        .or_else(|| gate["label"].as_str())
+        .or_else(|| gate["gate"].as_str())
+        .unwrap_or("gate")
+}
+
+pub(crate) fn baseline_failure_error(gate: &Value) -> Option<String> {
+    gate["first_error_line"]
+        .as_str()
+        .or_else(|| gate["summary_line"].as_str())
+        .map(str::to_owned)
+        .or_else(|| {
+            let tail = gate["facts"]["output_tail"].as_str()?;
+            super::gate_failure::gate_notification_error(tail)
+                .or_else(|| first_output_line(tail).map(str::to_owned))
+        })
 }
 
 fn admission_identity(
@@ -1184,6 +1205,11 @@ fn observe_base_gates(
                         == crate::agent_task_gate::AgentTaskGateRevealPolicy::FullEvidence;
                 let mut observation = serde_json::json!({
                     "gate": gate_id,
+                    "label": if visible {
+                        crate::agent_task_gate::gate_label(display_command, &gates.input_sources)
+                    } else {
+                        None
+                    },
                     "base_sha": base_sha,
                     "command": if declared.get(index).is_none() { gate.command.join(" ") } else { display_command.to_owned() },
                     "status": if red { "baseline_red" } else if gate.status == AgentTaskGateStatus::Succeeded { "passed" } else { "inconclusive" },
@@ -1193,6 +1219,14 @@ fn observe_base_gates(
                     } else { None },
                     "facts": if reveal_output { payload } else { serde_json::json!({"exit_code": gate.exit_code}) },
                 });
+                if red && reveal_output {
+                    observation["failing_statement"] = serde_json::json!(gate.failing_statement);
+                    observation["first_error_line"] =
+                        serde_json::json!(super::gate_failure::gate_notification_error(&format!(
+                            "{}\n{}",
+                            gate.stdout, gate.stderr
+                        )));
+                }
                 // Cache the reference with the verdict so sibling Cooks can
                 // inspect the original execution without rerunning the gate.
                 if red && reveal_output && store.get_run(holder.run_id)?.is_some() {

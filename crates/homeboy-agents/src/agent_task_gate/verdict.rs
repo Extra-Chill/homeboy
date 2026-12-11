@@ -70,6 +70,7 @@ impl GateVerdict {
         policy: &AgentTaskGateEnvironmentPolicy,
         environment: &AgentTaskGateEnvironment,
         plan: Option<&homeboy_engine_primitives::test_execution::TestExecutionPlan>,
+        original_argv: Option<&[String]>,
     ) -> Option<Self> {
         if BYPASS.with(std::cell::Cell::get) {
             return None;
@@ -114,10 +115,14 @@ impl GateVerdict {
         if !policy.extension_inputs.is_empty() {
             return None;
         }
-        let argv: Vec<_> = std::iter::once(process.get_program())
-            .chain(process.get_args())
-            .map(|arg| arg.to_str())
-            .collect::<Option<_>>()?;
+        // Diagnostic instrumentation is not part of the declared gate identity.
+        let argv: Vec<_> = match original_argv {
+            Some(argv) => argv.iter().map(String::as_str).collect(),
+            None => std::iter::once(process.get_program())
+                .chain(process.get_args())
+                .map(|arg| arg.to_str())
+                .collect::<Option<_>>()?,
+        };
         // This locates storage, not a gate input; agent processes carry it
         // through their isolated per-attempt environment.
         env.remove("HOMEBOY_GATE_VERDICT_DATA_ROOT");
