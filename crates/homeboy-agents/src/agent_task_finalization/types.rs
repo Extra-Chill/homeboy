@@ -131,17 +131,50 @@ pub struct AgentTaskPublicationTarget {
     /// Commits the live base holds beyond the original gated base, when observable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub publication_base_behind_by: Option<u64>,
+    /// How the published commit reconciled with the target's move (#20389).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub publication_base_reverified: Option<bool>,
-    /// Commits the moved target gained, none of which touch a file the
-    /// candidate changes, when re-verification was skipped because the
-    /// delta is disjoint and the merge clean (#20562).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub publication_base_disjoint_commits: Option<u64>,
+    pub publication_base_move: Option<PublicationBaseMove>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+}
+
+/// How publication reconciled with the observed target (#20389).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PublicationBaseMove {
+    /// The target still pointed to the gated base.
+    Unmoved,
+    /// The target advanced by `target_commits` commits disjoint from the
+    /// candidate, so re-verification was skipped (#20562).
+    Disjoint { target_commits: u64 },
+    /// The candidate's gates re-ran green on the moved target.
+    Reverified,
+    /// A manual finalization published on a moved target it did not
+    /// re-verify.
+    NotReverified,
+}
+
+impl PublicationBaseMove {
+    /// The move a recorded publication `target` names, reading publications
+    /// recorded before the move had one kind (`publication_base_reverified`,
+    /// `publication_base_disjoint_commits`).
+    pub(crate) fn of_target(target: &serde_json::Value) -> Option<Self> {
+        if let Ok(recorded) = Self::deserialize(&target["publication_base_move"]) {
+            return Some(recorded);
+        }
+        if let Some(target_commits) = target["publication_base_disjoint_commits"].as_u64() {
+            return Some(Self::Disjoint { target_commits });
+        }
+        match target["publication_base_reverified"].as_bool()? {
+            true => Some(Self::Reverified),
+            false if target["publication_base_sha"] == target["verified_base_sha"] => {
+                Some(Self::Unmoved)
+            }
+            false => Some(Self::NotReverified),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -385,24 +418,6 @@ impl AgentTaskPrDurableRun {
     }
 }
 
-pub struct AgentTaskReverifiedPublication {
-    pub commit_sha: String,
-    pub changed_files: Vec<String>,
-    pub gate_results: Vec<HomeboyGateResult>,
-    pub verified_commands: Vec<crate::agent_task_review_dossier::AgentTaskReviewVerifiedCommand>,
-}
-
-/// The candidate merged onto a moved target without re-running its gates:
-/// the target delta and the candidate's changed files share no path and the
-/// merge is clean (#20562).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AgentTaskDisjointPublication {
-    pub commit_sha: String,
-    pub changed_files: Vec<String>,
-    /// Commits the target gained since the gated base.
-    pub target_commits: u64,
-}
-
 pub trait AgentTaskPrFinalizationBackend {
     fn publication_route(&mut self, _path: &str) -> Result<Option<AgentTaskPublicationRoute>> {
         Ok(None)
@@ -496,31 +511,26 @@ pub trait AgentTaskPrFinalizationBackend {
     ) -> Option<(u64, u64)> {
         None
     }
-    /// The commit to push without re-verification when the target moved by
-    /// a delta disjoint from the candidate, or `None` when it must be
-    /// re-verified.
-    fn disjoint_publication(
+    /// Reconcile the gated candidate, published as `original_commit` on
+    /// `gated_base`, with the live publication `target` (#20389).
+    #[allow(clippy::too_many_arguments)]
+    fn reconcile_with_target(
         &mut self,
         _options: &AgentTaskPrFinalizationOptions,
-        _gated_base: &str,
-        _live_base: &str,
+        target: &super::PublicationTarget,
+        _candidate: &crate::agent_task::AgentTaskCandidate,
+        gated_base: &str,
         _original_commit: &str,
-    ) -> Result<Option<AgentTaskDisjointPublication>> {
-        Ok(None)
-    }
-    /// Prepare and verify the exact commit to push when the Cook target has moved.
-    fn reverify_on_publication_base(
-        &mut self,
-        _options: &AgentTaskPrFinalizationOptions,
-        _promotion: &AgentTaskPromotionReport,
-        _live_base: &str,
-        _original_commit: &str,
+        _promotion: Option<&AgentTaskPromotionReport>,
         _lifecycle_store: &crate::agent_task_lifecycle::AgentTaskLifecycleStore,
-    ) -> Result<AgentTaskReverifiedPublication> {
-        Err(homeboy_core::Error::invalid_argument(
-            "publication_base",
-            "publication backend cannot re-verify on the current target tip",
-        ))
+    ) -> Result<super::TargetMove> {
+        match target.moved_from(gated_base) {
+            None => Ok(super::TargetMove::Unmoved),
+            Some(_) => Err(homeboy_core::Error::invalid_argument(
+                "publication_base",
+                "publication backend cannot reconcile with the moved target",
+            )),
+        }
     }
     /// Validates the effective prospective identity before commit mutation.
     fn validate_publication_identity(&mut self, path: &str) -> Result<GitIdentityProof>;

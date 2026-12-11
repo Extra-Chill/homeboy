@@ -247,18 +247,29 @@ fn finalization_on_a_target_containing_the_candidate_supersedes_without_an_alert
             side_effects: Some(CookSideEffects::for_test(
                 move |_, _, _| Ok(promoted.clone()),
                 move |store, _, _, promotion| {
-                    // Finalization's re-verification on the moved target tip.
+                    // Finalization reconciles with the moved target tip.
                     let mut finalization = commit_message_finalization_options("fix");
                     finalization.path.clone_from(&path);
-                    RealAgentTaskPrFinalizationBackend
-                        .reverify_on_publication_base(
-                            &finalization,
-                            promotion,
-                            &tip,
-                            &candidate,
-                            store,
-                        )
-                        .map(|_| panic!("the target already contains the candidate"))
+                    let target = crate::agent_task_finalization::PublicationTarget {
+                        kind: crate::agent_task_finalization::PublicationTargetKind::BaseBranch,
+                        branch: "main".to_string(),
+                        live_sha: Some(tip.clone()),
+                        behind_by: None,
+                        ahead: None,
+                    };
+                    let gated = promotion.candidate.clone().unwrap();
+                    let verdict = RealAgentTaskPrFinalizationBackend.reconcile_with_target(
+                        &finalization,
+                        &target,
+                        &gated,
+                        &gated.base_sha,
+                        &candidate,
+                        Some(promotion),
+                        store,
+                    )?;
+                    Err(verdict
+                        .refusal(&target, &candidate, &finalization.run_id)
+                        .expect("the target already contains the candidate"))
                 },
             )),
             ..CookContext::new(options, Arc::new(UnusedExecutor))
