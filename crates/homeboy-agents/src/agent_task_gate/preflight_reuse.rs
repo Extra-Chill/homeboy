@@ -30,9 +30,7 @@ pub(crate) fn workflow_instance(cook_id: &str) -> Option<String> {
                 .ok()
                 .filter(|instance| !instance.is_empty())
         })
-        .or_else(|| {
-            homeboy_core::workflow::advance::foreach_item_instance(cook_id).map(str::to_owned)
-        })
+        .or_else(|| homeboy_core::workflow::advance::cook_step_instance(cook_id).map(str::to_owned))
 }
 
 pub(crate) fn baseline_scope(cook_id: &str) -> serde_json::Value {

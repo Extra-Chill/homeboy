@@ -17,7 +17,12 @@ use crate::agent_task::{
     AgentTaskArtifact, AgentTaskOutcome, AgentTaskOutcomeStatus, AGENT_TASK_OUTCOME_SCHEMA,
 };
 
+/// How long a base preflight Git command may stay silent before it counts as
+/// stalled. A fetch that keeps reporting progress is not bounded by this.
 const DEFAULT_DECLARED_BASE_GIT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Overall ceiling for one base preflight Git command that keeps progressing,
+/// so a slow but live fetch of a large repository under load still finishes.
+const DECLARED_BASE_GIT_CEILING: Duration = Duration::from_secs(10 * 60);
 const DECLARED_BASE_GIT_TIMEOUT_ENV: &str = "HOMEBOY_GIT_BASE_PREFLIGHT_TIMEOUT_SECS";
 const DECLARED_BASE_GIT_HEARTBEAT: Duration = Duration::from_secs(1);
 const PROXY_ENV_KEYS: [&str; 6] = [
@@ -1575,6 +1580,67 @@ if [ \"$1\" = ls-remote ] && [ $(wc -c < {failures} 2>/dev/null || echo 0) -lt 3
             base.sha,
             homeboy_test_support::git::output(origin.path(), &["rev-parse", "HEAD"])
         );
+    }
+
+    /// #20574: the base fetch is bounded by a stall deadline, not a wall clock.
+    /// A fetch that keeps reporting progress for longer than the stall budget
+    /// succeeds; one that goes silent fails with the retryable transport error.
+    #[cfg(unix)]
+    #[test]
+    fn declared_base_fetch_survives_slow_progress_and_fails_on_stall() {
+        let fixture_dir = tempfile::tempdir().expect("fixture directory");
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let fake_git = |name: &str, fetch: &str| {
+            let dir = fixture_dir.path().join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            write_git_fixture(
+                &dir,
+                &format!(
+                    "#!/bin/sh\ncase \"$1\" in\nls-remote) printf '%s\\trefs/heads/main\\n' {sha} ;;\nfetch) {fetch} ;;\nrev-parse) case \"$*\" in *--quiet*) exit 1 ;; esac; printf '%s\\n' {sha} ;;\n*) exit 2 ;;\nesac\n"
+                ),
+            )
+        };
+        let progressing = fake_git(
+            "progressing",
+            "for i in 1 2 3 4 5 6 7 8 9 10; do echo \"Receiving objects: ${i}0%\" >&2; sleep 0.2; done",
+        );
+        let stalled = fake_git(
+            "stalled",
+            "echo 'Receiving objects: 10%' >&2; exec sleep 30",
+        );
+        let repo = tempfile::tempdir().expect("repo");
+        git(repo.path(), &["init", "-b", "main"]);
+        let stall_budget = Duration::from_millis(1000);
+
+        let started = Instant::now();
+        let base = capture_declared_base_with_git_and_timeout(
+            repo.path(),
+            Some("main"),
+            progressing.to_str().unwrap(),
+            &[],
+            stall_budget,
+        )
+        .expect("a progressing fetch outlives the stall budget")
+        .expect("declared base");
+        assert!(started.elapsed() > stall_budget);
+        assert_eq!(base.sha, sha);
+
+        let error = capture_declared_base_with_git_and_timeout(
+            repo.path(),
+            Some("main"),
+            stalled.to_str().unwrap(),
+            &[],
+            stall_budget,
+        )
+        .expect_err("a silent fetch stalls");
+        assert_eq!(error.retryable, Some(true));
+        let preflight = &error.details["git_base_preflight"];
+        assert_eq!(
+            preflight["retry_disposition"],
+            "retryable_transport_failure"
+        );
+        assert_eq!(preflight["subphase"], "fetch");
+        assert!(error.message.contains("no progress"), "{}", error.message);
     }
 
     /// #20063: Cooks finishing together on one repository coalesce their base
@@ -5041,6 +5107,7 @@ fn fetch_declared_base_sha(
                 git,
                 &[
                     "fetch",
+                    "--progress",
                     "--no-tags",
                     "--no-write-fetch-head",
                     "origin",
@@ -5097,6 +5164,7 @@ fn fetch_declared_base_sha(
                 git,
                 &[
                     "fetch",
+                    "--progress",
                     "--no-tags",
                     "--no-write-fetch-head",
                     "origin",
@@ -5129,10 +5197,16 @@ fn fetch_declared_base_sha(
 
 /// How long a base fetch waits for remote-tracking authority held by a live
 /// sibling: one sibling fetch including its in-place transport retries
-/// (`run_declared_base_git` retries within three deadlines, each attempt
-/// bounded by one more).
+/// (`run_declared_base_git` retries within three stall deadlines, and a
+/// progressing attempt runs up to the overall ceiling).
 fn declared_base_authority_wait(timeout: Duration) -> Duration {
-    timeout * 4
+    declared_base_git_ceiling(timeout) + timeout * 3
+}
+
+/// The wall-clock ceiling for one preflight Git command; never shorter than
+/// its stall deadline.
+fn declared_base_git_ceiling(stall_timeout: Duration) -> Duration {
+    DECLARED_BASE_GIT_CEILING.max(stall_timeout)
 }
 
 /// Whether the remote-tracking ref already names the verified commit and that
@@ -5233,8 +5307,10 @@ fn phase_gerund(phase: &str) -> &'static str {
     }
 }
 
-/// A transient transport failure (deadline, spawn, supervision, resolver) is
-/// retried in place for up to three preflight deadlines, so a DNS or network
+/// `timeout` is a no-progress deadline: an attempt fails once Git stays silent
+/// that long (fetches run with `--progress`), and otherwise runs up to the
+/// overall ceiling. A transient transport failure (stall, ceiling, spawn,
+/// supervision, resolver) is retried in place for up to three stall deadlines, so a DNS or network
 /// blip does not end the Cook's terminal continuation and wait for an operator.
 fn run_declared_base_git(
     worktree_path: &Path,
@@ -5310,14 +5386,16 @@ fn run_declared_base_git_once(
                         None,
                     )
                 })?;
+                let ceiling = declared_base_git_ceiling(timeout);
                 let supervised =
-                    homeboy_core::engine::command::wait_with_bounded_output_supervised(
+                    homeboy_core::engine::command::wait_with_bounded_output_supervised_with_progress(
                         &mut child,
                         homeboy_core::engine::command::DEFAULT_CAPTURE_LIMIT_BYTES,
-                        timeout,
+                        ceiling,
+                        Some(timeout),
                         DECLARED_BASE_GIT_HEARTBEAT,
                         || false,
-                        |_, _| Ok(()),
+                        |_| Ok(()),
                     )
                     .map_err(|error| {
                         declared_base_transport_error(
@@ -5337,10 +5415,20 @@ fn run_declared_base_git_once(
                     let stderr = redact_declared_base_git_diagnostic(&String::from_utf8_lossy(
                         &supervised.output.stderr,
                     ));
-                    let mut problem = format!(
-                        "Git base preflight `{subphase}` exceeded its deadline (budget {}ms)",
-                        timeout.as_millis()
-                    );
+                    let mut problem = if supervised.termination
+                        == homeboy_core::engine::command::SupervisedCommandTermination::NoProgress
+                    {
+                        format!(
+                            "Git base preflight `{subphase}` made no progress within its stall deadline (budget {}ms)",
+                            timeout.as_millis()
+                        )
+                    } else {
+                        format!(
+                            "Git base preflight `{subphase}` exceeded its overall ceiling of {}ms (stall budget {}ms)",
+                            ceiling.as_millis(),
+                            timeout.as_millis()
+                        )
+                    };
                     if !stderr.is_empty() {
                         problem = format!("{problem}: {stderr}");
                     }
