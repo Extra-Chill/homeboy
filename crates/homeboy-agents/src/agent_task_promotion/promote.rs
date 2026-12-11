@@ -5670,16 +5670,7 @@ fn post_apply_report(
             "candidate": candidate,
             "destination_baseline": candidate,
             "gate_feedback_baseline": gate_feedback_baseline,
-            "resume_inputs": {
-                "base_ref": options.base_ref,
-                "task_base_sha": options.task_base_sha,
-                "candidate_ref": options.candidate_ref,
-            },
             "resume_contract": {
-                "resolved_base": verified_base,
-                "candidate_commit": outcome.candidate,
-                "destination": target,
-                "candidate": candidate,
                 "inputs": {
                     "base_ref": options.base_ref,
                     "task_base_sha": options.task_base_sha,
