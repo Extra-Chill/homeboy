@@ -7,7 +7,7 @@ use std::sync::Arc;
 use homeboy_agents::agent_task_gate::placement::{
     require_environment_features, seal_extension_resources_with_features, GateRunnerCapabilities,
     LabGateAdmission, LabGateFreshness, LabGateJobState, LabGateReceipt, LabGateRequest,
-    LabGateSubmittedJob, LabGateTransport, RunnerBuildSkew,
+    LabGateSubmittedJob, LabGateTransport, ReadyLabGateRunner, RunnerBuildSkew,
 };
 use homeboy_agents::agent_task_gate::GateSupervision;
 use homeboy_core::{Error, Result};
@@ -15,6 +15,52 @@ use homeboy_core::{Error, Result};
 struct NativeLabGateTransport;
 
 impl LabGateTransport for NativeLabGateTransport {
+    fn ready_auto_runner(&self, features: &[String]) -> Option<ReadyLabGateRunner> {
+        let preferred = crate::defaults::load_config().lab.preferred_runner;
+        let mut runners = crate::lab_runners().ok()?;
+        runners.sort_by_key(|runner| preferred.as_deref() != Some(runner.id.as_str()));
+        runners.into_iter().find_map(|runner| {
+            // This is a pressure escape hatch, not another route to this host.
+            if runner.kind != crate::RunnerKind::Ssh || runner.workspace_root.is_none() {
+                return None;
+            }
+            let (admission, snapshot) = observe_gate_admission(&runner.id).ok()?;
+            if !admission.accepts_jobs || admission.freshness != LabGateFreshness::Fresh {
+                return None;
+            }
+            if !features.is_empty() {
+                let capabilities =
+                    observe_gate_runner_capabilities(snapshot.status.session.as_ref());
+                require_environment_features(&runner.id, features, &capabilities).ok()?;
+            }
+            let capacity = crate::lab_capacity::observe(&runner, &snapshot.status).ok()?;
+            let budget = capacity.pointer("/capacity/effective_budget")?.as_u64()? as usize;
+            let owners = capacity
+                .pointer("/capacity/active_slots_by_owner")?
+                .as_object()?;
+            let step_slots = owners.values().try_fold(0usize, |total, slots| {
+                Some(total.saturating_add(slots.as_u64()? as usize))
+            })?;
+            let local_slots = capacity.pointer("/capacity/local_gate_holders")?.as_u64()? as usize;
+            let held = snapshot
+                .summary
+                .held_slot_count
+                .or(snapshot.summary.active_job_count)?;
+            let free_slots =
+                budget.saturating_sub(held.max(step_slots).saturating_add(local_slots));
+            let reserve = capacity.get("gate_reserve")?;
+            let slots = reserve.get("slots")?.as_u64()? as usize;
+            let free_slots = if slots > 0 {
+                free_slots.min(slots.saturating_sub(reserve.get("active")?.as_array()?.len()))
+            } else {
+                free_slots
+            };
+            (free_slots > 0).then_some(ReadyLabGateRunner {
+                runner_id: runner.id,
+                free_slots,
+            })
+        })
+    }
     fn recovery_runner(&self) -> Option<String> {
         crate::list().ok()?.into_iter().find_map(|runner| {
             let admission = observe_gate_admission(&runner.id).ok()?.0;

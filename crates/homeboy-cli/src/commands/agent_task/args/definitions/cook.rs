@@ -967,6 +967,7 @@ impl From<VerifyGateArgs> for VerifyGateOptions {
                         .map(|_| homeboy::agents::agent_task_gate::GateTimeoutSource::Component)
                 },
                 lab_runner: args.gate_runner,
+                auto_offload: false,
                 requirements: args.gate_requirements.unwrap_or_default(),
                 mode: match args.gate_environment_mode.as_str() {
                     "replace" => AgentTaskGateEnvironmentMode::Replace,

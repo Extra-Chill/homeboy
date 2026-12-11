@@ -770,7 +770,47 @@ impl LabGateAdmission {
     }
 }
 
+/// A remote runner that can accept a gate now, not merely queue it.
+pub struct ReadyLabGateRunner {
+    pub runner_id: String,
+    pub free_slots: usize,
+}
+
+pub(super) struct AutoLabGatePlacement {
+    pub runner_id: String,
+    pub reason: String,
+}
+
+/// Avoid moving gates for short, ordinary waits in the controller queue.
+const AUTO_GATE_MAX_LOCAL_ETA_SECONDS: u64 = 300;
+
+pub(super) fn auto_lab_placement(
+    observation: homeboy_core::local_gate_admission::LocalGateQueueObservation,
+    ready_runner: impl FnOnce() -> Option<ReadyLabGateRunner>,
+) -> Option<AutoLabGatePlacement> {
+    let trigger = if let Some(load) = observation
+        .load
+        .filter(|load| *load >= observation.max_load)
+    {
+        format!("controller load {load:.1} ≥ {}", observation.max_load)
+    } else {
+        let eta = observation
+            .eta_seconds
+            .filter(|eta| *eta > AUTO_GATE_MAX_LOCAL_ETA_SECONDS)?;
+        format!("local queue ETA {eta}s > {AUTO_GATE_MAX_LOCAL_ETA_SECONDS}s")
+    };
+    let runner = ready_runner().filter(|runner| runner.free_slots > 0)?;
+    Some(AutoLabGatePlacement {
+        runner_id: runner.runner_id,
+        reason: format!("auto: {trigger}, lab free {} → lab", runner.free_slots),
+    })
+}
+
 pub trait LabGateTransport: Send + Sync {
+    /// Find a remote runner eligible for this gate's environment, with free slots.
+    fn ready_auto_runner(&self, _features: &[String]) -> Option<ReadyLabGateRunner> {
+        None
+    }
     /// An admitted runner offered as an alternative to local disk pressure.
     fn recovery_runner(&self) -> Option<String> {
         None
@@ -2446,6 +2486,101 @@ mod tests {
         fs::write(root.join("candidate.txt"), "candidate\n").unwrap();
         homeboy_test_support::git::run(root, &["add", "."]);
         homeboy_test_support::git::run(root, &["commit", "-qm", "candidate"]);
+    }
+
+    #[test]
+    fn auto_cook_gate_routes_under_controller_pressure_and_records_reason() {
+        struct ReadyRunner;
+        impl LabGateTransport for ReadyRunner {
+            fn ready_auto_runner(&self, _: &[String]) -> Option<ReadyLabGateRunner> {
+                Some(ReadyLabGateRunner {
+                    runner_id: "pressure-test-lab".into(),
+                    free_slots: 31,
+                })
+            }
+
+            fn execute(
+                &self,
+                cwd: &Path,
+                request: &LabGateRequest,
+                _: Option<&GateSupervision>,
+            ) -> Result<LabGateReceipt> {
+                assert_eq!(request.runner_id, "pressure-test-lab");
+                execute_with_context(request.clone(), cwd, &runner_context(&request.runner_id))
+            }
+        }
+
+        homeboy_core::test_support::with_isolated_home(|_| {
+            let previous = active_transport();
+            register_lab_gate_transport(Arc::new(ReadyRunner));
+            let temp = tempfile::tempdir().unwrap();
+            repository(temp.path());
+            let policy = AgentTaskGateEnvironmentPolicy {
+                auto_offload: true,
+                isolate_home: true,
+                isolate_xdg: true,
+                hydrate_dependencies: false,
+                ..Default::default()
+            };
+            let run = |load, eta_seconds, auto_offload| {
+                super::super::admission::TEST_QUEUE_OBSERVATION.set(Some(
+                    homeboy_core::local_gate_admission::LocalGateQueueObservation {
+                        load: Some(load),
+                        max_load: 18.0,
+                        eta_seconds,
+                    },
+                ));
+                let result = super::super::execution::run_gate_argv(
+                    temp.path(),
+                    1,
+                    legacy_gate_argv("true"),
+                    "true",
+                    AgentTaskGateVisibility::Visible,
+                    AgentTaskGateRevealPolicy::FullEvidence,
+                    GateExecution {
+                        runtime_tmpdir: None,
+                        timeout: Some(Duration::from_secs(30)),
+                        supervision: None,
+                        baseline_timeout_diagnostic: false,
+                        queued: Duration::ZERO,
+                        cpus: None,
+                    },
+                    &AgentTaskGateEnvironmentPolicy {
+                        auto_offload,
+                        ..policy.clone()
+                    },
+                    &[],
+                    None,
+                );
+                super::super::admission::TEST_QUEUE_OBSERVATION.set(None);
+                result.unwrap()
+            };
+            for (load, eta, auto, reason) in [
+                (
+                    31.66,
+                    None,
+                    true,
+                    Some("auto: controller load 31.7 ≥ 18, lab free 31 → lab"),
+                ),
+                (
+                    1.0,
+                    Some(301),
+                    true,
+                    Some("auto: local queue ETA 301s > 300s, lab free 31 → lab"),
+                ),
+                (1.0, Some(300), true, None),
+                (31.66, None, false, None),
+            ] {
+                let report = run(load, eta, auto);
+                assert_eq!(report.status, AgentTaskGateStatus::Succeeded, "{report:?}");
+                assert_eq!(
+                    report.environment.lab_runner.as_deref(),
+                    reason.map(|_| "pressure-test-lab")
+                );
+                assert_eq!(report.environment.placement_reason.as_deref(), reason);
+            }
+            register_lab_gate_transport(previous);
+        });
     }
 
     /// #20319: a parallel batch of gates materializes and bundles its pinned
