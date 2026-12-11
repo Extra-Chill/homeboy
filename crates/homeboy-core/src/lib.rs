@@ -153,6 +153,7 @@ pub mod placement_policy;
 pub mod plan;
 pub mod process;
 pub mod process_io;
+pub mod provider_input;
 pub mod reaping;
 // product_identity moved to the internal `homeboy-product-identity` crate.
 // Re-exported so `crate::product_identity::*` call sites keep working.

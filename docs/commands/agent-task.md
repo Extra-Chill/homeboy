@@ -427,6 +427,7 @@ Machine-readable `cook`, `recover`, `recover --candidate-ref`, and `status` resp
 | `recover <run-or-cook-id> --candidate-ref <sha>` | Adopt an immutable commit candidate through the recorded cook gates and finalization policy. |
 | `finalize-pr` | Finalize a green manual-finalization candidate. A stopped Cook publishes through `recover`. |
 | `accept <run-id> --verdict accepted\|rejected --token <token> --evidence-ref <ref>` | Record an independently verified acceptance decision for an applied candidate. |
+| `steer <cook-id> --message <text\|@file\|->` | Amend a waiting Cook, steer live Pi, or queue a continuation. |
 | `cook-feedback <cook-id>` | Record review feedback for an existing Cook, or read its feedback ledger with `--status`. |
 
 ### Cook batch
@@ -1754,6 +1755,16 @@ The default is off. `--no-finalize` suppresses
 publication.
 
 ### Cook feedback
+
+Use `homeboy agent-task steer <cook-id> --message 'Also update the migration guide'`
+while a Cook is in flight. Use `--message @notes.md` to read a file or
+`--message -` to read stdin. Before provider start the message is appended to
+the prompt without replacing the attempt or moving it in the queue. A running
+Pi session accepts the message at a turn boundary. If live input is unavailable
+or the attempt has finished while the Cook is still open, `steer` queues the
+message through the Cook feedback ledger. Terminal Cooks reject `steer` and
+suggest a follow-up command. Use `--json` for the receipt; status, diagnose,
+and review evidence show the author, timestamp, state, mode, and SHA-256.
 
 `cook-feedback` records a finding without waiting for Lab or recovery. Resubmit
 identical text with the same author, source and candidate selection to retrieve

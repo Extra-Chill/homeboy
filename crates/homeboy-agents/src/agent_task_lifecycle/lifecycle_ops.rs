@@ -6623,6 +6623,9 @@ pub(crate) fn record_cook_attempt_locked_in_store(
             None,
         ));
     }
+    if attempt == 1 && !lifecycle_store.cook_index_exists(&cook_id) {
+        crate::agent_task_service::carry_admission_input(lifecycle_store, &cook_id, &run_id)?;
+    }
     // The attempt carries what its Cook declared, read from the recipe this
     // lifecycle store owns (#20062).
     let declaration =

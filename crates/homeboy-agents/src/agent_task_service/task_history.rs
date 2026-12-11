@@ -64,6 +64,8 @@ pub struct AgentTaskHistoryEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pr_url: Option<String>,
     pub summary: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub steers: Vec<Value>,
 }
 
 /// A run belongs to a task's history when it was admitted for that task URL
@@ -693,6 +695,7 @@ fn history_entry(record: AgentTaskRunRecord, task_url: Option<String>) -> AgentT
     };
     let cook_id = cook_id(&record).to_owned();
     AgentTaskHistoryEntry {
+        steers: record.steers.clone(),
         kind: if cook_id == record.run_id {
             "cook"
         } else {

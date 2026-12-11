@@ -560,7 +560,7 @@ fn provider_command_env_strips_git_push_credentials() {
 
 #[cfg(unix)]
 #[test]
-fn pi_backend_spawns_pi_directly_without_node_or_stdin_request() {
+fn pi_backend_spawns_pi_directly_and_sends_rpc_prompt() {
     use std::os::unix::fs::PermissionsExt;
     let temp = tempfile::tempdir().unwrap();
     let pi = temp.path().join("pi");
@@ -569,7 +569,8 @@ fn pi_backend_spawns_pi_directly_without_node_or_stdin_request() {
 if [ "$1" = --version ]; then echo 'pi 1.0'; exit; fi
 if [ "$1" = --list-models ]; then echo 'sample-provider test'; exit; fi
 printf '%s\n' "$@" > '{}'
-if read input; then exit 77; fi
+IFS= read -r input || exit 77
+case "$input" in *'"type":"prompt"'*) ;; *) exit 78;; esac
 printf '%s\n' '{{"type":"message_end","message":{{"role":"assistant","stopReason":"stop","content":[{{"type":"text","text":"Native Pi completed."}}]}}}}'
 "#, observed.display())).unwrap();
     std::fs::set_permissions(&pi, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -612,6 +613,6 @@ printf '%s\n' '{{"type":"message_end","message":{{"role":"assistant","stopReason
         "retained report"
     );
     let observed = std::fs::read_to_string(observed).unwrap();
-    assert!(observed.starts_with("--mode\njson\n--session\n"));
+    assert!(observed.starts_with("--mode\nrpc\n--session\n"));
     assert!(observed.contains("native-pi-pi-session.jsonl\n--model\nsample-provider/test\n"));
 }

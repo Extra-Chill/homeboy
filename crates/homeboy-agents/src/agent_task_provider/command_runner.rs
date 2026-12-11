@@ -886,7 +886,7 @@ pub(super) fn run_materialized_provider_command_once(
             )
         }
     };
-    let Some((program, mut args, provider_cwd)) = parts else {
+    let Some((program, args, provider_cwd)) = parts else {
         return failure_outcome(
             request,
             AgentTaskOutcomeStatus::ProviderError,
@@ -999,7 +999,7 @@ pub(super) fn run_materialized_provider_command_once(
         );
     }
 
-    args = match super::pi::args(
+    let (args, mut prompt) = match super::pi::args(
         &serde_json::to_value(&provider_request.request).expect("serializable request"),
         &request.artifacts_path,
         args,
@@ -1017,7 +1017,6 @@ pub(super) fn run_materialized_provider_command_once(
         }
     };
 
-    let input = Vec::new();
     let mut env = match provider_command_env_with_credentials(request, provider, credential_env) {
         Ok(env) => env,
         Err(ProviderCommandEnvError::Secret(error)) => {
@@ -1228,6 +1227,17 @@ pub(super) fn run_materialized_provider_command_once(
         }
     }
 
+    let mailbox = crate::agent_task_service::execution_mailbox(execution);
+    if let Some((root, id)) = &mailbox {
+        if let Err(error) = homeboy_core::provider_input::transaction(root, id, |mailbox| {
+            mailbox.start(true, &mut prompt);
+            Ok(())
+        }) {
+            return failure_outcome(request, AgentTaskOutcomeStatus::ProviderError,
+                AgentTaskFailureClassification::Provider, "agent_task.provider_input_unavailable",
+                error.to_string(), json!({}));
+        }
+    }
     let child = match command_builder.spawn() {
         Ok(child) => child,
         Err(error) => {
@@ -1343,9 +1353,21 @@ pub(super) fn run_materialized_provider_command_once(
         )
     });
 
-    if let Some(mut stdin) = child.take_stdin() {
-        let _ = Write::write_all(&mut stdin, &input);
-    }
+    let (input_done, input_stop) = std::sync::mpsc::channel();
+    let input_worker = child.take_stdin().map(|stdin| {
+        let capture = Arc::clone(&stdout_capture);
+        let mailbox = mailbox.clone();
+        std::thread::spawn(move || {
+            super::pi::drive_input(stdin, &prompt, mailbox.as_ref(), input_stop, |offset| {
+                let capture = capture.lock().expect("stdout capture");
+                let output = capture.full_output.as_deref().unwrap_or_default();
+                let rest = &output[*offset..];
+                let Some(end) = rest.iter().rposition(|byte| *byte == b'\n') else { return false; };
+                *offset += end + 1;
+                String::from_utf8_lossy(&rest[..end]).lines().any(super::pi::rpc_settled)
+            });
+        })
+    });
 
     let liveness_timeout_ms = crate::agent_task_timeout::effective_provider_liveness_timeout_ms(
         request.limits.liveness_timeout_ms,
@@ -1549,6 +1571,16 @@ pub(super) fn run_materialized_provider_command_once(
     };
     let cancellation_acknowledged = containment_cleanup.is_ok();
     containment_report.record(&child, containment_cleanup);
+    drop(input_done);
+    if let Some(worker) = input_worker {
+        let _ = worker.join();
+    }
+    if let Some((root, id)) = &mailbox {
+        let _ = homeboy_core::provider_input::transaction(root, id, |mailbox| {
+            mailbox.close();
+            Ok(())
+        });
+    }
 
     if let Some(reader) = stdout_reader {
         reader.finish(Duration::from_millis(100));

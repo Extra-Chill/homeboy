@@ -437,19 +437,24 @@ fn declared_evidence_reaches_reading_provider_and_changes_candidate_commit() {
         let script = fixtures.path().join("reader.cjs");
         std::fs::write(&script, r#"
 const fs = require('fs'), path = require('path');
-const instructions = process.argv.at(-1);
-const inputs = JSON.parse(instructions.trim().split('\n').pop());
-if (inputs.length !== 2 || inputs.some(i => !i.read_only)) throw Error('missing read-only locations');
-if (instructions.includes('DO_NOT_FORWARD')) throw Error('private config leaked into instructions');
-const values = inputs.map(input => {
-  const file = fs.statSync(input.path).isDirectory() ? path.join(input.path, 'member.txt') : input.path;
-  return fs.readFileSync(file, 'utf8');
+const rpc = require('readline').createInterface({input: process.stdin});
+rpc.once('line', line => {
+  const {type, message: instructions} = JSON.parse(line);
+  if (type !== 'prompt') throw Error('expected a prompt RPC command');
+  const inputs = JSON.parse(instructions.trim().split('\n').pop());
+  if (inputs.length !== 2 || inputs.some(i => !i.read_only)) throw Error('missing read-only locations');
+  if (instructions.includes('DO_NOT_FORWARD')) throw Error('private config leaked into instructions');
+  const values = inputs.map(input => {
+    const file = fs.statSync(input.path).isDirectory() ? path.join(input.path, 'member.txt') : input.path;
+    return fs.readFileSync(file, 'utf8');
+  });
+  fs.writeFileSync('evidence-result.txt', values.join('|'));
+  process.stdout.write(JSON.stringify({type:'message_end',message:{role:'assistant',stopReason:'stop',content:[{type:'text',text:values.join('|')}]}}) + '\n');
+  process.stdout.write(JSON.stringify({type:'agent_settled'}) + '\n');
 });
-fs.writeFileSync('evidence-result.txt', values.join('|'));
-process.stdout.write(JSON.stringify({type:'message_end',message:{role:'assistant',stopReason:'stop',content:[{type:'text',text:values.join('|')}]}}));
 "#).unwrap();
         let fake = FakePi::with_probes(
-            &format!("exec node '{}' \"$@\"", script.display()),
+            &format!("exec node '{}'", script.display()),
             "printf 'test model\\n'",
         );
         fake.install_catalog_config();
