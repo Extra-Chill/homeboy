@@ -104,6 +104,101 @@ pub(super) fn execute_git_deploy(input: GitDeployInput<'_>) -> ComponentDeployRe
     }
 }
 
+/// Let a host-owned command apply the selected release, without uploading files.
+pub(super) fn execute_command_deploy(
+    prepared: &PreparedComponentDeploy,
+    ctx: &RemoteProjectContext,
+    base_path: &str,
+    project: &Project,
+    observation: Option<&mut DeployObservation>,
+) -> ComponentDeployResult {
+    use super::super::effect::observe_remote_version_from_applied_tree;
+    use super::super::types::compare_deployed_versions;
+    use homeboy_core::release_state::ComponentStatus;
+
+    let component = &prepared.component;
+    let install_dir = &prepared.install_dir;
+    let row = ComponentDeployResult::new(component, base_path)
+        .with_versions(
+            prepared.local_version.clone(),
+            prepared.remote_version.clone(),
+        )
+        .with_remote_path(install_dir.clone())
+        .with_artifact_path(None);
+    let Some(apply) = component
+        .deploy_config()
+        .command_deploy
+        .map(|config| config.apply.as_str())
+        .filter(|apply| !apply.trim().is_empty())
+    else {
+        return row
+            .with_status("failed")
+            .with_error("Command deploy requires a non-empty command_deploy.apply".to_string());
+    };
+    let Some(target) = prepared
+        .local_version
+        .as_deref()
+        .filter(|version| semver::Version::parse(version).is_ok())
+    else {
+        return row
+            .with_status("failed")
+            .with_error("Command deploy requires a semantic target version".to_string());
+    };
+    if let Some(observation) = observation {
+        if let Err(error) = observation.phase("extract", true) {
+            return row.with_status("failed").with_error(error.to_string());
+        }
+    }
+
+    let mut timer = PhaseTimer::new();
+    let subject = phase_clock::component_subject(&component.id);
+    let output = phase_clock::time(&mut timer, &subject, "install", || {
+        ctx.client
+            .execute_without_retry(&apply.replace("{{version}}", target))
+    });
+    let row = row.with_deploy_exit_code(Some(output.exit_code));
+    match output.exit_code {
+        0 => {}
+        75 => {
+            return row
+                .with_status("deferred")
+                .with_warnings(vec![
+                    "Host command deferred deployment (exit 75)".to_string()
+                ])
+                .with_phase_timings(timer.into_report())
+        }
+        code => {
+            return row
+                .with_status("failed")
+                .with_error(format!(
+                    "Host command failed (exit {code})\nstdout: {}\nstderr: {}",
+                    output.stdout, output.stderr
+                ))
+                .with_phase_timings(timer.into_report())
+        }
+    }
+
+    let observed = phase_clock::time(&mut timer, &subject, "verify.version", || {
+        observe_remote_version_from_applied_tree(component, project, base_path, &ctx.client)
+    });
+    let verified = matches!(
+        compare_deployed_versions(Some(target), observed.as_deref()),
+        ComponentStatus::UpToDate | ComponentStatus::BehindRemote
+    );
+    if !verified {
+        return row.with_versions(prepared.local_version.clone(), observed.clone())
+            .with_status("applied_unverified").with_error(format!(
+            "Host command completed, but the remote version ({}) could not be verified as at least {target}. Reverify with 'homeboy deploy --project {} --component {} --check'.",
+            observed.as_deref().unwrap_or("unreadable"), project.id, component.id,
+        )).with_phase_timings(timer.into_report());
+    }
+    let hooks = run_component_hooks(&mut timer, ctx, component, project, install_dir, base_path);
+    row.with_status("deployed")
+        .with_versions(prepared.local_version.clone(), observed)
+        .with_post_deploy_hooks(hooks)
+        .with_phase_timings(timer.into_report())
+}
+
 /// Deploy a single file component via atomic SCP.
 pub(super) struct FileDeployInput<'a> {
     pub(super) component: &'a Component,

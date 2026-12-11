@@ -166,7 +166,7 @@ pub use cook_recipe::*;
 pub use cook_recovery::recovery_plans_built_for_test;
 pub(crate) use cook_recovery::{
     baseline_red_next_steps, baseline_red_regate_command, incomplete_review_recovery_command,
-    regate_recovery_command,
+    record_base_conflict, regate_recovery_command,
 };
 pub use cook_recovery::{
     cook_recovery_delegation, ensure_recover_failure_contract, is_store_contention,
@@ -180,6 +180,8 @@ pub use cook_recovery::{
     CONTINUE_NO_PROGRESS_CODE, COOK_RECOVERY_SCHEMA, RECOVER_UNDECLARED_FAILURE_CODE,
     STORE_BUSY_CODE,
 };
+#[cfg(test)]
+pub(crate) use cook_recovery::{cook_recovery_step, recorded_base_conflict, CookRecoveryInputs};
 pub use cook_task_pr::COOK_TASK_PR_FIELDS;
 
 /// Observe the local controller daemon with the one freshness report

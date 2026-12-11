@@ -69,7 +69,7 @@ pub(super) fn remote_version_after_deploy_effect(
     Ok(PostDeployVerification::Verified(Some(observed)))
 }
 
-fn observe_remote_version_from_applied_tree(
+pub(super) fn observe_remote_version_from_applied_tree(
     component: &Component,
     project: &Project,
     base_path: &str,

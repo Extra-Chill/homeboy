@@ -130,7 +130,7 @@ pub(crate) fn bind_project_payloads(
                     None,
                 ));
             }
-            if let Some("git" | "file") = component.deploy_strategy() {
+            if let Some("git" | "file" | "command") = component.deploy_strategy() {
                 return Err(Error::validation_invalid_argument(
                     "deploy_strategy",
                     "Prepared artifacts require an artifact deploy strategy",

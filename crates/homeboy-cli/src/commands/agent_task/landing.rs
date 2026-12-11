@@ -87,6 +87,8 @@ struct Child {
     repo: String,
     run: String,
     events: Vec<Value>,
+    /// Events before this index count toward budgets but cannot authorize a rebind.
+    bound_at: usize,
     /// Set only for real blocks; a blocked child is never observed again.
     reason: Option<String>,
     merged: bool,
@@ -111,6 +113,28 @@ impl Child {
         self.events.push(event);
         Ok(())
     }
+    fn rebind(&mut self, run: String) -> Result<()> {
+        if run == self.run {
+            return Ok(());
+        }
+        if !self.events[self.bound_at..]
+            .iter()
+            .any(|event| event["action"] == "repair")
+        {
+            return Err(Error::internal_unexpected(
+                "Cook candidate run changed; restart landing to bind the new publication",
+            ));
+        }
+        let old_run = std::mem::replace(&mut self.run, run);
+        if let Err(error) = self.record("rebound", json!({"old_run": old_run, "new_run": self.run}))
+        {
+            self.run = old_run;
+            return Err(error);
+        }
+        self.bound_at = self.events.len();
+        Ok(())
+    }
+
     fn state(&self) -> (&str, Option<&str>) {
         if self.merged {
             ("merged", None)
@@ -191,6 +215,7 @@ pub(crate) fn land(args: ShipArgs) -> CmdResult<Value> {
             url: url.into(),
             repo,
             run: selection.run_id,
+            bound_at: events.len(),
             events,
             reason: None,
             merged: false,
@@ -387,12 +412,8 @@ fn advance(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usi
             json!({"reason": "Cook has no unique completed candidate"}),
         );
     }
-    if selected.run_id != child.run {
-        return Err(Error::internal_unexpected(
-            "Cook candidate run changed; restart landing to bind the new publication",
-        ));
-    }
-    let record = homeboy::agents::agent_task_lifecycle::exact_record(&selected.run_id)?;
+    child.rebind(selected.run_id)?;
+    let record = homeboy::agents::agent_task_lifecycle::exact_record(&child.run)?;
     let publication = publication_sha(&record.metadata).ok_or_else(|| {
         Error::internal_unexpected(format!(
             "head mismatch: PR head {sha}; Cook has no verified pushed publication SHA or gated candidate"
@@ -810,6 +831,84 @@ mod tests {
             homeboy::core::ErrorCode::ValidationInvalidArgument
         );
     }
+    #[cfg(unix)]
+    #[test]
+    fn candidate_change_requires_a_repair_since_binding() {
+        use clap::FromArgMatches;
+        use homeboy::agents::agent_task_lifecycle as lifecycle;
+        use homeboy::core::test_support::EnvVarGuard;
+
+        crate::test_support::with_isolated_home(|home| {
+            let forge = r#"#!/bin/sh
+case "$1 $2" in
+  'pr view') echo '{"state":"OPEN","headRefOid":"repaired","baseRefName":"main","mergeStateStatus":"CLEAN","statusCheckRollup":[{"name":"test","state":"SUCCESS"}]}' ;;
+  'api repos/o/r/compare/main...repaired?per_page=1') echo '{"base_commit":{"sha":"base"},"behind_by":0}' ;;
+  *) echo "unexpected forge command: $*" >&2; exit 1 ;;
+esac
+"#;
+            homeboy_test_support::write_executable(&home.path().join("gh"), forge, 0o755).unwrap();
+            let _path =
+                EnvVarGuard::set("PATH", format!("{}:/usr/bin:/bin", home.path().display()));
+            let plan = super::super::tests::support::test_plan();
+            let store = lifecycle::AgentTaskLifecycleStore::from_environment().unwrap();
+            for (attempt, run, sha) in [(1, "old-run", "original"), (2, "new-run", "repaired")] {
+                lifecycle::submit_plan(&plan, Some(run)).unwrap();
+                lifecycle::record_cook_attempt_in_store(&store, "cook", attempt, run).unwrap();
+                lifecycle::rewrite_record_for_test(run, |record| {
+                    record.metadata["cook_delivery"] =
+                        gated_cook(json!({"publication_sha": sha}))["cook_delivery"].clone();
+                })
+                .unwrap();
+            }
+            let args = ShipArgs::from_arg_matches(
+                &ShipArgs::augment_args(clap::Command::new("ship"))
+                    .try_get_matches_from(["ship", "--child", "https://github.com/o/r/pull/1"])
+                    .unwrap(),
+            )
+            .unwrap();
+            let restart = "Cook candidate run changed; restart landing to bind the new publication";
+            for (repairs, bound_at, allowed) in [(1, 0, true), (0, 0, false), (1, 1, false)] {
+                let mut child = Child {
+                    cook: "cook".into(),
+                    url: "https://github.com/o/r/pull/1".into(),
+                    repo: "o/r".into(),
+                    run: "old-run".into(),
+                    events: vec![json!({"action": "repair"}); repairs],
+                    bound_at,
+                    reason: None,
+                    merged: false,
+                    observed: ("repair_requested", "fix it".into()),
+                    timed_out: false,
+                };
+                let result = advance(&mut child, &args, false, 1);
+                if allowed {
+                    result.unwrap();
+                    assert_eq!(child.run, "new-run");
+                    let event =
+                        &lifecycle::exact_record("new-run").unwrap().landing_events[0].event;
+                    assert_eq!(event["action"], "rebound");
+                    assert_eq!(
+                        event["detail"],
+                        json!({"old_run": "old-run", "new_run": "new-run"})
+                    );
+                    assert_eq!(child.count("repair"), 1);
+                    assert_eq!(
+                        child.observed.1,
+                        "checks green; awaiting earlier children in the ordered queue"
+                    );
+                    assert_eq!(
+                        child.rebind("another-run".into()).unwrap_err().message,
+                        restart
+                    );
+                } else {
+                    assert_eq!(result.unwrap_err().message, restart);
+                    assert_eq!(child.run, "old-run");
+                    assert_eq!(child.events.len(), repairs);
+                }
+            }
+        });
+    }
+
     #[test]
     fn deadline_keeps_each_child_in_its_observed_state() {
         let child = |events: Vec<Value>, reason: Option<&str>| Child {
@@ -817,6 +916,7 @@ mod tests {
             url: "pr".into(),
             repo: "repo".into(),
             run: "run".into(),
+            bound_at: events.len(),
             observed: events
                 .last()
                 .map(observed_state)

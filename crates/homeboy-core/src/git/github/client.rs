@@ -73,6 +73,8 @@ pub(in crate::git) fn resolve_component_github(
     })?;
 
     let client = GhClient::for_repo_with_config(&repo, &comp.github);
+    #[cfg(all(test, unix))]
+    let client = super::fake_gh::route_client(client);
     Ok((id, repo, client))
 }
 

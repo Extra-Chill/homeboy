@@ -547,8 +547,9 @@ fn terminal_payload(
         }
     }
     let reverified_gates = report.finalization.as_ref().and_then(|value| {
-        if value.pointer("/publication_intent/target/publication_base_reverified")
-            == Some(&Value::Bool(true))
+        if crate::agent_task_finalization::PublicationBaseMove::of_target(
+            &value["publication_intent"]["target"],
+        ) == Some(crate::agent_task_finalization::PublicationBaseMove::Reverified)
         {
             crate::agent_task_finalization::finalization_gates(value)
         } else {

@@ -1,64 +1,357 @@
 use std::path::Path;
 
-use homeboy_core::git::{run_git, run_git_trimmed};
+use homeboy_core::cook_status::GateVerdict;
+use homeboy_core::gate::{HomeboyGateResult, HomeboyGateStatus};
+use homeboy_core::git::{replay_onto, run_git, run_git_trimmed, Replay};
 use homeboy_core::{Error, Result};
+use serde::{Deserialize, Serialize};
 
+use super::target::PublicationTarget;
 use super::{
-    AgentTaskDisjointPublication, AgentTaskPrFinalizationBackend, AgentTaskPrFinalizationOptions,
-    AgentTaskReverifiedPublication, RealAgentTaskPrFinalizationBackend,
+    AgentTaskPrFinalizationBackend, AgentTaskPrFinalizationOptions,
+    RealAgentTaskPrFinalizationBackend,
 };
 use crate::agent_task::AgentTaskCandidate;
 use crate::agent_task_lifecycle::AgentTaskLifecycleStore;
 use crate::agent_task_promotion::AgentTaskPromotionReport;
+use crate::agent_task_review_dossier::AgentTaskReviewVerifiedCommand;
+use crate::agent_task_service::CookDeliveryBlockerCode;
 
-/// Error detail naming the live target tip that already contains the
-/// candidate, read by the Cook's external-resolution owner.
-pub(crate) const TARGET_CONTAINS_CANDIDATE_KEY: &str = "target_contains_candidate";
+/// What happened to the publication target between gating and publication:
+/// the one verdict finalization publishes, settles or refuses on (#20389).
+#[derive(Debug, Clone, PartialEq)]
+pub enum TargetMove {
+    /// The target still sits on the gated base: publish the gated candidate.
+    Unmoved,
+    /// The target only advanced, by `target_commits` commits touching none of
+    /// the candidate's files, and the candidate replays cleanly onto it: the
+    /// gates already passed are its verdict (#20562).
+    Disjoint {
+        commit: String,
+        changed_files: Vec<String>,
+        target_commits: u64,
+    },
+    /// The live tip `tip` already holds the candidate's changes.
+    Contained { tip: String },
+    /// The candidate does not replay onto the live tip `tip` at `paths`.
+    Conflict { tip: String, paths: Vec<String> },
+    /// The replay onto the live tip re-ran its gates green.
+    Reverified {
+        commit: String,
+        changed_files: Vec<String>,
+        gates: Vec<HomeboyGateResult>,
+        verified_commands: Vec<AgentTaskReviewVerifiedCommand>,
+    },
+    /// The replay onto the live tip re-ran its gates and one ran red.
+    Red { gates: Vec<HomeboyGateResult> },
+    /// Re-verification reached no verdict: the `blocked` gates never
+    /// executed, or (manual finalization) there is no gate contract to run.
+    Unverifiable { blocked: Vec<HomeboyGateResult> },
+}
 
-pub(super) fn reverify(
+/// The typed `error.details["target_move"]` a non-publishing verdict carries,
+/// read by delivery for the blocker's `cause` and `paths` and to settle a
+/// contained candidate as superseded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct TargetMoveRefusal {
+    /// `target_move.<verdict>`: the blocker's `cause`.
+    pub(crate) cause: String,
+    /// The publication target's branch: the PR head for a PR-head target.
+    pub(crate) branch: String,
+    pub(crate) tip: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) paths: Vec<String>,
+    pub(crate) candidate_sha: String,
+}
+
+const TARGET_MOVE_KEY: &str = "target_move";
+
+impl TargetMoveRefusal {
+    pub(crate) fn of_error(error: &Error) -> Option<Self> {
+        serde_json::from_value(error.details.get(TARGET_MOVE_KEY)?.clone()).ok()
+    }
+}
+
+impl TargetMove {
+    /// The typed refusal of a verdict that does not publish, marked with its
+    /// one delivery blocker code; `None` for a verdict that publishes.
+    pub(crate) fn refusal(
+        &self,
+        target: &PublicationTarget,
+        candidate_sha: &str,
+        run_id: &str,
+    ) -> Option<Error> {
+        let branch = target.branch.as_str();
+        let live = target.live_sha.clone().unwrap_or_default();
+        let (verdict, code, mut error, tip, paths) = match self {
+            Self::Unmoved | Self::Disjoint { .. } | Self::Reverified { .. } => return None,
+            Self::Contained { tip } => (
+                "contained",
+                CookDeliveryBlockerCode::ResolvedExternally,
+                Error::invalid_argument(
+                    "candidate",
+                    format!("the current target `{branch}` at {tip} already contains the Cook changes"),
+                ),
+                tip.clone(),
+                Vec::new(),
+            ),
+            Self::Conflict { tip, paths } => (
+                "conflict",
+                CookDeliveryBlockerCode::BaseConflict,
+                Error::validation_invalid_argument(
+                    "candidate",
+                    format!(
+                        "candidate {candidate_sha} conflicts with the moved target `{branch}` at {tip} on {}; repair it onto the current target",
+                        paths.join(", ")
+                    ),
+                    None,
+                    None,
+                ),
+                tip.clone(),
+                paths.clone(),
+            ),
+            Self::Red { gates } => {
+                let mut error = super::validate_finalization_gates(gates)
+                    .err()
+                    .unwrap_or_else(|| {
+                        Error::validation_invalid_argument(
+                            "gate_results",
+                            "re-verification reported no red gate",
+                            None,
+                            None,
+                        )
+                    });
+                error.message = format!(
+                    "re-verification on the moved target `{branch}` at {live} is red: {}",
+                    error.message
+                );
+                (
+                    "red",
+                    CookDeliveryBlockerCode::Gate(GateVerdict::GateFailed),
+                    error,
+                    live,
+                    Vec::new(),
+                )
+            }
+            Self::Unverifiable { blocked } => (
+                "unverifiable",
+                CookDeliveryBlockerCode::Gate(GateVerdict::GateEnvironmentUnavailable),
+                unverifiable(blocked, branch, &live, run_id),
+                live,
+                Vec::new(),
+            ),
+        };
+        error.details[TARGET_MOVE_KEY] = serde_json::to_value(TargetMoveRefusal {
+            cause: format!("target_move.{verdict}"),
+            branch: branch.to_string(),
+            tip,
+            paths,
+            candidate_sha: candidate_sha.to_string(),
+        })
+        .expect("a target-move refusal always serializes");
+        Some(code.mark(error))
+    }
+}
+
+/// A re-verification whose gates never executed reached no verdict, so it is
+/// neither green nor red: name each gate's cause and the recovery (#20304).
+fn unverifiable(blocked: &[HomeboyGateResult], branch: &str, tip: &str, run_id: &str) -> Error {
+    let suffix = format!("; {}", crate::agent_task_gate::NON_EXECUTION_NEXT_STEP);
+    let causes: Vec<_> = blocked
+        .iter()
+        .map(|gate| {
+            let reason = gate.summary.trim_end_matches(suffix.as_str()).trim();
+            let reason = if reason.is_empty() {
+                "the gate did not execute and recorded no cause"
+            } else {
+                reason
+            };
+            serde_json::json!({ "id": gate.id, "name": gate.name, "reason": reason })
+        })
+        .collect();
+    let named = causes
+        .iter()
+        .map(|cause| {
+            format!(
+                "{}: {}",
+                cause["name"].as_str().unwrap_or_default(),
+                cause["reason"].as_str().unwrap_or_default()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    let next_command = format!("homeboy agent-task recover {run_id}");
+    let mut error = Error::validation_invalid_argument(
+        "publication_base_reverification",
+        format!(
+            "re-verification on the moved target `{branch}` at {tip} could not execute {} gate(s) and reached no verdict: {named}; the candidate's original gates stay green. Resolve the cause, then run `{next_command}`",
+            blocked.len()
+        ),
+        Some(run_id.to_string()),
+        Some(vec![next_command.clone()]),
+    )
+    .with_retryable(true);
+    error.details["blocked_gates"] = serde_json::json!(causes);
+    error.details["next_command"] = serde_json::json!(next_command);
+    error
+}
+
+/// Reconcile the gated `candidate` (its publication commit `original_commit`
+/// on `gated_base`) with the live publication `target`.
+///
+/// One replay onto the live tip decides containment and conflict. A target
+/// that only advanced by commits sharing no path with the candidate publishes
+/// the replay as is; otherwise the replay is re-verified through `verify`
+/// against the durable `promotion`'s gate contract. A manual finalization
+/// (no `promotion`) has no contract to re-run, so that is `Unverifiable`.
+pub(super) fn reconcile_with_target(
     options: &AgentTaskPrFinalizationOptions,
-    promotion: &AgentTaskPromotionReport,
-    live_base: &str,
+    target: &PublicationTarget,
+    candidate: &AgentTaskCandidate,
+    gated_base: &str,
     original_commit: &str,
-    lifecycle_store: &AgentTaskLifecycleStore,
-) -> Result<AgentTaskReverifiedPublication> {
+    promotion: Option<&AgentTaskPromotionReport>,
+    verify: impl FnOnce(
+        &AgentTaskPromotionReport,
+        &AgentTaskCandidate,
+    ) -> Result<AgentTaskPromotionReport>,
+) -> Result<TargetMove> {
+    let Some(live) = target.moved_from(gated_base) else {
+        return Ok(TargetMove::Unmoved);
+    };
+    RealAgentTaskPrFinalizationBackend.resolve_verified_base(&options.path, live)?;
     let root = Path::new(&options.path);
-    let tree = merge_onto_live_base(root, live_base, original_commit)?;
-    let mut candidate = AgentTaskCandidate {
-        base_sha: live_base.to_string(),
+    // Only the candidate's own delta on its gated base is replayed, never a
+    // commit a rewritten target dropped beneath it (#20406).
+    let replay = replay_onto(root, Some(gated_base), live, original_commit)?;
+    if replay.is_contained_in(root, live)? {
+        return Ok(TargetMove::Contained {
+            tip: live.to_string(),
+        });
+    }
+    let tree = match replay {
+        Replay::Clean { tree } => tree,
+        Replay::Conflict { paths } => {
+            return Ok(TargetMove::Conflict {
+                tip: live.to_string(),
+                paths,
+            })
+        }
+    };
+    let disjoint = disjoint_target_commits(root, target, gated_base, live, original_commit)?;
+    if disjoint.is_none() && promotion.is_none() {
+        return Ok(TargetMove::Unverifiable {
+            blocked: Vec::new(),
+        });
+    }
+    let mut replayed = AgentTaskCandidate {
+        base_sha: live.to_string(),
         candidate_sha: original_commit.to_string(),
         tree_sha: tree,
     };
     let dates =
         RealAgentTaskPrFinalizationBackend.candidate_dates(&options.path, original_commit)?;
-    let commit_sha = RealAgentTaskPrFinalizationBackend.publish_tree(
+    let commit = RealAgentTaskPrFinalizationBackend.publish_tree(
         &options.path,
-        &candidate,
-        live_base,
+        &replayed,
+        live,
         options.head.as_deref(),
         &options.commit_message,
         &dates,
     )?;
-    candidate.candidate_sha.clone_from(&commit_sha);
-    let changed_files = changed_paths(root, live_base, &commit_sha)?;
-    if changed_files.is_empty() {
-        // The target already holds the candidate: a resolution of the task,
-        // not a publication failure. The Cook settles it as superseded with
-        // the containing tip as evidence (#20302).
-        let candidate_sha = promotion
-            .candidate
-            .as_ref()
-            .map_or(original_commit, |candidate| &candidate.candidate_sha);
-        let mut error = Error::invalid_argument(
-            "candidate",
-            "the current target already contains the Cook changes",
-        );
-        error.details[TARGET_CONTAINS_CANDIDATE_KEY] = serde_json::json!({
-            "base_sha": live_base,
-            "candidate_sha": candidate_sha,
-        });
-        return Err(error);
+    // The replay carries exactly the gated candidate's own change, not
+    // anything the merge picked up beneath it (#20406).
+    super::publication_write::ensure_delta_equivalent(
+        root,
+        candidate,
+        &commit,
+        super::backend::own_remote_ref(&options.path, options.head.as_deref())?.as_deref(),
+    )?;
+    let changed_files = changed_paths(root, live, &commit)?;
+    let promotion = match (disjoint, promotion) {
+        (Some(target_commits), _) => {
+            return Ok(TargetMove::Disjoint {
+                commit,
+                changed_files,
+                target_commits,
+            })
+        }
+        (None, Some(promotion)) => promotion,
+        (None, None) => unreachable!("a manual finalization returned before publishing"),
+    };
+    replayed.candidate_sha.clone_from(&commit);
+    let verified = verify(promotion, &replayed)?;
+    let verified_commands =
+        crate::agent_task_review_dossier::verified_commands_from_promotion(&verified);
+    Ok(reverified_verdict(
+        commit,
+        changed_files,
+        verified.gate_results,
+        verified_commands,
+    ))
+}
+
+/// The verdict of gates re-run on the replay `commit`: a gate that never
+/// executed with none judged red reached no verdict, any other non-green
+/// gate is red.
+pub(super) fn reverified_verdict(
+    commit: String,
+    changed_files: Vec<String>,
+    gates: Vec<HomeboyGateResult>,
+    verified_commands: Vec<AgentTaskReviewVerifiedCommand>,
+) -> TargetMove {
+    let blocked: Vec<_> = gates
+        .iter()
+        .filter(|gate| gate.status == HomeboyGateStatus::Blocked)
+        .cloned()
+        .collect();
+    let judged_red = gates.iter().any(|gate| {
+        !matches!(
+            gate.status,
+            HomeboyGateStatus::Passed | HomeboyGateStatus::Blocked
+        )
+    });
+    if !blocked.is_empty() && !judged_red {
+        return TargetMove::Unverifiable { blocked };
     }
+    if super::validate_finalization_gates(&gates).is_err() {
+        return TargetMove::Red { gates };
+    }
+    TargetMove::Reverified {
+        commit,
+        changed_files,
+        gates,
+        verified_commands,
+    }
+}
+
+/// The commits the target gained when its move is a pure advance whose
+/// commits share no changed path with the candidate; `None` when the target
+/// was rewritten, its distance is unknown, or the paths overlap.
+fn disjoint_target_commits(
+    root: &Path,
+    target: &PublicationTarget,
+    gated_base: &str,
+    live: &str,
+    commit: &str,
+) -> Result<Option<u64>> {
+    let (Some(0), Some(target_commits @ 1..)) = (target.ahead, target.behind_by) else {
+        return Ok(None);
+    };
+    let moved = changed_paths(root, gated_base, live)?;
+    let own = changed_paths(root, gated_base, commit)?;
+    Ok((!moved.iter().any(|path| own.contains(path))).then_some(target_commits))
+}
+
+/// Run the durable promotion's gate contract on the replayed `candidate` in
+/// a detached worktree of it, recording the re-verification on the attempt.
+pub(super) fn run_publication_gates(
+    options: &AgentTaskPrFinalizationOptions,
+    promotion: &AgentTaskPromotionReport,
+    candidate: &AgentTaskCandidate,
+    lifecycle_store: &AgentTaskLifecycleStore,
+) -> Result<AgentTaskPromotionReport> {
+    let root = Path::new(&options.path);
     // Resolved only once the target is known not to contain the candidate: a
     // superseded Cook needs no gate contract to settle (#20302).
     let recipe = crate::agent_task_service::CookRecipeStore::new(lifecycle_store.roots().clone())
@@ -81,7 +374,7 @@ pub(super) fn reverify(
             "--detach",
             "--quiet",
             &checkout,
-            &commit_sha,
+            &candidate.candidate_sha,
         ],
         "materialize publication candidate",
     )?;
@@ -90,14 +383,14 @@ pub(super) fn reverify(
     crate::agent_task_lifecycle::begin_publication_reverification_in_store(
         lifecycle_store,
         &options.run_id,
-        live_base,
+        &candidate.base_sha,
         gates.gate_environment.lab_runner.as_deref(),
     )?;
     let verified = crate::agent_task_promotion::verify_publication_candidate(
         promotion,
         gates,
         &path,
-        &candidate,
+        candidate,
         &store,
         lifecycle_store,
         &options.run_id,
@@ -109,87 +402,7 @@ pub(super) fn reverify(
     );
     let verified = verified?;
     cleanup?;
-    Ok(AgentTaskReverifiedPublication {
-        commit_sha,
-        changed_files,
-        verified_commands: crate::agent_task_review_dossier::verified_commands_from_promotion(
-            &verified,
-        ),
-        gate_results: verified.gate_results,
-    })
-}
-
-/// The candidate `original_commit` (gated on `gated_base`) merged onto the
-/// moved target tip `live_base` without re-running its gates, when that is
-/// safe to skip (#20562): the target only advanced past `gated_base`, none of
-/// its commits touch a file the candidate changes, and the merge is clean.
-/// `None` sends the publication through re-verification instead, including
-/// whenever the decision cannot be read.
-pub(super) fn disjoint_publication(
-    options: &AgentTaskPrFinalizationOptions,
-    gated_base: &str,
-    live_base: &str,
-    original_commit: &str,
-) -> Result<Option<AgentTaskDisjointPublication>> {
-    let root = Path::new(&options.path);
-    let Some((target_commits, tree)) = disjoint_merge(root, gated_base, live_base, original_commit)
-    else {
-        return Ok(None);
-    };
-    let candidate = AgentTaskCandidate {
-        base_sha: live_base.to_string(),
-        candidate_sha: original_commit.to_string(),
-        tree_sha: tree,
-    };
-    let dates =
-        RealAgentTaskPrFinalizationBackend.candidate_dates(&options.path, original_commit)?;
-    let commit_sha = RealAgentTaskPrFinalizationBackend.publish_tree(
-        &options.path,
-        &candidate,
-        live_base,
-        options.head.as_deref(),
-        &options.commit_message,
-        &dates,
-    )?;
-    let changed_files = changed_paths(root, live_base, &commit_sha)?;
-    if changed_files.is_empty() {
-        // The target already holds the candidate; re-verification owns that
-        // resolution (#20302).
-        return Ok(None);
-    }
-    Ok(Some(AgentTaskDisjointPublication {
-        commit_sha,
-        changed_files,
-        target_commits,
-    }))
-}
-
-/// The number of commits the target gained and the clean merged tree, when
-/// the target delta and the candidate share no changed path.
-fn disjoint_merge(
-    root: &Path,
-    gated_base: &str,
-    live_base: &str,
-    commit: &str,
-) -> Option<(u64, String)> {
-    let count = |range: String| -> Option<u64> {
-        run_git_trimmed(root, &["rev-list", "--count", &range])
-            .ok()?
-            .parse()
-            .ok()
-    };
-    // A rewritten target (the gated base is no longer on it) is not a delta.
-    if count(format!("{live_base}..{gated_base}"))? != 0 {
-        return None;
-    }
-    let target_commits = count(format!("{gated_base}..{live_base}"))?;
-    let target = changed_paths(root, gated_base, live_base).ok()?;
-    let candidate = changed_paths(root, gated_base, commit).ok()?;
-    if target_commits == 0 || target.iter().any(|path| candidate.contains(path)) {
-        return None;
-    }
-    let tree = merge_onto_live_base(root, live_base, commit).ok()?;
-    Some((target_commits, tree))
+    Ok(verified)
 }
 
 fn changed_paths(root: &Path, from: &str, to: &str) -> Result<Vec<String>> {
@@ -198,23 +411,6 @@ fn changed_paths(root: &Path, from: &str, to: &str) -> Result<Vec<String>> {
             .lines()
             .map(str::to_string)
             .collect(),
-    )
-}
-
-/// The tree of `commit` merged onto the moved target tip `live_base`.
-///
-/// Cook workspaces are blobless partial clones: the merge reads blobs the
-/// clone never fetched, which Git fetches from the promisor remote on demand.
-fn merge_onto_live_base(root: &Path, live_base: &str, commit: &str) -> Result<String> {
-    run_git_trimmed(
-        root,
-        &[
-            "merge-tree",
-            "--write-tree",
-            "--no-messages",
-            live_base,
-            commit,
-        ],
     )
 }
 
@@ -468,7 +664,9 @@ mod tests {
             "the clone starts without the blobs the merge reads: {missing}"
         );
 
-        let tree = merge_onto_live_base(&clone, &live, &candidate).unwrap();
+        let Replay::Clean { tree } = replay_onto(&clone, None, &live, &candidate).unwrap() else {
+            panic!("the candidate applies onto the moved target");
+        };
         let merged = run_git_trimmed(&clone, &["show", &format!("{tree}:shared.txt")]).unwrap();
         assert!(merged.starts_with("candidate\n"), "{merged}");
         assert!(merged.ends_with("target"), "{merged}");

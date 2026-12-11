@@ -13,6 +13,8 @@ Component configuration defines buildable and deployable units stored in `compon
   "default_verify_gates": ["shell command"],
   "agent_task": { "gate_timeout_seconds": 3600 },
   "build_artifact": "string",
+  "deploy_strategy": "command",
+  "command_deploy": { "apply": "string" },
   "deploy_together": ["component-id"],
   "artifact_inputs": [
     {
@@ -60,7 +62,7 @@ Component configuration defines buildable and deployable units stored in `compon
 - **`id`** (string): Unique component identifier, derived from `local_path` directory name (lowercased)
 - **`local_path`** (string): Absolute path to local **source / git checkout** directory, `~` is expanded
 - **`remote_path`** (string): Remote path relative to project `base_path` (the **deploy target**)
-- **`build_artifact`** (string): Build artifact path relative to `local_path`, must include filename
+- **`build_artifact`** (string, for artifact deploys): Build artifact path relative to `local_path`, must include filename
 
 > **Important:** `local_path` must point to a **git repository / source checkout**, not the production deploy target. The deploy target is derived from `project.base_path + component.remote_path`. If `local_path` points to the deployed directory, builds will run inside production and uncommitted-changes checks will fail (the directory isn't a git repo). This is a common misconfiguration after server migrations.
 
@@ -69,6 +71,9 @@ Component configuration defines buildable and deployable units stored in `compon
 - **`name`** (string): Human-readable component name, defaults to `id`
 - **`agent_task.gate_timeout_seconds`** (integer, optional): Default wall-clock budget in seconds for each Cook verification gate. An explicit `--gate-timeout-seconds` takes precedence; if neither is set, Cook uses 1800 seconds.
 - **`default_verify_gates`** (array): Public verification commands used by `agent-task cook` when no `--verify` or private verification gates are supplied. Explicit per-run gates take precedence. Defaults do not satisfy Cook admission: a Cook that commits, pushes, and opens a PR still needs an explicit `--verify`/`--private-verify` gate (or a declared repro), so defaults fill only repro-declared and `--no-finalize` Cooks, and `--preview` refuses exactly when the real run does. Cook starts every gate at the destination repository root. For sub-component defaults, Cook generates an explicit `cd` to the repository-relative component path before running the declared commands. Independently of this field, when the component declares lint support (`scripts.lint` or a linked lint extension), Cook also requires `homeboy review lint <component> --path <repository-relative-component-path>` before promotion unless a gate already runs `review lint` or the operator passes `--no-component-lint-gate`. This lint gate runs first, ahead of the declared gates, and is differential: it sets `HOMEBOY_LINT_BASE` and `--changed-since` to the Cook base, so it fails only on findings the candidate introduces, as CI's lint does. An explicit plain `homeboy review lint <component>` gate (a single Homeboy invocation with no `--changed-since`, `--changed-only`, `--baseline`, `--ignore-baseline`, `--ratchet`, `--file` or `--glob`) is resolved to the same Cook-base form; Cook prints the rewrite and the preview lists the resolved command. `recover --regate` runs that same form. Lint gates that carry an explicit scope or baseline flag, or that are shell programs, run as written. In a checkout with several registered components, Cook also tests each component that declares test support and changed since the Cook base, unless the operator passes `--no-component-test-gate`. A component that declares `default_verify_gates` is tested with those gates (with `__HOMEBOY_COOK_BASE_SHA__` bound to the Cook base); any other component runs `homeboy review test <component> --path <repository-relative-component-path>`. Components whose `review test` or declared defaults are already among the Cook's gates are not tested twice. Declare a scope-proportional default when a component's full suite cannot finish inside one gate budget: Homeboy's own `homeboy.json` runs `scripts/cook-changed-crate-tests.sh __HOMEBOY_COOK_BASE_SHA__`, which tests only the workspace crates the candidate changed and leaves their dependents to pull request CI.
+- **`deploy_strategy`** (string): Selects how the component is applied. Set `command` to let a host-owned command apply the release instead of uploading an artifact.
+- **`command_deploy`** (object, required for `deploy_strategy: "command"`):
+  - **`apply`** (string, required): Command to run over SSH. `{{version}}` is replaced with the selected release version. Configure `version_targets` to read the installed version at `remote_path`. See [Command deploys](../../commands/deploy.md#command-deploys) for exit codes and verification.
 - **`extract_command`** (string): Command to execute after artifact upload, runs inside target directory
   - Supports template variables: `{artifact}`, `{targetDir}`
 - **`version_targets`** (array): List of version detection patterns

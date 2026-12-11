@@ -11,6 +11,7 @@
       "node tests/dependency-adapter-manifests-smoke.mjs",
       "node discord/tests/notify.test.mjs",
       "node discord/tests/resolve-route.test.mjs",
+      "node webhook/tests/notify.test.mjs",
       "bash tests/project-scripts-pnpm-workspace-smoke.sh",
       "bash tests/rust-release-prepare-smoke.sh",
       "bash tests/bootstrap-standard-extensions-smoke.sh",

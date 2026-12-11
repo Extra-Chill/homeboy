@@ -78,7 +78,7 @@ pub(super) fn prepare_component_deployments_with_payloads(
     let requests: Vec<_> = effective_components
         .iter()
         .filter(|component| {
-            !component.deploy_config().is_git_deploy()
+            component.deploy_config().uses_build_artifact()
                 && !component.is_file_component()
                 && !config.skip_build
                 && config.prepared_artifact.is_none()
@@ -116,7 +116,7 @@ pub(super) fn prepare_component_deployments_with_payloads(
     for component in effective_components {
         let effective_config = config.clone();
         let is_artifact_deploy =
-            !component.deploy_config().is_git_deploy() && !component.is_file_component();
+            component.deploy_config().uses_build_artifact() && !component.is_file_component();
         let (effective_config, build_timing, build_ran, build_key) = if is_artifact_deploy
             && !config.skip_build
             && config.prepared_artifact.is_none()

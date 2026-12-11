@@ -170,9 +170,7 @@ pub(super) fn prepare_components(
     let config = &effective_config;
     validate_preflighted_component_identities(&loaded.deployable, config)?;
     validate_supported_build_configs(&loaded.deployable)?;
-    if super::release_source::deploys_from_release(&project, config) {
-        super::release_source::bind_release_sources(&mut loaded.deployable)?;
-    }
+    super::release_source::bind_release_sources(&project, config, &mut loaded.deployable)?;
 
     // In check mode, components whose required extensions are missing are skipped
     // (not hard-failed) so the read-only diff still reports everything else.
@@ -245,13 +243,16 @@ pub(super) fn prepare_components(
             message,
             None,
             Some(vec![
-                "A component is deployable when it has a buildArtifact, an extension that resolves an artifact_pattern, or deploy_strategy: \"git\".".to_string(),
+                "A component is deployable when it has a buildArtifact, an extension that resolves an artifact_pattern, or deploy_strategy: \"git\", \"file\", or \"command\".".to_string(),
                 "If the component builds via an extension, declare that extension in its homeboy.json (e.g. \"extensions\": { \"<ext>\": {} }) so the artifact can be resolved.".to_string(),
                 "Sync the component's homeboy.json config into the project: homeboy project components attach-path <project> <local_path>.".to_string(),
                 "Inspect the effective config with: homeboy component show <id>".to_string(),
             ]),
         ));
     }
+
+    let preview_release_packages =
+        super::release_source::previews_release_packages(&project, config);
 
     // Exact-ref selection must inspect the requested tree, not the caller's
     // checkout. Defer outdated filtering until its payloads have been built.
@@ -260,6 +261,7 @@ pub(super) fn prepare_components(
         selection_config.outdated = false;
         selection_config.all = true;
     }
+    let command_targets = crate::command_target::resolve_targets(&loaded.deployable, config)?;
     let planned = plan_components(
         &selection_config,
         &loaded.deployable,
@@ -267,7 +269,33 @@ pub(super) fn prepare_components(
         &project,
         base_path,
         &ctx.client,
+        &command_targets,
     )?;
+    if preview_release_packages {
+        let shipping = planned
+            .components
+            .iter()
+            .filter(|component| !planned.preview_only.contains_key(&component.id))
+            .cloned()
+            .collect::<Vec<_>>();
+        if !shipping.is_empty() {
+            preflight::guard_deployment_provenance(&project, &shipping, &mut effective_config)?;
+        }
+        let mut result = modes::run_release_package_preview(
+            &planned,
+            &project,
+            base_path,
+            &effective_config,
+            &mut artifacts.release_artifacts,
+            &command_targets,
+        )?;
+        let unresolved = extension_skipped_results(&loaded.extension_skipped, &project, base_path);
+        result.summary.skipped += unresolved.len() as u32;
+        result.summary.total += unresolved.len() as u32;
+        result.results.extend(unresolved);
+        attach_version_sources(&mut result, &planned.components);
+        return Ok(PreparedDeployment::Complete(result));
+    }
     let planned_remote_versions = planned.remote_versions;
     let components = planned.components;
 
@@ -430,10 +458,7 @@ pub(super) fn prepare_components(
     // Gather versions. A component resolved without a local checkout falls
     // back to the version implied by its GitHub repository's latest release
     // tag (#14782) — the only "local" version authority it has.
-    let mut local_versions: HashMap<String, String> = components
-        .iter()
-        .filter_map(|c| local_deploy_version(c).map(|v| (c.id.clone(), v)))
-        .collect();
+    let mut local_versions = deploy_local_versions(&components, config, &command_targets);
     let local_build_components = local_build_components(&components, &resolved_release_artifacts);
     version::validate_component_versions(&local_build_components)?;
     // `--outdated` planning already probed these components; reuse that pass
@@ -452,6 +477,7 @@ pub(super) fn prepare_components(
         || config.behind_upstream
         || config.dry_run
         || config.check
+        || !command_targets.is_empty()
         || !local_build_components.is_empty()
     {
         let started = Instant::now();
@@ -502,6 +528,7 @@ pub(super) fn prepare_components(
             &project,
             base_path,
             config,
+            &command_targets,
         )?;
         attach_version_sources(&mut result, &components);
         return Ok(PreparedDeployment::Complete(result));
@@ -645,10 +672,7 @@ pub(super) fn prepare_components(
         }
     }
 
-    local_versions = components
-        .iter()
-        .filter_map(|c| local_deploy_version(c).map(|v| (c.id.clone(), v)))
-        .collect();
+    local_versions = deploy_local_versions(&components, config, &command_targets);
 
     // Build and validate every local artifact before the first remote write.
     if let Some(observation) = observation {
@@ -845,6 +869,8 @@ pub(super) fn prepare_components(
         let exact_ref_identity = exact_ref_identities.get(&component.id);
         let deployed_ref = if let Some(identity) = exact_ref_identity {
             Some(identity.requested_ref.clone())
+        } else if let Some(target) = command_targets.get(&component.id) {
+            Some(target.tag.clone())
         } else if let Some(artifact) = resolved_release_artifacts.get(&component.id) {
             Some(match artifact.commit.as_deref() {
                 Some(commit) => format!("{} ({commit})", artifact.tag),
@@ -1041,6 +1067,7 @@ pub(super) fn apply_prepared_components(
     let mut results: Vec<ComponentDeployResult> = vec![];
     let mut succeeded: u32 = 0;
     let mut failed: u32 = 0;
+    let mut deferred: u32 = 0;
 
     for prepared in prepared_deployments.iter() {
         let component = &prepared.component;
@@ -1153,6 +1180,8 @@ pub(super) fn apply_prepared_components(
 
         if result.status == "deployed" {
             succeeded += 1;
+        } else if result.status == "deferred" {
+            deferred += 1;
         } else {
             failed += 1;
         }
@@ -1224,7 +1253,7 @@ pub(super) fn apply_prepared_components(
     // released version stayed live on the target for hours with the run
     // reporting unqualified success (Extra-Chill/extrachill-network#244).
     let skipped_results = extension_skipped_results(&extension_skipped, &project, base_path);
-    let skipped = skipped_results.len() as u32;
+    let skipped = skipped_results.len() as u32 + deferred;
     results.extend(skipped_results);
 
     let mut result = DeployOrchestrationResult {
@@ -1327,6 +1356,28 @@ fn attach_version_sources(result: &mut DeployOrchestrationResult, components: &[
     }
 }
 
+/// The version each component would deploy. A release-set pin owns the
+/// version of its component; "latest" is never consulted for it.
+fn deploy_local_versions(
+    components: &[Component],
+    config: &DeployConfig,
+    command_targets: &crate::command_target::CommandTargets,
+) -> HashMap<String, String> {
+    components
+        .iter()
+        .filter_map(|component| {
+            let version = match config.pinned_release_asset(&component.id) {
+                Some(pin) => pin.version.clone(),
+                None => command_targets
+                    .get(&component.id)
+                    .map(|target| target.version.clone())
+                    .or_else(|| local_deploy_version(component)),
+            };
+            version.map(|version| (component.id.clone(), version))
+        })
+        .collect()
+}
+
 /// Resolve and verify reusable GitHub release assets for a deploy.
 ///
 /// Release assets are immutable remote inputs: resolving them downloads the
@@ -1346,11 +1397,14 @@ fn resolve_release_artifacts_for_deploy(
 )> {
     let mut resolved_release_artifacts: HashMap<String, ReleaseArtifactLease> = HashMap::new();
     let mut unavailable_canonical_packages = HashMap::new();
-    if config.dry_run {
-        return Ok((resolved_release_artifacts, unavailable_canonical_packages));
-    }
 
     for component in components {
+        let pin = config.pinned_release_asset(&component.id);
+        // A plan-only dry run downloads nothing, except to prove a pinned
+        // release asset still resolves to the pinned bytes.
+        if config.dry_run && pin.is_none() {
+            continue;
+        }
         if config
             .prepared_artifact
             .as_ref()
@@ -1358,12 +1412,24 @@ fn resolve_release_artifacts_for_deploy(
         {
             continue;
         }
-        if let ReleaseArtifactPlan::Reuse { tag, .. } = release_artifact_plan(
+        let plan = release_artifact_plan(
             component,
             config,
             component.deploy_config().is_git_deploy(),
             component.is_file_component(),
-        ) {
+        );
+        if let (Some(_), ReleaseArtifactPlan::LocalBuild { reason }) = (pin, &plan) {
+            return Err(Error::validation_invalid_argument(
+                "release_set",
+                format!(
+                    "Component '{}' is pinned to a release asset but cannot deploy one: {reason}",
+                    component.id
+                ),
+                Some(component.id.clone()),
+                None,
+            ));
+        }
+        if let ReleaseArtifactPlan::Reuse { tag, .. } = plan {
             let artifact = match resolve_planned_release_artifact(
                 component,
                 config,
@@ -1387,6 +1453,9 @@ fn resolve_release_artifacts_for_deploy(
                 // `release_asset_download_error`; return it intact.
                 Err(error) => return Err(error),
             };
+            if let Some(pin) = pin {
+                pin.verify(&component.id, &artifact)?;
+            }
             homeboy_core::log_status!(
                 "deploy",
                 "Verified release asset: tag={} name={} size={} sha256={} source={}",
@@ -1641,6 +1710,200 @@ mod tests {
 
         assert_eq!(serial, expected);
         assert_eq!(concurrent, serial);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn release_sourced_outdated_preview_exports_current_and_planned_packages() {
+        with_isolated_home(|home| {
+            let _cache = homeboy_core::test_support::EnvVarGuard::set(
+                "HOMEBOY_BUILD_CACHE_DIR",
+                home.path().join("package-cache"),
+            );
+            let repo = TempDir::new().unwrap();
+            run_git(repo.path(), &["init", "-q"]);
+            run_git(
+                repo.path(),
+                &[
+                    "remote",
+                    "add",
+                    "origin",
+                    "https://github.com/example/release-preview-fixture",
+                ],
+            );
+            let installed = TempDir::new().unwrap();
+            let ids = ["changed", "matching"];
+            let mut digests = HashMap::new();
+            let mut release_cases = String::new();
+            let mut download_cases = String::new();
+            for (index, id) in ids.into_iter().enumerate() {
+                let source = repo.path().join(id);
+                std::fs::create_dir(&source).unwrap();
+                std::fs::write(source.join("plugin.php"), "Version: 9.0.0\n").unwrap();
+                std::fs::write(
+                    source.join("homeboy.json"),
+                    serde_json::json!({
+                        "id": id,
+                        "remote_path": id,
+                        "build_artifact": format!("build/{id}.zip"),
+                        "extract_command": "unzip -o {{artifact}}",
+                        "version_targets": [{"file": "plugin.php", "pattern": "Version: ([0-9.]+)"}]
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+                let remote = installed.path().join(id);
+                std::fs::create_dir(&remote).unwrap();
+                let version = if index == 0 { "1.0.0" } else { "2.0.0" };
+                std::fs::write(remote.join("plugin.php"), format!("Version: {version}\n")).unwrap();
+                let archive = home.path().join(format!("{id}.zip"));
+                write_versioned_zip(
+                    &archive,
+                    &format!("{id}/plugin.php"),
+                    &format!("Version: 2.0.0\n{id}\n"),
+                );
+                let digest = crate::sha256_file(&archive).unwrap();
+                let metadata = serde_json::json!({
+                    "tag_name": format!("{id}-v2.0.0"),
+                    "draft": false, "prerelease": false,
+                    "assets": [{"name": format!("{id}.zip"), "size": archive.metadata().unwrap().len(),
+                        "digest": format!("sha256:{digest}"),
+                        "url": format!("https://api.github.com/repos/example/release-preview-fixture/releases/assets/{index}")}]
+                });
+                digests.insert(id, digest);
+                release_cases.push_str(&format!(
+                    "*/git/matching-refs/tags/{id}-v*) body='[{{\"ref\":\"refs/tags/{id}-v2.0.0\"}}]' ;;\n\
+                     */releases/tags/{id}-v2.0.0) body='{metadata}' ;;\n"
+                ));
+                download_cases.push_str(&format!(
+                    "*/releases/assets/{index}) cp '{}' \"$output\"; exit $? ;;\n",
+                    archive.display()
+                ));
+            }
+            let _github = crate::test_support::OfflineGithub::with_binaries(
+                "#!/bin/sh\necho fixture-token\n",
+                &format!(
+                    r#"#!/bin/sh
+cat >/dev/null
+while [ "$#" -gt 0 ]; do
+    case "$1" in -o) output="$2" ;; -w) status=1 ;; esac
+    url="$1"
+    shift
+done
+case "$url" in
+{release_cases}
+{download_cases}
+*/git/ref/tags/*) body='{{"object":{{"type":"commit","sha":"0123456789abcdef0123456789abcdef01234567"}}}}' ;;
+*) exit 22 ;;
+esac
+printf '%s' "$body"
+if [ "$status" = 1 ]; then printf '\n200'; fi
+"#
+                ),
+            );
+            let mut project = project_with_component_dirs(&[
+                ("changed", &repo.path().join("changed")),
+                ("matching", &repo.path().join("matching")),
+            ]);
+            project.deploy_source = homeboy_core::project::ProjectDeploySource::Release;
+            homeboy_core::project::save(&project).unwrap();
+            let base = installed.path().to_str().unwrap();
+            let ctx = RemoteProjectContext {
+                project: project.clone(),
+                server_id: "local".into(),
+                server: serde_json::from_value(
+                    serde_json::json!({"host": "localhost", "user": "test"}),
+                )
+                .unwrap(),
+                client: crate::test_support::local_client(),
+                base_path: Some(base.into()),
+            };
+            let data_root = homeboy_core::paths::homeboy_data().unwrap();
+            let prepare = |dry_run| {
+                prepare_components(
+                    &data_root,
+                    &DeployConfig {
+                        outdated: true,
+                        dry_run,
+                        ..Default::default()
+                    },
+                    &project,
+                    &ctx,
+                    base,
+                    &mut Default::default(),
+                    None,
+                )
+                .expect("prepare deployment")
+            };
+
+            for expected in [["planned", "current"], ["current", "current"]] {
+                let PreparedDeployment::Complete(preview) = prepare(true) else {
+                    panic!("dry run must not apply");
+                };
+                assert_eq!(preview.summary.total, 2);
+                assert_eq!(preview.summary.succeeded, 0);
+                assert_eq!(preview.summary.skipped, 0);
+                assert_eq!(preview.exit_code(), 0);
+                for ((row, id), status) in preview.results.iter().zip(ids).zip(expected) {
+                    assert_eq!(row.id, id);
+                    assert_eq!(row.status, status);
+                    assert_eq!(row.local_version.as_deref(), Some("2.0.0"));
+                    assert_eq!(row.deployed_ref, Some(format!("{id}-v2.0.0")));
+                    assert_eq!(row.content_key.as_ref(), Some(&digests[id]));
+                    let path = Path::new(row.artifact_path.as_deref().unwrap());
+                    assert!(
+                        path.is_absolute()
+                            && path.starts_with(home.path().join("package-cache/deploy-preview"))
+                    );
+                    assert_eq!(crate::sha256_file(path).unwrap(), digests[id]);
+                    assert!(row.skip_reason.is_none());
+                }
+                let pin = |preview| {
+                    crate::release_set_pin::plan_release_set(
+                        &project.id,
+                        &DeployConfig {
+                            outdated: true,
+                            dry_run: true,
+                            ..Default::default()
+                        },
+                        preview,
+                    )
+                };
+                let release_set = pin(&preview).expect("pin only shipping packages");
+                if expected[0] == "planned" {
+                    assert_eq!(release_set.components.len(), 1);
+                    assert_eq!(release_set.components[0].id, "changed");
+                    assert_eq!(
+                        release_set.components[0].artifact.as_ref().unwrap().sha256,
+                        digests["changed"]
+                    );
+                    let mut stale = preview.clone();
+                    stale.results[0].content_key = Some("0".repeat(64));
+                    assert!(pin(&stale)
+                        .unwrap_err()
+                        .message
+                        .contains("release bytes changed"));
+                    assert_eq!(
+                        std::fs::read_to_string(installed.path().join("changed/plugin.php"))
+                            .unwrap(),
+                        "Version: 1.0.0\n"
+                    );
+                    std::fs::write(
+                        installed.path().join("changed/plugin.php"),
+                        "Version: 2.0.0\n",
+                    )
+                    .unwrap();
+                } else {
+                    assert!(release_set.components.is_empty());
+                }
+            }
+            let PreparedDeployment::Complete(noop) = prepare(false) else {
+                panic!("all-current real deploy must be a no-op");
+            };
+            assert!(noop.results.is_empty());
+            assert_eq!(noop.summary.total, 0);
+            assert_eq!(noop.exit_code(), 0);
+        });
     }
 
     #[test]
@@ -3285,6 +3548,7 @@ mod tests {
             &Project::default(),
             "",
             &config,
+            &HashMap::new(),
         )
         .expect("default dry-run should plan the latest deploy tag");
 
@@ -3320,6 +3584,7 @@ mod tests {
             &Project::default(),
             "",
             &config,
+            &HashMap::new(),
         )
         .expect("--head dry-run should plan the current branch");
 
@@ -3404,6 +3669,7 @@ mod tests {
             &Project::default(),
             "",
             &config,
+            &HashMap::new(),
         )
         .expect("unchanged attachment must reach exact-ref dry-run planning");
 
@@ -4342,6 +4608,7 @@ mod tests {
                     dry_run: true,
                     ..config.clone()
                 },
+                &HashMap::new(),
             )
             .expect("dry-run plan");
             assert_eq!(

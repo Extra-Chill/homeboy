@@ -124,7 +124,12 @@ fn fetch_remote_versions_for_project_bounded(
                 fetch_version_from_file(component, project, base_path, client, &mut result)
                     // Fallback: for CLI binaries (has build_artifact, no remote_path),
                     // try running the binary with --version on the remote server.
-                    .or_else(|| fetch_version_from_binary(component, client, &mut result));
+                    .or_else(|| {
+                        if component.deploy_config().is_command_deploy() {
+                            return None;
+                        }
+                        fetch_version_from_binary(component, client, &mut result)
+                    });
             (component, version, result)
         });
 
@@ -165,6 +170,9 @@ pub(crate) fn fetch_remote_versions_for_project_with_deadline(
             timeout,
         ) {
             result.versions.insert(component.id.clone(), version);
+            continue;
+        }
+        if component.deploy_config().is_command_deploy() {
             continue;
         }
         if let Some(version) =
@@ -208,7 +216,7 @@ fn fetch_version_from_file(
             }
 
             let output = client.execute_with_timeout(
-                &format!("cat '{}' 2>/dev/null", remote_path),
+                &format!("cat -- {} 2>/dev/null", posix_quote_arg(&remote_path)),
                 REMOTE_VERSION_PROBE_TIMEOUT,
             );
             if output.timed_out {
@@ -261,8 +269,10 @@ fn fetch_version_from_file_with_timeout(
                 }
                 continue;
             }
-            let output =
-                client.execute_with_timeout(&format!("cat '{}' 2>/dev/null", remote_path), timeout);
+            let output = client.execute_with_timeout(
+                &format!("cat -- {} 2>/dev/null", posix_quote_arg(&remote_path)),
+                timeout,
+            );
             if output.timed_out {
                 result.failures.push(RemoteVersionProbeFailure {
                     component_id: component.id.clone(),

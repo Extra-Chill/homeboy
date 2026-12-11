@@ -21,6 +21,18 @@ fn publication_route(path: &str) -> Result<super::AgentTaskPublicationRoute> {
     resolve_publication_route(path, &config.git_hosts)
 }
 
+/// The remote-tracking ref of the publication branch `head` on its push
+/// remote: commits already pushed there are the candidate's own (#20406).
+pub(super) fn own_remote_ref(path: &str, head: Option<&str>) -> Result<Option<String>> {
+    match head {
+        Some(head) => Ok(Some(format!(
+            "refs/remotes/{}/{head}",
+            publication_route(path)?.push_remote
+        ))),
+        None => Ok(None),
+    }
+}
+
 fn resolve_publication_route(
     path: &str,
     hosts: &std::collections::HashMap<String, homeboy_core::defaults::GitHostConfig>,
@@ -438,32 +450,31 @@ impl AgentTaskPrFinalizationBackend for RealAgentTaskPrFinalizationBackend {
         }
     }
 
-    fn disjoint_publication(
+    fn reconcile_with_target(
         &mut self,
         options: &super::AgentTaskPrFinalizationOptions,
+        target: &super::PublicationTarget,
+        candidate: &crate::agent_task::AgentTaskCandidate,
         gated_base: &str,
-        live_base: &str,
         original_commit: &str,
-    ) -> Result<Option<super::AgentTaskDisjointPublication>> {
-        self.resolve_verified_base(&options.path, live_base)?;
-        super::reverification::disjoint_publication(options, gated_base, live_base, original_commit)
-    }
-
-    fn reverify_on_publication_base(
-        &mut self,
-        options: &super::AgentTaskPrFinalizationOptions,
-        promotion: &crate::agent_task_promotion::AgentTaskPromotionReport,
-        live_base: &str,
-        original_commit: &str,
+        promotion: Option<&crate::agent_task_promotion::AgentTaskPromotionReport>,
         lifecycle_store: &crate::agent_task_lifecycle::AgentTaskLifecycleStore,
-    ) -> Result<super::AgentTaskReverifiedPublication> {
-        self.resolve_verified_base(&options.path, live_base)?;
-        super::reverification::reverify(
+    ) -> Result<super::TargetMove> {
+        super::reverification::reconcile_with_target(
             options,
-            promotion,
-            live_base,
+            target,
+            candidate,
+            gated_base,
             original_commit,
-            lifecycle_store,
+            promotion,
+            |promotion, replayed| {
+                super::reverification::run_publication_gates(
+                    options,
+                    promotion,
+                    replayed,
+                    lifecycle_store,
+                )
+            },
         )
     }
 
@@ -586,18 +597,11 @@ impl AgentTaskPrFinalizationBackend for RealAgentTaskPrFinalizationBackend {
             ));
         }
         let published = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        let own_remote_ref = match head {
-            Some(head) => Some(format!(
-                "refs/remotes/{}/{head}",
-                publication_route(path)?.push_remote
-            )),
-            None => None,
-        };
         super::publication_write::ensure_delta_equivalent(
             root,
             candidate,
             &published,
-            own_remote_ref.as_deref(),
+            own_remote_ref(path, head)?.as_deref(),
         )?;
         Ok(published)
     }
@@ -1672,14 +1676,16 @@ mod remote_base_tests {
                 .verified_base
                 .as_ref()
                 .unwrap()
-                .reverified,
-            Some(true)
+                .base_move,
+            Some(super::super::PublicationBaseMove::Reverified)
         );
         let target = report.publication_intent.target;
         assert_eq!(target.verified_base_sha.as_deref(), Some(base.as_str()));
         assert_eq!(target.publication_base_sha.as_deref(), Some(tip.as_str()));
-        assert_eq!(target.publication_base_reverified, Some(true));
-        assert_eq!(target.publication_base_disjoint_commits, None);
+        assert_eq!(
+            target.publication_base_move,
+            Some(super::super::PublicationBaseMove::Reverified)
+        );
         assert_eq!(report.changed_files, ["feature.txt", "shared.txt"]);
         let published = homeboy_test_support::git::output(origin.path(), &["rev-parse", "feature"]);
         assert_eq!(
@@ -1693,83 +1699,394 @@ mod remote_base_tests {
         );
     }
 
-    /// #20562: a target that moved only by commits touching none of the
-    /// candidate's files publishes the clean merge on the live tip without
-    /// re-running gates, and records the skip.
+    /// #20389: every way the publication target can move, reconciled through
+    /// finalization with real Git into one typed verdict: the recorded move of
+    /// a publication, or one delivery blocker code and `cause` per refusal.
     #[test]
-    fn cook_skips_reverification_when_the_target_delta_is_disjoint() {
+    fn finalization_reconciles_every_target_move_into_one_typed_verdict() {
         use super::super::tests::{
             options, successful_gate_proof, successful_lifecycle, MockBackend,
         };
+        use super::super::{PublicationBaseMove, TargetMoveRefusal};
+        use crate::agent_task_service::CookDeliveryBlockerCode as Code;
+        use homeboy_core::cook_status::{CookStatus, GateVerdict};
+        use homeboy_core::gate::{HomeboyGateKind, HomeboyGateResult, HomeboyGateStatus};
 
-        let (repo, origin) = publication_repo();
-        let root = repo.path();
-        let read = |args: &[&str]| homeboy_test_support::git::output(root, args);
-        let base = read(&["rev-parse", "HEAD^"]);
-        let candidate = crate::agent_task::AgentTaskCandidate {
-            base_sha: base.clone(),
-            candidate_sha: read(&["rev-parse", "HEAD"]),
-            tree_sha: read(&["rev-parse", "HEAD^{tree}"]),
-        };
-        git(root, &["checkout", "main"]);
-        for file in ["one.txt", "two.txt"] {
-            std::fs::write(root.join(file), file).unwrap();
-            git(root, &["add", file]);
-            git(root, &["commit", "-m", file]);
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Move {
+            Unmoved,
+            /// `main` gains two commits touching other files.
+            MainDisjoint,
+            /// `main` edits the candidate's file in another hunk.
+            MainOverlap,
+            /// `main` edits the candidate's line.
+            MainConflict,
+            /// `main` is force-pushed without a commit of the gated base,
+            /// touching none of the candidate's files.
+            MainRewritten,
+            /// Disjoint target advance, with foreign commits under the candidate.
+            ForeignUpstream,
+            /// The PR head gains a commit touching another file.
+            HeadDisjoint,
+            /// The PR head gains the candidate's own change.
+            HeadContains,
         }
-        git(root, &["push", "origin", "main"]);
-        git(root, &["checkout", "feature"]);
-        let tip = read(&["rev-parse", "main"]);
+        enum Expect {
+            /// Published, recording the move of a moved target.
+            Published(Option<PublicationBaseMove>),
+            Refused {
+                code: Code,
+                cause: Option<&'static str>,
+                paths: &'static [&'static str],
+            },
+        }
+        let blocked_cause =
+            "Lab gate did not execute: [runner.lab_transport_failure] stage admission; retryable";
+        let cases = [
+            (
+                "unmoved",
+                Move::Unmoved,
+                None,
+                Expect::Published(Some(PublicationBaseMove::Unmoved)),
+            ),
+            (
+                "disjoint base branch",
+                Move::MainDisjoint,
+                None,
+                Expect::Published(Some(PublicationBaseMove::Disjoint { target_commits: 2 })),
+            ),
+            (
+                "disjoint PR head",
+                Move::HeadDisjoint,
+                None,
+                Expect::Published(Some(PublicationBaseMove::Disjoint { target_commits: 1 })),
+            ),
+            (
+                "contained PR head",
+                Move::HeadContains,
+                None,
+                Expect::Refused {
+                    code: Code::ResolvedExternally,
+                    cause: Some("target_move.contained"),
+                    paths: &[],
+                },
+            ),
+            (
+                "conflict",
+                Move::MainConflict,
+                None,
+                Expect::Refused {
+                    code: Code::BaseConflict,
+                    cause: Some("target_move.conflict"),
+                    paths: &["shared.txt"],
+                },
+            ),
+            (
+                "red",
+                Move::MainOverlap,
+                None,
+                Expect::Refused {
+                    code: Code::Gate(GateVerdict::GateFailed),
+                    cause: Some("target_move.red"),
+                    paths: &[],
+                },
+            ),
+            (
+                "blocked gate",
+                Move::MainOverlap,
+                Some(HomeboyGateStatus::Blocked),
+                Expect::Refused {
+                    code: Code::Gate(GateVerdict::GateEnvironmentUnavailable),
+                    cause: Some("target_move.unverifiable"),
+                    paths: &[],
+                },
+            ),
+            (
+                "reverified",
+                Move::MainOverlap,
+                Some(HomeboyGateStatus::Passed),
+                Expect::Published(Some(PublicationBaseMove::Reverified)),
+            ),
+            (
+                // A rewrite is never disjoint, even touching other files: its
+                // `ahead` fact sends it to re-verification (#20596).
+                "disjoint with foreign upstream",
+                Move::ForeignUpstream,
+                None,
+                Expect::Refused {
+                    code: Code::ForeignCommits,
+                    cause: None,
+                    paths: &[],
+                },
+            ),
+            (
+                "rewritten",
+                Move::MainRewritten,
+                None,
+                Expect::Refused {
+                    code: Code::Gate(GateVerdict::GateFailed),
+                    cause: Some("target_move.red"),
+                    paths: &[],
+                },
+            ),
+        ];
 
-        let mut options = options();
-        options.path = root.display().to_string();
-        options.head = Some("feature".into());
-        options.manual_finalization = false;
-        options.verified_base_sha = Some(base.clone());
-        options.candidate = Some(candidate.clone());
-        options.changed_files = vec!["feature.txt".into()];
-        let mut proof = successful_gate_proof();
-        proof.promotion.target.path = Some(options.path.clone());
-        proof.promotion.candidate = Some(candidate);
-        proof
-            .promotion
-            .changed_files
-            .clone_from(&options.changed_files);
-        // A gate that ran would fail: the publication proves none ran.
-        proof.promotion.provenance["resume_contract"] = serde_json::json!({"gates": {
-            "verify": ["false"], "hydrate_dependencies": false,
-        }});
         let _home = homeboy_core::test_support::HomeGuard::new();
         let store =
             crate::agent_task_lifecycle::AgentTaskLifecycleStore::from_environment().unwrap();
-        let mut backend = MockBackend::default();
-        backend.real_git = true;
-        backend.lifecycle = Some(successful_lifecycle("openai/gpt-5.6-terra"));
-        backend.gate_proof = Some(proof);
+        store
+            .submit_plan_with_runtime_admission(
+                &crate::agent_task_scheduler::AgentTaskPlan::new("reconcile", Vec::new()),
+                &options().run_id,
+                |_| Ok(serde_json::json!({})),
+            )
+            .unwrap();
+        let lines = (1..=10).map(|n| format!("line {n}\n")).collect::<String>();
+        let commit = |root: &std::path::Path, files: &[(&str, &str)], message: &str| {
+            for (file, contents) in files {
+                std::fs::write(root.join(file), contents).unwrap();
+                git(root, &["add", file]);
+            }
+            git(root, &["commit", "-qm", message]);
+        };
+        for (name, target_move, injected, expect) in cases {
+            let origin = tempfile::tempdir().unwrap();
+            git(origin.path(), &["init", "--bare", "-b", "main"]);
+            let repo = repo();
+            let root = repo.path();
+            let read = |args: &[&str]| homeboy_test_support::git::output(root, args);
+            git(
+                root,
+                &["remote", "add", "origin", origin.path().to_str().unwrap()],
+            );
+            // A unique file keeps this fixture's commits apart from any
+            // other test's in the shared Git trace.
+            let unique = root.display().to_string();
+            commit(
+                root,
+                &[("shared.txt", &lines), ("unique.txt", &unique)],
+                "shared",
+            );
+            if target_move == Move::MainRewritten {
+                commit(root, &[("dropped.txt", "dropped")], "dropped later");
+            }
+            git(root, &["push", "-q", "-u", "origin", "main"]);
+            git(root, &["checkout", "-q", "-b", "feature"]);
+            let pr_head = matches!(target_move, Move::HeadDisjoint | Move::HeadContains);
+            if pr_head {
+                commit(root, &[("feature.txt", "feature")], "pr head");
+                git(root, &["push", "-q", "origin", "feature"]);
+            }
+            let gated_base = if pr_head {
+                read(&["rev-parse", "HEAD"])
+            } else {
+                read(&["rev-parse", "main"])
+            };
+            if target_move == Move::ForeignUpstream {
+                commit(root, &[("upstream.txt", "upstream")], "foreign upstream");
+                git(root, &["push", "-q", "origin", "HEAD:refs/heads/upstream"]);
+                git(root, &["fetch", "-q", "origin"]);
+            }
+            let own_change = lines.replace("line 1\n", "cook\n");
+            commit(
+                root,
+                &[("cook.txt", "cook"), ("shared.txt", &own_change)],
+                "cook",
+            );
+            let candidate = crate::agent_task::AgentTaskCandidate {
+                base_sha: gated_base.clone(),
+                candidate_sha: read(&["rev-parse", "HEAD"]),
+                tree_sha: read(&["rev-parse", "HEAD^{tree}"]),
+            };
+            let other = tempfile::tempdir().unwrap();
+            let in_other = |branch: &str, files: &[(&str, &str)]| {
+                git(
+                    other.path(),
+                    &["clone", "-q", origin.path().to_str().unwrap(), "."],
+                );
+                git(other.path(), &["config", "user.email", "other@example.com"]);
+                git(other.path(), &["config", "user.name", "Other"]);
+                git(other.path(), &["checkout", "-q", branch]);
+                commit(other.path(), files, "target moves");
+                git(other.path(), &["push", "-q", "origin", branch]);
+            };
+            match target_move {
+                Move::Unmoved => {}
+                Move::MainDisjoint | Move::ForeignUpstream => {
+                    git(
+                        other.path(),
+                        &["clone", "-q", origin.path().to_str().unwrap(), "."],
+                    );
+                    git(other.path(), &["config", "user.email", "other@example.com"]);
+                    git(other.path(), &["config", "user.name", "Other"]);
+                    commit(other.path(), &[("one.txt", "one")], "one");
+                    commit(other.path(), &[("two.txt", "two")], "two");
+                    git(other.path(), &["push", "-q", "origin", "main"]);
+                }
+                Move::MainOverlap => in_other(
+                    "main",
+                    &[("shared.txt", &lines.replace("line 10\n", "trunk\n"))],
+                ),
+                Move::MainConflict => in_other(
+                    "main",
+                    &[("shared.txt", &lines.replace("line 1\n", "trunk\n"))],
+                ),
+                Move::MainRewritten => {
+                    git(
+                        other.path(),
+                        &["clone", "-q", origin.path().to_str().unwrap(), "."],
+                    );
+                    git(other.path(), &["config", "user.email", "other@example.com"]);
+                    git(other.path(), &["config", "user.name", "Other"]);
+                    git(other.path(), &["reset", "-q", "--hard", "HEAD^"]);
+                    commit(other.path(), &[("one.txt", "one")], "rewritten");
+                    git(other.path(), &["push", "-q", "--force", "origin", "main"]);
+                }
+                Move::HeadDisjoint => in_other("feature", &[("pr.txt", "pr")]),
+                Move::HeadContains => in_other(
+                    "feature",
+                    &[
+                        ("cook.txt", "cook"),
+                        ("shared.txt", &own_change),
+                        ("pr.txt", "pr"),
+                    ],
+                ),
+            }
+            let live_branch = if pr_head { "feature" } else { "main" };
+            let live =
+                homeboy_test_support::git::output(origin.path(), &["rev-parse", live_branch]);
 
-        let report = super::super::finalize_pr_with_backend(options, &mut backend, &store)
-            .expect("a disjoint target delta publishes without re-verification");
-        let target = &report.publication_intent.target;
-        assert_eq!(target.publication_base_sha.as_deref(), Some(tip.as_str()));
-        assert_eq!(target.publication_base_disjoint_commits, Some(2));
-        assert_eq!(target.publication_base_reverified, None);
-        assert_eq!(
-            report
-                .review_dossier
-                .verified_base
-                .as_ref()
-                .unwrap()
-                .disjoint_commits,
-            Some(2)
-        );
-        assert_eq!(report.changed_files, ["feature.txt"]);
-        let published = homeboy_test_support::git::output(origin.path(), &["rev-parse", "feature"]);
-        assert_eq!(read(&["rev-parse", &format!("{published}^1")]), tip);
-        assert_eq!(read(&["show", &format!("{published}:two.txt")]), "two.txt");
-        assert_eq!(
-            read(&["show", &format!("{published}:feature.txt")]),
-            "feature"
-        );
+            let mut options = options();
+            options.path = root.display().to_string();
+            options.head = Some("feature".into());
+            options.manual_finalization = false;
+            options.verified_base_sha = Some(gated_base.clone());
+            options.candidate = Some(candidate.clone());
+            options.changed_files = vec!["cook.txt".into(), "shared.txt".into()];
+            options.review_dossier.verified_base = Some(
+                crate::agent_task_review_dossier::AgentTaskReviewVerifiedBase {
+                    branch: "main".into(),
+                    sha: gated_base.clone(),
+                    publication_sha: None,
+                    behind_by: None,
+                    base_move: None,
+                },
+            );
+            let mut proof = successful_gate_proof();
+            proof.promotion.target.path = Some(options.path.clone());
+            proof.promotion.candidate = Some(candidate.clone());
+            proof
+                .promotion
+                .changed_files
+                .clone_from(&options.changed_files);
+            // A gate that runs fails: only a re-verification may run one.
+            proof.promotion.provenance["resume_contract"] = serde_json::json!({"gates": {
+                "verify": ["false"], "hydrate_dependencies": false,
+            }});
+            let mut backend = MockBackend::default();
+            backend.real_git = true;
+            backend.lifecycle = Some(successful_lifecycle("openai/gpt-5.6-terra"));
+            backend.gate_proof = Some(proof);
+            backend.reverified_gates = injected.map(|status| {
+                vec![HomeboyGateResult::new(
+                    "gate-1",
+                    "1-verify-0924c888.txt",
+                    HomeboyGateKind::Command,
+                    status,
+                )
+                .summary(format!(
+                    "{blocked_cause}; {}",
+                    crate::agent_task_gate::NON_EXECUTION_NEXT_STEP
+                ))]
+            });
+            let trace = other.path().join("git.trace");
+            let result = {
+                let _trace = homeboy_core::test_support::EnvVarGuard::set("GIT_TRACE", &trace);
+                super::super::finalize_pr_with_backend(options, &mut backend, &store)
+            };
+            if name == "red" {
+                let trace = std::fs::read_to_string(trace).unwrap();
+                assert_eq!(
+                    trace
+                        .lines()
+                        .filter(|line| line.contains("built-in: git merge-tree")
+                            && line.contains(&live))
+                        .count(),
+                    1,
+                    "{trace}"
+                );
+            }
+            let remote_feature = || {
+                String::from_utf8_lossy(
+                    &homeboy_test_support::git::GitFixture::new(origin.path())
+                        .execute(&["rev-parse", "--verify", "-q", "refs/heads/feature"])
+                        .stdout,
+                )
+                .trim()
+                .to_string()
+            };
+            match expect {
+                Expect::Published(base_move) => {
+                    let report = result.unwrap_or_else(|error| panic!("{name}: {error}"));
+                    assert_eq!(
+                        report.publication_intent.target.publication_base_move, base_move,
+                        "{name}"
+                    );
+                    assert_eq!(report.status, CookStatus::ReviewReady, "{name}");
+                    let published =
+                        homeboy_test_support::git::output(origin.path(), &["rev-parse", "feature"]);
+                    assert_eq!(
+                        read(&["rev-parse", &format!("{published}^1")]),
+                        live,
+                        "{name}: published on the live target"
+                    );
+                    assert_eq!(
+                        read(&["show", &format!("{published}:cook.txt")]),
+                        "cook",
+                        "{name}"
+                    );
+                    let body = backend.body();
+                    if base_move == Some(PublicationBaseMove::Unmoved) {
+                        assert!(body.contains("unchanged."), "{body}");
+                        assert!(!body.contains("re-verified"), "{body}");
+                    } else {
+                        assert!(body.contains("re-verified: "), "{body}");
+                    }
+                }
+                Expect::Refused { code, cause, paths } => {
+                    let error = result.expect_err(name);
+                    assert_eq!(Code::of_error(&error), Some(code), "{name}: {error}");
+                    let refusal = TargetMoveRefusal::of_error(&error);
+                    assert_eq!(
+                        refusal.as_ref().map(|refusal| refusal.cause.as_str()),
+                        cause,
+                        "{name}: {error}"
+                    );
+                    if let Some(refusal) = refusal {
+                        assert_eq!(refusal.paths, paths, "{name}");
+                        assert_eq!(refusal.branch, live_branch, "{name}");
+                        assert_eq!(refusal.tip, live, "{name}");
+                    }
+                    let expected_status = match code {
+                        Code::ResolvedExternally => CookStatus::Superseded,
+                        Code::Gate(verdict) => CookStatus::Gate(verdict),
+                        _ => CookStatus::Blocked,
+                    };
+                    assert_eq!(code.cook_status(), expected_status, "{name}");
+                    assert!(!backend.created, "{name}");
+                    if pr_head {
+                        assert_eq!(remote_feature(), live, "{name}: nothing pushed");
+                    } else {
+                        assert!(remote_feature().is_empty(), "{name}: nothing pushed");
+                    }
+                    if injected == Some(HomeboyGateStatus::Blocked) {
+                        assert!(error.message.contains(blocked_cause), "{error}");
+                        assert_eq!(error.details["blocked_gates"][0]["reason"], blocked_cause);
+                        assert_eq!(error.retryable, Some(true));
+                    }
+                }
+            }
+        }
     }
 
     /// #20361: a Cook gated on an existing PR head whose head and base branch
@@ -1880,7 +2197,10 @@ mod remote_base_tests {
             Some(live_head.as_str())
         );
         assert_eq!(target.publication_base_behind_by, Some(1));
-        assert_eq!(target.publication_base_reverified, Some(true));
+        assert_eq!(
+            target.publication_base_move,
+            Some(super::super::PublicationBaseMove::Reverified)
+        );
         assert_eq!(report.changed_files, ["cook.txt", "feature.txt"]);
         let published = homeboy_test_support::git::output(origin.path(), &["rev-parse", "feature"]);
         assert_eq!(read(&["rev-parse", &format!("{published}^1")]), live_head);

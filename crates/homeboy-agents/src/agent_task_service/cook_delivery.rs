@@ -396,6 +396,18 @@ impl CookDeliveryBlockerCode {
     pub(crate) fn of_error(error: &Error) -> Option<Self> {
         serde_json::from_value(error.details.get("delivery_blocker")?.clone()).ok()
     }
+
+    /// The status a Cook ends with when delivery stops on this code: a gate
+    /// verdict ends it under that verdict (`gate_failed`), a task resolved
+    /// elsewhere as superseded.
+    pub(crate) fn cook_status(self) -> CookStatus {
+        match self {
+            Self::Gate(verdict) => CookStatus::Gate(verdict),
+            Self::Environment => CookStatus::BlockedEnvironment,
+            Self::ResolvedExternally => CookStatus::Superseded,
+            _ => CookStatus::Blocked,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -474,11 +486,9 @@ pub struct CookPublishedRevision {
     pub base_behind_by: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_tip_sha: Option<String>,
-    /// Whether gates re-ran on the moved target before publication (#20070).
+    /// How publication reconciled with the target's move (#20070, #20389).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub base_reverified: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub base_disjoint_commits: Option<u64>,
+    pub base_move: Option<crate::agent_task_finalization::PublicationBaseMove>,
 }
 
 impl CookPublishedRevision {
@@ -496,16 +506,10 @@ impl CookPublishedRevision {
             self.base,
             short_sha(&self.verified_base_sha),
         );
-        if let (Some(reverified), Some(tip)) = (
-            crate::agent_task_finalization::reverification_label(
-                self.base_reverified,
-                self.base_disjoint_commits,
-            ),
-            self.base_tip_sha.as_deref(),
-        ) {
+        if let (Some(base_move), Some(tip)) = (self.base_move, self.base_tip_sha.as_deref()) {
             line.push_str(&format!(
-                " · target now {}, re-verified: {reverified}",
-                short_sha(tip),
+                " · {}",
+                crate::agent_task_finalization::reverification_label(base_move, short_sha(tip)),
             ));
         } else if let Some(behind) = self.base_behind_by.filter(|count| *count > 0) {
             line.push_str(&format!(" · base_behind_by: {behind}"));
@@ -625,6 +629,21 @@ impl CookDelivery {
         metadata.get(COOK_DELIVERY_KEY) != before.as_ref()
     }
 
+    /// The delivery `blocker` records before any promotion: only a recorded
+    /// harvest base conflict stops delivery there.
+    pub(crate) fn before_promotion(blocker: &CookDeliveryBlocker) -> Option<Self> {
+        (blocker.code == CookDeliveryBlockerCode::BaseConflict
+            && blocker.evidence == RECORDED_BLOCKER_EVIDENCE)
+            .then(|| Self {
+                state: CookDeliveryState::Blocked,
+                candidate: None,
+                destination: None,
+                gates: Vec::new(),
+                publication: None,
+                blocker: Some(blocker.clone()),
+            })
+    }
+
     /// Project delivery facts from the artifacts the delivery steps recorded.
     /// `recorded` is the delivery the record held before: a blocker a delivery
     /// step recorded without a receipt of its own holds while its candidate is
@@ -643,7 +662,12 @@ impl CookDelivery {
             && manual_intent.is_none()
             && manual_failure.is_none()
         {
-            return None;
+            // A harvest base conflict stops delivery before any promotion
+            // exists; a later promotion of a candidate supersedes it (#20391).
+            return recorded
+                .filter(|recorded| recorded.candidate.is_none())
+                .and_then(|recorded| recorded.blocker.as_ref())
+                .and_then(Self::before_promotion);
         }
 
         let checkpoint = non_null(artifacts.source_checkpoint.as_ref());
@@ -1226,8 +1250,7 @@ fn read_publication(
             verification_passed,
             base_behind_by: target["publication_base_behind_by"].as_u64(),
             base_tip_sha: string_at(target, "/publication_base_sha"),
-            base_reverified: target["publication_base_reverified"].as_bool(),
-            base_disjoint_commits: target["publication_base_disjoint_commits"].as_u64(),
+            base_move: crate::agent_task_finalization::PublicationBaseMove::of_target(target),
         })
     })();
     CookDeliveryPublication {
@@ -1316,28 +1339,6 @@ impl<'a> CookDeliveryContext<'a, '_> {
         })
     }
 
-    /// End the Cook as superseded when finalization found its target already
-    /// containing the candidate: a resolution, not a failure (#20302).
-    fn supersede_if_target_contains(
-        &mut self,
-        error: &Error,
-    ) -> Result<Option<AgentTaskRunResult<AgentTaskCookReport>>> {
-        let Some(resolution) = super::cook_external_resolution::target_contains_candidate(
-            error,
-            &self.options.finalization.base,
-        ) else {
-            return Ok(None);
-        };
-        super::cook_external_resolution::supersede(
-            self.stores(),
-            self.cook_id.to_string(),
-            self.run_id,
-            std::mem::take(self.attempts),
-            &resolution,
-        )
-        .map(Some)
-    }
-
     /// Finalize `promotion`. Red gates never reach the finalizer: the
     /// finalization gate rule is asked first, and its gate-failed refusal
     /// (also returned by finalization itself, e.g. after re-verifying on a
@@ -1367,8 +1368,32 @@ impl<'a> CookDeliveryContext<'a, '_> {
                 Err(error) => error,
             },
         };
-        if let Some(report) = self.supersede_if_target_contains(&error)? {
-            return Ok(ControlFlow::Break(report));
+        // A moved target's verdict is typed: a target that already contains
+        // the candidate settles the Cook as superseded with the containing tip
+        // as evidence (#20302); any other verdict is its blocker (#20389).
+        if let Some(target_move) =
+            crate::agent_task_finalization::TargetMoveRefusal::of_error(&error)
+        {
+            let code = CookDeliveryBlockerCode::of_error(&error);
+            if code == Some(CookDeliveryBlockerCode::ResolvedExternally) {
+                let resolution =
+                    super::cook_external_resolution::ExternalResolution::CandidateOnBase {
+                        base: target_move.branch,
+                        base_sha: target_move.tip,
+                        candidate_sha: target_move.candidate_sha,
+                    };
+                return super::cook_external_resolution::supersede(
+                    self.stores(),
+                    self.cook_id.to_string(),
+                    self.run_id,
+                    std::mem::take(self.attempts),
+                    &resolution,
+                )
+                .map(ControlFlow::Break);
+            }
+            if let Some(code) = code {
+                return self.blocked(code, error);
+            }
         }
         // A refusal is decided from durable facts the next pass reads
         // unchanged: stop on it instead of re-running gates (#16441).
@@ -1395,6 +1420,7 @@ impl<'a> CookDeliveryContext<'a, '_> {
     ) -> Result<CookDeliveryStep<T>> {
         // A red-gate refusal keeps its gates' output on the blocker (#20461).
         let output = crate::agent_task_finalization::red_gate_output_of(&error);
+        let target_move = crate::agent_task_finalization::TargetMoveRefusal::of_error(&error);
         let next_action = matches!(
             code,
             CookDeliveryBlockerCode::ReviewMissing | CookDeliveryBlockerCode::Environment
@@ -1403,9 +1429,12 @@ impl<'a> CookDeliveryContext<'a, '_> {
         let blocker = CookDeliveryBlocker {
             code,
             message: error.message,
-            paths: Vec::new(),
+            paths: target_move
+                .as_ref()
+                .map(|target_move| target_move.paths.clone())
+                .unwrap_or_default(),
             next_action,
-            cause: None,
+            cause: target_move.map(|target_move| target_move.cause),
             evidence: RECORDED_BLOCKER_EVIDENCE.to_string(),
             output,
         };
@@ -1417,14 +1446,8 @@ impl<'a> CookDeliveryContext<'a, '_> {
             ));
         }
         (self.lifecycle_store).record_cook_delivery_blocker(self.run_id, blocker)?;
-        // A gate verdict ends the Cook under that verdict (`gate_failed`).
-        let status = match code {
-            CookDeliveryBlockerCode::Gate(verdict) => CookStatus::Gate(verdict),
-            CookDeliveryBlockerCode::Environment => CookStatus::BlockedEnvironment,
-            _ => CookStatus::Blocked,
-        };
         Ok(ControlFlow::Break(self.report(
-            status,
+            code.cook_status(),
             None,
             Some(&stop_reason),
             1,

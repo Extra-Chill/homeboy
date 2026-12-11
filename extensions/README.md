@@ -29,6 +29,7 @@ teaching Homeboy core ecosystem-specific package-manager behavior.
 | `windows-vm` | Disposable Windows x64 KVM VM lifecycle, SSH runs and verified artifacts |
 | `managed-preview` | Provider command helpers for Homeboy managed service public previews |
 | `discord` | Outbound Discord run-completion notifications via Homeboy's transport-agnostic notify command |
+| `webhook` | Generic JSON webhook notifications as a Discord-compatible embed; delivers `homeboy deploy report` |
 | `cloudflare-workers` | Immutable Cloudflare Worker deployment with rollback and durability gates |
 
 ## Scope

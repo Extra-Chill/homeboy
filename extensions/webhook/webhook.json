@@ -1,0 +1,19 @@
+{
+  "name": "Webhook Notifications",
+  "id": "webhook",
+  "version": "0.2.0",
+  "source_url": "https://github.com/Extra-Chill/homeboy",
+  "icon": "paperplane",
+  "description": "Generic JSON webhook delivery of Homeboy notifications as an embed (Discord-compatible shape)",
+  "author": "Extra Chill",
+  "provides": {
+    "file_extensions": ["mjs"]
+  },
+  "notification_transports": [
+    {
+      "schema": "homeboy/notification-transport/v1",
+      "id": "webhook.embed",
+      "command": ["node", "{extension_path}/scripts/notify.mjs"]
+    }
+  ]
+}

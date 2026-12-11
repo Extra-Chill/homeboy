@@ -461,22 +461,22 @@ fn stored_gates_deferred_reads_as_gate_environment_unavailable() {
 /// names the observed tip and whether gates re-ran on it, instead of drift alone.
 #[test]
 fn published_revision_headline_reports_base_reverification() {
-    let revision = |reverified: Option<bool>| CookPublishedRevision {
+    use crate::agent_task_finalization::PublicationBaseMove;
+    let revision = |base_move: Option<PublicationBaseMove>| CookPublishedRevision {
         publication_sha: "cccccccccccccccccccccccccccccccccccccccc".into(),
         base: "main".into(),
         verified_base_sha: "fef1e29be4c1aaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
         verification_passed: true,
         base_behind_by: Some(3),
         base_tip_sha: Some("693009d07d01bbbbbbbbbbbbbbbbbbbbbbbbbbbb".into()),
-        base_reverified: reverified,
-        base_disjoint_commits: None,
+        base_move,
     };
     assert_eq!(
-        revision(Some(true)).headline(),
+        revision(Some(PublicationBaseMove::Reverified)).headline(),
         "published cccccccccccc · verified against main@fef1e29be4c1 · target now 693009d07d01, re-verified: yes"
     );
     assert_eq!(
-        revision(Some(false)).headline(),
+        revision(Some(PublicationBaseMove::NotReverified)).headline(),
         "published cccccccccccc · verified against main@fef1e29be4c1 · target now 693009d07d01, re-verified: no"
     );
     assert_eq!(
@@ -484,8 +484,7 @@ fn published_revision_headline_reports_base_reverification() {
         "published cccccccccccc · verified against main@fef1e29be4c1 · base_behind_by: 3 (main tip 693009d07d01)"
     );
     // #20562: a disjoint target delta records the skipped re-verification.
-    let mut skipped = revision(None);
-    skipped.base_disjoint_commits = Some(3);
+    let skipped = revision(Some(PublicationBaseMove::Disjoint { target_commits: 3 }));
     assert_eq!(
         skipped.headline(),
         "published cccccccccccc · verified against main@fef1e29be4c1 · target now 693009d07d01, re-verified: skipped (disjoint, 3 commits)"

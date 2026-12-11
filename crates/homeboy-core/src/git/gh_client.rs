@@ -143,9 +143,16 @@ impl GhClient {
 
     /// Use a fixture executable without changing the process-wide PATH.
     #[cfg(test)]
-    pub(super) fn with_test_path(mut self, path: &std::path::Path) -> Self {
+    pub(super) fn with_test_path(self, path: &std::path::Path) -> Self {
+        self.with_test_env("PATH", path)
+    }
+
+    /// Set a fixture-only variable on this client's `gh` invocations without
+    /// changing the process-wide environment.
+    #[cfg(test)]
+    pub(super) fn with_test_env(mut self, key: &str, value: &std::path::Path) -> Self {
         self.env
-            .push(("PATH".into(), path.to_string_lossy().into_owned()));
+            .push((key.into(), value.to_string_lossy().into_owned()));
         self
     }
 

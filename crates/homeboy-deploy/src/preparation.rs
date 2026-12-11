@@ -755,6 +755,7 @@ impl DeployConfig {
             resolved_refs: Default::default(),
             preflighted_source_paths: Default::default(),
             preflighted_component_identities: Default::default(),
+            pinned_release_assets: Default::default(),
             prepared_projection: None,
             tagged: request.config.tagged,
             prepared_artifact: None,

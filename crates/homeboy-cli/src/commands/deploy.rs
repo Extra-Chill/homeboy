@@ -1,4 +1,5 @@
 mod recover_effects;
+mod report;
 
 use clap::{Args, Subcommand, ValueEnum};
 use serde::Serialize;
@@ -45,6 +46,8 @@ const DEPLOY_RECIPES: &[&str] = &[
 pub enum DeployCommand {
     /// Reconcile an ambiguous deployment-provider effect using authoritative evidence
     RecoverEffects(recover_effects::RecoverEffectsArgs),
+    /// Deliver one deploy-completion report built from deploy result files
+    Report(report::DeployReportArgs),
 }
 
 #[derive(Args)]
@@ -114,6 +117,15 @@ pub struct DeployArgs {
         conflicts_with_all = ["head", "tagged", "requested_ref", "outdated", "behind_upstream"]
     )]
     pub release_set: Option<String>,
+    /// Write the planned selection as a release-set manifest pinning each
+    /// release asset (requires --outdated --dry-run)
+    #[arg(
+        long,
+        value_name = "PATH",
+        requires_all = ["outdated", "dry_run"],
+        conflicts_with_all = ["release_set", "head", "tagged", "requested_ref", "check"]
+    )]
+    pub emit_release_set: Option<String>,
     /// Deploy an exact Git ref resolved from the declared component repository
     ///
     /// `--version` is deliberately NOT in the conflict set (#10648). The two
@@ -158,6 +170,8 @@ pub struct DeployArgs {
     preflighted_source_paths: BTreeMap<String, String>,
     #[arg(skip)]
     preflighted_component_identities: BTreeMap<String, String>,
+    #[arg(skip)]
+    pinned_release_assets: BTreeMap<String, deploy::PinnedReleaseAsset>,
 }
 
 #[derive(Serialize)]
@@ -175,6 +189,9 @@ pub struct DeployOutput {
     pub summary: DeploySummary,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub release_set_identity: Option<String>,
+    /// The release-set manifest written by `--emit-release-set`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release_set: Option<homeboy_core::release_set::NormalizedReleaseSet>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deploy_run_id: Option<String>,
     #[serde(
@@ -190,10 +207,14 @@ pub fn run(args: DeployArgs) -> CmdResult<impl Serialize> {
     enum Output {
         Deploy(Box<DeployOutput>),
         Recovery(Box<homeboy_extension_contract::api::v1::ExtensionApiDeploymentProviderReconcileResponse>),
+        Report(Box<report::DeployReportOutput>),
     }
     match args.command {
         Some(DeployCommand::RecoverEffects(args)) => recover_effects::run(args)
             .map(|(output, code)| (Output::Recovery(Box::new(output)), code)),
+        Some(DeployCommand::Report(args)) => {
+            report::run(args).map(|(output, code)| (Output::Report(Box::new(output)), code))
+        }
         None => run_deploy(args).map(|(output, code)| (Output::Deploy(Box::new(output)), code)),
     }
 }
@@ -216,6 +237,11 @@ fn run_deploy(mut args: DeployArgs) -> CmdResult<DeployOutput> {
     if let Some(release_set) = release_set.as_ref() {
         let (project_id, _) = resolve_single_deploy_target(&args)?;
         args.target_id = Some(project_id.clone());
+        // A declared-empty set pins nothing: a clean no-op that never loads
+        // the project or touches a remote.
+        if release_set.components.is_empty() {
+            return Ok((empty_release_set_output(&args, project_id, release_set), 0));
+        }
         apply_release_set(release_set, &project_id, &mut args)?;
     }
 
@@ -252,6 +278,11 @@ fn run_deploy(mut args: DeployArgs) -> CmdResult<DeployOutput> {
     if args.verify {
         deploy::verify_deployed(&project_id, &mut result)?;
     }
+    let emitted_release_set = args
+        .emit_release_set
+        .as_deref()
+        .map(|path| emit_release_set(path, &project_id, &config, &result))
+        .transpose()?;
     let exit_code = result.exit_code();
 
     Ok((
@@ -267,12 +298,61 @@ fn run_deploy(mut args: DeployArgs) -> CmdResult<DeployOutput> {
             force: args.force,
             results: result.results,
             summary: result.summary,
-            release_set_identity: release_set.map(|value| value.identity.clone()),
+            release_set_identity: release_set
+                .map(|value| value.identity.clone())
+                .or_else(|| emitted_release_set.as_ref().map(|set| set.identity.clone())),
+            release_set: emitted_release_set,
             deploy_run_id: result.deploy_run_id,
             actionable: Some(deploy_actionable(&project_id)),
         },
         exit_code,
     ))
+}
+
+fn empty_release_set_output(
+    args: &DeployArgs,
+    project_id: String,
+    release_set: &homeboy_core::release_set::NormalizedReleaseSet,
+) -> DeployOutput {
+    DeployOutput {
+        command: "deploy.run".to_string(),
+        variant: "single",
+        actionable: Some(deploy_actionable(&project_id)),
+        project_id,
+        all: args.all,
+        outdated: args.outdated,
+        behind_upstream: args.behind_upstream,
+        dry_run: args.dry_run,
+        check: args.check,
+        force: args.force,
+        results: Vec::new(),
+        summary: DeploySummary::default(),
+        release_set_identity: Some(release_set.identity.clone()),
+        release_set: None,
+        deploy_run_id: None,
+    }
+}
+
+/// Pin the dry-run plan as a release-set manifest and write it to `path`.
+fn emit_release_set(
+    path: &str,
+    project_id: &str,
+    config: &DeployConfig,
+    plan: &deploy::DeployOrchestrationResult,
+) -> homeboy::core::Result<homeboy_core::release_set::NormalizedReleaseSet> {
+    let manifest = deploy::plan_release_set(project_id, config, plan)?;
+    let json = serde_json::to_string_pretty(&manifest).map_err(|error| {
+        homeboy::core::Error::internal_io(format!("Failed to encode release set: {error}"), None)
+    })?;
+    std::fs::write(path, json + "\n").map_err(|error| {
+        homeboy::core::Error::internal_io(
+            format!("Cannot write release-set manifest '{path}': {error}"),
+            Some(path.to_string()),
+        )
+    })?;
+    manifest.normalize().map_err(|error| {
+        homeboy::core::Error::validation_invalid_argument("emit_release_set", error, None, None)
+    })
 }
 
 // === Argument resolution helpers ===
@@ -366,6 +446,18 @@ fn apply_release_set(
             None,
         ));
     }
+    // Release-asset pins deploy published bytes; deploy verifies them before
+    // any remote write. Only source refs need a clean checkout here.
+    let (pinned, active): (Vec<_>, Vec<_>) = active.into_iter().partition(|(entry, _)| {
+        deploy::PinnedReleaseAsset::from_release_set_entry(entry).is_some()
+    });
+    args.pinned_release_assets = pinned
+        .iter()
+        .filter_map(|(entry, _)| {
+            deploy::PinnedReleaseAsset::from_release_set_entry(entry)
+                .map(|pin| (entry.id.clone(), pin))
+        })
+        .collect();
     let mut refs = Vec::with_capacity(active.len());
     for (entry, component) in &active {
         let root = homeboy::core::git::get_git_root(&component.local_path).map_err(|_| {
@@ -392,7 +484,13 @@ fn apply_release_set(
         refs.push((component, entry.requested_ref.as_str()));
     }
     let resolved_refs = homeboy_deploy::preflight_exact_refs(&refs)?;
-    args.component = Some(active.iter().map(|(entry, _)| entry.id.clone()).collect());
+    args.component = Some(
+        pinned
+            .iter()
+            .chain(&active)
+            .map(|(entry, _)| entry.id.clone())
+            .collect(),
+    );
     args.component_ids.clear();
     args.exact_refs = active
         .iter()
@@ -504,6 +602,7 @@ fn build_config(args: &DeployArgs, skip_build: bool) -> DeployConfig {
         resolved_refs: args.resolved_refs.clone(),
         preflighted_source_paths: args.preflighted_source_paths.clone(),
         preflighted_component_identities: args.preflighted_component_identities.clone(),
+        pinned_release_assets: args.pinned_release_assets.clone(),
         tagged: args.tagged,
         prepared_artifact: None,
         prepared_projection: None,

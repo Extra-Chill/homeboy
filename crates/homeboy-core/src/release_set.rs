@@ -23,6 +23,20 @@ pub struct ReleaseSetComponent {
     pub requested_ref: String,
     #[serde(default = "required_by_default")]
     pub required: bool,
+    /// Release version the pinned artifact embeds. Present for release-asset pins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Release asset this entry pins. When present, `ref` is the release tag and
+    /// the component deploys from exactly these bytes without a source checkout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact: Option<ReleaseSetArtifact>,
+}
+
+/// Content identity of one published release asset.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReleaseSetArtifact {
+    pub name: String,
+    pub sha256: String,
 }
 
 fn required_by_default() -> bool {
@@ -69,13 +83,18 @@ impl ReleaseSetManifest {
         if self.schema != RELEASE_SET_SCHEMA {
             return Err(format!("release set schema must be {RELEASE_SET_SCHEMA}"));
         }
-        if self.components.is_empty() {
-            return Err("release set must declare at least one component".to_string());
-        }
         let mut ids = BTreeSet::new();
         for component in &self.components {
             if component.id.trim().is_empty() || component.requested_ref.trim().is_empty() {
                 return Err("release set component id and ref must not be empty".to_string());
+            }
+            if component.artifact.as_ref().is_some_and(|artifact| {
+                artifact.name.trim().is_empty() || artifact.sha256.trim().is_empty()
+            }) {
+                return Err(format!(
+                    "release set component '{}' artifact name and sha256 must not be empty",
+                    component.id
+                ));
             }
             if !ids.insert(component.id.clone()) {
                 return Err(format!(
@@ -236,6 +255,50 @@ mod tests {
         assert_eq!(report.unexpected, ["extra"]);
         assert_eq!(report.mismatched[0].id, "wrong");
         assert!(!report.ready);
+    }
+
+    #[test]
+    // 5. An empty set is valid, and release-asset pins round-trip without
+    // changing the identity of ref-only manifests.
+    fn accepts_empty_sets_and_round_trips_release_asset_pins() {
+        let empty = ReleaseSetManifest::parse_json(&manifest(serde_json::json!([])))
+            .expect("empty set is a valid no-op");
+        assert!(empty.components.is_empty());
+
+        let pinned = ReleaseSetManifest::parse_json(&manifest(serde_json::json!([
+            {"id":"a", "ref":"v1.2.3", "version":"1.2.3",
+             "artifact": {"name":"a.zip", "sha256":"abc"}}
+        ])))
+        .expect("pinned manifest");
+        let reparsed = ReleaseSetManifest::parse_json(
+            &serde_json::to_string(&ReleaseSetManifest {
+                schema: pinned.schema.clone(),
+                components: pinned.components.clone(),
+            })
+            .expect("serialize"),
+        )
+        .expect("reparse");
+        assert_eq!(reparsed, pinned);
+        assert_eq!(
+            pinned.components[0]
+                .artifact
+                .as_ref()
+                .map(|a| a.sha256.as_str()),
+            Some("abc")
+        );
+
+        let ref_only = serde_json::to_value(
+            &ReleaseSetManifest::parse_json(&manifest(serde_json::json!([
+                {"id":"a", "ref":"one"}
+            ])))
+            .expect("manifest")
+            .components,
+        )
+        .expect("serialize");
+        assert_eq!(
+            ref_only,
+            serde_json::json!([{"id":"a", "ref":"one", "required":true}])
+        );
     }
 
     #[test]

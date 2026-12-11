@@ -133,6 +133,10 @@ pub struct DeployConfig {
     pub preflighted_source_paths: BTreeMap<String, String>,
     /// Effective component configuration identities accepted during release-set preflight.
     pub preflighted_component_identities: BTreeMap<String, String>,
+    /// Release assets a release set pins, keyed by component ID. A pinned
+    /// component deploys exactly this tag's asset, and deploy refuses before
+    /// any remote write when the published bytes no longer match.
+    pub pinned_release_assets: BTreeMap<String, PinnedReleaseAsset>,
     /// Caller-prepared source components, retained while deploying each project target.
     pub prepared_projection: Option<PreparedDeployProjection>,
     /// Force tag-based deploy, ignoring any reusable build artifacts
@@ -175,6 +179,7 @@ impl DeployConfig {
             resolved_refs: BTreeMap::new(),
             preflighted_source_paths: BTreeMap::new(),
             preflighted_component_identities: BTreeMap::new(),
+            pinned_release_assets: BTreeMap::new(),
             prepared_projection: None,
             tagged: false,
             prepared_artifact: None,
@@ -199,6 +204,78 @@ impl DeployConfig {
 
     pub(crate) fn has_requested_refs(&self) -> bool {
         self.requested_ref.is_some() || !self.requested_refs.is_empty()
+    }
+
+    pub(crate) fn pinned_release_asset(&self, component_id: &str) -> Option<&PinnedReleaseAsset> {
+        self.pinned_release_assets.get(component_id)
+    }
+}
+
+/// One release asset a release set pins: the tag, the version it embeds, and
+/// the exact published bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinnedReleaseAsset {
+    pub tag: String,
+    pub version: Option<String>,
+    pub name: String,
+    pub sha256: String,
+}
+
+impl PinnedReleaseAsset {
+    /// The pin a release-set entry declares, when it pins a release asset.
+    pub fn from_release_set_entry(
+        entry: &homeboy_core::release_set::ReleaseSetComponent,
+    ) -> Option<Self> {
+        let artifact = entry.artifact.as_ref()?;
+        Some(Self {
+            tag: entry.requested_ref.clone(),
+            version: entry.version.clone(),
+            name: artifact.name.clone(),
+            sha256: artifact.sha256.clone(),
+        })
+    }
+
+    /// The release-set entry that pins this resolved asset.
+    pub(crate) fn release_set_entry(
+        component_id: &str,
+        artifact: &homeboy_core::git::release_download::ReleaseArtifact,
+        version: Option<String>,
+    ) -> homeboy_core::release_set::ReleaseSetComponent {
+        homeboy_core::release_set::ReleaseSetComponent {
+            id: component_id.to_string(),
+            requested_ref: artifact.tag.clone(),
+            required: true,
+            version,
+            artifact: Some(homeboy_core::release_set::ReleaseSetArtifact {
+                name: artifact.name.clone(),
+                sha256: artifact.sha256.clone(),
+            }),
+        }
+    }
+
+    /// Refuse a resolved asset that is not the pinned one.
+    pub(crate) fn verify(
+        &self,
+        component_id: &str,
+        artifact: &homeboy_core::git::release_download::ReleaseArtifact,
+    ) -> Result<()> {
+        if artifact.tag == self.tag
+            && artifact.name == self.name
+            && artifact.sha256.eq_ignore_ascii_case(&self.sha256)
+        {
+            return Ok(());
+        }
+        Err(homeboy_core::error::Error::validation_invalid_argument(
+            "release_set",
+            format!(
+                "Release asset for component '{component_id}' no longer matches the release set: expected {}/{} sha256 {}, resolved {}/{} sha256 {}",
+                self.tag, self.name, self.sha256, artifact.tag, artifact.name, artifact.sha256
+            ),
+            Some(component_id.to_string()),
+            Some(vec![
+                "Re-plan with `homeboy deploy <project> --outdated --dry-run --emit-release-set <path>` and gate the new set".to_string(),
+            ]),
+        ))
     }
 }
 
@@ -358,6 +435,8 @@ pub(crate) enum BuildSource {
     GitPush,
     /// Source files were copied directly via the `file` deploy strategy.
     FileCopy,
+    /// The host applies the selected release without a local payload.
+    HostCommand,
 }
 
 /// The deploy lifecycle phase in which the reported build ran.
@@ -1570,7 +1649,7 @@ pub struct MultiDeploySummary {
 }
 
 /// Summary of deploy orchestration.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 
 pub struct DeploySummary {
     pub(crate) total: u32,

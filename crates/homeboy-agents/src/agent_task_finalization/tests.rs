@@ -96,12 +96,18 @@ pub(super) struct MockBackend {
     /// test observes exactly what finalization would do to the destination.
     pub(super) real_git: bool,
     pub(super) read_failure: bool,
-    /// The outcome of re-verifying the candidate on a moved publication base.
-    reverified: Option<AgentTaskReverifiedPublication>,
-    reverify_calls: u8,
-    /// A moved target whose delta is disjoint from the candidate.
-    disjoint: Option<AgentTaskDisjointPublication>,
-    disjoint_calls: u8,
+    /// The verdict on a moved publication target, without real Git.
+    target_move: Option<TargetMove>,
+    /// With real Git: the gates a re-verification reports instead of
+    /// running the recorded contract.
+    pub(super) reverified_gates: Option<Vec<HomeboyGateResult>>,
+    pub(super) reconcile_calls: u8,
+}
+
+impl MockBackend {
+    pub(super) fn body(&self) -> &str {
+        &self.last_body
+    }
 }
 
 impl AgentTaskPrFinalizationBackend for MockBackend {
@@ -260,44 +266,50 @@ impl AgentTaskPrFinalizationBackend for MockBackend {
         self.publication_base_behind_by.map(|behind| (0, behind))
     }
 
-    fn disjoint_publication(
+    fn reconcile_with_target(
         &mut self,
         options: &AgentTaskPrFinalizationOptions,
+        target: &PublicationTarget,
+        candidate: &crate::agent_task::AgentTaskCandidate,
         gated_base: &str,
-        live_base: &str,
         original_commit: &str,
-    ) -> Result<Option<AgentTaskDisjointPublication>> {
-        self.disjoint_calls += 1;
+        promotion: Option<&crate::agent_task_promotion::AgentTaskPromotionReport>,
+        lifecycle_store: &crate::agent_task_lifecycle::AgentTaskLifecycleStore,
+    ) -> Result<TargetMove> {
+        self.reconcile_calls += 1;
         if self.real_git {
-            return RealAgentTaskPrFinalizationBackend.disjoint_publication(
+            let injected = self.reverified_gates.take();
+            return super::reverification::reconcile_with_target(
                 options,
+                target,
+                candidate,
                 gated_base,
-                live_base,
                 original_commit,
+                promotion,
+                |promotion, replayed| match injected {
+                    Some(gates) => {
+                        let mut verified = promotion.clone();
+                        verified.candidate = Some(replayed.clone());
+                        verified.gate_results = gates;
+                        Ok(verified)
+                    }
+                    None => super::reverification::run_publication_gates(
+                        options,
+                        promotion,
+                        replayed,
+                        lifecycle_store,
+                    ),
+                },
             );
         }
-        Ok(self.disjoint.take())
-    }
-
-    fn reverify_on_publication_base(
-        &mut self,
-        options: &AgentTaskPrFinalizationOptions,
-        promotion: &crate::agent_task_promotion::AgentTaskPromotionReport,
-        live_base: &str,
-        original_commit: &str,
-        lifecycle_store: &crate::agent_task_lifecycle::AgentTaskLifecycleStore,
-    ) -> Result<AgentTaskReverifiedPublication> {
-        if let Some(reverified) = self.reverified.take() {
-            self.reverify_calls += 1;
-            return Ok(reverified);
+        if target.moved_from(gated_base).is_none() {
+            return Ok(TargetMove::Unmoved);
         }
-        RealAgentTaskPrFinalizationBackend.reverify_on_publication_base(
-            options,
-            promotion,
-            live_base,
-            original_commit,
-            lifecycle_store,
-        )
+        // Without a scripted verdict the move is what a manual finalization
+        // sees: no gate contract to re-run.
+        Ok(self.target_move.take().unwrap_or(TargetMove::Unverifiable {
+            blocked: Vec::new(),
+        }))
     }
 
     fn validate_publication_identity(
@@ -849,7 +861,7 @@ fn finalization_pins_verified_base_and_reports_live_base_observation() {
             Some("advanced-base"),
             Some(19),
             Some(19),
-            "Base `main`@`verified-base` advanced to `advanced-base` (base_behind_by: 19;",
+            "Base `main`@`verified-base` target now `advanced-base`, re-verified: no.",
         ),
         (
             Some("verified-base"),
@@ -1324,18 +1336,18 @@ fn moved_target_backend(status: HomeboyGateStatus, summary: &str) -> MockBackend
             proof
         }),
         publication_base_sha: Some("moved-target-tip".to_string()),
-        reverified: Some(AgentTaskReverifiedPublication {
-            commit_sha: "reverified-sha".to_string(),
-            changed_files: vec!["src/lib.rs".to_string()],
-            gate_results: vec![HomeboyGateResult::new(
+        target_move: Some(super::reverification::reverified_verdict(
+            "reverified-sha".to_string(),
+            vec!["src/lib.rs".to_string()],
+            vec![HomeboyGateResult::new(
                 "gate-1",
                 "1-verify-0924c888.txt",
                 HomeboyGateKind::Command,
                 status,
             )
             .summary(summary)],
-            verified_commands: Vec::new(),
-        }),
+            Vec::new(),
+        )),
         ..Default::default()
     }
 }
@@ -1357,12 +1369,12 @@ fn moved_target_finalizes_after_green_reverification() {
     backend.remote_ref_unchanged = Some("reverified-sha".to_string());
     let report = finalize_pr_with_backend(durable_options(), &mut backend)
         .expect("green re-verification finalizes");
-    assert_eq!(backend.reverify_calls, 1);
+    assert_eq!(backend.reconcile_calls, 1);
     assert!(backend.pushed && backend.created);
     assert_eq!(backend.pushed_commit_sha.as_deref(), Some("reverified-sha"));
     assert_eq!(
-        report.publication_intent.target.publication_base_reverified,
-        Some(true)
+        report.publication_intent.target.publication_base_move,
+        Some(PublicationBaseMove::Reverified)
     );
 }
 
@@ -1376,16 +1388,12 @@ fn unmoved_target_runs_no_promotion_gates_during_finalization() {
     backend.publication_base_sha = options.verified_base_sha.clone();
     let report = finalize_pr_with_backend(options, &mut backend)
         .expect("a gated candidate on an unmoved target finalizes");
-    assert_eq!(backend.reverify_calls, 0);
-    assert_eq!(backend.disjoint_calls, 0);
+    assert!(backend.target_move.is_some(), "no re-verification ran");
     assert!(backend.pushed && backend.created);
     assert_eq!(backend.pushed_commit_sha.as_deref(), Some("candidate-sha"));
     assert_eq!(
-        report
-            .publication_intent
-            .target
-            .publication_base_disjoint_commits,
-        None
+        report.publication_intent.target.publication_base_move,
+        Some(PublicationBaseMove::Unmoved)
     );
 }
 
@@ -1394,20 +1402,21 @@ fn unmoved_target_runs_no_promotion_gates_during_finalization() {
 #[test]
 fn disjoint_target_delta_skips_reverification_and_records_it() {
     let mut backend = moved_target_backend(HomeboyGateStatus::Failed, "tests failed");
-    backend.disjoint = Some(AgentTaskDisjointPublication {
-        commit_sha: "merged-sha".to_string(),
+    backend.target_move = Some(TargetMove::Disjoint {
+        commit: "merged-sha".to_string(),
         changed_files: vec!["src/lib.rs".to_string()],
         target_commits: 2,
     });
     backend.remote_ref_unchanged = Some("merged-sha".to_string());
     let report = finalize_pr_with_backend(durable_options(), &mut backend)
         .expect("a disjoint target delta finalizes without re-verification");
-    assert_eq!(backend.disjoint_calls, 1);
-    assert_eq!(backend.reverify_calls, 0);
+    assert_eq!(backend.reconcile_calls, 1);
     assert_eq!(backend.pushed_commit_sha.as_deref(), Some("merged-sha"));
     let target = &report.publication_intent.target;
-    assert_eq!(target.publication_base_disjoint_commits, Some(2));
-    assert_eq!(target.publication_base_reverified, None);
+    assert_eq!(
+        target.publication_base_move,
+        Some(PublicationBaseMove::Disjoint { target_commits: 2 })
+    );
     assert!(
         backend
             .last_body
@@ -1433,7 +1442,14 @@ pub(crate) fn finalize_with_three_reverified_gates(
     let proof = backend.gate_proof.as_mut().unwrap();
     proof.run_id = run_id.to_string();
     proof.promotion.source.run_id = Some(run_id.to_string());
-    let gates = &mut backend.reverified.as_mut().unwrap().gate_results;
+    let Some(TargetMove::Reverified {
+        gates,
+        verified_commands: scripted_commands,
+        ..
+    }) = backend.target_move.as_mut()
+    else {
+        panic!("a green re-verification is scripted");
+    };
     for (id, name) in [("reverified-lint", "lint"), ("reverified-build", "build")] {
         gates.push(HomeboyGateResult::new(
             id,
@@ -1475,7 +1491,7 @@ pub(crate) fn finalize_with_three_reverified_gates(
         )
         .collect();
     let expected_commands = serde_json::to_value(&verified_commands).unwrap();
-    backend.reverified.as_mut().unwrap().verified_commands = verified_commands;
+    *scripted_commands = verified_commands;
     let report = super::finalize_pr_with_backend(options, &mut backend, store).unwrap();
     (report, expected_gates, expected_commands)
 }
@@ -1563,7 +1579,7 @@ fn pr_head_candidate_fast_forwards_when_only_the_base_branch_moved() {
     options.head = Some("pr-branch".to_string());
     let report = finalize_pr_with_backend(options, &mut backend)
         .expect("gated-green candidate on an unmoved PR head finalizes");
-    assert_eq!(backend.reverify_calls, 0);
+    assert!(backend.target_move.is_some(), "no re-verification ran");
     assert!(backend.pushed);
     assert_eq!(backend.pushed_commit_sha.as_deref(), Some("candidate-sha"));
     assert_eq!(
@@ -1586,7 +1602,7 @@ fn pr_head_candidate_fast_forwards_when_only_the_base_branch_moved() {
     let mut options = durable_options();
     options.head = Some("pr-branch".to_string());
     finalize_pr_with_backend(options, &mut backend).expect_err("red re-verification refuses");
-    assert_eq!(backend.reverify_calls, 1);
+    assert!(backend.target_move.is_none(), "re-verification ran");
     assert!(!backend.pushed);
 }
 
@@ -1607,56 +1623,7 @@ fn unobservable_pr_head_refuses_instead_of_publishing_onto_the_base_branch() {
     );
     assert_eq!(error.retryable, Some(true));
     assert_eq!(error.details["publication_target"]["branch"], "pr-branch");
-    assert_eq!(backend.reverify_calls, 0);
-    assert!(!backend.pushed && !backend.created);
-}
-
-/// #20304: a re-verification gate that never executed reached no verdict. The
-/// refusal names the gate's cause and the recovery state, not the generic
-/// red-gate message, and nothing is published.
-#[test]
-fn moved_target_blocked_reverification_names_the_gate_cause() {
-    let cause =
-        "Lab gate did not execute: [runner.lab_transport_failure] stage admission; retryable";
-    let summary = format!(
-        "{cause}; {}",
-        crate::agent_task_gate::NON_EXECUTION_NEXT_STEP
-    );
-    let mut backend = moved_target_backend(HomeboyGateStatus::Blocked, &summary);
-    let error = finalize_pr_with_backend(durable_options(), &mut backend)
-        .expect_err("blocked re-verification refuses publication");
-    assert!(error
-        .message
-        .contains("target now moved-target-tip, re-verified: no"));
-    assert!(error.message.contains(cause), "{}", error.message);
-    assert!(
-        error.message.contains("1-verify-0924c888.txt"),
-        "{}",
-        error.message
-    );
-    assert!(
-        !error.message.contains("finalization requires green gates"),
-        "{}",
-        error.message
-    );
-    assert_eq!(
-        error.details["recovery_state"],
-        super::PUBLICATION_REVERIFICATION_UNAVAILABLE
-    );
-    assert_eq!(error.details["blocked_gates"][0]["reason"], cause);
-    assert_eq!(
-        error.details["next_command"],
-        "homeboy agent-task recover cook-3678"
-    );
-    assert_eq!(error.retryable, Some(true));
-    assert!(!backend.pushed && !backend.created);
-
-    // A gate that ran and failed on the moved tip is still a red verdict.
-    let mut backend = moved_target_backend(HomeboyGateStatus::Failed, "tests failed");
-    let error = finalize_pr_with_backend(durable_options(), &mut backend)
-        .expect_err("red re-verification refuses publication");
-    assert!(error.message.contains("finalization requires green gates"));
-    assert!(error.details.get("recovery_state").is_none());
+    assert_eq!(backend.reconcile_calls, 0);
     assert!(!backend.pushed && !backend.created);
 }
 
