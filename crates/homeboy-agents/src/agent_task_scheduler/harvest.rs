@@ -3040,7 +3040,7 @@ mod committed_harvest_tests {
     /// `base_conflict` delivery blocker, on which recovery stops instead of
     /// continuing or publishing the candidate.
     #[test]
-    fn harvest_conflict_on_uncommitted_work_keeps_a_real_candidate_and_blocks_recovery() {
+    fn harvest_conflict_on_uncommitted_work_keeps_a_real_candidate_for_repair() {
         let temp = tempfile::tempdir().expect("tempdir");
         let (workspace, base) = fetched_upstream_attempt(temp.path());
         std::fs::write(workspace.join("upstream.txt"), "agent change\n").unwrap();
@@ -3111,7 +3111,8 @@ mod committed_harvest_tests {
         );
 
         let record = store.read_record(&run_id).unwrap();
-        let blocker = crate::agent_task_service::recorded_base_conflict(&record)
+        let blocker = crate::agent_task_service::CookDelivery::from_run_metadata(&record.metadata)
+            .and_then(|delivery| delivery.blocker)
             .expect("the conflict is a recorded delivery blocker");
         assert_eq!(
             blocker.code,
@@ -3139,15 +3140,10 @@ mod committed_harvest_tests {
                 crate::agent_task_service::cook_recovery_step(&inputs),
                 without_blocker
             );
-            inputs.base_conflict = Some(&blocker);
-            let step = crate::agent_task_service::cook_recovery_step(&inputs);
-            let crate::agent_task_service::CookRecoveryStep::None { reason } = &step else {
-                panic!("a base-conflicted candidate must not continue or publish: {step:?}");
-            };
-            assert!(reason.contains("base conflict"), "{reason}");
-            assert!(
-                reason.contains("homeboy agent-task diagnose reaped-harvest-test"),
-                "{reason}"
+            inputs.delivery_blocker = Some(&blocker);
+            assert_eq!(
+                crate::agent_task_service::cook_recovery_step(&inputs),
+                crate::agent_task_service::CookRecoveryStep::Repair
             );
         }
     }

@@ -548,11 +548,46 @@ pub struct CookDeliveryBlocker {
     /// The writer's own error code, when it recorded one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cause: Option<String>,
+    /// Immutable finalization verdict, when the target moved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) target_move: Option<crate::agent_task_finalization::TargetMoveRefusal>,
     /// JSON pointer into run metadata holding the blocker's evidence.
     pub evidence: String,
     /// Bounded output excerpt of the failed gate behind this blocker (#16218).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<String>,
+}
+
+impl CookDeliveryBlocker {
+    pub(super) fn from_target_move(error: &Error) -> Option<Self> {
+        let verdict = crate::agent_task_finalization::TargetMoveRefusal::of_error(error)?;
+        let code = CookDeliveryBlockerCode::of_error(error)?;
+        Some(Self {
+            code,
+            message: error.message.clone(),
+            paths: verdict.paths.clone(),
+            next_action: None,
+            cause: Some(verdict.cause.clone()),
+            target_move: Some(verdict),
+            evidence: RECORDED_BLOCKER_EVIDENCE.to_string(),
+            output: crate::agent_task_finalization::red_gate_output_of(error),
+        })
+    }
+
+    pub(super) fn recovery_step(&self) -> Option<super::CookRecoveryStep> {
+        use CookDeliveryBlockerCode as Code;
+        match (self.code, self.cause.as_deref()) {
+            (Code::BaseConflict, _)
+            | (Code::Gate(GateVerdict::GateFailed), Some("target_move.red")) => {
+                Some(super::CookRecoveryStep::Repair)
+            }
+            (
+                Code::Gate(GateVerdict::GateEnvironmentUnavailable),
+                Some("target_move.unverifiable"),
+            ) => Some(super::CookRecoveryStep::Publish),
+            _ => None,
+        }
+    }
 }
 
 impl CookDelivery {
@@ -710,6 +745,7 @@ impl CookDelivery {
                 next_action: None,
                 cause: None,
                 evidence: "/cook_delivery/artifacts/promotion".to_string(),
+                target_move: None,
                 output: None,
             })
         } else if matches!(
@@ -1127,6 +1163,7 @@ fn gate_blocker(code: CookDeliveryBlockerCode, gates: &[CookDeliveryGate]) -> Co
         next_action: None,
         cause: None,
         evidence: "/cook_delivery/artifacts/promotion".to_string(),
+        target_move: None,
         output: gate.and_then(|gate| gate.output.clone()),
     }
 }
@@ -1147,6 +1184,7 @@ fn baseline_red_blocker(promotion: &Value) -> Option<CookDeliveryBlocker> {
             next_action: None,
             cause: None,
             evidence: "/cook_delivery/artifacts/promotion".to_string(),
+            target_move: None,
             output: None,
         })
 }
@@ -1160,6 +1198,7 @@ fn manual_failure_blocker(failure: &Value) -> CookDeliveryBlocker {
         next_action: None,
         cause: string_at(failure, "/error/code"),
         evidence: "/cook_delivery/artifacts/manual/failure".to_string(),
+        target_move: None,
         output: None,
     }
 }
@@ -1174,6 +1213,7 @@ fn finalization_blocker(finalization: &Value) -> Option<CookDeliveryBlocker> {
         next_action: None,
         cause: string_at(finalization, "/code"),
         evidence: "/cook_delivery/artifacts/finalization".to_string(),
+        target_move: None,
         output: None,
     })
 }
@@ -1420,24 +1460,22 @@ impl<'a> CookDeliveryContext<'a, '_> {
     ) -> Result<CookDeliveryStep<T>> {
         // A red-gate refusal keeps its gates' output on the blocker (#20461).
         let output = crate::agent_task_finalization::red_gate_output_of(&error);
-        let target_move = crate::agent_task_finalization::TargetMoveRefusal::of_error(&error);
         let next_action = matches!(
             code,
             CookDeliveryBlockerCode::ReviewMissing | CookDeliveryBlockerCode::Environment
         )
         .then(|| format!("homeboy agent-task recover {}", self.cook_id));
-        let blocker = CookDeliveryBlocker {
-            code,
-            message: error.message,
-            paths: target_move
-                .as_ref()
-                .map(|target_move| target_move.paths.clone())
-                .unwrap_or_default(),
-            next_action,
-            cause: target_move.map(|target_move| target_move.cause),
-            evidence: RECORDED_BLOCKER_EVIDENCE.to_string(),
-            output,
-        };
+        let blocker =
+            CookDeliveryBlocker::from_target_move(&error).unwrap_or_else(|| CookDeliveryBlocker {
+                code,
+                message: error.message,
+                paths: Vec::new(),
+                next_action,
+                cause: None,
+                target_move: None,
+                evidence: RECORDED_BLOCKER_EVIDENCE.to_string(),
+                output,
+            });
         let mut stop_reason = format!("{}: {}", code.as_str(), blocker.message);
         if code == CookDeliveryBlockerCode::Environment {
             stop_reason.push_str(&format!(
@@ -1731,6 +1769,7 @@ fn refuse_unconsumed_feedback(
             )),
             cause: None,
             evidence: RECORDED_BLOCKER_EVIDENCE.to_string(),
+            target_move: None,
             output: None,
         },
     )?;

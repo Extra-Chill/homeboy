@@ -64,6 +64,7 @@ pub fn record_cook_delivery_blocker_for_test(
         next_action: next_action.map(str::to_string),
         cause: None,
         evidence: RECORDED_BLOCKER_EVIDENCE.to_string(),
+        target_move: None,
         output: None,
     });
     CookDelivery::store(metadata, Some(&delivery), &artifacts);

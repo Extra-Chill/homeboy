@@ -456,6 +456,8 @@ fn admit_cook_spine(
     // requiring one here turns an accepted detached retry into a local failure.
     if cook_attempt_needs_execution_with_store(lifecycle_store, &options.identity.initial_run_id)
         && !cook_workspace_lookup_pending(&options.identity.initial_plan)
+        && super::cook_attempt_workspace::delivery_repair_base(&options.identity.initial_plan)
+            .is_none()
         && (options.provider_transport.attempt_dispatcher.is_none()
             || options.workspace.source_worktree_path.is_some())
     {
@@ -1391,7 +1393,11 @@ pub(super) fn run_cook_spine(
             let execution = (|| {
                 let preparation = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
                     .into_guard("cook.prepare_attempt");
-                let workspace_base = if options.provider_transport.attempt_dispatcher.is_none()
+                let repair_snapshot =
+                    super::cook_attempt_workspace::delivery_repair_snapshot(&plan)?;
+                let workspace_base = if let Some(snapshot) = repair_snapshot {
+                    Some(CookWorkspaceBaseValidation::Snapshot(snapshot))
+                } else if options.provider_transport.attempt_dispatcher.is_none()
                     || options.workspace.source_worktree_path.is_some()
                 {
                     super::cook_task_pr::recheck_cook_task_pr(&plan)?;
@@ -3438,6 +3444,7 @@ fn decide_cook_attempt(
                     )),
                     cause: None,
                     evidence: "/cook_delivery/blocker".to_string(),
+                    target_move: None,
                     output: None,
                 },
             )?;

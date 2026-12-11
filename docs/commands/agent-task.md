@@ -1687,6 +1687,8 @@ A `baseline_red` stop during base admission is different: Cook has stopped dispa
 
 If the recorded destination for a rebased PR continuation is back at the exact, clean PR head it started from, recovery reapplies the attempt's harvested candidate before running gates. It does not reset a dirty destination or a destination that moved to another branch or commit.
 
+A recorded delivery conflict or a red re-verification on a moved publication target starts a repair attempt with the retained blocker as feedback. That attempt keeps the Cook's gates and uses the exact target tip that produced the verdict; a harvest replay conflict instead uses the recorded Cook base. If re-verification could not reach a verdict, recovery retries publication, but the no-progress guard stops an unchanged repeat.
+
 Lab Cook hydrates the workspace base on its placement runner before starting the provider. A deterministic install failure stops the Cook as `dependency_hydration_failed`; `diagnose` includes the package manager's error output. When dependency inputs and the runner toolchain match, the provider workspace and gates can reuse the installed outputs. If dependency setup fails deterministically during a gate, Cook stops automatic re-gating without judging the candidate. To verify the preserved candidate on a different environment, run `homeboy agent-task recover <run> --regate --placement local`.
 
 A wall-clock timeout names the effective limit and its source and suggests a higher `--gate-timeout-seconds` value. To re-run the timed-out gate on the preserved candidate, pass that higher limit to `homeboy agent-task recover <run> --regate`; replaying the same or a lower limit is refused. For future Cooks, set `agent_task.gate_timeout_seconds` in the component config.
