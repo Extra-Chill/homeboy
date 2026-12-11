@@ -350,7 +350,7 @@ pub struct AgentTaskRunRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate: Option<crate::agent_task::AgentTaskCandidate>,
     /// The bounded terminal projection of this run's runner job (#20498);
-    /// read through [`super::RunnerJobTerminal::of`].
+    /// read through [`Self::runner_job_terminal`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) runner_job_terminal: Option<super::RunnerJobTerminal>,
     /// The stored record this copy was read from, so a commit that loses its

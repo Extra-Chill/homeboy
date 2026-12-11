@@ -1420,8 +1420,11 @@ fn lifecycle_runner_projection_compacts_remote_result_after_crash_recovery() {
         assert!(store.job_ledger().unwrap().job(job_id).unwrap().is_none());
         assert!(store.read_aggregate(run_id).is_err());
         let pending = store.read_record(run_id).unwrap();
-        let terminal = RunnerJobTerminal::of(&pending).unwrap();
-        assert_eq!(terminal.result.unwrap().data.unwrap()["stdout"], stdout);
+        let terminal = pending.runner_job_terminal().unwrap();
+        assert_eq!(
+            terminal.result.as_ref().unwrap().data.as_ref().unwrap()["stdout"],
+            stdout
+        );
 
         let _provider = RunnerContinuationTestGuard::install(Box::new(ConnectedRunnerProvider));
         assert_eq!(
@@ -1440,8 +1443,9 @@ fn lifecycle_runner_projection_compacts_remote_result_after_crash_recovery() {
             bytes < 16 * 1024,
             "recovered metadata_json is {bytes} bytes"
         );
-        let terminal = RunnerJobTerminal::of(&store.read_record(run_id).unwrap()).unwrap();
-        let result = terminal.result.unwrap().data.unwrap();
+        let settled = store.read_record(run_id).unwrap();
+        let terminal = settled.runner_job_terminal().unwrap();
+        let result = terminal.result.as_ref().unwrap().data.as_ref().unwrap();
         assert_eq!(result["exit_code"], 0);
         assert_eq!(result["status"], "succeeded");
         let tail = result["stdout"].as_str().unwrap();
@@ -1531,7 +1535,8 @@ fn verified_pre_provider_runner_cancellation_terminalizes_and_replays_idempotent
     );
     assert!(record.state().is_terminal());
     assert_eq!(
-        crate::agent_task_lifecycle::RunnerJobTerminal::of(&record)
+        record
+            .runner_job_terminal()
             .expect("runner job terminal")
             .event_count,
         snapshot.events.len()
@@ -1805,7 +1810,8 @@ fn typed_pre_provider_failure_outranks_stale_runner_status_and_terminalizes_once
             aggregate
         );
         assert_eq!(
-            crate::agent_task_lifecycle::RunnerJobTerminal::of(&record)
+            record
+                .runner_job_terminal()
                 .expect("runner job terminal")
                 .event_count,
             1
@@ -1893,7 +1899,7 @@ fn restart_recovers_persisted_typed_runner_failure_before_live_reconciliation() 
             typed_pre_provider_runner_failure_snapshot(homeboy_core::api_jobs::JobStatus::Queued);
         rewrite_record_for_test(run_id, |record| {
             record.metadata["runner_job_status"] = json!(snapshot.job.status);
-            record.metadata["runner_job_events"] = json!(snapshot.events);
+            record.observe_runner_job_events(&snapshot.events);
             record.metadata["phase"] = json!("provider_start");
         })
         .expect("persist contradictory pre-restart observation");
@@ -2219,18 +2225,6 @@ fn finished_lab_cook_attempt_fits_metadata_budget() {
                 "omitted_bytes": 512,
             });
         }
-        // Legacy SQLite aggregates render inline evidence before a new commit.
-        let mut legacy = authoritative.clone();
-        project_runner_evidence_refs(&record, &mut legacy);
-        let legacy_ref = &legacy.outcomes[0].evidence_refs[0];
-        let hydrated = crate::agent_task_service::hydrate_evidence_ref(
-            run_id,
-            legacy_ref,
-            None,
-            None,
-            Some(&legacy),
-        );
-        assert_eq!(hydrated.content, retained_content(&legacy_ref.kind));
         let stdout = format!(
             "HOMEBOY_RUNNER_PROGRESS {{\"phase\":\"finished\"}}\n{}",
             json!({

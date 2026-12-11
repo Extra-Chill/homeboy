@@ -100,7 +100,6 @@ annotation role
 annotation runner_evidence_projection
 annotation runner_exec_artifact_refs
 annotation runner_failure_diagnostics
-annotation runner_job_events
 annotation schema
 annotation scope
 annotation semanticKey

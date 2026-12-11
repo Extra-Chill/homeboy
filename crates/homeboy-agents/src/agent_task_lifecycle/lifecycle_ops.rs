@@ -5975,7 +5975,7 @@ where
             .get(key)
             .map(|value| (key.to_string(), value.clone()))
     })
-    .chain(RunnerJobTerminal::of(&source).map(|terminal| {
+    .chain(source.runner_job_terminal().map(|terminal| {
         (
             super::runner_job_terminal::RUNNER_JOB_TERMINAL_KEY.to_string(),
             serde_json::to_value(terminal).expect("runner job terminal serializes"),
