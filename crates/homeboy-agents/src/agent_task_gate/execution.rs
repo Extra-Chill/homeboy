@@ -586,6 +586,9 @@ pub(super) fn run_gate_argv(
                                     next_check_at: chrono::Utc::now() + poll,
                                     cpu_weight: Some(weight.cpus),
                                     weight_source: Some(weight.source),
+                                    runner_id: None,
+                                    detail: None,
+                                    waiting_since: None,
                                 }),
                                 ..Default::default()
                             })?;

@@ -1319,23 +1319,33 @@ fn execute_owned(
     let stop_requested = std::cell::Cell::new(false);
     let job_start = GateJobStart::new(&request.runner_id, job_id);
     let previous_wait = std::cell::RefCell::new(None::<String>);
-    let capacity_wait = std::cell::RefCell::new(None);
+    let admission_wait = std::cell::RefCell::new(None::<(&'static str, _)>);
+    let waiting_since = std::cell::Cell::new(None::<chrono::DateTime<chrono::Utc>>);
     let activity = LabGateActivity::default();
-    let on_status = |job: &homeboy_core::api_jobs::Job, waiting_for: Option<&str>| -> Result<()> {
+    let on_status = |job: &homeboy_core::api_jobs::Job,
+                     waiting_for: Option<&str>,
+                     admission: &serde_json::Value|
+     -> Result<()> {
         let elapsed = job_start.elapsed_through(job.status);
         if job.status == homeboy_core::api_jobs::JobStatus::Queued {
-            capacity_wait.borrow_mut().get_or_insert_with(|| {
-                let phase = if request.preflight_only {
-                    "stage.gate_toolchain_preflight.lab.capacity_wait"
-                } else {
-                    "gate.lab.capacity_wait"
-                };
-                homeboy_engine_primitives::phase_timing::PhaseTimer::current()
-                    .into_guard(phase)
-                    .with_child_run(Some(run_id.to_string()))
-            });
+            let phase = lab_admission_wait_phase(request.preflight_only, waiting_for);
+            let mut current = admission_wait.borrow_mut();
+            if current.as_ref().is_none_or(|(timed, _)| *timed != phase) {
+                // Close the previous wait before timing the next one.
+                drop(current.take());
+                *current = Some((
+                    phase,
+                    homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+                        .into_guard(phase)
+                        .with_child_run(Some(run_id.to_string())),
+                ));
+            }
+            if waiting_since.get().is_none() {
+                waiting_since.set(Some(chrono::Utc::now()));
+            }
         } else {
-            drop(capacity_wait.borrow_mut().take());
+            drop(admission_wait.borrow_mut().take());
+            waiting_since.set(None);
         }
         let last_progress_ms_ago = activity.last_progress_ms_ago(job, std::time::Instant::now());
         if let Some(policy) = supervision {
@@ -1361,6 +1371,9 @@ fn execute_owned(
                                 + crate::execution::DAEMON_TERMINAL_WAIT_MAX_BACKOFF,
                             cpu_weight: weight.as_ref().map(|weight| weight.cpus),
                             weight_source: weight.as_ref().map(|weight| weight.source.clone()),
+                            runner_id: Some(request.runner_id.clone()),
+                            detail: lab_admission_wait_detail(admission),
+                            waiting_since: waiting_since.get(),
                         }
                     }),
                     output_tail: String::new(),
@@ -1397,7 +1410,7 @@ fn execute_owned(
         &cancelled,
         &on_status,
     );
-    drop(capacity_wait.into_inner());
+    drop(admission_wait.into_inner());
     let terminal = match terminal {
         Ok(terminal) => terminal,
         Err(error)
@@ -1499,6 +1512,28 @@ fn execute_owned(
     )?;
     resource_run.finish(true);
     Ok(receipt)
+}
+
+/// The phase a queued Lab gate's wait is timed under (#20561): a daemon hold
+/// on host load/IO/memory pressure is `pressure_wait`, any slot or lane hold
+/// is `capacity_wait`.
+fn lab_admission_wait_phase(preflight_only: bool, waiting_for: Option<&str>) -> &'static str {
+    let pressure = waiting_for
+        .is_some_and(homeboy_core::pending_admission::PendingAdmission::is_pressure_reason);
+    match (preflight_only, pressure) {
+        (true, true) => "stage.gate_toolchain_preflight.lab.pressure_wait",
+        (true, false) => "stage.gate_toolchain_preflight.lab.capacity_wait",
+        (false, true) => "gate.lab.pressure_wait",
+        (false, false) => "gate.lab.capacity_wait",
+    }
+}
+
+/// The daemon's own account of a queued job's hold, from its pending
+/// admission report: `held by homeboy-lab pressure (observed load …)`.
+fn lab_admission_wait_detail(admission: &serde_json::Value) -> Option<String> {
+    let message = admission["message"].as_str()?.trim();
+    let message = message.strip_prefix("queued: ").unwrap_or(message);
+    (!message.is_empty()).then(|| message.to_string())
 }
 
 /// What a later controller needs to read a submitted job's receipt back and
@@ -2620,5 +2655,45 @@ mod public_error_tests {
             false,
         );
         assert!(plain.message.contains("exit code 137") && plain.message.contains("Killed"));
+    }
+}
+
+#[cfg(test)]
+mod admission_wait_tests {
+    use super::*;
+
+    /// #20561: pressure holds and slot holds are timed as distinct phases, and
+    /// the daemon's hold message becomes the wait detail.
+    #[test]
+    fn queued_gate_times_pressure_apart_from_slots_and_keeps_the_daemon_reason() {
+        assert_eq!(
+            lab_admission_wait_phase(false, Some("pressure")),
+            "gate.lab.pressure_wait"
+        );
+        assert_eq!(
+            lab_admission_wait_phase(false, Some("gate_load")),
+            "gate.lab.pressure_wait"
+        );
+        assert_eq!(
+            lab_admission_wait_phase(false, Some("gate_slot")),
+            "gate.lab.capacity_wait"
+        );
+        assert_eq!(
+            lab_admission_wait_phase(false, None),
+            "gate.lab.capacity_wait"
+        );
+        assert_eq!(
+            lab_admission_wait_phase(true, Some("pressure")),
+            "stage.gate_toolchain_preflight.lab.pressure_wait"
+        );
+        let admission = serde_json::json!({
+            "pending_admission_reason": "pressure",
+            "message": "queued: held by homeboy-lab pressure (observed load 1.02/CPU ≥ budget 1.00/CPU)",
+        });
+        assert_eq!(
+            lab_admission_wait_detail(&admission).as_deref(),
+            Some("held by homeboy-lab pressure (observed load 1.02/CPU ≥ budget 1.00/CPU)")
+        );
+        assert_eq!(lab_admission_wait_detail(&serde_json::Value::Null), None);
     }
 }

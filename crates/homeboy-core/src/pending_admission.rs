@@ -60,6 +60,13 @@ impl PendingAdmission {
         Value::Object(record)
     }
 
+    /// Whether a daemon admission `reason` holds work on host load/IO/memory
+    /// pressure rather than on a slot or lane (#20561). Phase timing splits
+    /// `pressure_wait` from `capacity_wait` on this answer.
+    pub fn is_pressure_reason(reason: &str) -> bool {
+        reason == "pressure" || reason == crate::lab_capacity::GATE_LOAD_REASON
+    }
+
     /// Whether `data` is a pending admission record.
     pub fn is_pending(data: &Value) -> bool {
         data["status"] == PENDING_RESOURCE_ADMISSION

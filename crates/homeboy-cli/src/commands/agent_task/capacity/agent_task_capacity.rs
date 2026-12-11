@@ -233,6 +233,7 @@ fn capacity_renders_controller_behind_with_upgrade_hint() {
     let admission = LabAdmissionFacts {
         skew: RunnerVersionSkew::compare("0.538.6", "0.542.2"),
         active_slots: Some(2),
+        queued_jobs: None,
         accepts_jobs: true,
         readiness_state: None,
         reasons: Vec::new(),
@@ -279,6 +280,7 @@ fn lab_route_free_slots_follow_the_effective_admission_budget() {
     let pressured = LabAdmissionFacts {
         skew: None,
         active_slots: Some(11),
+        queued_jobs: None,
         accepts_jobs: false,
         readiness_state: Some(
             homeboy::runner::runners::LabRunnerReadinessState::CapacityBlocked
@@ -308,6 +310,7 @@ fn lab_route_free_slots_follow_the_effective_admission_budget() {
     let measured = LabAdmissionFacts {
         skew: None,
         active_slots: Some(4),
+        queued_jobs: None,
         accepts_jobs: false,
         readiness_state: Some(
             homeboy::runner::runners::LabRunnerReadinessState::CapacityBlocked
@@ -320,7 +323,10 @@ fn lab_route_free_slots_follow_the_effective_admission_budget() {
     let route = lab_route_value("homeboy-lab", Some(20), None, None, Some(&measured));
     assert_eq!(route["free_slots"], 0);
     let hold = &route["next_admission"]["hold"];
-    assert_eq!(hold["detail"], "io pressure 25.00% > 20%");
+    assert_eq!(
+        hold["detail"],
+        "io pressure 25.00% > 20% with 16/20 slots free"
+    );
     assert_eq!(
         hold["clear_condition"],
         "every pressure signal drops back under its threshold"
@@ -330,6 +336,7 @@ fn lab_route_free_slots_follow_the_effective_admission_budget() {
     let idle = LabAdmissionFacts {
         skew: None,
         active_slots: Some(10),
+        queued_jobs: None,
         accepts_jobs: true,
         readiness_state: Some("connected_ready".into()),
         reasons: Vec::new(),
@@ -356,4 +363,96 @@ fn lab_route_free_slots_follow_the_effective_admission_budget() {
     let route = lab_route_value("homeboy-lab", Some(4), None, None, None);
     assert!(route["free_slots"].is_null());
     assert!(route["next_admission"].is_null());
+}
+
+/// #20561: a runner whose own pressure snapshot refuses admission while its
+/// readiness still accepts and slots are free. `capacity` names the load hold
+/// and the queued jobs instead of advertising free slots, and `status` for the
+/// queued gate names what it waits on and for how long.
+#[test]
+fn pressure_hold_with_free_slots_names_load_and_queued_jobs_in_capacity_and_status() {
+    let held = LabAdmissionFacts {
+        skew: None,
+        active_slots: Some(5),
+        queued_jobs: Some(9),
+        accepts_jobs: true,
+        readiness_state: Some("connected_ready".into()),
+        reasons: Vec::new(),
+        pressure: json!({
+            "cpu": 10200, "observed_load_per_cpu": 10200, "load_fallback": true,
+            "logical_cpus": 30, "admission_reason": "pressure",
+            "pressure_thresholds": {"cpu": 10, "io": 20, "memory": 5, "load_per_cpu": 100},
+        }),
+    };
+    let route = lab_route_value("homeboy-lab", Some(32), None, None, Some(&held));
+    assert_eq!(route["free_slots"], 0, "a pressure hold admits nothing");
+    assert_eq!(route["queued_jobs"], 9);
+    assert_eq!(route["next_admission"]["refused"], true);
+    assert_eq!(route["next_admission"]["hold"]["constraint"], "pressure");
+
+    let capacity = render_agent_task_summary(
+        AgentTaskSummaryKind::Capacity,
+        &json!({"schema": "homeboy/agent-task-capacity/v1", "routes": [], "lab_routes": [route]}),
+    )
+    .unwrap();
+    assert!(
+        capacity
+            .lines()
+            .any(|line| line.starts_with("Lab/homeboy-lab:")
+                && line.contains("next admission waits (connected_ready: pressure)")
+                && line.contains("queued jobs: 9")),
+        "{capacity}"
+    );
+    assert!(
+        capacity.contains(
+            "  held by pressure: load 1.0200/CPU > 1.00/CPU (fallback threshold) with 27/32 slots free"
+        ),
+        "{capacity}"
+    );
+
+    // The daemon queue holding work with free slots, while the published
+    // snapshot shows no pressure, still names the daemon as the binding hold.
+    let quiet = LabAdmissionFacts {
+        pressure: Value::Null,
+        ..held
+    };
+    let route = lab_route_value("homeboy-lab", Some(32), None, None, Some(&quiet));
+    assert_eq!(route["free_slots"], 27);
+    assert_eq!(
+        route["next_admission"]["hold"]["constraint"],
+        "daemon_admission"
+    );
+    assert_eq!(
+        route["next_admission"]["hold"]["detail"],
+        "9 queued job(s) not admitted with 27/32 slots free"
+    );
+
+    let now = chrono::Utc::now();
+    let wait = homeboy::agents::agent_task_gate::GateAdmissionWait {
+        waiting_for: "pressure".into(),
+        next_check_at: now,
+        cpu_weight: None,
+        weight_source: None,
+        runner_id: Some("homeboy-lab".into()),
+        detail: Some(
+            "held by homeboy-lab pressure (observed load 1.02/CPU ≥ budget 1.00/CPU)".into(),
+        ),
+        waiting_since: Some(now - chrono::Duration::minutes(151)),
+    };
+    let status = render_agent_task_summary(
+        AgentTaskSummaryKind::Status,
+        &json!({
+            "schema": "homeboy/control-plane-run/v1",
+            "run": "cook-1",
+            "state": "running",
+            "live_phase": {"admission_wait": wait, "admission_wait_summary": wait.status_line(now)},
+        }),
+    )
+    .unwrap();
+    assert!(
+        status.contains(
+            "Gate admission: gate queued on homeboy-lab 151m: held by homeboy-lab pressure (observed load 1.02/CPU ≥ budget 1.00/CPU)"
+        ),
+        "{status}"
+    );
 }

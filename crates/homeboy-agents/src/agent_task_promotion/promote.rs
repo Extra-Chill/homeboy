@@ -3953,6 +3953,9 @@ mod lab_gate_binding_tests {
                         next_check_at: chrono::Utc::now() + chrono::Duration::seconds(30),
                         cpu_weight: None,
                         weight_source: None,
+                        runner_id: None,
+                        detail: None,
+                        waiting_since: None,
                     }),
                     runner_job_id: Some("job-queued".to_string()),
                     ..Default::default()
@@ -4132,6 +4135,9 @@ mod lab_gate_binding_tests {
                         next_check_at: chrono::Utc::now() + chrono::Duration::seconds(30),
                         cpu_weight: None,
                         weight_source: None,
+                        runner_id: None,
+                        detail: None,
+                        waiting_since: None,
                     }),
                     runner_job_id: Some("job-held".to_string()),
                     ..Default::default()

@@ -69,6 +69,10 @@ pub struct CookLivePhase {
     pub owner_live: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub admission_wait: Option<crate::agent_task_gate::GateAdmissionWait>,
+    /// `gate queued on homeboy-lab 151m: held by homeboy-lab pressure (…)`
+    /// while the gate waits for daemon admission (#20561).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub admission_wait_summary: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub runner_job_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -207,11 +211,9 @@ pub fn cook_live_phase_at(
             phase_elapsed_seconds,
         ),
     };
-    if let Some(wait) = &admission_wait {
-        summary.push_str(&format!(
-            "; waiting for {} (check by {})",
-            wait.waiting_for, wait.next_check_at
-        ));
+    let admission_wait_summary = admission_wait.as_ref().map(|wait| wait.status_line(now));
+    if let (Some(wait), Some(line)) = (&admission_wait, &admission_wait_summary) {
+        summary.push_str(&format!("; {line} (check by {})", wait.next_check_at));
     }
     let restarts = promotion
         .map(|progress| &progress["gate_restarts"])
@@ -244,6 +246,7 @@ pub fn cook_live_phase_at(
         owner_pid,
         owner_live,
         admission_wait,
+        admission_wait_summary,
         runner_job_id: if let Some(progress) = promotion {
             text(progress, "runner_job_id")
         } else if let Some(base_gate) = &base_gate {
