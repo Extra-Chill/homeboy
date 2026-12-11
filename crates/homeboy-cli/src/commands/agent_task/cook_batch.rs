@@ -363,12 +363,32 @@ pub(super) fn compile(
             prepare.extend([flag.to_string(), value.clone()]);
         }
     }
+    let mut per_task_after = false;
     let (foreach, task_url) = if let Some(path) = &args.manifest {
-        let children = super::cook_batch_manifest::snapshot(
+        let mut children = super::cook_batch_manifest::snapshot(
             path,
             &args.branch_prefix,
             args.repo.as_deref().expect("resolved --repo"),
         )?;
+        // A child's own prerequisites join the batch-wide `--after` ones.
+        per_task_after = children.iter().any(|child| child.get("after").is_some());
+        if per_task_after {
+            let shared = args
+                .cook
+                .after
+                .iter()
+                .map(|after| after.reference().to_string());
+            for child in &mut children {
+                let mut after: Vec<String> = shared.clone().collect();
+                for own in child["after"].as_array().into_iter().flatten() {
+                    let own = own.as_str().unwrap_or_default().to_string();
+                    if !after.contains(&own) {
+                        after.push(own);
+                    }
+                }
+                child["after"] = json!(after);
+            }
+        }
         prepare.push("--base-only".into());
         (json!(children), "{{item.task_url}}")
     } else {
@@ -405,6 +425,9 @@ pub(super) fn compile(
         ("head".into(), json!("{{item.branch}}")),
         ("base".into(), json!("{{steps.prepare.output/base}}")),
     ]);
+    if per_task_after {
+        cook.insert("after".into(), json!("{{item.after}}"));
+    }
     if placement != Placement::Auto {
         cook.insert("placement".into(), json!(placement_name(placement)));
     }
@@ -1643,6 +1666,92 @@ mod tests {
                 .unwrap_err()
                 .to_string();
             assert!(missing.contains("Registered components"), "{missing}");
+        });
+    }
+
+    /// #20593: a manifest child waits for its own prerequisites plus the
+    /// batch-wide `--after` ones; a child without its own waits for the batch's.
+    #[test]
+    fn batch_children_inherit_after_and_add_their_own_prerequisites() {
+        use homeboy::core::workflow::advance::{
+            advance, Command, Event, FinishedStatus, InstanceState, StepResult, SubmissionKind,
+        };
+        crate::test_support::with_isolated_home(|home| {
+            let shared = "https://github.com/o/r/pull/1";
+            let own = "https://github.com/o/r/issues/2";
+            std::fs::write(home.path().join("task.md"), "do it\n").unwrap();
+            let manifest = home.path().join("tasks.json");
+            std::fs::write(
+                &manifest,
+                json!([
+                    {"prompt_file": "task.md", "slug": "first", "after": [own]},
+                    {"prompt_file": "task.md", "slug": "second"}
+                ])
+                .to_string(),
+            )
+            .unwrap();
+            let args = parse(&[
+                "--manifest",
+                manifest.to_str().unwrap(),
+                "--repo",
+                "homeboy-cook-scratch",
+                "--verify",
+                "true",
+                "--after",
+                shared,
+            ]);
+            let definition = compile(&args, Placement::Local, None).unwrap();
+            super::super::super::workflow::validate(&definition).expect("validates");
+            let state = InstanceState::new(&definition, "wf-after-test", BTreeMap::new());
+            let (state, _) = advance(&definition, &state, &Event::Start, 1);
+            let state = passed_preflight(&definition, state);
+            let (_, commands) = advance(
+                &definition,
+                &state,
+                &Event::StepFinished(StepResult {
+                    key: state.steps["prepare"].key.clone().unwrap(),
+                    status: FinishedStatus::Succeeded,
+                    output: Some(json!({"base": "main"})),
+                    error: None,
+                    blocker_code: None,
+                    recovery: None,
+                    outcome: None,
+                    run_id: None,
+                    usage: None,
+                }),
+                2,
+            );
+            let afters: Vec<Vec<String>> = commands
+                .iter()
+                .map(|command| {
+                    let Command::SubmitStep(step) = command else {
+                        panic!("expected a Cook submission")
+                    };
+                    let SubmissionKind::Cook { args, .. } = &step.kind else {
+                        panic!("expected a Cook")
+                    };
+                    args.windows(2)
+                        .filter(|pair| pair[0] == "--after")
+                        .map(|pair| pair[1].clone())
+                        .collect()
+                })
+                .collect();
+            assert_eq!(
+                afters,
+                vec![
+                    vec![shared.to_string(), own.to_string()],
+                    vec![shared.to_string()]
+                ]
+            );
+
+            std::fs::write(
+                &manifest,
+                json!([{"prompt_file": "task.md", "slug": "bad", "after": ["owner/repo#1"]}])
+                    .to_string(),
+            )
+            .unwrap();
+            let error = compile(&args, Placement::Local, None).unwrap_err();
+            assert!(error.to_string().contains("after:"), "{error}");
         });
     }
 

@@ -34,6 +34,7 @@ pub(crate) mod shell_heredoc;
 pub mod agent_task_builtin_backend;
 pub(crate) mod agent_task_evidence_discovery;
 pub mod agent_task_notify;
+pub mod agent_task_prerequisites;
 mod agent_task_process_containment;
 mod agent_task_process_sweep;
 pub mod agent_task_promotion;

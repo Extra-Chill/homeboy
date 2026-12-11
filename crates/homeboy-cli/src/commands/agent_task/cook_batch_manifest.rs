@@ -19,6 +19,9 @@ struct ManifestItem {
     slug: Option<String>,
     branch: Option<String>,
     task_url: Option<String>,
+    /// Prerequisites this child waits for, as `agent-task cook --after`.
+    #[serde(default)]
+    after: Vec<String>,
 }
 
 pub(super) fn snapshot(path: &Path, prefix: &str, component: &str) -> Result<Vec<Value>> {
@@ -56,11 +59,19 @@ pub(super) fn snapshot(path: &Path, prefix: &str, component: &str) -> Result<Vec
         if !branches.insert(branch.clone()) || !worktrees.insert(worktree.clone()) {
             return Err(fail("duplicate branch or worktree identity"));
         }
+        for after in &item.after {
+            homeboy::agents::agent_task_prerequisites::CookPrerequisite::parse(after)
+                .map_err(|error| fail(&format!("after: {error}")))?;
+        }
         let prompt = read(&directory.join(item.prompt_file))?;
         if prompt.trim().is_empty() {
             return Err(fail("prompt file must not be empty"));
         }
-        Ok(json!({"task_url": item.task_url, "prompt": prompt, "branch": branch, "worktree": worktree}))
+        let mut child = json!({"task_url": item.task_url, "prompt": prompt, "branch": branch, "worktree": worktree});
+        if !item.after.is_empty() {
+            child["after"] = json!(item.after);
+        }
+        Ok(child)
     }).collect()
 }
 

@@ -494,6 +494,29 @@ prompt Cook. Manifest prompts can appear in preview output and workflow records;
 keep credentials out of them. The `prepare` step still resolves and shares the
 base, while the manifest supplies the fan-out items directly.
 
+### Prerequisites (`--after`)
+
+`agent-task cook --after <ref>` (repeatable) admits the Cook now and starts it
+only once every prerequisite is satisfied:
+
+| Reference | Satisfied when | Blocks the Cook when |
+|---|---|---|
+| Pull request URL (`https://github.com/o/r/pull/<n>`) | it merges | it closes unmerged |
+| Issue URL (`https://github.com/o/r/issues/<n>`) | it closes as completed | it closes as not planned or duplicate |
+| Homeboy run or Cook id | it succeeds | it fails, is cancelled, or does not exist |
+
+The Cook keeps its durable id while it waits. It waits before it compiles its
+plan, resolves its base, or asks for capacity, so it starts on the base tip that
+carries its prerequisites and holds no Lab capacity while waiting. `agent-task
+status <id>` reports `state: waiting` and lists the unmet prerequisites under
+`prerequisites`. A prerequisite that fails terminally stops the Cook as blocked
+with the reason. `--after-timeout <seconds>` also blocks a Cook whose
+prerequisites are not all satisfied in time. Checks run every 60 seconds by
+default; set `HOMEBOY_COOK_PREREQUISITE_POLL_SECONDS` to change that.
+
+`fanout cook-batch --after <ref>` applies to every child. A manifest item's
+`"after": ["<ref>", ...]` adds prerequisites for that child only.
+
 Cook and cook-batch share the same provider, model, evidence, attempt and gate
 options. Batch forwards explicitly supplied options unchanged to each child;
 relative verification-file paths are anchored at the operator's working directory.
