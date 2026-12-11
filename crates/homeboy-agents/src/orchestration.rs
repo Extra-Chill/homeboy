@@ -4266,7 +4266,8 @@ fn project_snapshot_with_recovery_plan(
             .aggregate
             .as_ref()
             .and_then(recorded_failure_blocker)
-            .or_else(|| recorded_terminal_cause_blocker(&snapshot.record));
+            .or_else(|| recorded_terminal_cause_blocker(&snapshot.record))
+            .or_else(|| cook_outcome_blocker(&snapshot.record));
     }
     if resource.state == ControlPlaneState::CandidateRecoverable {
         if let Some(reason) = snapshot.aggregate.as_ref().and_then(|aggregate| {
@@ -4356,7 +4357,7 @@ fn project_summary_fields(
     resource.blocker = if resource.state == ControlPlaneState::Succeeded && step_wait.is_none() {
         None
     } else {
-        blocker(record, delivery.as_ref(), step_wait)
+        baseline_stop_blocker(record).or_else(|| blocker(record, delivery.as_ref(), step_wait))
     };
     resource.owner = Some(owner(record));
     resource.runtime = runtime(record);
@@ -5389,6 +5390,83 @@ fn superseded_blocker(successor: &str) -> ControlPlaneBlocker {
         daemon: None,
         output: None,
     }
+}
+
+pub const BASELINE_STOP_CODE: &str = "outcome.baseline_gate_admission";
+
+// Admission evidence is distinct from a retained candidate's baseline-red
+// promotion, whose replacement-gate recovery path is still available.
+pub(crate) fn baseline_stop_blocker(record: &AgentTaskRunRecord) -> Option<ControlPlaneBlocker> {
+    use crate::agent_task_service::CookOutcome;
+    use homeboy_core::cook_status::CookStatus;
+    let outcome = CookOutcome::from_run_metadata(&record.metadata)?;
+    if !record.state().is_terminal() || outcome.status != Some(CookStatus::BaselineRed) {
+        return None;
+    }
+    let gate = record.metadata["cook_gate_baseline"]
+        .as_array()?
+        .iter()
+        .find(|gate| gate["status"] == "baseline_red")?;
+    let gate_id = gate["gate"].as_str().unwrap_or("gate");
+    let base_sha = gate["base_sha"].as_str().unwrap_or("unknown");
+    let when = if record.provider_executions_consumed() == 0 {
+        "before dispatch"
+    } else {
+        "before another dispatch"
+    };
+    let output = gate["facts"]["output_tail"].as_str().and_then(|tail| {
+        let plain = crate::agent_task_review_dossier::plain_text(tail);
+        plain
+            .lines()
+            .map(str::trim)
+            .rfind(|line| !line.is_empty())
+            .map(|line| redacted_bounded(line, MESSAGE_BOUND))
+    });
+    Some(ControlPlaneBlocker {
+        code: Some(BASELINE_STOP_CODE.into()),
+        message: format!("stopped {when}: {gate_id} is red on base {base_sha} (baseline_red)"),
+        reason: Some("Fix the gate on base, or declare it with --repro if the change is meant to turn it green.".into()),
+        details: Some(serde_json::json!({
+            "gate": gate_id,
+            "base_sha": base_sha,
+            "log_artifact": gate["log_artifact_ref"],
+        })),
+        output,
+        state: None,
+        retry: None,
+        daemon: None,
+    })
+}
+
+fn cook_outcome_blocker(record: &AgentTaskRunRecord) -> Option<ControlPlaneBlocker> {
+    let outcome = crate::agent_task_service::CookOutcome::from_run_metadata(&record.metadata)?;
+    let status = outcome.status.filter(|status| !status.is_in_flight())?;
+    // The candidate projection already gives this outcome a more useful
+    // explanation and points to the agent's review summary.
+    if status
+        == homeboy_core::cook_status::CookStatus::Gate(
+            homeboy_core::cook_status::GateVerdict::NoChanges,
+        )
+        && outcome.stop_reason.is_none()
+    {
+        return None;
+    }
+    let message = outcome
+        .stop_reason
+        .as_deref()
+        .filter(|reason| !reason.trim().is_empty())
+        .map(|reason| format!("{status}: {reason}"))
+        .unwrap_or_else(|| format!("Cook ended as {status}; inspect execution evidence"));
+    Some(ControlPlaneBlocker {
+        code: Some(format!("outcome.{status}")),
+        message: redacted_bounded(&message, MESSAGE_BOUND),
+        details: None,
+        state: None,
+        reason: None,
+        retry: None,
+        daemon: None,
+        output: None,
+    })
 }
 
 fn recorded_terminal_cause_blocker(record: &AgentTaskRunRecord) -> Option<ControlPlaneBlocker> {

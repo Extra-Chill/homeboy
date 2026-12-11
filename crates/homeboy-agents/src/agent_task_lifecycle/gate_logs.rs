@@ -36,50 +36,69 @@ pub(super) fn retain(
         if content.is_empty() {
             continue;
         }
-        let content = homeboy_core::redaction::redact_string(
-            &crate::agent_task_review_dossier::plain_text(&content),
-        );
-        let content = if content.len() > MAX_LOG_BYTES {
-            let offset =
-                content.ceil_char_boundary(content.len() - (MAX_LOG_BYTES - TRUNCATED.len()));
-            format!("{TRUNCATED}{}", &content[offset..])
-        } else {
-            content
-        };
-        let gate_id = gate["id"].as_str().unwrap_or("verify");
-        let mut digest = Sha256::new();
-        // Scope the immutable log to its owning run, gate and recorded bytes.
-        digest.update(
-            serde_json::to_vec(&(run_id, index, gate_id, &content))
-                .map_err(|error| Error::internal_json(error.to_string(), None))?,
-        );
-        let id = format!("gate-log-{:x}", digest.finalize());
         if store.is_none() {
             store = Some(lifecycle.open_observation_initialized()?);
         }
-        let observations = store.as_ref().expect("observation store opened");
-        if observations.get_artifact(&id)?.is_none() {
-            let mut file = tempfile::Builder::new()
-                .suffix(".log")
-                .tempfile()
-                .map_err(|error| {
-                    Error::internal_io(error.to_string(), Some("create gate log".into()))
-                })?;
-            file.write_all(content.as_bytes()).map_err(|error| {
-                Error::internal_io(error.to_string(), Some("write gate log".into()))
-            })?;
-            observations.record_artifact_with_id(
-                run_id,
-                "gate-log",
-                file.path(),
-                &id,
-                json!({
-                    "gate_id": gate_id,
-                    "step": "verify",
-                }),
-            )?;
-        }
-        gate["log_artifact_ref"] = json!(artifact_uri(run_id, &id));
+        let gate_id = gate["id"].as_str().unwrap_or("verify");
+        gate["log_artifact_ref"] = json!(retain_log(
+            store.as_ref().expect("observation store opened"),
+            run_id,
+            "verify",
+            index,
+            gate_id,
+            &content,
+        )?);
     }
     Ok(())
+}
+
+pub(crate) fn retain_log(
+    observations: &homeboy_core::observation::ObservationStore,
+    run_id: &str,
+    step: &str,
+    index: usize,
+    gate_id: &str,
+    content: &str,
+) -> Result<String> {
+    let content = homeboy_core::redaction::redact_string(
+        &crate::agent_task_review_dossier::plain_text(content),
+    );
+    let content = if content.len() > MAX_LOG_BYTES {
+        let offset = content.ceil_char_boundary(content.len() - (MAX_LOG_BYTES - TRUNCATED.len()));
+        format!("{TRUNCATED}{}", &content[offset..])
+    } else {
+        content
+    };
+    let mut digest = Sha256::new();
+    // Scope the immutable log to its owning run, gate and recorded bytes.
+    if step != "verify" {
+        digest.update(step.as_bytes());
+    }
+    digest.update(
+        serde_json::to_vec(&(run_id, index, gate_id, &content))
+            .map_err(|error| Error::internal_json(error.to_string(), None))?,
+    );
+    let id = format!("gate-log-{:x}", digest.finalize());
+    if observations.get_artifact(&id)?.is_none() {
+        let mut file = tempfile::Builder::new()
+            .suffix(".log")
+            .tempfile()
+            .map_err(|error| {
+                Error::internal_io(error.to_string(), Some("create gate log".into()))
+            })?;
+        file.write_all(content.as_bytes()).map_err(|error| {
+            Error::internal_io(error.to_string(), Some("write gate log".into()))
+        })?;
+        observations.record_artifact_with_id(
+            run_id,
+            "gate-log",
+            file.path(),
+            &id,
+            json!({
+                "gate_id": gate_id,
+                "step": step,
+            }),
+        )?;
+    }
+    Ok(artifact_uri(run_id, &id))
 }

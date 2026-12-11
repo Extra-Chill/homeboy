@@ -25,7 +25,7 @@ use super::CmdResult;
 use super::runs::workflow::{exit_code, watch_instance};
 
 mod ab;
-mod status;
+pub(crate) mod status;
 pub(crate) use ab::render_summary as render_ab_summary;
 
 #[derive(Args)]

@@ -195,10 +195,14 @@ pub fn cook_status_summary(id: &str) -> homeboy_core::Result<CookStatusSummary> 
     let stop_reason = if state.is_provisional() {
         None
     } else {
-        delivery
-            .as_ref()
-            .and_then(|delivery| delivery.blocker.as_ref())
-            .map(|blocker| format!("{}: {}", blocker.code.as_str(), blocker.message))
+        crate::orchestration::baseline_stop_blocker(&record)
+            .map(|blocker| blocker.message)
+            .or_else(|| {
+                delivery
+                    .as_ref()
+                    .and_then(|delivery| delivery.blocker.as_ref())
+                    .map(|blocker| format!("{}: {}", blocker.code.as_str(), blocker.message))
+            })
             .or_else(|| {
                 publication
                     .is_none()
@@ -260,7 +264,11 @@ fn project_summary(record: &AgentTaskRunRecord) -> CookSummary {
         .map(str::to_string);
     let terminal = !state.is_provisional();
     let why_no_pr = (terminal && pr_url.is_none())
-        .then(|| why_no_pr(&state, delivery.as_ref()))
+        .then(|| {
+            crate::orchestration::baseline_stop_blocker(record)
+                .map(|blocker| blocker.message)
+                .or_else(|| why_no_pr(&state, delivery.as_ref()))
+        })
         .flatten();
     CookSummary {
         schema: COOK_SUMMARY_SCHEMA.to_string(),

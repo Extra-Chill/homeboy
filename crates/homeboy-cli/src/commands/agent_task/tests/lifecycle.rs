@@ -9345,6 +9345,101 @@ fn failed_admission_step_publishes_the_cook_reports_declared_cause() {
     );
 }
 
+#[test]
+fn baseline_red_stop_is_visible_in_status_diagnose_and_workflow_item() {
+    use crate::commands::agent_task_summary::{render_agent_task_summary, AgentTaskSummaryKind};
+    use homeboy::core::cook_status::CookStatus;
+
+    with_temp_home(|| {
+        let instance = "wf-baseline-stop";
+        let cook = "wf-baseline-stop-cook-i1-n0-a1";
+        let run = "baseline-stop-attempt-1";
+        let base = "2b6ec61e00000000000000000000000000000000";
+        persist_recipe_only_cook(cook, run);
+        let recipes =
+            homeboy::agents::agent_task_service::CookRecipeStore::from_current_data_root().unwrap();
+        let recipe = recipes.load_recipe(cook).unwrap();
+        agent_task_lifecycle::submit_plan(&recipe.attempts[0].plan, Some(run)).unwrap();
+        let store = test_lifecycle_store();
+        agent_task_lifecycle::record_cook_attempt_in_store(&store, cook, 1, run).unwrap();
+        agent_task_lifecycle::rewrite_record_for_test(run, |record| {
+            record.metadata["cook_gate_baseline"] = json!([{
+                "gate": "gate-2", "base_sha": base, "status": "baseline_red",
+                "facts": { "output_tail": "older output\nlast base error\n" },
+                "log_artifact_ref": homeboy::core::artifact_ref::artifact_uri(run, "base-log"),
+            }]);
+        })
+        .unwrap();
+        // Settle the status without a stop reason to cover existing attempts
+        // whose baseline evidence predates durable report reasons.
+        agent_task_lifecycle::record_cook_terminal_result_in_store(
+            &store,
+            run,
+            CookStatus::BaselineRed,
+            1,
+        )
+        .unwrap();
+
+        let (status_value, _) = status(StatusArgs {
+            run_id: run.into(),
+            exact: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let (diagnosis, _) = diagnose(DiagnoseArgs {
+            run_id: run.into(),
+            full: false,
+        })
+        .unwrap();
+        let workflow = crate::commands::workflow::status::status_view(&json!({
+            "instance": instance, "status": "failed",
+            "steps": { "cook": { "items": [{"run_id": cook, "status": "failed"}] } },
+        }));
+        assert_eq!(status_value["cook_summary"]["status"], "baseline_red");
+        assert_eq!(diagnosis["next_commands"], json!([]));
+        let status_human =
+            render_agent_task_summary(AgentTaskSummaryKind::Status, &status_value).unwrap();
+        let diagnose_human =
+            render_agent_task_summary(AgentTaskSummaryKind::Diagnose, &diagnosis).unwrap();
+        let item = workflow["cooks"][0].as_object().unwrap();
+        for rendered in [
+            status_human,
+            diagnose_human,
+            format!(
+                "{}\nNext: {}",
+                item["reason"].as_str().unwrap(),
+                item["next_action"].as_str().unwrap()
+            ),
+        ] {
+            for expected in [
+                "stopped before dispatch",
+                "baseline_red",
+                "gate-2",
+                base,
+                "last base error",
+                "Full output: homeboy runs artifact show baseline-stop-attempt-1 base-log",
+                "--repro",
+            ] {
+                assert!(
+                    rendered.contains(expected),
+                    "missing {expected}: {rendered}"
+                );
+            }
+            for unwanted in [
+                "no failure diagnostic was recorded",
+                "older output",
+                "agent-task retry",
+                "agent-task recover",
+            ] {
+                assert!(
+                    !rendered.contains(unwanted),
+                    "unexpected {unwanted}: {rendered}"
+                );
+            }
+        }
+    });
+}
+
 /// #20062: a Cook that declared a gate and requested publication, whose
 /// attempt settled `succeeded` with no gate result and no pull request, is
 /// neither succeeded nor "candidate verified"; status and diagnose name the

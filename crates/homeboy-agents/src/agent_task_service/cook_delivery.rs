@@ -88,7 +88,7 @@ struct CookDeliveryRecord {
 /// carries only live progress; nothing reads a verdict from it. Every writer
 /// goes through [`CookOutcome::write`], which records the status the delivery
 /// reports in the same commit, so readers take `status` as the answer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CookOutcome {
     /// The settled Cook status, when one was recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -98,6 +98,9 @@ pub struct CookOutcome {
     /// Cook settled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
+    /// Why the terminal report stopped, when it supplied a reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<String>,
 }
 
 impl CookOutcome {
@@ -126,6 +129,7 @@ impl CookOutcome {
             Some(Self {
                 status: Some(status),
                 exit_code: None,
+                stop_reason: None,
             }),
         );
     }
@@ -150,7 +154,10 @@ impl CookOutcome {
         let Some(status) = delivery.and_then(|delivery| delivery.lifecycle().cook_status) else {
             return outcome;
         };
-        if outcome.is_some_and(|outcome| outcome.status == Some(status)) {
+        if outcome
+            .as_ref()
+            .is_some_and(|outcome| outcome.status == Some(status))
+        {
             return outcome;
         }
         Some(Self {
@@ -158,6 +165,7 @@ impl CookOutcome {
             exit_code: outcome
                 .and_then(|outcome| outcome.exit_code)
                 .map(|_| i32::from(!status.is_success_exit())),
+            stop_reason: None,
         })
     }
 

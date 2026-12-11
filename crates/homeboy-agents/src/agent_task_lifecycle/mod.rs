@@ -52,7 +52,7 @@ mod durable_progress;
 #[cfg(any(test, feature = "test-support"))]
 mod durable_state_probe;
 mod failure_recording;
-mod gate_logs;
+pub(crate) mod gate_logs;
 mod gate_replacement;
 mod health;
 mod lab_handoff_reconciliation;
