@@ -808,10 +808,10 @@ mod tests {
                 limit: 100,
                 terminal_only: true,
             };
-            super::super::super::runs_service::cleanup_persisted_artifacts_with_store(
-                &store, &root, options,
-            )
-            .unwrap();
+            assert!(root.join("metadata-payloads").join(first_sha).exists());
+            let outcome =
+                super::super::super::runs_service::cleanup_persisted_artifacts(options).unwrap();
+            assert_eq!(outcome.removed_file_count, 1);
             assert!(!root.join("metadata-payloads").join(first_sha).exists());
             assert!(root.join("metadata-payloads").join(second_sha).exists());
             assert_eq!(

@@ -10,6 +10,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 
 use super::metadata_payloads::{load_metadata_reference, REFERENCE};
+use super::run_payload_migration::REPAIRED_VERSION;
 use super::{begin_control_plane_write, sqlite_error, ObservationStore};
 use crate::api_jobs::JobStatus;
 use crate::process::{recorded_process_identity_state, ProcessIdentityState, ProcessStartIdentity};
@@ -17,7 +18,6 @@ use crate::{Error, Result};
 
 // The schema version lives in schema_migrations. Reserve user_version for
 // within-schema data repairs, which must commit with their rewritten rows.
-pub(super) const REPAIRED_VERSION: i64 = 4;
 const COOK_SCHEDULER_VERSION: i64 = 3;
 const OPERATION: &str = "repair legacy agent-task lifecycle payloads";
 
@@ -25,17 +25,17 @@ pub(super) fn mark_repaired(connection: &Connection) -> Result<()> {
     mark_version(connection, REPAIRED_VERSION)
 }
 
-fn mark_version(connection: &Connection, version: i64) -> Result<()> {
+pub(super) fn needs_repair(connection: &Connection) -> rusqlite::Result<bool> {
+    Ok(data_version(connection)? < REPAIRED_VERSION)
+}
+
+pub(super) fn mark_version(connection: &Connection, version: i64) -> Result<()> {
     connection
         .pragma_update(None, "user_version", version)
         .map_err(sqlite_error(OPERATION))
 }
 
-pub(super) fn needs_repair(connection: &Connection) -> rusqlite::Result<bool> {
-    Ok(data_version(connection)? < REPAIRED_VERSION)
-}
-
-fn data_version(connection: &Connection) -> rusqlite::Result<i64> {
+pub(super) fn data_version(connection: &Connection) -> rusqlite::Result<i64> {
     connection.pragma_query_value(None, "user_version", |row| row.get(0))
 }
 
@@ -47,7 +47,7 @@ impl ObservationStore {
             return Ok(());
         }
         self.migrate_cook_schedulers()?;
-        self.migrate_legacy_run_payloads()
+        self.migrate_run_payloads()
     }
 
     fn migrate_cook_schedulers(&self) -> Result<()> {

@@ -312,6 +312,10 @@ pub fn retain_terminal_runs(
         );
         if !deleted.is_empty() {
             output.removed_run_count = store.delete_terminal_runs(&deleted)?;
+        } else {
+            // Repair and earlier retention passes may have left a freelist
+            // even when this page has no rows to delete.
+            store.reclaim_retention_pages()?;
         }
     }
     let rows_pending = more || processed < page.len();

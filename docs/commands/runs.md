@@ -99,11 +99,22 @@ store-wide, not filtered by the selected run cohort. The bounded SQLite sidecar
 writer can persist its diagnostic even while that lock is held. Recording is
 best-effort and never changes the outcome of the original write.
 
-Terminal retention commits child deletions individually and reclaims at most 32
-free pages per pass. It also externalizes up to 32 oversized terminal legacy
-metadata rows per pass, with payload IO outside the writer transaction. Active
-rows are untouched. `runs reconcile --compact-metadata` has been removed;
-routine retention replaces it without a whole-store `VACUUM`.
+Terminal retention deletes runs and their child rows in short transactions and
+reclaims at most 32 free pages per pass on incremental auto-vacuum stores. It
+also externalizes up to 32 oversized terminal legacy metadata rows per pass
+with deletions, with payload IO outside the writer transaction. Active rows
+are untouched by retention. Store repair v5 separately removes unused top-level
+`runner_job_events` from `runner_execution` rows while keeping their terminal
+projections. Older stores that do not reclaim free pages can be converted with
+[`cleanup compact-store`](cleanup.md#homeboy-cleanup-compact-store).
+
+The unfiltered persisted-artifact sweep (also in aggregate and automatic
+retention cleanup) collects content-addressed blobs in `artifacts/metadata-payloads`
+after their references are gone. It keeps blobs referenced by any surviving run
+or control-plane action terminal record, including transitive references, and
+shares a lock with payload writers. Running only the `terminal-runs` category
+deletes the rows, not those shared blobs; run the `persisted-run-artifacts`
+category to collect them.
 
 ### Durable logs
 
