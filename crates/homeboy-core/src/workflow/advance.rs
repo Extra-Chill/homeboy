@@ -540,7 +540,7 @@ fn foreach_item_cook_id(
 }
 
 /// The workflow instance a Cook step belongs to, read back from its assigned id.
-pub(crate) fn cook_step_instance(cook_id: &str) -> Option<&str> {
+pub fn cook_step_instance(cook_id: &str) -> Option<&str> {
     let numbered = |segment: &str, prefix: char| {
         segment
             .strip_prefix(prefix)
