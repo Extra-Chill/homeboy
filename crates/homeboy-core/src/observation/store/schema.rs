@@ -663,8 +663,8 @@ pub(crate) fn open_connection(path: &Path) -> Result<Connection> {
 
 /// Request incremental auto-vacuum so retention can return freed pages to the
 /// filesystem (`PRAGMA incremental_vacuum`) without a full `VACUUM`. SQLite
-/// only honours this on an empty database before it enters WAL mode, so it
-/// must run first. The pragma is applied only to a brand-new file: on an
+/// can set this without a full `VACUUM` on an empty database before first
+/// entering WAL mode. The pragma is applied only to a brand-new file: on an
 /// auto-vacuum database SQLite rewrites header meta[6] in a write transaction,
 /// which would turn every read-only open into a file mutation.
 fn ensure_incremental_auto_vacuum(connection: &Connection) -> Result<()> {

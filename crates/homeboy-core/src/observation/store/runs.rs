@@ -2272,16 +2272,43 @@ impl ObservationStore {
         Ok(removed)
     }
 
-    /// Reclaim only a small page budget, not the entire multi-GB freelist.
-    pub(crate) fn reclaim_retention_pages(&self) -> Result<()> {
-        const RECLAIM: &str = "reclaim retention page batch";
-        let mut statement = self
+    /// Enable incremental vacuum on an existing store. Converting a legacy
+    /// store can rewrite the entire file and must only run during explicit
+    /// offline maintenance. Returns whether the mode changed.
+    pub fn enable_incremental_vacuum(&self) -> Result<bool> {
+        const OPERATION: &str = "enable incremental observation store vacuum";
+        let mode: i64 = self
             .connection
-            .prepare("PRAGMA incremental_vacuum(32)")
-            .map_err(sqlite_error(RECLAIM))?;
-        let mut rows = statement.query([]).map_err(sqlite_error(RECLAIM))?;
-        while rows.next().map_err(sqlite_error(RECLAIM))?.is_some() {}
-        Ok(())
+            .pragma_query_value(None, "auto_vacuum", |row| row.get(0))
+            .map_err(sqlite_error(OPERATION))?;
+        if mode == 2 {
+            return Ok(false);
+        }
+        self.connection
+            .pragma_update(None, "auto_vacuum", "INCREMENTAL")
+            .map_err(sqlite_error(OPERATION))?;
+        if mode == 0 {
+            self.connection
+                .execute_batch("VACUUM")
+                .map_err(sqlite_error(OPERATION))?;
+        }
+        Ok(true)
+    }
+
+    /// Reclaim only a small page budget, not the entire multi-GB freelist.
+    /// Skip a busy writer rather than stalling the daemon's maintenance pass.
+    pub(crate) fn reclaim_retention_pages(&self) -> Result<()> {
+        let connection = schema::open_maintenance_connection(&self.path)?;
+        let reclaim = || -> rusqlite::Result<()> {
+            let mut statement = connection.prepare("PRAGMA incremental_vacuum(32)")?;
+            let mut rows = statement.query([])?;
+            while rows.next()?.is_some() {}
+            Ok(())
+        };
+        match reclaim() {
+            Err(error) if super::is_transient_lock_error(&error) => Ok(()),
+            result => result.map_err(sqlite_error("reclaim retention page batch")),
+        }
     }
 
     /// Discard a run whose observation could not be completed. Terminal runs
@@ -3565,16 +3592,35 @@ mod tests {
     }
 
     #[test]
-    fn retention_reclaims_only_a_bounded_page_batch() {
+    fn converted_legacy_store_reclaims_only_a_bounded_page_batch() {
         with_isolated_home(|_| {
-            let mut store = ObservationStore::open_initialized().expect("store");
+            let store = ObservationStore::open_initialized().expect("store");
             let pragma = |store: &ObservationStore, name: &str| -> i64 {
                 store
                     .connection
                     .query_row(&format!("PRAGMA {name}"), [], |row| row.get(0))
                     .unwrap()
             };
-            assert_eq!(pragma(&store, "auto_vacuum"), 2, "incremental auto-vacuum");
+            assert_eq!(
+                pragma(&store, "auto_vacuum"),
+                2,
+                "new stores are incremental"
+            );
+            store
+                .connection
+                .execute_batch("PRAGMA auto_vacuum = NONE; VACUUM;")
+                .unwrap();
+            drop(store);
+
+            let mut store = ObservationStore::open_initialized().expect("legacy store");
+            assert_eq!(
+                pragma(&store, "auto_vacuum"),
+                0,
+                "normal opens do not convert"
+            );
+            assert!(store.enable_incremental_vacuum().unwrap());
+            assert!(!store.enable_incremental_vacuum().unwrap());
+            assert_eq!(pragma(&store, "auto_vacuum"), 2);
             let padding = "x".repeat(64 * 1024);
             let ids: Vec<String> = (0..32).map(|index| format!("retained-{index}")).collect();
             for id in &ids {
@@ -3605,10 +3651,20 @@ mod tests {
                 (1..=32).contains(&reclaimed),
                 "bounded incremental reclaim: {reclaimed}"
             );
-            assert!(
-                pragma(&store, "freelist_count") > 0,
-                "later passes reclaim the remainder"
-            );
+            let free = pragma(&store, "freelist_count");
+            assert!(free > 32, "later passes reclaim the remainder");
+            crate::observation::runs_service::retain_terminal_runs(
+                crate::observation::runs_service::TerminalRunRetentionOptions {
+                    apply: true,
+                    age_policy: crate::observation::TerminalRunAgePolicy::configured(30),
+                    limit: 100,
+                    cursor: None,
+                    deadline: None,
+                },
+                |_| {},
+            )
+            .expect("reclaim even with no rows to delete");
+            assert!((1..=32).contains(&(free - pragma(&store, "freelist_count"))));
         });
     }
 

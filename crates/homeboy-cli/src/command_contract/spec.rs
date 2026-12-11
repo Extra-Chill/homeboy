@@ -757,11 +757,18 @@ const EXTENSION_SUBCOMMAND_SAFETY: &[CommandPathSafetySpec] = &[
     ),
 ];
 
-const CLEANUP_SUBCOMMAND_SAFETY: &[CommandPathSafetySpec] = &[paths_safety(
-    &["artifacts"],
-    guarded_mutating_safety(CLEANUP_DANGEROUS_FLAGS),
-    "default output is a non-mutating cleanup plan; pass --apply to remove artifacts",
-)];
+const CLEANUP_SUBCOMMAND_SAFETY: &[CommandPathSafetySpec] = &[
+    paths_safety(
+        &["artifacts"],
+        guarded_mutating_safety(CLEANUP_DANGEROUS_FLAGS),
+        "default output is a non-mutating cleanup plan; pass --apply to remove artifacts",
+    ),
+    paths_safety(
+        &["compact-store"],
+        operator_safety(None, &["compact-store"]),
+        "offline maintenance: rewrites the SQLite store when converting from legacy auto-vacuum mode",
+    ),
+];
 
 const SELF_SUBCOMMAND_SAFETY: &[CommandPathSafetySpec] = &[paths_safety(
     &["cleanup-runtime-tmp"],
