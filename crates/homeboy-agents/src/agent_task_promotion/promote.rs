@@ -29,8 +29,8 @@ const PROXY_ENV_KEYS: [&str; 6] = [
     "all_proxy",
 ];
 use crate::agent_task_gate::{
-    AgentTaskGateCandidateCheckout, AgentTaskGateRevealPolicy, AgentTaskGateStatus,
-    AgentTaskGateVisibility,
+    AgentTaskGateCandidateCheckout, AgentTaskGateReport, AgentTaskGateRevealPolicy,
+    AgentTaskGateStatus, AgentTaskGateVisibility,
 };
 use crate::agent_task_scheduler::{AgentTaskAggregate, AGENT_TASK_AGGREGATE_SCHEMA};
 use homeboy_core::gate::HomeboyGateResult;
@@ -324,14 +324,32 @@ fn resume_promoted_patch_internal(
     };
     let commit = outcome.candidate.as_ref().expect("admitted candidate");
     prepare_resume_destination(&options, target_path, previous, commit)?;
+    // Reuse prior passes only for the exact checkpoint and gate contract.
+    // Replacement commands, budgets or placement require fresh evidence.
+    let passes = if previous.pointer("/provenance/resume_contract/gates")
+        == serde_json::to_value(&options.gates).ok().as_ref()
+    {
+        previous
+            .get("deterministic_gates")
+            .cloned()
+            .and_then(|gates| serde_json::from_value::<Vec<AgentTaskGateReport>>(gates).ok())
+            .filter(|gates| {
+                gates
+                    .iter()
+                    .any(|gate| crate::agent_task_cook_loop::gate_environment_block(gate).is_some())
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let run = || {
-        run_promotion_gates(
+        run_promotion_gate_round(
             &options,
             target_path,
-            None,
-            Some(commit),
+            (None, Some(commit)),
             verified_base.as_ref().map(|base| base.sha.as_str()),
             observation_store,
+            &passes,
         )
     };
     let gates = match before_gates {
@@ -2244,6 +2262,27 @@ fn run_promotion_gates(
     comparison_base_sha: Option<&str>,
     observation_store: &homeboy_core::observation::ObservationStore,
 ) -> Result<PromotionGateRun> {
+    run_promotion_gate_round(
+        options,
+        worktree_path,
+        (expected_candidate, committed_candidate),
+        comparison_base_sha,
+        observation_store,
+        &[],
+    )
+}
+
+fn run_promotion_gate_round(
+    options: &AgentTaskPromotionRequest,
+    worktree_path: &Path,
+    (expected_candidate, committed_candidate): (
+        Option<&crate::agent_task_promotion::AgentTaskPromotionCandidate>,
+        Option<&crate::agent_task::AgentTaskCandidate>,
+    ),
+    comparison_base_sha: Option<&str>,
+    observation_store: &homeboy_core::observation::ObservationStore,
+    passes: &[AgentTaskGateReport],
+) -> Result<PromotionGateRun> {
     // Gate paths are relative to the destination repository, not the source
     // checkout or the admitted package directory.
     let root = homeboy_core::git::repo_root(worktree_path);
@@ -2266,10 +2305,10 @@ fn run_promotion_gates(
                 run_promotion_gates_inner(
                     options,
                     worktree_path,
-                    expected_candidate,
-                    committed_candidate,
+                    (expected_candidate, committed_candidate),
                     comparison_base_sha.filter(|_| snapshot.is_some()),
                     observation_store,
+                    passes,
                 )
             })
         };
@@ -2472,10 +2511,13 @@ pub(crate) fn promotion_gate_commands(
 fn run_promotion_gates_inner(
     options: &AgentTaskPromotionRequest,
     worktree_path: &Path,
-    expected_candidate: Option<&crate::agent_task_promotion::AgentTaskPromotionCandidate>,
-    committed_candidate: Option<&crate::agent_task::AgentTaskCandidate>,
+    (expected_candidate, committed_candidate): (
+        Option<&crate::agent_task_promotion::AgentTaskPromotionCandidate>,
+        Option<&crate::agent_task::AgentTaskCandidate>,
+    ),
     comparison_base_sha: Option<&str>,
     observation_store: &homeboy_core::observation::ObservationStore,
+    passes: &[AgentTaskGateReport],
 ) -> Result<PromotionGateRun> {
     // Generated gates are templates until the immutable candidate is harvested.
     // Never resolve a moving remote branch in the executable gate.
@@ -2568,7 +2610,16 @@ fn run_promotion_gates_inner(
 
     // Resolve exact passes at the candidate tree before materialization or
     // dependency hydration. Retain reports so partial retries set up only misses.
-    let mut cached = std::collections::BTreeMap::new();
+    let mut cached = passes
+        .iter()
+        .filter(|gate| gate.status == AgentTaskGateStatus::Succeeded && gate.exit_code == 0)
+        .filter_map(|gate| {
+            Some((
+                gate.id.strip_prefix("gate-")?.parse::<usize>().ok()?,
+                gate.clone(),
+            ))
+        })
+        .collect::<std::collections::BTreeMap<_, _>>();
     let offset = usize::from(options.gates.test_execution_plan.is_some());
     if let Some(plan) = &options.gates.test_execution_plan {
         if let Ok(argv) = plan.declared_command() {

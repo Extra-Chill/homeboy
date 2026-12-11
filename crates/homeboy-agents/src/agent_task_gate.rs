@@ -2359,7 +2359,8 @@ use preflight::*;
 mod failure_evidence;
 use failure_evidence::*;
 pub(crate) use failure_evidence::{
-    gate_environment_error, gate_failure_evidence, gate_missing_executable,
+    environment_repair_command, gate_environment_error, gate_failure_evidence,
+    gate_materialization_block, gate_missing_executable, gate_transport_diagnostic,
     homeboy_gate_setup_failure, text_tail,
 };
 

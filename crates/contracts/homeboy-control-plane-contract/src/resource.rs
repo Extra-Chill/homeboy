@@ -908,6 +908,7 @@ impl From<&homeboy_lifecycle_contract::CookStatus> for ControlPlaneState {
             | NoCandidate
             | AwaitingAcceptance
             | Blocked
+            | BlockedEnvironment
             | RetriesExhausted
             | ExecutionBudgetExhausted
             | PolicyFailure

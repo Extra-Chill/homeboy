@@ -2023,7 +2023,9 @@ fn settle_failed_dispatch(
     });
     // A dispatch error can arrive after the agent's result. Do
     // not spend a transport retry on an already-executed attempt.
-    let retry = if super::cook_pre_execution::cook_attempt_reached_agent(lifecycle_store, &run_id) {
+    let retry = if super::cook_pre_execution::environment_repair(&error).is_some() {
+        PreProviderRetry::Stop
+    } else if super::cook_pre_execution::cook_attempt_reached_agent(lifecycle_store, &run_id) {
         if record
             .as_ref()
             .is_some_and(|record| record.state().is_terminal() && record.has_cook_agent_progress())
@@ -2889,6 +2891,28 @@ fn decide_cook_attempt(
                 crate::agent_task_provider::is_cargo_admission_failure(&diagnostic.class)
                     && diagnostic.data["pre_provider"] == Value::Bool(true)
             });
+        let credentials_rejected = record.state()
+            != homeboy_lifecycle_contract::RunExecutionState::Cancelled
+            && aggregate
+                .outcomes
+                .iter()
+                .any(crate::agent_task_provider::credentials_rejected);
+        if credentials_rejected {
+            lifecycle_store.mutate_record(&run_id, |record| {
+                record.metadata["cook_provider_auth_blocked"] = Value::Bool(true);
+                true
+            })?;
+            return Ok(ControlFlow::Break(stores.report(CookReportInput {
+                status: CookStatus::BlockedEnvironment,
+                disposition: CookDisposition::Terminal,
+                stop_reason: Some(format!("provider credentials were rejected; repair the configured credentials with `homeboy agent-task auth` (see `--help`), then run `homeboy agent-task recover {cook_id}`")),
+                cook_id,
+                attempts,
+                finalization: None,
+                exit_code: 1,
+                invocation_latest_run_id: Some(&run_id),
+            })));
+        }
         let status = if recorded_status == Some(CookStatus::PreExecutionFailure)
             || cargo_admission_failure.is_some()
         {
@@ -3378,28 +3402,42 @@ fn decide_cook_attempt(
         // differential-baseline comparison (no failure exists to
         // compare). Retry re-verifies from the existing candidate rather
         // than spending another provider execution.
-        // A gate that ran but failed for environment reasons names that
-        // gate and the recovery commands instead.
-        AgentTaskCookLoopStatus::Gate(GateVerdict::GateEnvironmentUnavailable) => {
+        AgentTaskCookLoopStatus::BlockedEnvironment
+        | AgentTaskCookLoopStatus::Gate(GateVerdict::GateEnvironmentUnavailable) => {
+            let blocked = feedback_status == AgentTaskCookLoopStatus::BlockedEnvironment;
             let environment_failure = feedback.failed_gates.iter().find(|gate| {
                 gate.classification
                     == crate::agent_task_gate::AgentTaskGateFailureClassification::Environment
             });
-            let stop_reason = match environment_failure {
-                Some(failure) => cook_stop_reason(
-                    "Cook stopped verification and kept the candidate",
-                    &format!(
-                        "gate `{}` hit an environment failure: {}",
-                        failure.gate_id, failure.summary
+            let (status, stop_reason) = if blocked {
+                (
+                    CookStatus::BlockedEnvironment,
+                    cook_stop_reason(
+                        "Cook paused for an environment repair and kept the candidate",
+                        &feedback.quality.summary,
+                        &format!("After repairing the gate environment, run `homeboy agent-task recover {cook_id} --regate`"),
                     ),
-                    &format!("After fixing the environment, run `homeboy agent-task recover {cook_id} --regate`, or run `homeboy agent-task recover {cook_id} --candidate-ref HEAD` from the local candidate worktree"),
-                ),
-                None => gate_environment_unavailable_stop_reason(&promotion, &cook_id),
+                )
+            } else {
+                (
+                    CookStatus::Gate(GateVerdict::GateEnvironmentUnavailable),
+                    match environment_failure {
+                        Some(failure) => cook_stop_reason(
+                            "Cook stopped verification and kept the candidate",
+                            &format!(
+                                "gate `{}` hit an environment failure: {}",
+                                failure.gate_id, failure.summary
+                            ),
+                            &format!("After fixing the environment, run `homeboy agent-task recover {cook_id} --regate`, or run `homeboy agent-task recover {cook_id} --candidate-ref HEAD` from the local candidate worktree"),
+                        ),
+                        None => gate_environment_unavailable_stop_reason(&promotion, &cook_id),
+                    },
+                )
             };
             requeue_unpublished_feedback(lifecycle_store, &cook_id, &run_id)?;
             return Ok(ControlFlow::Break(stores.report(CookReportInput {
                 cook_id,
-                status: CookStatus::Gate(GateVerdict::GateEnvironmentUnavailable),
+                status,
                 disposition: CookDisposition::Terminal,
                 attempts,
                 finalization: None,

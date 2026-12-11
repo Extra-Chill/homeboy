@@ -795,7 +795,12 @@ pub fn adopt_cook_candidate(
         // Name the verdict the feedback actually reached. Only a red declared
         // gate is a gate failure; green gates with another unmet requirement
         // must not be reported as failed verification (#9692).
-        let (status, reason) = if feedback.status
+        let (status, reason) = if feedback.status == AgentTaskCookLoopStatus::BlockedEnvironment {
+            (
+                CookStatus::BlockedEnvironment,
+                format!("{}; after repairing the gate environment, resume with `homeboy agent-task recover {cook_id} --regate`.", feedback.quality.summary),
+            )
+        } else if feedback.status
             == AgentTaskCookLoopStatus::Gate(GateVerdict::GateEnvironmentUnavailable)
             && feedback.failed_gates.is_empty()
         {

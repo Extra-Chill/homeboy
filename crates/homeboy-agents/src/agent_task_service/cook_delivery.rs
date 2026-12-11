@@ -354,6 +354,7 @@ pub enum CookDeliveryBlockerCode {
     /// immutable base, so re-running the declared gates cannot verify it
     /// (#19943, #20291).
     GateBaselineRed,
+    Environment,
     /// The candidate's gate verdict stopped delivery.
     #[serde(untagged)]
     Gate(GateVerdict),
@@ -373,6 +374,7 @@ impl CookDeliveryBlockerCode {
             Self::Cancelled => "cancelled",
             Self::ResolvedExternally => "resolved_externally",
             Self::GateBaselineRed => "gate_baseline_red",
+            Self::Environment => "environment",
         }
     }
 
@@ -662,6 +664,16 @@ impl CookDelivery {
             // A task resolved outside the Cook outranks its candidate's own
             // gate verdict: there is nothing left to repair (#20209).
             blocked(resolved)
+        } else if let Some(message) = promotion.and_then(promotion_environment_block) {
+            blocked(CookDeliveryBlocker {
+                code: CookDeliveryBlockerCode::Environment,
+                message,
+                paths: Vec::new(),
+                next_action: None,
+                cause: None,
+                evidence: "/cook_delivery/artifacts/promotion".to_string(),
+                output: None,
+            })
         } else if matches!(
             promotion_status,
             Some(
@@ -764,6 +776,9 @@ impl CookDelivery {
                 CookDeliveryState::Blocked,
                 Some(Code::ReviewFormIncomplete | Code::ReviewMissing | Code::FeedbackUnconsumed),
             ) => (recoverable, Some(CookStatus::CandidateRecoverable)),
+            (CookDeliveryState::Blocked, Some(Code::Environment)) => {
+                (recoverable, Some(CookStatus::BlockedEnvironment))
+            }
             (CookDeliveryState::Blocked, Some(Code::GateBaselineRed)) => {
                 (recoverable, Some(CookStatus::BaselineRed))
             }
@@ -790,10 +805,13 @@ impl CookDelivery {
 
     pub fn is_unverified(&self) -> bool {
         self.state == CookDeliveryState::Applied
-            || self.blocker_code()
-                == Some(CookDeliveryBlockerCode::Gate(
-                    GateVerdict::GateEnvironmentUnavailable,
-                ))
+            || matches!(
+                self.blocker_code(),
+                Some(
+                    CookDeliveryBlockerCode::Environment
+                        | CookDeliveryBlockerCode::Gate(GateVerdict::GateEnvironmentUnavailable)
+                )
+            )
     }
 
     pub fn blocker_code(&self) -> Option<CookDeliveryBlockerCode> {
@@ -952,6 +970,17 @@ fn read_destination(
 
 /// Detailed gate reports are authoritative; the normalized `gate_results`
 /// view is read only when a report carries no detailed gates.
+fn promotion_environment_block(promotion: &Value) -> Option<String> {
+    promotion
+        .get("deterministic_gates")?
+        .as_array()?
+        .iter()
+        .find_map(|gate| {
+            let gate = serde_json::from_value(gate.clone()).ok()?;
+            crate::agent_task_cook_loop::gate_environment_block(&gate)
+        })
+}
+
 fn read_gates(promotion: &Value) -> Vec<CookDeliveryGate> {
     promotion
         .get("deterministic_gates")
@@ -1327,6 +1356,14 @@ impl<'a> CookDeliveryContext<'a, '_> {
         }
         // A refusal is decided from durable facts the next pass reads
         // unchanged: stop on it instead of re-running gates (#16441).
+        if let Some(repair) = super::cook_pre_execution::environment_repair(&error) {
+            let mut error = error;
+            error.message = format!(
+                "{}; repair the environment ({repair})",
+                super::cook_gate_setup::redact_diagnostic_text(&error.message)
+            );
+            return self.blocked(CookDeliveryBlockerCode::Environment, error);
+        }
         match CookDeliveryBlockerCode::of_error(&error) {
             Some(code) => self.blocked(code, error),
             None => Err(error),
@@ -1342,8 +1379,11 @@ impl<'a> CookDeliveryContext<'a, '_> {
     ) -> Result<CookDeliveryStep<T>> {
         // A red-gate refusal keeps its gates' output on the blocker (#20461).
         let output = crate::agent_task_finalization::red_gate_output_of(&error);
-        let next_action = (code == CookDeliveryBlockerCode::ReviewMissing)
-            .then(|| format!("homeboy agent-task recover {}", self.cook_id));
+        let next_action = matches!(
+            code,
+            CookDeliveryBlockerCode::ReviewMissing | CookDeliveryBlockerCode::Environment
+        )
+        .then(|| format!("homeboy agent-task recover {}", self.cook_id));
         let blocker = CookDeliveryBlocker {
             code,
             message: error.message,
@@ -1353,11 +1393,18 @@ impl<'a> CookDeliveryContext<'a, '_> {
             evidence: RECORDED_BLOCKER_EVIDENCE.to_string(),
             output,
         };
-        let stop_reason = format!("{}: {}", code.as_str(), blocker.message);
+        let mut stop_reason = format!("{}: {}", code.as_str(), blocker.message);
+        if code == CookDeliveryBlockerCode::Environment {
+            stop_reason.push_str(&format!(
+                "; then run `homeboy agent-task recover {}`",
+                self.cook_id
+            ));
+        }
         (self.lifecycle_store).record_cook_delivery_blocker(self.run_id, blocker)?;
         // A gate verdict ends the Cook under that verdict (`gate_failed`).
         let status = match code {
             CookDeliveryBlockerCode::Gate(verdict) => CookStatus::Gate(verdict),
+            CookDeliveryBlockerCode::Environment => CookStatus::BlockedEnvironment,
             _ => CookStatus::Blocked,
         };
         Ok(ControlFlow::Break(self.report(

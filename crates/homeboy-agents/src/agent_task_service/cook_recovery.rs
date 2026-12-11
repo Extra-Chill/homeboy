@@ -332,6 +332,11 @@ pub(crate) fn cook_recovery_step(inputs: &CookRecoveryInputs<'_>) -> CookRecover
     {
         return step;
     }
+    // The operator can change this environment without changing candidate
+    // identity. An unsuccessful probe must not fence the next recovery.
+    if CookStatus::from_status(inputs.status) == Some(CookStatus::BlockedEnvironment) {
+        return step;
+    }
     match (inputs.no_progress, step.action_name()) {
         // A reproduced deterministic blocker blocks every step that would act
         // on the same candidate again; only reconciling a held claim is not a
@@ -394,6 +399,19 @@ format!(
     // or continuation changes the input (#20075).
     if let Some(error) = &inputs.input_error {
         return CookRecoveryStep::not_recoverable(error);
+    }
+    if status == Some(CookStatus::BlockedEnvironment) {
+        if inputs.applied_gate_failure || inputs.regate_ready {
+            return CookRecoveryStep::Regate;
+        }
+        if inputs.verified_unpublished {
+            return CookRecoveryStep::Publish;
+        }
+        if inputs.retry_admitted {
+            return CookRecoveryStep::Retry {
+                replaces_checkpoint: false,
+            };
+        }
     }
     if inputs.pending_operator_feedback
         && !matches!(
@@ -1172,7 +1190,7 @@ pub trait CookRecoveryPerformer {
                         // candidate; operator-supplied gates are its way forward (#19572).
                         "next_command": if let Some(timeout) = promotion_timeout(&report) {
                             timeout_recovery_command(run_id, &report, &timeout)
-                        } else if report.status.gate_deferred() {
+                        } else if report.status.gate_deferred() || report.deterministic_gates.iter().any(|gate| crate::agent_task_cook_loop::gate_environment_block(gate).is_some()) {
                             regate_recovery_command(run_id)
                         } else {
                             format!("homeboy agent-task status {run_id}")
