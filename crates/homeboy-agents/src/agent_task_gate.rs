@@ -1622,6 +1622,35 @@ pub struct GateAdmissionWait {
     pub cpu_weight: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weight_source: Option<homeboy_core::lab_capacity::gate_weight::GateWeightSource>,
+    /// The Lab runner whose daemon holds the queued gate (#20561).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner_id: Option<String>,
+    /// The daemon's own account of the hold, such as
+    /// `held by homeboy-lab pressure (observed load 1.02/CPU ≥ budget 1.00/CPU)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// When the gate was first observed queued.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_since: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl GateAdmissionWait {
+    /// `gate queued on homeboy-lab 151m: held by homeboy-lab pressure (…)`:
+    /// where the gate waits, for how long, and on what (#20561).
+    pub fn status_line(&self, now: chrono::DateTime<chrono::Utc>) -> String {
+        let mut line = "gate queued".to_string();
+        if let Some(runner) = &self.runner_id {
+            line.push_str(&format!(" on {runner}"));
+        }
+        if let Some(since) = self.waiting_since {
+            line.push_str(&format!(" {}m", (now - since).num_minutes().max(0)));
+        }
+        line.push_str(&format!(
+            ": {}",
+            self.detail.as_deref().unwrap_or(&self.waiting_for)
+        ));
+        line
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]

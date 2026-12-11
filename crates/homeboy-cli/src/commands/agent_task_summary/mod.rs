@@ -488,6 +488,9 @@ fn render_capacity_summary(payload: &Value) -> Option<String> {
             }
             line.push(')');
         }
+        if let Some(queued) = route.get("queued_jobs").and_then(Value::as_u64) {
+            line.push_str(&format!("; queued jobs: {queued}"));
+        }
         if let Some(skew) = runner_skew(&route["skew"]) {
             line.push_str(&format!("; {}", skew_with_hint(runner, &skew)));
         } else {
@@ -1472,6 +1475,10 @@ fn render_status_summary(payload: &Value) -> Option<String> {
         ) {
             lines.push(format!("Continuation retry: {retry} of {limit}"));
         }
+    }
+    // A gate queued in Lab daemon admission names what holds it (#20561).
+    if let Some(wait) = string_value(payload, &["live_phase", "admission_wait_summary"]) {
+        lines.push(format!("Gate admission: {wait}"));
     }
     // What the Cook is waiting on before its provider starts (#19554).
     if let Some(line) = payload

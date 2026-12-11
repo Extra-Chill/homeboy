@@ -212,6 +212,9 @@ fn heartbeat(
                 next_check_at: chrono::Utc::now(),
                 cpu_weight: None,
                 weight_source: None,
+                runner_id: None,
+                detail: None,
+                waiting_since: None,
             }),
             output_tail: "running".into(),
             ..Default::default()
@@ -607,4 +610,41 @@ fn settled_run_with_a_dead_promotion_owner_has_no_active_progress() {
             .is_none()
     );
     assert_promotion_ended(&store, "owner-died-after-settling");
+}
+
+/// #20561: a gate queued in Lab daemon admission reports where it waits, for
+/// how long, and the daemon's own hold reason.
+#[test]
+fn queued_gate_live_phase_names_runner_duration_and_daemon_hold() {
+    let context = homeboy_core::test_support::HermeticTestContext::new();
+    let store = AgentTaskLifecycleStore::new(context.path_roots());
+    let run_id = "cook-queued-on-pressure";
+    gating_record(&store, run_id);
+    let now = chrono::Utc::now();
+    super::super::durable_progress::record_promotion_gate_heartbeat_in_store(
+        &store,
+        run_id,
+        &crate::agent_task_gate::AgentTaskGateLiveStatus {
+            runner_job_id: Some("job-queued".into()),
+            admission_wait: Some(crate::agent_task_gate::GateAdmissionWait {
+                waiting_for: "pressure".into(),
+                next_check_at: now,
+                cpu_weight: None,
+                weight_source: None,
+                runner_id: Some("homeboy-lab".into()),
+                detail: Some(
+                    "held by homeboy-lab pressure (observed load 1.02/CPU ≥ budget 1.00/CPU)"
+                        .into(),
+                ),
+                waiting_since: Some(now - chrono::Duration::minutes(151)),
+            }),
+            ..Default::default()
+        },
+    )
+    .expect("gate heartbeat");
+    let record = store.read_record(run_id).expect("record");
+    let live = cook_live_phase_at(&record, now).expect("live phase");
+    let expected = "gate queued on homeboy-lab 151m: held by homeboy-lab pressure (observed load 1.02/CPU ≥ budget 1.00/CPU)";
+    assert_eq!(live.admission_wait_summary.as_deref(), Some(expected));
+    assert!(live.summary.contains(expected), "{}", live.summary);
 }
