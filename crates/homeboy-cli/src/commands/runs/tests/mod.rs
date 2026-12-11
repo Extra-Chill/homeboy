@@ -2125,6 +2125,64 @@ fn bench_history_orders_and_filters_by_scenario() {
 }
 
 #[test]
+fn artifact_list_opens_persisted_gate_logs_for_a_run_or_cook() {
+    use clap::Parser;
+    use homeboy::agents::{agent_task_lifecycle, agent_task_schedule::AgentTaskPlan};
+    use serde_json::json;
+
+    with_isolated_home(|_| {
+        let lifecycle = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment().unwrap();
+        let cook = "cook-gate-logs";
+        let plan = AgentTaskPlan::new("verify-artifacts", Vec::new());
+        let attempts = ["gate-log-attempt-one", "gate-log-attempt-two"];
+        for (index, attempt) in attempts.iter().enumerate() {
+            agent_task_lifecycle::submit_plan(&plan, Some(attempt)).unwrap();
+            lifecycle
+                .record_cook_attempt(cook, index as u32 + 1, attempt)
+                .unwrap();
+            lifecycle.record_promotion(attempt, json!({
+                "schema": "homeboy/agent-task-promotion-report/v1",
+                "status": "gate_failed",
+                "deterministic_gates": [
+                    {"id": "verify-tests", "status": "failed", "stderr": format!("failed on {attempt}\n")},
+                    {"id": "private-tests", "status": "failed", "visibility": "private", "stderr": "not for publication"}
+                ]
+            })).unwrap();
+        }
+
+        let parse = |argv: Vec<String>| {
+            let cli = crate::cli_surface::Cli::try_parse_from(argv).unwrap();
+            let crate::cli_surface::Commands::Runs(args) = cli.command else {
+                unreachable!()
+            };
+            args
+        };
+        for (scope, expected) in [(attempts[0], &attempts[..1]), (cook, &attempts[..])] {
+            let argv = format!("homeboy runs artifact list {scope}");
+            let parse_command = |command: &str| parse(shlex::split(command).unwrap());
+            let (output, code) = super::run(parse_command(&argv)).unwrap();
+            assert_eq!(code, 0);
+            let output = serde_json::to_value(output).unwrap();
+            let artifacts = output["payload"]["artifacts"].as_array().unwrap();
+            assert_eq!(artifacts.len(), expected.len(), "{output}");
+            let table = super::artifact_list::render_table(&output).unwrap();
+            for (row, attempt) in artifacts.iter().zip(expected) {
+                let log = format!("failed on {attempt}\n");
+                assert_eq!(row["run_id"], *attempt);
+                assert_eq!(row["kind"], "gate-log");
+                assert_eq!(row["step"], "verify");
+                assert_eq!(row["gate"], "verify-tests");
+                assert_eq!(row["size_bytes"], log.len());
+                let command = row["show_command"].as_str().unwrap();
+                assert!(table.contains(command));
+                let args = parse_command(command).into_artifact_show().ok().unwrap();
+                assert_eq!(super::artifact_show::run(args).unwrap(), (log, 0));
+            }
+        }
+    });
+}
+
+#[test]
 fn runs_show_cook_id_follows_latest_attempt_not_admission_pass() {
     with_isolated_home(|_| {
         use homeboy::agents::agent_task_lifecycle;

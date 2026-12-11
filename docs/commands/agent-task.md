@@ -341,7 +341,9 @@ Paged `runs list --kind agent-task` and `runs list --kind agent-task --active` i
 (`homeboy/control-plane-run/v1`) without reconciling the runner. A PR URL selects
 its recorded publishing Cook, not a later task that merely targets the PR.
 See the [Cook workflow](../workflows/cook-a-change.md#2-follow-the-cook-and-inspect-the-attempt)
-for inspection commands. When recorded, `attempts[]` includes per-attempt
+for inspection commands. `agent-task status --human` prints the artifact list
+command and, for failed gates with retained output, a command to open the log.
+When recorded, `attempts[]` includes per-attempt
 `queued_ms`, `agent_ms`, `gate_ms`, `slowest_gate_phase`, `finalize_ms`, and
 `outcome`. Reused gate verdicts add no execution time; absent timings are not zero.
 Each attempt's `phase_steps` groups recorded `{id, wall_ms}` entries by phase

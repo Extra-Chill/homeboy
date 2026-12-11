@@ -288,8 +288,8 @@ pub(crate) fn run_command_output(
                 workflow_show_command_run(result)
             } else {
                 command_run_with_summary(result, |payload, _| {
-                    if let Some(rendered) =
-                        super::runs_summary::render_runs_field_selection(payload)
+                    if let Some(rendered) = super::runs::artifact_list::render_table(payload)
+                        .or_else(|| super::runs_summary::render_runs_field_selection(payload))
                     {
                         Some(rendered)
                     } else if operator_output

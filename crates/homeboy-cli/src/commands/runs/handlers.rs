@@ -1280,6 +1280,8 @@ pub(crate) fn artifact_register(args: &RunsArtifactRegisterArgs) -> CmdResult<Ru
 
 pub fn artifact_command(store: &ObservationStore, args: RunsArtifactArgs) -> CmdResult<RunsOutput> {
     match args.command {
+        RunsArtifactCommand::List(args) => super::artifact_list::list(store, args)
+            .map(|(output, code)| (RunsOutput::ArtifactList(output), code)),
         RunsArtifactCommand::Attach(args) => remote_artifact::attach(store, args),
         RunsArtifactCommand::Register(_) => Err(Error::internal_unexpected(
             "artifact register is dispatched before opening the observation store",

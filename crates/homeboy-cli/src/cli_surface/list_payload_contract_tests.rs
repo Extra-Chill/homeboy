@@ -72,6 +72,10 @@ const EXEMPT_LIST_COMMANDS: &[(&str, &str)] = &[
         "workspace roots alongside rows; lab-runner owned type",
     ),
     (
+        "runs artifact list",
+        "run- or Cook-scoped inventory with run_or_cook_id and artifacts",
+    ),
+    (
         "runs list",
         "report-shaped observation runs, schema-versioned lifecycle discovery with --kind agent-task, or daemon workflow instances with --kind workflow",
     ),

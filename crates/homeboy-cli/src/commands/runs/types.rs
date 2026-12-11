@@ -283,6 +283,7 @@ pub enum RunsOutput {
     EvidenceSummary(RunsEvidenceSummaryOutput),
     Env(RunsEnvOutput),
     Artifacts(RunsArtifactsOutput),
+    ArtifactList(super::artifact_list::ArtifactListOutput),
     ArtifactAttach(RunsArtifactAttachOutput),
     ArtifactRegister(RunsArtifactRegisterOutput),
     ArtifactGet(RunsArtifactGetOutput),
@@ -728,6 +729,8 @@ pub struct RunsArtifactArgs {
 
 #[derive(Subcommand, Clone)]
 pub(super) enum RunsArtifactCommand {
+    /// List recorded artifacts for a run or all attempts of a Cook.
+    List(super::artifact_list::ArtifactListArgs),
     /// Attach an existing runner-side output file to a persisted run
     Attach(RunsArtifactAttachArgs),
     /// Register local command-step evidence with the enclosing rig run.
