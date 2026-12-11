@@ -160,6 +160,7 @@ fn runner_stage(args: &AgentTaskDoctorArgs) -> homeboy::core::Result<Value> {
             agent_selector: args.selector.clone(),
             scope: RunnerDoctorScope::LabOffload,
             repair: args.repair,
+            verbose: false,
         },
     )?;
     serde_json::to_value(report)

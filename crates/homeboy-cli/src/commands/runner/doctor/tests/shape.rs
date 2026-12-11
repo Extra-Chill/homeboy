@@ -20,6 +20,76 @@ fn local_alias_report_has_stable_top_level_shape() {
 }
 
 #[test]
+fn runner_health_verdict_doctor_renders_one_line_for_compact_and_full_reports() {
+    for full in [false, true] {
+        for connected in [true, false] {
+            let (mut report, _) = run("local").expect("doctor fixture");
+            report.runner_id = "homeboy-lab".to_string();
+            report.runner.target_type = "ssh";
+            report.failure = None;
+            report.checks.clear();
+            let status = homeboy::runner::runners::RunnerStatusReport {
+                runner_id: report.runner_id.clone(),
+                connected,
+                state: if connected {
+                    homeboy::runner::runners::RunnerSessionState::Connected
+                } else {
+                    homeboy::runner::runners::RunnerSessionState::Disconnected
+                },
+                session: None,
+                stale_daemon: None,
+                configured_job_binary_build_identity: None,
+                daemon_freshness: connected.then(|| {
+                    serde_json::from_value(serde_json::json!({
+                        "fresh": true, "restartable": false, "active_jobs": 6,
+                        "lease_id": "live", "daemon_version": "0.542.2"
+                    }))
+                    .unwrap()
+                }),
+                active_jobs: Vec::new(),
+                active_runner_jobs: Vec::new(),
+                stale_runner_jobs: Vec::new(),
+                active_job_count: 6,
+                stale_runner_job_count: 0,
+                active_job_state: homeboy::runner::runners::RunnerActiveJobState::Available,
+                active_job_source: None,
+                active_job_error: None,
+                active_job_recovery_evidence: None,
+                recent_observation_failure: None,
+                session_path: String::new(),
+            };
+            report.admission_summary = Some(status.admission_summary());
+            report.daemon_recovery = status.daemon_freshness;
+            let expected = if connected {
+                report.runner.registry.as_mut().unwrap().concurrency_limit = Some(32);
+                "homeboy-lab: healthy (connected, ready, 26/32 free, daemon 0.542.2)"
+            } else {
+                report
+                    .checks
+                    .push(checks::warning("pressure", "Unavailable".to_string(), None));
+                report.checks.push(checks::error(
+                    "daemon.recovery",
+                    "Disconnected\nfrom daemon".to_string(),
+                    Some("homeboy runner connect homeboy-lab".to_string()),
+                    BTreeMap::new(),
+                ));
+                report.checks.push(checks::error(
+                    "workspace",
+                    "Not checked".to_string(),
+                    None,
+                    BTreeMap::new(),
+                ));
+                "homeboy-lab: unhealthy: daemon.recovery (Disconnected from daemon); fix: homeboy runner connect homeboy-lab"
+            };
+            report.status = checks::overall_status(&report.checks);
+            let payload = output_projection(report, full);
+            assert_eq!(payload["verdict"], expected);
+            assert_eq!(render_verdict(&payload).unwrap(), format!("{expected}\n"));
+        }
+    }
+}
+
+#[test]
 fn artifact_store_probe_accepts_missing_intermediate_directories_without_creating_them() {
     let root = tempfile::tempdir().expect("fixture root");
     let store = root.path().join("missing/data/homeboy/artifacts");

@@ -258,7 +258,10 @@ session is read once from controller state and checked through a bounded
 replace the session, or tear down its tunnel. Use `local`,
 `localhost`, or `self` to inspect this machine without creating a runner record.
 The JSON payload uses `command: "runner.doctor"` and includes `runner_id`,
-`status`, `capabilities`, and warning/error details when a capability probe fails.
+`status`, `capabilities`, a one-line `verdict`, and warning/error details when a capability probe fails.
+Use `--human` to print just the verdict, including the first blocking check and
+its next command when unhealthy. Use `--verbose` to see remote probe progress
+on stderr, or `--full` without `--human` for complete JSON evidence.
 `status: "error"` means the runner is not ready and exits with status `1`; `ok`
 and non-blocking `warn` reports exit `0`. The command has no report-only mode.
 
@@ -883,9 +886,14 @@ when none are eligible. Human-readable `runner list` and `runner status` show
 which readings exceed their limits, comparing PSI in percent and fallback load
 in load per logical CPU.
 
-The JSON payload uses `command: "runner.status"` and reports whether a saved
-session exists, whether the tunnel still appears live, and the recorded endpoint
-details.
+For a single runner, both compact and full JSON expose `connected`, `eligible`,
+`ineligible_reason`, `daemon_version`, `controller_version`, `healthy`, and
+`verdict` directly in the command payload. `eligible` says whether the runner
+can admit new Lab work now; `ineligible_reason` is null when eligible.
+`daemon_version` is null if the daemon version was not observed. Controller-local
+execution can be healthy without a Lab connection or Lab eligibility.
+With `--human`, the final line is the verdict. When known, a healthy remote
+runner's verdict includes free slots out of the configured concurrency limit.
 
 Status output also carries the former Lab readiness handoff. `extra` includes
 `preferred_lab_runner`, `selected_lab_runner.runner_homeboy`, and

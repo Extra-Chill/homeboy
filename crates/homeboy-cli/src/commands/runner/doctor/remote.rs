@@ -12,7 +12,11 @@ pub fn report(
     let scoped = options.scope == RunnerDoctorScope::LabOffload;
     let (per_probe, overall) = probe_limits(options.scope);
     let observation_deadline = std::time::Instant::now() + overall;
-    let _probe_limits = client.scoped_probe_limits(per_probe, overall, "runner doctor");
+    let _probe_limits = client.scoped_probe_limits(
+        per_probe,
+        overall,
+        options.verbose.then_some("runner doctor"),
+    );
     let ssh_execution = client.execute("printf ok");
     if !ssh_execution.success || ssh_execution.stdout.trim() != "ok" {
         return unreachable_report(runner_id, runner, server, ssh_execution);
@@ -36,33 +40,22 @@ pub fn report(
     )
     .ok();
     let persisted_status = admission_snapshot.as_ref().map(|snapshot| &snapshot.status);
-    if options.scope == RunnerDoctorScope::LabOffload {
-        match persisted_status.as_ref() {
-            Some(status) if !status.connected => {
-                return with_unit_check(
-                    disconnected_report(
-                        runner_id,
-                        runner,
-                        server,
-                        status.daemon_freshness.clone(),
-                        admission_snapshot
-                            .as_ref()
-                            .map(|snapshot| snapshot.summary.clone()),
-                    ),
-                    runner,
-                    client,
-                );
-            }
-            None => {
-                return with_unit_check(
-                    disconnected_report(runner_id, runner, server, None, None),
-                    runner,
-                    client,
-                );
-            }
-            Some(_) => {}
-        }
-    }
+    let disconnected = (!persisted_status.is_some_and(|status| status.is_connected())).then(|| {
+        disconnected_report(
+            runner_id,
+            runner,
+            server,
+            persisted_status.and_then(|status| status.daemon_freshness.clone()),
+            admission_snapshot
+                .as_ref()
+                .map(|snapshot| snapshot.summary.clone()),
+        )
+    });
+    let mut checks = match disconnected {
+        Some(report) if scoped => return with_unit_check(report, runner, client),
+        Some(report) => report.checks,
+        None => Vec::new(),
+    };
     let workspace_root = runner
         .workspace_root
         .clone()
@@ -72,7 +65,6 @@ pub fn report(
     } else {
         default_artifact_root(client)
     };
-    let mut checks = Vec::new();
     if let Ok(owners) = runner::daemon_api_get(runner_id, "/exec-owners") {
         if let Some(jobs) = owners
             .pointer("/body/jobs")
@@ -639,7 +631,10 @@ pub(super) fn disconnected_report(
         }
         None => (
             "Disconnected runner has no remote daemon recovery evidence".to_string(),
-            None,
+            Some(format!(
+                "homeboy runner connect {}",
+                posix_quote_arg(runner_id)
+            )),
         ),
     };
     RunnerDoctorOutput {

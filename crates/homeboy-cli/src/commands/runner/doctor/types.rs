@@ -122,6 +122,8 @@ pub struct RunnerTargetSummary {
 pub struct RunnerRegistrySummary {
     pub id: String,
     pub kind: RunnerKind,
+    #[serde(skip)]
+    pub(super) concurrency_limit: Option<usize>,
 }
 
 #[derive(Debug, Serialize)]

@@ -170,6 +170,10 @@ pub(super) fn render_human_status(output: &RunnerOutput) -> String {
             text.push_str("No runner status available\n");
         }
     }
+    if let Some(health) = &output.extra.health {
+        text.push_str(&health.verdict);
+        text.push('\n');
+    }
     text
 }
 
@@ -196,6 +200,17 @@ pub(super) fn status(id: Option<&str>, full: bool) -> CmdResult<RunnerOutput> {
             global_execution_capabilities(&runners, Some(&report), Some(&lab_readiness))?;
         // Lead with the compact authoritative admission answer (#9478/#9522);
         // `--full` adds the session detail behind it.
+        let health = Some(super::health::RunnerStatusHealth::from_admission(
+            &admission_snapshot.summary,
+            report
+                .daemon_freshness
+                .as_ref()
+                .and_then(|report| report.daemon_version.as_deref()),
+            runners
+                .iter()
+                .find(|runner| runner.id == id)
+                .and_then(|runner| runner.settings.concurrency_limit),
+        ));
         let admission_summary = Some(admission_snapshot.summary);
         if !full {
             let operator_summary = operator_summary(&report, admission_summary.as_ref());
@@ -204,6 +219,7 @@ pub(super) fn status(id: Option<&str>, full: bool) -> CmdResult<RunnerOutput> {
                     command: "runner.status".to_string(),
                     id: Some(id.to_string()),
                     extra: RunnerExtra {
+                        health,
                         admission_summary,
                         execution_capabilities: Some(capabilities),
                         operator_summary: Some(operator_summary),
@@ -228,6 +244,7 @@ pub(super) fn status(id: Option<&str>, full: bool) -> CmdResult<RunnerOutput> {
                 command: "runner.status".to_string(),
                 id: Some(id.to_string()),
                 extra: RunnerExtra {
+                    health,
                     admission_summary,
                     execution_capabilities: Some(capabilities),
                     connection: Some(RunnerConnectionOutput::Status(Box::new(
@@ -366,6 +383,7 @@ fn controller_local_status_output(id: &str) -> RunnerOutput {
         command: "runner.status".to_string(),
         id: Some(id.to_string()),
         extra: RunnerExtra {
+            health: Some(super::health::RunnerStatusHealth::controller_local(id)),
             operator_hints: vec![
                 "Controller-local execution is available; use `homeboy --placement local agent-task cook ...`."
                     .to_string(),
@@ -1660,6 +1678,71 @@ mod tests {
     use super::*;
     use homeboy::runner::runners::{RunnerSession, RunnerSessionState, RunnerTunnelMode};
     use homeboy::runner::{RunnerActiveJobState, RunnerSessionRole, RunnerStaleDaemonWarning};
+
+    #[test]
+    fn runner_health_verdict_status_exposes_fields_and_one_trailing_verdict() {
+        for connected in [true, false] {
+            let mut report = stale_daemon_report();
+            report.connected = connected;
+            report.stale_daemon = None;
+            report.active_job_count = if connected { 6 } else { 0 };
+            report.daemon_freshness = connected.then(|| {
+                serde_json::from_value(serde_json::json!({
+                    "fresh": true, "restartable": false, "active_jobs": 6,
+                    "lease_id": "live", "daemon_version": "0.542.2"
+                }))
+                .unwrap()
+            });
+            if !connected {
+                report.state = RunnerSessionState::Disconnected;
+                report.session = None;
+                report.active_job_state = RunnerActiveJobState::NotQueried;
+            }
+            let summary = report.admission_summary();
+            let version = report
+                .daemon_freshness
+                .as_ref()
+                .and_then(|report| report.daemon_version.as_deref());
+            let output = RunnerOutput {
+                command: "runner.status".to_string(),
+                extra: RunnerExtra {
+                    health: Some(super::super::health::RunnerStatusHealth::from_admission(
+                        &summary,
+                        version,
+                        Some(32),
+                    )),
+                    admission_summary: Some(summary),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let expected = if connected {
+                "homeboy-lab: healthy (connected, ready, 26/32 free, daemon 0.542.2)"
+            } else {
+                "homeboy-lab: unhealthy: not_connected (runner daemon is disconnected); fix: homeboy runner connect homeboy-lab"
+            };
+            let text = render_human_status(&output);
+            assert_eq!(text.lines().last(), Some(expected));
+            assert_eq!(text.matches(expected).count(), 1);
+            let (wire, _) = crate::commands::utils::response::map_cmd_result_to_json(
+                super::super::dispatch::map_registry(Ok((output, 0))),
+            );
+            let wire = wire.unwrap();
+            assert_eq!(wire["connected"], connected);
+            assert_eq!(wire["eligible"], connected);
+            assert_eq!(wire["healthy"], connected);
+            assert_eq!(
+                wire["ineligible_reason"],
+                serde_json::json!((!connected).then_some("not_connected"))
+            );
+            assert_eq!(wire["daemon_version"], serde_json::json!(version));
+            assert_eq!(
+                wire["controller_version"],
+                homeboy_product_identity::build_identity().version
+            );
+            assert_eq!(wire["verdict"], expected);
+        }
+    }
 
     #[test]
     fn human_status_reports_units_unknowns_and_blocking_lease() {

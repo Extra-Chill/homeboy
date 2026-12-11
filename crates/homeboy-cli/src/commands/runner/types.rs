@@ -22,6 +22,8 @@ pub struct RunnerExtra {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub inventory: Option<Value>,
     pub variant: &'static str,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub(super) health: Option<super::health::RunnerStatusHealth>,
     /// Postcondition of a mutating session reconciliation. This is distinct
     /// from the command envelope: only `converged` restores runner admission.
     /// It intentionally precedes status detail so compact output leads with the
@@ -81,6 +83,7 @@ impl Default for RunnerExtra {
     fn default() -> Self {
         Self {
             variant: "registry",
+            health: None,
             preferred_lab_runner: None,
             selected_lab_runner: None,
             managed_followups: Vec::new(),
