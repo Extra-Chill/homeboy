@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.545.0] - 2026-12-11
+
+### Added
+- name the binding Lab admission hold in capacity and status
+
 ## [0.544.8] - 2026-12-11
 
 ### Changed
