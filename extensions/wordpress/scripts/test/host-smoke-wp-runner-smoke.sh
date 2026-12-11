@@ -202,6 +202,23 @@ assert_contains "${CAPTURE_DIR}/wrapper.php" "'HOMEBOY_WORDPRESS_DEPENDENCY_LOWE
 assert_contains "${CAPTURE_DIR}/wrapper.php" "'DEPENDENCY_PLUGIN_PATH' => '/wordpress/wp-content/plugins/dependency-plugin'"
 assert_contains "${CAPTURE_DIR}/wrapper.php" "putenv(\$name . \"=\" . \$value)"
 
+# --- Hydration failure stops before a smoke can be reported as a test failure.
+printf '%s\n' '{ invalid Composer manifest' > "${dependency_with_spaces}/composer.json"
+if HOMEBOY_EXTENSION_PATH="$EXTENSION_PATH" \
+    HOMEBOY_COMPONENT_ID="component" \
+    HOMEBOY_COMPONENT_PATH="$component_with_spaces" \
+    HOMEBOY_WP_CODEBOX_BIN="$FAKE_CODEBOX" \
+    HOMEBOY_WORDPRESS_HOST_SMOKE_FILE="tests/alpha-smoke.php" \
+    HOMEBOY_WP_CODEBOX_PREPARED_DEPENDENCY_CACHE_DIR="${TMPDIR}/prepared" \
+    HOMEBOY_SETTINGS_JSON="$(jq -nc --arg path "$dependency_with_spaces" '{validation_dependencies: [{path: $path, plugin_slug: "dependency-plugin"}]}')" \
+    FAKE_CODEBOX_CAPTURE_DIR="$CAPTURE_DIR" \
+    bash "${EXTENSION_PATH}/scripts/test/test-runner-host-smoke-wp.sh" > "${TMPDIR}/hydration-failed.out" 2>&1; then
+    echo "Expected a failed dependency hydration to stop the runner" >&2
+    exit 1
+fi
+assert_contains "${TMPDIR}/hydration-failed.out" "Error: WordPress validation dependency hydration failed for 'dependency-plugin'"
+assert_not_contains "${TMPDIR}/hydration-failed.out" "HOST_SMOKE_BEGIN:"
+
 # --- Normalized legacy aliases cannot overwrite one another or WP_PATH. The
 # canonical JSON map and injective namespaced variables retain every root.
 collision_component="${TMPDIR}/collision-component"

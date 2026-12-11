@@ -1357,7 +1357,7 @@ homeboy_resolve_validation_dependency_paths() {
     # take priority over auto-discovered header slugs so alternate checkouts can
     # replace the canonical local component path.
     local settings_raw
-    settings_raw=$(homeboy_get_validation_dependencies_raw)
+    settings_raw=$(homeboy_get_validation_dependencies_raw) || return 1
     if [ -n "$settings_raw" ]; then
         local settings_deps
         settings_deps=$(homeboy_normalize_validation_dependencies "$settings_raw")
@@ -2122,9 +2122,8 @@ homeboy_export_validation_dependency_paths() {
     existing_paths=$(homeboy_translate_validation_dependency_paths "${HOMEBOY_WORDPRESS_DEPENDENCY_PATHS:-}")
     local resolved_paths
     if ! resolved_paths=$(HOMEBOY_SUPPRESS_DEPENDENCY_RESOLUTION_LOG=1 homeboy_resolve_validation_dependency_paths "$plugin_path"); then
-        # The resolver already printed which dependency failed and why.
-        # Propagate so the calling runner fails the phase with that reason
-        # rather than running a test suite against a partial plugin graph.
+        # Keep a setup diagnostic even when another test phase runs and passes.
+        echo "Error: WordPress validation dependency hydration failed during dependency resolution." >&2
         return 1
     fi
     resolved_paths=$(homeboy_translate_validation_dependency_paths "$resolved_paths")

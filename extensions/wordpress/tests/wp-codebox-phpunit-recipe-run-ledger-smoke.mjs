@@ -146,6 +146,16 @@ try {
   assert.match(malformedLedger.parse_diagnostics.stdout.excerpt, /secret=\[REDACTED\]/);
   assert.match(JSON.parse(await readFile(path.join(malformedPayload.publishedFiles, 'phpunit-execution-diagnosis.json'), 'utf8')).cause, /recipe_run_payload_unparseable/);
 
+  const hydrationFailed = await runScenario('dependency-hydration-failed', {
+    rawStdout: JSON.stringify({
+      success: false,
+      executions: [],
+      error: { name: 'Error', message: 'Recipe extra plugin source requires Composer autoload but could not be prepared: /plugins/sibling: Composer exited 1' },
+    }),
+  });
+  assert.equal(hydrationFailed.run.status, 1, hydrationFailed.run.stderr);
+  assert.match(hydrationFailed.run.stdout, /Error: WordPress plugin dependency hydration failed:.*\/plugins\/sibling/);
+
   const setupOnly = await runScenario('setup-only', setupOnlyFixture);
   assert.equal(setupOnly.run.status, 1, setupOnly.run.stderr);
   assert.match(setupOnly.run.stdout, /PHPUNIT_ZERO_TESTS cause=phpunit_step_not_executed/);

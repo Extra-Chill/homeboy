@@ -169,6 +169,13 @@ The real-WordPress focused path preserves the machine-readable `HOST_SMOKE_BEGIN
 `HOST_SMOKE_PROGRESS`, `HOST_SMOKE_OK`, `HOST_SMOKE_FAIL`, and
 `HOST_SMOKE_SUMMARY` markers, and fails fast with the selected script name.
 
+Before starting a smoke recipe, the runner resolves validation dependencies,
+including siblings in the same worktree. If a dependency needs a Composer
+autoloader, the runner prepares or reuses a cached copy and mounts it read-only
+at the original plugin slug; it does not install into the source worktree.
+PHPUnit continues to use WP Codebox's recipe-level Composer preparation.
+Dependency hydration failures are reported as gate environment failures.
+
 ## JavaScript unit tests
 
 `*.test.js`, `*.test.jsx`, `*.test.mjs`, `*.test.cjs`, `*.test.ts`, and
