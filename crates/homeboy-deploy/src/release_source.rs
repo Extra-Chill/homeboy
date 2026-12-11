@@ -30,6 +30,22 @@ pub(crate) fn deploys_from_release(project: &Project, config: &DeployConfig) -> 
         && config.prepared_projection.is_none()
 }
 
+/// Preview the complete published package set for the project-wide latest-release selection.
+pub(crate) fn previews_release_packages(project: &Project, config: &DeployConfig) -> bool {
+    config.dry_run
+        && config.outdated
+        && !config.check
+        && !config.all
+        && config.component_ids.is_empty()
+        && config.expected_version.is_none()
+        && config.pinned_release_assets.is_empty()
+        && deploys_from_release(project, config)
+}
+
+pub(crate) fn uses_release_package(component: &Component) -> bool {
+    !component.deploy_config().is_git_deploy() && !component.is_file_component()
+}
+
 /// Detach each artifact component from its checkout so every deploy decision
 /// reads the component's GitHub releases instead of the source tree.
 ///
@@ -38,11 +54,7 @@ pub(crate) fn deploys_from_release(project: &Project, config: &DeployConfig) -> 
 /// falling back to a checkout build.
 pub(crate) fn bind_release_sources(components: &mut [Component]) -> Result<()> {
     for component in components.iter_mut() {
-        let deploy = component.deploy_config();
-        if deploy.is_git_deploy() || component.is_file_component() {
-            continue;
-        }
-        if !component.has_local_checkout() {
+        if !uses_release_package(component) || !component.has_local_checkout() {
             continue;
         }
         let remote_url = component
