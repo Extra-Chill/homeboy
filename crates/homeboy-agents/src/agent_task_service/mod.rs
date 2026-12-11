@@ -31,6 +31,7 @@ pub use cook_ci::{
 pub(crate) mod cook_activity;
 mod cook_admission_key;
 mod cook_adoption;
+mod task_cook_reservation;
 pub use cook_admission_key::{
     acquire_cook_admission_key, precheck_cook_admission_key, CookAdmissionKeyClaim,
     COOK_ADMISSION_KEY_METADATA,
