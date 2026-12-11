@@ -168,6 +168,8 @@ pub(crate) fn preview_cook(
             missing_gate_warning.as_deref(),
         );
         resolved["base_preparation"] = provision["base_preparation"].clone();
+        resolved["dependency_setup"] =
+            preview_dependency_setup(&args, &provision, &resolved["placement"])?;
         resolved["workspace"] = provision;
         apply_preview_worktree_capacity(
             &mut resolved,
@@ -304,6 +306,10 @@ pub(crate) fn preview_cook(
         missing_gate_warning.as_deref(),
     );
     resolved["base_preparation"] = provision["base_preparation"].clone();
+    resolved["dependency_setup"] =
+        with_preview_heartbeat(&mut progress, "dependency_setup", || {
+            preview_dependency_setup(&args, &provision, &resolved["placement"])
+        })?;
     resolved["workspace"] = provision;
     apply_preview_worktree_capacity(
         &mut resolved,
@@ -445,6 +451,35 @@ fn cook_preflight_gates(
             args.repository_identity.as_ref(),
         );
     Ok((gates, workspace))
+}
+
+fn preview_dependency_setup(
+    args: &AgentTaskCookArgs,
+    provision: &Value,
+    placement: &Value,
+) -> homeboy::core::Result<Value> {
+    let Ok((mut gates, source)) = cook_preflight_gates(args) else {
+        return Ok(
+            serde_json::json!({ "steps": [], "deferred": "source checkout is not available" }),
+        );
+    };
+    let workspace = provision["path"]
+        .as_str()
+        .map(Path::new)
+        .filter(|path| path.is_dir())
+        .unwrap_or(&source);
+    if !workspace.is_dir() {
+        return Ok(
+            serde_json::json!({ "steps": [], "deferred": "source checkout is not available" }),
+        );
+    }
+    apply_preview_gate_runner(&mut gates, placement);
+    let steps = homeboy::agents::agent_task_service::plan_cook_dependency_setup(
+        workspace,
+        &gates,
+        placement["selected"] == "lab",
+    )?;
+    Ok(serde_json::json!({ "steps": steps }))
 }
 
 fn cook_requested_gates(

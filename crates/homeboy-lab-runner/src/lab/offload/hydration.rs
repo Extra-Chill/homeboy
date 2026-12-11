@@ -322,7 +322,7 @@ fn hydrate_workspace(
         for step in &plan {
             output.steps.push(LabWorkspaceHydrationStep {
                 provider_id: step.provider_id.clone(),
-                command: hydration_step_command(&step.invocation),
+                command: step.invocation.display_argv(),
                 package_root: Some(dependency_root(remote_path, step)?),
                 cache: Some(HydrationCacheStatus::Hit),
                 exit_code: 0,
@@ -428,7 +428,7 @@ fn hydrate_workspace(
         };
         let step = LabWorkspaceHydrationStep {
             provider_id: plan_step.provider_id.clone(),
-            command: hydration_step_command(&plan_step.invocation),
+            command: plan_step.invocation.display_argv(),
             package_root: Some(component_root),
             cache: Some(cache),
             exit_code,
@@ -880,25 +880,6 @@ trap 'rmdir -- "$probe_dir"' EXIT
 /// The logical step recorded for operators: the provider argv with an
 /// extension entrypoint shown at its runner-local path, without the guard
 /// wrapper whose error text reads like a failure even when the step succeeds.
-fn hydration_step_command(invocation: &deps::DependencyInstallInvocation) -> Vec<String> {
-    match invocation {
-        deps::DependencyInstallInvocation::Argv { argv } => argv.clone(),
-        deps::DependencyInstallInvocation::ExtensionEntrypoint {
-            extension_id,
-            entrypoint,
-            argv,
-            entrypoint_index,
-        } => {
-            let mut command = argv.clone();
-            command.insert(
-                (*entrypoint_index).min(argv.len()),
-                format!("~/.config/homeboy/extensions/{extension_id}/{entrypoint}"),
-            );
-            command
-        }
-    }
-}
-
 /// Convert the controller-created declaration into runner-owned argv. Extension
 /// entrypoints are deliberately resolved by the runner shell from its HOME,
 /// never from the controller's absolute extension installation path.
@@ -2534,7 +2515,7 @@ esac
             };
 
             assert_eq!(
-                hydration_step_command(&invocation),
+                invocation.display_argv(),
                 [
                     "sh".to_string(),
                     format!("~/.config/homeboy/extensions/{extension_id}/{entrypoint}"),

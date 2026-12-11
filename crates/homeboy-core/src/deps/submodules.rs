@@ -67,17 +67,11 @@ pub fn hydrate_git_submodules(
         }
     };
 
-    let mut sources: Vec<PathBuf> = source_root.map(Path::to_path_buf).into_iter().collect();
-    if let Some(primary) = primary_checkout(checkout) {
-        if !sources.contains(&primary) {
-            sources.push(primary);
-        }
-    }
-    let local_overrides = local_source_overrides(&sources, &submodules);
+    let (local_count, local_args, remote_args) =
+        submodule_update_plan(checkout, source_root, &submodules);
     let deadline = started + timeout;
 
-    if !local_overrides.is_empty() {
-        let args = update_args(&local_overrides);
+    if let Some(args) = local_args {
         let attempt = run_update(checkout, &args, deadline);
         if attempt.success {
             return Some(attempt.into_outcome(
@@ -87,14 +81,14 @@ pub fn hydrate_git_submodules(
                 format!(
                     "initialized {} submodule(s); {} from the source checkout",
                     submodules.len(),
-                    local_overrides.len()
+                    local_count
                 ),
                 started,
             ));
         }
     }
 
-    let args = update_args(&[]);
+    let args = remote_args;
     let attempt = run_update(checkout, &args, deadline);
     let reason = if attempt.success {
         format!(
@@ -105,6 +99,62 @@ pub fn hydrate_git_submodules(
         format!("failed to initialize {} submodule(s)", submodules.len())
     };
     Some(attempt.into_outcome(workspace, checkout, args, reason, started))
+}
+
+fn submodule_update_plan(
+    checkout: &Path,
+    source_root: Option<&Path>,
+    submodules: &[DeclaredSubmodule],
+) -> (usize, Option<Vec<String>>, Vec<String>) {
+    let mut sources: Vec<PathBuf> = source_root.map(Path::to_path_buf).into_iter().collect();
+    if let Some(primary) = primary_checkout(checkout) {
+        if !sources.contains(&primary) {
+            sources.push(primary);
+        }
+    }
+    let overrides = local_source_overrides(&sources, submodules);
+    (
+        overrides.len(),
+        (!overrides.is_empty()).then(|| update_args(&overrides)),
+        update_args(&[]),
+    )
+}
+
+/// Project the local-source attempt and its remote fallback without updating Git.
+pub fn plan_git_submodule_setup(
+    checkout: &Path,
+    source_root: Option<&Path>,
+) -> crate::Result<Vec<super::DependencySetupCommand>> {
+    if !checkout.join(".gitmodules").is_file() {
+        return Ok(Vec::new());
+    }
+    let submodules = declared_submodules(checkout)
+        .map_err(|error| crate::Error::internal_io(error, Some("read .gitmodules".to_owned())))?;
+    if submodules.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (_, local, remote) = submodule_update_plan(checkout, source_root, &submodules);
+    let remote_action = if local.is_some() {
+        "remote_fallback"
+    } else {
+        "update"
+    };
+    Ok(local
+        .into_iter()
+        .map(|args| ("update_from_source", args))
+        .chain(std::iter::once((remote_action, remote)))
+        .map(|(action, args)| {
+            super::DependencySetupCommand::new(
+                SUBMODULE_HYDRATION_PROVIDER_ID,
+                action,
+                &std::iter::once("git".to_string())
+                    .chain(args)
+                    .collect::<Vec<_>>(),
+                checkout,
+                checkout,
+            )
+        })
+        .collect())
 }
 
 /// Read the submodules declared in `checkout/.gitmodules`.

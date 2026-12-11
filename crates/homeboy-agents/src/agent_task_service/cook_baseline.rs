@@ -790,6 +790,14 @@ pub(super) fn has_base_gates(gates: &VerifyGateOptions) -> bool {
             .any(|command| crate::agent_task_gate::base_explainable(command, &gates.repro))
 }
 
+pub(super) fn base_admission_commands(gates: &VerifyGateOptions) -> impl Iterator<Item = &String> {
+    gates
+        .verify
+        .iter()
+        .filter(|command| crate::agent_task_gate::base_explainable(command, &gates.repro))
+        .chain(&gates.private_verify)
+}
+
 pub(super) fn baseline_red_reason(gate: &Value, base_sha: &str) -> Option<String> {
     (gate["status"] == "baseline_red").then(|| {
         let command = gate["command"].as_str().unwrap_or("gate");
@@ -1001,18 +1009,10 @@ fn observe_base_gates(
             // Repro gates already ran on this base before dispatch, and a
             // base failure never excuses them, so admission skips them.
             // Bench gates compare base and candidate themselves (#18869).
-            let verify: Vec<_> = gates
-                .verify
-                .iter()
-                .filter(|command| crate::agent_task_gate::base_explainable(command, &gates.repro))
-                .collect();
             // Linked worktrees still sit at their base before dispatch, so
             // their candidate paths are the base paths too (#20274).
-            let declared: Vec<_> = verify
-                .iter()
-                .copied()
-                .chain(&gates.private_verify)
-                .collect();
+            let declared: Vec<_> = base_admission_commands(gates).collect();
+            let public_count = declared.len() - gates.private_verify.len();
             let commands: Vec<_> = declared
                 .iter()
                 .map(|command| {
@@ -1035,7 +1035,7 @@ fn observe_base_gates(
             })?;
             let mut results = Vec::new();
             for index in 0..(commands.len() + usize::from(gates.test_execution_plan.is_some())) {
-                let visible = index < verify.len() || commands.get(index).is_none();
+                let visible = index < public_count || commands.get(index).is_none();
                 let observation_key = admission_gate_key(
                     &identity,
                     base_sha,

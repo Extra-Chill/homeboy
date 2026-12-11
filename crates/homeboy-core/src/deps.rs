@@ -19,7 +19,8 @@ mod submodules;
 pub(crate) mod tool_preflight;
 mod worktree_hydration;
 pub use submodules::{
-    hydrate_git_submodules, SUBMODULE_HYDRATION_PROVIDER_ID, SUBMODULE_HYDRATION_TIMEOUT,
+    hydrate_git_submodules, plan_git_submodule_setup, SUBMODULE_HYDRATION_PROVIDER_ID,
+    SUBMODULE_HYDRATION_TIMEOUT,
 };
 pub use tool_preflight::{
     is_nested_repository, missing_dependency_tools, DependencyToolVersionMismatch,
@@ -516,6 +517,93 @@ pub(crate) fn hydrate_comparison_dependencies(
     )
 }
 
+/// A command in a provider's hydration plan. Install and restore are
+/// conditional on the reusable-state probe and the output cache at runtime.
+#[derive(Debug, Clone, Serialize)]
+pub struct DependencySetupCommand {
+    pub provider_id: String,
+    pub action: &'static str,
+    pub argv: Vec<String>,
+    pub cwd: String,
+}
+
+impl DependencySetupCommand {
+    pub fn new(
+        provider_id: &str,
+        action: &'static str,
+        argv: &[String],
+        cwd: &Path,
+        root: &Path,
+    ) -> Self {
+        let relative = cwd.strip_prefix(root).unwrap_or(cwd);
+        Self {
+            provider_id: crate::redaction::redact_string(provider_id),
+            action,
+            argv: crate::redaction::redact_argv(argv),
+            cwd: crate::redaction::redact_string(
+                if relative.as_os_str().is_empty() {
+                    std::borrow::Cow::Borrowed(".")
+                } else {
+                    relative.to_string_lossy()
+                }
+                .as_ref(),
+            ),
+        }
+    }
+}
+
+fn provider_hydration_plan(
+    provider: &provider::DependencyProvider,
+    component: &Component,
+    path: &Path,
+    restrict_to_target: bool,
+    control: &CooperativeControl,
+) -> Result<Option<provider::DependencyProviderHydrationPlan>> {
+    Ok(provider
+        .hydration_plan(component, path, control)?
+        .filter(|plan| !restrict_to_target || plan.install.cwd.starts_with(path)))
+}
+
+/// Inspect the same provider plans the hydration executor consumes, without
+/// resolving auth, probing reusable state, touching caches, or installing.
+pub fn plan_declared_dependency_setup(
+    component: &Component,
+    path: &Path,
+    checkout: &Path,
+    restrict_to_target: bool,
+) -> Result<Vec<DependencySetupCommand>> {
+    let mut component = component.clone();
+    component.local_path = path.display().to_string();
+    let control = CooperativeControl::unbounded();
+    let providers =
+        provider::resolve_dependency_providers_optional_with_control(&component, path, &control)?;
+    let mut commands = Vec::new();
+    for provider in providers {
+        let Some(plan) =
+            provider_hydration_plan(&provider, &component, path, restrict_to_target, &control)?
+        else {
+            continue;
+        };
+        let step = |action, command: &provider::DependencyProviderCommand| {
+            DependencySetupCommand::new(
+                &plan.provider_id,
+                action,
+                &command.argv(),
+                &command.cwd,
+                checkout,
+            )
+        };
+        if let Some(reusable) = &plan.reusable {
+            commands.push(step("assess_reusable_state", &reusable.command));
+        }
+        commands.push(step("install", &plan.install));
+        if let Some(replay) = &plan.after_restore {
+            commands.push(step("after_restore", replay));
+        }
+    }
+    Ok(commands)
+}
+
 fn hydrate_declared_dependencies_unlocked(
     component: &Component,
     path: &Path,
@@ -534,14 +622,8 @@ fn hydrate_declared_dependencies_unlocked(
         )]);
     }
     component.local_path = path.display().to_string();
-    let component_for_discovery = component.clone();
-    let path_for_discovery = path.to_path_buf();
-    let Some(providers) = run_with_hydration_deadline(policy, deadline, move |control| {
-        provider::resolve_dependency_providers_optional_with_control(
-            &component_for_discovery,
-            &path_for_discovery,
-            control,
-        )
+    let Some(providers) = run_with_hydration_deadline(policy, deadline, |control| {
+        provider::resolve_dependency_providers_optional_with_control(&component, path, control)
     })?
     else {
         return Ok(vec![deadline_hydration_outcome(
@@ -561,14 +643,17 @@ fn hydrate_declared_dependencies_unlocked(
             outcomes.push(deadline_hydration_outcome(policy, workspace, package_root));
             break;
         }
-        let component_for_plan = component.clone();
-        let path_for_plan = path.to_path_buf();
         let (plan, mut environment) =
-            match run_with_hydration_deadline(policy, deadline, move |control| {
-                let plan = provider.hydration_plan(&component_for_plan, &path_for_plan, control)?;
+            match run_with_hydration_deadline(policy, deadline, |control| {
+                let plan = provider_hydration_plan(
+                    &provider,
+                    &component,
+                    path,
+                    policy.restrict_to_target,
+                    control,
+                )?;
                 plan.map(|plan| {
-                    let environment =
-                        provider.hydration_environment(&component_for_plan, &path_for_plan)?;
+                    let environment = provider.hydration_environment(&component, path)?;
                     Ok((plan, environment))
                 })
                 .transpose()
@@ -583,9 +668,6 @@ fn hydrate_declared_dependencies_unlocked(
         if hydration_deadline_expired(policy, deadline) {
             outcomes.push(deadline_hydration_outcome(policy, workspace, package_root));
             break;
-        }
-        if policy.restrict_to_target && !plan.install.cwd.starts_with(path) {
-            continue;
         }
         if let Some(candidate) =
             reuse_from.filter(|candidate| !plan.cache_key_files.is_empty() && candidate.is_dir())
@@ -1741,6 +1823,28 @@ pub enum DependencyInstallInvocation {
         argv: Vec<String>,
         entrypoint_index: usize,
     },
+}
+
+impl DependencyInstallInvocation {
+    /// Display a portable command without exposing the controller's extension path.
+    pub fn display_argv(&self) -> Vec<String> {
+        match self {
+            Self::Argv { argv } => argv.clone(),
+            Self::ExtensionEntrypoint {
+                extension_id,
+                entrypoint,
+                argv,
+                entrypoint_index,
+            } => {
+                let mut command = argv.clone();
+                command.insert(
+                    (*entrypoint_index).min(argv.len()),
+                    format!("~/.config/homeboy/extensions/{extension_id}/{entrypoint}"),
+                );
+                command
+            }
+        }
+    }
 }
 
 /// Detect dependency providers for a source path and return the install command

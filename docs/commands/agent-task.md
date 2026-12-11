@@ -663,6 +663,15 @@ line. Sources distinguish operator flags, component `default_verify_gates`,
 extension-inferred gates, and Homeboy-injected gates such as the lint baseline.
 Private entries show their source but omit the command and file path.
 
+Preview also shows dependency setup in `resolved.dependency_setup.steps` and in
+`--human` output. Each step names its stage (for example, `hydration` or
+`promotion.gate_setup`), provider, argv, and repository-relative working
+directory (`.` means the repository root). Steps disabled by
+`--skip-deps-hydration` are marked skipped. The list comes from the available
+checkout; a later candidate can change it, and cache hits or reusable outputs
+can avoid installs. Preview does not run the listed setup commands. If there is
+no source checkout to inspect, it reports setup planning as deferred.
+
 ### Gate command validation
 
 Before Cook provisions a worktree or dispatches a provider, Homeboy validates

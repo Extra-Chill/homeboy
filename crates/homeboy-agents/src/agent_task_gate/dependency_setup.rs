@@ -50,6 +50,34 @@ fn gate_dependency_roots(
     Ok((checkout, component_root))
 }
 
+/// Inspect dependency commands using the same candidate walk and provider plans
+/// as execution. All roots are visited because preview cannot predict a failure.
+pub(crate) fn plan_gate_dependency_setup(
+    checkout: &Path,
+    environment: &AgentTaskGateEnvironmentPolicy,
+    gate_commands: Option<&[String]>,
+) -> Result<Vec<homeboy_core::deps::DependencySetupCommand>> {
+    let (checkout, component_root) = gate_dependency_roots(checkout, environment)?;
+    let mut steps = Vec::new();
+    walk_gate_dependency_roots(
+        &checkout,
+        &component_root,
+        "dependency_setup_preview",
+        &homeboy_core::deps::DependencyHydrationPolicy::default(),
+        environment.admitted_component_id.as_deref(),
+        gate_commands,
+        |component, root, _| {
+            let mut commands = homeboy_core::deps::plan_declared_dependency_setup(
+                component, root, &checkout, false,
+            )?;
+            let planned = !commands.is_empty();
+            steps.append(&mut commands);
+            Ok((planned, false))
+        },
+    )?;
+    Ok(steps)
+}
+
 pub(crate) fn preflight_gate_dependency_tools(
     checkout: &Path,
     environment: &AgentTaskGateEnvironmentPolicy,

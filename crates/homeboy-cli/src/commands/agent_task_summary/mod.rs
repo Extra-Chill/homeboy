@@ -1058,6 +1058,50 @@ fn render_cook_preview_summary(payload: &Value) -> Option<String> {
             ));
         }
     }
+    if let Some(steps) = resolved
+        .pointer("/dependency_setup/steps")
+        .and_then(Value::as_array)
+        .filter(|steps| !steps.is_empty())
+    {
+        lines.push("Dependency setup:".to_string());
+        for step in steps {
+            let argv = step["argv"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            let skipped = step["reason"]
+                .as_str()
+                .map(|reason| format!(" [skipped: {reason}]"))
+                .unwrap_or_default();
+            let provider = step["provider_id"].as_str().unwrap_or_default();
+            let owner = step["component"]
+                .as_str()
+                .filter(|component| *component != provider)
+                .map_or_else(
+                    || provider.to_string(),
+                    |component| format!("{component}/{provider}"),
+                );
+            lines.push(
+                format!(
+                    "  {}: {owner} {} (cwd: {}){skipped}",
+                    step["stage"].as_str().unwrap_or_default(),
+                    homeboy::core::engine::shell::quote_args(&argv),
+                    step["cwd"].as_str().unwrap_or("."),
+                )
+                .replace('\r', "\\r")
+                .replace('\n', "\\n"),
+            );
+        }
+    }
+    if let Some(reason) = resolved
+        .pointer("/dependency_setup/deferred")
+        .and_then(Value::as_str)
+    {
+        lines.push(format!("Dependency setup: deferred ({reason})"));
+    }
     if let Some(warning) = resolved
         .pointer("/gates/missing_gate_warning")
         .and_then(Value::as_str)

@@ -1353,6 +1353,187 @@ fn cook_preview_labels_each_gate() {
     });
 }
 
+#[test]
+fn cook_preview_lists_nested_promotion_setup_with_the_argv_and_cwd_the_gate_runs() {
+    use crate::commands::agent_task_summary::{render_agent_task_summary, AgentTaskSummaryKind};
+    use homeboy::agents::agent_task_gate::{
+        legacy_gate_argv, placement, AgentTaskGateEnvironmentPolicy, AgentTaskGateRevealPolicy,
+        AgentTaskGateStatus, AgentTaskGateVisibility,
+    };
+
+    crate::test_support::with_isolated_home(|home| {
+        let (repository, workspace) = linked_preview_workspace();
+        let _capacity = declare_preview_fixture_capacity(repository.path());
+        let adapters = home
+            .path()
+            .join(".config/homeboy/extensions/dependency-adapters");
+        std::fs::create_dir_all(&adapters).unwrap();
+        std::fs::write(
+            adapters.join("index.json"),
+            r#"{
+            "schema":"homeboy-extension/dependency-adapter-index/v1",
+            "manifests":[{"id":"fixture-composer","ecosystem":"php","path":"composer.json"}]
+        }"#,
+        )
+        .unwrap();
+        std::fs::write(adapters.join("composer.json"), r#"{
+            "schema":"homeboy-extension/dependency-adapter-manifest/v1",
+            "id":"fixture-composer", "version":1, "ecosystem":"php",
+            "project_signals":{"root_files":["composer.json"]},
+            "package_managers":[{"id":"composer","selection":{"priority":1,"files":["composer.lock"]},
+              "commands":{"install":{"command":"printf hydrated > hydration-count"}}}]
+        }"#).unwrap();
+        let nested = workspace.join("components/Blueprints");
+        std::fs::create_dir_all(&nested).unwrap();
+        for root in [&workspace, &nested] {
+            std::fs::write(root.join("composer.json"), "{}").unwrap();
+            std::fs::write(root.join("composer.lock"), "{}").unwrap();
+        }
+        std::fs::write(workspace.join(".gitignore"), "hydration-count\n").unwrap();
+        crate::test_support::run_git_command(&workspace, &["add", "."]);
+        crate::test_support::run_git_command(
+            &workspace,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.test",
+                "commit",
+                "-qm",
+                "monorepo manifests",
+            ],
+        );
+        let gate = "test -f hydration-count && test -f components/Blueprints/hydration-count";
+        let args = cook(&[
+            "homeboy",
+            "agent-task",
+            "cook",
+            "--preview",
+            "--base",
+            "main",
+            "--backend",
+            "fixture",
+            "--repo",
+            "fixture-repository",
+            "--prompt",
+            "Inspect the task workspace.",
+            "--to-worktree",
+            workspace.to_str().unwrap(),
+            "--no-finalize",
+            "--gate-runner",
+            "lab",
+            "--verify",
+            gate,
+        ]);
+        let (preview, exit) = preview_cook(args, None).unwrap();
+        assert_eq!(exit, 0, "{preview}");
+        let setup = preview["resolved"]["dependency_setup"]["steps"]
+            .as_array()
+            .unwrap();
+        let promotion: Vec<_> = setup
+            .iter()
+            .filter(|step| step["stage"] == "promotion.gate_setup")
+            .collect();
+        assert!(
+            promotion
+                .iter()
+                .any(|step| step["cwd"] == "components/Blueprints"),
+            "{setup:?}"
+        );
+        assert!(promotion.iter().any(|step| step["cwd"] == "."), "{setup:?}");
+        let human = render_agent_task_summary(AgentTaskSummaryKind::Cook, &preview).unwrap();
+        assert!(
+            human.contains("promotion.gate_setup:")
+                && human.contains("(cwd: components/Blueprints)"),
+            "{human}"
+        );
+        assert!(!nested.join("hydration-count").exists());
+
+        let skipped = homeboy::agents::agent_task_service::plan_cook_dependency_setup(
+            &workspace,
+            &homeboy::agents::agent_task_gate::VerifyGateOptions {
+                verify: vec![gate.to_string()],
+                hydrate_dependencies: false,
+                gate_environment: AgentTaskGateEnvironmentPolicy {
+                    lab_runner: Some("lab".to_string()),
+                    hydrate_dependencies: false,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+        let skipped: Vec<_> = skipped
+            .iter()
+            .filter(|step| step.stage == "promotion.gate_setup")
+            .collect();
+        assert_eq!(skipped.len(), promotion.len());
+        assert!(skipped
+            .iter()
+            .all(|step| step.status == "skipped" && step.reason == Some("--skip-deps-hydration")));
+
+        let context =
+            homeboy::core::runner_job_execution_context::RunnerJobExecutionContext::direct_daemon(
+                Some("controller-run"),
+                "lab",
+                "job",
+                "homeboy",
+                "reservation",
+            )
+            .unwrap();
+        let receipt = placement::execute_with_context(
+            placement::LabGateRequest {
+                schema: placement::LabGateRequestSchema::V2,
+                preflight_only: false,
+                toolchains: vec![],
+                runner_id: "lab".to_string(),
+                candidate: homeboy::agents::agent_task_promotion::candidate_fingerprint(
+                    workspace.to_str().unwrap(),
+                )
+                .unwrap(),
+                index: 1,
+                argv: legacy_gate_argv(gate),
+                label: "monorepo gate".to_string(),
+                visibility: AgentTaskGateVisibility::Visible,
+                reveal_policy: AgentTaskGateRevealPolicy::FullEvidence,
+                environment: AgentTaskGateEnvironmentPolicy::default(),
+                required_environment_features: vec![],
+                package_artifacts: vec![],
+                declared_plan: None,
+                timeout_seconds: 30,
+                no_progress_timeout_seconds: 30,
+                candidate_subpath: None,
+            },
+            &workspace,
+            &context,
+        )
+        .unwrap();
+        assert_eq!(
+            receipt.report.status,
+            AgentTaskGateStatus::Succeeded,
+            "{:?}",
+            receipt.setup
+        );
+        assert_eq!(promotion.len(), receipt.setup.len());
+        for (step, actual) in promotion.into_iter().zip(&receipt.setup) {
+            let cwd = std::path::Path::new(&actual.cwd)
+                .strip_prefix(&workspace)
+                .unwrap();
+            assert_eq!(
+                step["cwd"],
+                if cwd.as_os_str().is_empty() {
+                    "."
+                } else {
+                    cwd.to_str().unwrap()
+                }
+            );
+            assert_eq!(step["argv"], serde_json::json!(actual.command));
+            assert_eq!(step["provider_id"], actual.provider_id);
+        }
+    });
+}
+
 #[path = "run_preview_admission_tests.rs"]
 mod admission;
 
