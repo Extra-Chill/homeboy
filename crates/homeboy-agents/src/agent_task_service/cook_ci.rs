@@ -147,6 +147,11 @@ pub(crate) fn repoll_cook_ci_in(
                     .cloned()
                     .collect::<Vec<_>>();
                 if let Err(error) = source.rerun(&url, &checks) {
+                    if homeboy_core::controller_credentials::ControllerCredential::for_error(&error)
+                        .is_some()
+                    {
+                        return Err(error);
+                    }
                     homeboy_core::log_status!("agent-task", "Cook CI re-run failed: {}", error);
                 }
                 value["status"] = json!(AWAITING_CI_PHASE);
@@ -284,6 +289,10 @@ pub(crate) fn await_cook_ci(
             .is_some_and(|fields| fields.remove(CI_WAIT_STOPPED_FIELD).is_some())
     })?;
     let lifecycle = store.lifecycle_store();
+    let run_id = crate::agent_task_lifecycle::resolve_run_id_in_store(&lifecycle, cook_id)?;
+    let mut credential_wait =
+        super::cook_credentials::ControllerCredentialWait::new(&lifecycle, &run_id);
+    let mut credential_reason = None;
     let (mut waited, mut idle) = (Duration::ZERO, Duration::ZERO);
     let mut interval = cadence.interval;
     // The first poll is immediate; every later one follows a sleep.
@@ -326,6 +335,14 @@ pub(crate) fn await_cook_ci(
                 None
             };
             if let Some(reason) = stopped {
+                if let Some(reason) = credential_reason {
+                    return update_receipt(store, cook_id, &[AWAITING_CI_PHASE], |receipt| {
+                        receipt["status"] = json!("ci_credentials_failed");
+                        receipt[CI_WAIT_STOPPED_FIELD] = json!(reason);
+                        true
+                    })
+                    .map(|marked| marked.or(last));
+                }
                 return update_receipt(store, cook_id, &[AWAITING_CI_PHASE], |receipt| {
                     receipt[CI_WAIT_STOPPED_FIELD] = json!(reason);
                     true
@@ -345,6 +362,8 @@ pub(crate) fn await_cook_ci(
         slept = false;
         match repoll_cook_ci_in(store, cook_id, source) {
             Ok(Some(receipt)) => {
+                credential_wait.clear();
+                credential_reason = None;
                 if ci_active(&receipt) {
                     idle = Duration::ZERO;
                 }
@@ -352,6 +371,9 @@ pub(crate) fn await_cook_ci(
             }
             Ok(None) => return Ok(None),
             Err(error) => {
+                let error = credential_wait.observe_error(error);
+                credential_reason = homeboy_core::controller_credentials::is_blocked(&error)
+                    .then(|| error.message.clone());
                 homeboy_core::log_status!("agent-task", "Cook CI poll failed: {}", error);
             }
         }
@@ -422,6 +444,12 @@ pub(crate) fn ci_outcome(
                     .unwrap_or_default()
             )),
         ),
+        "ci_credentials_failed" => (
+            CookStatus::Failed,
+            terminal,
+            1,
+            receipt[CI_WAIT_STOPPED_FIELD].as_str().map(str::to_string),
+        ),
         "ci_infrastructure" => (
             CookStatus::Failed,
             terminal,
@@ -471,7 +499,7 @@ pub fn cook_ci_next_actions(receipt: &Value) -> Vec<String> {
                 .map(quote)
                 .unwrap_or(cook_id)
         )],
-        "ci_gate_failed" | "ci_infrastructure" => {
+        "ci_gate_failed" | "ci_infrastructure" | "ci_credentials_failed" => {
             vec![format!("homeboy agent-task recover {cook_id}")]
         }
         _ => Vec::new(),

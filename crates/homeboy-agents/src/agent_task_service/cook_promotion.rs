@@ -2597,17 +2597,29 @@ fn publish_cook_finalization<B: AgentTaskPrFinalizationBackend + ?Sized>(
         run_id,
         serde_json::to_value(promotion).unwrap_or(Value::Null),
     )?;
-    let report = finalize_pr_with_checkpoint(finalization, backend, lifecycle_store, || {
-        if let Some(receipt) = receipt {
-            lifecycle_store.compare_and_set_exclusive_metadata_value(
-                run_id,
-                receipt.key,
-                receipt.value.clone(),
-                Some(receipt.excludes),
-            )?;
-        }
-        Ok(())
-    })?;
+    // Replay finalization from its pinned candidate; its branch and PR lookup
+    // reconcile publication steps that succeeded before the credential failure.
+    let report = super::cook_credentials::wait_through_controller_credentials(
+        lifecycle_store,
+        run_id,
+        homeboy_core::substrate_wait::SUBSTRATE_WAIT_DEADLINE,
+        || super::cook_spine::provider_lookup_cancelled(lifecycle_store, run_id, run_id),
+        |_, _| {},
+        || {
+            finalize_pr_with_checkpoint(finalization.clone(), backend, lifecycle_store, || {
+                if let Some(receipt) = receipt {
+                    lifecycle_store.compare_and_set_exclusive_metadata_value(
+                        run_id,
+                        receipt.key,
+                        receipt.value.clone(),
+                        Some(receipt.excludes),
+                    )?;
+                }
+                Ok(())
+            })
+        },
+        |_| false,
+    )?;
     let value = serde_json::to_value(&report).unwrap_or(Value::Null);
     lifecycle_store.record_cook_finalization(run_id, value.clone())?;
     Ok(value)
@@ -2633,18 +2645,28 @@ fn publish_linked_cook_finalization<B: AgentTaskPrFinalizationBackend + ?Sized>(
     let (Some(number), Some(url)) = (report.pr_number, report.pr_url) else {
         return Ok(value);
     };
-    let publication = crate::agent_task_linked_components::publish_linked_pull_requests(
-        backend,
-        linked,
-        crate::agent_task_linked_components::AgentTaskLinkedPrimary {
-            path: &report.path,
-            pr: crate::agent_task_finalization::AgentTaskPrRef {
-                number,
-                url,
-                is_draft: report.pr_draft.unwrap_or(false),
-            },
-            title: &report.title,
+    let publication = super::cook_credentials::wait_through_controller_credentials(
+        lifecycle_store,
+        run_id,
+        homeboy_core::substrate_wait::SUBSTRATE_WAIT_DEADLINE,
+        || super::cook_spine::provider_lookup_cancelled(lifecycle_store, &report.run_id, run_id),
+        |_, _| {},
+        || {
+            crate::agent_task_linked_components::publish_linked_pull_requests(
+                backend,
+                linked,
+                crate::agent_task_linked_components::AgentTaskLinkedPrimary {
+                    path: &report.path,
+                    pr: crate::agent_task_finalization::AgentTaskPrRef {
+                        number,
+                        url: url.clone(),
+                        is_draft: report.pr_draft.unwrap_or(false),
+                    },
+                    title: &report.title,
+                },
+            )
         },
+        |_| false,
     )?;
     value["linked_pull_requests"] = serde_json::to_value(publication)
         .map_err(|error| Error::internal_json(error.to_string(), None))?;

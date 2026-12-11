@@ -52,6 +52,11 @@ the current attempt: save it as `attempt_id` when you want to inspect that
 specific attempt rather than follow the Cook to its next one. Watch emits
 changes on stderr; read `latest` and `timed_out` in its final JSON payload.
 
+If status shows `credentials broken on controller`, repair the credential on
+that machine using the command on the status line. Cook re-probes the blocked
+handoff, publication, or PR operation without starting another agent attempt.
+If the wait expires, Cook stops with the same credential reason.
+
 ```sh
 homeboy runs show "$attempt_id" --format json
 ```

@@ -11,7 +11,12 @@ pub const COOK_TASK_PR_FIELDS: &str = "state,mergedAt,baseRefName,headRefName";
 
 /// Use the task identity in the plan, never the destination branch or the
 /// frozen prompt snapshot. A PR can close while the Cook is queued.
-pub(super) fn recheck_cook_task_pr(plan: &AgentTaskPlan) -> Result<()> {
+pub(super) fn recheck_cook_task_pr(
+    plan: &AgentTaskPlan,
+    lifecycle: &crate::agent_task_lifecycle::AgentTaskLifecycleStore,
+    cook_id: &str,
+    run_id: &str,
+) -> Result<()> {
     let Some(url) = plan
         .tasks
         .first()
@@ -41,7 +46,14 @@ pub(super) fn recheck_cook_task_pr(plan: &AgentTaskPlan) -> Result<()> {
             None => Ok(()),
         }
     };
-    check().map_err(|error| {
-        super::cook_pre_execution::with_pre_execution_phase(error, "task_pr_state")
-    })
+    super::cook_credentials::wait_through_controller_credentials(
+        lifecycle,
+        run_id,
+        homeboy_core::substrate_wait::SUBSTRATE_WAIT_DEADLINE,
+        || super::cook_spine::provider_lookup_cancelled(lifecycle, cook_id, run_id),
+        |_, _| {},
+        check,
+        |_| false,
+    )
+    .map_err(|error| super::cook_pre_execution::with_pre_execution_phase(error, "task_pr_state"))
 }

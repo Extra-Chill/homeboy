@@ -1527,7 +1527,9 @@ fn render_status_summary(payload: &Value) -> Option<String> {
         pressure_evidence_lines(&mut lines, &payload["blocker"], details);
     }
     lines.extend(recovery_step_lines(payload));
-    if payload.get("blocker").is_none_or(Value::is_null) {
+    if payload["wait"]["phase"] != homeboy::core::controller_credentials::BLOCKED_PHASE
+        && payload.get("blocker").is_none_or(Value::is_null)
+    {
         if let Some(reason) = string_value(payload, &["reason"]) {
             lines.push(format!("Reason: {reason}"));
         }

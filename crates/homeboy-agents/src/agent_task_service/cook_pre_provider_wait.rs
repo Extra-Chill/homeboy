@@ -27,6 +27,15 @@ pub fn cook_pre_provider_wait(record: &AgentTaskRunRecord) -> Option<Value> {
 }
 
 pub fn cook_pre_provider_wait_at(record: &AgentTaskRunRecord, now: DateTime<Utc>) -> Option<Value> {
+    if let Some(blocked) = super::cook_credentials::controller_credential_wait(record) {
+        return Some(wait_value(
+            "controller_credentials",
+            homeboy_core::controller_credentials::BLOCKED_PHASE,
+            Some(&blocked.since),
+            now,
+            blocked.detail.clone(),
+        ));
+    }
     if record.state().is_terminal()
         || record.runner_job_id().is_some()
         || !record.provider_handles.is_empty()
@@ -174,6 +183,9 @@ fn parse(value: &str) -> Option<DateTime<Utc>> {
 /// ``waiting: baseline gate 1/2 `cargo test` on homeboy-lab, Lab run lab-gate-1 queued, 21.0m``
 pub fn cook_pre_provider_wait_line(wait: &Value) -> Option<String> {
     let detail = wait["detail"].as_str()?;
+    if wait["phase"] == homeboy_core::controller_credentials::BLOCKED_PHASE {
+        return Some(detail.to_string());
+    }
     Some(match wait["elapsed_ms"].as_u64() {
         Some(ms) => format!("waiting: {detail}, {}", format_minutes(ms)),
         None => format!("waiting: {detail}"),

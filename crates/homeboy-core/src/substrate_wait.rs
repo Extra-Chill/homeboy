@@ -222,8 +222,22 @@ pub fn wait_through<T>(
     label: &str,
     deadline: Duration,
     cancelled: impl Fn() -> bool,
+    on_wait: impl FnMut(&Error, Duration),
+    attempt: impl FnMut() -> Result<T>,
+) -> Result<T> {
+    wait_through_if(label, deadline, cancelled, on_wait, attempt, |error| {
+        AdmissionVerdict::for_error(error).is_wait()
+    })
+}
+
+/// Bounded retry for a caller-owned refusal policy, not a runner admission verdict.
+pub(crate) fn wait_through_if<T>(
+    label: &str,
+    deadline: Duration,
+    cancelled: impl Fn() -> bool,
     mut on_wait: impl FnMut(&Error, Duration),
     mut attempt: impl FnMut() -> Result<T>,
+    should_wait: impl Fn(&Error) -> bool,
 ) -> Result<T> {
     let cancelled = || cancelled() || crate::foreground_wait::stop_requested().is_some();
     let started = Instant::now();
@@ -237,7 +251,7 @@ pub fn wait_through<T>(
             Err(error) => error,
         };
         let remaining = deadline.saturating_sub(started.elapsed());
-        if !AdmissionVerdict::for_error(&error).is_wait() || remaining.is_zero() || cancelled() {
+        if !should_wait(&error) || remaining.is_zero() || cancelled() {
             return Err(record_wait(error, started.elapsed()));
         }
         crate::foreground_wait::waiting(crate::foreground_wait::WaitSubject::from_refusal(
@@ -254,7 +268,9 @@ pub fn wait_through<T>(
             backoff.min(remaining).as_secs(),
             started.elapsed().as_secs()
         );
-        let _wait = admission_wait_guard(&error);
+        let _wait = AdmissionVerdict::for_error(&error)
+            .is_wait()
+            .then(|| admission_wait_guard(&error));
         let wake = Instant::now() + backoff.min(remaining);
         while Instant::now() < wake && !cancelled() {
             std::thread::sleep(

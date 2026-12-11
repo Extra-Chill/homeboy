@@ -632,7 +632,9 @@ pub(crate) fn exec_lab_context(
                 .or_else(|| controller_wait_expired_job_id(&err))
                 .map(str::to_string);
             if in_flight_job_id.is_none() {
-                if let Some(run_id) = context.agent_task_run_id.as_deref() {
+                if let Some(run_id) = context.agent_task_run_id.as_deref().filter(|run_id| {
+                    !cook_reprobes_controller_credentials(&lab_lifecycle_store, run_id, &err)
+                }) {
                     // The controller parent already exists, so a failed handoff
                     // must terminalize it rather than leave a queued ghost.
                     let plan =
@@ -1414,6 +1416,19 @@ fn late_direct_identity_fallback(
     )))
 }
 
+// The Cook route owns this retry and records any eventual expiry. Do not
+// terminalize the attempt inside the offload before that route can re-probe.
+fn cook_reprobes_controller_credentials(
+    lifecycle: &agent_task_lifecycle::AgentTaskLifecycleStore,
+    run_id: &str,
+    error: &Error,
+) -> bool {
+    homeboy_core::controller_credentials::ControllerCredential::for_error(error).is_some()
+        && lifecycle
+            .read_record(run_id)
+            .is_ok_and(|record| record.metadata["cook_id"].is_string())
+}
+
 /// Hand a detached durable run to the controller staging job and return.
 ///
 /// The run id is emitted unconditionally, before submission. `--output` is
@@ -1443,7 +1458,9 @@ fn submit_detached_lab_offload(
         request,
     )
     .inspect_err(|error| {
-        if error.retryable == Some(true) {
+        if error.retryable == Some(true)
+            || cook_reprobes_controller_credentials(lab_lifecycle_store, run_id, error)
+        {
             return;
         }
         if let Some(durable_plan) = request.durable_agent_task_plan {
@@ -1966,7 +1983,9 @@ pub(crate) fn run_lab_offload_inner(
     ) {
         Ok(stage) => stage,
         Err(error) => {
-            if let Some(run_id) = pre_acceptance_run_id.as_deref() {
+            if let Some(run_id) = pre_acceptance_run_id.as_deref().filter(|run_id| {
+                !cook_reprobes_controller_credentials(&lab_lifecycle_store, run_id, &error)
+            }) {
                 if let Ok(plan) =
                     agent_task_lifecycle::load_plan_in_store(&lab_lifecycle_store, run_id)
                 {

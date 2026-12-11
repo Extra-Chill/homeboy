@@ -2751,7 +2751,8 @@ impl SubstrateWait {
         let remaining = SUBSTRATE_WAIT_DEADLINE.saturating_sub(started.elapsed());
         if cancellation.is_cancelled()
             || remaining.is_zero()
-            || !AdmissionVerdict::for_error(error).is_wait()
+            || !(AdmissionVerdict::for_error(error).is_wait()
+                || homeboy_core::controller_credentials::is_blocked(error))
         {
             return false;
         }
@@ -2766,7 +2767,9 @@ impl SubstrateWait {
             backoff.as_secs(),
             started.elapsed().as_secs()
         );
-        let _wait = homeboy_core::substrate_wait::admission_wait_guard(error);
+        let _wait = AdmissionVerdict::for_error(error)
+            .is_wait()
+            .then(|| homeboy_core::substrate_wait::admission_wait_guard(error));
         let wake = std::time::Instant::now() + backoff;
         while std::time::Instant::now() < wake && !cancellation.is_cancelled() {
             std::thread::sleep(
@@ -4418,6 +4421,11 @@ impl StageExecutionAdapter {
         self.operations
             .validate_recorded_identities(request, &checkpoint)?;
         let mut substrate_wait = SubstrateWait::default();
+        let lifecycle =
+            homeboy_agents::agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
+        let run_id = checkpoint.run_id.clone();
+        let mut credential_wait =
+            homeboy_agents::agent_task_service::ControllerCredentialWait::new(&lifecycle, &run_id);
         loop {
             if cancellation.is_cancelled() {
                 checkpoint.finish_phase_timing("cancelled");
@@ -4454,6 +4462,11 @@ impl StageExecutionAdapter {
             {
                 Ok(recovered) => recovered.flatten(),
                 Err(error) => {
+                    let error = if checkpoint.final_runner_job_id.is_none() {
+                        credential_wait.observe_error(error)
+                    } else {
+                        error
+                    };
                     if substrate_wait.defer(&error, cancellation) {
                         checkpoint.finish_phase_timing("deferred");
                         persist(&checkpoint)?;
@@ -4539,6 +4552,11 @@ impl StageExecutionAdapter {
                     // A busy, promoting or momentarily unreachable runner is a
                     // wait (#17765). The stage intent stays recorded, so the
                     // next pass reconciles this phase through `recover_stage`.
+                    let error = if checkpoint.final_runner_job_id.is_none() {
+                        credential_wait.observe_error(error)
+                    } else {
+                        error
+                    };
                     if substrate_wait.defer(&error, cancellation) {
                         checkpoint.finish_phase_timing("deferred");
                         persist(&checkpoint)?;
@@ -4575,6 +4593,7 @@ impl StageExecutionAdapter {
                 persist(&checkpoint)?;
                 return Err(Self::cancellation_error());
             }
+            credential_wait.clear();
             substrate_wait = SubstrateWait::default();
             checkpoint.finish_phase_timing("succeeded");
             checkpoint = match effect {

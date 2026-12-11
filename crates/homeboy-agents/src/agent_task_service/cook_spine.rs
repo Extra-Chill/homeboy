@@ -283,7 +283,12 @@ fn admit_cook_spine(
             &options.identity.initial_run_id,
         )
     {
-        super::cook_task_pr::recheck_cook_task_pr(&options.identity.initial_plan)?;
+        super::cook_task_pr::recheck_cook_task_pr(
+            &options.identity.initial_plan,
+            lifecycle_store,
+            &options.identity.cook_id,
+            &options.identity.initial_run_id,
+        )?;
         if super::cook_preacceptance::resolve_before_provisioning(
             store,
             lifecycle_store,
@@ -418,7 +423,12 @@ fn admit_cook_spine(
             .lab_preacceptance()
             .is_some()
     {
-        super::cook_task_pr::recheck_cook_task_pr(&options.identity.initial_plan)?;
+        super::cook_task_pr::recheck_cook_task_pr(
+            &options.identity.initial_plan,
+            lifecycle_store,
+            &options.identity.cook_id,
+            &options.identity.initial_run_id,
+        )?;
     }
     // Base resolution reaches origin. Keep its transport failure behind the
     // recipe/run saga so retry and replay have durable zero-provider evidence.
@@ -1330,7 +1340,12 @@ pub(super) fn run_cook_spine(
                 let workspace_base = if options.provider_transport.attempt_dispatcher.is_none()
                     || options.workspace.source_worktree_path.is_some()
                 {
-                    super::cook_task_pr::recheck_cook_task_pr(&plan)?;
+                    super::cook_task_pr::recheck_cook_task_pr(
+                        &plan,
+                        lifecycle_store,
+                        &cook_id,
+                        &run_id,
+                    )?;
                     validate_cook_workspace_with_adopted_candidate(
                         lifecycle_store,
                         &options,
@@ -1516,7 +1531,12 @@ pub(super) fn run_cook_spine(
                     )?;
                     let dispatched = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
                         .time("cook.dispatch_provider", || {
-                            super::cook_task_pr::recheck_cook_task_pr(&dispatch_plan)?;
+                            super::cook_task_pr::recheck_cook_task_pr(
+                                &dispatch_plan,
+                                lifecycle_store,
+                                &cook_id,
+                                &run_id,
+                            )?;
                             dispatcher.dispatch_attempt(
                                 dispatch_plan,
                                 &run_id,
@@ -1563,7 +1583,12 @@ pub(super) fn run_cook_spine(
                             &run_id,
                             attempt,
                         )?;
-                    super::cook_task_pr::recheck_cook_task_pr(&dispatch_plan)?;
+                    super::cook_task_pr::recheck_cook_task_pr(
+                        &dispatch_plan,
+                        lifecycle_store,
+                        &cook_id,
+                        &run_id,
+                    )?;
                     let (heartbeat_stop, heartbeat_wait) = mpsc::channel();
                     let heartbeat_run_id = run_id.clone();
                     let heartbeat_cook_id = cook_id.clone();

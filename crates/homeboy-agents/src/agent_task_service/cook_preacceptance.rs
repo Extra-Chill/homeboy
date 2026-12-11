@@ -101,6 +101,7 @@ pub(super) fn resolve_before_provisioning(
     receipt.error_code = Some(error.code.as_str().to_string());
     let record = lifecycle.read_record(run_id)?;
     if !matches!(decision.requested, Placement::Auto | Placement::LabOrLocal)
+        || homeboy_core::controller_credentials::is_blocked(&error)
         || homeboy_core::admission_verdict::AdmissionVerdict::for_error(&error).is_wait()
         || !decision.permits_local_fallback()
         || runner.source != RunnerSelectionSource::Policy
@@ -154,8 +155,9 @@ pub(super) fn prepare_through_admission(
 ) -> Result<ControlFlow<()>> {
     let started_at = chrono::Utc::now().to_rfc3339();
     let mut waited = false;
-    let result = homeboy_core::substrate_wait::wait_through(
-        "Cook Lab admission",
+    let result = super::cook_credentials::wait_through_controller_credentials(
+        lifecycle,
+        run_id,
         wait_budget,
         || super::cook_spine::provider_lookup_cancelled(lifecycle, cook_id, run_id),
         |error, _| {
@@ -179,6 +181,7 @@ pub(super) fn prepare_through_admission(
             );
         },
         || dispatcher.prepare_for_cook(),
+        |error| homeboy_core::admission_verdict::AdmissionVerdict::for_error(error).is_wait(),
     );
     if waited {
         let _ = lifecycle.mutate_record(run_id, |record| {
@@ -191,7 +194,9 @@ pub(super) fn prepare_through_admission(
     match result {
         Ok(()) => Ok(ControlFlow::Continue(())),
         Err(error)
-            if homeboy_core::admission_verdict::AdmissionVerdict::for_error(&error).is_wait()
+            if !homeboy_core::controller_credentials::is_blocked(&error)
+                && homeboy_core::admission_verdict::AdmissionVerdict::for_error(&error)
+                    .is_wait()
                 && !super::cook_spine::provider_lookup_cancelled(lifecycle, cook_id, run_id)
                 && agent_task_lifecycle::defer_cook_runtime_admission_in_store(
                     lifecycle, run_id, None,

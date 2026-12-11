@@ -1490,6 +1490,15 @@ fn release_asset_name_matches(asset_name: &str, artifact_name: &str) -> bool {
     !ordinal.is_empty() && ordinal.chars().all(|c| c.is_ascii_digit()) && rest == artifact_name
 }
 
+/// A controller credential re-probe must not reuse a token (or a missing
+/// token result) cached before the operator repaired authentication.
+pub(crate) fn invalidate_github_auth_tokens() {
+    github_auth_token_cache()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clear();
+}
+
 /// Resolve the gh token for a host once per process and invocation context.
 fn github_auth_token(github: &GitHubRepo, github_config: &GithubConfig) -> Option<String> {
     let key = (

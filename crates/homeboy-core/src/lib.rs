@@ -173,6 +173,7 @@ pub mod resource_lifecycle_index;
 pub mod resource_policy_context;
 pub mod rig_provider;
 pub use homeboy_lifecycle_contract::run_lifecycle_record;
+pub mod controller_credentials;
 pub mod run_lifecycle_status;
 pub mod run_outcome_envelope;
 pub mod runner_download_cache;

@@ -4450,9 +4450,13 @@ fn auto_cook_lab_route_replaces_replayed_local_placement() {
         agent_task_lifecycle::submit_plan(&plan, Some(run_id)).expect("stage attempt");
         offer_routed_placement(run_id, &local).expect("record local decision");
 
-        let error = super::await_controller_lab_admission(run_id, runner_id, &local, |_| {
-            panic!("admission must reject local placement before dispatch")
-        })
+        let error = super::await_controller_lab_admission(
+            run_id,
+            runner_id,
+            &local,
+            Duration::ZERO,
+            |_| panic!("admission must reject local placement before dispatch"),
+        )
         .expect_err("local placement is not runner ineligibility");
         assert_eq!(
             error.code,
@@ -4499,8 +4503,12 @@ fn controller_owned_agent_task_attempt_waits_for_lab_runner_eligibility() {
             .expect("Lab placement");
         let mut offers = 0;
         let mut waiting_record = None;
-        let outcome =
-            super::await_controller_lab_admission(run_id, "homeboy-lab", &decision, |_| {
+        let outcome = super::await_controller_lab_admission(
+            run_id,
+            "homeboy-lab",
+            &decision,
+            Duration::from_secs(5),
+            |_| {
                 offers += 1;
                 if offers == 1 {
                     // Lab is momentarily ineligible: offload falls back to local.
@@ -4515,8 +4523,9 @@ fn controller_owned_agent_task_attempt_waits_for_lab_runner_eligibility() {
                         output_file_content: None,
                     },
                 )))
-            })
-            .expect("attempt is admitted once the runner is eligible again");
+            },
+        )
+        .expect("attempt is admitted once the runner is eligible again");
 
         assert!(matches!(outcome, LabRouteOutcome::InFlight(_)));
         assert_eq!(offers, 2, "the same attempt is re-offered after the wait");
@@ -4538,5 +4547,68 @@ fn controller_owned_agent_task_attempt_waits_for_lab_runner_eligibility() {
             "blocked_runner_unavailable"
         );
         assert!(AdmissionVerdict::for_error(&refusal).is_wait());
+    });
+}
+
+#[test]
+fn cook_handoff_waits_for_controller_credentials() {
+    use homeboy::agents::agent_task_service::{
+        cook_pre_provider_wait, cook_pre_provider_wait_line,
+    };
+
+    crate::test_support::with_isolated_home(|_| {
+        let run_id = "cook-controller-credentials";
+        let runner = "homeboy-lab";
+        let plan = homeboy::agents::agent_task_schedule::AgentTaskPlan::new(run_id, vec![]);
+        agent_task_lifecycle::submit_plan(&plan, Some(run_id)).unwrap();
+        let cli = Cli::parse_from(["homeboy", "--runner", runner, "project", "status"]);
+        let decision = fixture_preflight_decision(&cli, Some(runner), "task", None).unwrap();
+        let refusal = || Error::git_command_failed("gh: HTTP 401: Bad credentials");
+        let reason = "credentials broken on controller: GitHub CLI (gh: HTTP 401: Bad credentials); run `gh auth status` / `gh auth login` or refresh `GH_TOKEN`";
+        let mut offers = 0;
+        let outcome = super::await_controller_lab_admission(
+            run_id,
+            runner,
+            &decision,
+            Duration::from_secs(15),
+            |_| {
+                offers += 1;
+                if offers == 1 {
+                    return Ok(Err(refusal()));
+                }
+                let record = agent_task_lifecycle::exact_record(run_id).unwrap();
+                assert!(!record.state().is_terminal());
+                assert!(record.metadata["pre_execution_failure"].is_null());
+                let wait = cook_pre_provider_wait(&record).unwrap();
+                assert_eq!(wait["phase"], "blocked_credentials");
+                assert_eq!(wait["waiting_for"], "controller_credentials");
+                assert_eq!(cook_pre_provider_wait_line(&wait).as_deref(), Some(reason));
+                Ok(Ok(LabRouteOutcome::InFlight(
+                    homeboy::core::lab_routing::LabRouteOutput {
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        exit_code: 0,
+                        output_file_content: None,
+                    },
+                )))
+            },
+        )
+        .unwrap();
+        assert!(matches!(outcome, LabRouteOutcome::InFlight(_)));
+        assert_eq!(offers, 2);
+        assert!(
+            cook_pre_provider_wait(&agent_task_lifecycle::exact_record(run_id).unwrap()).is_none()
+        );
+
+        let expired = super::await_controller_lab_admission(
+            run_id,
+            runner,
+            &decision,
+            Duration::ZERO,
+            |_| Ok(Err(refusal())),
+        )
+        .err()
+        .expect("credential wait expires");
+        assert_eq!(expired.message, reason);
     });
 }

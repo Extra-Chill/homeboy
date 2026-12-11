@@ -47,11 +47,13 @@ pub use cook_attempt_workspace::{
     gate_cook_base, gate_cook_target_branch, rebased_gate_base, AttemptWorkspaceNotAtBase,
 };
 mod cook_baseline;
+pub(crate) mod cook_credentials;
 mod cook_pre_provider_wait;
 pub(crate) use cook_baseline::{
     awaits_base_comparison, compare_gate_failures, compare_gate_failures_to_verified_base,
     promotion_blocked_only_by_known_flakes, recorded_base_explains_failure,
 };
+pub use cook_credentials::{wait_through_controller_credentials, ControllerCredentialWait};
 pub use cook_pre_provider_wait::{
     cook_pre_provider_wait, cook_pre_provider_wait_at, cook_pre_provider_wait_line,
     cook_runner_heartbeat_in_store, cook_runner_heartbeat_line,

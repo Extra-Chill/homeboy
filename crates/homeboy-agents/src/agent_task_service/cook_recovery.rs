@@ -2868,7 +2868,7 @@ fn plan_recovery_step(
         if status != super::cook_ci::CI_RETRYING_STATUS {
             let exit = i32::from(matches!(
                 status.as_str(),
-                "ci_gate_failed" | "ci_infrastructure" | "pr_closed"
+                "ci_gate_failed" | "ci_infrastructure" | "ci_credentials_failed" | "pr_closed"
             ));
             return Ok(ControlFlow::Break((
                 CookRecoveryReport {

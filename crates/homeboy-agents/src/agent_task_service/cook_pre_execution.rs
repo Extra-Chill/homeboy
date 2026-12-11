@@ -766,15 +766,17 @@ pub(crate) fn pre_execution_failure_report(
         disposition: CookDisposition::Terminal,
         attempts,
         finalization: None,
-        stop_reason: Some(if task_pr_terminal {
-            error.message.clone()
-        } else if post_provider {
-            format!("post-provider continuation failure: {cause}")
-        } else {
-            format!(
+        stop_reason: Some(
+            if task_pr_terminal || homeboy_core::controller_credentials::is_blocked(&error) {
+                error.message.clone()
+            } else if post_provider {
+                format!("post-provider continuation failure: {cause}")
+            } else {
+                format!(
                 "pre-provider failure in phase `{phase}` classified as `{classification}`: {cause}"
             )
-        }),
+            },
+        ),
         exit_code: 1,
         invocation_latest_run_id,
     });

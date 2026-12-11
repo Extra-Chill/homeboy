@@ -353,6 +353,10 @@ pub struct AgentTaskRunRecord {
     /// read through [`super::RunnerJobTerminal::of`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) runner_job_terminal: Option<super::RunnerJobTerminal>,
+    /// A controller operation is waiting to re-probe its credentials.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) controller_credential_wait:
+        Option<crate::agent_task_service::cook_credentials::ControllerCredentialBlock>,
     /// The stored record this copy was read from, so a commit that loses its
     /// revision race can rebase the caller's own changes onto the fresh
     /// record instead of failing (#17777). Never serialized.
@@ -807,6 +811,7 @@ impl AgentTaskRunRecord {
             candidate: None,
             read_base: RecordReadBase::default(),
             runner_job_terminal: None,
+            controller_credential_wait: None,
             observed_runner_job_events: ObservedRunnerJobEvents::default(),
         }
     }

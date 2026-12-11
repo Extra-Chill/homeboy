@@ -893,11 +893,28 @@ pub(super) fn attach_lab_admission_wait(
 /// lock), Lab source materialization, or any other controller startup phase.
 /// A more specific wait already attached (Lab admission, local pressure,
 /// operator) keeps its `waiting_for`; the structured `wait` is still shown.
+pub(super) fn attach_controller_credential_wait(value: &mut Value, record: &AgentTaskRunRecord) {
+    if let Some(wait) = agent_task_service::cook_pre_provider_wait(record) {
+        if wait["phase"] == homeboy::core::controller_credentials::BLOCKED_PHASE {
+            attach_wait(value, wait);
+        }
+    }
+}
+
 pub(super) fn attach_pre_provider_wait(value: &mut Value, record: &AgentTaskRunRecord) {
-    let Some(wait) = agent_task_service::cook_pre_provider_wait(record) else {
-        return;
-    };
-    if value["waiting_for"].is_null() {
+    if let Some(wait) = agent_task_service::cook_pre_provider_wait(record) {
+        attach_wait(value, wait);
+    }
+}
+
+fn attach_wait(value: &mut Value, wait: Value) {
+    if wait["phase"] == homeboy::core::controller_credentials::BLOCKED_PHASE {
+        value["state"] = json!("blocked");
+        value["waiting_for"] = wait["waiting_for"].clone();
+        value["phase"] = wait["phase"].clone();
+        value["reason"] = wait["detail"].clone();
+        value["summary"] = wait["detail"].clone();
+    } else if value["waiting_for"].is_null() {
         value["waiting_for"] = wait["waiting_for"].clone();
     }
     value["wait"] = json!({

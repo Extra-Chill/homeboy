@@ -268,7 +268,15 @@ fn status_without_feedback(args: StatusArgs) -> CmdResult<Value> {
             // Red CI handed back to the agent is followed through the Cook's
             // attempts; the receipt rides along as `ci`.
             if ci["status"] != agent_task_service::CI_RETRYING_STATUS {
-                return Ok((ci_receipt_status(ci), 0));
+                let mut status = ci_receipt_status(ci);
+                if status["status"] == "awaiting_ci" {
+                    if let Ok(record) = agent_task_service::cook_subject_run_id(&args.run_id)
+                        .and_then(|run_id| bounded_exact_record(&run_id))
+                    {
+                        attach_controller_credential_wait(&mut status, &record);
+                    }
+                }
+                return Ok((status, 0));
             }
             let (mut value, code) = status_without_ci(args)?;
             if value.is_object() {

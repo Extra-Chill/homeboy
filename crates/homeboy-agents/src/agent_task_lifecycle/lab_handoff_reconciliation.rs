@@ -17,6 +17,7 @@ pub(crate) fn has_expired_pending_runner_submission_intent(
         record.state(),
         RunExecutionState::Queued | RunExecutionState::Running
     ) && record.runner_job_id().is_none()
+        && crate::agent_task_service::cook_credentials::controller_credential_wait(record).is_none()
         && record.lab_handoff().is_some_and(|handoff| {
             handoff.is_valid()
                 && handoff.state == AgentTaskLabHandoffState::Pending

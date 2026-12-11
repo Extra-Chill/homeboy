@@ -1076,9 +1076,13 @@ pub(super) fn durable_cook_error_report_with_store(
             attempts,
             finalization: None,
             stop_reason: Some(
-                "Cook stopped after durable creation; use the recovery actions in \
+                if homeboy_core::controller_credentials::is_blocked(&error) {
+                    error.message.clone()
+                } else {
+                    "Cook stopped after durable creation; use the recovery actions in \
                  failure_context to inspect or continue it."
-                    .to_string(),
+                        .to_string()
+                },
             ),
             exit_code: 1,
             // A controller failure still belongs to THIS invocation. Without

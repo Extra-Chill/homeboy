@@ -3522,6 +3522,7 @@ impl crate::agents::agent_task_service::AgentTaskCookAttemptDispatcher
                 run_id,
                 &self.runner_id,
                 &placement_decision,
+                homeboy::core::substrate_wait::SUBSTRATE_WAIT_DEADLINE,
                 |decision| {
                     Ok(lab_routing::dispatch_lab_offload(
                         LabRoutingRequest {
@@ -3632,6 +3633,7 @@ fn await_controller_lab_admission(
     run_id: &str,
     runner_id: &str,
     decision: &homeboy_lab_contract::ExecutionPlacementDecision,
+    deadline: Duration,
     mut dispatch: impl FnMut(
         &homeboy_lab_contract::ExecutionPlacementDecision,
     ) -> homeboy::core::Result<homeboy::core::Result<LabRouteOutcome>>,
@@ -3650,26 +3652,22 @@ fn await_controller_lab_admission(
             None,
         ));
     }
-    agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?.mutate_record(
+    let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
+    let started_at = chrono::Utc::now().to_rfc3339();
+    let mut waited_for_runner = false;
+    let outcome = homeboy::agents::agent_task_service::wait_through_controller_credentials(
+        &store,
         run_id,
-        |record| {
-            record.metadata["lab_admission_wait"] =
-                serde_json::json!({ "started_at": chrono::Utc::now().to_rfc3339() });
-            true
-        },
-    )?;
-    homeboy::core::substrate_wait::wait_through(
-        "Lab handoff",
-        homeboy::core::substrate_wait::SUBSTRATE_WAIT_DEADLINE,
-        || false,
+        deadline,
+        || !agent_task_lifecycle::preacceptance_retry_safe(run_id).unwrap_or(false),
         |error, _| {
-            if let Ok(store) = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment() {
-                let _ = store.mutate_record(run_id, |record| {
-                    record.metadata["lab_admission_wait"]["blocker"] =
-                        serde_json::json!(error.message);
-                    true
+            waited_for_runner = true;
+            let _ = store.mutate_record(run_id, |record| {
+                record.metadata["lab_admission_wait"] = serde_json::json!({
+                    "started_at": started_at, "blocker": error.message,
                 });
-            }
+                true
+            });
         },
         || match dispatch(decision)? {
             Ok(LabRouteOutcome::RunLocal) => {
@@ -3678,8 +3676,17 @@ fn await_controller_lab_admission(
             Err(error) if agent_task_lifecycle::preacceptance_retry_safe(run_id)? => Err(error),
             outcome => Ok(outcome),
         },
-    )
-    .and_then(|outcome| outcome)
+        |error| homeboy::core::admission_verdict::AdmissionVerdict::for_error(error).is_wait(),
+    );
+    if waited_for_runner {
+        store.mutate_record(run_id, |record| {
+            record
+                .metadata
+                .as_object_mut()
+                .is_some_and(|metadata| metadata.remove("lab_admission_wait").is_some())
+        })?;
+    }
+    outcome.and_then(|outcome| outcome)
 }
 
 /// The refusal for a controller-owned attempt that Lab could not place on an
@@ -4724,7 +4731,9 @@ fn durable_lab_preacceptance_transport_error(
     selected_runner: &str,
     mut error: Error,
 ) -> Error {
-    if error.code == homeboy::core::ErrorCode::DependencyHydrationFailed {
+    if error.code == homeboy::core::ErrorCode::DependencyHydrationFailed
+        || homeboy::core::controller_credentials::is_blocked(&error)
+    {
         return error;
     }
     error.retryable = Some(true);
