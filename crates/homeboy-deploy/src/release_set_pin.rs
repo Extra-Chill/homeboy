@@ -349,10 +349,14 @@ esac
                 .sha256 = original;
             let result = crate::run("mixed", &apply).expect("apply both pins");
             assert_eq!(result.summary.succeeded, 2, "{:?}", result.results);
-            assert!(crate::run("mixed", &preview)
-                .expect("recheck installed versions")
-                .results
-                .is_empty());
+            // Release previews keep current rows (with packages) for gates;
+            // after the apply nothing is left to ship.
+            let recheck = crate::run("mixed", &preview).expect("recheck installed versions");
+            assert!(
+                recheck.results.iter().all(|row| row.status == "current"),
+                "{:?}",
+                recheck.results
+            );
             for (id, _, version, _) in releases {
                 assert_eq!(
                     std::fs::read_to_string(target.join(id).join("plugin.php")).unwrap(),
