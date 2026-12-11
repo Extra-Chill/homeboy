@@ -2935,6 +2935,15 @@ fn persist_recipe_only_cook(cook_id: &str, run_id: &str) {
         }))
         .expect("provider task")],
     );
+    persist_fixture_recipe(cook_id, run_id, plan, None);
+}
+
+pub(super) fn persist_fixture_recipe(
+    cook_id: &str,
+    run_id: &str,
+    plan: AgentTaskPlan,
+    base: Option<String>,
+) {
     let options = homeboy::agents::agent_task_service::CookRequest {
         identity: homeboy::agents::agent_task_service::CookIdentity {
             cook_id: cook_id.to_string(),
@@ -2944,7 +2953,7 @@ fn persist_recipe_only_cook(cook_id: &str, run_id: &str) {
         workspace: homeboy::agents::agent_task_service::CookWorkspace {
             to_worktree: "fixture@recipe-only".to_string(),
             source_worktree_path: None,
-            task_base_sha: None,
+            task_base_sha: base,
             source_refs: Vec::new(),
         },
         provider_transport: homeboy::agents::agent_task_service::CookProviderTransport {

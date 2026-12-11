@@ -140,14 +140,14 @@ fn message_durations_are_summed_by_role_and_tool() {
 fn prompt_session_and_model_contract() {
     let temp = tempfile::tempdir().unwrap();
     let request = json!({"task_id":"a/b", "instructions":"é".repeat(60 * 1024), "executor":{"model":"sample-provider/test"}, "output_declarations":[{"name":"review_form","required":true}]});
-    let args = args(&request, temp.path(), vec!["--mode".into(), "json".into()]).unwrap();
+    let (args, instructions) =
+        args(&request, temp.path(), vec!["--mode".into(), "rpc".into()]).unwrap();
     assert_eq!(args[2], "--session");
     assert!(args[3].ends_with("a-b-pi-session.jsonl"));
     assert_eq!(&args[4..6], ["--model", "sample-provider/test"]);
-    let instructions = std::fs::read_to_string(temp.path().join("a-b-pi-instructions.md")).unwrap();
     assert!(instructions.contains("Output declarations:"));
     assert!(instructions.contains("review_form"));
-    assert!(args[6].starts_with("Your full task instructions are in "));
+    assert_eq!(args.len(), 6);
     assert_eq!(
         agent_dir(
             &json!({"pi_agent_dir":"~/custom"}),

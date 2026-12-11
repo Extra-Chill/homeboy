@@ -1177,6 +1177,20 @@ impl AgentTaskScheduler {
                                         );
                                     }
                                 }
+                                let mut request = request;
+                                if request.executor.backend != "pi" {
+                                    if let Err(error) =
+                                        crate::agent_task_service::amend_non_live_prompt(
+                                            &context,
+                                            &mut request,
+                                        )
+                                    {
+                                        return scratch_allocation_failure(
+                                            task_id.clone(),
+                                            error.to_string(),
+                                        );
+                                    }
+                                }
                                 executor.execute(request, context)
                             }))
                             .unwrap_or_else(|_| provider_worker_panic(task_id.clone()));

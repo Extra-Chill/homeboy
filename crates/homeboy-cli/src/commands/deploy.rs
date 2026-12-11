@@ -259,7 +259,7 @@ fn run_deploy(mut args: DeployArgs) -> CmdResult<DeployOutput> {
     if args.verify {
         deploy::verify_deployed(&project_id, &mut result)?;
     }
-    let exit_code = if result.summary.failed > 0 { 1 } else { 0 };
+    let exit_code = result.exit_code();
 
     Ok((
         DeployOutput {
