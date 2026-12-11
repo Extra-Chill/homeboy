@@ -320,6 +320,19 @@ fn candidate_base_advanced(
             "upstream_commits": upstream_commits,
             "reason": reason,
         });
+    } else if let crate::agent_task_scheduler::HarvestError::CandidateReplayConflict {
+        onto,
+        upstream_commits,
+        paths,
+        candidate,
+    } = error
+    {
+        details = serde_json::json!({
+            "base": onto,
+            "candidate": candidate.candidate_sha,
+            "upstream_commits": upstream_commits,
+            "paths": paths,
+        });
     }
     let mut failure = Error::validation_invalid_argument(
         "attempt_workspace",

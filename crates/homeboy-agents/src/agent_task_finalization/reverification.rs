@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use homeboy_core::git::{run_git, run_git_trimmed};
+use homeboy_core::git::{replay_onto, run_git, run_git_trimmed, Replay};
 use homeboy_core::{Error, Result};
 
 use super::{
@@ -23,25 +23,8 @@ pub(super) fn reverify(
     lifecycle_store: &AgentTaskLifecycleStore,
 ) -> Result<AgentTaskReverifiedPublication> {
     let root = Path::new(&options.path);
-    let tree = merge_onto_live_base(root, live_base, original_commit)?;
-    let mut candidate = AgentTaskCandidate {
-        base_sha: live_base.to_string(),
-        candidate_sha: original_commit.to_string(),
-        tree_sha: tree,
-    };
-    let dates =
-        RealAgentTaskPrFinalizationBackend.candidate_dates(&options.path, original_commit)?;
-    let commit_sha = RealAgentTaskPrFinalizationBackend.publish_tree(
-        &options.path,
-        &candidate,
-        live_base,
-        options.head.as_deref(),
-        &options.commit_message,
-        &dates,
-    )?;
-    candidate.candidate_sha.clone_from(&commit_sha);
-    let changed_files = changed_paths(root, live_base, &commit_sha)?;
-    if changed_files.is_empty() {
+    let replay = replay_onto(root, None, live_base, original_commit)?;
+    if replay.is_contained_in(root, live_base)? {
         // The target already holds the candidate: a resolution of the task,
         // not a publication failure. The Cook settles it as superseded with
         // the containing tip as evidence (#20302).
@@ -59,6 +42,32 @@ pub(super) fn reverify(
         });
         return Err(error);
     }
+    let tree = match replay {
+        Replay::Clean { tree } => tree,
+        Replay::Conflict { paths } => {
+            return Err(Error::git_command_failed(format!(
+                "candidate {original_commit} conflicts with the moved target {live_base} at {}",
+                paths.join(", ")
+            )))
+        }
+    };
+    let mut candidate = AgentTaskCandidate {
+        base_sha: live_base.to_string(),
+        candidate_sha: original_commit.to_string(),
+        tree_sha: tree,
+    };
+    let dates =
+        RealAgentTaskPrFinalizationBackend.candidate_dates(&options.path, original_commit)?;
+    let commit_sha = RealAgentTaskPrFinalizationBackend.publish_tree(
+        &options.path,
+        &candidate,
+        live_base,
+        options.head.as_deref(),
+        &options.commit_message,
+        &dates,
+    )?;
+    candidate.candidate_sha.clone_from(&commit_sha);
+    let changed_files = changed_paths(root, live_base, &commit_sha)?;
     // Resolved only once the target is known not to contain the candidate: a
     // superseded Cook needs no gate contract to settle (#20302).
     let recipe = crate::agent_task_service::CookRecipeStore::new(lifecycle_store.roots().clone())
@@ -188,8 +197,10 @@ fn disjoint_merge(
     if target_commits == 0 || target.iter().any(|path| candidate.contains(path)) {
         return None;
     }
-    let tree = merge_onto_live_base(root, live_base, commit).ok()?;
-    Some((target_commits, tree))
+    match replay_onto(root, None, live_base, commit).ok()? {
+        Replay::Clean { tree } => Some((target_commits, tree)),
+        Replay::Conflict { .. } => None,
+    }
 }
 
 fn changed_paths(root: &Path, from: &str, to: &str) -> Result<Vec<String>> {
@@ -198,23 +209,6 @@ fn changed_paths(root: &Path, from: &str, to: &str) -> Result<Vec<String>> {
             .lines()
             .map(str::to_string)
             .collect(),
-    )
-}
-
-/// The tree of `commit` merged onto the moved target tip `live_base`.
-///
-/// Cook workspaces are blobless partial clones: the merge reads blobs the
-/// clone never fetched, which Git fetches from the promisor remote on demand.
-fn merge_onto_live_base(root: &Path, live_base: &str, commit: &str) -> Result<String> {
-    run_git_trimmed(
-        root,
-        &[
-            "merge-tree",
-            "--write-tree",
-            "--no-messages",
-            live_base,
-            commit,
-        ],
     )
 }
 
@@ -468,7 +462,9 @@ mod tests {
             "the clone starts without the blobs the merge reads: {missing}"
         );
 
-        let tree = merge_onto_live_base(&clone, &live, &candidate).unwrap();
+        let Replay::Clean { tree } = replay_onto(&clone, None, &live, &candidate).unwrap() else {
+            panic!("the candidate applies onto the moved target");
+        };
         let merged = run_git_trimmed(&clone, &["show", &format!("{tree}:shared.txt")]).unwrap();
         assert!(merged.starts_with("candidate\n"), "{merged}");
         assert!(merged.ends_with("target"), "{merged}");

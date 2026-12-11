@@ -293,6 +293,9 @@ pub(crate) struct CookRecoveryInputs<'a> {
     /// Why the applied candidate's only blocking gates also fail on the
     /// immutable base, when they do (#20291).
     pub baseline_red: Option<&'a str>,
+    /// The recorded `base_conflict` delivery blocker: the harvested candidate
+    /// sits on an upstream tip, not the pinned Cook base (#20391).
+    pub base_conflict: Option<&'a super::cook_delivery::CookDeliveryBlocker>,
     /// Applied, verified candidate with no publication receipt. Gates are
     /// never replayed for it (#16441).
     pub verified_unpublished: bool,
@@ -404,6 +407,12 @@ format!(
     // or continuation changes the input (#20075).
     if let Some(error) = &inputs.input_error {
         return CookRecoveryStep::not_recoverable(error);
+    }
+    // A base-conflicted candidate is not on the Cook base: continuing would
+    // promote and gate it against the wrong base, and publishing would ship
+    // it. Recovery has no rework step for it yet, so it stops (#20391).
+    if let Some(blocker) = inputs.base_conflict {
+        return CookRecoveryStep::none(base_conflict_reason(inputs.run_id, blocker));
     }
     if status == Some(CookStatus::BlockedEnvironment) {
         if inputs.applied_gate_failure || inputs.regate_ready {
@@ -653,6 +662,62 @@ fn agent_incomplete_stop(inputs: &CookRecoveryInputs<'_>) -> Option<CookRecovery
             command = incomplete_review_recovery_command(inputs.run_id)
         ))
     })
+}
+
+/// Why recovery stops on a recorded base conflict, naming its next action.
+fn base_conflict_reason(
+    run_id: &str,
+    blocker: &super::cook_delivery::CookDeliveryBlocker,
+) -> String {
+    format!(
+        "Delivery is blocked by a base conflict: {}. Recovery cannot continue or publish a candidate that is not on the Cook base; inspect the kept candidate with `{}`, then rework it onto the Cook base in a new Cook.",
+        blocker.message.trim_end_matches('.'),
+        blocker
+            .next_action
+            .clone()
+            .unwrap_or_else(|| base_conflict_next_action(run_id))
+    )
+}
+
+fn base_conflict_next_action(run_id: &str) -> String {
+    format!(
+        "homeboy agent-task diagnose {}",
+        homeboy_core::error::posix_quote_arg(run_id)
+    )
+}
+
+/// Record a harvest replay conflict as the run's typed `base_conflict`
+/// delivery blocker, the one [`recorded_base_conflict`] reads (#20391).
+pub(crate) fn record_base_conflict(
+    lifecycle_store: &agent_task_lifecycle::AgentTaskLifecycleStore,
+    run_id: &str,
+    message: String,
+    paths: Vec<String>,
+) -> Result<()> {
+    lifecycle_store.record_cook_delivery_blocker(
+        run_id,
+        super::cook_delivery::CookDeliveryBlocker {
+            code: super::cook_delivery::CookDeliveryBlockerCode::BaseConflict,
+            message,
+            paths,
+            next_action: Some(base_conflict_next_action(run_id)),
+            cause: Some("agent_task.candidate_replay_conflict".to_string()),
+            evidence: super::cook_delivery::RECORDED_BLOCKER_EVIDENCE.to_string(),
+            output: None,
+        },
+    )?;
+    Ok(())
+}
+
+/// The `base_conflict` delivery blocker recorded on `record`, if any.
+pub(crate) fn recorded_base_conflict(
+    record: &agent_task_lifecycle::AgentTaskRunRecord,
+) -> Option<super::cook_delivery::CookDeliveryBlocker> {
+    super::cook_delivery::CookDelivery::from_run_metadata(&record.metadata)?
+        .blocker
+        .filter(|blocker| {
+            blocker.code == super::cook_delivery::CookDeliveryBlockerCode::BaseConflict
+        })
 }
 
 /// Continue the Cook, rearming its failed terminal continuation first.
