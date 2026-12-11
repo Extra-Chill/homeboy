@@ -1581,11 +1581,33 @@ fn pr_head_candidate_fast_forwards_when_only_the_base_branch_moved() {
     // Once the PR head itself moved, the target moved: re-verification runs.
     let mut backend = moved_target_backend(HomeboyGateStatus::Failed, "tests failed");
     backend.publication_head_sha = Some("someone-else-pushed".to_string());
+    backend.publication_base_behind_by = Some(1);
     let mut options = durable_options();
     options.head = Some("pr-branch".to_string());
     finalize_pr_with_backend(options, &mut backend).expect_err("red re-verification refuses");
     assert_eq!(backend.reverify_calls, 1);
     assert!(!backend.pushed);
+}
+
+/// #20405: a moved PR head whose distance from the gated base cannot be
+/// measured refuses publication with a typed, retryable blocker instead of
+/// re-verifying onto the base branch.
+#[test]
+fn unobservable_pr_head_refuses_instead_of_publishing_onto_the_base_branch() {
+    let mut backend = moved_target_backend(HomeboyGateStatus::Passed, "ok");
+    backend.publication_head_sha = Some("someone-else-pushed".to_string());
+    let mut options = durable_options();
+    options.head = Some("pr-branch".to_string());
+    let error = finalize_pr_with_backend(options, &mut backend)
+        .expect_err("an unobservable PR head refuses publication");
+    assert_eq!(
+        crate::agent_task_service::CookDeliveryBlockerCode::of_error(&error),
+        Some(crate::agent_task_service::CookDeliveryBlockerCode::Environment)
+    );
+    assert_eq!(error.retryable, Some(true));
+    assert_eq!(error.details["publication_target"]["branch"], "pr-branch");
+    assert_eq!(backend.reverify_calls, 0);
+    assert!(!backend.pushed && !backend.created);
 }
 
 /// #20304: a re-verification gate that never executed reached no verdict. The
@@ -2820,6 +2842,7 @@ pub(super) fn options() -> AgentTaskPrFinalizationOptions {
         base: "main".to_string(),
         verified_base_sha: Some("verified-base".to_string()),
         head: None,
+        published_head_sha: None,
         title: "Cook issue #3678".to_string(),
         cook_form_title: None,
         commit_message: "finalize cook loop PR plumbing".to_string(),

@@ -2281,6 +2281,66 @@ mod remote_base_tests {
         assert_eq!(observe(&live).behind_by, Some(0));
     }
 
+    /// #20405: a PR branch cut from `main` with no commits of its own, then
+    /// pushed to by someone else, is the target itself. Its gated base being
+    /// on `main` does not make it this Cook's publication; only the recorded
+    /// published commit does.
+    #[test]
+    fn foreign_push_to_a_pr_head_cut_from_main_targets_the_pr_head() {
+        let (repo, origin) = publication_repo();
+        let path = repo.path().to_str().unwrap();
+        git(repo.path(), &["push", "origin", "main:feature"]);
+        let verified = homeboy_test_support::git::output(path, &["rev-parse", "main"]);
+        let other = tempfile::tempdir().unwrap();
+        git(
+            other.path(),
+            &[
+                "clone",
+                "-b",
+                "feature",
+                origin.path().to_str().unwrap(),
+                ".",
+            ],
+        );
+        git(other.path(), &["config", "user.email", "test@example.com"]);
+        git(other.path(), &["config", "user.name", "Test"]);
+        std::fs::write(other.path().join("foreign.txt"), "x").unwrap();
+        git(other.path(), &["add", "."]);
+        git(other.path(), &["commit", "-m", "foreign"]);
+        git(other.path(), &["push", "origin", "feature"]);
+        let foreign = homeboy_test_support::git::output(origin.path(), &["rev-parse", "feature"]);
+
+        let mut options = super::super::tests::options();
+        options.path = path.to_string();
+        options.manual_finalization = false;
+        let observe = |options: &super::super::AgentTaskPrFinalizationOptions| {
+            super::super::target::observe_publication_target(
+                &mut RealAgentTaskPrFinalizationBackend,
+                options,
+                "feature",
+                &verified,
+            )
+            .unwrap()
+        };
+        let target = observe(&options);
+        assert_eq!(
+            target.kind,
+            super::super::target::PublicationTargetKind::PrHead
+        );
+        assert_eq!(target.branch, "feature");
+        assert_eq!(target.live_sha.as_deref(), Some(foreign.as_str()));
+        assert_eq!(target.behind_by, Some(1));
+
+        // The same head at the commit this Cook recorded publishing is its own.
+        options.published_head_sha = Some(foreign);
+        let target = observe(&options);
+        assert_eq!(
+            target.kind,
+            super::super::target::PublicationTargetKind::BaseBranch
+        );
+        assert_eq!(target.live_sha, Some(verified));
+    }
+
     #[test]
     fn failed_push_does_not_mutate_branch_tracking() {
         let (repo, origin) = publication_repo();
