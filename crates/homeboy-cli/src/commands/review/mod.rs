@@ -69,6 +69,19 @@ impl ReviewPreflightDeadline {
         }
     }
 
+    fn start_test() -> Self {
+        use homeboy_engine_primitives::test_execution::REVIEW_TEST_DEADLINE_ENV;
+
+        let now = Instant::now();
+        let expires_at = std::env::var(REVIEW_TEST_DEADLINE_ENV)
+            .ok()
+            .and_then(|seconds| seconds.parse::<u64>().ok())
+            .filter(|&seconds| seconds > 0)
+            .and_then(|seconds| now.checked_add(Duration::from_secs(seconds)))
+            .unwrap_or(now + REVIEW_PREFLIGHT_DEADLINE);
+        Self { expires_at }
+    }
+
     fn remaining(self, phase: &str) -> homeboy::core::Result<Duration> {
         let remaining = self.expires_at.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -708,7 +721,7 @@ pub fn run(mut args: ReviewArgs) -> CmdResult<Value> {
             .map(host_only::with_placement)
         }
         Some(ReviewCommand::Test(test_args)) => {
-            let deadline = ReviewPreflightDeadline::start();
+            let deadline = ReviewPreflightDeadline::start_test();
             let requested_source = test_args.release_readiness_source.clone();
             let component = load_component_with_deadline(&test_args.comp, deadline)?;
             let comparison = host_only::Comparison::prepare(&test_args, &component);
@@ -727,6 +740,12 @@ pub fn run(mut args: ReviewArgs) -> CmdResult<Value> {
                 "test",
             )
             .map(host_only::with_placement)?;
+            if code == 124 {
+                if let Some(summary) = value.pointer("/failure/summary").and_then(Value::as_str) {
+                    use homeboy_engine_primitives::test_execution::REVIEW_TEST_TIMEOUT_PREFIX;
+                    eprintln!("{REVIEW_TEST_TIMEOUT_PREFIX}{summary}");
+                }
+            }
             if exact_comparison {
                 host_only::attach_comparison_identity(&mut value, &component.local_path);
             } else if let Some(comparison) = comparison.filter(|_| code != 0) {

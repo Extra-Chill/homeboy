@@ -2399,6 +2399,7 @@ mod environment;
 use environment::*;
 
 mod gate_secret_env;
+pub(crate) use gate_secret_env::is_component_review_test;
 pub use gate_secret_env::{
     gate_dependency_scopes, gate_test_extension_ids, gate_test_secret_env_names,
 };

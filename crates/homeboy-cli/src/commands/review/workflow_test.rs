@@ -2,7 +2,10 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use homeboy::core::{Error, Result};
-use homeboy_engine_primitives::{command, test_execution::suite_timeout_from_env};
+use homeboy_engine_primitives::{
+    command,
+    test_execution::{suite_timeout_from_env, REVIEW_TEST_TIMEOUT_PREFIX, SUITE_TIMEOUT_ENV},
+};
 use homeboy_extension_contract::ExtensionCapability;
 use homeboy_review::github_workflow::{self, Command as Gate, WorkflowCommand, WorkflowPlan};
 use serde_json::{json, Value};
@@ -82,7 +85,7 @@ pub(crate) fn run(root: &Path, plan: WorkflowPlan) -> CmdResult<Value> {
         ));
     }
     let mut results = Vec::new();
-    let mut failed = false;
+    let mut exit_status = 0;
     let mut failed_job = None;
     for gate in &plan.commands {
         let job = (&gate.source.workflow, &gate.source.job);
@@ -102,21 +105,21 @@ pub(crate) fn run(root: &Path, plan: WorkflowPlan) -> CmdResult<Value> {
                     json!({ "source": gate.source, "status": status, "exit_code": exit_code }),
                 );
                 if exit_code != 0 {
-                    failed = true;
+                    exit_status = exit_status.max(if exit_code == 124 { 124 } else { 1 });
                     failed_job = Some(job);
                 }
             }
             Err(error) => {
                 results.push(json!({ "source": gate.source, "status": "failed", "error": error.to_string() }));
-                failed = true;
+                exit_status = exit_status.max(1);
                 failed_job = Some(job);
             }
         }
     }
-    let status = if failed { "failed" } else { "passed" };
+    let status = if exit_status != 0 { "failed" } else { "passed" };
     Ok((
         json!({ "status": status, "plan": plan, "results": results }),
-        i32::from(failed),
+        exit_status,
     ))
 }
 
@@ -162,7 +165,7 @@ fn run_gate(root: &Path, gate: &WorkflowCommand) -> Result<i32> {
         .stderr(Stdio::piped());
     let timeout = gate
         .env
-        .get("HOMEBOY_TEST_TIMEOUT_SECONDS")
+        .get(SUITE_TIMEOUT_ENV)
         .and_then(|seconds| seconds.parse().ok())
         .filter(|&seconds| seconds > 0)
         .map(std::time::Duration::from_secs)
@@ -184,6 +187,10 @@ fn run_gate(root: &Path, gate: &WorkflowCommand) -> Result<i32> {
         String::from_utf8_lossy(&output.output.stderr)
     );
     if output.termination != command::SupervisedCommandTermination::Completed {
+        eprintln!(
+            "{REVIEW_TEST_TIMEOUT_PREFIX}workflow test command timed out after {}s",
+            timeout.as_secs()
+        );
         return Ok(124);
     }
     Ok(output.output.status.code().unwrap_or(1))
