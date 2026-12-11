@@ -316,6 +316,20 @@ If GitHub release lookup fails, Homeboy names the component and repository and r
 - `deploy_strategy: "git"` and `deploy_strategy: "file"` components, which deploy from the checkout itself by design.
 - Every local-build safety guard (uncommitted changes, source freshness, unreleased-commit gaps) still applies to any component that *does* build locally — checkout-less resolution only ever exempts a component that already resolves to a release asset.
 
+## Monorepo components from release assets
+
+A project can install its checked-out components from their own published releases instead of building the checkout. Declare it in the project config so unattended runs need no extra flags:
+
+```json
+{ "deploy_source": "release" }
+```
+
+For each artifact component (not `deploy_strategy: "git"` or `"file"`), a default deploy then treats the component as a [checkout-less asset deploy](#checkout-less-asset-deploy) from its repository — the component's `remote_url`, or the checkout's `origin` when that is a GitHub URL. Homeboy resolves the newest stable `<component-id>-vX.Y.Z` release, installs that release's `<build_artifact filename>` (for example `extrachill-users-v0.88.0` / `extrachill-users.zip`), and reports `deployed_ref` as the release tag and `changes` from the release changelog. A component without a GitHub repository fails before any build or remote change.
+
+`--outdated` compares the latest release version with the installed version, so a component with commits on its default branch but no newer release is current. `--version <v>` selects that component's release for `v`.
+
+An explicit source selector overrides the project setting for that run: `--ref <git-ref-or-sha>` (and `--head` / `--tagged`) builds from the checkout as before. Release-set and prepared-artifact deploys are unaffected.
+
 ## Apply order
 
 A multi-component deploy writes components one at a time. Homeboy applies them in dependency order, so a component never goes live before a component it depends on that ships in the same run. Without that ordering, the target briefly runs the new dependent against the old dependency. With no dependencies declared, the project's attachment order is kept.
