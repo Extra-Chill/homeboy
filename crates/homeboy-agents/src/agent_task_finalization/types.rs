@@ -1,3 +1,4 @@
+use homeboy_core::proof::HomeboyProof;
 use serde::{Deserialize, Serialize};
 
 use super::*;
@@ -48,10 +49,10 @@ pub struct AgentTaskPrFinalizationReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pr_url: Option<String>,
     pub changed_files: Vec<String>,
+    /// Manual/inherited check summaries, with caller-supplied status and detail.
+    /// Automatic Cook publication leaves this empty; its gate evidence is in `proof.gates`.
     pub gate_results: Vec<AgentTaskGateResult>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub normalized_gate_results: Vec<HomeboyGateResult>,
-
+    /// Shared by the publication intent and proof receipt in this report.
     pub proof: HomeboyProof,
     pub publication_intent: AgentTaskPublicationIntent,
     pub publication_proof: AgentTaskPublicationProof,
@@ -108,7 +109,6 @@ pub struct AgentTaskPublicationIntent {
     pub source_refs: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub artifact_refs: Vec<String>,
-    pub proof: HomeboyProof,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -160,7 +160,6 @@ pub struct AgentTaskPublicationProof {
     pub git_tracking: Option<AgentTaskPublicationGitTracking>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binding: Option<AgentTaskPublicationBinding>,
-    pub proof: HomeboyProof,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

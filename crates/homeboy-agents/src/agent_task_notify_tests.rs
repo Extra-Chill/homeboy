@@ -55,6 +55,10 @@ fn report(status: &str, finalization: Option<serde_json::Value>) -> AgentTaskCoo
     }
 }
 
+pub(crate) fn test_terminal_payload(finalization: serde_json::Value) -> NotifyPayload {
+    terminal_payload(&report("review_ready", Some(finalization)), None, 0)
+}
+
 fn failure_context() -> AgentTaskCookFailureContext {
     AgentTaskCookFailureContext {
         recovery_step: None,
@@ -1583,7 +1587,7 @@ fn published_cook_announces_completed_with_the_publication_revision() {
                     {"name": "lint", "status": "passed"},
                     {"name": "test", "status": "passed"}
                 ],
-                "normalized_gate_results": [{"id": "test", "name": "test", "kind": "command", "status": "passed"}],
+                "proof": {"gates": [{"id": "test", "name": "test", "kind": "command", "status": "passed"}]},
                 "publication_proof": {
                     "publication_sha": "cccccccccccccccccccccccccccccccccccccccc",
                     "target": {

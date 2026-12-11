@@ -139,8 +139,10 @@ differing input (`prompt`, `base`, or `gates`; a prompt the in-flight Cook did
 not record counts as different), and the validation error's
 `details.concurrent_task_cook` names that Cook's `cook_id`, `run_id`, `status`,
 `phase`, `differing_input`, `status_command`, and `cancel_command`. Pass
-`--allow-concurrent-task` to admit an intentional second Cook. Fanout workflow
-Cook steps own their per-item identity and are not checked.
+`--allow-concurrent-task` to admit an intentional concurrent Cook even with the
+same prompt. For an issue URL without `--head`, each launch with this flag gets
+its own derived slice head. An explicitly supplied head is left unchanged.
+Fanout workflow Cook steps own their per-item identity and are not checked.
 
 ### Workspaces
 
@@ -553,8 +555,9 @@ Pre-defined multi-step and repeating agent work (a command gate that launches a 
 - `transport.chat_state_required: false`, making Homeboy the source of truth.
 
 Runner evidence links identify individual entries. `homeboy runs evidence`
-shows their retained previews; older runs that did not retain the original
-content can only show the evidence reference and its provenance.
+loads the retained, redacted previews from the content-addressed artifact store
+on demand. Older inline previews still render; if no preview was retained,
+only the evidence reference and its provenance are available.
 
 This is the terminal/daemon-owned review surface for fleet cooking. A chat UI
 should submit, poll, render, and call these commands rather than
@@ -1993,6 +1996,10 @@ record. A rejection preserves its evidence and permits one repair continuation.
 - `finalization_outcome`: `homeboy/agent-task-pr-finalization-outcome/v1`, tying
   the terminal finalization status to publication status/action, branch refs, PR
   refs, changed files, and commit/push/publish booleans.
+
+Cook attempt records keep one `proof` with gate evidence in `proof.gates`.
+Command output still includes the proof under both publication fields and
+renders `normalized_gate_results` from `proof.gates` when gates are present.
 
 Extensions and lab runners should delegate PR creation/update and proof assembly
 to this command instead of recreating GitHub publication logic locally.

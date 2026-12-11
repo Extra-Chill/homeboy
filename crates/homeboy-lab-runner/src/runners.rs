@@ -80,7 +80,7 @@ pub use crate::{
     RunnerRequiredTool, RunnerResourceMetrics, RunnerResult, RunnerSecretEnvMigrationPlan,
     RunnerSecretIdentityInventory, RunnerSession, RunnerSessionRole, RunnerSessionState,
     RunnerSpec, RunnerStaleDaemonWarning, RunnerStaleRuntimePath, RunnerStatusReport,
-    RunnerToolRegistry, RunnerToolSpec, RunnerTransport, RunnerTunnelMode,
+    RunnerToolRegistry, RunnerToolSpec, RunnerTransport, RunnerTunnelMode, RunnerVersionSkew,
     RunnerWorkspaceApplyOptions, RunnerWorkspaceApplyOutput, RunnerWorkspaceApplyStatus,
     RunnerWorkspaceLease, RunnerWorkspaceLeaseSet, RunnerWorkspaceListEntry,
     RunnerWorkspaceListOutput, RunnerWorkspaceMaterializationPlan, RunnerWorkspacePruneEntry,

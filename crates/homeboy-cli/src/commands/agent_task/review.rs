@@ -465,6 +465,7 @@ pub(crate) fn finalize_pull_request(args: FinalizePrArgs) -> CmdResult<Value> {
     };
 
     let mut value = serde_json::to_value(&report).unwrap_or(Value::Null);
+    homeboy::agents::agent_task_finalization::render_finalization_report(&mut value);
     value["handoff"] = finalization_handoff(report.status.as_str(), report.pr_url.as_deref());
 
     Ok((value, exit_code))
@@ -3295,6 +3296,12 @@ esac
             let preflight = dispatch_agent_task(&manual_argv);
             assert_eq!(preflight["status"], "validated");
             assert_eq!(preflight["normalized_gate_results"][0]["status"], "passed");
+            assert_eq!(
+                preflight["normalized_gate_results"],
+                preflight["proof"]["gates"]
+            );
+            assert_eq!(preflight["publication_intent"]["proof"], preflight["proof"]);
+            assert_eq!(preflight["publication_proof"]["proof"], preflight["proof"]);
             assert_eq!(
                 preflight["verification"]["targeted_checks_run"][0],
                 "test \"$(cat feature.txt)\" = feature"

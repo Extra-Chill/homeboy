@@ -115,8 +115,9 @@ pub(crate) fn link_latest_executor_evidence(
     }
 }
 
-/// Save bounded redacted content while the producer still owns these files.
-/// Only refs linked by Homeboy above are opened, never provider-supplied refs.
+/// Capture bounded, redacted previews while the producer still owns the files.
+/// The runner result carries these previews across Lab roots; the run store
+/// externalizes them on commit. Only refs linked by Homeboy above are opened.
 fn retain_generated_runner_evidence(outcome: &mut AgentTaskOutcome, first_generated_ref: usize) {
     let snapshots: serde_json::Map<String, Value> = outcome.evidence_refs[first_generated_ref..]
         .iter()

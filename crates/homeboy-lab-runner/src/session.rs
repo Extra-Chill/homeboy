@@ -598,6 +598,83 @@ pub struct RunnerStatusReport {
     pub session_path: String,
 }
 
+/// Release skew between the controller CLI and the runner daemon. This is
+/// independent of whether the daemon matches its configured build.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RunnerVersionSkew {
+    pub state: RunnerVersionSkewState,
+    pub controller_version: String,
+    pub daemon_version: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunnerVersionSkewState {
+    None,
+    ControllerBehind,
+    DaemonBehind,
+}
+
+impl RunnerVersionSkew {
+    pub fn is_skewed(&self) -> bool {
+        !matches!(self.state, RunnerVersionSkewState::None)
+    }
+
+    pub fn next_action(&self, runner_id: &str) -> Option<String> {
+        match self.state {
+            RunnerVersionSkewState::None => None,
+            RunnerVersionSkewState::ControllerBehind => Some("homeboy upgrade".to_string()),
+            RunnerVersionSkewState::DaemonBehind => Some(format!(
+                "homeboy runner refresh-homeboy {}",
+                homeboy_engine_primitives::shell::shell_arg(runner_id)
+            )),
+        }
+    }
+}
+
+impl std::fmt::Display for RunnerVersionSkew {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (state, relation) = match self.state {
+            RunnerVersionSkewState::None => return f.write_str("none"),
+            RunnerVersionSkewState::ControllerBehind => ("controller_behind", '<'),
+            RunnerVersionSkewState::DaemonBehind => ("daemon_behind", '>'),
+        };
+        write!(
+            f,
+            "{state} ({} {relation} {})",
+            self.controller_version, self.daemon_version
+        )
+    }
+}
+
+impl RunnerStatusReport {
+    pub fn version_skew(&self) -> Option<RunnerVersionSkew> {
+        let controller_version = homeboy_product_identity::product_version();
+        let daemon_version = self
+            .daemon_freshness
+            .as_ref()
+            .and_then(|freshness| freshness.daemon_version.as_deref())
+            .or_else(|| {
+                // Compact multi-runner status only reads persisted sessions.
+                self.session
+                    .as_ref()
+                    .filter(|session| self.connected && session.remote_daemon_lease_id.is_some())
+                    .map(|session| session.homeboy_version.as_str())
+            })?;
+        let state = match homeboy_core::build_identity::compare(controller_version, daemon_version)?
+        {
+            std::cmp::Ordering::Equal => RunnerVersionSkewState::None,
+            std::cmp::Ordering::Less => RunnerVersionSkewState::ControllerBehind,
+            std::cmp::Ordering::Greater => RunnerVersionSkewState::DaemonBehind,
+        };
+        Some(RunnerVersionSkew {
+            state,
+            controller_version: controller_version.to_string(),
+            daemon_version: daemon_version.to_string(),
+        })
+    }
+}
+
 impl Serialize for RunnerStatusReport {
     fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
     where
@@ -606,10 +683,11 @@ impl Serialize for RunnerStatusReport {
         // Serialize the captured observation only. Reading runner state again
         // here would create a second point-in-time truth while rendering an
         // already observed status.
-        let mut state = serializer.serialize_struct("RunnerStatusReport", 18)?;
+        let mut state = serializer.serialize_struct("RunnerStatusReport", 19)?;
         state.serialize_field("runner_id", &self.runner_id)?;
         state.serialize_field("connected", &self.connected)?;
         state.serialize_field("state", &self.state)?;
+        state.serialize_field("skew", &self.version_skew())?;
         if let Some(session) = &self.session {
             state.serialize_field("session", session)?;
         }

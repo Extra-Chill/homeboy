@@ -1343,6 +1343,75 @@ fn moved_target_finalizes_after_green_reverification() {
     );
 }
 
+#[test]
+fn finalization_stores_one_proof_and_renders_reverified_gates() {
+    homeboy_core::test_support::with_isolated_home(|_| {
+        let store = ambient_store().unwrap();
+        let mut options = durable_options();
+        options.gate_results.clear(); // Automatic Cook uses normalized gates only.
+        let run_id = options.run_id.clone();
+        let plan = AgentTaskPlan::new("finalization-plan", Vec::new());
+        crate::agent_task_lifecycle::submit_plan_in_store(&store, &plan, Some(&run_id)).unwrap();
+        let mut backend = moved_target_backend(HomeboyGateStatus::Passed, "cargo test passed");
+        backend.remote_ref_unchanged = Some("reverified-sha".to_string());
+        let gates = &mut backend.reverified.as_mut().unwrap().gate_results;
+        for (id, name) in [("reverified-lint", "lint"), ("reverified-build", "build")] {
+            gates.push(HomeboyGateResult::new(
+                id,
+                name,
+                HomeboyGateKind::Command,
+                HomeboyGateStatus::Passed,
+            ));
+        }
+        let expected_gates = serde_json::to_value(&*gates).unwrap();
+        let report = super::finalize_pr_with_backend(options, &mut backend, &store).unwrap();
+        let proof_id = report.proof.id.clone();
+        crate::agent_task_lifecycle::record_cook_finalization_in_store(
+            &store,
+            &run_id,
+            serde_json::to_value(report).unwrap(),
+        )
+        .unwrap();
+
+        let record = store.read_record(&run_id).unwrap();
+        let stored =
+            crate::agent_task_service::recorded_finalization_receipt(&record.metadata).unwrap();
+        let json = stored.to_string();
+        assert_eq!(json.matches(&proof_id).count(), 1);
+        for gate in expected_gates.as_array().unwrap() {
+            assert_eq!(json.matches(gate["id"].as_str().unwrap()).count(), 1);
+        }
+        assert_eq!(stored["proof"]["gates"], expected_gates);
+        assert!(
+            crate::agent_task_service::publication_receipt(stored)
+                .revision
+                .unwrap()
+                .verification_passed
+        );
+
+        let mut rendered = stored.clone();
+        render_finalization_report(&mut rendered);
+        assert_eq!(rendered["normalized_gate_results"], expected_gates);
+        assert_eq!(rendered["publication_intent"]["proof"], stored["proof"]);
+        assert_eq!(rendered["publication_proof"]["proof"], stored["proof"]);
+        assert_eq!(
+            serde_json::from_value::<AgentTaskPrFinalizationReport>(rendered.clone()).unwrap(),
+            serde_json::from_value::<AgentTaskPrFinalizationReport>(stored.clone()).unwrap()
+        );
+
+        let payload = crate::agent_task_notify::test_terminal_payload(stored.clone());
+        let legacy_payload = crate::agent_task_notify::test_terminal_payload(rendered);
+        assert_eq!(
+            serde_json::to_value(&payload).unwrap(),
+            serde_json::to_value(legacy_payload).unwrap()
+        );
+        assert!(payload
+            .facts
+            .iter()
+            .any(|fact| fact.label == "Gates" && fact.value == "3/3 passed"));
+    });
+}
+
 /// #20338: a candidate cooked on an existing PR head whose head branch has not
 /// moved fast-forwards that branch even though the PR's base branch moved. It
 /// is neither re-verified against the base branch nor reported as red gates.

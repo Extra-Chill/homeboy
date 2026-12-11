@@ -1521,7 +1521,13 @@ pub(super) fn run_detail(
     store: &ObservationStore,
     run_id: &str,
 ) -> homeboy::core::Result<RunDetail> {
-    let (run, artifacts) = runs_service::load_run_with_artifacts(store, run_id)?;
+    let (mut run, artifacts) = runs_service::load_run_with_artifacts(store, run_id)?;
+    if let Some(aggregate) = run.metadata_json.get_mut("agent_task_aggregate") {
+        homeboy::core::observation::store::metadata_payloads::resolve_aggregate_runner_evidence(
+            aggregate,
+            &store.artifact_root()?,
+        )?;
+    }
     let cook = crate::commands::cook_verdict::cook_verdict_for_observation_run(&run);
     let mut summary = run_summary(run.clone());
     let observation_status = cook.as_ref().map(|cook| {

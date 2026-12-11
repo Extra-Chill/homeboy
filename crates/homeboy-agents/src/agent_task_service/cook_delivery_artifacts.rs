@@ -8,7 +8,7 @@
 //!
 //! A few callers need the full artifact a delivery step recorded, because
 //! they execute it again: replaying the exact `AgentTaskPromotionReport` to
-//! finalize or resume, or handing a finalization receipt back verbatim. They read it here,
+//! finalize or resume, or replaying a stored finalization receipt. They read it here,
 //! through exactly one accessor per artifact of the record, so every remaining
 //! raw reader is explicit and greppable (`recorded_`).
 
@@ -125,7 +125,7 @@ fn holds_payload_reference(value: &Value) -> bool {
     }
 }
 
-/// The publication receipt exactly as the publisher recorded it.
+/// The stored publication receipt, before command-output expansion.
 pub fn recorded_finalization_receipt(metadata: &Value) -> Option<&Value> {
     recorded_artifact(metadata, "/finalization")
 }

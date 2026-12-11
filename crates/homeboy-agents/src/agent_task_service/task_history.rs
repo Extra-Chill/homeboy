@@ -181,6 +181,8 @@ pub struct TaskCookAdmission<'a> {
     pub gates: &'a [String],
     /// The task's default branch, from which a distinct slice head derives.
     pub slice_base: Option<&'a str>,
+    /// Admit intentionally, deriving a fresh slice when no head was supplied.
+    pub allow_concurrent_task: bool,
     pub own_cook_id: Option<&'a str>,
 }
 
@@ -206,11 +208,17 @@ pub enum TaskCookAdmissionDecision {
 ///   gates is the same Cook launched again: the decision follows it.
 /// - A conflicting Cook without `--head` whose prompt differs from every
 ///   conflicting Cook gets `<slice_base>-<prompt hash>` as its head.
+/// - An intentional concurrent launch does not follow or refuse a sibling. If
+///   no head was supplied and a slice base is available, it derives a fresh
+///   head even if no sibling is visible yet.
 /// - Otherwise the Cook is refused, naming the input that differs.
 /// - A Cook whose submission was already admitted (a pending resource
 ///   admission being replayed) passed this decision at submit and is not
 ///   re-judged, so a sibling cannot fail it later.
 pub fn admit_task_cook(request: TaskCookAdmission<'_>) -> Result<TaskCookAdmissionDecision> {
+    if request.allow_concurrent_task && (request.head.is_some() || request.slice_base.is_none()) {
+        return Ok(TaskCookAdmissionDecision::Admit(None));
+    }
     let lifecycle = AgentTaskLifecycleStore::from_environment()?;
     if request.own_cook_id.is_some_and(|own| {
         lifecycle
@@ -220,28 +228,50 @@ pub fn admit_task_cook(request: TaskCookAdmission<'_>) -> Result<TaskCookAdmissi
         return Ok(TaskCookAdmissionDecision::Admit(None));
     }
     let conflicts = in_flight_task_cooks(&lifecycle, &request)?;
-    let Some(first) = conflicts.first() else {
-        return Ok(TaskCookAdmissionDecision::Admit(None));
-    };
-    if let Some(same) = conflicts
-        .iter()
-        .find(|cook| differing_input(cook, &request).is_none())
-    {
-        return Ok(TaskCookAdmissionDecision::AlreadyRunning(
-            already_running_cook(request.task_url, same.status.clone()),
-        ));
+    if !request.allow_concurrent_task {
+        if conflicts.is_empty() {
+            return Ok(TaskCookAdmissionDecision::Admit(None));
+        }
+        if let Some(same) = conflicts
+            .iter()
+            .find(|cook| differing_input(cook, &request).is_none())
+        {
+            return Ok(TaskCookAdmissionDecision::AlreadyRunning(
+                already_running_cook(request.task_url, same.status.clone()),
+            ));
+        }
     }
-    if let (None, Some(prompt), Some(base)) = (request.head, request.prompt_ref, request.slice_base)
-    {
-        let distinct = |cook: &InFlightTaskCook| {
-            cook.slice
+    if let (None, Some(base)) = (request.head, request.slice_base) {
+        let slice_head = |suffix: &str| format!("{base}-{suffix}");
+        let head = if request.allow_concurrent_task {
+            // Launches can race before either is recorded, even with the same
+            // prompt. Give each an independent identity.
+            Some(loop {
+                let head = slice_head(&uuid::Uuid::new_v4().simple().to_string()[..8]);
+                if !conflicts
+                    .iter()
+                    .any(|cook| cook.slice.head.as_deref().map(str::trim) == Some(head.as_str()))
+                {
+                    break head;
+                }
+            })
+        } else {
+            request
                 .prompt_ref
-                .as_deref()
-                .is_some_and(|existing| existing != prompt)
+                .filter(|prompt| {
+                    conflicts.iter().all(|cook| {
+                        cook.slice
+                            .prompt_ref
+                            .as_deref()
+                            .is_some_and(|existing| existing != *prompt)
+                    })
+                })
+                .map(|prompt| {
+                    let hash = prompt.strip_prefix("sha256:").unwrap_or(prompt);
+                    slice_head(&hash[..hash.len().min(8)])
+                })
         };
-        if conflicts.iter().all(distinct) {
-            let hash = prompt.strip_prefix("sha256:").unwrap_or(prompt);
-            let head = format!("{base}-{}", &hash[..hash.len().min(8)]);
+        if let Some(head) = head {
             return match admit_task_cook(TaskCookAdmission {
                 head: Some(&head),
                 ..request
@@ -253,6 +283,9 @@ pub fn admit_task_cook(request: TaskCookAdmission<'_>) -> Result<TaskCookAdmissi
             };
         }
     }
+    let Some(first) = conflicts.first() else {
+        return Ok(TaskCookAdmissionDecision::Admit(None));
+    };
     let existing = conflicts
         .iter()
         .find(|cook| cook.slice.prompt_ref.as_deref() == request.prompt_ref)

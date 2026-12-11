@@ -1235,6 +1235,8 @@ pub trait CookRecoveryPerformer {
                     "review_ready" | "draft_published" | "succeeded_partial" | "validated"
                 )
             });
+        let mut value = value;
+        crate::agent_task_finalization::render_finalization_report(&mut value);
         Ok((value, i32::from(!success)))
     }
 }

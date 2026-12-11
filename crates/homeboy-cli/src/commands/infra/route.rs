@@ -263,15 +263,11 @@ pub(crate) fn route_after_parse_with_provenance(
     // a local fallback.
     let preflight = authoritative_preflight()?;
     let lab_readiness = preflight.lab_readiness.as_ref();
-    let inferred_runner_id = supports_lab
-        .then(|| {
-            preflight
-                .placement
-                .runner
-                .as_ref()
-                .map(|runner| runner.runner_id.clone())
-        })
-        .flatten();
+    let inferred_runner_id = if supports_lab {
+        selected_lab_runner(&preflight.placement)
+    } else {
+        None
+    };
     if cook_requires_unmaterialized_admission(cli, &preflight) {
         // Persist before provider execution. The scoped replay selector owns
         // ready-runner admission after this durable boundary.
@@ -298,7 +294,7 @@ pub(crate) fn route_after_parse_with_provenance(
     if fanout_batch_awaits_lab_admission(
         &cli.command,
         cli.placement,
-        inferred_runner_id.as_deref(),
+        inferred_runner_id,
         lab_readiness,
     ) {
         return Ok(None);
@@ -310,7 +306,7 @@ pub(crate) fn route_after_parse_with_provenance(
     if let Some(error) = split_placement_lab_runner_unavailable_error(
         &cli.command,
         cli.placement,
-        inferred_runner_id.as_deref(),
+        inferred_runner_id,
         lab_readiness,
     ) {
         return Err(error);
@@ -333,7 +329,7 @@ pub(crate) fn route_after_parse_with_provenance(
     // Cooks must resolve provider ownership before the launcher can acknowledge
     // or observe them. Auto without a runner is a local provider placement and
     // needs the same daemon-owned supervision as explicit local execution.
-    if needs_provider_resolved_cook_interception(cli, inferred_runner_id.as_deref()) {
+    if needs_provider_resolved_cook_interception(cli, inferred_runner_id) {
         let provider_placement = if inferred_runner_id.is_some() {
             "lab"
         } else {
@@ -345,20 +341,15 @@ pub(crate) fn route_after_parse_with_provenance(
             output_file,
             false,
             Some(provider_placement),
-            inferred_runner_id.as_deref(),
+            inferred_runner_id,
         )? {
             return Ok(Some(exit_code));
         }
     }
 
-    if let Some(exit_code) = run_split_placement_cook(
-        cli,
-        &normalized_args,
-        output_file,
-        inferred_runner_id.as_deref(),
-        &preflight.placement,
-        provenance,
-    )? {
+    if let Some(exit_code) =
+        run_split_placement_cook(cli, output_file, &preflight.placement, provenance)?
+    {
         return Ok(Some(exit_code));
     }
 
@@ -2785,19 +2776,9 @@ pub(crate) fn execute_admitted_cook_arguments(
         crate::cli_runtime::execution_step_cook_preflight(&cli, &argv, selected_runner.as_deref())?;
     // The Cook report is returned with its exit code so the execution step can
     // publish the report's declared failure as its own cause (#19411).
-    if let Some(reported) = run_split_placement_cook_with_runtime(
-        &cli,
-        None,
-        preflight
-            .placement
-            .runner
-            .as_ref()
-            .map(|runner| runner.runner_id.as_str()),
-        &preflight.placement,
-        None,
-        None,
-        None,
-    )? {
+    if let Some(reported) =
+        run_split_placement_cook_with_runtime(&cli, None, &preflight.placement, None, None, None)?
+    {
         return Ok(reported);
     }
     let Commands::AgentTask(args) = cli.command else {
@@ -3265,34 +3246,33 @@ fn reject_contradictory_cook_arguments(cli: &Cli) -> homeboy::core::Result<()> {
     Ok(())
 }
 
+fn selected_lab_runner(
+    directive: &homeboy::core::parsed_command_preflight::PlacementDirective,
+) -> Option<&str> {
+    directive
+        .runner
+        .as_ref()
+        .filter(|_| directive.selected == homeboy_lab_contract::EffectiveExecutionPlacement::Lab)
+        .map(|runner| runner.runner_id.as_str())
+}
+
 /// Cook owns controller-local target resolution, promotion, gates, retries, and
 /// finalization. Its provider attempt is the only portable unit: a materialized
 /// typed run-plan that mirrors its aggregate and artifacts back into the same
 /// durable attempt record before this controller resumes.
 fn run_split_placement_cook(
     cli: &Cli,
-    _normalized_args: &[String],
     output_file: Option<&str>,
-    runner_id: Option<&str>,
     directive: &homeboy::core::parsed_command_preflight::PlacementDirective,
     provenance: Option<&crate::cli_surface::CommandArgumentProvenance>,
 ) -> homeboy::core::Result<Option<i32>> {
-    run_split_placement_cook_with_runtime(
-        cli,
-        output_file,
-        runner_id,
-        directive,
-        provenance,
-        None,
-        None,
-    )
-    .map(|reported| reported.map(|(_, exit_code)| exit_code))
+    run_split_placement_cook_with_runtime(cli, output_file, directive, provenance, None, None)
+        .map(|reported| reported.map(|(_, exit_code)| exit_code))
 }
 
 fn run_split_placement_cook_with_runtime(
     cli: &Cli,
     output_file: Option<&str>,
-    runner_id: Option<&str>,
     directive: &homeboy::core::parsed_command_preflight::PlacementDirective,
     provenance: Option<&crate::cli_surface::CommandArgumentProvenance>,
     dispatcher_override: Option<
@@ -3316,7 +3296,7 @@ fn run_split_placement_cook_with_runtime(
     if cli.placement == homeboy::cli_surface::Placement::Local {
         return Ok(None);
     }
-    let Some(runner_id) = runner_id else {
+    let Some(runner_id) = selected_lab_runner(directive) else {
         if cli.detach_after_handoff() {
             return Err(Error::validation_invalid_argument(
                 "runner",
@@ -3659,42 +3639,47 @@ impl crate::agents::agent_task_service::AgentTaskCookAttemptDispatcher
                     );
                 }
             });
-            let outcome = await_controller_lab_admission(run_id, &self.runner_id, || {
-                Ok(lab_routing::dispatch_lab_offload(
-                    LabRoutingRequest {
-                        placement_decision: placement_decision.clone(),
-                        command: lab_offload_command(&provider_cli.command)?,
-                        normalized_args: &provider_args,
-                        explicit_runner: Some(&self.runner_id),
-                        placement: homeboy::cli_surface::Placement::Lab,
-                        allow_local_fallback: self.allow_local_fallback,
-                        allow_dirty_lab_workspace: self.allow_dirty_lab_workspace,
-                        skip_deps_hydration: self.skip_deps_hydration,
-                        delete_workspace_on_failure: false,
-                        capture_patch: false,
-                        mutation_flag: None,
-                        timeout: None,
-                        placement_outcome_target: Some(
-                            ExecutionPlacementOutcomeTarget::AgentTaskLifecycle { run_id },
-                        ),
-                        detach_after_handoff: self.detach_after_handoff,
-                        output_file_requested: false,
-                        read_only_polling: false,
-                        require_controller_git_bundle: false,
-                        local_output_file: None,
-                        durable_agent_task_plan: Some(&durable_agent_task_plan),
-                        durable_run_id: None,
-                        // A retry's baseline is controller-owned capability, not plan
-                        // data. Stage that exact clean checkout; never substitute the
-                        // controller's original workspace during nested Lab dispatch.
-                        source_path: source_path.as_deref(),
-                        expected_source_snapshot_identity: None,
-                        verified_cook_baseline: verified_cook_baseline.as_ref(),
-                        job_overrides: self.job_overrides.clone(),
-                    },
-                    Some(&self.runner_id),
-                ))
-            });
+            let outcome = await_controller_lab_admission(
+                run_id,
+                &self.runner_id,
+                &placement_decision,
+                |decision| {
+                    Ok(lab_routing::dispatch_lab_offload(
+                        LabRoutingRequest {
+                            placement_decision: decision.clone(),
+                            command: lab_offload_command(&provider_cli.command)?,
+                            normalized_args: &provider_args,
+                            explicit_runner: Some(&self.runner_id),
+                            placement: homeboy::cli_surface::Placement::Lab,
+                            allow_local_fallback: self.allow_local_fallback,
+                            allow_dirty_lab_workspace: self.allow_dirty_lab_workspace,
+                            skip_deps_hydration: self.skip_deps_hydration,
+                            delete_workspace_on_failure: false,
+                            capture_patch: false,
+                            mutation_flag: None,
+                            timeout: None,
+                            placement_outcome_target: Some(
+                                ExecutionPlacementOutcomeTarget::AgentTaskLifecycle { run_id },
+                            ),
+                            detach_after_handoff: self.detach_after_handoff,
+                            output_file_requested: false,
+                            read_only_polling: false,
+                            require_controller_git_bundle: false,
+                            local_output_file: None,
+                            durable_agent_task_plan: Some(&durable_agent_task_plan),
+                            durable_run_id: None,
+                            // A retry's baseline is controller-owned capability, not plan
+                            // data. Stage that exact clean checkout; never substitute the
+                            // controller's original workspace during nested Lab dispatch.
+                            source_path: source_path.as_deref(),
+                            expected_source_snapshot_identity: None,
+                            verified_cook_baseline: verified_cook_baseline.as_ref(),
+                            job_overrides: self.job_overrides.clone(),
+                        },
+                        Some(&self.runner_id),
+                    ))
+                },
+            );
             let _ = heartbeat_stop.send(());
             outcome
         });
@@ -3762,12 +3747,30 @@ impl crate::agents::agent_task_service::AgentTaskCookAttemptDispatcher
 /// (#17765). A `RunLocal` fallback means no Lab runner was eligible; a
 /// controller-owned attempt cannot run on the controller, so it waits for
 /// runner eligibility the same way rather than failing as invalid input
-/// (#20467).
+/// (#20467). This only applies after validating that the handoff decision
+/// actually selects the target Lab runner.
 fn await_controller_lab_admission(
     run_id: &str,
     runner_id: &str,
-    mut dispatch: impl FnMut() -> homeboy::core::Result<homeboy::core::Result<LabRouteOutcome>>,
+    decision: &homeboy_lab_contract::ExecutionPlacementDecision,
+    mut dispatch: impl FnMut(
+        &homeboy_lab_contract::ExecutionPlacementDecision,
+    ) -> homeboy::core::Result<homeboy::core::Result<LabRouteOutcome>>,
 ) -> homeboy::core::Result<LabRouteOutcome> {
+    if decision.selected != homeboy_lab_contract::EffectiveExecutionPlacement::Lab
+        || decision
+            .runner
+            .as_ref()
+            .map(|runner| runner.runner_id.as_str())
+            != Some(runner_id)
+    {
+        return Err(Error::validation_invalid_argument(
+            "execution_placement_decision",
+            format!("controller-owned Lab handoff requires a Lab placement decision for runner `{runner_id}`"),
+            Some(run_id.to_string()),
+            None,
+        ));
+    }
     agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?.mutate_record(
         run_id,
         |record| {
@@ -3789,7 +3792,7 @@ fn await_controller_lab_admission(
                 });
             }
         },
-        || match dispatch()? {
+        || match dispatch(decision)? {
             Ok(LabRouteOutcome::RunLocal) => {
                 Err(controller_attempt_runner_unavailable(run_id, runner_id))
             }
@@ -3827,13 +3830,16 @@ fn finalize_replacement_attempt(
     source_path: Option<&Path>,
 ) -> homeboy_lab_contract::ExecutionPlacementDecision {
     let mut directive = homeboy::core::parsed_command_preflight::PlacementDirective::from(prior);
+    // This dispatcher already owns a Lab route. Rebinding the runner on a
+    // replayed local decision must also replace the selected placement.
+    directive.selected = homeboy_lab_contract::EffectiveExecutionPlacement::Lab;
     directive.runner = Some(homeboy_lab_contract::ExecutionPlacementRunnerSelection {
         runner_id: runner_id.to_string(),
         source: prior
             .runner
             .as_ref()
             .map(|runner| runner.source)
-            .unwrap_or(homeboy_lab_contract::RunnerSelectionSource::Explicit),
+            .unwrap_or(homeboy_lab_contract::RunnerSelectionSource::Policy),
     });
     directive.finalize(homeboy_lab_contract::ExecutionPlacementIdentity {
         repository: source_path
@@ -3910,11 +3916,28 @@ fn offer_routed_placement(
     run_id: &str,
     decision: &homeboy_lab_contract::ExecutionPlacementDecision,
 ) -> homeboy::core::Result<()> {
-    agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?.adopt_execution_placement(
+    if !decision.is_valid() {
+        return Err(Error::validation_invalid_argument(
+            "execution_placement_decision",
+            "the routed placement decision is invalid",
+            Some(run_id.to_string()),
+            None,
+        ));
+    }
+    let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
+    if !store.adopt_execution_placement(
         run_id,
         decision,
         agent_task_lifecycle::ExecutionPlacementSource::Route,
-    )?;
+    )? && store.read_record(run_id)?.execution_placement_decision() != Some(decision)
+    {
+        return Err(Error::validation_invalid_argument(
+            "execution_placement_decision",
+            "the routed placement does not match the durable attempt decision",
+            Some(run_id.to_string()),
+            None,
+        ));
+    }
     Ok(())
 }
 

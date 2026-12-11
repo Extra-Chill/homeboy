@@ -543,7 +543,14 @@ fn terminal_reuse_outcome(
         return Ok(None);
     }
     let aggregate = match store.read_aggregate(&existing.run_id) {
-        Ok(aggregate) => crate::agent_task_artifacts::reviewer_facing_aggregate(&aggregate),
+        Ok(mut aggregate) => {
+            // Reused run-plan results can be sent back to a Lab controller.
+            crate::agent_task_artifacts::resolve_aggregate_runner_evidence(
+                &mut aggregate,
+                &store.artifact_root(),
+            )?;
+            crate::agent_task_artifacts::reviewer_facing_aggregate(&aggregate)
+        }
         Err(_) => {
             return Err(Error::validation_invalid_argument(
                 "run_id",

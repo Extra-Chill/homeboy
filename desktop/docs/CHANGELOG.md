@@ -6,6 +6,11 @@ The desktop app currently shells out to the standalone Rust CLI (`homeboy`) for 
 
 For current behavior, prefer the code and other documentation (for example `docs/CLI.md`).
 
+## [0.17.0] - 2026-12-11
+
+### Added
+- report controller and daemon version skew
+
 ## [0.16.2] - 2026-12-07
 
 ### Fixed

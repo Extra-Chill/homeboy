@@ -455,6 +455,8 @@ pub(crate) fn preflight_continue_cook(args: CookContinueArgs) -> CmdResult<Value
                 "state": "Absent",
                 "rearm": args.rearm,
             }));
+            let mut finalization = finalization.clone();
+            homeboy::agents::agent_task_finalization::render_finalization_report(&mut finalization);
             return Ok((
                 serde_json::json!({
                     "schema": "homeboy/agent-task-cook-continuation-preflight/v1",
@@ -768,6 +770,8 @@ pub(super) fn cook_finalization_receipt_preflight_report(
     phases: Vec<Value>,
     finalization: &Value,
 ) -> (Value, i32) {
+    let mut finalization = finalization.clone();
+    homeboy::agents::agent_task_finalization::render_finalization_report(&mut finalization);
     let status = finalization["status"].as_str().unwrap_or("unknown");
     let replay_succeeded = matches!(
         status,

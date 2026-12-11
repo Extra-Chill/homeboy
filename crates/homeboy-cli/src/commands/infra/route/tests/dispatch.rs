@@ -2531,9 +2531,7 @@ fn explicit_local_cook_does_not_enter_lab_attempt_dispatch() {
 
     assert!(run_split_placement_cook(
         &cli,
-        &[],
         None,
-        Some("homeboy-lab"),
         &crate::cli_runtime::placement_directive(&cli, Some("homeboy-lab"), false),
         None,
     )
@@ -2557,8 +2555,6 @@ fn detached_cook_without_a_lab_runner_does_not_fall_back_to_local_execution() {
 
     let error = run_split_placement_cook(
         &cli,
-        &[],
-        None,
         None,
         &crate::cli_runtime::placement_directive(&cli, None, false),
         None,
@@ -3297,7 +3293,6 @@ fn cook_admission_and_handoff_validate_before_destination_io() {
             let handoff = run_split_placement_cook_with_runtime(
                 &cli,
                 None,
-                Some("fixture-lab"),
                 &crate::cli_runtime::placement_directive(&cli, Some("fixture-lab"), false),
                 None,
                 None,
@@ -4443,6 +4438,43 @@ fn global_lab_placement_on_cook_batch_places_children_and_never_offloads_the_con
     );
 }
 
+#[test]
+fn auto_cook_lab_route_replaces_replayed_local_placement() {
+    crate::test_support::with_isolated_home(|_| {
+        let run_id = "cook-lab-placement-mismatch";
+        let runner_id = "homeboy-lab";
+        let cli = Cli::parse_from(["homeboy", "--placement", "auto", "project", "status"]);
+        let local =
+            fixture_preflight_decision(&cli, None, "task", None).expect("automatic local decision");
+        let mut plan = homeboy::agents::agent_task_schedule::AgentTaskPlan::new(run_id, vec![]);
+        agent_task_lifecycle::submit_plan(&plan, Some(run_id)).expect("stage attempt");
+        offer_routed_placement(run_id, &local).expect("record local decision");
+
+        let error = super::await_controller_lab_admission(run_id, runner_id, &local, |_| {
+            panic!("admission must reject local placement before dispatch")
+        })
+        .expect_err("local placement is not runner ineligibility");
+        assert_eq!(
+            error.code,
+            homeboy::core::ErrorCode::ValidationInvalidArgument
+        );
+
+        let decision = resolve_cook_attempt_placement_decision(
+            &mut plan, run_id, &local, runner_id, "task", None,
+        )
+        .expect("replace the local decision on the Lab route");
+        assert_eq!(
+            decision.selected,
+            homeboy_lab_contract::EffectiveExecutionPlacement::Lab
+        );
+        assert_eq!(decision.requested, local.requested);
+        assert!(decision.is_valid());
+        offer_routed_placement(run_id, &decision).expect("record the Lab decision");
+        let record = agent_task_lifecycle::exact_record(run_id).expect("read attempt");
+        assert_eq!(record.execution_placement_decision(), Some(&decision));
+    });
+}
+
 /// #20467: a Lab offload that falls back to `RunLocal` because no runner is
 /// eligible leaves the controller-owned attempt waiting, and the same attempt
 /// is admitted once the runner is eligible again, without `agent-task recover`.
@@ -4462,25 +4494,29 @@ fn controller_owned_agent_task_attempt_waits_for_lab_runner_eligibility() {
         );
         agent_task_lifecycle::submit_plan(&plan, Some(run_id)).expect("stage attempt");
 
+        let cli = Cli::parse_from(["homeboy", "--runner", "homeboy-lab", "project", "status"]);
+        let decision = fixture_preflight_decision(&cli, Some("homeboy-lab"), "task", None)
+            .expect("Lab placement");
         let mut offers = 0;
         let mut waiting_record = None;
-        let outcome = super::await_controller_lab_admission(run_id, "homeboy-lab", || {
-            offers += 1;
-            if offers == 1 {
-                // Lab is momentarily ineligible: offload falls back to local.
-                return Ok(Ok(LabRouteOutcome::RunLocal));
-            }
-            waiting_record = Some(agent_task_lifecycle::exact_record(run_id).expect("record"));
-            Ok(Ok(LabRouteOutcome::InFlight(
-                homeboy::core::lab_routing::LabRouteOutput {
-                    stdout: String::new(),
-                    stderr: String::new(),
-                    exit_code: 0,
-                    output_file_content: None,
-                },
-            )))
-        })
-        .expect("attempt is admitted once the runner is eligible again");
+        let outcome =
+            super::await_controller_lab_admission(run_id, "homeboy-lab", &decision, |_| {
+                offers += 1;
+                if offers == 1 {
+                    // Lab is momentarily ineligible: offload falls back to local.
+                    return Ok(Ok(LabRouteOutcome::RunLocal));
+                }
+                waiting_record = Some(agent_task_lifecycle::exact_record(run_id).expect("record"));
+                Ok(Ok(LabRouteOutcome::InFlight(
+                    homeboy::core::lab_routing::LabRouteOutput {
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        exit_code: 0,
+                        output_file_content: None,
+                    },
+                )))
+            })
+            .expect("attempt is admitted once the runner is eligible again");
 
         assert!(matches!(outcome, LabRouteOutcome::InFlight(_)));
         assert_eq!(offers, 2, "the same attempt is re-offered after the wait");

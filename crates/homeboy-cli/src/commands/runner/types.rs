@@ -158,6 +158,7 @@ pub struct RunnerOperatorSummary {
     pub identity: String,
     pub state: String,
     pub risk: Vec<String>,
+    pub skew: Option<homeboy::runner::RunnerVersionSkew>,
     pub next_action: String,
 }
 
@@ -172,6 +173,7 @@ pub struct RunnerInventorySummary {
     pub admission_state: String,
     pub concurrency: RunnerInventoryConcurrency,
     pub drift: String,
+    pub skew: Option<homeboy::runner::RunnerVersionSkew>,
     pub next_action: String,
     pub evidence: RunnerInventoryEvidence,
 }
