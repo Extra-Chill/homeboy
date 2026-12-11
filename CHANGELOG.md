@@ -4,6 +4,13 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.546.1] - 2026-12-11
+
+### Fixed
+- decide the publication target from recorded publication state and refuse when the PR head cannot be observed
+- do not treat the pushed publication branch as upstream in the delta-equivalence check
+- report baseline_red stops with the red gate and base in status, diagnose and workflow items
+
 ## [0.546.0] - 2026-12-11
 
 ### Added
