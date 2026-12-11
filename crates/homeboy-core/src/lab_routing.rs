@@ -223,7 +223,7 @@ pub struct LabRouteOutput {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LabRouteOutcome {
     /// The command should continue executing locally on the controller.
-    RunLocal,
+    RunLocal(crate::lab_offload::LabLocalFallback),
     /// The command was handed to a runner and is still in flight.
     InFlight(LabRouteOutput),
     /// The command was offloaded to a runner; render the captured output.
@@ -258,11 +258,13 @@ fn lab_offload_outcome_to_route_outcome(
     preserve_result_payload: bool,
 ) -> Result<LabRouteOutcome> {
     match outcome? {
-        crate::lab_offload::LabOffloadOutcome::RunLocal { messages, .. } => {
+        crate::lab_offload::LabOffloadOutcome::RunLocal {
+            fallback, messages, ..
+        } => {
             for message in messages {
                 eprintln!("{message}");
             }
-            Ok(LabRouteOutcome::RunLocal)
+            Ok(LabRouteOutcome::RunLocal(fallback))
         }
         crate::lab_offload::LabOffloadOutcome::Offloaded {
             stdout,
@@ -1326,6 +1328,12 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(outcome, LabRouteOutcome::RunLocal);
+        assert_eq!(
+            outcome,
+            LabRouteOutcome::RunLocal(crate::lab_offload::LabLocalFallback {
+                reason: "canonical_local_placement".into(),
+                transient: false,
+            })
+        );
     }
 }

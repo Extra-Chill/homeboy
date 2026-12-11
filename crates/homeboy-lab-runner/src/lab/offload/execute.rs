@@ -341,8 +341,7 @@ pub fn execute_lab_offload(request: LabOffloadRequest<'_>) -> Result<LabOffloadO
                         .verifies_outcome(homeboy_lab_contract::EffectiveExecutionPlacement::Local)
                         && matches!(selection.source, LabRunnerSelectionSource::Default)
                     {
-                        let fallback_reason =
-                            LocalFallbackReason::RunnerUnavailable(&error.message);
+                        let fallback_reason = LocalFallbackReason::RunnerUnavailable(&error);
                         let reason = fallback_reason.diagnostic();
                         observation.set_fallback_reason(&reason);
                         record_local_outcome(&request)?;
@@ -366,7 +365,8 @@ pub fn execute_lab_offload(request: LabOffloadRequest<'_>) -> Result<LabOffloadO
                 PlanStep::ready("lab.connect_runner", "lab.connect_runner").build(),
             );
         }
-        LabRunnerPreparation::FallBackLocal { reason } => {
+        LabRunnerPreparation::FallBackLocal { fallback } => {
+            let reason = &fallback.reason;
             plan = with_step(
                 plan,
                 homeboy_core::plan::PlanStepBuilder::new(
@@ -399,7 +399,7 @@ pub fn execute_lab_offload(request: LabOffloadRequest<'_>) -> Result<LabOffloadO
             }
             if placement == homeboy_lab_contract::Placement::Lab {
                 return Err(local_execution_denied_error(
-                    &reason,
+                    reason,
                     Some(&selection.runner_id),
                 ));
             }
@@ -407,18 +407,18 @@ pub fn execute_lab_offload(request: LabOffloadRequest<'_>) -> Result<LabOffloadO
                 return Err(selected_runner_fallback_error(
                     &selection,
                     "Lab offload selected a runner but could not prepare it for remote execution",
-                    &reason,
+                    reason,
                     vec![format!(
                         "Reconnect runner `{}` before retrying Lab offload.",
                         selection.runner_id
                     )],
                 ));
             }
-            observation.set_fallback_reason(&reason);
+            observation.set_fallback_reason(reason);
             record_local_outcome(&request)?;
             return Ok(run_local(
                 plan,
-                LocalFallbackReason::PreparationFailed(&reason),
+                LocalFallbackReason::PreparationFailed(&fallback),
                 LocalFallbackContext {
                     source: Some(selection.source.metadata_value()),
                     runner_id: Some(&selection.runner_id),

@@ -1,7 +1,9 @@
 //! Local-run fallback and unsupported-command diagnostics for Lab offload.
 
 use crate::lab_offload_metadata_with_workspace_mapping;
+use homeboy_core::lab_offload::LabLocalFallback;
 use homeboy_core::plan::HomeboyPlan;
+use homeboy_core::substrate_wait::TRANSIENT_ADMISSION_REASONS;
 use homeboy_core::Error;
 
 use super::offload::{attach_offload_selection, LabOffloadOutcome, OffloadObservation};
@@ -16,8 +18,8 @@ pub(super) enum LocalFallbackReason<'a> {
     LocalOnly(&'a str),
     LocalOverride,
     NoDefaultRunner,
-    RunnerUnavailable(&'a str),
-    PreparationFailed(&'a str),
+    RunnerUnavailable(&'a Error),
+    PreparationFailed(&'a LabLocalFallback),
     CapabilityMissing(&'a str),
     DaemonUnavailable(&'a str),
     IdentityDrift(&'a str),
@@ -32,12 +34,31 @@ impl LocalFallbackReason<'_> {
             Self::AutomaticOffloadDisabled => "automatic Lab offload disabled".into(),
             Self::LocalOverride => "placement_local_override".into(),
             Self::NoDefaultRunner => "no_default_runner".into(),
-            Self::RunnerUnavailable(detail) => format!("runner_unavailable: {detail}"),
+            Self::RunnerUnavailable(error) => format!("runner_unavailable: {}", error.message),
+            Self::PreparationFailed(fallback) => fallback.reason.clone(),
             Self::IdentityDrift(detail) => format!("runner_identity_drift: {detail}"),
             Self::LocalOnly(detail)
-            | Self::PreparationFailed(detail)
             | Self::CapabilityMissing(detail)
             | Self::DaemonUnavailable(detail) => (*detail).into(),
+        }
+    }
+
+    fn is_transient(&self) -> bool {
+        match self {
+            Self::RunnerUnavailable(error) => error.details["runner_availability"]["reasons"]
+                .as_array()
+                .is_some_and(|reasons| {
+                    !reasons.is_empty()
+                        && reasons.iter().all(|reason| {
+                            reason.as_str().is_some_and(|reason| {
+                                reason == "not_connected"
+                                    || TRANSIENT_ADMISSION_REASONS.contains(&reason)
+                            })
+                        })
+                }),
+            Self::PreparationFailed(fallback) => fallback.transient,
+            Self::DaemonUnavailable(_) => true,
+            _ => false,
         }
     }
 }
@@ -113,6 +134,10 @@ pub(super) fn run_local(
         }
     };
     LabOffloadOutcome::RunLocal {
+        fallback: LabLocalFallback {
+            transient: reason.is_transient(),
+            reason: diagnostic.clone(),
+        },
         metadata,
         plan,
         messages: if fallback {

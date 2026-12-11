@@ -48,7 +48,7 @@ pub(super) enum LabRunnerPreparation {
         connect_authority: Option<RunnerConnectReport>,
     },
     FallBackLocal {
-        reason: String,
+        fallback: homeboy_core::lab_offload::LabLocalFallback,
     },
 }
 
@@ -56,7 +56,7 @@ impl PartialEq for LabRunnerPreparation {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Ready { .. }, Self::Ready { .. }) => true,
-            (Self::FallBackLocal { reason: left }, Self::FallBackLocal { reason: right }) => {
+            (Self::FallBackLocal { fallback: left }, Self::FallBackLocal { fallback: right }) => {
                 left == right
             }
             _ => false,
@@ -750,9 +750,12 @@ pub fn prepare_explicit_lab_runner_for_offload(runner_id: &str) -> Result<()> {
     };
     match prepare_lab_runner_for_offload(&selection)? {
         LabRunnerPreparation::Ready { .. } => Ok(()),
-        LabRunnerPreparation::FallBackLocal { reason } => Err(Error::internal_unexpected(format!(
-            "explicit Lab runner preparation unexpectedly requested local fallback: {reason}"
-        ))),
+        LabRunnerPreparation::FallBackLocal { fallback } => {
+            Err(Error::internal_unexpected(format!(
+                "explicit Lab runner preparation unexpectedly requested local fallback: {}",
+                fallback.reason
+            )))
+        }
     }
 }
 
@@ -1337,18 +1340,18 @@ pub(super) fn prepare_lab_runner_for_offload_with(
         status = status_fn(&selection.runner_id)?;
     }
     if status.connected {
-        if let Some(reason) = connected_runner_not_ready_reason(&selection.runner_id, &status) {
+        if let Some(fallback) = connected_runner_not_ready(&selection.runner_id, &status) {
             let retryable = observation_unavailable(&status);
             if retryable {
                 crate::observation_health::record_observation_failure(
                     &selection.runner_id,
                     crate::observation_health::OBSERVATION_UNAVAILABLE,
-                    &reason,
+                    &fallback.reason,
                 );
             }
             return automatic_fallback_or_explicit_error(
                 selection,
-                reason,
+                fallback,
                 format!(
                     "Lab offload runner `{}` is connected but is not ready for remote execution",
                     selection.runner_id
@@ -1398,13 +1401,20 @@ pub(super) fn prepare_lab_runner_for_offload_with(
         });
     }
 
+    let transient = !matches!(
+        report.failure_kind,
+        Some(
+            crate::RunnerFailureKind::RunnerCapabilityMissing
+                | crate::RunnerFailureKind::MissingRemoteHomeboy
+        )
+    );
     let reason = report
         .failure_message
         .unwrap_or_else(|| "runner connection did not become ready".to_string());
 
     automatic_fallback_or_explicit_error(
         selection,
-        reason,
+        homeboy_core::lab_offload::LabLocalFallback { reason, transient },
         format!(
             "Lab offload could not connect runner `{}` before execution",
             selection.runner_id
@@ -1415,7 +1425,13 @@ pub(super) fn prepare_lab_runner_for_offload_with(
         ),
         None,
     )
-    .map_err(transient_connect_refusal)
+    .map_err(|error| {
+        if transient {
+            transient_connect_refusal(error)
+        } else {
+            error
+        }
+    })
 }
 
 /// A runner that is configured but momentarily unreachable or unobserved is a
@@ -1441,17 +1457,17 @@ fn handoff_connect_lock(runner_id: &str) -> Result<Arc<Mutex<()>>> {
 
 fn automatic_fallback_or_explicit_error(
     selection: &LabRunnerSelection,
-    reason: String,
+    fallback: homeboy_core::lab_offload::LabLocalFallback,
     explicit_message: String,
     remediation: String,
     action: Option<ExecutableAction>,
 ) -> Result<LabRunnerPreparation> {
     match selection.source {
-        LabRunnerSelectionSource::Default => Ok(LabRunnerPreparation::FallBackLocal { reason }),
+        LabRunnerSelectionSource::Default => Ok(LabRunnerPreparation::FallBackLocal { fallback }),
         LabRunnerSelectionSource::Explicit => {
             let error = Error::validation_invalid_argument(
                 "runner",
-                format!("{explicit_message}: {reason}"),
+                format!("{explicit_message}: {}", fallback.reason),
                 Some(selection.runner_id.clone()),
                 Some(vec![
                     remediation,
@@ -1471,12 +1487,25 @@ fn observation_unavailable(status: &RunnerStatusReport) -> bool {
         .is_some_and(|report| report.is_observation_unavailable())
 }
 
-fn connected_runner_not_ready_reason(
+fn connected_runner_not_ready(
     runner_id: &str,
     status: &RunnerStatusReport,
-) -> Option<String> {
+) -> Option<homeboy_core::lab_offload::LabLocalFallback> {
+    use homeboy_core::lab_offload::LabLocalFallback;
+    let transient = |reason| {
+        Some(LabLocalFallback {
+            reason,
+            transient: true,
+        })
+    };
+    let permanent = |reason| {
+        Some(LabLocalFallback {
+            reason,
+            transient: false,
+        })
+    };
     if status.session.is_none() {
-        return Some(format!(
+        return transient(format!(
             "connected runner `{runner_id}` has no connected daemon session; reconnect it with `homeboy runner connect {runner_id}`"
         ));
     }
@@ -1485,7 +1514,7 @@ fn connected_runner_not_ready_reason(
         .as_ref()
         .filter(|report| report.is_observation_unavailable())
     {
-        return Some(format!(
+        return transient(format!(
             "connected runner `{runner_id}` is degraded: {}; {}",
             crate::observation_health::OBSERVATION_UNAVAILABLE,
             report
@@ -1499,7 +1528,7 @@ fn connected_runner_not_ready_reason(
         .as_ref()
         .filter(|report| report.has_terminal_recovery_ownership_blocker())
     {
-        return Some(format!(
+        return permanent(format!(
             "connected runner `{runner_id}` daemon recovery is blocked because typed ownership evidence is insufficient: {}",
             report
                 .ownership_evidence
@@ -1510,11 +1539,11 @@ fn connected_runner_not_ready_reason(
     if let Some(warning) = status.admission_blocking_stale_daemon() {
         let restart = daemon_repair_command(runner_id, status);
         if !warning.stale_runtime_paths.is_empty() || !warning.changed_runtime_paths.is_empty() {
-            return Some(format!(
+            return permanent(format!(
                 "connected runner `{runner_id}` daemon runtime is stale after runner-side rebuilds or path changes; restart the active daemon with `{restart}`"
             ));
         }
-        return Some(format!(
+        return permanent(format!(
             "connected runner `{runner_id}` daemon is stale (severity={}): {}; refresh with `{restart}`",
             warning.severity, warning.message
         ));
@@ -1523,7 +1552,7 @@ fn connected_runner_not_ready_reason(
     let session = status.session.as_ref()?;
     match session.mode {
         RunnerTunnelMode::DirectSsh if session.local_url.as_deref().unwrap_or("").is_empty() => {
-            Some(format!(
+            transient(format!(
                 "direct SSH runner `{runner_id}` has no local daemon URL; reconnect it with `homeboy runner connect {runner_id}`"
             ))
         }
@@ -1943,7 +1972,8 @@ mod daemon_repair_step_tests {
         // needs a real connected session to reach it.
         report.session = Some(crate::test_support::direct_ssh_session("lease-terminal"));
 
-        let reason = connected_runner_not_ready_reason("homeboy-lab", &report)
+        let reason = connected_runner_not_ready("homeboy-lab", &report)
+            .map(|fallback| fallback.reason)
             .expect("terminal ownership blocks preparation");
 
         assert!(reason.contains("typed ownership evidence is insufficient"));

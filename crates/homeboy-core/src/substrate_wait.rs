@@ -213,7 +213,8 @@ pub fn admission_wait_guard(
 /// Run `attempt` until it succeeds, fails with a refusal that
 /// [`AdmissionVerdict::for_error`] does not wait on, `cancelled` reports true, or `deadline` passes. Backoff starts
 /// at 2s and is capped at 30s; `on_wait` runs before each sleep (progress,
-/// heartbeats). The final error records how long it waited.
+/// heartbeats). The final error records how long it waited and whether the
+/// wait reached its deadline.
 ///
 /// Inside a [`crate::foreground_wait`] scope each refusal is reported as what
 /// the client waits for, and the scope's signal or admission bound stops the
@@ -237,8 +238,11 @@ pub fn wait_through<T>(
             Err(error) => error,
         };
         let remaining = deadline.saturating_sub(started.elapsed());
-        if !AdmissionVerdict::for_error(&error).is_wait() || remaining.is_zero() || cancelled() {
+        if !AdmissionVerdict::for_error(&error).is_wait() || cancelled() {
             return Err(record_wait(error, started.elapsed()));
+        }
+        if remaining.is_zero() {
+            return Err(record_wait_exhausted(error, started.elapsed()));
         }
         crate::foreground_wait::waiting(crate::foreground_wait::WaitSubject::from_refusal(
             label, &error,
@@ -262,11 +266,23 @@ pub fn wait_through<T>(
                     .min(Duration::from_millis(250)),
             );
         }
-        if cancelled() || started.elapsed() >= deadline {
+        if cancelled() {
             return Err(record_wait(error, started.elapsed()));
+        }
+        if started.elapsed() >= deadline {
+            return Err(record_wait_exhausted(error, started.elapsed()));
         }
         backoff = backoff.saturating_mul(2).min(MAX_BACKOFF);
     }
+}
+
+fn record_wait_exhausted(error: Error, waited: Duration) -> Error {
+    let mut error = record_wait(error, waited);
+    if !error.details.is_object() {
+        error.details = serde_json::json!({});
+    }
+    error.details["substrate_wait_exhausted"] = serde_json::json!(true);
+    error
 }
 
 fn record_wait(mut error: Error, waited: Duration) -> Error {

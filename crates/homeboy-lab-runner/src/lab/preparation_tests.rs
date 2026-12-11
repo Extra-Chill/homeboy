@@ -29,7 +29,10 @@ fn unreachable_runner_falls_back_for_default_and_errors_for_explicit_selection()
     assert_eq!(
         prepare(LabRunnerSelectionSource::Default).expect("prepared"),
         LabRunnerPreparation::FallBackLocal {
-            reason: "SSH connectivity check failed".to_string()
+            fallback: homeboy_core::lab_offload::LabLocalFallback {
+                reason: "SSH connectivity check failed".to_string(),
+                transient: true,
+            },
         }
     );
     let err =
@@ -548,7 +551,10 @@ fn lab_runner_preparation_falls_back_for_stale_default_runtime_paths() {
     assert_eq!(
         prepared,
         LabRunnerPreparation::FallBackLocal {
-            reason: format!("connected runner `lab` daemon runtime is stale after runner-side rebuilds or path changes; restart the active daemon with `homeboy runner refresh-homeboy lab --ref {}`", crate::controller_refresh_ref())
+            fallback: homeboy_core::lab_offload::LabLocalFallback {
+                reason: format!("connected runner `lab` daemon runtime is stale after runner-side rebuilds or path changes; restart the active daemon with `homeboy runner refresh-homeboy lab --ref {}`", crate::controller_refresh_ref()),
+                transient: false,
+            },
         }
     );
 }
@@ -811,7 +817,10 @@ fn direct_session_without_daemon_url_falls_back_for_default_and_errors_for_expli
     assert_eq!(
         prepare(LabRunnerSelectionSource::Default).expect("prepared"),
         LabRunnerPreparation::FallBackLocal {
-            reason: "direct SSH runner `lab` has no local daemon URL; reconnect it with `homeboy runner connect lab`".to_string()
+            fallback: homeboy_core::lab_offload::LabLocalFallback {
+                reason: "direct SSH runner `lab` has no local daemon URL; reconnect it with `homeboy runner connect lab`".to_string(),
+                transient: true,
+            },
         }
     );
 
@@ -842,7 +851,10 @@ fn lab_runner_preparation_falls_back_when_connected_status_has_no_session() {
     assert_eq!(
         prepared,
         LabRunnerPreparation::FallBackLocal {
-            reason: "connected runner `lab` has no connected daemon session; reconnect it with `homeboy runner connect lab`".to_string()
+            fallback: homeboy_core::lab_offload::LabLocalFallback {
+                reason: "connected runner `lab` has no connected daemon session; reconnect it with `homeboy runner connect lab`".to_string(),
+                transient: true,
+            },
         }
     );
 }

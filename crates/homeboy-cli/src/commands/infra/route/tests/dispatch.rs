@@ -4450,9 +4450,13 @@ fn auto_cook_lab_route_replaces_replayed_local_placement() {
         agent_task_lifecycle::submit_plan(&plan, Some(run_id)).expect("stage attempt");
         offer_routed_placement(run_id, &local).expect("record local decision");
 
-        let error = super::await_controller_lab_admission(run_id, runner_id, &local, |_| {
-            panic!("admission must reject local placement before dispatch")
-        })
+        let error = super::await_controller_lab_admission(
+            run_id,
+            runner_id,
+            &local,
+            Duration::ZERO,
+            |_| panic!("admission must reject local placement before dispatch"),
+        )
         .expect_err("local placement is not runner ineligibility");
         assert_eq!(
             error.code,
@@ -4499,12 +4503,21 @@ fn controller_owned_agent_task_attempt_waits_for_lab_runner_eligibility() {
             .expect("Lab placement");
         let mut offers = 0;
         let mut waiting_record = None;
-        let outcome =
-            super::await_controller_lab_admission(run_id, "homeboy-lab", &decision, |_| {
+        let outcome = super::await_controller_lab_admission(
+            run_id,
+            "homeboy-lab",
+            &decision,
+            Duration::from_secs(10),
+            |_| {
                 offers += 1;
                 if offers == 1 {
                     // Lab is momentarily ineligible: offload falls back to local.
-                    return Ok(Ok(LabRouteOutcome::RunLocal));
+                    return Ok(Ok(LabRouteOutcome::RunLocal(
+                        homeboy::core::lab_offload::LabLocalFallback {
+                            reason: "runner is at capacity".into(),
+                            transient: true,
+                        },
+                    )));
                 }
                 waiting_record = Some(agent_task_lifecycle::exact_record(run_id).expect("record"));
                 Ok(Ok(LabRouteOutcome::InFlight(
@@ -4515,8 +4528,9 @@ fn controller_owned_agent_task_attempt_waits_for_lab_runner_eligibility() {
                         output_file_content: None,
                     },
                 )))
-            })
-            .expect("attempt is admitted once the runner is eligible again");
+            },
+        )
+        .expect("attempt is admitted once the runner is eligible again");
 
         assert!(matches!(outcome, LabRouteOutcome::InFlight(_)));
         assert_eq!(offers, 2, "the same attempt is re-offered after the wait");
@@ -4525,18 +4539,66 @@ fn controller_owned_agent_task_attempt_waits_for_lab_runner_eligibility() {
         assert!(waiting.metadata["pre_execution_failure"].is_null());
         assert!(waiting.metadata["lab_admission_wait"]["blocker"]
             .as_str()
-            .is_some_and(|blocker| blocker.contains("no eligible Lab runner")));
+            .is_some_and(|blocker| blocker.contains("runner is at capacity")));
+    });
+}
 
-        let refusal = super::controller_attempt_runner_unavailable(run_id, "homeboy-lab");
-        assert_ne!(
-            refusal.code,
-            homeboy::core::ErrorCode::ValidationInvalidArgument
-        );
-        assert_eq!(refusal.retryable, Some(true));
-        assert_eq!(
-            refusal.details["blocker_code"],
-            "blocked_runner_unavailable"
-        );
-        assert!(AdmissionVerdict::for_error(&refusal).is_wait());
+#[test]
+fn controller_owned_agent_task_attempt_refuses_permanent_lab_fallback_on_first_poll() {
+    crate::test_support::with_isolated_home(|_| {
+        let run_id = "cook-permanent-lab-refusal";
+        let runner_id = "homeboy-lab";
+        let plan = homeboy::agents::agent_task_schedule::AgentTaskPlan::new(run_id, vec![]);
+        agent_task_lifecycle::submit_plan(&plan, Some(run_id)).expect("stage attempt");
+        let cli = Cli::parse_from(["homeboy", "--runner", runner_id, "project", "status"]);
+        let decision =
+            fixture_preflight_decision(&cli, Some(runner_id), "task", None).expect("Lab placement");
+        let mut offers = 0;
+        let reason = "runner lacks the required provider capability";
+        let refusal = |transient| {
+            Ok(Ok(LabRouteOutcome::RunLocal(
+                homeboy::core::lab_offload::LabLocalFallback {
+                    reason: reason.into(),
+                    transient,
+                },
+            )))
+        };
+        let error = super::await_controller_lab_admission(
+            run_id,
+            runner_id,
+            &decision,
+            Duration::from_secs(10),
+            |_| {
+                offers += 1;
+                assert_eq!(offers, 1, "permanent refusal must not be polled again");
+                refusal(false)
+            },
+        )
+        .expect_err("permanent fallback must stop Lab dispatch");
+        assert_eq!(offers, 1);
+        assert!(error.message.contains(reason));
+        assert_eq!(error.retryable, Some(false));
+        assert!(error.details.get("substrate_waited_seconds").is_none());
+        let record = agent_task_lifecycle::exact_record(run_id).expect("read attempt");
+        assert!(record.metadata["lab_admission_wait"]["blocker"].is_null());
+
+        let expired = super::await_controller_lab_admission(
+            run_id,
+            runner_id,
+            &decision,
+            Duration::ZERO,
+            |_| {
+                Ok(Ok(LabRouteOutcome::RunLocal(
+                    homeboy::core::lab_offload::LabLocalFallback {
+                        reason: "runner is at capacity".into(),
+                        transient: true,
+                    },
+                )))
+            },
+        )
+        .expect_err("admission budget spent");
+        assert_eq!(expired.details["lab_admission_wait_exhausted"], true);
+        assert!(expired.message.contains("Lab admission wait expired"));
+        assert!(expired.message.contains("runner is at capacity"));
     });
 }
