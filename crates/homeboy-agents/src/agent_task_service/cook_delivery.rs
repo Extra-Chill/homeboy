@@ -625,6 +625,21 @@ impl CookDelivery {
         metadata.get(COOK_DELIVERY_KEY) != before.as_ref()
     }
 
+    /// The delivery `blocker` records before any promotion: only a recorded
+    /// harvest base conflict stops delivery there.
+    pub(crate) fn before_promotion(blocker: &CookDeliveryBlocker) -> Option<Self> {
+        (blocker.code == CookDeliveryBlockerCode::BaseConflict
+            && blocker.evidence == RECORDED_BLOCKER_EVIDENCE)
+            .then(|| Self {
+                state: CookDeliveryState::Blocked,
+                candidate: None,
+                destination: None,
+                gates: Vec::new(),
+                publication: None,
+                blocker: Some(blocker.clone()),
+            })
+    }
+
     /// Project delivery facts from the artifacts the delivery steps recorded.
     /// `recorded` is the delivery the record held before: a blocker a delivery
     /// step recorded without a receipt of its own holds while its candidate is
@@ -643,7 +658,12 @@ impl CookDelivery {
             && manual_intent.is_none()
             && manual_failure.is_none()
         {
-            return None;
+            // A harvest base conflict stops delivery before any promotion
+            // exists; a later promotion of a candidate supersedes it (#20391).
+            return recorded
+                .filter(|recorded| recorded.candidate.is_none())
+                .and_then(|recorded| recorded.blocker.as_ref())
+                .and_then(Self::before_promotion);
         }
 
         let checkpoint = non_null(artifacts.source_checkpoint.as_ref());

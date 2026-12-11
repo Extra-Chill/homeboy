@@ -6609,6 +6609,7 @@ fn cook_recovery_actions_with_prefix(
 ) -> CookRecoveryActions {
     // The mutating action is never classified here: it is the one recovery
     // step `agent-task recover` performs, rendered as that command.
+    let base_conflict = record.and_then(super::cook_recovery::recorded_base_conflict);
     let step =
         super::cook_recovery::cook_recovery_step(&super::cook_recovery::CookRecoveryInputs {
             status,
@@ -6636,6 +6637,7 @@ fn cook_recovery_actions_with_prefix(
             regate_ready: delivered_candidate.regate_ready,
             candidate_code_gate_failure: delivered_candidate.candidate_code_gate_failure,
             baseline_red: delivered_candidate.baseline_red.as_deref(),
+            base_conflict: base_conflict.as_ref(),
             verified_unpublished: delivered_candidate.verified_unpublished,
             post_agent_failure,
             no_progress,
