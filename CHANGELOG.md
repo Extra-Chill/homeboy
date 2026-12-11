@@ -4,6 +4,12 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.545.1] - 2026-12-11
+
+### Fixed
+- read gate-tree validation dependencies from the manifest, not as the manifest
+- truncate the WAL after compact-store's VACUUM
+
 ## [0.545.0] - 2026-12-11
 
 ### Added
