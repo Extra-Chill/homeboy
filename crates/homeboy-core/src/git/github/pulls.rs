@@ -561,7 +561,7 @@ exit 0
                 assert_eq!(result.items.len(), 1);
                 assert_eq!(result.items[0].number, 2);
             }
-            let log = std::fs::read_to_string(fixture.log).unwrap();
+            let log = std::fs::read_to_string(&fixture.log).unwrap();
             assert!(log.contains("--head feature"));
             assert!(!log.contains("--head chubes4:feature"));
         });
