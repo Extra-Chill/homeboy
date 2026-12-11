@@ -82,6 +82,7 @@ fn fixture(transport: &Path, destination: &Path) -> CommitRequest {
                 manifest,
                 content_hash: hash,
                 exact_snapshot: false,
+                gate_tree: None,
             },
             metadata,
             install_git: None,

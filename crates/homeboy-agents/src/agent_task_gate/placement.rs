@@ -419,6 +419,23 @@ impl LabGateRequest {
     /// is the repository root the fingerprint names, so a subdirectory
     /// candidate gates from its subpath inside it (#17235).
     pub fn pinned_candidate_checkout(&self, cwd: &Path) -> Result<PinnedCandidateCheckout> {
+        let checkout = self.pinned_candidate_repository(cwd)?;
+        let crate::agent_task_promotion::AgentTaskPromotionCandidate::Git { fingerprint } =
+            &self.candidate
+        else {
+            unreachable!("pinned repository requires a Git candidate");
+        };
+        homeboy_core::git::run_git(
+            &checkout.root,
+            &["read-tree", "--reset", "-u", &fingerprint.tree],
+            "check out pinned Lab gate candidate tree",
+        )
+        .map_err(|error| candidate_materialization_fault(fingerprint, None, error.message))?;
+        Ok(checkout)
+    }
+
+    /// Pin HEAD for bundle creation without writing a controller worktree.
+    pub fn pinned_candidate_repository(&self, cwd: &Path) -> Result<PinnedCandidateCheckout> {
         let AgentTaskPromotionCandidate::Git { fingerprint } = &self.candidate else {
             return Err(non_git_gate_candidate(&self.candidate, None));
         };
@@ -450,20 +467,12 @@ impl LabGateRequest {
             "create pinned Lab gate candidate checkout",
         )
         .map_err(|error| candidate_materialization_fault(fingerprint, None, error.message))?;
-        // Constructed before populating it, so a failed checkout is removed.
-        let checkout = PinnedCandidateCheckout {
+        Ok(PinnedCandidateCheckout {
             repository: cwd.to_path_buf(),
             root,
             _scratch: scratch,
             _bundling: bundling,
-        };
-        homeboy_core::git::run_git(
-            &checkout.root,
-            &["read-tree", "--reset", "-u", &fingerprint.tree],
-            "check out pinned Lab gate candidate tree",
-        )
-        .map_err(|error| candidate_materialization_fault(fingerprint, None, error.message))?;
-        Ok(checkout)
+        })
     }
 
     /// Runner side: the gate's working directory inside the materialized
@@ -1961,17 +1970,25 @@ fn execute_with_context_and_resources(
     // gate is about to execute in, so a gate that needs installed dependencies
     // finds them (#16262). The controller never hydrates its own checkout for
     // Lab placement; this receipt carries the setup evidence instead.
+    let mut materialize_timing = homeboy_engine_primitives::phase_timing::PhaseTimer::new();
     let setup = if request.preflight_only || !environment.hydrate_dependencies {
         Vec::new()
     } else {
-        match hydrate_lab_gate_workspace(cwd, &environment, &supervision, budget.limit, &request) {
+        match materialize_timing.time("gate.lab.materialize.dependency_hydration", || {
+            hydrate_lab_gate_workspace(cwd, &environment, &supervision, budget.limit, &request)
+        }) {
             Ok(mut setup) => {
                 budget.name_spent_setup(&mut setup);
                 setup
             }
             Err(error) => {
                 run_dir.finish(false);
-                return failed_lab_gate_setup_receipt(&request, context, Vec::new(), Some(error));
+                return failed_lab_gate_setup_receipt(&request, context, Vec::new(), Some(error))
+                    .map(|mut receipt| {
+                        receipt.materialization =
+                            Some(serde_json::json!({"phase_spans": materialize_timing.report()}));
+                        receipt
+                    });
             }
         }
     };
@@ -1993,6 +2010,8 @@ fn execute_with_context_and_resources(
         let timed_out =
             failed.termination == homeboy_core::deps::DependencyHydrationTermination::TimedOut;
         return failed_lab_gate_setup_receipt(&request, context, setup, None).map(|mut receipt| {
+            receipt.materialization =
+                Some(serde_json::json!({"phase_spans": materialize_timing.report()}));
             if timed_out {
                 receipt.report.timeout = Some(GateTimeoutEvidence::new(
                     budget.limit,
@@ -2123,7 +2142,8 @@ fn execute_with_context_and_resources(
     }
     Ok(LabGateReceipt {
         readiness,
-        materialization: None,
+        materialization: (!materialize_timing.is_empty())
+            .then(|| serde_json::json!({"phase_spans": materialize_timing.into_report()})),
         artifact_ref: None,
         schema: LAB_GATE_RECEIPT_SCHEMA.to_string(),
         request_sha256: request.identity()?,

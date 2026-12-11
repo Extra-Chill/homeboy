@@ -1,0 +1,500 @@
+//! Gate-only Git materialization, using the source protocol's runner object
+//! cache and a clean, never-executed base checkout. Jobs own their private view.
+use super::protocol::{
+    child_output, io, write_json, CommitRequest, CommitRoot, GitInstall, PlanRequest, PlanResponse,
+    RootSummary, CONTRACT,
+};
+use super::protocol_controller::invoke;
+use super::*;
+use homeboy_agents::agent_task_gate::placement::LabGateRequest;
+use homeboy_agents::agent_task_promotion::AgentTaskPromotionCandidate;
+use homeboy_engine_primitives::phase_timing::PhaseTimer;
+use serde::{Deserialize, Serialize};
+use std::process::Command;
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct GateTree {
+    head: String,
+    base: String,
+    tree: String,
+    origin: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct GateCheckout {
+    base_created: bool,
+    checkout_ms: u64,
+}
+
+impl GateTree {
+    fn commits(&self) -> Vec<&str> {
+        if self.head == self.base {
+            vec![&self.head]
+        } else {
+            vec![&self.head, &self.base]
+        }
+    }
+}
+
+pub(super) fn available_commits(
+    cache: &str,
+    gate: &GateTree,
+    control: &WorkspaceControl,
+) -> Vec<String> {
+    gate.commits()
+        .into_iter()
+        .filter(|sha| {
+            control
+                .read_git_evidence(
+                    Path::new(cache),
+                    &["rev-parse", "--verify", &format!("{sha}^{{commit}}")],
+                )
+                .is_ok_and(|actual| actual == *sha)
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+/// `None` means this runner predates gate-tree support; no commit was sent.
+/// Repositories with validation sibling inputs also keep the snapshot path.
+pub(crate) fn sync_gate_tree(
+    request: &LabGateRequest,
+    cwd: &Path,
+    run_id: &str,
+    phase: &str,
+) -> Result<Option<RunnerWorkspaceSyncOutput>> {
+    let AgentTaskPromotionCandidate::Git { fingerprint } = &request.candidate else {
+        return Ok(None);
+    };
+    let control = WorkspaceControl::default();
+    let runner = load(&request.runner_id)?;
+    let workspace_root = runner
+        .workspace_root
+        .as_deref()
+        .ok_or_else(|| io("runner has no workspace root"))?;
+    validate_absolute_path("workspace_root", workspace_root)?;
+    let cwd = homeboy_core::git::repo_root(cwd)
+        .ok_or_else(|| io("gate repository root is unavailable"))?;
+    let mut timer = PhaseTimer::current();
+    let Some((scratch, summary, gate)) =
+        timer.time(format!("{phase}.prepare"), || -> Result<_> {
+            let git = |args: &[&str]| control.read_git_evidence(&cwd, args);
+            let lint_base = homeboy_agents::agent_task_gate::component_lint_base(&request.label);
+            let base = request
+                .environment
+                .base_ref
+                .as_ref()
+                .map(|base| base.sha.as_str())
+                .or(lint_base)
+                .unwrap_or(&fingerprint.head);
+            if lint_base.is_some_and(|lint| {
+                lint != base || lint.len() != 40 || !lint.bytes().all(|b| b.is_ascii_hexdigit())
+            }) {
+                return Ok(None);
+            }
+            let gate = GateTree {
+                head: git(&[
+                    "rev-parse",
+                    "--verify",
+                    &format!("{}^{{commit}}", fingerprint.head),
+                ])?,
+                base: git(&["rev-parse", "--verify", &format!("{base}^{{commit}}")])?,
+                tree: git(&[
+                    "rev-parse",
+                    "--verify",
+                    &format!("{}^{{tree}}", fingerprint.tree),
+                ])?,
+                origin: git(&["config", "--get", "remote.origin.url"])
+                    .unwrap_or_else(|_| "homeboy-controller-bundle".into()),
+            };
+            if gate.head != fingerprint.head || gate.tree != fingerprint.tree {
+                return Err(io("gate fingerprint is not a pinned Git identity"));
+            }
+            if !control
+                .output(
+                    &mut homeboy_core::git::git_command(
+                        &cwd,
+                        &["merge-base", "--is-ancestor", &gate.base, &gate.head],
+                        &[],
+                    ),
+                    "check gate base ancestry",
+                )?
+                .status
+                .success()
+            {
+                return Ok(None);
+            }
+            let integrity =
+                homeboy_core::repository_integrity::collect_operator_policy_evidence(&cwd)?;
+            homeboy_core::repository_integrity::verify_tracked_symlink_portability(
+                &cwd,
+                &gate.tree,
+                integrity.as_ref(),
+            )?;
+            // Let snapshot sync continue owning validation sibling preparation.
+            let manifest = git(&["show", &format!("{}:homeboy.json", gate.tree)]).ok();
+            if let Some(manifest) = manifest {
+                if !homeboy_core::hygiene::validation_dependency_ids_from_value(
+                    &serde_json::from_str(&manifest).map_err(io)?,
+                )?
+                .is_empty()
+                {
+                    return Ok(None);
+                }
+            }
+            let remote_path = temp::unique_name(
+                &deterministic_remote_path(workspace_root, &cwd, &gate.tree, Some(run_id)),
+                "",
+            );
+            let object_cache = super::super::git::git_object_cache_path(&remote_path, &gate.origin);
+            let scratch = tempfile::tempdir().map_err(io)?;
+            let summary = RootSummary {
+                remote_path,
+                object_cache,
+                manifest: super::super::snapshot::WorkspaceContentManifest {
+                    entry_count: 0,
+                    entries: Vec::new(),
+                },
+                content_hash: gate.tree.clone(),
+                exact_snapshot: false,
+                gate_tree: Some(gate.clone()),
+            };
+            write_json(
+                &scratch.path().join("plan.json"),
+                &PlanRequest {
+                    lab_contract_version: CONTRACT,
+                    roots: vec![summary.clone()],
+                },
+            )?;
+            Ok(Some((scratch, summary, gate)))
+        })?
+    else {
+        return Ok(None);
+    };
+    let response: PlanResponse =
+        timer.time(format!("{phase}.transfer.plan"), || -> Result<_> {
+            serde_json::from_value(invoke(&runner, scratch.path(), None, &control)?).map_err(io)
+        })?;
+    if response.lab_contract_version != CONTRACT || !response.gate_tree_supported {
+        return Ok(None);
+    }
+    let index = scratch.path().join("0");
+    fs::create_dir(&index).map_err(io)?;
+    let cached = response
+        .tips
+        .first()
+        .ok_or_else(|| io("missing gate plan root"))?;
+    let install_git = timer.time(format!("{phase}.prepare.delta"), || -> Result<_> {
+        let patch = fs::File::create(index.join("candidate.patch")).map_err(io)?;
+        let output = control.output_to_file(
+            &mut homeboy_core::git::git_command(
+                &cwd,
+                &[
+                    "diff",
+                    "--binary",
+                    "--full-index",
+                    "--no-renames",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--src-prefix=a/",
+                    "--dst-prefix=b/",
+                    &gate.base,
+                    &gate.tree,
+                    "--",
+                ],
+                &[],
+            ),
+            patch,
+            "build gate tree delta",
+        )?;
+        child_output(output, "build gate tree delta")?;
+        if gate
+            .commits()
+            .iter()
+            .all(|sha| cached.iter().any(|tip| tip == sha))
+        {
+            return Ok(None);
+        }
+        let pinned = request.pinned_candidate_repository(&cwd)?;
+        let root = pinned.root();
+        let refs = super::super::git::controller_bundle_refs("HEAD", Some(&gate.base), &[]);
+        let prerequisites = if cached.contains(&gate.base) && !cached.contains(&gate.head) {
+            vec![gate.base.clone()]
+        } else {
+            Vec::new()
+        };
+        let bundle = index.join("workspace.bundle");
+        super::super::git::validate_controller_git_bundle_source(root, &control)?;
+        if prerequisites.is_empty() {
+            super::super::git::hydrate_controller_bundle_objects_controlled(root, &refs, &control)?;
+        }
+        let output = super::super::git::create_controller_bundle(
+            root,
+            &bundle,
+            &refs,
+            &prerequisites,
+            "build gate Git bundle",
+            &control,
+        )?;
+        child_output(output, "build gate Git bundle")?;
+        Ok(Some(GitInstall {
+            head: gate.head.clone(),
+            branch: None,
+            remote_url: gate.origin.clone(),
+            sha256: super::super::snapshot::snapshot_file_sha256(&bundle, &control)?,
+            prerequisites,
+            retain: Vec::new(),
+        }))
+    })?;
+    let identity = format!("git-tree:{}", gate.tree);
+    let options = RunnerWorkspaceSyncOptions {
+        path: cwd.display().to_string(),
+        mode: RunnerWorkspaceSyncMode::SnapshotGit,
+        run_isolation_token: Some(run_id.to_owned()),
+        ..Default::default()
+    };
+    let mode = "gate_cached_base";
+    let mut metadata = workspace_metadata(WorkspaceMetadataRequest {
+        runner_id: &runner.id,
+        local_path: &cwd,
+        remote_path: &summary.remote_path,
+        sync_mode: options.mode,
+        actual_materialization_mode: Some(mode),
+        fallback_reason: None,
+        source_transfer: None,
+        snapshot_identity: &identity,
+        snapshot_excludes: &[],
+        content_manifest: None,
+        run_id: Some(run_id),
+        cleanup_policy: ResourceCleanupPolicy::DeleteOnSuccess,
+    });
+    metadata.source_commit = Some(gate.head.clone());
+    metadata.source_ref = None;
+    metadata.source_dirty = Some(
+        control.read_git_evidence(&cwd, &["rev-parse", &format!("{}^{{tree}}", gate.head)])?
+            != gate.tree,
+    );
+    write_json(
+        &scratch.path().join("commit.json"),
+        &CommitRequest {
+            lab_contract_version: CONTRACT,
+            roots: vec![CommitRoot {
+                summary: summary.clone(),
+                metadata: metadata.clone(),
+                install_git,
+                prepared_git: false,
+                source_evidence: None,
+            }],
+        },
+    )?;
+    let checkout = timer.time(format!("{phase}.transfer"), || -> Result<GateCheckout> {
+        let response = invoke(
+            &runner,
+            scratch.path(),
+            Some((&Default::default(), &[])),
+            &control,
+        )?;
+        let checkout: GateCheckout =
+            serde_json::from_value(response["gate_checkouts"][0].clone()).map_err(io)?;
+        // Attribute the runner work within the enclosing round trip using
+        // elapsed time, not timestamps from a potentially skewed clock.
+        PhaseTimer::current().record_ok(
+            format!("{phase}.checkout"),
+            Duration::from_millis(checkout.checkout_ms),
+        );
+        Ok(checkout)
+    })?;
+    let mut plan = workspace_materialization_plan(
+        workspace_root,
+        &cwd,
+        &summary.remote_path,
+        &identity,
+        &options,
+        &[],
+        mode,
+    );
+    plan.actual_materialization_mode = Some(mode.into());
+    let current_workspace =
+        current_workspace_summary(&cwd, &summary.remote_path, options.mode, true, None);
+    Ok(Some(RunnerWorkspaceSyncOutput {
+        variant: "workspace_sync",
+        command: "runner.workspace.sync",
+        runner_id: runner.id.clone(),
+        local_path: options.path,
+        remote_path: summary.remote_path,
+        sync_mode: options.mode,
+        snapshot_identity: identity,
+        workspace_ref: metadata.workspace_lease.clone().expect("new lease"),
+        prepared_workspace_lease: metadata.workspace_lease,
+        workspace_lease: workspace_lease(&runner.id, &current_workspace),
+        current_workspace,
+        materialization_plan: plan,
+        resource_lifecycle: metadata.resource_lifecycle.expect("new lifecycle"),
+        counts: ByteFileCounts::default(),
+        content: None,
+        excludes: Vec::new(),
+        includes: Vec::new(),
+        workspace_cleanliness: if checkout.base_created {
+            "gate_base_created"
+        } else {
+            "gate_base_reused"
+        }
+        .into(),
+        validation_dependencies: Vec::new(),
+    }))
+}
+
+/// Copy without sharing writable inodes. GNU cp can cheaply clone extents;
+/// other hosts use the same private-copy contract with their native cp.
+fn copy_tree(from: &Path, to: &Path, control: &WorkspaceControl) -> Result<()> {
+    let mut cp = Command::new("cp");
+    cp.arg("-a");
+    #[cfg(target_os = "linux")]
+    cp.arg("--reflink=auto");
+    child_output(
+        control.output(cp.arg(from).arg(to), "copy private gate source")?,
+        "copy private gate source",
+    )
+}
+
+pub(super) fn assemble(
+    input: &Path,
+    index: usize,
+    root: &CommitRoot,
+    gate: &GateTree,
+    control: &WorkspaceControl,
+) -> Result<GateCheckout> {
+    let started = Instant::now();
+    if root.summary.content_hash != gate.tree
+        || root.metadata.source_commit.as_deref() != Some(&gate.head)
+        || [&gate.head, &gate.base, &gate.tree]
+            .iter()
+            .any(|sha| sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err(io("invalid gate tree declaration"));
+    }
+    let cache = Path::new(&root.summary.object_cache);
+    if root.summary.object_cache
+        != super::super::git::git_object_cache_path(&root.summary.remote_path, &gate.origin)
+    {
+        return Err(io("invalid gate object cache"));
+    }
+    let directory = input.join(index.to_string());
+    let cache_parent = cache
+        .parent()
+        .ok_or_else(|| io("gate cache has no parent"))?;
+    fs::create_dir_all(cache_parent).map_err(io)?;
+    let lock = fs::File::create(cache.with_extension("gate-lock")).map_err(io)?;
+    lock.lock().map_err(io)?;
+    control.checkpoint()?;
+    if let Some(install) = &root.install_git {
+        let bundle = directory.join("workspace.bundle");
+        if super::super::snapshot::snapshot_file_sha256(&bundle, control)? != install.sha256 {
+            return Err(io("gate bundle digest mismatch"));
+        }
+        if !cache.is_dir() {
+            control.read_git_evidence(
+                cache_parent,
+                &["init", "--bare", &root.summary.object_cache],
+            )?;
+        }
+        control.read_git_evidence(
+            cache,
+            &[
+                "-c",
+                "gc.auto=0",
+                "fetch",
+                "--no-tags",
+                "--no-write-fetch-head",
+                bundle.to_str().ok_or_else(|| io("invalid bundle path"))?,
+                "+HEAD:refs/homeboy/gate-tip",
+            ],
+        )?;
+    }
+    if available_commits(&root.summary.object_cache, gate, control).len() != gate.commits().len() {
+        return Err(io("gate Git cache lost required commits"));
+    }
+    let source = directory.join("source");
+    // Keep one base per repository. Its name is stable across baseline and
+    // candidate passes; the index and HEAD prove which base it actually holds.
+    let base = cache.with_extension("gate-base");
+    let git = |path: &Path, args: &[&str]| control.read_git_evidence(path, args);
+    let base_tree = git(cache, &["rev-parse", &format!("{}^{{tree}}", gate.base)])?;
+    let mut base_created = false;
+    if base
+        .symlink_metadata()
+        .is_ok_and(|metadata| !metadata.is_dir())
+    {
+        return Err(io("cached gate base is not a directory"));
+    }
+    if !base.is_dir()
+        || fs::read_to_string(base.join(".git/HEAD"))
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            != Some(&gate.base)
+    {
+        let stage = tempfile::tempdir_in(cache_parent).map_err(io)?;
+        let staged_base = stage.path().join("base");
+        fs::create_dir(&staged_base).map_err(io)?;
+        git(&staged_base, &["init", "-q"])?;
+        fs::write(staged_base.join(".git/HEAD"), format!("{}\n", gate.base)).map_err(io)?;
+        fs::write(
+            staged_base.join(".git/objects/info/alternates"),
+            format!("{}\n", cache.join("objects").display()),
+        )
+        .map_err(io)?;
+        git(&staged_base, &["read-tree", "--reset", "-u", &gate.base])?;
+        if base.exists() {
+            fs::remove_dir_all(&base).map_err(io)?;
+        }
+        fs::rename(&staged_base, &base).map_err(io)?;
+        base_created = true;
+    }
+    copy_tree(&base, &source, control)?;
+    // Never run Git using metadata from a reused checkout (hooks, excludes,
+    // config, alternates, refs, or stat cache).
+    fs::remove_dir_all(source.join(".git")).map_err(io)?;
+    git(&source, &["init", "-q"])?;
+    // Force fresh hashing, including ignored/untracked entries. This also
+    // detects same-size edits whose mtime was restored.
+    git(&source, &["add", "-f", "-A"])?;
+    if git(&source, &["write-tree"])? != base_tree
+        || !git(&source, &["clean", "-ndffx"])?.is_empty()
+    {
+        return Err(io("dirty or mutated cached gate base; refusing reuse"));
+    }
+    // Use private object files, never alternates or hard links that a gate
+    // could mutate. Reflink-capable runners do not copy unchanged extents.
+    fs::remove_dir_all(source.join(".git/objects")).map_err(io)?;
+    copy_tree(
+        &cache.join("objects"),
+        &source.join(".git/objects"),
+        control,
+    )?;
+    if source.join(".git/objects/info/alternates").exists() {
+        return Err(io("gate object cache must not have alternates"));
+    }
+    drop(lock);
+    fs::write(source.join(".git/HEAD"), format!("{}\n", gate.head)).map_err(io)?;
+    git(&source, &["remote", "add", "origin", &gate.origin])?;
+    let patch = directory.join("candidate.patch");
+    if fs::metadata(&patch).map_err(io)?.len() > 0 {
+        git(
+            &source,
+            &[
+                "apply",
+                "--index",
+                "--whitespace=nowarn",
+                patch.to_str().ok_or_else(|| io("invalid patch path"))?,
+            ],
+        )?;
+    }
+    if git(&source, &["write-tree"])? != gate.tree {
+        return Err(io("materialized gate candidate tree mismatch"));
+    }
+    Ok(GateCheckout {
+        base_created,
+        checkout_ms: started.elapsed().as_millis() as u64,
+    })
+}
