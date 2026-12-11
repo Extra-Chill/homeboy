@@ -444,12 +444,14 @@ pub trait AgentTaskPrFinalizationBackend {
     ) -> Result<(crate::agent_task::AgentTaskCandidate, Vec<String>)>;
     fn candidate_dates(&mut self, path: &str, candidate_sha: &str) -> Result<(String, String)>;
     /// Commit `candidate`'s tree on `parent`, keeping what the candidate
-    /// merged since `parent` as later parents (#17346).
+    /// merged since `parent` as later parents (#17346). Commits already pushed
+    /// to the publication branch `head` are the candidate's own (#20406).
     fn publish_tree(
         &mut self,
         path: &str,
         candidate: &crate::agent_task::AgentTaskCandidate,
         parent: &str,
+        head: Option<&str>,
         message: &str,
         dates: &(String, String),
     ) -> Result<String>;

@@ -482,6 +482,7 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
             &options.path,
             &candidate,
             &base.sha,
+            Some(&head),
             &options.commit_message,
             &dates,
         )

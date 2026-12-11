@@ -10812,6 +10812,7 @@ impl AgentTaskPrFinalizationBackend for CaptureBackend {
         _path: &str,
         _candidate: &crate::agent_task::AgentTaskCandidate,
         _parent: &str,
+        _head: Option<&str>,
         _message: &str,
         _dates: &(String, String),
     ) -> Result<String> {
@@ -10821,7 +10822,7 @@ impl AgentTaskPrFinalizationBackend for CaptureBackend {
         self.committed = true;
         if self.commit_real {
             let sha = RealAgentTaskPrFinalizationBackend
-                .publish_tree(_path, _candidate, _parent, _message, _dates)?;
+                .publish_tree(_path, _candidate, _parent, _head, _message, _dates)?;
             if !self.push_real {
                 homeboy_core::git::run_git(
                     std::path::Path::new(_path),

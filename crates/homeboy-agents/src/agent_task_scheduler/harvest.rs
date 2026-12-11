@@ -312,7 +312,9 @@ pub(crate) struct UpstreamAdvance {
 /// (#19697). A commit reachable from a remote-tracking ref (`refs/remotes/*`)
 /// is upstream: attempt checkouts cannot push, so anything a remote already
 /// has was fetched, not authored. Commits only reachable from `head` are the
-/// agent's.
+/// agent's. A checkout that does push names its own pushed branch as
+/// `own_remote_ref` (`refs/remotes/<push_remote>/<head>`): commits it already
+/// pushed there are its own, not upstream (#20406).
 ///
 /// Returns `None` when `floor..head` holds no upstream commit, or when the
 /// agent's commits are rooted on `floor` itself (the agent explicitly merged
@@ -323,20 +325,21 @@ pub(crate) fn upstream_advance(
     root: &Path,
     floor: &str,
     head: &str,
+    own_remote_ref: Option<&str>,
 ) -> Result<Option<UpstreamAdvance>, HarvestError> {
     let range = [head.to_string(), format!("^{floor}")];
     let all = run_git_trimmed(root, &["rev-list", &range[0], &range[1]])?;
-    let agent = run_git_trimmed(
-        root,
-        &[
-            "rev-list",
-            "--parents",
-            &range[0],
-            &range[1],
-            "--not",
-            "--remotes",
-        ],
-    )?;
+    // `--exclude` before `--remotes` matches names below `refs/remotes/`.
+    let exclude = own_remote_ref.map(|own| {
+        format!(
+            "--exclude={}",
+            own.strip_prefix("refs/remotes/").unwrap_or(own)
+        )
+    });
+    let mut agent_args = vec!["rev-list", "--parents", &range[0], &range[1], "--not"];
+    agent_args.extend(exclude.as_deref());
+    agent_args.push("--remotes");
+    let agent = run_git_trimmed(root, &agent_args)?;
     let agent: Vec<Vec<&str>> = agent
         .lines()
         .map(|line| line.split_whitespace().collect())
@@ -442,7 +445,7 @@ fn harvest_head(root: &Path, base: &str, start: Option<&str>) -> Result<HarvestH
             }
             _ => base.to_string(),
         };
-        let shape = match upstream_advance(root, &start, &head)? {
+        let shape = match upstream_advance(root, &start, &head, None)? {
             Some(advance) => HeadShape::UpstreamAdvanced { start, advance },
             None => HeadShape::Descendant,
         };

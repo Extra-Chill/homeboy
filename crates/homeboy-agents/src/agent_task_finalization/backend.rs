@@ -548,6 +548,7 @@ impl AgentTaskPrFinalizationBackend for RealAgentTaskPrFinalizationBackend {
         path: &str,
         candidate: &crate::agent_task::AgentTaskCandidate,
         parent: &str,
+        head: Option<&str>,
         message: &str,
         dates: &(String, String),
     ) -> Result<String> {
@@ -585,7 +586,19 @@ impl AgentTaskPrFinalizationBackend for RealAgentTaskPrFinalizationBackend {
             ));
         }
         let published = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        super::publication_write::ensure_delta_equivalent(root, candidate, &published)?;
+        let own_remote_ref = match head {
+            Some(head) => Some(format!(
+                "refs/remotes/{}/{head}",
+                publication_route(path)?.push_remote
+            )),
+            None => None,
+        };
+        super::publication_write::ensure_delta_equivalent(
+            root,
+            candidate,
+            &published,
+            own_remote_ref.as_deref(),
+        )?;
         Ok(published)
     }
 
@@ -2032,7 +2045,7 @@ mod remote_base_tests {
         let (candidate, _) = backend.prepare_manual_candidate(path, &base).unwrap();
         let dates = backend.candidate_dates(path, &base).unwrap();
         let published = backend
-            .publish_tree(path, &candidate, &base, "publish", &dates)
+            .publish_tree(path, &candidate, &base, Some("feature"), "publish", &dates)
             .unwrap();
         let tracking = backend.push_branch(path, &published, "feature").unwrap();
 
