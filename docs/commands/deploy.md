@@ -27,7 +27,7 @@ Options:
 - `--verify`: after deployment, receipt-check exactly the components successfully deployed by this invocation. It does not audit unchanged components. Use `--check` separately for a full project audit.
   - Shows all components for the project with version comparison status.
   - Combines with `--outdated` or component IDs to filter results.
-- `--dry-run`: preview without uploading or installing; only exact-ref `--outdated` previews prepare packages to compare with the target
+- `--dry-run`: preview without uploading or installing. Exact-ref `--outdated` previews prepare packages for content comparison; project-wide latest-release previews export the published packages.
 - `--confirm-dangerous`: confirm real deploys that use dangerous modes such as `--head`, `--ref`, or `--force`
 - `--force`: deploy even with uncommitted changes
 - `--json`: JSON input spec for bulk operations (`{"component_ids": ["component-id", ...]}`)
@@ -55,7 +55,7 @@ Bulk JSON input uses `component_ids` (snake_case):
 
 Positional and flag component IDs can be mixed; both are merged into the deployment list.
 
-If no component IDs are provided and none of `--all`, `--outdated`, `--behind-upstream`, or `--check` is set, Homeboy returns an error. If `--outdated` finds no matching components, Homeboy succeeds with an empty selection.
+If no component IDs are provided and none of `--all`, `--outdated`, `--behind-upstream`, or `--check` is set, Homeboy returns an error. If `--outdated` finds no matching components, Homeboy succeeds with an empty shipping selection. A [release-sourced preview](#monorepo-components-from-release-assets) can still return `current` package rows.
 
 ## JSON output
 
@@ -137,7 +137,7 @@ Notes:
 - `component_status` is only present when using `--check` or `--check --dry-run`.
 - `skip_reason` is set exactly when `status` is `skipped`, with `skip_detail` carrying the operator-facing cause (also repeated as a `skipped: ...` warning). `misconfigured` means the component's deploy config cannot be resolved on this host: a missing extension, an artifact-pattern conflict, an absent checkout with no GitHub Release fallback, or otherwise invalid config. `unavailable` means its source could not be reached right now (network, rate limit, remote I/O). Gate on the code, not the warning text.
 - Exit code: the run exits non-zero when any component `failed`, when any component was skipped as `misconfigured`, or when every reported component was skipped, so nothing was compared or deployed. Components that could deploy still deploy, and the full `results` stay in the output. A project-wide `--outdated` where no component resolves fails before comparing, with a `nothing was compared` error naming each component.
-- `artifact_path` normally describes the configured artifact. In exact-ref `--outdated` previews it is the absolute path to the prepared package, for both `planned` and `current` (already matching the target) results. Strategies without a package have no package path.
+- `artifact_path` normally describes the configured artifact. In exact-ref and project-wide latest-release `--outdated` previews it is the absolute path to the exported package, for both `planned` and non-shipping `current` results. Strategies without a package have no package path.
 - `content_key`, when present, identifies the build cache entry. For preview packages that are not cacheable, it is the SHA-256 of the exported bytes instead.
 - Deploy output does not include `build_command`. It records build/deploy exit codes, the artifact path used, and timing for local build work.
 - `deployed_ref` is omitted when no tag or branch ref was deployed.
@@ -329,6 +329,10 @@ A project can install its checked-out components from their own published releas
 For each artifact component (not `deploy_strategy: "git"` or `"file"`), a default deploy then treats the component as a [checkout-less asset deploy](#checkout-less-asset-deploy) from its repository — the component's `remote_url`, or the checkout's `origin` when that is a GitHub URL. Homeboy resolves the newest stable `<component-id>-vX.Y.Z` release, installs that release's `<build_artifact filename>` (for example `extrachill-users-v0.88.0` / `extrachill-users.zip`), and reports `deployed_ref` as the release tag and `changes` from the release changelog. A component without a GitHub repository fails before any build or remote change.
 
 `--outdated` compares the latest release version with the installed version, so a component with commits on its default branch but no newer release is current. `--version <v>` selects that component's release for `v`.
+
+For an unpinned project-wide preview, `homeboy deploy <project> --outdated --dry-run` exports verified release ZIPs for the project's deployable artifact components, even if none need to ship. `planned` rows show what would ship; `current` rows are preview-only, with the version comparison reason in `warnings`. Each carries the local `artifact_path` under the build cache's `deploy-preview` directory and the ZIP's SHA-256 as `content_key`. If the installed version is newer than the latest stable release, Homeboy uses the installed version's published package rather than previewing a downgrade. An unavailable release package fails the preview instead of falling back to a checkout build.
+
+Both `planned` and `current` rows count toward `summary.total`, but neither counts as a successful deploy or a resolution skip. An all-current preview exits zero. A real `--outdated` deploy and `--emit-release-set` still select only components that would ship. Git and file deploy strategies do not produce release ZIPs.
 
 An explicit source selector overrides the project default: `--ref <git-ref-or-sha>` (and `--head` / `--tagged`) selects checkout source. Prepared-artifact deploys and release-set entries that pin a Git ref keep their explicit sources. Release-set entries that pin an asset use that release, not the latest release or a checkout build.
 

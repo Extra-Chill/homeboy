@@ -39,13 +39,20 @@ pub fn plan_release_set(
         ));
     }
     let project = homeboy_core::project::load(project_id)?;
-    if plan.results.is_empty() {
+    // Already-current preview rows carry packages for gates but never ship.
+    let shipping: Vec<_> = plan
+        .results
+        .iter()
+        .filter(|row| row.status != "current")
+        .collect();
+    if shipping.is_empty() {
         return Ok(ReleaseSetManifest {
             schema: RELEASE_SET_SCHEMA.to_string(),
             components: Vec::new(),
         });
     }
-    for row in &plan.results {
+    let preview_packages = super::release_source::previews_release_packages(&project, config);
+    for row in &shipping {
         if row.artifact_source != Some(DeployArtifactSource::ReleaseAsset) {
             return Err(emit_error(format!(
                 "component '{}' would not deploy a release asset; only release-asset deploys can be pinned",
@@ -53,7 +60,7 @@ pub fn plan_release_set(
             )));
         }
     }
-    let ids: Vec<_> = plan.results.iter().map(|row| row.id.clone()).collect();
+    let ids: Vec<_> = shipping.iter().map(|row| row.id.clone()).collect();
     let mut loaded = super::planning::load_project_components_with_projection(
         &project,
         &ids,
@@ -69,8 +76,8 @@ pub fn plan_release_set(
         .map(|component| (component.id.as_str(), component))
         .collect();
     let mut store = ReleaseArtifactStore::default();
-    let mut components = Vec::with_capacity(plan.results.len());
-    for row in &plan.results {
+    let mut components = Vec::with_capacity(shipping.len());
+    for row in &shipping {
         let component = selected
             .get(row.id.as_str())
             .copied()
@@ -86,14 +93,36 @@ pub fn plan_release_set(
                 row.id
             )));
         };
-        if row.artifact_path.as_deref() != Some(url.as_str()) {
+        let preview_digest = if preview_packages {
+            if row.deployed_ref.as_deref() != Some(tag.as_str()) {
+                return Err(emit_error(format!(
+                    "component '{}' release tag changed while pinning (now {tag})",
+                    row.id
+                )));
+            }
+            Some(row.content_key.as_deref().ok_or_else(|| {
+                emit_error(format!(
+                    "component '{}' has no preview package digest",
+                    row.id
+                ))
+            })?)
+        } else {
+            if row.artifact_path.as_deref() != Some(url.as_str()) {
+                return Err(emit_error(format!(
+                    "component '{}' release selection changed while pinning (planned {}, now {url})",
+                    row.id,
+                    row.artifact_path.as_deref().unwrap_or("none")
+                )));
+            }
+            None
+        };
+        let artifact = resolve_planned_release_artifact(component, config, &tag, &mut store)?;
+        if preview_digest.is_some_and(|digest| digest != artifact.sha256) {
             return Err(emit_error(format!(
-                "component '{}' release selection changed while pinning (planned {}, now {url})",
-                row.id,
-                row.artifact_path.as_deref().unwrap_or("none")
+                "component '{}' release bytes changed while pinning",
+                row.id
             )));
         }
-        let artifact = resolve_planned_release_artifact(component, config, &tag, &mut store)?;
         let version = homeboy_version::component_release_tag_version(component, &tag)
             .ok()
             .flatten()

@@ -251,6 +251,9 @@ pub(super) fn prepare_components(
         ));
     }
 
+    let preview_release_packages =
+        super::release_source::previews_release_packages(&project, config);
+
     // Exact-ref selection must inspect the requested tree, not the caller's
     // checkout. Defer outdated filtering until its payloads have been built.
     let mut selection_config = config.clone();
@@ -266,6 +269,30 @@ pub(super) fn prepare_components(
         base_path,
         &ctx.client,
     )?;
+    if preview_release_packages {
+        let shipping = planned
+            .components
+            .iter()
+            .filter(|component| !planned.preview_only.contains_key(&component.id))
+            .cloned()
+            .collect::<Vec<_>>();
+        if !shipping.is_empty() {
+            preflight::guard_deployment_provenance(&project, &shipping, &mut effective_config)?;
+        }
+        let mut result = modes::run_release_package_preview(
+            &planned,
+            &project,
+            base_path,
+            &effective_config,
+            &mut artifacts.release_artifacts,
+        )?;
+        let unresolved = extension_skipped_results(&loaded.extension_skipped, &project, base_path);
+        result.summary.skipped += unresolved.len() as u32;
+        result.summary.total += unresolved.len() as u32;
+        result.results.extend(unresolved);
+        attach_version_sources(&mut result, &planned.components);
+        return Ok(PreparedDeployment::Complete(result));
+    }
     let planned_remote_versions = planned.remote_versions;
     let components = planned.components;
 
@@ -1669,6 +1696,200 @@ mod tests {
 
         assert_eq!(serial, expected);
         assert_eq!(concurrent, serial);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn release_sourced_outdated_preview_exports_current_and_planned_packages() {
+        with_isolated_home(|home| {
+            let _cache = homeboy_core::test_support::EnvVarGuard::set(
+                "HOMEBOY_BUILD_CACHE_DIR",
+                home.path().join("package-cache"),
+            );
+            let repo = TempDir::new().unwrap();
+            run_git(repo.path(), &["init", "-q"]);
+            run_git(
+                repo.path(),
+                &[
+                    "remote",
+                    "add",
+                    "origin",
+                    "https://github.com/example/release-preview-fixture",
+                ],
+            );
+            let installed = TempDir::new().unwrap();
+            let ids = ["changed", "matching"];
+            let mut digests = HashMap::new();
+            let mut release_cases = String::new();
+            let mut download_cases = String::new();
+            for (index, id) in ids.into_iter().enumerate() {
+                let source = repo.path().join(id);
+                std::fs::create_dir(&source).unwrap();
+                std::fs::write(source.join("plugin.php"), "Version: 9.0.0\n").unwrap();
+                std::fs::write(
+                    source.join("homeboy.json"),
+                    serde_json::json!({
+                        "id": id,
+                        "remote_path": id,
+                        "build_artifact": format!("build/{id}.zip"),
+                        "extract_command": "unzip -o {{artifact}}",
+                        "version_targets": [{"file": "plugin.php", "pattern": "Version: ([0-9.]+)"}]
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+                let remote = installed.path().join(id);
+                std::fs::create_dir(&remote).unwrap();
+                let version = if index == 0 { "1.0.0" } else { "2.0.0" };
+                std::fs::write(remote.join("plugin.php"), format!("Version: {version}\n")).unwrap();
+                let archive = home.path().join(format!("{id}.zip"));
+                write_versioned_zip(
+                    &archive,
+                    &format!("{id}/plugin.php"),
+                    &format!("Version: 2.0.0\n{id}\n"),
+                );
+                let digest = crate::sha256_file(&archive).unwrap();
+                let metadata = serde_json::json!({
+                    "tag_name": format!("{id}-v2.0.0"),
+                    "draft": false, "prerelease": false,
+                    "assets": [{"name": format!("{id}.zip"), "size": archive.metadata().unwrap().len(),
+                        "digest": format!("sha256:{digest}"),
+                        "url": format!("https://api.github.com/repos/example/release-preview-fixture/releases/assets/{index}")}]
+                });
+                digests.insert(id, digest);
+                release_cases.push_str(&format!(
+                    "*/git/matching-refs/tags/{id}-v*) body='[{{\"ref\":\"refs/tags/{id}-v2.0.0\"}}]' ;;\n\
+                     */releases/tags/{id}-v2.0.0) body='{metadata}' ;;\n"
+                ));
+                download_cases.push_str(&format!(
+                    "*/releases/assets/{index}) cp '{}' \"$output\"; exit $? ;;\n",
+                    archive.display()
+                ));
+            }
+            let _github = crate::test_support::OfflineGithub::with_binaries(
+                "#!/bin/sh\necho fixture-token\n",
+                &format!(
+                    r#"#!/bin/sh
+cat >/dev/null
+while [ "$#" -gt 0 ]; do
+    case "$1" in -o) output="$2" ;; -w) status=1 ;; esac
+    url="$1"
+    shift
+done
+case "$url" in
+{release_cases}
+{download_cases}
+*/git/ref/tags/*) body='{{"object":{{"type":"commit","sha":"0123456789abcdef0123456789abcdef01234567"}}}}' ;;
+*) exit 22 ;;
+esac
+printf '%s' "$body"
+if [ "$status" = 1 ]; then printf '\n200'; fi
+"#
+                ),
+            );
+            let mut project = project_with_component_dirs(&[
+                ("changed", &repo.path().join("changed")),
+                ("matching", &repo.path().join("matching")),
+            ]);
+            project.deploy_source = homeboy_core::project::ProjectDeploySource::Release;
+            homeboy_core::project::save(&project).unwrap();
+            let base = installed.path().to_str().unwrap();
+            let ctx = RemoteProjectContext {
+                project: project.clone(),
+                server_id: "local".into(),
+                server: serde_json::from_value(
+                    serde_json::json!({"host": "localhost", "user": "test"}),
+                )
+                .unwrap(),
+                client: crate::test_support::local_client(),
+                base_path: Some(base.into()),
+            };
+            let data_root = homeboy_core::paths::homeboy_data().unwrap();
+            let prepare = |dry_run| {
+                prepare_components(
+                    &data_root,
+                    &DeployConfig {
+                        outdated: true,
+                        dry_run,
+                        ..Default::default()
+                    },
+                    &project,
+                    &ctx,
+                    base,
+                    &mut Default::default(),
+                    None,
+                )
+                .expect("prepare deployment")
+            };
+
+            for expected in [["planned", "current"], ["current", "current"]] {
+                let PreparedDeployment::Complete(preview) = prepare(true) else {
+                    panic!("dry run must not apply");
+                };
+                assert_eq!(preview.summary.total, 2);
+                assert_eq!(preview.summary.succeeded, 0);
+                assert_eq!(preview.summary.skipped, 0);
+                assert_eq!(preview.exit_code(), 0);
+                for ((row, id), status) in preview.results.iter().zip(ids).zip(expected) {
+                    assert_eq!(row.id, id);
+                    assert_eq!(row.status, status);
+                    assert_eq!(row.local_version.as_deref(), Some("2.0.0"));
+                    assert_eq!(row.deployed_ref, Some(format!("{id}-v2.0.0")));
+                    assert_eq!(row.content_key.as_ref(), Some(&digests[id]));
+                    let path = Path::new(row.artifact_path.as_deref().unwrap());
+                    assert!(
+                        path.is_absolute()
+                            && path.starts_with(home.path().join("package-cache/deploy-preview"))
+                    );
+                    assert_eq!(crate::sha256_file(path).unwrap(), digests[id]);
+                    assert!(row.skip_reason.is_none());
+                }
+                let pin = |preview| {
+                    crate::release_set_pin::plan_release_set(
+                        &project.id,
+                        &DeployConfig {
+                            outdated: true,
+                            dry_run: true,
+                            ..Default::default()
+                        },
+                        preview,
+                    )
+                };
+                let release_set = pin(&preview).expect("pin only shipping packages");
+                if expected[0] == "planned" {
+                    assert_eq!(release_set.components.len(), 1);
+                    assert_eq!(release_set.components[0].id, "changed");
+                    assert_eq!(
+                        release_set.components[0].artifact.as_ref().unwrap().sha256,
+                        digests["changed"]
+                    );
+                    let mut stale = preview.clone();
+                    stale.results[0].content_key = Some("0".repeat(64));
+                    assert!(pin(&stale)
+                        .unwrap_err()
+                        .message
+                        .contains("release bytes changed"));
+                    assert_eq!(
+                        std::fs::read_to_string(installed.path().join("changed/plugin.php"))
+                            .unwrap(),
+                        "Version: 1.0.0\n"
+                    );
+                    std::fs::write(
+                        installed.path().join("changed/plugin.php"),
+                        "Version: 2.0.0\n",
+                    )
+                    .unwrap();
+                } else {
+                    assert!(release_set.components.is_empty());
+                }
+            }
+            let PreparedDeployment::Complete(noop) = prepare(false) else {
+                panic!("all-current real deploy must be a no-op");
+            };
+            assert!(noop.results.is_empty());
+            assert_eq!(noop.summary.total, 0);
+            assert_eq!(noop.exit_code(), 0);
+        });
     }
 
     #[test]
