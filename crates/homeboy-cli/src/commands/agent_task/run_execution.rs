@@ -829,6 +829,16 @@ pub(super) fn run_preflight_cook_execution(
             let mut gates = args.dispatch.cook.values.gates.into();
             args.dispatch.cook.values.repro.apply_to(&mut gates);
             args.dispatch.cook.values.self_review.apply_to(&mut gates);
+            // Keep auto intent on the durable gate policy, even when the
+            // provider itself was admitted on the controller.
+            gates.gate_environment.auto_offload = linked_components.is_none()
+                && homeboy::core::parsed_command_preflight::captured_result().is_some_and(
+                    |result| {
+                        result.placement.requested == homeboy_lab_contract::Placement::Auto
+                            && result.placement.selected
+                                == homeboy_lab_contract::EffectiveExecutionPlacement::Local
+                    },
+                );
             gates.linked_components = linked_components;
             gates
         },

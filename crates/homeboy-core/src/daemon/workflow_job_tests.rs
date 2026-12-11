@@ -1088,7 +1088,7 @@ fn a_dead_daemons_workflow_is_adopted_once_and_resumes_in_place() {
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             let status = workflow_status(&restarted, &request.instance).unwrap();
-            if status["steps"]["hold"]["phase"] == "awaiting_approval" {
+            if status["steps"]["hold"]["status"] == "awaiting_approval" {
                 break;
             }
             assert!(Instant::now() < deadline, "{status}");
@@ -1240,7 +1240,7 @@ fn approval_waits_for_a_recorded_approval() {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let status = workflow_status(&store, &request.instance).unwrap();
-            if status["steps"]["ship"]["phase"] == "awaiting_approval" {
+            if status["steps"]["ship"]["status"] == "awaiting_approval" {
                 assert_eq!(
                     status["steps"]["ship"]["prompt"],
                     format!("ship {}?", request.instance)
@@ -1293,7 +1293,7 @@ fn approval_decisions_route_branches_and_template_feedback() {
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
                 let status = workflow_status(&store, &request.instance).unwrap();
-                if status["steps"]["review"]["phase"] == "awaiting_approval" {
+                if status["steps"]["review"]["status"] == "awaiting_approval" {
                     break;
                 }
                 assert!(Instant::now() < deadline, "{status}");
@@ -1638,7 +1638,7 @@ fn workflow_recovery_settles_a_terminal_foreach_job_with_a_pending_cook() {
         let after = workflow_status(&restarted, &request.instance).unwrap();
         assert_eq!(after["steps"]["cook"]["items"][0]["phase"], "done");
         assert_eq!(after["steps"]["cook"]["items"][0]["outcome"], "failed");
-        assert_eq!(after["steps"]["cook"]["phase"], "done");
+        assert_eq!(after["steps"]["cook"]["status"], "failed");
         assert_eq!(after["steps"]["after"]["outcome"], "succeeded");
     });
 }
@@ -2054,7 +2054,7 @@ fn upgrade_runs_the_edited_step_without_rerunning_completed_steps() {
         let job = admit(&store, &admitted);
         crate::daemon::start_controller_job(job, &store).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
-        while workflow_status(&store, &admitted.instance).unwrap()["steps"]["one"]["phase"]
+        while workflow_status(&store, &admitted.instance).unwrap()["steps"]["one"]["status"]
             != "running"
         {
             assert!(Instant::now() < deadline, "step `one` never started");

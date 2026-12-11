@@ -371,10 +371,7 @@ pub fn execute_lab_offload(request: LabOffloadRequest<'_>) -> Result<LabOffloadO
                                         &error.message,
                                     )
                                 });
-                        let fallback_reason = LocalFallbackReason::RunnerUnavailable(
-                            refusal.refused_by,
-                            &refusal.reason,
-                        );
+                        let fallback_reason = LocalFallbackReason::RunnerUnavailable(&refusal);
                         let reason = fallback_reason.diagnostic();
                         observation.set_fallback_reason(&reason);
                         record_local_outcome(&request)?;
@@ -386,7 +383,6 @@ pub fn execute_lab_offload(request: LabOffloadRequest<'_>) -> Result<LabOffloadO
                                 runner_id: Some(&selection.runner_id),
                                 mode: Some(selection.mode.metadata_value()),
                                 observation: Some(&observation),
-                                runner_state: Some(refusal.runner_state),
                                 ..Default::default()
                             },
                         ));
@@ -453,13 +449,12 @@ pub fn execute_lab_offload(request: LabOffloadRequest<'_>) -> Result<LabOffloadO
             record_local_outcome(&request)?;
             return Ok(run_local(
                 plan,
-                LocalFallbackReason::PreparationFailed(reason),
+                LocalFallbackReason::PreparationFailed(&refusal),
                 LocalFallbackContext {
                     source: Some(selection.source.metadata_value()),
                     runner_id: Some(&selection.runner_id),
                     mode: Some(selection.mode.metadata_value()),
                     observation: Some(&observation),
-                    runner_state: Some(refusal.runner_state),
                     ..Default::default()
                 },
             ));

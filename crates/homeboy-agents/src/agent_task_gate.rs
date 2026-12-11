@@ -389,9 +389,12 @@ pub struct AgentTaskGateEnvironmentPolicy {
     /// Provenance of the wall-clock budget passed alongside this policy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_source: Option<GateTimeoutSource>,
-    /// Explicit controller-owned Lab placement. Omission preserves local gates.
+    /// Explicit controller-owned Lab placement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lab_runner: Option<String>,
+    /// A controller-local auto Cook may offload heavy gates under pressure.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_offload: bool,
     #[serde(default)]
     pub mode: AgentTaskGateEnvironmentMode,
     #[serde(default)]
@@ -603,6 +606,7 @@ impl Default for AgentTaskGateEnvironmentPolicy {
         Self {
             timeout_source: None,
             lab_runner: None,
+            auto_offload: false,
             mode: AgentTaskGateEnvironmentMode::Inherit,
             variables: BTreeMap::new(),
             preserve: BTreeMap::new(),
@@ -1242,6 +1246,9 @@ pub struct AgentTaskGateEnvironment {
     pub host_pressure_end: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lab_runner: Option<String>,
+    /// Why an auto Cook moved this gate from the controller to Lab.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement_reason: Option<String>,
     #[serde(default)]
     pub mode: AgentTaskGateEnvironmentMode,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1423,6 +1430,7 @@ impl AgentTaskGateEnvironment {
             && self.cargo_target.is_none()
             && self.resources.is_none()
             && self.admission_wait_ms.is_none()
+            && self.placement_reason.is_none()
             && self.host_pressure_start.is_none()
             && self.host_pressure_end.is_none()
     }
@@ -1436,6 +1444,7 @@ impl AgentTaskGateEnvironment {
         AgentTaskGateEnvironmentPolicy {
             timeout_source: None,
             lab_runner: self.lab_runner.clone(),
+            auto_offload: false,
             requirements: AgentTaskGateRequirements {
                 host_tools: Vec::new(),
                 secrets: self.declared_secret_env.clone(),

@@ -7,10 +7,10 @@
       "state": "succeeded",
       "placement": {
         "decision_id": "epd-fixture-1",
-        "requested": "runner",
-        "selected": "runner",
-        "effective": "controller",
-        "runner_id": "runner-fixture-1"
+        "requested": "auto",
+        "decided": "local",
+        "reason": "routing fell back to local from Lab runner runner-fixture-1",
+        "ran": "local"
       },
       "created_at": "2026-01-01T00:00:00Z"
     }

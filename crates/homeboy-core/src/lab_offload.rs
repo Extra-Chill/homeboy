@@ -85,6 +85,8 @@ pub struct LabRefusalRunnerState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LabRefusal {
     pub refused_by: LabRefusingCheck,
+    /// Whether waiting alone can clear the refusal.
+    pub transient: bool,
     pub reason: String,
     pub runner_state: LabRefusalRunnerState,
 }
@@ -93,6 +95,7 @@ impl LabRefusal {
     pub fn new(refused_by: LabRefusingCheck, reason: impl Into<String>) -> Self {
         Self {
             refused_by,
+            transient: false,
             reason: reason.into(),
             runner_state: LabRefusalRunnerState::default(),
         }
@@ -101,6 +104,7 @@ impl LabRefusal {
     pub fn from_details(details: &serde_json::Value) -> Option<Self> {
         Some(Self {
             refused_by: serde_json::from_value(details.get("refused_by")?.clone()).ok()?,
+            transient: details["refusal_transient"].as_bool()?,
             reason: details.get("refusal_reason")?.as_str()?.to_owned(),
             runner_state: serde_json::from_value(details.get("runner_state")?.clone()).ok()?,
         })
@@ -124,6 +128,7 @@ impl LabRefusal {
             error.message.push_str(&format!(" (last seen {last_seen})"));
         }
         error.details["refused_by"] = serde_json::json!(self.refused_by);
+        error.details["refusal_transient"] = serde_json::json!(self.transient);
         error.details["refusal_reason"] = serde_json::json!(self.reason);
         error.details["runner_state"] = serde_json::json!(self.runner_state);
         error

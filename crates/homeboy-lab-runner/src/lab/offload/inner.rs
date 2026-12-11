@@ -1918,6 +1918,7 @@ pub(crate) fn run_lab_offload_inner(
                     );
                     return Err(homeboy_core::lab_offload::LabRefusal {
                         refused_by: homeboy_core::lab_offload::LabRefusingCheck::Capability,
+                        transient: false,
                         reason,
                         runner_state: refusal_runner_state(
                             &runner_status,

@@ -26,6 +26,121 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+#[test]
+fn workflow_show_renders_live_fanout_progress_and_links_large_inputs() {
+    use serde_json::{json, Value};
+
+    let home = tempfile::tempdir().expect("home");
+    let bin = homeboy_bin();
+    let mut reaper = Reaper::default();
+    start_on_demand(&bin, home.path(), &mut reaper);
+
+    let large_input = "payload".repeat(2048);
+    let file = home.path().join("progress.json");
+    std::fs::write(
+        &file,
+        json!({
+            "schema": "homeboy/workflow/v1",
+            "id": "progress",
+            "inputs": {"large": {"default": large_input}},
+            "steps": [
+                {"id": "prepare", "exec": {"program": "true"}},
+                {"id": "fanout", "needs": ["prepare"], "always": true,
+                 "foreach": ["done", "done", "failed", "hold", "pending", "pending"],
+                 "max_parallel": 1, "exec": {"program": "sh", "args": ["-c",
+                    "case \"$1\" in failed) exit 1;; hold) exec sleep 120;; esac", "fanout", "{{item}}"
+                 ]}},
+                {"id": "finish", "needs": ["fanout"], "exec": {"program": "true"}}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let admitted = json_output(
+        &bin,
+        home.path(),
+        &["workflow", "run", file.to_str().unwrap()],
+    );
+    let instance = admitted["data"]["instance"].as_str().expect("instance id");
+    let show = |flags: &[&str]| {
+        let output = homeboy_at(&bin, home.path())
+            .args(["runs", "show", instance])
+            .args(flags)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let snapshot = loop {
+        let stdout = show(&[]);
+        let snapshot: Value = serde_json::from_str(&stdout).unwrap();
+        let active = &snapshot["data"]["steps"]["fanout"]["items"][3];
+        if active["phase"] == "running" && active["job"]["job_id"].is_string() {
+            assert!(!stdout.contains(&large_input));
+            break snapshot;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "fanout did not reach its held item: {snapshot}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let steps = &snapshot["data"]["steps"];
+    for (step, status) in [
+        ("prepare", "succeeded"),
+        ("fanout", "running"),
+        ("finish", "pending"),
+    ] {
+        assert_eq!(steps[step]["status"], status);
+        assert!(steps[step].get("phase").is_none());
+    }
+    let child_id = steps["fanout"]["items"][3]["job"]["job_id"]
+        .as_str()
+        .unwrap();
+    let human = show(&["--human"]);
+    assert!(
+        human.starts_with(&format!("{instance}  running  iteration 1\n")),
+        "{human}"
+    );
+    for (step, status) in [("prepare", "succeeded"), ("fanout", "running")] {
+        let elapsed = human
+            .lines()
+            .find_map(|line| {
+                line.trim_start()
+                    .strip_prefix(&format!("{step}  {status}  "))
+            })
+            .and_then(|line| line.split_whitespace().next())
+            .and_then(|elapsed| elapsed.strip_suffix('s'));
+        assert!(
+            elapsed.is_some_and(|seconds| seconds.parse::<f64>().is_ok()),
+            "{human}"
+        );
+    }
+    assert!(
+        human.contains(&format!(
+            "3/6 items, 2 done, 1 failed  children: {child_id}"
+        )),
+        "{human}"
+    );
+    assert!(human.contains("finish  pending  —"), "{human}");
+
+    assert_eq!(snapshot["data"]["inputs"]["pointer"], "/inputs");
+    let selection = show(&["-q", "$.inputs.large", "--format", "json"]);
+    let selected: Value = serde_json::from_str(&selection).unwrap();
+    assert_eq!(
+        selected["data"]["payload"]["fields"][0]["value"],
+        large_input
+    );
+    let cancelled = json_output(&bin, home.path(), &["workflow", "cancel", instance]);
+    assert_eq!(cancelled["success"], true, "{cancelled}");
+}
+
 fn homeboy_bin() -> PathBuf {
     PathBuf::from(std::env::var_os("CARGO_BIN_EXE_homeboy").expect("CARGO_BIN_EXE_homeboy"))
 }
@@ -496,7 +611,7 @@ fn stop_and_restart_in_place_resumes_in_flight_work_every_time() {
         loop {
             let current = json_output(&bin, home.path(), &["runs", "show", &instance]);
             if home.path().join(format!("{id}.ready")).exists()
-                && current["data"]["steps"][id]["phase"] == "running"
+                && current["data"]["steps"][id]["status"] == "running"
                 && current["data"]["steps"][id]["job"]["status"] == "running"
             {
                 return current["data"]["steps"][id].clone();

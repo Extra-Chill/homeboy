@@ -31,6 +31,7 @@ fn unreachable_runner_falls_back_for_default_and_errors_for_explicit_selection()
     else {
         panic!("expected a local fallback");
     };
+    assert!(refusal.transient);
     let err =
         prepare(LabRunnerSelectionSource::Explicit).expect_err("explicit runner should error");
     assert_eq!(
@@ -560,7 +561,7 @@ fn lab_runner_preparation_falls_back_for_stale_default_runtime_paths() {
 
     assert!(
         matches!(prepared, LabRunnerPreparation::FallBackLocal { refusal }
-        if refusal.reason == format!("connected runner `lab` daemon runtime is stale after runner-side rebuilds or path changes; restart the active daemon with `homeboy runner refresh-homeboy lab --ref {}`", crate::controller_refresh_ref()))
+        if !refusal.transient && refusal.reason == format!("connected runner `lab` daemon runtime is stale after runner-side rebuilds or path changes; restart the active daemon with `homeboy runner refresh-homeboy lab --ref {}`", crate::controller_refresh_ref()))
     );
 }
 
@@ -823,7 +824,7 @@ fn direct_session_without_daemon_url_falls_back_for_default_and_errors_for_expli
     assert!(
         matches!(prepare(LabRunnerSelectionSource::Default).expect("prepared"),
         LabRunnerPreparation::FallBackLocal { refusal }
-        if refusal.reason == "direct SSH runner `lab` has no local daemon URL; reconnect it with `homeboy runner connect lab`")
+        if refusal.transient && refusal.reason == "direct SSH runner `lab` has no local daemon URL; reconnect it with `homeboy runner connect lab`")
     );
 
     let err = prepare(LabRunnerSelectionSource::Explicit)
@@ -852,7 +853,7 @@ fn lab_runner_preparation_falls_back_when_connected_status_has_no_session() {
 
     assert!(
         matches!(prepared, LabRunnerPreparation::FallBackLocal { refusal }
-        if refusal.reason == "connected runner `lab` has no connected daemon session; reconnect it with `homeboy runner connect lab`")
+        if refusal.transient && refusal.reason == "connected runner `lab` has no connected daemon session; reconnect it with `homeboy runner connect lab`")
     );
 }
 

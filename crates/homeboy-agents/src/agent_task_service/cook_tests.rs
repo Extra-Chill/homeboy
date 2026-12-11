@@ -5804,6 +5804,10 @@ fn lab_preacceptance_failure_falls_back_before_ensuring_one_worktree() {
                     "local"
                 );
                 assert_eq!(record.provider_executions_consumed(), 0);
+                let projected = crate::orchestration::project_record(&record, None, None).unwrap();
+                let placement = serde_json::to_value(projected.placement).unwrap();
+                assert_eq!(placement["decided"], "local");
+                assert!(placement.get("ran").is_none());
                 assert_eq!(starts.load(Ordering::SeqCst), 0);
                 assert!(homeboy_core::worktree::resolve_if_present(handle)
                     .unwrap()
@@ -5841,10 +5845,15 @@ fn lab_preacceptance_failure_falls_back_before_ensuring_one_worktree() {
                 assert_eq!(fallback.effective, EffectiveExecutionPlacement::Local);
                 assert_eq!(recipe.preacceptance_fallback.as_ref(), Some(receipt));
                 assert!(recipe.defaulted_gate_runner);
+                let projected = crate::orchestration::project_record(&record, None, None).unwrap();
+                let placement = serde_json::to_value(projected.placement).unwrap();
+                assert_eq!(placement["requested"], "auto");
+                assert_eq!(placement["decided"], "local");
                 assert_eq!(
-                    record.metadata["execution_placement_outcome"]["effective"],
-                    "local"
+                    placement["reason"],
+                    "Lab preacceptance failed on fixture-lab; fell back to local"
                 );
+                assert_eq!(placement["ran"], "local");
                 assert_eq!(
                     recipe.promotion_transport["attempt_dispatch"]["kind"],
                     "local"
@@ -9437,6 +9446,16 @@ fn pre_provider_retry_replaces_only_runner_side_losses() {
         }),
     )
     .with_retryable(true);
+    let expired_admission = Error::new(
+        homeboy_core::ErrorCode::RunnerLabUnavailable,
+        "Lab admission wait expired: runner is at capacity",
+        serde_json::json!({
+            "lab_admission_wait_exhausted": true,
+            "execution_step_disposition": "runner_ineligible",
+            "substrate_waited_seconds": 1800,
+        }),
+    )
+    .with_retryable(true);
     let stale_reason = "attached_exec_owner_abandoned: client heartbeat expired";
     let cancelled_hydration = Error::new(
         homeboy_core::ErrorCode::RunnerJobCancelled,
@@ -9453,6 +9472,11 @@ fn pre_provider_retry_replaces_only_runner_side_losses() {
             PreProviderRetry::Replace,
         ),
         ("count-drift", count_drift, PreProviderRetry::Wait),
+        (
+            "expired-admission",
+            expired_admission,
+            PreProviderRetry::Stop,
+        ),
         ("dead-lease", dead_lease, PreProviderRetry::Replace),
         (
             "replaced-daemon",
@@ -9514,6 +9538,16 @@ fn pre_provider_retry_replaces_only_runner_side_losses() {
                 assert_eq!(blocker.code.as_deref(), Some("runner.job_cancelled"));
                 assert!(blocker.message.contains(stale_reason));
                 assert!(!blocker.message.contains("exited"));
+            }
+            if name == "expired-admission" {
+                assert_eq!(
+                    report.value.stop_reason.as_deref(),
+                    Some("Lab admission wait expired: runner is at capacity")
+                );
+                let record = agent_task_lifecycle::exact_record(&base).unwrap();
+                assert_eq!(record.provider_executions_consumed(), 0);
+                assert!(!durable_transient_pre_execution_failure(&record));
+                assert!(!cook_run_record_needs_execution(&record));
             }
             if expected == PreProviderRetry::Stop {
                 assert_eq!(

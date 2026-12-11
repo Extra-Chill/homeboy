@@ -1180,6 +1180,12 @@ pub(super) fn lab_runner_availability_error(
         .and_then(|paths| paths.pressure.clone());
 
     let refusal = LabRefusal {
+        transient: !reasons.is_empty()
+            && reasons.iter().all(|reason| {
+                reason == "not_connected"
+                    || homeboy_core::substrate_wait::TRANSIENT_ADMISSION_REASONS
+                        .contains(&reason.as_str())
+            }),
         refused_by: if reasons
             .iter()
             .any(|reason| matches!(reason.as_str(), "not_connected" | "stale_daemon"))
@@ -1399,22 +1405,18 @@ pub(super) fn prepare_lab_runner_for_offload_with(
         status = status_fn(&selection.runner_id)?;
     }
     if status.connected {
-        if let Some(reason) = connected_runner_not_ready_reason(&selection.runner_id, &status) {
+        if let Some(refusal) = connected_runner_not_ready(&selection.runner_id, &status) {
             let retryable = observation_unavailable(&status);
             if retryable {
                 crate::observation_health::record_observation_failure(
                     &selection.runner_id,
                     crate::observation_health::OBSERVATION_UNAVAILABLE,
-                    &reason,
+                    &refusal.reason,
                 );
             }
             return automatic_fallback_or_explicit_error(
                 selection,
-                LabRefusal {
-                    refused_by: LabRefusingCheck::Readiness,
-                    reason,
-                    runner_state: refusal_runner_state(&status, Some(false), None),
-                },
+                refusal,
                 daemon_repair_command(&selection.runner_id, &status),
                 daemon_repair_action(&selection.runner_id, &status),
             )
@@ -1461,6 +1463,13 @@ pub(super) fn prepare_lab_runner_for_offload_with(
         });
     }
 
+    let transient = !matches!(
+        report.failure_kind,
+        Some(
+            crate::RunnerFailureKind::RunnerCapabilityMissing
+                | crate::RunnerFailureKind::MissingRemoteHomeboy
+        )
+    );
     let reason = report.failure_message.map_or_else(
         || "not connected".to_string(),
         |message| format!("not connected ({message})"),
@@ -1469,7 +1478,12 @@ pub(super) fn prepare_lab_runner_for_offload_with(
     automatic_fallback_or_explicit_error(
         selection,
         LabRefusal {
-            refused_by: LabRefusingCheck::Readiness,
+            refused_by: if transient {
+                LabRefusingCheck::Readiness
+            } else {
+                LabRefusingCheck::Capability
+            },
+            transient,
             reason,
             runner_state: refusal_runner_state(&status, Some(false), None),
         },
@@ -1479,7 +1493,13 @@ pub(super) fn prepare_lab_runner_for_offload_with(
         ),
         None,
     )
-    .map_err(transient_connect_refusal)
+    .map_err(|error| {
+        if transient {
+            transient_connect_refusal(error)
+        } else {
+            error
+        }
+    })
 }
 
 /// A runner that is configured but momentarily unreachable or unobserved is a
@@ -1535,12 +1555,17 @@ fn observation_unavailable(status: &RunnerStatusReport) -> bool {
         .is_some_and(|report| report.is_observation_unavailable())
 }
 
-fn connected_runner_not_ready_reason(
-    runner_id: &str,
-    status: &RunnerStatusReport,
-) -> Option<String> {
+fn connected_runner_not_ready(runner_id: &str, status: &RunnerStatusReport) -> Option<LabRefusal> {
+    let refusal = |transient, reason| {
+        Some(LabRefusal {
+            refused_by: LabRefusingCheck::Readiness,
+            transient,
+            reason,
+            runner_state: refusal_runner_state(status, Some(false), None),
+        })
+    };
     if status.session.is_none() {
-        return Some(format!(
+        return refusal(true, format!(
             "connected runner `{runner_id}` has no connected daemon session; reconnect it with `homeboy runner connect {runner_id}`"
         ));
     }
@@ -1549,21 +1574,24 @@ fn connected_runner_not_ready_reason(
         .as_ref()
         .filter(|report| report.is_observation_unavailable())
     {
-        return Some(format!(
-            "connected runner `{runner_id}` is degraded: {}; {}",
-            crate::observation_health::OBSERVATION_UNAVAILABLE,
-            report
-                .ownership_evidence
-                .as_deref()
-                .unwrap_or("runner observation did not complete")
-        ));
+        return refusal(
+            true,
+            format!(
+                "connected runner `{runner_id}` is degraded: {}; {}",
+                crate::observation_health::OBSERVATION_UNAVAILABLE,
+                report
+                    .ownership_evidence
+                    .as_deref()
+                    .unwrap_or("runner observation did not complete")
+            ),
+        );
     }
     if let Some(report) = status
         .daemon_freshness
         .as_ref()
         .filter(|report| report.has_terminal_recovery_ownership_blocker())
     {
-        return Some(format!(
+        return refusal(false, format!(
             "connected runner `{runner_id}` daemon recovery is blocked because typed ownership evidence is insufficient: {}",
             report
                 .ownership_evidence
@@ -1574,11 +1602,11 @@ fn connected_runner_not_ready_reason(
     if let Some(warning) = status.admission_blocking_stale_daemon() {
         let restart = daemon_repair_command(runner_id, status);
         if !warning.stale_runtime_paths.is_empty() || !warning.changed_runtime_paths.is_empty() {
-            return Some(format!(
+            return refusal(false, format!(
                 "connected runner `{runner_id}` daemon runtime is stale after runner-side rebuilds or path changes; restart the active daemon with `{restart}`"
             ));
         }
-        return Some(format!(
+        return refusal(false, format!(
             "connected runner `{runner_id}` daemon is stale (severity={}): {}; refresh with `{restart}`",
             warning.severity, warning.message
         ));
@@ -1587,7 +1615,7 @@ fn connected_runner_not_ready_reason(
     let session = status.session.as_ref()?;
     match session.mode {
         RunnerTunnelMode::DirectSsh if session.local_url.as_deref().unwrap_or("").is_empty() => {
-            Some(format!(
+            refusal(true, format!(
                 "direct SSH runner `{runner_id}` has no local daemon URL; reconnect it with `homeboy runner connect {runner_id}`"
             ))
         }
@@ -2010,9 +2038,11 @@ mod daemon_repair_step_tests {
         // needs a real connected session to reach it.
         report.session = Some(crate::test_support::direct_ssh_session("lease-terminal"));
 
-        let reason = connected_runner_not_ready_reason("homeboy-lab", &report)
+        let refusal = connected_runner_not_ready("homeboy-lab", &report)
             .expect("terminal ownership blocks preparation");
 
+        assert!(!refusal.transient);
+        let reason = refusal.reason;
         assert!(reason.contains("typed ownership evidence is insufficient"));
         assert!(reason.contains("ambiguous remote daemon candidates"));
         assert!(!reason.contains("restart the active daemon"));

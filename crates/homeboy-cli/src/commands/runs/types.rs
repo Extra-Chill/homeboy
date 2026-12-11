@@ -1091,6 +1091,8 @@ pub struct RunDetail {
     /// gate result and next action `agent-task status` reports (#15885).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cook: Option<crate::commands::cook_verdict::CookVerdict>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub placement: Option<homeboy::core::control_plane_contract::ControlPlaneRunPlacement>,
     pub homeboy_version: Option<String>,
     /// CPU, wall time and peak memory per step or phase, sorted by CPU.
     #[serde(skip_serializing_if = "Option::is_none")]

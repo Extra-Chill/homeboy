@@ -298,6 +298,7 @@ pub(crate) fn automatic_capability_fallback_or_error(
         );
         return Err(homeboy_core::lab_offload::LabRefusal {
             refused_by: homeboy_core::lab_offload::LabRefusingCheck::Capability,
+            transient: false,
             reason,
             runner_state,
         }

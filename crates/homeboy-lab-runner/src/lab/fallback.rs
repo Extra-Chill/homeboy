@@ -17,8 +17,8 @@ pub(super) enum LocalFallbackReason<'a> {
     LocalOnly(&'a str),
     LocalOverride,
     NoDefaultRunner,
-    RunnerUnavailable(LabRefusingCheck, &'a str),
-    PreparationFailed(&'a str),
+    RunnerUnavailable(&'a LabRefusal),
+    PreparationFailed(&'a LabRefusal),
     CapabilityMissing(&'a str),
     DaemonUnavailable(&'a str),
     IdentityDrift(&'a str),
@@ -33,11 +33,12 @@ impl LocalFallbackReason<'_> {
             Self::ManagedPlacement | Self::AutomaticOffloadDisabled | Self::LocalOverride => {
                 LabRefusingCheck::Policy
             }
-            Self::RunnerUnavailable(check, _) => *check,
-            Self::NoDefaultRunner
-            | Self::PreparationFailed(_)
-            | Self::DaemonUnavailable(_)
-            | Self::IdentityDrift(_) => LabRefusingCheck::Readiness,
+            Self::RunnerUnavailable(refusal) | Self::PreparationFailed(refusal) => {
+                refusal.refused_by
+            }
+            Self::NoDefaultRunner | Self::DaemonUnavailable(_) | Self::IdentityDrift(_) => {
+                LabRefusingCheck::Readiness
+            }
             Self::CapabilityMissing(_) => LabRefusingCheck::Capability,
         }
     }
@@ -50,10 +51,10 @@ impl LocalFallbackReason<'_> {
             Self::AutomaticOffloadDisabled => "automatic Lab offload disabled".into(),
             Self::LocalOverride => "placement_local_override".into(),
             Self::NoDefaultRunner => "no_default_runner".into(),
-            Self::RunnerUnavailable(_, detail) => format!("runner_unavailable: {detail}"),
+            Self::RunnerUnavailable(refusal) => format!("runner_unavailable: {}", refusal.reason),
+            Self::PreparationFailed(refusal) => refusal.reason.clone(),
             Self::IdentityDrift(detail) => format!("runner_identity_drift: {detail}"),
             Self::LocalOnly(detail)
-            | Self::PreparationFailed(detail)
             | Self::CapabilityMissing(detail)
             | Self::DaemonUnavailable(detail) => (*detail).into(),
         }
@@ -132,19 +133,26 @@ pub(super) fn run_local(
             Some(metadata)
         }
     };
-    let reason = match &reason {
-        LocalFallbackReason::CanonicalPlacement(_) => "placement decision selected local execution",
-        LocalFallbackReason::LocalOverride => "local placement override excluded Lab",
-        LocalFallbackReason::NoDefaultRunner => "placement selected no Lab runner",
-        LocalFallbackReason::RunnerUnavailable(_, detail) => detail,
-        _ => &diagnostic,
-    };
-    LabOffloadOutcome::RunLocal {
-        refusal: LabRefusal {
+    let refusal = match reason {
+        LocalFallbackReason::RunnerUnavailable(refusal)
+        | LocalFallbackReason::PreparationFailed(refusal) => refusal.clone(),
+        _ => LabRefusal {
             refused_by: refusing_check,
-            reason: reason.to_string(),
+            transient: matches!(reason, LocalFallbackReason::DaemonUnavailable(_)),
+            reason: match reason {
+                LocalFallbackReason::CanonicalPlacement(_) => {
+                    "placement decision selected local execution"
+                }
+                LocalFallbackReason::LocalOverride => "local placement override excluded Lab",
+                LocalFallbackReason::NoDefaultRunner => "placement selected no Lab runner",
+                _ => &diagnostic,
+            }
+            .to_string(),
             runner_state: context.runner_state.unwrap_or_default(),
         },
+    };
+    LabOffloadOutcome::RunLocal {
+        refusal,
         metadata,
         plan,
         messages: if fallback {
@@ -233,6 +241,7 @@ mod tests {
         ) else {
             panic!("expected the policy to decline Lab offload");
         };
+        assert!(!refusal.transient);
         let error = refusal.attach(
             Error::internal_unexpected("Lab handoff refused"),
             Some("homeboy-lab"),

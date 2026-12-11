@@ -1147,7 +1147,7 @@ fn project_batch_child(
     let cook_id = item["run_id"].as_str();
     let mut child = json!({
         "index": index,
-        "placement": crate::commands::run_placement::placement(&Value::Null),
+        "placement": null,
         "child_id": cook_id
             .map(str::to_string)
             .unwrap_or_else(|| declared_id.clone()),
@@ -1238,10 +1238,7 @@ pub(crate) fn child_run(cook_id: &str) -> Option<Vec<(&'static str, Value)>> {
         .or_else(|| verdict.candidate.as_ref().map(|state| json!(state)))
         .unwrap_or(Value::Null);
     Some(vec![
-        (
-            "placement",
-            crate::commands::run_placement::placement(&json!(run)),
-        ),
+        ("placement", json!(run.placement)),
         ("run_id", json!(record.run_id)),
         ("state", json!(verdict.state)),
         ("execution_phase", json!(verdict.phase)),

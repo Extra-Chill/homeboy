@@ -1242,6 +1242,16 @@ are separate arrays so an hour of quiet samples cannot evict the decision that
 explains a stop. `agent-task status` projects both under
 `liveness.supervision`.
 
+### Attempt placement
+
+Run status reports one `placement` when routing is known. `requested` preserves
+`auto`, `lab`, `local`, or `lab_or_local`; `decided` is `local` or
+`lab:<runner-id>` and `reason` explains that choice. `ran` names the same
+location once execution is recorded and is omitted while it is unknown. For
+example, an automatic Lab fallback can report `requested: auto`,
+`decided: local`, and `ran: local`. The placement no longer exposes separate
+`kind`, `selected`, `effective`, or `runner_id` fields.
+
 ### Capacity
 
 `agent-task capacity` reports live plan capacity for every configured route:
@@ -1275,6 +1285,8 @@ the command reports only what the capacity result contains.
   - `routes[]`, each with `backend`, `selector`, `models[]`, `scope`, and
     `capacity`. `capacity` carries `state`, `remaining`, `limit`, `unit`,
     `reset_at`, and per-account `accounts[]`.
+  - `lab_routes` and `lab_capacity` report configured Lab runners only.
+  - `local_capacity` reports the controller separately, as `Local` in the summary.
   - `next_reset`: the soonest reset among exhausted accounts.
 - The summary prints one block per pool and one line per account:
 
@@ -1367,6 +1379,15 @@ lab …`). When no
 Lab runner is ready, these commands report the runner readiness verdict and its
 remediation commands rather than claiming Lab placement is unsupported. Use
 `--placement lab-or-local` to authorize controller execution as a fallback.
+
+When `--placement auto` resolves a Cook to the controller, Homeboy can still
+send an eligible heavy gate to a ready remote Lab runner with free slots. It
+checks before local admission and again while the gate is queued. Either the
+local load reaching `HOMEBOY_LOCAL_GATE_MAX_LOAD` (by default, the number of
+logical CPUs) or a local queue ETA above five minutes can trigger the move.
+The gate report records the runner and `environment.placement_reason`. Without
+a trigger or eligible Lab capacity the gate stays local. Explicit local
+placement is not moved by this policy.
 
 When Cook selects Lab, it records the placement decision and runs
 `lab_preacceptance` before provisioning a managed worktree. If preacceptance
@@ -1762,7 +1783,10 @@ the owning Cook instead of replaying the same inputs with `recover`.
 A Lab handoff refusal names the check (`refused_by`) and the reason it
 refused. The refusal details distinguish the selected placement from any
 verified effective placement and include the runner state observed by the
-check. Unobserved fields are `null`. For a recorded `runner.lab_unavailable`
+check. Unobserved fields are `null`. A controller-owned Cook stops immediately
+on a permanent refusal; a transient refusal can wait, but an exhausted
+admission wait does not trigger another automatic transport attempt. For a
+recorded `runner.lab_unavailable`
 without a concrete cause, diagnose reports `root_cause_unknown` and explains
 what evidence was missing instead of treating the refusal itself as the cause.
 

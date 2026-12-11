@@ -255,15 +255,16 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
     // must report the state every other surface reports.
     // That projection plans the Cook's recovery; the recovery attachment
     // below reuses its plan (#20473).
-    let (verdict, projected_recovery_plan) =
+    let (verdict, projected_recovery_plan, placement) =
         match homeboy::agents::orchestration::run_exact_with_recovery_plan_from_current_environment(
             run_id,
         ) {
             Ok((run, plan)) => (
                 Some(crate::commands::cook_verdict::cook_verdict(&run)),
                 plan,
+                run.placement,
             ),
-            Err(_) => (None, None),
+            Err(_) => (None, None, None),
         };
     let record_state = serde_json::to_value(record.state()).unwrap_or(Value::Null);
     let state = verdict
@@ -290,8 +291,13 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
                 && ![&diagnostic.data, &diagnostic.data["details"]]
                     .into_iter()
                     .any(|details| {
-                        homeboy::core::lab_offload::LabRefusal::from_details(details)
-                            .is_some_and(|refusal| !refusal.reason.trim().is_empty())
+                        (serde_json::from_value::<homeboy::core::lab_offload::LabRefusingCheck>(
+                            details["refused_by"].clone(),
+                        )
+                        .is_ok()
+                            && details["refusal_reason"]
+                                .as_str()
+                                .is_some_and(|reason| !reason.trim().is_empty()))
                             || details["readiness_reasons"]
                                 .as_array()
                                 .is_some_and(|reasons| {
@@ -617,21 +623,7 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
         value["recovery_attempt"] = step;
     }
     preserve_controller_owner_placement_with_prefix(&mut value, run_id, &recovery_prefix);
-    // Placement is an observation: an unreadable control-plane projection
-    // reports `pending` rather than failing the diagnosis.
-    value["placement"] = crate::commands::run_placement::placement(
-        &homeboy::agents::orchestration::run_summary_from_current_environment(&record.run_id)
-            .ok()
-            .and_then(|run| serde_json::to_value(run).ok())
-            .unwrap_or(Value::Null),
-    );
-    if let Some(cause) = persisted_cook_failure_diagnostic(&record)
-        .filter(|cause| cause.class == "runner.capacity_busy")
-    {
-        if let Some(runner) = cause.data["runner_id"].as_str() {
-            value["placement"] = json!({"kind": "lab", "runner_id": runner});
-        }
-    }
+    value["placement"] = json!(placement);
     attach_verify_ci(&mut value, run_id);
     // Whatever owns the summary, name where the gates spent their time.
     if let (Some(summary), Some(slowest)) = (
@@ -667,6 +659,7 @@ fn diagnose_live_cook(record: &AgentTaskRunRecord) -> CmdResult<Value> {
         "state": run.state,
         "phase": run.phase,
         "owner": run.owner,
+        "placement": run.placement,
         "summary": run.progress.as_deref().unwrap_or("Cook is still in flight"),
         "diagnosis_outcome": "cook_in_flight",
         "next_action": {"command": watch, "description": "Watch the current Cook attempt"},

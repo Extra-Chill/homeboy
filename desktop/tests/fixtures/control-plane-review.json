@@ -1604,8 +1604,10 @@
           "phase": "terminal",
           "placement": {
             "decision_id": "epd-e781c6208bb72c57",
-            "requested": "controller",
-            "selected": "controller"
+            "requested": "local",
+            "decided": "local",
+            "reason": "operator --placement local",
+            "ran": "local"
           },
           "provider": {
             "id": "opencode"

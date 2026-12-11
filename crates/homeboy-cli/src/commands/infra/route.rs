@@ -3519,6 +3519,7 @@ impl crate::agents::agent_task_service::AgentTaskCookAttemptDispatcher
                 run_id,
                 &self.runner_id,
                 &placement_decision,
+                homeboy::core::substrate_wait::SUBSTRATE_WAIT_DEADLINE,
                 |decision| {
                     Ok(lab_routing::dispatch_lab_offload(
                         LabRoutingRequest {
@@ -3606,7 +3607,7 @@ impl crate::agents::agent_task_service::AgentTaskCookAttemptDispatcher
                     "Inspect the controller-owned attempt with `homeboy agent-task status {run_id}`."
                 )]),
             )),
-            LabRouteOutcome::RunLocal(route) => Err(controller_attempt_runner_unavailable(
+            LabRouteOutcome::RunLocal(route) => Err(controller_lab_local_refusal(
                 run_id,
                 &self.runner_id,
                 *route,
@@ -3621,15 +3622,14 @@ impl crate::agents::agent_task_service::AgentTaskCookAttemptDispatcher
 ///
 /// A queued attempt waits through transient substrate refusals (pressure,
 /// readiness, runtime promotion, runner connect) instead of terminalizing
-/// (#17765). A `RunLocal` fallback means no Lab runner was eligible; a
-/// controller-owned attempt cannot run on the controller, so it waits for
-/// runner eligibility the same way rather than failing as invalid input
-/// (#20467). This only applies after validating that the handoff decision
-/// actually selects the target Lab runner.
+/// (#17765). A controller-owned attempt cannot run locally: only transient
+/// `RunLocal` refusals are polled, and an exhausted wait cannot trigger
+/// another automatic transport attempt.
 fn await_controller_lab_admission(
     run_id: &str,
     runner_id: &str,
     decision: &homeboy_lab_contract::ExecutionPlacementDecision,
+    wait_budget: Duration,
     mut dispatch: impl FnMut(
         &homeboy_lab_contract::ExecutionPlacementDecision,
     ) -> homeboy::core::Result<homeboy::core::Result<LabRouteOutcome>>,
@@ -3658,7 +3658,7 @@ fn await_controller_lab_admission(
             LabRefusal::new(LabRefusingCheck::PlacementContract, reason),
             decision.clone(),
         );
-        return Err(route.into_refusal_error(error, Some(runner_id)));
+        return Err(route.into_refusal_error(error.with_retryable(false), Some(runner_id)));
     }
     agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?.mutate_record(
         run_id,
@@ -3670,7 +3670,7 @@ fn await_controller_lab_admission(
     )?;
     homeboy::core::substrate_wait::wait_through(
         "Lab handoff",
-        homeboy::core::substrate_wait::SUBSTRATE_WAIT_DEADLINE,
+        wait_budget,
         || false,
         |error, _| {
             if let Ok(store) = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment() {
@@ -3682,35 +3682,46 @@ fn await_controller_lab_admission(
             }
         },
         || match dispatch(decision)? {
-            Ok(LabRouteOutcome::RunLocal(route)) => Err(controller_attempt_runner_unavailable(
-                run_id, runner_id, *route,
-            )),
+            Ok(LabRouteOutcome::RunLocal(route)) => {
+                let transient = route.is_transient();
+                let error = controller_lab_local_refusal(run_id, runner_id, *route);
+                if transient {
+                    Err(error)
+                } else {
+                    Ok(Err(error))
+                }
+            }
             Err(error) if agent_task_lifecycle::preacceptance_retry_safe(run_id)? => Err(error),
             outcome => Ok(outcome),
         },
     )
+    .map_err(|mut error| {
+        if error.details["substrate_wait_exhausted"] == true {
+            error.details["lab_admission_wait_exhausted"] = serde_json::json!(true);
+            error.message = format!("Lab admission wait expired: {}", error.message);
+        }
+        error
+    })
     .and_then(|outcome| outcome)
 }
 
-/// The refusal for a controller-owned attempt that Lab could not place on an
-/// eligible runner. It is a retryable runner-ineligibility wait, never invalid
-/// input.
-fn controller_attempt_runner_unavailable(
+fn controller_lab_local_refusal(
     run_id: &str,
     runner_id: &str,
     route: lab_routing::LabLocalRoute,
 ) -> Error {
-    let error = Error::new(
-        homeboy::core::ErrorCode::RunnerLabUnavailable,
-        "Lab handoff refused",
-        serde_json::json!({
-            "run_id": run_id,
-            "runner_id": runner_id,
-            "blocker_code": "blocked_runner_unavailable",
-            "execution_step_disposition": "runner_ineligible",
-        }),
-    )
-    .with_retryable(true);
+    use homeboy::core::ErrorCode;
+    let transient = route.is_transient();
+    let mut details = serde_json::json!({ "run_id": run_id, "runner_id": runner_id });
+    let code = if transient {
+        details["blocker_code"] = serde_json::json!("blocked_runner_unavailable");
+        details["execution_step_disposition"] = serde_json::json!("runner_ineligible");
+        ErrorCode::RunnerLabUnavailable
+    } else {
+        details["field"] = serde_json::json!("placement_lab");
+        ErrorCode::ValidationInvalidArgument
+    };
+    let error = Error::new(code, "Lab handoff refused", details).with_retryable(transient);
     route.into_refusal_error(error, Some(runner_id))
 }
 
@@ -4736,7 +4747,10 @@ fn durable_lab_preacceptance_transport_error(
     selected_runner: &str,
     mut error: Error,
 ) -> Error {
-    if error.code == homeboy::core::ErrorCode::DependencyHydrationFailed {
+    if error.code == homeboy::core::ErrorCode::DependencyHydrationFailed
+        || error.details["lab_admission_wait_exhausted"] == true
+        || error.retryable == Some(false)
+    {
         return error;
     }
     error.retryable = Some(true);

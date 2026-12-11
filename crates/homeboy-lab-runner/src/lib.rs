@@ -1026,12 +1026,7 @@ pub fn list() -> Result<Vec<Runner>> {
             .filter(|runner| runner.kind == RunnerKind::Local)
             .filter(|runner| runner.id != "local"),
     );
-    runners.extend(
-        server::list()?
-            .into_iter()
-            .filter(|server| server.runner.is_some())
-            .map(|server| runner_from_server(&server.id, server.runner.expect("checked above"))),
-    );
+    runners.extend(list_configured_lab_runners()?);
     if let Some(runner) = homeboy_core::resource_policy_context::lab_execution_runner_id()
         .and_then(|runner_id| execution_context_runner(&runner_id))
         .filter(|runner| !runners.iter().any(|configured| configured.id == runner.id))
@@ -1043,6 +1038,21 @@ pub fn list() -> Result<Vec<Runner>> {
     {
         runners.push(runner);
     }
+    runners.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(runners)
+}
+
+/// Lab runners backed by the server registry, excluding built-in and
+/// execution-context aliases and the controller's own daemon.
+pub fn list_configured_lab_runners() -> Result<Vec<Runner>> {
+    let mut runners: Vec<_> = server::list()?
+        .into_iter()
+        .filter_map(|server| {
+            server
+                .runner
+                .map(|runner| runner_from_server(&server.id, runner))
+        })
+        .collect();
     runners.sort_by(|a, b| a.id.cmp(&b.id));
     Ok(runners)
 }

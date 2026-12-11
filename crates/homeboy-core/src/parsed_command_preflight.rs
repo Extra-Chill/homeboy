@@ -829,6 +829,7 @@ fn lab_unavailable_error(readiness: &LabReadinessSnapshot) -> crate::Error {
     use crate::lab_offload::{LabRefusal, LabRefusalRunnerState, LabRefusingCheck};
     let refusal = LabRefusal {
         refused_by: LabRefusingCheck::Readiness,
+        transient: true,
         reason,
         runner_state: LabRefusalRunnerState {
             connected: match readiness.state.as_str() {

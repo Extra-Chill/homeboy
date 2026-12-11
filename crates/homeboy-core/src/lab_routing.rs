@@ -234,6 +234,10 @@ impl LabLocalRoute {
         Self { refusal, decision }
     }
 
+    pub fn is_transient(&self) -> bool {
+        self.refusal.transient
+    }
+
     pub fn into_refusal_error(self, error: crate::Error, runner_id: Option<&str>) -> crate::Error {
         let mut error = self.refusal.attach(error, runner_id);
         // A local route was proposed, but this caller rejected it; no
@@ -1370,6 +1374,13 @@ mod tests {
         )
         .unwrap();
 
-        assert!(matches!(outcome, LabRouteOutcome::RunLocal(_)));
+        let LabRouteOutcome::RunLocal(route) = outcome else {
+            panic!("expected canonical local placement");
+        };
+        assert!(!route.is_transient());
+        assert_eq!(
+            route.refusal.reason,
+            "placement decision selected local execution"
+        );
     }
 }

@@ -155,7 +155,8 @@ fn diagnose_recorded_pressure_refusal() {
             .as_str()
             .unwrap()
             .contains("load 86/32 CPUs"));
-        assert_eq!(value["placement"]["runner_id"], "homeboy-lab");
+        assert_eq!(value["root_cause"]["details"]["runner_id"], "homeboy-lab");
+        assert!(value["placement"]["ran"].is_null());
         assert_eq!(value["next_action_basis"], "diagnosis");
         assert!(value["_homeboy_actionable"]["next_actions"]
             .to_string()
@@ -174,7 +175,7 @@ fn diagnose_requires_a_recorded_cause_for_lab_unavailable() {
             ),
             (
                 "run-cli-lab-refusal-known",
-                json!({"refused_by": "readiness", "refusal_reason": "not connected", "runner_state": {"connected": false}}),
+                json!({"refused_by": "readiness", "refusal_reason": "not connected", "refusal_transient": true, "runner_state": {"connected": false}}),
                 "root_cause_identified",
             ),
         ] {
