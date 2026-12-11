@@ -247,7 +247,7 @@ pub fn admit_task_cook(request: TaskCookAdmission<'_>) -> Result<TaskCookAdmissi
             // Launches can race before either is recorded, even with the same
             // prompt. Give each an independent identity.
             Some(loop {
-                let head = slice_head(&uuid::Uuid::new_v4().simple().to_string());
+                let head = slice_head(&uuid::Uuid::new_v4().simple().to_string()[..8]);
                 if !conflicts
                     .iter()
                     .any(|cook| cook.slice.head.as_deref().map(str::trim) == Some(head.as_str()))
