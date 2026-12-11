@@ -4,6 +4,14 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.548.1] - 2026-12-11
+
+### Changed
+- one reconcile_with_target decides what a moved publication target means
+
+### Fixed
+- export current packages in release previews
+
 ## [0.548.0] - 2026-12-11
 
 ### Added
