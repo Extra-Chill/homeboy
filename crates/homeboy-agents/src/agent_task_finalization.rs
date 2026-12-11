@@ -20,8 +20,8 @@ pub const AGENT_TASK_PUBLICATION_PROOF_SCHEMA: &str = "homeboy/agent-task-public
 
 mod backend;
 mod proof;
-pub(crate) use proof::finalization_gates;
 pub use proof::render_finalization_report;
+pub(crate) use proof::{finalization_gates, store_finalization_report};
 mod publication_write;
 mod reverification;
 mod schemas;

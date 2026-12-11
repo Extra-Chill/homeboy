@@ -5960,7 +5960,7 @@ where
             serde_json::to_value(route).expect("notification route is serializable"),
         );
     }
-    let retry_origin = [
+    let mut retry_origin = [
         "runner_id",
         "runner_job_id",
         "remote_workspace",
@@ -5982,6 +5982,14 @@ where
         )
     }))
     .collect::<serde_json::Map<_, _>>();
+    // The source attempt (identified by retry_of) owns the runner observation.
+    if let Some(details) = retry_origin
+        .get_mut("pre_execution_failure")
+        .and_then(|failure| failure.get_mut("details"))
+        .and_then(Value::as_object_mut)
+    {
+        details.remove("runner_status");
+    }
     if !retry_origin.is_empty() {
         metadata.insert("retry_origin".to_string(), Value::Object(retry_origin));
     }
@@ -6374,7 +6382,8 @@ fn durable_local_read_record_in_store(
 ) -> Result<AgentTaskDurableLocalRead> {
     let (record, mirrored_aggregate) =
         lifecycle_store.read_record_with_aggregate_bounded(run_id)?;
-    if let Some(aggregate) = mirrored_aggregate {
+    if let Some(mut aggregate) = mirrored_aggregate {
+        render_pre_execution_failure_evidence(&record, &mut aggregate);
         return Ok(AgentTaskDurableLocalRead {
             record,
             aggregate: Some(aggregate),
@@ -7398,7 +7407,24 @@ pub fn record_promotion_in_store(
         if promotion.get("status").and_then(Value::as_str) == Some("verification_pending") {
             artifacts
                 .source_checkpoint
-                .get_or_insert_with(|| promotion.clone());
+                .get_or_insert_with(|| {
+                    // Recovery replays the full report from promotion history. This
+                    // checkpoint only binds the delivery's proof of application.
+                    json!({
+                        "candidate": promotion["candidate"],
+                        "target": {
+                            "worktree": promotion.pointer("/target/worktree"),
+                            "path": promotion.pointer("/target/path"),
+                        },
+                        "to_worktree": promotion["to_worktree"],
+                        "verified_base": { "sha": promotion.pointer("/verified_base/sha") },
+                        "provenance": {
+                            "post_apply": promotion.pointer("/provenance/post_apply"),
+                            "resumed_post_apply_promotion": promotion.pointer("/provenance/resumed_post_apply_promotion"),
+                            "candidate": promotion.pointer("/provenance/candidate").map(|candidate| !candidate.is_null()).filter(|present| *present),
+                        },
+                    })
+                });
         }
         artifacts.promotions.push(promotion.clone());
         artifacts.promotion = Some(promotion.clone());
@@ -7680,8 +7706,9 @@ fn promotion_is_applied(metadata: &Value) -> bool {
 pub fn record_cook_finalization_in_store(
     lifecycle_store: &AgentTaskLifecycleStore,
     run_id: &str,
-    finalization: Value,
+    mut finalization: Value,
 ) -> Result<AgentTaskRunRecord> {
+    crate::agent_task_finalization::store_finalization_report(&mut finalization);
     let record = record_cook_delivery(lifecycle_store, run_id, |_, draft| {
         draft.artifacts.finalization = Some(finalization.clone());
         Some(CookDeliveryCommit::FollowDelivery)

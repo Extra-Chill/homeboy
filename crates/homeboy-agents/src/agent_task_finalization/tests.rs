@@ -1346,7 +1346,11 @@ fn moved_target_finalizes_after_green_reverification() {
 pub(crate) fn finalize_with_three_reverified_gates(
     store: &crate::agent_task_lifecycle::AgentTaskLifecycleStore,
     run_id: &str,
-) -> (AgentTaskPrFinalizationReport, serde_json::Value) {
+) -> (
+    AgentTaskPrFinalizationReport,
+    serde_json::Value,
+    serde_json::Value,
+) {
     let mut options = durable_options();
     options.run_id = run_id.to_string();
     options.gate_results.clear(); // Automatic Cook uses normalized gates only.
@@ -1368,13 +1372,38 @@ pub(crate) fn finalize_with_three_reverified_gates(
         gate.evidence = serde_json::json!({
             "command": ["cargo", command],
             "exit_code": 0,
-            "stdout": (0..100).map(|i| format!("Checking fixture crate {i:03} ... done\n")).collect::<String>(),
+            "stdout": (0..100).map(|i| format!("cargo {command}: fixture crate {i:03} ... done\n")).collect::<String>(),
             "stderr": "",
         });
     }
     let expected_gates = serde_json::to_value(&*gates).unwrap();
+    let verified_commands: Vec<_> = gates
+        .iter()
+        .map(
+            |gate| crate::agent_task_review_dossier::AgentTaskReviewVerifiedCommand {
+                elapsed_ms: None,
+                command: format!("cargo {}", gate.evidence["command"][1].as_str().unwrap()),
+                label: Some(gate.name.clone()),
+                status: "succeeded".to_string(),
+                test_execution_outcome: None,
+                candidate_commit: "reverified-sha".to_string(),
+                candidate_tree: "reverified-tree".to_string(),
+                evidence_ref: gate.id.clone(),
+                output: crate::agent_task_review_dossier::published_gate_output(
+                    gate.evidence["stdout"].as_str().unwrap(),
+                    "",
+                ),
+                total: None,
+                passed: None,
+                failed: None,
+                ignored: None,
+            },
+        )
+        .collect();
+    let expected_commands = serde_json::to_value(&verified_commands).unwrap();
+    backend.reverified.as_mut().unwrap().verified_commands = verified_commands;
     let report = super::finalize_pr_with_backend(options, &mut backend, store).unwrap();
-    (report, expected_gates)
+    (report, expected_gates, expected_commands)
 }
 
 #[test]
@@ -1384,8 +1413,10 @@ fn finalization_stores_one_proof_and_renders_reverified_gates() {
         let run_id = "cook-3678-attempt-1-4f0b66a4";
         let plan = AgentTaskPlan::new("finalization-plan", Vec::new());
         crate::agent_task_lifecycle::submit_plan_in_store(&store, &plan, Some(run_id)).unwrap();
-        let (report, expected_gates) = finalize_with_three_reverified_gates(&store, run_id);
+        let (report, expected_gates, expected_commands) =
+            finalize_with_three_reverified_gates(&store, run_id);
         let proof_id = report.proof.id.clone();
+        let finalized = report.clone();
         crate::agent_task_lifecycle::record_cook_finalization_in_store(
             &store,
             run_id,
@@ -1398,10 +1429,15 @@ fn finalization_stores_one_proof_and_renders_reverified_gates() {
             crate::agent_task_service::recorded_finalization_receipt(&record.metadata).unwrap();
         let json = stored.to_string();
         assert_eq!(json.matches(&proof_id).count(), 1);
+        // Each gate's evidence, including its output, is stored once: the
+        // verified commands bind to the gate rather than restating it.
         for gate in expected_gates.as_array().unwrap() {
+            let stdout = serde_json::to_string(&gate["evidence"]["stdout"]).unwrap();
+            assert_eq!(json.matches(stdout.trim_matches('"')).count(), 1);
             assert_eq!(json.matches(gate["id"].as_str().unwrap()).count(), 1);
         }
-        assert_eq!(stored["proof"]["gates"], expected_gates);
+        assert_eq!(stored["review_dossier"]["verified_commands"], json!([]));
+        assert_eq!(stored["verification"]["targeted_checks_run"], json!([]));
         assert!(
             crate::agent_task_service::publication_receipt(stored)
                 .revision
@@ -1412,11 +1448,20 @@ fn finalization_stores_one_proof_and_renders_reverified_gates() {
         let mut rendered = stored.clone();
         render_finalization_report(&mut rendered);
         assert_eq!(rendered["normalized_gate_results"], expected_gates);
-        assert_eq!(rendered["publication_intent"]["proof"], stored["proof"]);
-        assert_eq!(rendered["publication_proof"]["proof"], stored["proof"]);
+        assert_eq!(rendered["proof"]["gates"], expected_gates);
+        assert_eq!(
+            rendered["review_dossier"]["verified_commands"],
+            expected_commands
+        );
+        assert_eq!(
+            rendered["verification"]["targeted_checks_run"],
+            json!(["cargo test", "cargo clippy", "cargo build"])
+        );
+        assert_eq!(rendered["publication_intent"]["proof"], rendered["proof"]);
+        assert_eq!(rendered["publication_proof"]["proof"], rendered["proof"]);
         assert_eq!(
             serde_json::from_value::<AgentTaskPrFinalizationReport>(rendered.clone()).unwrap(),
-            serde_json::from_value::<AgentTaskPrFinalizationReport>(stored.clone()).unwrap()
+            finalized
         );
 
         let payload = crate::agent_task_notify::test_terminal_payload(stored.clone());

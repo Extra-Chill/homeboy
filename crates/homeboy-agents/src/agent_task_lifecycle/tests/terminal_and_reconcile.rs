@@ -2265,7 +2265,7 @@ fn finished_lab_cook_attempt_fits_metadata_budget() {
             !project_terminal_runner_result_in_store(&lifecycle_store, run_id, &snapshot)
                 .expect("repeated transport result matches the stored references")
         );
-        let (finalization, expected_gates) =
+        let (finalization, expected_gates, expected_commands) =
             crate::agent_task_finalization::tests::finalize_with_three_reverified_gates(
                 &lifecycle_store,
                 run_id,
@@ -2286,9 +2286,10 @@ fn finished_lab_cook_attempt_fits_metadata_budget() {
             .expect("read run")
             .expect("stored run");
         let bytes = stored.metadata_json.to_string().len();
-        // Measured 32,328 bytes (~32 KiB); allow modest headroom for record fields.
+        // Measured 32,637 bytes with three verified commands whose output is
+        // bound to its proof gate rather than restated (39,203 bytes before #20564).
         assert!(
-            bytes < 36 * 1024,
+            bytes < 34 * 1024,
             "finished attempt metadata_json is {bytes} bytes"
         );
         let stored_bytes = serde_json::to_vec(&stored.metadata_json["agent_task_aggregate"])
@@ -2308,6 +2309,10 @@ fn finished_lab_cook_attempt_fits_metadata_budget() {
         assert_eq!(
             rendered_finalization["normalized_gate_results"],
             expected_gates
+        );
+        assert_eq!(
+            rendered_finalization["review_dossier"]["verified_commands"],
+            expected_commands
         );
         assert_eq!(
             rendered_finalization["publication_intent"]["proof"]["gates"],
@@ -2393,6 +2398,89 @@ fn finished_lab_cook_attempt_fits_metadata_budget() {
         assert_eq!(
             report.artifacts[0].sha256.as_deref(),
             Some("b86157f2c3735b453880c486455b263dfdbd8e77541cb5846b89754065fc9d9a")
+        );
+
+        // A failed attempt stores the selected runner's status once, on the
+        // run-level failure; its outcome and its retry render or reference it.
+        let failed_run_id = "cook-ssi-510-after-9849-v5-attempt-2-4f0b66a4";
+        let plan = test_plan();
+        let failed = record_lab_offload_phase_with_submission_in_store(
+            &lifecycle_store,
+            LabOffloadPhaseRecord {
+                requested_run_id: failed_run_id,
+                runner_id: "homeboy-lab",
+                phase: "materializing",
+                remote_workspace: Some("pending"),
+                source_checkout: None,
+                provider_rotation: None,
+                durable_plan: Some(&plan),
+            },
+            &stub_lab_offload_submission,
+        )
+        .expect("pending Lab handoff");
+        let runner_status = json!({
+            "id": "homeboy-lab",
+            "daemon": "s".repeat(70 * 1024),
+        });
+        let error = Error::new(
+            homeboy_core::ErrorCode::ValidationInvalidArgument,
+            "Invalid argument 'runner': runner is stale",
+            json!({ "field": "runner", "runner_status": runner_status }),
+        );
+        record_pre_execution_failure_in_store(
+            &lifecycle_store,
+            &failed.run_id,
+            &plan,
+            "lab_handoff",
+            &error,
+        )
+        .expect("terminal handoff failure");
+        let retry = retry_with_runtime_admission_in_store(
+            &lifecycle_store,
+            &failed.run_id,
+            Some("cook-ssi-510-after-9849-v5-attempt-3-4f0b66a4"),
+            false,
+            false,
+            None,
+            |_| Ok(json!({})),
+        )
+        .expect("retry record");
+        let marker = "s".repeat(70 * 1024);
+        let stored_copies = [&failed.run_id, &retry.run_id]
+            .into_iter()
+            .map(|id| {
+                let run = observation
+                    .get_run(id)
+                    .expect("read run")
+                    .expect("stored run");
+                let mut stored = run.metadata_json.to_string();
+                if let Ok(aggregate) = lifecycle_store.read_aggregate(id) {
+                    stored.push_str(&serde_json::to_string(&aggregate).expect("aggregate"));
+                }
+                stored.matches(&marker).count()
+            })
+            .sum::<usize>();
+        assert_eq!(stored_copies, 1, "runner_status is stored once");
+        let failed_bytes = observation
+            .get_run(&failed.run_id)
+            .expect("read failed run")
+            .expect("stored failed run")
+            .metadata_json
+            .to_string()
+            .len();
+        // One runner_status (70 KiB) plus the record, not three copies.
+        assert!(
+            failed_bytes < 80 * 1024,
+            "failed attempt metadata_json is {failed_bytes} bytes"
+        );
+        let read = exact_durable_local_read_in_store(&lifecycle_store, &failed.run_id)
+            .expect("durable read");
+        let outcome = &read.aggregate.expect("failed aggregate").outcomes[0];
+        assert_eq!(outcome.outputs["details"], error.details);
+        assert_eq!(outcome.diagnostics[0].data["details"], error.details);
+        assert_eq!(
+            retry.metadata["retry_origin"]["pre_execution_failure"]["details"]["field"],
+            "runner"
         );
     });
 }

@@ -1519,7 +1519,7 @@ fn render_ai_disclosure(ai: &AgentTaskReviewAiAssistance) -> String {
 
 /// Bound retained output so several gates fit in a GitHub PR body. Output
 /// containing operator-only references is omitted rather than leaking secrets.
-fn published_gate_output(stdout: &str, stderr: &str) -> String {
+pub(crate) fn published_gate_output(stdout: &str, stderr: &str) -> String {
     let output = [stdout.trim(), stderr.trim()]
         .into_iter()
         .filter(|part| !part.is_empty())
