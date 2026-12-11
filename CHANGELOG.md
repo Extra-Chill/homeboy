@@ -4,6 +4,16 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.547.0] - 2026-12-11
+
+### Added
+- steer a queued or running Cook without cancelling it
+- deploy monorepo components from their own prefixed release assets
+
+### Fixed
+- machine-readable skip reasons and failing exit for misconfigured or all-skipped deploys
+- repair main build after #20541 + #20513 (validate_reviewer_visible_gates signature)
+
 ## [0.546.2] - 2026-12-11
 
 ### Fixed
