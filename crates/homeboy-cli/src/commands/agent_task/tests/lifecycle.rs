@@ -3015,6 +3015,8 @@ impl FixtureCookRecoveryPerformer {
             &step,
             &overrides,
             &Default::default(),
+            &Default::default(),
+            &homeboy::agents::recovery_action::ControlPlaneRecoveryPerformer,
             |mut args| {
                 args.full = true;
                 run_cook_continuation_with(args, self.executor.clone(), |_| Ok(None))

@@ -15866,6 +15866,7 @@ fn green_retry_after_verified_no_change_attempt_finalizes_its_contribution_chain
 /// Publishes through the capture GitHub backend; every provider step panics.
 struct CapturePublishRecoveryPerformer {
     gate_proof: AgentTaskPromotionReport,
+    admits_publication: bool,
     created: std::cell::Cell<bool>,
     pushed: std::cell::Cell<bool>,
     draft: std::cell::Cell<bool>,
@@ -15879,6 +15880,7 @@ impl CapturePublishRecoveryPerformer {
     fn new(gate_proof: AgentTaskPromotionReport) -> Self {
         Self {
             gate_proof,
+            admits_publication: false,
             created: Default::default(),
             pushed: Default::default(),
             draft: Default::default(),
@@ -15891,6 +15893,18 @@ impl CapturePublishRecoveryPerformer {
 }
 
 impl crate::agent_task_service::CookRecoveryPerformer for CapturePublishRecoveryPerformer {
+    fn admits_publication(&self) -> bool {
+        self.admits_publication
+    }
+
+    fn admit_publication(
+        &self,
+        report: &super::super::CookRecoveryReport,
+        publish: &super::super::CookPublishRequest,
+    ) -> Result<Option<serde_json::Value>> {
+        super::super::admit_recovery_publication_step(report, publish).map(Some)
+    }
+
     fn review_executor(&self) -> Option<SharedAgentTaskExecutor> {
         self.review_executor.clone()
     }
@@ -15925,6 +15939,10 @@ impl crate::agent_task_service::CookRecoveryPerformer for CapturePublishRecovery
             synthetic_gate_proof: Some(self.gate_proof.clone()),
             ..Default::default()
         };
+        assert!(
+            preflight || !self.admits_publication,
+            "must not publish in-process"
+        );
         let value = test_publish_with_review_inputs(run_id, request, preflight, &mut backend)?;
         self.created.set(self.created.get() || backend.created);
         self.pushed.set(self.pushed.get() || backend.pushed);
@@ -16098,6 +16116,137 @@ fn operator_verified_incomplete_cook_publishes_complete() {
         );
         publish(false, &mut backend).unwrap();
         assert_eq!(backend.create_count, 1, "replay must not create another PR");
+    });
+}
+
+#[test]
+fn recovery_publication_admits_validated_partial_without_publishing_in_process() {
+    check_recovery_publication_admission(true);
+}
+
+#[test]
+fn recovery_publication_refuses_partial_without_incomplete_review_before_admission() {
+    check_recovery_publication_admission(false);
+}
+
+fn check_recovery_publication_admission(incomplete: bool) {
+    use super::super as service;
+    use service::{CookPublishRequest, CookRecoveryRequest, CookRecoveryStep, ExecutionStepMode};
+    homeboy_core::test_support::with_isolated_home(|_| {
+        let cook_id = "cook-publish-admission";
+        let run_id = "cook-publish-admission-attempt-1";
+        let target = tempfile::tempdir().unwrap();
+        let mut options = batch_cook_options(cook_id, Arc::new(AcceptedDetachedAttemptDispatcher));
+        options.identity.initial_run_id = run_id.into();
+        options.identity.initial_plan.tasks[0].executor.model = Some("fixture-model".into());
+        options.workspace.source_refs = vec!["https://github.com/o/tracker/issues/1".into()];
+        persist_initial_recipe(&options).unwrap();
+        agent_task_lifecycle::submit_plan(&options.identity.initial_plan, Some(run_id)).unwrap();
+        let store = test_lifecycle_store();
+        agent_task_lifecycle::record_cook_attempt_in_store(&store, cook_id, 1, run_id).unwrap();
+        let mut aggregate = review_form_aggregate(&options.identity.initial_plan);
+        if incomplete {
+            aggregate.outcomes[0].outputs["review_form"]["completion"] =
+                serde_json::json!("incomplete");
+            aggregate.outcomes[0].outputs["review_form"]["incomplete_reason"] =
+                serde_json::json!("Migrate six files.");
+        }
+        store
+            .record_run_aggregate(run_id, &options.identity.initial_plan, &aggregate)
+            .unwrap();
+        let promotion = promotion_with_existing_path(run_id, target.path());
+        store
+            .record_promotion(run_id, serde_json::to_value(&promotion).unwrap())
+            .unwrap();
+        let mut performer = CapturePublishRecoveryPerformer::new(promotion);
+        performer.admits_publication = true;
+        if incomplete {
+            agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
+                record.set_state_for_test(
+                    homeboy_lifecycle_contract::RunExecutionState::CandidateRecoverable,
+                );
+            })
+            .unwrap();
+            let plan = service::plan_cook_recovery(cook_id).unwrap();
+            assert_eq!(plan.status, "candidate_recoverable");
+            assert!(matches!(plan.step, CookRecoveryStep::None { .. }));
+        }
+        let request = CookRecoveryRequest {
+            publish: CookPublishRequest {
+                partial: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        service::with_scheduling_daemon_start(
+            || Ok(()),
+            || {
+                service::with_recovery_step_submit_for_test(
+                    move |intent| {
+                        assert!(incomplete, "a refusal must not be admitted");
+                        assert_eq!(intent.subject_id, run_id);
+                        let ExecutionStepMode::Recovery { step, publish, .. } = &intent.mode else {
+                            panic!("expected publication recovery intent");
+                        };
+                        assert_eq!(*step, CookRecoveryStep::Publish);
+                        assert!(publish.partial);
+                        Ok("fixture-publication-job".into())
+                    },
+                    || {
+                        if incomplete {
+                            let (preflight, code) = service::recover_cook(
+                                cook_id,
+                                CookRecoveryRequest {
+                                    preflight: true,
+                                    ..request.clone()
+                                },
+                                &performer,
+                            )
+                            .unwrap();
+                            assert_eq!(code, 0, "{:?}", preflight.failure);
+                            assert_eq!(preflight.admission.unwrap()["status"], "validated");
+                            assert!(service::recovery_step_in_flight(run_id).unwrap().is_none());
+                        }
+                        let (report, code) =
+                            service::recover_cook(cook_id, request.clone(), &performer).unwrap();
+                        assert_eq!(report.step, CookRecoveryStep::Publish);
+                        if incomplete {
+                            assert_eq!(code, 0, "{:?}", report.failure);
+                            assert_eq!(report.status, "admitted");
+                            let admission = report.admission.unwrap();
+                            assert!(admission["intent_id"].is_string());
+                            assert_eq!(
+                                admission["status_command"],
+                                format!("homeboy agent-task status {run_id} --watch")
+                            );
+                            let in_flight =
+                                service::recovery_step_in_flight(run_id).unwrap().unwrap();
+                            assert_eq!(in_flight["status"], "step_in_flight");
+                            assert_eq!(in_flight["intent_id"], admission["intent_id"]);
+                            let (repeated, code) = crate::recovery_action::execute(
+                                run_id,
+                                serde_json::from_value(
+                                    serde_json::json!({ "publish": request.publish }),
+                                )
+                                .unwrap(),
+                            )
+                            .unwrap();
+                            assert_eq!(code, 0);
+                            assert_eq!(repeated["status"], "step_in_flight");
+                            assert_eq!(repeated["intent_id"], admission["intent_id"]);
+                        } else {
+                            assert_eq!(code, 1);
+                            assert!(report.admission.is_none());
+                            assert!(report.failure.unwrap()["message"]
+                                .as_str()
+                                .unwrap()
+                                .contains("must declare incomplete"));
+                            assert!(service::recovery_step_in_flight(run_id).unwrap().is_none());
+                        }
+                    },
+                );
+            },
+        );
     });
 }
 

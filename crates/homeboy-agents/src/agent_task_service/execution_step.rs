@@ -40,6 +40,9 @@ pub enum ExecutionStepMode {
         /// Operator replacements for a regate step (#17802).
         #[serde(default, skip_serializing_if = "super::CookRegateInputs::is_empty")]
         regate: super::CookRegateInputs,
+        /// Operator inputs frozen at publication admission.
+        #[serde(default, skip_serializing_if = "super::CookPublishRequest::is_empty")]
+        publish: super::CookPublishRequest,
     },
     Admission {
         admission_request: Value,
@@ -90,6 +93,7 @@ pub trait ExecutionStepTransport {
         _step: &super::CookRecoveryStep,
         _overrides: &super::CookRecoveryOverrides,
         _regate: &super::CookRegateInputs,
+        _publish: &super::CookPublishRequest,
     ) -> Result<(Value, i32)> {
         Err(invalid("transport does not support recovery"))
     }
@@ -404,6 +408,22 @@ pub fn admit_recovery_execution_step(
     report: &super::CookRecoveryReport,
     overrides: &super::CookRecoveryOverrides,
 ) -> Result<Value> {
+    admit_recovery_step(report, overrides, &super::CookPublishRequest::default())
+}
+
+/// Admit publication so full re-verification on a moved target can outlive the CLI.
+pub fn admit_recovery_publication_step(
+    report: &super::CookRecoveryReport,
+    publish: &super::CookPublishRequest,
+) -> Result<Value> {
+    admit_recovery_step(report, &super::CookRecoveryOverrides::default(), publish)
+}
+
+fn admit_recovery_step(
+    report: &super::CookRecoveryReport,
+    overrides: &super::CookRecoveryOverrides,
+    publish: &super::CookPublishRequest,
+) -> Result<Value> {
     if let Some(blocker) = super::ensure_scheduling_daemon() {
         return Err(invalid(format!("recovery daemon unavailable: {blocker}")));
     }
@@ -442,6 +462,7 @@ pub fn admit_recovery_execution_step(
                 step: report.step.clone(),
                 overrides: overrides.clone(),
                 regate: report.regate.clone().unwrap_or_default(),
+                publish: publish.clone(),
             };
             // The step's recorded gate placement is where its heavy work runs;
             // daemon admission reads it from the step (#20206).
@@ -1472,7 +1493,8 @@ pub fn execute_execution_step_reported(
             step,
             overrides,
             regate,
-        } => return transport.recovery(&intent.subject_id, step, overrides, regate),
+            publish,
+        } => return transport.recovery(&intent.subject_id, step, overrides, regate, publish),
         ExecutionStepMode::Admission { admission_request } => {
             let record = crate::agent_task_lifecycle::recover_unmaterialized_cook_input_publication_in_store(&store, &intent.subject_id)?;
             if !intent.authorizes(&record) {
@@ -1665,6 +1687,63 @@ pub fn prepare_admission_arguments(binding: &Value, cook_id: &str) -> Result<Vec
         ));
     }
     Ok(argv)
+}
+
+#[cfg(test)]
+#[test]
+fn recovery_publication_intent_round_trips_with_and_without_publish() {
+    let run_id = "publish-attempt";
+    let id = intent_id(run_id, 1, 0);
+    let request = super::CookPublishRequest {
+        publish: true,
+        partial: true,
+        title: Some("fix: preserve the operator title".into()),
+        ..Default::default()
+    };
+    let intent = ExecutionStepIntent {
+        schema: SCHEMA.into(),
+        intent_id: id.clone(),
+        run_id: run_id.into(),
+        subject_id: run_id.into(),
+        epoch: 1,
+        recovery_attempt: 0,
+        superseded_intent_id: None,
+        not_before: None,
+        runner: None,
+        mode: ExecutionStepMode::Recovery {
+            step: super::CookRecoveryStep::Publish,
+            overrides: Default::default(),
+            regate: Default::default(),
+            publish: request.clone(),
+        },
+        step: StepJobRequest::new(
+            &id,
+            "/bin/true",
+            step_args(&id),
+            "/tmp",
+            Default::default(),
+            EXECUTION_STEP_CONSUMER,
+        )
+        .with_linked_durable_run_id(run_id),
+    };
+    let mut payload = intent.work_intent().unwrap().payload;
+    assert_eq!(
+        payload["mode"]["publish"],
+        serde_json::to_value(&request).unwrap()
+    );
+    let parsed = ExecutionStepIntent::parse(&payload).unwrap();
+    assert_eq!(parsed.work_intent().unwrap().payload, payload);
+
+    // Existing recovery intents omit the publication inputs altogether.
+    let mode = payload["mode"].as_object_mut().unwrap();
+    mode.remove("publish");
+    mode.insert("step".into(), json!({"kind": "regate"}));
+    let legacy = ExecutionStepIntent::parse(&payload).unwrap();
+    let ExecutionStepMode::Recovery { publish, .. } = &legacy.mode else {
+        panic!("expected a recovery intent");
+    };
+    assert!(publish.is_empty());
+    assert_eq!(legacy.work_intent().unwrap().payload, payload);
 }
 
 #[cfg(test)]

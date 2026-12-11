@@ -2793,8 +2793,11 @@ impl crate::agents::agent_task_service::ExecutionStepTransport for CliExecutionS
         step: &crate::agents::agent_task_service::CookRecoveryStep,
         overrides: &crate::agents::agent_task_service::CookRecoveryOverrides,
         regate: &crate::agents::agent_task_service::CookRegateInputs,
+        publish: &crate::agents::agent_task_service::CookPublishRequest,
     ) -> homeboy::core::Result<(serde_json::Value, i32)> {
-        crate::commands::agent_task::recover::execute_admitted_step(run_id, step, overrides, regate)
+        crate::commands::agent_task::recover::execute_admitted_step(
+            run_id, step, overrides, regate, publish,
+        )
     }
     fn admission(&self, argv: Vec<String>, runner: Option<String>) -> homeboy::core::Result<i32> {
         execute_admitted_cook_arguments(argv, runner).map(|(_, code)| code)

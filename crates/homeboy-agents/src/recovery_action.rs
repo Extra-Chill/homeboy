@@ -31,6 +31,16 @@ impl CookRecoveryPerformer for ControlPlaneRecoveryPerformer {
     ) -> Result<Option<Value>> {
         service::admit_recovery_execution_step(report, overrides).map(Some)
     }
+    fn admits_publication(&self) -> bool {
+        true
+    }
+    fn admit_publication(
+        &self,
+        report: &service::CookRecoveryReport,
+        publish: &service::CookPublishRequest,
+    ) -> Result<Option<Value>> {
+        service::admit_recovery_publication_step(report, publish).map(Some)
+    }
     fn review_executor(&self) -> Option<crate::agent_task_scheduler::SharedAgentTaskExecutor> {
         Some(Arc::new(
             crate::agent_task_provider::ExtensionProviderAgentTaskExecutor::discover(),

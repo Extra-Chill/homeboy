@@ -2,7 +2,7 @@
 //! (#16049 slice 4, #15925).
 //!
 //! The step is decided once in `homeboy-agents` from the Cook's durable state.
-//! Continuation, regate and rearm are frozen into the existing daemon execution
+//! Continuation, regate, rearm and publication are frozen into the daemon execution
 //! outbox. Only its internal execution-step adapter runs those handlers; the
 //! public command returns admission, or optionally observes status/watch.
 
@@ -507,6 +507,7 @@ pub(crate) fn execute_admitted_step(
     step: &agent_task_service::CookRecoveryStep,
     overrides: &CookRecoveryOverrides,
     regate: &CookRegateInputs,
+    publish: &CookPublishRequest,
 ) -> homeboy::core::Result<(serde_json::Value, i32)> {
     // The daemon-owned step reports its waits to its log and stops on the
     // daemon's SIGTERM, withdrawing queued gate work (#18042).
@@ -520,6 +521,8 @@ pub(crate) fn execute_admitted_step(
             step,
             overrides,
             regate,
+            publish,
+            &homeboy::agents::recovery_action::ControlPlaneRecoveryPerformer,
             super::run::run_cook_continuation,
         ) {
             Err(error) if error.details["foreground_wait"]["exit_code"].is_i64() => {
@@ -547,9 +550,10 @@ pub(super) fn execute_admitted_step_with(
     step: &agent_task_service::CookRecoveryStep,
     overrides: &CookRecoveryOverrides,
     regate: &CookRegateInputs,
+    publish: &CookPublishRequest,
+    performer: &dyn CookRecoveryPerformer,
     continuation: impl Fn(CookContinueArgs) -> CmdResult<Value>,
 ) -> homeboy::core::Result<(serde_json::Value, i32)> {
-    let performer = homeboy::agents::recovery_action::ControlPlaneRecoveryPerformer;
     if !overrides.is_empty() {
         return continuation(continuation_args(
             run_id,
@@ -559,6 +563,9 @@ pub(super) fn execute_admitted_step_with(
     }
     match step {
         agent_task_service::CookRecoveryStep::Regate => performer.regate(run_id, regate),
+        agent_task_service::CookRecoveryStep::Publish => {
+            agent_task_service::perform_admitted_publication(performer, run_id, publish)
+        }
         agent_task_service::CookRecoveryStep::Continue { rearm } => {
             agent_task_service::perform_admitted_continuation(run_id, *rearm, || {
                 continuation(continuation_args(run_id, *rearm, overrides))
@@ -579,6 +586,63 @@ mod tests {
 
     use crate::cli_surface::{Cli, Commands};
     use crate::commands::agent_task::AgentTaskCommand;
+
+    #[test]
+    fn recovery_publication_admitted_adapter_performs_frozen_request() {
+        use super::*;
+        use agent_task_service::CookRecoveryStep;
+        use homeboy::core::Result;
+        use serde_json::json;
+
+        struct Performer<'a>(&'a CookPublishRequest);
+        impl CookRecoveryPerformer for Performer<'_> {
+            fn preflight_continue_cook(&self, _: &str, _: bool) -> Result<(Value, i32)> {
+                panic!("unexpected continuation preflight")
+            }
+            fn retry(&self, _: &str) -> Result<(Value, i32)> {
+                panic!("unexpected retry")
+            }
+            fn reconcile(&self, _: &str) -> Result<(Value, i32)> {
+                panic!("unexpected reconcile")
+            }
+            fn adopt(&self, _: &str, _: &str) -> Result<(Value, i32)> {
+                panic!("unexpected adoption")
+            }
+            fn publish(
+                &self,
+                run: &str,
+                request: &CookPublishRequest,
+                preflight: bool,
+            ) -> Result<(Value, i32)> {
+                assert_eq!(run, "exact-attempt-1");
+                assert!(!preflight);
+                assert_eq!(
+                    serde_json::to_value(request).unwrap(),
+                    serde_json::to_value(self.0).unwrap()
+                );
+                Ok((json!({"status": "succeeded_partial"}), 0))
+            }
+        }
+        let request = CookPublishRequest {
+            publish: true,
+            partial: true,
+            title: Some("fix: operator title".into()),
+            ..Default::default()
+        };
+        let frozen = serde_json::from_value(serde_json::to_value(&request).unwrap()).unwrap();
+        let (report, code) = execute_admitted_step_with(
+            "exact-attempt-1",
+            &CookRecoveryStep::Publish,
+            &Default::default(),
+            &Default::default(),
+            &frozen,
+            &Performer(&request),
+            |_| panic!("unexpected continuation"),
+        )
+        .unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(report["status"], "succeeded_partial");
+    }
 
     /// A Cook whose admission failed before materializing is relaunched from
     /// its recorded admission inputs under a fresh run id, and replaying
