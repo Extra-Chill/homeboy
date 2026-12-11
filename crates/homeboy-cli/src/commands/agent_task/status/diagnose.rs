@@ -872,9 +872,9 @@ fn attach_failed_gates(value: &mut Value, record: &AgentTaskRunRecord, failure: 
     }
 }
 
-/// The human diagnosis of a gate failure: one headline, then one line per
-/// failed gate (label, exit code, last error line). Full commands and output
-/// stay in `gates` and its artifacts (#20480).
+/// The human diagnosis of a gate failure: one headline per failed gate,
+/// followed by the bounded output and its full log retrieval command.
+/// Full gate commands stay in `gates` (#20480).
 fn summarize_failed_gates(value: &mut Value, record: &AgentTaskRunRecord) {
     if let Some(failure) = value["failure"].as_object_mut() {
         failure.remove("command");
@@ -911,6 +911,7 @@ fn summarize_failed_gates(value: &mut Value, record: &AgentTaskRunRecord) {
             "  {}{exit}  {cause}",
             gate["gate"].as_str().unwrap_or("gate")
         ));
+        lines.extend(crate::commands::agent_task_summary::gate_output_lines(gate));
     }
     value["summary"] = json!(lines.join("\n"));
 }

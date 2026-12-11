@@ -948,8 +948,11 @@ base, the observed target tip, and whether Cook re-verified.
 Status and diagnose expose the first rejecting gate as `failure` (or `null`
 when none rejected the candidate), including its label, termination, failure
 reason, exit code, output tail, and artifact ref when available. The redacted
-output tail is bounded to 40 lines. Private gate policy may withhold both the
-command and its output. For `dependency_step_failed`, `failure.dependency_setup`
+excerpt keeps up to 20 non-empty lines, preferring test failures, error context,
+and a JSON verdict over routine output. If nothing is recognized, it shows the
+last non-empty lines. Human status and diagnosis include a `runs artifact
+get-handle` command when the full log has a recorded artifact URI. Private gate
+policy may withhold both the command and its output. For `dependency_step_failed`, `failure.dependency_setup`
 identifies the adapter, install command and exit code, failing package(s), and
 bounded error output when visible. The install exit code is not a gate verdict:
 the gate command did not run.
