@@ -114,6 +114,10 @@ pub(super) enum PreProviderRetry {
     Stop,
 }
 
+pub(super) fn lab_admission_wait_exhausted(details: &Value) -> bool {
+    details["lab_admission_wait_exhausted"] == true
+}
+
 /// Durable evidence is stronger than an exit code: only a failed attempt
 /// with no provider or remote owner may be automatically replaced.
 pub(super) fn durable_transient_pre_execution_failure(
@@ -121,6 +125,7 @@ pub(super) fn durable_transient_pre_execution_failure(
 ) -> bool {
     let failure = &record.metadata["pre_execution_failure"];
     record.state() == homeboy_lifecycle_contract::RunExecutionState::Failed
+        && !lab_admission_wait_exhausted(&failure["details"])
         && failure["retryable"] == true
         && failure["failure_classification"] == "transient"
         && failure["provider_executions_consumed"] == 0
@@ -149,7 +154,9 @@ pub(super) fn pre_provider_retry(
     error: &Error,
     failure: &PreExecutionFailureDetails,
 ) -> PreProviderRetry {
-    if homeboy_runner_contract::find_resource_guard_stop(&error.details).is_some() {
+    if lab_admission_wait_exhausted(&error.details)
+        || homeboy_runner_contract::find_resource_guard_stop(&error.details).is_some()
+    {
         PreProviderRetry::Stop
     } else if transient_infrastructure_failure(error) {
         PreProviderRetry::Wait

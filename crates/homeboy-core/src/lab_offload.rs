@@ -60,10 +60,18 @@ impl LabOffloadCommand {
 pub type LabOffloadSourcePathMode = LabSourcePathMode;
 pub type LabOffloadWorkspaceModePolicy = LabWorkspaceModePolicy;
 
+/// Why Lab stayed local, classified by the check that refused offload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LabLocalFallback {
+    pub reason: String,
+    pub transient: bool,
+}
+
 /// The outcome of a Lab offload: a controller plan plus (for executed offloads)
 /// captured output.
 pub enum LabOffloadOutcome {
     RunLocal {
+        fallback: LabLocalFallback,
         plan: HomeboyPlan,
         metadata: Option<serde_json::Value>,
         messages: Vec<String>,
@@ -117,6 +125,10 @@ impl LabOffloadProvider for NoopProvider {
                 .build(),
             );
             return Ok(LabOffloadOutcome::RunLocal {
+                fallback: LabLocalFallback {
+                    reason: "canonical_local_placement".into(),
+                    transient: false,
+                },
                 plan,
                 metadata: None,
                 messages: Vec::new(),

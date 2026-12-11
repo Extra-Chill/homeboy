@@ -1971,7 +1971,8 @@ fn settle_failed_dispatch(
         // in-process admission wait is a wait, never a terminal failure
         // (#19858): the zero-execution attempt returns to resource admission
         // without spending provider or recovery budget.
-        _ if error.details.get("substrate_waited_seconds").is_some()
+        _ if !lab_admission_wait_exhausted(&error.details)
+            && error.details.get("substrate_waited_seconds").is_some()
             && homeboy_core::admission_verdict::AdmissionVerdict::for_error(&error).is_wait()
             && !provider_lookup_cancelled(lifecycle_store, &cook_id, &run_id)
             && agent_task_lifecycle::defer_cook_runtime_admission_in_store(
@@ -2026,16 +2027,17 @@ fn settle_failed_dispatch(
             record_pre_execution_failure(lifecycle_store, &plan, &run_id, &error, phase)?;
         }
         PreProviderRetry::Stop
-    } else if record
-        .as_ref()
-        .is_some_and(durable_transient_pre_execution_failure)
+    } else if !lab_admission_wait_exhausted(&error.details)
+        && record
+            .as_ref()
+            .is_some_and(durable_transient_pre_execution_failure)
         && (!transient_infrastructure_failure(&error)
             || error.details["observation_unavailable"] == true
                 && error.details.get("substrate_waited_seconds").is_some())
     {
         // A durable transient refusal (including one reported as
-        // validation) gets a bounded replacement. Do not restart
-        // an exhausted admission wait on the same run.
+        // validation) gets a bounded replacement, unless the Lab
+        // handoff already spent its admission budget.
         PreProviderRetry::Replace
     } else {
         pre_provider_retry(&error, &pre_execution_failure)
@@ -2310,15 +2312,27 @@ fn observe_cook_attempt(
         )));
     }
     let failure = &record.metadata["pre_execution_failure"];
-    if failure["error_code"] == homeboy_core::ErrorCode::DependencyHydrationFailed.as_str() {
-        let error = Error::new(
+    let failure_code =
+        homeboy_core::ErrorCode::from_str(failure["error_code"].as_str().unwrap_or_default());
+    let terminal_dispatch_failure = if lab_admission_wait_exhausted(&failure["details"]) {
+        Some((
+            failure_code.unwrap_or(homeboy_core::ErrorCode::RunnerLabUnavailable),
+            "Lab admission wait expired",
+        ))
+    } else if failure_code == Some(homeboy_core::ErrorCode::DependencyHydrationFailed) {
+        Some((
             homeboy_core::ErrorCode::DependencyHydrationFailed,
-            failure["message"]
-                .as_str()
-                .unwrap_or("Lab dependency hydration failed"),
+            "Lab dependency hydration failed",
+        ))
+    } else {
+        None
+    };
+    if let Some((code, default_message)) = terminal_dispatch_failure {
+        let error = Error::new(
+            code,
+            failure["message"].as_str().unwrap_or(default_message),
             failure["details"].clone(),
-        )
-        .with_retryable(false);
+        );
         attempts.push(AgentTaskCookAttemptReport {
             attempt,
             run_id: run_id.clone(),

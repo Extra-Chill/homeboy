@@ -766,15 +766,19 @@ pub(crate) fn pre_execution_failure_report(
         disposition: CookDisposition::Terminal,
         attempts,
         finalization: None,
-        stop_reason: Some(if task_pr_terminal {
-            error.message.clone()
-        } else if post_provider {
-            format!("post-provider continuation failure: {cause}")
-        } else {
-            format!(
+        stop_reason: Some(
+            if task_pr_terminal
+                || super::cook_admission::lab_admission_wait_exhausted(&error.details)
+            {
+                error.message.clone()
+            } else if post_provider {
+                format!("post-provider continuation failure: {cause}")
+            } else {
+                format!(
                 "pre-provider failure in phase `{phase}` classified as `{classification}`: {cause}"
             )
-        }),
+            },
+        ),
         exit_code: 1,
         invocation_latest_run_id,
     });

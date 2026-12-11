@@ -9437,6 +9437,16 @@ fn pre_provider_retry_replaces_only_runner_side_losses() {
         }),
     )
     .with_retryable(true);
+    let expired_admission = Error::new(
+        homeboy_core::ErrorCode::RunnerLabUnavailable,
+        "Lab admission wait expired: runner is at capacity",
+        serde_json::json!({
+            "lab_admission_wait_exhausted": true,
+            "execution_step_disposition": "runner_ineligible",
+            "substrate_waited_seconds": 1800,
+        }),
+    )
+    .with_retryable(true);
     let stale_reason = "attached_exec_owner_abandoned: client heartbeat expired";
     let cancelled_hydration = Error::new(
         homeboy_core::ErrorCode::RunnerJobCancelled,
@@ -9453,6 +9463,11 @@ fn pre_provider_retry_replaces_only_runner_side_losses() {
             PreProviderRetry::Replace,
         ),
         ("count-drift", count_drift, PreProviderRetry::Wait),
+        (
+            "expired-admission",
+            expired_admission,
+            PreProviderRetry::Stop,
+        ),
         ("dead-lease", dead_lease, PreProviderRetry::Replace),
         (
             "replaced-daemon",
@@ -9514,6 +9529,16 @@ fn pre_provider_retry_replaces_only_runner_side_losses() {
                 assert_eq!(blocker.code.as_deref(), Some("runner.job_cancelled"));
                 assert!(blocker.message.contains(stale_reason));
                 assert!(!blocker.message.contains("exited"));
+            }
+            if name == "expired-admission" {
+                assert_eq!(
+                    report.value.stop_reason.as_deref(),
+                    Some("Lab admission wait expired: runner is at capacity")
+                );
+                let record = agent_task_lifecycle::exact_record(&base).unwrap();
+                assert_eq!(record.provider_executions_consumed(), 0);
+                assert!(!durable_transient_pre_execution_failure(&record));
+                assert!(!cook_run_record_needs_execution(&record));
             }
             if expected == PreProviderRetry::Stop {
                 assert_eq!(
