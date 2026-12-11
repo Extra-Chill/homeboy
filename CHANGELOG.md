@@ -4,6 +4,14 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.544.8] - 2026-12-11
+
+### Changed
+- reuse the materialized base for Lab gates
+
+### Fixed
+- skip reverification when the target delta is disjoint and show it in status
+
 ## [0.544.7] - 2026-12-11
 
 ### Fixed
