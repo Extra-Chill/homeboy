@@ -193,6 +193,12 @@ fn baseline_and_two_gates_reuse_one_base_and_refuse_drift() {
         fs::write(repo.join("content"), "baseline").unwrap();
         fs::write(repo.join("deleted"), "baseline only").unwrap();
         fs::write(repo.join(".gitignore"), "ignored\n").unwrap();
+        // A component manifest without validation dependencies reuses the base (#20585).
+        fs::write(
+            repo.join("homeboy.json"),
+            r#"{"id":"fixture","extensions":{"wordpress":{"settings":{"validation_dependencies":[]}}}}"#,
+        )
+        .unwrap();
         git(&["add", "."]);
         git(&["commit", "-qm", "base"]);
         let base = homeboy_core::git::run_git_trimmed(repo, &["rev-parse", "HEAD"]).unwrap();
