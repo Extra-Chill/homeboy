@@ -3,7 +3,7 @@
 ## Synopsis
 
 ```sh
-homeboy deploy [<project_id>|<component_id>] [<component_ids...>] [-p|--project <id>] [-c|--component <id>]... [--all] [--outdated|--behind-upstream] [--head|--ref <git-ref-or-sha>] [--release-set <path>] [--check] [--dry-run] [--confirm-dangerous] [--json '<spec>']
+homeboy deploy [<project_id>|<component_id>] [<component_ids...>] [-p|--project <id>] [-c|--component <id>]... [--all] [--outdated|--behind-upstream] [--head|--ref <git-ref-or-sha>] [--release-set <path>] [--emit-release-set <path>] [--check] [--dry-run] [--confirm-dangerous] [--json '<spec>']
 # If no component IDs are provided, you must use --all, --outdated, --behind-upstream, or --check.
 ```
 
@@ -492,6 +492,8 @@ This runs once, after the last component in the deploy, only when at least one c
 ## Release Sets
 
 `homeboy deploy --project <project> --release-set <path> --dry-run` validates a caller-supplied `homeboy/release-set/v1` manifest before deployment planning. The proof checks registered component membership, clean Git sources, and the same exact-ref resolver used by deploy. Red preflight performs no release or deploy action. See `docs/reference/release-set-manifest.md` for the generic contract and sample.
+
+`homeboy deploy <project> --outdated --dry-run --emit-release-set <path>` pins the planned selection — each component's release tag, version, and asset SHA-256 — as a release-set manifest. Deploying it with `--release-set <path>` deploys exactly that set and refuses before touching the remote if any asset no longer matches, so a release published between plan and deploy cannot ship ungated.
 
 ## Recover ambiguous provider effects
 

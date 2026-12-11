@@ -427,10 +427,7 @@ pub(super) fn prepare_components(
     // Gather versions. A component resolved without a local checkout falls
     // back to the version implied by its GitHub repository's latest release
     // tag (#14782) — the only "local" version authority it has.
-    let mut local_versions: HashMap<String, String> = components
-        .iter()
-        .filter_map(|c| local_deploy_version(c).map(|v| (c.id.clone(), v)))
-        .collect();
+    let mut local_versions = deploy_local_versions(&components, config);
     let local_build_components = local_build_components(&components, &resolved_release_artifacts);
     version::validate_component_versions(&local_build_components)?;
     // `--outdated` planning already probed these components; reuse that pass
@@ -642,10 +639,7 @@ pub(super) fn prepare_components(
         }
     }
 
-    local_versions = components
-        .iter()
-        .filter_map(|c| local_deploy_version(c).map(|v| (c.id.clone(), v)))
-        .collect();
+    local_versions = deploy_local_versions(&components, config);
 
     // Build and validate every local artifact before the first remote write.
     if let Some(observation) = observation {
@@ -1324,6 +1318,24 @@ fn attach_version_sources(result: &mut DeployOrchestrationResult, components: &[
     }
 }
 
+/// The version each component would deploy. A release-set pin owns the
+/// version of its component; "latest" is never consulted for it.
+fn deploy_local_versions(
+    components: &[Component],
+    config: &DeployConfig,
+) -> HashMap<String, String> {
+    components
+        .iter()
+        .filter_map(|component| {
+            let version = match config.pinned_release_asset(&component.id) {
+                Some(pin) => pin.version.clone(),
+                None => local_deploy_version(component),
+            };
+            version.map(|version| (component.id.clone(), version))
+        })
+        .collect()
+}
+
 /// Resolve and verify reusable GitHub release assets for a deploy.
 ///
 /// Release assets are immutable remote inputs: resolving them downloads the
@@ -1343,11 +1355,14 @@ fn resolve_release_artifacts_for_deploy(
 )> {
     let mut resolved_release_artifacts: HashMap<String, ReleaseArtifactLease> = HashMap::new();
     let mut unavailable_canonical_packages = HashMap::new();
-    if config.dry_run {
-        return Ok((resolved_release_artifacts, unavailable_canonical_packages));
-    }
 
     for component in components {
+        let pin = config.pinned_release_asset(&component.id);
+        // A plan-only dry run downloads nothing, except to prove a pinned
+        // release asset still resolves to the pinned bytes.
+        if config.dry_run && pin.is_none() {
+            continue;
+        }
         if config
             .prepared_artifact
             .as_ref()
@@ -1355,12 +1370,24 @@ fn resolve_release_artifacts_for_deploy(
         {
             continue;
         }
-        if let ReleaseArtifactPlan::Reuse { tag, .. } = release_artifact_plan(
+        let plan = release_artifact_plan(
             component,
             config,
             component.deploy_config().is_git_deploy(),
             component.is_file_component(),
-        ) {
+        );
+        if let (Some(_), ReleaseArtifactPlan::LocalBuild { reason }) = (pin, &plan) {
+            return Err(Error::validation_invalid_argument(
+                "release_set",
+                format!(
+                    "Component '{}' is pinned to a release asset but cannot deploy one: {reason}",
+                    component.id
+                ),
+                Some(component.id.clone()),
+                None,
+            ));
+        }
+        if let ReleaseArtifactPlan::Reuse { tag, .. } = plan {
             let artifact = match resolve_planned_release_artifact(
                 component,
                 config,
@@ -1384,6 +1411,9 @@ fn resolve_release_artifacts_for_deploy(
                 // `release_asset_download_error`; return it intact.
                 Err(error) => return Err(error),
             };
+            if let Some(pin) = pin {
+                pin.verify(&component.id, &artifact)?;
+            }
             homeboy_core::log_status!(
                 "deploy",
                 "Verified release asset: tag={} name={} size={} sha256={} source={}",

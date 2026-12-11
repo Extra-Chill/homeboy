@@ -190,6 +190,10 @@ fn release_asset_download_error(
 }
 
 fn deploy_release_tag(component: &Component, config: &DeployConfig) -> Option<String> {
+    // A release-set pin names the exact release; never re-resolve "latest".
+    if let Some(pin) = config.pinned_release_asset(&component.id) {
+        return Some(pin.tag.clone());
+    }
     if let Some(version) = config.expected_version.as_deref() {
         return deploy_tag_for_version(component, version).ok();
     }
