@@ -78,6 +78,52 @@ fn review_test_gate_evidence_falls_back_to_complete_json_failed_ids() {
     assert!(plain.failed_tests.is_empty());
     assert!(plain.agent_feedback.contains("stdout/stderr tails"));
 }
+
+/// A gate whose dependency resolver refused a partial dependency graph never
+/// judged the code, even when every test it did run passed (#20597).
+#[test]
+fn unresolved_declared_dependencies_are_environment_failures() {
+    let resolver = "Error: Could not resolve WordPress validation dependency 'data-machine'\n\
+Error: 1 declared WordPress validation dependency(ies) could not be resolved: data-machine\n\
+Error: Refusing to continue with a partial dependency graph; results would not reflect the component under test.\n";
+    let summary = "Resolved dependency 'data-machine' via final validation dependency path: /tmp/deps/data-machine\n\
+[test-results] Total: 613, Passed: 613, Failed: 0, Skipped: 0\n";
+    for (stdout, stderr) in [
+        (format!("{resolver}{summary}"), String::new()),
+        (summary.to_string(), resolver.to_string()),
+    ] {
+        let evidence = gate_failure_evidence(
+            "homeboy review test extrachill-events",
+            1,
+            &stdout,
+            &stderr,
+            None,
+        );
+        assert_eq!(
+            evidence.classification,
+            AgentTaskGateFailureClassification::Environment,
+            "{evidence:#?}"
+        );
+        assert!(
+            evidence.summary.contains(
+                "gate environment failed: Error: 1 declared WordPress validation dependency(ies) could not be resolved: data-machine"
+            ),
+            "{}",
+            evidence.summary
+        );
+    }
+    let graph = gate_failure_evidence(
+        "./verify",
+        1,
+        "Refusing to continue with a partial dependency graph\n",
+        "",
+        None,
+    );
+    assert_eq!(
+        graph.classification,
+        AgentTaskGateFailureClassification::Environment
+    );
+}
 #[test]
 fn unresolved_component_lint_base_is_unavailable_without_verdict() {
     let workspace = tempfile::tempdir().unwrap();

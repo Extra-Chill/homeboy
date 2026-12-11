@@ -1143,6 +1143,21 @@ fn observe_base_gates(
                 if let Some(error) = gate.lab_dependency_hydration_error() {
                     return Err(error);
                 }
+                let reveal_output = visible
+                    || gates.private_gate_reveal
+                        == crate::agent_task_gate::AgentTaskGateRevealPolicy::FullEvidence;
+                // An environment failure on base judged nothing: it is never
+                // a red base, and nothing about it is cached, so a retry
+                // re-runs the baseline (#20597).
+                if let Some(error) = base_gate_environment_error(
+                    &gate,
+                    index + 1,
+                    display_command,
+                    base_sha,
+                    reveal_output,
+                ) {
+                    return Err(error);
+                }
                 let mut facts = BaselineFacts::from_gate(&gate);
                 facts.run_id = Some(format!("baseline-{}", uuid::Uuid::new_v4()));
                 let payload = serde_json::to_value(&facts)
@@ -1161,13 +1176,9 @@ fn observe_base_gates(
                     )?;
                 }
                 let red = gate.status == AgentTaskGateStatus::Failed
-                    && !gate.environment_unavailable()
                     && gate.termination
                         == crate::agent_task_gate::AgentTaskGateTermination::Completed;
                 let gate_id = format!("gate-{}", index + 1);
-                let reveal_output = visible
-                    || gates.private_gate_reveal
-                        == crate::agent_task_gate::AgentTaskGateRevealPolicy::FullEvidence;
                 let mut observation = serde_json::json!({
                     "gate": gate_id,
                     "base_sha": base_sha,
@@ -1237,6 +1248,47 @@ fn observe_base_gates(
         )?;
     }
     Ok(results)
+}
+
+/// The retryable stop for a base gate whose environment failed before it
+/// reached a verdict (an unresolved dependency graph, a missing tool, a
+/// Homeboy setup error). It names the classification and the gate's error
+/// line, so the failed attempt carries a diagnostic (#20597).
+fn base_gate_environment_error(
+    gate: &crate::agent_task_gate::AgentTaskGateReport,
+    gate_index: usize,
+    command: &str,
+    base_sha: &str,
+    reveal_output: bool,
+) -> Option<Error> {
+    if !gate.environment_unavailable() {
+        return None;
+    }
+    let evidence = gate.failure_evidence.as_ref()?;
+    let summary = if reveal_output {
+        evidence.summary.as_str()
+    } else {
+        "gate environment failed"
+    };
+    Some(
+        Error::new(
+            homeboy_core::ErrorCode::GateRuntimeUnavailable,
+            format!(
+                "baseline gate environment unavailable: gate-{gate_index} `{command}` on base {base_sha} (exit {}): {summary}",
+                gate.exit_code
+            ),
+            serde_json::json!({
+                "classification": "environment",
+                "gate": format!("gate-{gate_index}"),
+                "command": command,
+                "base_sha": base_sha,
+                "exit_code": gate.exit_code,
+                "summary": summary,
+            }),
+        )
+        .with_hint("The base gate's environment failed before it judged the base; retry the Cook to re-run the baseline once the environment is repaired.")
+        .with_retryable(true),
+    )
 }
 
 /// Run the declared gate set once on `base_sha` in a throwaway checkout,

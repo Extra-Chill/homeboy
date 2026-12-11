@@ -569,6 +569,7 @@ fn environment_error_line<'a>(
                     || text.contains("not found")
                     || text.contains("no default toolchain")))
             || text.contains("lab_workspace_dependency_hydration")
+            || unresolved_dependency_diagnostic(&text)
             || gate_transport_diagnostic(&text)
             || ((text.contains("dependency hydration")
                 || text.contains("workspace staging")
@@ -576,6 +577,14 @@ fn environment_error_line<'a>(
                 || text.contains("candidate materialization"))
                 && (text.contains("failed") || text.contains("error")))
     })
+}
+
+/// A gate's own dependency resolver refused to run against an incomplete
+/// dependency graph. The suite never judged the code under test, whatever its
+/// summary says (#20597).
+fn unresolved_dependency_diagnostic(text: &str) -> bool {
+    (text.contains("could not be resolved") && text.contains("dependenc"))
+        || text.contains("partial dependency graph")
 }
 
 pub(crate) fn gate_transport_diagnostic(text: &str) -> bool {
@@ -669,6 +678,7 @@ fn explicit_environment_diagnostic(line: &str) -> bool {
         || text.contains("disk quota exceeded")
         || text.contains("inode exhaustion")
         || environment_repair_command(&text).is_some()
+        || unresolved_dependency_diagnostic(&text)
         || (text.contains("spawn")
             && (text.contains("enoent") || text.contains("no such file or directory")))
 }
