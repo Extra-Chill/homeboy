@@ -115,6 +115,10 @@ pub struct StepState {
     pub prompt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocker_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<String>,
     /// What the step's last finished attempt consumed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<homeboy_engine_primitives::resource_usage::ResourceUsage>,
@@ -146,6 +150,8 @@ pub struct ItemState {
     pub run_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocker_code: Option<String>,
     /// The command that recovers this item's unsuccessful result, when its
     /// step reported one: the item is recoverable, not terminally failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -168,6 +174,7 @@ impl ItemState {
             output: None,
             run_id: None,
             error: None,
+            blocker_code: None,
             recovery: None,
             usage: None,
         }
@@ -198,6 +205,8 @@ impl StepState {
             run_id: None,
             prompt: None,
             error: None,
+            blocker_code: None,
+            recovery: None,
             usage: None,
             items: Vec::new(),
         }
@@ -338,6 +347,9 @@ pub struct StepResult {
     /// A domain outcome that overrides `status` (a Cook's run state).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<String>,
+    /// Stable classification of a Cook's blocker, separate from its display text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocker_code: Option<String>,
     /// The command that recovers an unsuccessful result. A result that
     /// carries one is recoverable rather than terminally failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -527,22 +539,21 @@ fn foreach_item_cook_id(
     format!("{instance}-{step}-i{iteration}-n{index}-a{attempt}")
 }
 
-/// The workflow instance a `foreach` item's Cook belongs to, read back from
-/// the id [`foreach_item_cook_id`] gave it. `None` for any other run id.
-pub fn foreach_item_instance(cook_id: &str) -> Option<&str> {
+/// The workflow instance a Cook step belongs to, read back from its assigned id.
+pub(crate) fn cook_step_instance(cook_id: &str) -> Option<&str> {
     let numbered = |segment: &str, prefix: char| {
         segment
             .strip_prefix(prefix)
             .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
     };
-    let mut segments = cook_id.rsplitn(4, '-');
-    let (attempt, index, iteration, scoped) = (
-        segments.next()?,
-        segments.next()?,
-        segments.next()?,
-        segments.next()?,
-    );
-    if !(numbered(attempt, 'a') && numbered(index, 'n') && numbered(iteration, 'i')) {
+    let (rest, attempt) = cook_id.rsplit_once('-')?;
+    let (rest, index_or_iteration) = rest.rsplit_once('-')?;
+    let (scoped, iteration) = if numbered(index_or_iteration, 'n') {
+        rest.rsplit_once('-')?
+    } else {
+        (rest, index_or_iteration)
+    };
+    if !(numbered(attempt, 'a') && numbered(iteration, 'i')) {
         return None;
     }
     // `scoped` is `<instance>-<step>`; an instance id ends in its 12-hex hash.
@@ -629,6 +640,8 @@ impl Machine<'_> {
         step.error = (outcome != "succeeded")
             .then(|| result.error.clone())
             .flatten();
+        step.blocker_code = result.blocker_code.clone();
+        step.recovery = result.recovery.clone();
         step.output = result.output.clone();
         step.run_id = result.run_id.clone();
         step.usage = result.usage.clone();
@@ -703,6 +716,7 @@ impl Machine<'_> {
         item.error = (outcome != "succeeded")
             .then(|| result.error.clone())
             .flatten();
+        item.blocker_code = result.blocker_code.clone();
         item.recovery = (outcome != "succeeded")
             .then(|| result.recovery.clone())
             .flatten();
