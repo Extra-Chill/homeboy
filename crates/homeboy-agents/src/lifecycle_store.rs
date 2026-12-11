@@ -2809,9 +2809,15 @@ pub(super) fn projected_cook_index_in_store(
     store: &AgentTaskLifecycleStore,
     cook_id: &str,
 ) -> Result<Option<AgentTaskCookIndex>> {
-    let Some(projection) = store
-        .open_observation_without_repair()?
-        .control_plane_resource_projection("agent_task_run", cook_id)?
+    cook_index_from_observations(&store.open_observation_without_repair()?, cook_id)
+}
+
+/// Resolve an exact Cook alias using an already-open observation store.
+pub fn cook_index_from_observations(
+    store: &ObservationStore,
+    cook_id: &str,
+) -> Result<Option<AgentTaskCookIndex>> {
+    let Some(projection) = store.control_plane_resource_projection("agent_task_run", cook_id)?
     else {
         return Ok(None);
     };

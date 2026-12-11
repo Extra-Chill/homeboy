@@ -60,6 +60,9 @@ pub fn gate_failure_summaries(promotion: &Value) -> Vec<Value> {
                 "error_line": failure["error_line"],
                 "artifact": failure["artifact"],
             });
+            if let Some(log) = failure.get("log_artifact") {
+                output["log_artifact"] = log.clone();
+            }
             if let Some(code) = failure.get("exit_code") {
                 output["exit_code"] = code.clone();
             }
@@ -228,6 +231,9 @@ fn project_gate(
         "error_line": error_line,
         "artifact": gate.pointer("/lab_receipt/artifact_ref").or_else(|| gate.get("artifact_ref")),
     });
+    if let Some(log) = gate.get("log_artifact_ref").filter(|_| revealed) {
+        failure["log_artifact"] = log.clone();
+    }
     if !unavailable && gate.pointer("/lab_receipt/executed") != Some(&Value::Bool(false)) {
         if let Some(code) = [
             "/exit_code",

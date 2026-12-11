@@ -60,6 +60,7 @@ homeboy runs artifact attach <run-id> --runner <runner-id> --path <runner-path> 
 homeboy runs artifact register --kind <kind> --path <file-or-directory> [--schema <format-id>]
 homeboy runs artifact get <run-id> <artifact-id-or-name> [--runner <runner-id>] [--to <path>]
 homeboy runs artifact get <homeboy://run/<run-id>/artifact/<artifact-id>> [--to <path>]
+homeboy runs artifact list <run-or-cook-id> [--human]
 homeboy runs artifact show <run-id> <artifact-id-or-name> [--tail N | --grep PATTERN]
 homeboy runs artifact get-handle <opaque-handle-or-artifact-uri> [--to <path>]
 homeboy runs artifact preview-handle <opaque-handle> [--port <port>]
@@ -217,6 +218,12 @@ bytes; replace the former artifact `--output` spelling with `--to` or `-o`.
 Both files can be requested together, but an explicit artifact destination must
 be different from the JSON output path. For example:
 `homeboy runs artifact get-handle <handle> -o ./artifact.txt --output ./result.json`.
+
+`homeboy runs artifact list <run-or-cook-id>` lists artifacts recorded in the local
+observation store. A Cook ID includes its indexed attempts. The JSON envelope
+lists each artifact's owning run, ID, handle, kind, recorded step or gate, size,
+and a copyable `show_command`. Pass `--human` for a table. Visible Cook gates
+with captured output retain a redacted text log (up to the last 1 MiB).
 
 `homeboy runs artifact show <run-id> <artifact-id-or-name>` prints a UTF-8 text
 excerpt directly to stdout without saving a download. It prints the last 40

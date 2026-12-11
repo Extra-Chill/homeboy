@@ -7389,6 +7389,7 @@ pub fn record_promotion_in_store(
             title.as_deref(),
         )?;
     }
+    super::gate_logs::retain(lifecycle_store, &run_id, &mut promotion)?;
     // The run state follows the delivery this promotion produces (see
     // `CookDelivery::lifecycle`): a candidate that has not completed
     // controller-owned verification is recoverable evidence, not a successful

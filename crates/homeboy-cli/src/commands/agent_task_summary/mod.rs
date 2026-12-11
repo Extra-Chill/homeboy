@@ -1618,14 +1618,15 @@ fn render_status_summary(payload: &Value) -> Option<String> {
             lines.push(format!("Retry: {retry}; waiting is recommended"));
         }
     }
+    let artifact_scope = string_value(payload, &["cook_id"]).unwrap_or(run_id);
+    let separator = if artifact_scope.starts_with('-') {
+        "-- "
+    } else {
+        ""
+    };
     lines.push(format!(
-        "Artifacts: {}",
-        payload
-            .get("artifacts_count")
-            .and_then(Value::as_u64)
-            .map(|count| count as usize)
-            .or_else(|| array_len(payload, &["artifacts"]))
-            .unwrap_or(0)
+        "Artifacts: homeboy runs artifact list --human {separator}{}",
+        homeboy::core::error::posix_quote_arg(artifact_scope)
     ));
     if let Some(replay) = payload.get("replay_argv").and_then(Value::as_array) {
         let replay = replay
@@ -1672,6 +1673,19 @@ fn recorded_gate_and_hydration_lines(payload: &Value) -> Vec<String> {
         ));
         lines.extend(gate_output_lines(failure));
     }
+    // A rejecting gate that never ran can still have a diagnostic artifact.
+    if payload["gate_failures"].as_array().is_none_or(|failures| {
+        !failures
+            .iter()
+            .any(|gate| gate["gate"] == payload["failure"]["gate"])
+    }) {
+        if let Some(command) = gate_output_command(&payload["failure"]) {
+            lines.push(format!(
+                "Gate {} output: {command}",
+                payload["failure"]["gate"].as_str().unwrap_or("verify")
+            ));
+        }
+    }
     for step in payload
         .get("dependency_hydration_steps")
         .and_then(Value::as_array)
@@ -1694,21 +1708,31 @@ fn recorded_gate_and_hydration_lines(payload: &Value) -> Vec<String> {
     lines
 }
 
-/// Render the excerpt and a full artifact retrieval command, when recorded.
+/// Render the excerpt and a full output retrieval command, when recorded.
 pub(crate) fn gate_output_lines(gate: &Value) -> Vec<String> {
     let mut lines = Vec::new();
     if let Some(tail) = string_value(gate, &["output_tail"]) {
         lines.extend(tail.lines().map(|line| format!("    {line}")));
-        if let Some(artifact) = string_value(gate, &["artifact"])
-            .filter(|artifact| homeboy::core::artifact_ref::parse_artifact_uri(artifact).is_some())
-        {
-            let uri = homeboy::core::error::posix_quote_arg(artifact);
-            lines.push(format!(
-                "    Full output: homeboy runs artifact get-handle {uri}"
-            ));
-        }
+    }
+    if let Some(command) = gate_output_command(gate) {
+        lines.push(format!("    Full output: {command}"));
     }
     lines
+}
+
+/// The local gate log when Cook kept one, else the gate's artifact handle.
+fn gate_output_command(gate: &Value) -> Option<String> {
+    if let Some((run, id)) = string_value(gate, &["log_artifact"])
+        .and_then(homeboy::core::artifact_ref::parse_artifact_uri)
+    {
+        return Some(super::runs::artifact_list::show_command(&run, &id));
+    }
+    let artifact = string_value(gate, &["artifact"])
+        .filter(|artifact| homeboy::core::artifact_ref::parse_artifact_uri(artifact).is_some())?;
+    Some(format!(
+        "homeboy runs artifact get-handle {}",
+        homeboy::core::error::posix_quote_arg(artifact)
+    ))
 }
 
 /// The latest admitted recovery step and its recorded outcome (#18657): an
@@ -3491,7 +3515,10 @@ mod tests {
                 summary.starts_with(&format!("Agent task {state}\nRun: homeboy-4345")),
                 "{summary}"
             );
-            assert!(summary.contains("Artifacts: 0\n"), "{summary}");
+            assert!(
+                summary.contains("Artifacts: homeboy runs artifact list --human homeboy-4345\n"),
+                "{summary}"
+            );
             assert!(
                 summary.contains("Next: homeboy runs evidence homeboy-4345\n"),
                 "{summary}"
@@ -3787,7 +3814,10 @@ mod tests {
             summary.contains("Blocker: finalization failed\n"),
             "{summary}"
         );
-        assert!(summary.contains("Artifacts: 1\n"), "{summary}");
+        assert!(
+            summary.contains("Artifacts: homeboy runs artifact list --human "),
+            "{summary}"
+        );
         assert!(
             summary.contains("Next: homeboy agent-task review agent-task-cook-attempt-1\n"),
             "{summary}"

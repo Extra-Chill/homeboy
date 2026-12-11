@@ -1911,7 +1911,10 @@ fn actual_status_command_renders_an_unpromoted_recoverable_candidate() {
             rendered.contains("Candidate: patch_available"),
             "{rendered}"
         );
-        assert!(rendered.contains("Artifacts: 1"), "{rendered}");
+        assert!(
+            rendered.contains("Artifacts: homeboy runs artifact list --human "),
+            "{rendered}"
+        );
 
         let report = json!({
             "schema": "homeboy/agent-task-cook/v1",
@@ -8790,7 +8793,12 @@ fn real_failed_gate_is_visible_in_diagnose_and_failure_only_evidence() {
                 summary.lines().any(|line| line.trim() == verdict),
                 "{summary}"
             );
-            assert!(summary.contains("homeboy runs artifact get-handle homeboy://run/lab-gate-fixture/artifact/output"), "{summary}");
+            assert!(
+                summary.contains(
+                    "Full output: homeboy runs artifact show run-real-gate-output gate-log-"
+                ),
+                "{summary}"
+            );
             assert_eq!(
                 gate["artifact"],
                 "homeboy://run/lab-gate-fixture/artifact/output"
@@ -9071,7 +9079,7 @@ fn status_human_shows_phpunit_failure_before_cleanup_noise() {
     for expected in [
         "ParserTest::testRejectsEmptyInput",
         "Failed asserting that true is false.",
-        "Full output: homeboy runs artifact get-handle homeboy://run/gate-job/artifact/output",
+        "Full output: homeboy runs artifact show run-failed-gate-status-human gate-log-",
     ] {
         assert!(human.contains(expected), "{human}");
     }
@@ -9208,7 +9216,7 @@ fn status_human_renders_gate_failure_output_and_hydration_steps() {
         for line in [
             "Gate gate-1#1: accepted_inherited_failure (exit 1): the baseline failed the same way",
             "  Could not find /tmp/wordpress-tests-lib/includes/functions.php",
-            "Full output: homeboy runs artifact get-handle homeboy://run/lab-gate/artifact/output",
+            "  Full output: homeboy runs artifact show run-inherited-gate-status-human gate-log-",
         ] {
             assert!(human.contains(line), "{human}");
         }

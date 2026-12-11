@@ -674,7 +674,7 @@ const RUNS_SUBCOMMAND_SAFETY: &[CommandPathSafetySpec] = &[
         "reads persisted runs or controller-local workflow instances; workflow watch follows chains without mutations",
     ),
     paths_safety(
-        &["report failure-digest"],
+        &["report failure-digest", "artifact list"],
         CommandSafetySpec::read_only(),
         "renders read-only evidence projections from supplied or persisted artifacts",
     ),
