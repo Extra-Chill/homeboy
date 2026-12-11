@@ -968,6 +968,7 @@ impl From<VerifyGateArgs> for VerifyGateOptions {
                 },
                 lab_runner: args.gate_runner,
                 auto_offload: false,
+                lab_priority: None,
                 requirements: args.gate_requirements.unwrap_or_default(),
                 mode: match args.gate_environment_mode.as_str() {
                     "replace" => AgentTaskGateEnvironmentMode::Replace,

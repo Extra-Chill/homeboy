@@ -280,6 +280,9 @@ pub struct AgentTaskReviewVerifiedBase {
     pub behind_by: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reverified: Option<bool>,
+    /// Target commits re-verification skipped as disjoint (#20562).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disjoint_commits: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1627,11 +1630,16 @@ fn render_verification(dossier: &AgentTaskReviewDossier) -> Option<String> {
         .verified_base
         .as_ref()
         .map(|base| {
-            if let (Some(tip), Some(reverified)) = (&base.publication_sha, base.reverified) {
+            if let (Some(tip), Some(reverified)) = (
+                &base.publication_sha,
+                crate::agent_task_finalization::reverification_label(
+                    base.reverified,
+                    base.disjoint_commits,
+                ),
+            ) {
                 return format!(
-                    "Base `{}`: gated on `{}`, target now `{}`, re-verified: {}.",
+                    "Base `{}`: gated on `{}`, target now `{}`, re-verified: {reverified}.",
                     code(&base.branch), reviewer_commit(&base.sha), reviewer_commit(tip),
-                    if reverified { "yes" } else { "no" },
                 );
             }
             let advanced = match base.publication_sha.as_deref() {
@@ -3557,6 +3565,7 @@ mod tests {
             publication_sha: None,
             behind_by: None,
             reverified: None,
+            disjoint_commits: None,
         });
         let body = render_review_dossier(&value, &default_profile());
         let verification = body
@@ -3857,6 +3866,7 @@ mod tests {
             publication_sha: Some("6229120662bb1f753d8e8657c391d4875a31273f".into()),
             behind_by: None,
             reverified: None,
+            disjoint_commits: None,
         });
         value
             .validate(&default_profile())
@@ -4216,6 +4226,7 @@ mod tests {
             publication_sha: Some(inherited.base_sha.clone()),
             behind_by: None,
             reverified: None,
+            disjoint_commits: None,
         });
         value.verified_commands = vec![passed, unconfirmed];
 
@@ -4264,6 +4275,7 @@ mod tests {
             publication_sha: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()),
             behind_by: None,
             reverified: None,
+            disjoint_commits: None,
         });
         let body = render_review_dossier(&value, &default_profile());
         assert!(

@@ -20,6 +20,8 @@ use super::{AgentTaskRunRecord, CookRunState};
 
 pub const COOK_LIVE_PHASE_SCHEMA: &str = "homeboy/cook-live-phase/v1";
 pub const COOK_CONTINUATION_STALL_SCHEMA: &str = "homeboy/cook-continuation-stall/v1";
+/// Live phase of a driver re-verifying its candidate on a moved target.
+pub const PUBLICATION_REVERIFYING_PHASE: &str = "reverifying";
 
 /// How long a continuation owner may go without recording progress before it
 /// reads as stalled. Defaults to the gate no-progress timeout: a gate that
@@ -197,9 +199,20 @@ pub fn cook_live_phase_at(
     let phase_elapsed_seconds = seconds_since(phase_started_at.as_deref(), now);
     let admission_wait: Option<crate::agent_task_gate::GateAdmissionWait> = promotion
         .and_then(|progress| serde_json::from_value(progress["admission_wait"].clone()).ok());
-    let mut summary = match base_gate.as_ref().filter(|_| driver.is_none()) {
-        Some(base_gate) => base_gate.summary(now),
-        None => live_phase_summary(
+    // A publication re-verification names its runner, target and queue
+    // time instead of a generic gate phase (#20562).
+    let reverifying = super::cook_run_state::publication_reverification_at(record, now);
+    let phase = match &reverifying {
+        Some(_) => PUBLICATION_REVERIFYING_PHASE.to_string(),
+        None => phase,
+    };
+    let mut summary = match (
+        base_gate.as_ref().filter(|_| driver.is_none()),
+        &reverifying,
+    ) {
+        (Some(base_gate), _) => base_gate.summary(now),
+        (None, Some(reverifying)) => reverifying.describe(),
+        (None, None) => live_phase_summary(
             &phase,
             gate.as_deref(),
             gate_ordinal.zip(gate_total),

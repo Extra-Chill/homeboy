@@ -1250,11 +1250,13 @@ fn execute_owned(
         .env
         .extend(homeboy_core::lab_capacity::runner_job_claim_env(
             &homeboy_agents::agent_task_gate::lab_admission_owner(&cwd.display().to_string()),
-            homeboy_core::lab_capacity::LabPriority::from_env_value(
-                std::env::var(homeboy_core::lab_capacity::LAB_PRIORITY_ENV)
-                    .ok()
-                    .as_deref(),
-            ),
+            request.environment.lab_priority.unwrap_or_else(|| {
+                homeboy_core::lab_capacity::LabPriority::from_env_value(
+                    std::env::var(homeboy_core::lab_capacity::LAB_PRIORITY_ENV)
+                        .ok()
+                        .as_deref(),
+                )
+            }),
             Some(request.timeout_seconds),
             homeboy_agents::agent_task_gate::lab_parent_job_id().as_deref(),
         ));

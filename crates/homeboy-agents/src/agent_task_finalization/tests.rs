@@ -99,6 +99,9 @@ pub(super) struct MockBackend {
     /// The outcome of re-verifying the candidate on a moved publication base.
     reverified: Option<AgentTaskReverifiedPublication>,
     reverify_calls: u8,
+    /// A moved target whose delta is disjoint from the candidate.
+    disjoint: Option<AgentTaskDisjointPublication>,
+    disjoint_calls: u8,
 }
 
 impl AgentTaskPrFinalizationBackend for MockBackend {
@@ -254,6 +257,25 @@ impl AgentTaskPrFinalizationBackend for MockBackend {
             );
         }
         self.publication_base_behind_by.map(|behind| (0, behind))
+    }
+
+    fn disjoint_publication(
+        &mut self,
+        options: &AgentTaskPrFinalizationOptions,
+        gated_base: &str,
+        live_base: &str,
+        original_commit: &str,
+    ) -> Result<Option<AgentTaskDisjointPublication>> {
+        self.disjoint_calls += 1;
+        if self.real_git {
+            return RealAgentTaskPrFinalizationBackend.disjoint_publication(
+                options,
+                gated_base,
+                live_base,
+                original_commit,
+            );
+        }
+        Ok(self.disjoint.take())
     }
 
     fn reverify_on_publication_base(
@@ -1340,6 +1362,57 @@ fn moved_target_finalizes_after_green_reverification() {
     assert_eq!(
         report.publication_intent.target.publication_base_reverified,
         Some(true)
+    );
+}
+
+/// #20562: a target that has not moved since the gated base publishes the
+/// gated candidate as is: no promotion gate runs during finalization.
+#[test]
+fn unmoved_target_runs_no_promotion_gates_during_finalization() {
+    // Re-verification would come back red if it ran.
+    let mut backend = moved_target_backend(HomeboyGateStatus::Failed, "tests failed");
+    let options = durable_options();
+    backend.publication_base_sha = options.verified_base_sha.clone();
+    let report = finalize_pr_with_backend(options, &mut backend)
+        .expect("a gated candidate on an unmoved target finalizes");
+    assert_eq!(backend.reverify_calls, 0);
+    assert_eq!(backend.disjoint_calls, 0);
+    assert!(backend.pushed && backend.created);
+    assert_eq!(backend.pushed_commit_sha.as_deref(), Some("candidate-sha"));
+    assert_eq!(
+        report
+            .publication_intent
+            .target
+            .publication_base_disjoint_commits,
+        None
+    );
+}
+
+/// #20562: a target that moved only by commits disjoint from the candidate
+/// publishes the clean merge without re-running gates, and records why.
+#[test]
+fn disjoint_target_delta_skips_reverification_and_records_it() {
+    let mut backend = moved_target_backend(HomeboyGateStatus::Failed, "tests failed");
+    backend.disjoint = Some(AgentTaskDisjointPublication {
+        commit_sha: "merged-sha".to_string(),
+        changed_files: vec!["src/lib.rs".to_string()],
+        target_commits: 2,
+    });
+    backend.remote_ref_unchanged = Some("merged-sha".to_string());
+    let report = finalize_pr_with_backend(durable_options(), &mut backend)
+        .expect("a disjoint target delta finalizes without re-verification");
+    assert_eq!(backend.disjoint_calls, 1);
+    assert_eq!(backend.reverify_calls, 0);
+    assert_eq!(backend.pushed_commit_sha.as_deref(), Some("merged-sha"));
+    let target = &report.publication_intent.target;
+    assert_eq!(target.publication_base_disjoint_commits, Some(2));
+    assert_eq!(target.publication_base_reverified, None);
+    assert!(
+        backend
+            .last_body
+            .contains("re-verified: skipped (disjoint, 2 commits)"),
+        "{}",
+        backend.last_body
     );
 }
 

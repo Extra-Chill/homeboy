@@ -379,6 +379,7 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
             publication_sha: None,
             behind_by: None,
             reverified: None,
+            disjoint_commits: None,
         },
     );
     options.review_dossier.evidence.sort_by(|left, right| {
@@ -487,7 +488,20 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
     })?;
     let mut published_sha = original_commit;
     let live = intent.target.publication_base_sha.as_deref();
-    if let (Some(promotion), Some(live)) = (durable_promotion.as_ref(), live) {
+    let disjoint = match (durable_promotion.as_ref(), live) {
+        (Some(_), Some(live)) if live != base.sha => {
+            backend.disjoint_publication(&options, &base.sha, live, &published_sha)?
+        }
+        _ => None,
+    };
+    if let Some(disjoint) = disjoint {
+        // The target moved by commits that touch none of the candidate's
+        // files and merge cleanly: the gates already passed are its verdict.
+        published_sha = disjoint.commit_sha;
+        changed_files = disjoint.changed_files;
+        intent.changed_files.clone_from(&changed_files);
+        intent.target.publication_base_disjoint_commits = Some(disjoint.target_commits);
+    } else if let (Some(promotion), Some(live)) = (durable_promotion.as_ref(), live) {
         intent.target.publication_base_reverified = Some(false);
         if live != base.sha {
             let run_id = options.run_id.clone();
@@ -536,6 +550,7 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
     }
     if let Some(base) = options.review_dossier.verified_base.as_mut() {
         base.reverified = intent.target.publication_base_reverified;
+        base.disjoint_commits = intent.target.publication_base_disjoint_commits;
     }
     if let Some(pr) = &existing {
         reconcile_existing_pr_body(backend, &mut options, pr)?;
@@ -1191,6 +1206,22 @@ pub(crate) fn validate_finalization_gates(gates: &[HomeboyGateResult]) -> Result
     Ok(())
 }
 
+/// How a publication on a moved target was re-verified: `yes`, `no`, or
+/// `skipped (disjoint, N commits)` (#20562). `None` when no decision was
+/// recorded. Every surface that reports the decision renders this.
+pub(crate) fn reverification_label(
+    reverified: Option<bool>,
+    disjoint_commits: Option<u64>,
+) -> Option<String> {
+    match (disjoint_commits, reverified) {
+        (Some(1), _) => Some("skipped (disjoint, 1 commit)".to_string()),
+        (Some(count), _) => Some(format!("skipped (disjoint, {count} commits)")),
+        (None, Some(true)) => Some("yes".to_string()),
+        (None, Some(false)) => Some("no".to_string()),
+        (None, None) => None,
+    }
+}
+
 /// The state a run is left in when re-verification on a moved target could not
 /// execute a gate: it has no verdict, so it is neither green nor red.
 pub const PUBLICATION_REVERIFICATION_UNAVAILABLE: &str = "publication_reverification_unavailable";
@@ -1441,6 +1472,7 @@ fn build_pr_publication_intent(
             publication_base_sha: None,
             publication_base_behind_by: None,
             publication_base_reverified: None,
+            publication_base_disjoint_commits: None,
             head: Some(head.to_string()),
             url: None,
         },
