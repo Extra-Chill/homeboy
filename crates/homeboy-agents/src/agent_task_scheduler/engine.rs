@@ -1377,7 +1377,14 @@ impl AgentTaskScheduler {
                     let candidate_ready_for_convergence = outcome.failure_classification
                         != Some(AgentTaskFailureClassification::Stalled)
                         && outcome.outcome_candidate().is_some();
-                    let rotation_takes_over = !candidate_ready_for_convergence
+                    let cook_auth_blocked = running_task
+                        .request
+                        .metadata
+                        .get("cook_workspace_identity")
+                        .is_some()
+                        && crate::agent_task_provider::credentials_rejected(&outcome);
+                    let rotation_takes_over = !cook_auth_blocked
+                        && !candidate_ready_for_convergence
                         && AgentTaskScheduleSupport::rotation_policy_for_request(
                             &running_task.request,
                             plan.options.rotation.as_ref(),
@@ -1467,19 +1474,21 @@ impl AgentTaskScheduler {
                     // A free stall re-run is not a funded execution: budgets
                     // see only the attempts the plan paid for.
                     let free_reruns = stall_reruns(&running_task.retry_attempts);
-                    let retry_allowed = !AgentTaskScheduleSupport::rotation_preempts_retry(
-                        &outcome,
-                        rotation_takes_over,
-                    ) && AgentTaskScheduleSupport::should_retry(
-                        &outcome,
-                        result.attempt.saturating_sub(free_reruns),
-                        execution_budget.max_same_provider_retries,
-                        execution_budget.max_provider_executions,
-                        retry_max_attempts,
-                        retry_budget_total,
-                        retry_budget_used,
-                        &plan.options.retry.retryable_failure_classifications,
-                    );
+                    let retry_allowed = !cook_auth_blocked
+                        && !AgentTaskScheduleSupport::rotation_preempts_retry(
+                            &outcome,
+                            rotation_takes_over,
+                        )
+                        && AgentTaskScheduleSupport::should_retry(
+                            &outcome,
+                            result.attempt.saturating_sub(free_reruns),
+                            execution_budget.max_same_provider_retries,
+                            execution_budget.max_provider_executions,
+                            retry_max_attempts,
+                            retry_budget_total,
+                            retry_budget_used,
+                            &plan.options.retry.retryable_failure_classifications,
+                        );
                     // An explicit classification opt-in may retry a failed
                     // provider in a clean workspace while reset_attempt_request
                     // retains its patch. Default policy still stops for review;
@@ -1609,7 +1618,7 @@ impl AgentTaskScheduler {
                         &running_task.request,
                         plan.options.rotation.as_ref(),
                     );
-                    if !candidate_ready_for_convergence {
+                    if !cook_auth_blocked && !candidate_ready_for_convergence {
                         if let Some(policy) = &rotation_policy {
                             if AgentTaskScheduleSupport::should_rotate_provider(
                                 &outcome,

@@ -121,6 +121,23 @@ pub use usage_cap::{
 };
 pub use workspace_types::*;
 
+/// A provider request that was refused before it could do work. Do not
+/// confuse router quota exhaustion (which may also arrive as HTTP 401)
+/// with rejected credentials.
+pub(crate) fn credentials_rejected(outcome: &crate::agent_task::AgentTaskOutcome) -> bool {
+    use crate::agent_task::AgentTaskFailureClassification as Class;
+    match outcome.failure_classification {
+        Some(Class::ProviderCredentialsExhausted) => true,
+        Some(Class::ProviderRequestRejected) => outcome.diagnostics.iter().any(|diagnostic| {
+            matches!(
+                diagnostic.class.as_str(),
+                "provider_http_401" | "provider_http_403"
+            )
+        }),
+        _ => false,
+    }
+}
+
 /// Empty-change classification shared with the scheduler's review-form deferral
 /// guard (#15880), so both entry points reach one verdict.
 pub(crate) use outcome_normalization::{

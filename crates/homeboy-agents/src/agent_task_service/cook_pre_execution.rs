@@ -752,6 +752,22 @@ fn pre_execution_next_action(error: &Error, cook_id: &str) -> String {
         .join(". ")
 }
 
+pub(super) fn environment_repair(error: &Error) -> Option<&'static str> {
+    use homeboy_core::ErrorCode;
+    match error.code {
+        ErrorCode::BrokerAuthDenied => {
+            Some("repair runner credentials with `homeboy runner connect --help`")
+        }
+        ErrorCode::SshAuthFailed => {
+            Some("repair SSH credentials and check the runner with `homeboy runner connect`")
+        }
+        _ if crate::agent_task_gate::gate_materialization_block(&error.details) => {
+            Some("repair the runner workspace and check connectivity with `homeboy runner connect`")
+        }
+        _ => crate::agent_task_gate::environment_repair_command(&error.message),
+    }
+}
+
 pub(crate) fn pre_execution_failure_report(
     stores: CookStores<'_>,
     cook_id: String,
@@ -796,9 +812,19 @@ pub(crate) fn pre_execution_failure_report(
             &pre_execution_next_action(&error, &cook_id),
         )
     };
+    let repair = environment_repair(&error);
+    let stop_reason = match repair {
+        Some(repair) => cook_stop_reason(
+            "Cook paused for an environment repair",
+            &super::cook_gate_setup::redact_diagnostic_text(&refusal_message(&error)),
+            &format!("Repair the environment ({repair}), then run `homeboy agent-task recover {cook_id}`"),
+        ),
+        None => stop_reason,
+    };
     let mut report = stores.report(CookReportInput {
-        cook_id,
-        status: if post_provider {
+        status: if repair.is_some() {
+            homeboy_core::cook_status::CookStatus::BlockedEnvironment
+        } else if post_provider {
             homeboy_core::cook_status::CookStatus::Failed
         } else if error.code == homeboy_core::ErrorCode::DependencyHydrationFailed {
             homeboy_core::cook_status::CookStatus::DependencyHydrationFailed
@@ -809,6 +835,7 @@ pub(crate) fn pre_execution_failure_report(
         attempts,
         finalization: None,
         stop_reason: Some(stop_reason),
+        cook_id,
         exit_code: 1,
         invocation_latest_run_id,
     });
@@ -817,7 +844,9 @@ pub(crate) fn pre_execution_failure_report(
     } else {
         failure.phase
     };
-    report.value.terminal_failure_classification = if task_pr_terminal || admission_exhausted {
+    report.value.terminal_failure_classification = if repair.is_some() {
+        Some("environment".to_string())
+    } else if task_pr_terminal || admission_exhausted {
         Some(error.code.as_str().to_string())
     } else if post_provider {
         Some("controller_failure".to_string())

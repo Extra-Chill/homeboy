@@ -14367,29 +14367,25 @@ fn unavailable_gates_regate_the_same_candidate_before_settling() {
     }
 }
 
-/// #19522: a gate whose Homeboy runner reports an infrastructure failure
-/// (exit 2, `failure.category: infrastructure`) never judged the candidate.
-/// Re-running the agent cannot change that, so the Cook schedules no further
-/// provider attempt even though the immutable base passed the same gate. It
-/// ends recoverable and unfenced, names `recover --regate`, and the re-gate
-/// is admitted at once.
+/// A test runner that cannot launch its Playwright browser never judged the
+/// candidate, even if the immutable base passed. Preserve the same attempt.
 #[cfg(unix)]
 #[test]
-fn gate_infrastructure_failure_stops_retries_and_admits_regate() {
-    with_corrected_gate_failure(false, |mut options, _| {
+fn missing_playwright_browser_blocks_cook_without_another_agent_attempt() {
+    use crate::agent_task_service::{recover_cook, CookRecoveryRequest};
+    with_corrected_gate_failure(false, |mut options, target| {
         let cook_id = options.identity.cook_id.clone();
         let run_id = options.identity.initial_run_id.clone();
         persist_deferred_fixture(&run_id);
         options.retry_policy.max_attempts = 3;
-        // Green on the base, a Homeboy runner infrastructure failure on the
-        // candidate: the comparison-checkout shape of the issue.
-        options.gates.verify = vec![concat!(
-            "test \"$(cat tracked.txt)\" = promoted || exit 0; ",
-            "echo '{\"success\":false,\"exit_code\":2,\"data\":{\"passed\":false,\"status\":\"failed\",\"exit_code\":2,",
-            "\"failure\":{\"phase\":\"lint\",\"category\":\"infrastructure\",\"summary\":\"lint runner infrastructure failure (exit 2)\"}}}'; ",
-            "exit 2"
-        )
-        .to_string()];
+        options.gates.verify = vec![
+            "test ! -f target/browser-installed".to_string(),
+            concat!(
+                "test -f target/browser-installed && exit 0; ",
+                "echo \"Error: browserType.launch: Executable doesn't exist at .cache/ms-playwright/chromium/chrome\" >&2; ",
+                "exit 1"
+            ).to_string(),
+        ];
         let recipes = CookRecipeStore::from_current_data_root().unwrap();
         let mut recipe = recipes.load_recipe(&cook_id).unwrap();
         recipe.gate_policy = serde_json::to_value(&options.gates).unwrap();
@@ -14416,7 +14412,10 @@ fn gate_infrastructure_failure_stops_retries_and_admits_regate() {
             result.value
         );
         assert_ne!(result.exit_code, 0);
+        assert_eq!(result.value.status, CookStatus::BlockedEnvironment);
+        assert_eq!(recipes.load_recipe(&cook_id).unwrap().attempts.len(), 1);
         let reason = result.value.stop_reason.as_deref().unwrap_or_default();
+        assert!(reason.contains("npx playwright install"), "{reason}");
         assert!(
             reason.contains(&format!("homeboy agent-task recover {cook_id} --regate")),
             "{reason}"
@@ -14433,12 +14432,29 @@ fn gate_infrastructure_failure_stops_retries_and_admits_regate() {
             .read_cook_index(&cook_id)
             .map_or(true, |index| index.cancellation_fence.is_none()));
 
-        let (preview, exit) = recover_regate(&run_id, true);
-        assert_eq!(exit, 0, "{preview:#?}");
         assert_eq!(
-            preview.step,
+            crate::agent_task_service::plan_cook_recovery(&run_id)
+                .unwrap()
+                .step,
             crate::agent_task_service::CookRecoveryStep::Regate
         );
+        std::fs::create_dir_all(target.join("target")).unwrap();
+        std::fs::write(target.join("target/browser-installed"), "").unwrap();
+        let (recovery, exit) = recover_cook(
+            &run_id,
+            CookRecoveryRequest {
+                regate: true,
+                ..Default::default()
+            },
+            &ReplacementOnlyRecoveryPerformer,
+        )
+        .unwrap();
+        assert_eq!(exit, 0, "{recovery:#?}");
+        assert!(persisted_promotion_for_attempt(&run_id)
+            .unwrap()
+            .unwrap()
+            .applied_with_passing_verdict());
+        assert_eq!(recipes.load_recipe(&cook_id).unwrap().attempts.len(), 1);
     });
 }
 

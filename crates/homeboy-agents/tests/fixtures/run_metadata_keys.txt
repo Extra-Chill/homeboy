@@ -159,6 +159,7 @@ decisional cook_operation_claims
 decisional cook_prepared_base_sha
 decisional cook_prior_attempt_candidate_preservation
 decisional cook_progress
+decisional cook_provider_auth_blocked
 decisional cook_provider_route_overrides
 decisional cook_repository_identity
 decisional cook_repro_base

@@ -82,6 +82,11 @@ mod tests {
                 State::CandidateRecoverable,
             ),
             (Blocked, "blocked", State::PartialFailure),
+            (
+                BlockedEnvironment,
+                "blocked_environment",
+                State::PartialFailure,
+            ),
             (Cancelled, "cancelled", State::Cancelled),
             (TimedOut, "timed_out", State::TimedOut),
             (RetriesExhausted, "retries_exhausted", State::PartialFailure),
