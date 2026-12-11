@@ -709,6 +709,7 @@ pub(crate) fn exec_lab_context(
                                 source: Some(selection.source.metadata_value()),
                                 runner_id: Some(runner_id),
                                 mode: Some(status_tunnel_mode(context.runner_status).metadata_value()),
+                                runner_state: Some(refusal_runner_state(context.runner_status, Some(false), None)),
                                 remote_cwd: Some(&remote_cwd),
                                 workspace_mapping: Some(&context.workspace_mapping_metadata),
                                 ..Default::default()
@@ -1408,6 +1409,7 @@ fn late_direct_identity_fallback(
             runner_id: Some(&selection.runner_id),
             mode: Some(selection.mode.metadata_value()),
             observation: Some(observation),
+            runner_state: Some(refusal_runner_state(status, Some(false), None)),
             extra_metadata: Some(metadata),
             ..Default::default()
         },
@@ -1850,6 +1852,11 @@ pub(crate) fn run_lab_offload_inner(
                     LocalFallbackContext {
                         runner_id: Some(runner_id),
                         mode: Some(status_tunnel_mode(&runner_status).metadata_value()),
+                        runner_state: Some(refusal_runner_state(
+                            &runner_status,
+                            None,
+                            runner.settings.concurrency_limit,
+                        )),
                         observation: Some(&observation),
                         ..Default::default()
                     },
@@ -1903,12 +1910,23 @@ pub(crate) fn run_lab_offload_inner(
                     );
                 }
                 LabRunnerSelectionSource::Explicit => {
-                    return Err(Error::validation_invalid_argument(
+                    let error = Error::validation_invalid_argument(
                         "runner_capabilities",
-                        reason,
+                        &reason,
                         Some(runner_id.to_string()),
                         Some(remediation),
-                    ));
+                    );
+                    return Err(homeboy_core::lab_offload::LabRefusal {
+                        refused_by: homeboy_core::lab_offload::LabRefusingCheck::Capability,
+                        transient: false,
+                        reason,
+                        runner_state: refusal_runner_state(
+                            &runner_status,
+                            None,
+                            runner.settings.concurrency_limit,
+                        ),
+                    }
+                    .attach(error, Some(runner_id)));
                 }
             },
         }

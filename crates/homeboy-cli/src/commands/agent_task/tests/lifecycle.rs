@@ -165,6 +165,58 @@ fn diagnose_recorded_pressure_refusal() {
 }
 
 #[test]
+fn diagnose_requires_a_recorded_cause_for_lab_unavailable() {
+    with_isolated_home(|_| {
+        for (run_id, details, expected) in [
+            (
+                "run-cli-lab-refusal-unknown",
+                json!({"runner_id": "homeboy-lab", "runner_eligible": "homeboy-lab"}),
+                "root_cause_unknown",
+            ),
+            (
+                "run-cli-lab-refusal-known",
+                json!({"refused_by": "readiness", "refusal_reason": "not connected", "refusal_transient": true, "runner_state": {"connected": false}}),
+                "root_cause_identified",
+            ),
+        ] {
+            let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment().unwrap();
+            agent_task_lifecycle::record_unmaterialized_cook_admission_in_store(
+                &store,
+                run_id,
+                json!({ "request_ref": "sha256:fixture" }),
+                "queued",
+                "eligible",
+            )
+            .unwrap();
+            store.transition(
+                run_id, store.read_record(run_id).unwrap().revision,
+                homeboy::agents::agent_task_lifecycle::AgentTaskTransition::Terminate {
+                    outcome: RunExecutionState::Failed,
+                    metadata: serde_json::Map::from_iter([("execution_step_failure".to_string(), json!({
+                        "message": "Lab handoff refused",
+                        "diagnostic": {"code": "runner.lab_unavailable", "details": details},
+                        "classification": "failed",
+                    }))]),
+                },
+            ).unwrap();
+            let (diagnosis, _) = diagnose(DiagnoseArgs {
+                run_id: run_id.into(),
+                full: false,
+            })
+            .unwrap();
+            assert_eq!(diagnosis["diagnosis_outcome"], expected, "{diagnosis}");
+            if expected == "root_cause_unknown" {
+                assert!(diagnosis["root_cause"].is_null());
+                assert!(diagnosis["summary"]
+                    .as_str()
+                    .unwrap()
+                    .contains("the refusing check and its reason were not recorded"));
+            }
+        }
+    });
+}
+
+#[test]
 fn admission_failure_is_visible_in_status_and_diagnose_without_provider_evidence() {
     with_isolated_home(|_| {
         let run_id = "run-cli-replay-admission-diagnostic";

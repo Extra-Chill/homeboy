@@ -219,11 +219,40 @@ pub struct LabRouteOutput {
     pub output_file_content: Option<String>,
 }
 
+/// Why Lab declined the route and where the command would otherwise continue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LabLocalRoute {
+    refusal: crate::lab_offload::LabRefusal,
+    decision: homeboy_lab_contract::ExecutionPlacementDecision,
+}
+
+impl LabLocalRoute {
+    pub fn new(
+        refusal: crate::lab_offload::LabRefusal,
+        decision: homeboy_lab_contract::ExecutionPlacementDecision,
+    ) -> Self {
+        Self { refusal, decision }
+    }
+
+    pub fn is_transient(&self) -> bool {
+        self.refusal.transient
+    }
+
+    pub fn into_refusal_error(self, error: crate::Error, runner_id: Option<&str>) -> crate::Error {
+        let mut error = self.refusal.attach(error, runner_id);
+        // A local route was proposed, but this caller rejected it; no
+        // execution outcome has been verified.
+        error.details["placement_decision"] =
+            crate::lab_offload::refusal_placement_details(&self.decision);
+        error
+    }
+}
+
 /// Typed outcome of routing a command through the Lab service.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LabRouteOutcome {
     /// The command should continue executing locally on the controller.
-    RunLocal(crate::lab_offload::LabLocalFallback),
+    RunLocal(Box<LabLocalRoute>),
     /// The command was handed to a runner and is still in flight.
     InFlight(LabRouteOutput),
     /// The command was offloaded to a runner; render the captured output.
@@ -245,26 +274,33 @@ pub fn dispatch_lab_offload(
         .command
         .as_ref()
         .is_some_and(|command| command.routing_policy.preserve_result_payload);
-    lab_offload_outcome_to_route_outcome(
-        route_lab_offload(request),
-        runner_id,
-        preserve_result_payload,
-    )
+    let decision = request.placement_decision.clone();
+    let outcome = route_lab_offload(request);
+    lab_offload_outcome_to_route_outcome(outcome, runner_id, preserve_result_payload, decision)
 }
 
 fn lab_offload_outcome_to_route_outcome(
     outcome: Result<crate::lab_offload::LabOffloadOutcome>,
     runner_id: Option<&str>,
     preserve_result_payload: bool,
+    decision: homeboy_lab_contract::ExecutionPlacementDecision,
 ) -> Result<LabRouteOutcome> {
-    match outcome? {
+    match outcome.map_err(|mut error| {
+        if error.details.get("refused_by").is_some() {
+            error.details["placement_decision"] =
+                crate::lab_offload::refusal_placement_details(&decision);
+        }
+        error
+    })? {
         crate::lab_offload::LabOffloadOutcome::RunLocal {
-            fallback, messages, ..
+            refusal, messages, ..
         } => {
             for message in messages {
                 eprintln!("{message}");
             }
-            Ok(LabRouteOutcome::RunLocal(fallback))
+            Ok(LabRouteOutcome::RunLocal(Box::new(LabLocalRoute::new(
+                refusal, decision,
+            ))))
         }
         crate::lab_offload::LabOffloadOutcome::Offloaded {
             stdout,
@@ -1247,6 +1283,7 @@ mod tests {
             }),
             Some("homeboy-lab"),
             false,
+            test_lab_decision(),
         )
         .expect("route outcome");
 
@@ -1277,6 +1314,7 @@ mod tests {
             }),
             Some("homeboy-lab"),
             false,
+            test_lab_decision(),
         )
         .expect("route outcome");
 
@@ -1285,6 +1323,14 @@ mod tests {
         };
         assert_eq!(output.exit_code, 0);
         assert_eq!(output.stdout, r#"{"success":true}"#);
+    }
+
+    fn test_lab_decision() -> homeboy_lab_contract::ExecutionPlacementDecision {
+        compatibility_placement_decision(
+            homeboy_lab_contract::Placement::Lab,
+            Some("homeboy-lab"),
+            false,
+        )
     }
 
     fn test_plan() -> HomeboyPlan {
@@ -1328,12 +1374,13 @@ mod tests {
         )
         .unwrap();
 
+        let LabRouteOutcome::RunLocal(route) = outcome else {
+            panic!("expected canonical local placement");
+        };
+        assert!(!route.is_transient());
         assert_eq!(
-            outcome,
-            LabRouteOutcome::RunLocal(crate::lab_offload::LabLocalFallback {
-                reason: "canonical_local_placement".into(),
-                transient: false,
-            })
+            route.refusal.reason,
+            "placement decision selected local execution"
         );
     }
 }

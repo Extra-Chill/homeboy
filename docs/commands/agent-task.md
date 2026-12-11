@@ -1789,6 +1789,16 @@ Cook already owning the work, `recovery_step.kind` is `not_recoverable`. Its
 correcting the base, handling the pull request, changing the gate, or following
 the owning Cook instead of replaying the same inputs with `recover`.
 
+A Lab handoff refusal names the check (`refused_by`) and the reason it
+refused. The refusal details distinguish the selected placement from any
+verified effective placement and include the runner state observed by the
+check. Unobserved fields are `null`. A controller-owned Cook stops immediately
+on a permanent refusal; a transient refusal can wait, but an exhausted
+admission wait does not trigger another automatic transport attempt. For a
+recorded `runner.lab_unavailable`
+without a concrete cause, diagnose reports `root_cause_unknown` and explains
+what evidence was missing instead of treating the refusal itself as the cause.
+
 After a failed Lab Cook handoff, `recovery_placement` shows the recorded
 placement decision and runner, plus bounded observations of runner readiness
 and controller load. Runner readiness and controller load are probed only for

@@ -596,13 +596,10 @@ fn dispatch_materialized_lab_command(
     })?;
 
     match outcome {
-        LabRouteOutcome::RunLocal(_) => {
+        LabRouteOutcome::RunLocal(route) => {
             if let Some(key) = preflight.local_execution_denial.as_deref() {
-                return Err(lab_policy_unavailable(
-                    key,
-                    route_runner_id,
-                    Some("Lab dispatch did not run the command"),
-                ));
+                let error = lab_policy_unavailable(key, route_runner_id, None);
+                return Err(route.into_refusal_error(error, route_runner_id));
             }
             if let Some(warning) = agent_task_local_fanout_warning(&cli.command, lab_readiness) {
                 eprintln!("{warning}");
@@ -3610,9 +3607,11 @@ impl crate::agents::agent_task_service::AgentTaskCookAttemptDispatcher
                     "Inspect the controller-owned attempt with `homeboy agent-task status {run_id}`."
                 )]),
             )),
-            LabRouteOutcome::RunLocal(fallback) => {
-                Err(controller_lab_local_refusal(run_id, &self.runner_id, fallback))
-            }
+            LabRouteOutcome::RunLocal(route) => Err(controller_lab_local_refusal(
+                run_id,
+                &self.runner_id,
+                *route,
+            )),
             LabRouteOutcome::InFlight(_) => Ok(()),
         }
     }
@@ -3623,9 +3622,9 @@ impl crate::agents::agent_task_service::AgentTaskCookAttemptDispatcher
 ///
 /// A queued attempt waits through transient substrate refusals (pressure,
 /// readiness, runtime promotion, runner connect) instead of terminalizing
-/// (#17765). A controller-owned attempt cannot run locally here: only a
-/// transient `RunLocal` refusal is polled, and an exhausted wait is not
-/// eligible for another automatic transport attempt.
+/// (#17765). A controller-owned attempt cannot run locally: only transient
+/// `RunLocal` refusals are polled, and an exhausted wait cannot trigger
+/// another automatic transport attempt.
 fn await_controller_lab_admission(
     run_id: &str,
     runner_id: &str,
@@ -3642,12 +3641,24 @@ fn await_controller_lab_admission(
             .map(|runner| runner.runner_id.as_str())
             != Some(runner_id)
     {
-        return Err(Error::validation_invalid_argument(
+        use homeboy::core::lab_offload::{LabRefusal, LabRefusingCheck};
+        let reason = if decision.selected != homeboy_lab_contract::EffectiveExecutionPlacement::Lab
+        {
+            "placement decision selected local execution"
+        } else {
+            "placement decision does not select the target runner"
+        };
+        let error = Error::validation_invalid_argument(
             "execution_placement_decision",
-            format!("controller-owned Lab handoff requires a Lab placement decision for runner `{runner_id}`"),
+            reason,
             Some(run_id.to_string()),
             None,
-        ));
+        );
+        let route = lab_routing::LabLocalRoute::new(
+            LabRefusal::new(LabRefusingCheck::PlacementContract, reason),
+            decision.clone(),
+        );
+        return Err(route.into_refusal_error(error.with_retryable(false), Some(runner_id)));
     }
     agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?.mutate_record(
         run_id,
@@ -3671,11 +3682,14 @@ fn await_controller_lab_admission(
             }
         },
         || match dispatch(decision)? {
-            Ok(LabRouteOutcome::RunLocal(fallback)) if !fallback.transient => Ok(Err(
-                controller_lab_local_refusal(run_id, runner_id, fallback),
-            )),
-            Ok(LabRouteOutcome::RunLocal(fallback)) => {
-                Err(controller_lab_local_refusal(run_id, runner_id, fallback))
+            Ok(LabRouteOutcome::RunLocal(route)) => {
+                let transient = route.is_transient();
+                let error = controller_lab_local_refusal(run_id, runner_id, *route);
+                if transient {
+                    Err(error)
+                } else {
+                    Ok(Err(error))
+                }
             }
             Err(error) if agent_task_lifecycle::preacceptance_retry_safe(run_id)? => Err(error),
             outcome => Ok(outcome),
@@ -3694,35 +3708,21 @@ fn await_controller_lab_admission(
 fn controller_lab_local_refusal(
     run_id: &str,
     runner_id: &str,
-    fallback: homeboy::core::lab_offload::LabLocalFallback,
+    route: lab_routing::LabLocalRoute,
 ) -> Error {
-    if !fallback.transient {
-        return Error::validation_invalid_argument(
-            "placement_lab",
-            format!(
-                "controller-owned Lab handoff cannot run locally: {}",
-                fallback.reason
-            ),
-            Some(run_id.to_string()),
-            None,
-        )
-        .with_retryable(false);
-    }
-    Error::new(
-        homeboy::core::ErrorCode::RunnerLabUnavailable,
-        format!(
-            "runner `{runner_id}` refused Lab admission for attempt {run_id}: {}",
-            fallback.reason
-        ),
-        serde_json::json!({
-            "run_id": run_id,
-            "runner_id": runner_id,
-            "runner_eligible": runner_id,
-            "blocker_code": "blocked_runner_unavailable",
-            "execution_step_disposition": "runner_ineligible",
-        }),
-    )
-    .with_retryable(true)
+    use homeboy::core::ErrorCode;
+    let transient = route.is_transient();
+    let mut details = serde_json::json!({ "run_id": run_id, "runner_id": runner_id });
+    let code = if transient {
+        details["blocker_code"] = serde_json::json!("blocked_runner_unavailable");
+        details["execution_step_disposition"] = serde_json::json!("runner_ineligible");
+        ErrorCode::RunnerLabUnavailable
+    } else {
+        details["field"] = serde_json::json!("placement_lab");
+        ErrorCode::ValidationInvalidArgument
+    };
+    let error = Error::new(code, "Lab handoff refused", details).with_retryable(transient);
+    route.into_refusal_error(error, Some(runner_id))
 }
 
 fn finalize_replacement_attempt(

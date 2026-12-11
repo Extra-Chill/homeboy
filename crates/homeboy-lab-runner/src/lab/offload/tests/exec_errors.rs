@@ -316,7 +316,7 @@ fn capability_fallback_with_opt_in_runs_locally_and_persists_the_outcome() {
         .expect("explicit fallback opt-in allows a local run");
 
         let LabOffloadOutcome::RunLocal {
-            fallback,
+            refusal,
             messages,
             metadata,
             ..
@@ -324,8 +324,8 @@ fn capability_fallback_with_opt_in_runs_locally_and_persists_the_outcome() {
         else {
             panic!("expected local fallback");
         };
-        assert!(!fallback.transient);
-        assert_eq!(fallback.reason, "runner capability preflight failed");
+        assert!(!refusal.transient);
+        assert_eq!(refusal.reason, "runner capability preflight failed");
         assert!(messages[0].contains("running locally"));
         assert_eq!(metadata.expect("metadata")["status"], "fallback");
         let record = homeboy_agents::agent_task_lifecycle::reconcile_status("fallback-run")
