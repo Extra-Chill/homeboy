@@ -1743,4 +1743,4 @@ fn finalization_outcome(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
