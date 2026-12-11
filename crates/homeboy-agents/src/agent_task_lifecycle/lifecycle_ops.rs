@@ -1633,14 +1633,10 @@ pub fn record_execution_placement_outcome_in_store(
                     None,
                 )
             })?;
-            if decision.decision_id != outcome.decision_id
-                || !decision.verifies_outcome(outcome.effective)
-                || (outcome.effective == homeboy_lab_contract::EffectiveExecutionPlacement::Lab
-                    && decision
-                        .runner
-                        .as_ref()
-                        .map(|runner| runner.runner_id.as_str())
-                        != outcome.runner_id.as_deref())
+            if decision
+                .outcome(outcome.effective, outcome.runner_id.clone())
+                .as_ref()
+                != Some(&outcome)
             {
                 return Err(Error::validation_invalid_argument(
                     "execution_placement_outcome",

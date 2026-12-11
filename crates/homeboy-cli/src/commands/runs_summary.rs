@@ -184,8 +184,7 @@ pub(crate) fn project_runs_show_output(payload: &Value) -> Value {
         .collect::<Vec<_>>();
 
     let mut compact_run = json!({
-        "placement": (run.get("kind").and_then(Value::as_str) == Some("agent_task"))
-            .then(|| super::run_placement::placement(run)),
+        "placement": run.get("placement"),
         "id": run.get("id").map(super::operator_projection::value),
         "kind": run.get("kind").map(super::operator_projection::value),
         "status": run.get("status").map(super::operator_projection::value),

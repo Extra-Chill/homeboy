@@ -158,46 +158,48 @@ pub(crate) fn capacity_with_catalog(
         })
         .collect::<Vec<_>>();
 
-    let (lab_routes, lab_capacity): (Vec<_>, Vec<_>) = homeboy::runner::runners::list()?
-        .into_iter()
-        .map(|runner| {
-            let report = homeboy::runner::lab_capacity::report(&runner.id).unwrap_or_else(
-                |error| json!({ "runner_id": runner.id, "unavailable": error.to_string() }),
-            );
-            let admission = homeboy::runner::runners::runner_admission_snapshot(
-                &runner.id,
-                None,
-                homeboy::runner::runners::RunnerAdmissionReadiness::Configured,
-            )
-            .ok()
-            .map(|snapshot| LabAdmissionFacts {
-                // Held slots exclude queued daemon jobs, matching the
-                // `capacity_reached` predicate (#19863).
-                active_slots: snapshot
-                    .summary
-                    .held_slot_count
-                    .or(snapshot.summary.active_job_count),
-                accepts_jobs: snapshot
-                    .summary
-                    .accepts_jobs
-                    .unwrap_or(snapshot.summary.accepting_jobs),
-                readiness_state: snapshot.summary.readiness_state,
-                reasons: snapshot.summary.reasons,
-                pressure: serde_json::to_value(snapshot.summary.pressure).unwrap_or(Value::Null),
-            });
-            let route = lab_route_value(
-                &runner.id,
-                runner.settings.concurrency_limit,
-                report
-                    .pointer("/observation/capacity/effective_budget")
-                    .and_then(Value::as_u64)
-                    .map(|budget| budget as usize),
-                report.pointer("/observation/step_queue/holders"),
-                admission.as_ref(),
-            );
-            (route, report)
-        })
-        .unzip();
+    let (lab_routes, lab_capacity): (Vec<_>, Vec<_>) =
+        homeboy::runner::runners::list_configured_lab_runners()?
+            .into_iter()
+            .map(|runner| {
+                let report = homeboy::runner::lab_capacity::report(&runner.id).unwrap_or_else(
+                    |error| json!({ "runner_id": runner.id, "unavailable": error.to_string() }),
+                );
+                let admission = homeboy::runner::runners::runner_admission_snapshot(
+                    &runner.id,
+                    None,
+                    homeboy::runner::runners::RunnerAdmissionReadiness::Configured,
+                )
+                .ok()
+                .map(|snapshot| LabAdmissionFacts {
+                    // Held slots exclude queued daemon jobs, matching the
+                    // `capacity_reached` predicate (#19863).
+                    active_slots: snapshot
+                        .summary
+                        .held_slot_count
+                        .or(snapshot.summary.active_job_count),
+                    accepts_jobs: snapshot
+                        .summary
+                        .accepts_jobs
+                        .unwrap_or(snapshot.summary.accepting_jobs),
+                    readiness_state: snapshot.summary.readiness_state,
+                    reasons: snapshot.summary.reasons,
+                    pressure: serde_json::to_value(snapshot.summary.pressure)
+                        .unwrap_or(Value::Null),
+                });
+                let route = lab_route_value(
+                    &runner.id,
+                    runner.settings.concurrency_limit,
+                    report
+                        .pointer("/observation/capacity/effective_budget")
+                        .and_then(Value::as_u64)
+                        .map(|budget| budget as usize),
+                    report.pointer("/observation/step_queue/holders"),
+                    admission.as_ref(),
+                );
+                (route, report)
+            })
+            .unzip();
     let groups = group_outcomes_by_scope(outcomes);
     let next_reset = groups
         .iter()

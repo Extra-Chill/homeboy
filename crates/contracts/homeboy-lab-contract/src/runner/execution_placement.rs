@@ -238,10 +238,15 @@ impl ExecutionPlacementDecision {
         effective: EffectiveExecutionPlacement,
         runner_id: Option<String>,
     ) -> Option<ExecutionPlacementOutcome> {
-        (self.verifies_outcome(effective)
-            && (effective != EffectiveExecutionPlacement::Lab
-                || self.runner.as_ref().map(|runner| runner.runner_id.as_str())
-                    == runner_id.as_deref()))
+        (self.is_valid()
+            && self.verifies_outcome(effective)
+            && match effective {
+                EffectiveExecutionPlacement::Local => runner_id.is_none(),
+                EffectiveExecutionPlacement::Lab => self
+                    .runner
+                    .as_ref()
+                    .is_some_and(|runner| Some(runner.runner_id.as_str()) == runner_id.as_deref()),
+            })
         .then(|| ExecutionPlacementOutcome {
             decision_id: self.decision_id.clone(),
             effective,

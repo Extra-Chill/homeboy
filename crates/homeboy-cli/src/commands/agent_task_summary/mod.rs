@@ -343,6 +343,7 @@ fn render_local_holders(lines: &mut Vec<String>, local: &Value) {
 /// waiters in admission order with the Lab step queue's line shape.
 fn render_local_capacity(lines: &mut Vec<String>, local: &Value) {
     if local["available"].as_bool() != Some(true) {
+        lines.push("Local: capacity unavailable".to_string());
         return;
     }
     let pressure = &local["pressure"];

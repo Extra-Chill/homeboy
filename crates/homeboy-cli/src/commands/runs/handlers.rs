@@ -1528,7 +1528,11 @@ pub(super) fn run_detail(
             &store.artifact_root()?,
         )?;
     }
-    let cook = crate::commands::cook_verdict::cook_verdict_for_observation_run(&run);
+    let control_plane_run = crate::commands::cook_verdict::agent_task_run_id(&run)
+        .and_then(|id| homeboy::agents::orchestration::run_from_current_environment(id).ok());
+    let cook = control_plane_run
+        .as_ref()
+        .map(crate::commands::cook_verdict::cook_verdict);
     let mut summary = run_summary(run.clone());
     let observation_status = cook.as_ref().map(|cook| {
         // An agent-task run reports the canonical Cook state, never the
@@ -1551,6 +1555,7 @@ pub(super) fn run_detail(
         summary,
         observation_status,
         cook,
+        placement: control_plane_run.and_then(|run| run.placement),
         homeboy_version: run.homeboy_version,
         resources: homeboy::core::performance_hotspots::run_resources(store, run_id)
             .unwrap_or_else(|error| {

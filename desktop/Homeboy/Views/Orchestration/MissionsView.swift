@@ -206,13 +206,8 @@ struct MissionsView: View {
 
     private func placementText(_ placement: ControlPlanePlacement?) -> String {
         guard let placement else { return "-" }
-        var parts: [String] = []
-        if let selected = placement.selected { parts.append("selected: \(selected)") }
-        if let requested = placement.requested, requested != placement.selected {
-            parts.append("requested: \(requested)")
-        }
-        if let runnerId = placement.runnerId { parts.append("runner: \(runnerId)") }
-        return parts.isEmpty ? "-" : parts.joined(separator: ", ")
+        let ran = placement.ran ?? "not recorded"
+        return "requested: \(placement.requested), decided: \(placement.decided) (\(placement.reason)), ran: \(ran)"
     }
 
     private func timestamp(_ value: String?) -> String {

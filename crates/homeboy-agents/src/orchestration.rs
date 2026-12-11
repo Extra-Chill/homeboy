@@ -24,23 +24,23 @@ use homeboy_control_plane_contract::{
     ControlPlaneOwner, ControlPlaneProviderSummary, ControlPlaneRecovery, ControlPlaneRef,
     ControlPlaneReference, ControlPlaneReferencePage, ControlPlaneReferenceRegistration,
     ControlPlaneReferenceType, ControlPlaneResource, ControlPlaneRun, ControlPlaneRunListRequest,
-    ControlPlaneRunPage, ControlPlaneRunPlacement, ControlPlaneRunPlacementEffective,
-    ControlPlaneRunPlacementRequested, ControlPlaneRunPlacementSelected, ControlPlaneRunReview,
-    ControlPlaneRunReviewRequest, ControlPlaneRuntime, ControlPlaneState, ControlPlaneStateSummary,
-    ControlPlaneSubmissionAcknowledgement, ControlPlaneSubmissionRequest, ControlPlaneTask,
-    ControlPlaneTaskListRequest, ControlPlaneTaskPage, EffectId, EventCursor, ExecutionId,
-    MissionCursor, MissionId, ProviderSessionId, ReferenceId, RunCursor, RunId, TaskCursor, TaskId,
-    CONTROL_PLANE_ACTION_ACKNOWLEDGEMENT_SCHEMA, CONTROL_PLANE_ACTION_FENCE_SCHEMA,
-    CONTROL_PLANE_ACTION_INTENT_SCHEMA, CONTROL_PLANE_ATTEMPT_PAGE_SCHEMA,
-    CONTROL_PLANE_ATTEMPT_SCHEMA, CONTROL_PLANE_CANCEL_RESULT_SCHEMA,
-    CONTROL_PLANE_EFFECT_AUDIT_SCHEMA, CONTROL_PLANE_EFFECT_STATUS_SCHEMA,
-    CONTROL_PLANE_EFFECT_TERMINAL_SCHEMA, CONTROL_PLANE_EVENT_APPEND_REQUEST_SCHEMA,
-    CONTROL_PLANE_EVENT_RETENTION_SCHEMA, CONTROL_PLANE_EXECUTION_PAGE_SCHEMA,
-    CONTROL_PLANE_EXECUTION_SCHEMA, CONTROL_PLANE_MISSION_PAGE_SCHEMA,
-    CONTROL_PLANE_MISSION_SCHEMA, CONTROL_PLANE_PLACEMENT_UPDATE_RESULT_SCHEMA,
-    CONTROL_PLANE_REFERENCE_PAGE_SCHEMA, CONTROL_PLANE_REFERENCE_SCHEMA,
-    CONTROL_PLANE_RESUME_RESULT_SCHEMA, CONTROL_PLANE_RETRY_RESULT_SCHEMA,
-    CONTROL_PLANE_RUN_PAGE_SCHEMA, CONTROL_PLANE_TASK_PAGE_SCHEMA, CONTROL_PLANE_TASK_SCHEMA,
+    ControlPlaneRunPage, ControlPlaneRunPlacement, ControlPlaneRunPlacementRequested,
+    ControlPlaneRunReview, ControlPlaneRunReviewRequest, ControlPlaneRuntime, ControlPlaneState,
+    ControlPlaneStateSummary, ControlPlaneSubmissionAcknowledgement, ControlPlaneSubmissionRequest,
+    ControlPlaneTask, ControlPlaneTaskListRequest, ControlPlaneTaskPage, EffectId, EventCursor,
+    ExecutionId, MissionCursor, MissionId, ProviderSessionId, ReferenceId, RunCursor, RunId,
+    TaskCursor, TaskId, CONTROL_PLANE_ACTION_ACKNOWLEDGEMENT_SCHEMA,
+    CONTROL_PLANE_ACTION_FENCE_SCHEMA, CONTROL_PLANE_ACTION_INTENT_SCHEMA,
+    CONTROL_PLANE_ATTEMPT_PAGE_SCHEMA, CONTROL_PLANE_ATTEMPT_SCHEMA,
+    CONTROL_PLANE_CANCEL_RESULT_SCHEMA, CONTROL_PLANE_EFFECT_AUDIT_SCHEMA,
+    CONTROL_PLANE_EFFECT_STATUS_SCHEMA, CONTROL_PLANE_EFFECT_TERMINAL_SCHEMA,
+    CONTROL_PLANE_EVENT_APPEND_REQUEST_SCHEMA, CONTROL_PLANE_EVENT_RETENTION_SCHEMA,
+    CONTROL_PLANE_EXECUTION_PAGE_SCHEMA, CONTROL_PLANE_EXECUTION_SCHEMA,
+    CONTROL_PLANE_MISSION_PAGE_SCHEMA, CONTROL_PLANE_MISSION_SCHEMA,
+    CONTROL_PLANE_PLACEMENT_UPDATE_RESULT_SCHEMA, CONTROL_PLANE_REFERENCE_PAGE_SCHEMA,
+    CONTROL_PLANE_REFERENCE_SCHEMA, CONTROL_PLANE_RESUME_RESULT_SCHEMA,
+    CONTROL_PLANE_RETRY_RESULT_SCHEMA, CONTROL_PLANE_RUN_PAGE_SCHEMA,
+    CONTROL_PLANE_TASK_PAGE_SCHEMA, CONTROL_PLANE_TASK_SCHEMA,
 };
 use homeboy_control_plane_contract::{
     ControlPlanePlacementUpdateParameters, ControlPlaneRetryParameters,
@@ -4009,7 +4009,7 @@ pub fn run_exact_with_recovery_plan_from_current_environment(
 /// one id to two different resources (#13697: CLI JSON and daemon routes are
 /// projections of one contract).
 pub fn run_from_current_environment(run_id: &str) -> homeboy_core::Result<ControlPlaneRun> {
-    canonical_run_from_current_environment(run_id, false).map(|(run, _)| run)
+    run_with_recovery_plan_from_current_environment(run_id).map(|(run, _)| run)
 }
 
 /// [`run_from_current_environment`] and the Cook recovery plan its projection
@@ -4017,21 +4017,8 @@ pub fn run_from_current_environment(run_id: &str) -> homeboy_core::Result<Contro
 pub fn run_with_recovery_plan_from_current_environment(
     run_id: &str,
 ) -> homeboy_core::Result<(ControlPlaneRun, ProjectedCookRecoveryPlan)> {
-    canonical_run_from_current_environment(run_id, false)
-}
-
-/// The run-list row shape of [`run_from_current_environment`]: the same
-/// subject without `recovery` or `action_eligibility`, so it plans nothing.
-pub fn run_summary_from_current_environment(run_id: &str) -> homeboy_core::Result<ControlPlaneRun> {
-    canonical_run_from_current_environment(run_id, true).map(|(run, _)| run)
-}
-
-fn canonical_run_from_current_environment(
-    run_id: &str,
-    summary: bool,
-) -> homeboy_core::Result<(ControlPlaneRun, ProjectedCookRecoveryPlan)> {
     let requested_id = parse_run_id(run_id)?;
-    canonical_run(&requested_id, summary)
+    canonical_run(&requested_id)
         .map_err(|error| run_boundary_error_to_homeboy(error, "run_id", Some(run_id)))
 }
 
@@ -4908,7 +4895,7 @@ fn location(record: &AgentTaskRunRecord) -> Option<ControlPlaneLocation> {
 fn placement(record: &AgentTaskRunRecord) -> Option<ControlPlaneRunPlacement> {
     use homeboy_lab_contract::{EffectiveExecutionPlacement, Placement};
 
-    let decision = record.execution_placement_decision()?.clone();
+    let decision = record.execution_placement_decision()?;
     if !decision.is_valid() {
         return None;
     }
@@ -4926,54 +4913,99 @@ fn placement(record: &AgentTaskRunRecord) -> Option<ControlPlaneRunPlacement> {
                 .unmaterialized_admission()
                 .and_then(|admission| admission.binding["placement"]["requested"].as_str())
             {
-                Some("lab") => ControlPlaneRunPlacementRequested::Runner,
+                Some("lab") => ControlPlaneRunPlacementRequested::Lab,
                 Some("lab_or_local") => ControlPlaneRunPlacementRequested::LabOrLocal,
-                _ => ControlPlaneRunPlacementRequested::Automatic,
+                Some("local") => ControlPlaneRunPlacementRequested::Local,
+                _ => ControlPlaneRunPlacementRequested::Auto,
             };
             return ControlPlaneRunPlacement::new(
                 format!("unmaterialized-cook-{}", record.run_id),
                 requested,
-                ControlPlaneRunPlacementSelected::Runner,
+                format!("lab:{runner_id}"),
+                "durable Lab admission binding".to_string(),
                 None,
-                Some(runner_id.to_string()),
             )
             .ok();
         }
     }
-    let selected = match decision.selected {
-        EffectiveExecutionPlacement::Local if decision.runner.is_none() => {
-            ControlPlaneRunPlacementSelected::Controller
-        }
-        EffectiveExecutionPlacement::Lab if decision.runner.is_some() => {
-            ControlPlaneRunPlacementSelected::Runner
-        }
-        _ => return None,
-    };
     let outcome = record
         .metadata
         .get("execution_placement_outcome")
         .and_then(|value| serde_json::from_value(value.clone()).ok())
         .filter(
             |outcome: &homeboy_lab_contract::ExecutionPlacementOutcome| {
-                outcome.decision_id == decision.decision_id
-                    && decision.outcome(outcome.effective, outcome.runner_id.clone())
-                        == Some(outcome.clone())
+                decision
+                    .outcome(outcome.effective, outcome.runner_id.clone())
+                    .as_ref()
+                    == Some(outcome)
             },
         );
+    let local_fallback = decision.selected == EffectiveExecutionPlacement::Lab
+        && outcome
+            .as_ref()
+            .is_some_and(|outcome| outcome.effective == EffectiveExecutionPlacement::Local);
+    let preacceptance = local_fallback
+        && record.lab_preacceptance().is_some_and(|receipt| {
+            receipt.decision.decision_id == decision.decision_id && receipt.fallback.is_some()
+        });
+    let runner = decision.runner.as_ref();
+    let (decided, reason) = match runner {
+        Some(runner) if local_fallback => (
+            "local".to_string(),
+            if preacceptance {
+                format!(
+                    "Lab preacceptance failed on {}; fell back to local",
+                    runner.runner_id
+                )
+            } else {
+                format!(
+                    "routing fell back to local from Lab runner {}",
+                    runner.runner_id
+                )
+            },
+        ),
+        Some(runner) => (
+            format!("lab:{}", runner.runner_id),
+            match runner.source {
+                homeboy_lab_contract::RunnerSelectionSource::Explicit => {
+                    "explicit runner selection"
+                }
+                homeboy_lab_contract::RunnerSelectionSource::Policy => {
+                    "policy selected the Lab runner"
+                }
+            }
+            .to_string(),
+        ),
+        None => (
+            "local".to_string(),
+            decision
+                .fallback
+                .reason
+                .as_ref()
+                .or(decision.override_authorization.authority.as_ref())
+                .cloned()
+                .unwrap_or_else(|| format!("{} selected local", decision.policy_id)),
+        ),
+    };
+    // A preacceptance fallback pins the destination before provisioning, not
+    // proof of a provider execution. Other outcomes are recorded by routing.
+    let ran = (if decided == "local" && (preacceptance || outcome.is_none()) {
+        !record.is_runner_backed() && record.provider_executions_consumed() > 0
+    } else {
+        outcome.is_some()
+    })
+    .then(|| decided.clone());
     ControlPlaneRunPlacement::new(
-        decision.decision_id,
+        &decision.decision_id,
         match decision.requested {
-            Placement::Auto => ControlPlaneRunPlacementRequested::Automatic,
-            Placement::Local => ControlPlaneRunPlacementRequested::Controller,
-            Placement::Lab => ControlPlaneRunPlacementRequested::Runner,
+            Placement::Auto => ControlPlaneRunPlacementRequested::Auto,
+            Placement::Local => ControlPlaneRunPlacementRequested::Local,
+            Placement::Lab => ControlPlaneRunPlacementRequested::Lab,
             Placement::LabOrLocal => ControlPlaneRunPlacementRequested::LabOrLocal,
         },
-        selected,
-        outcome.map(|outcome| match outcome.effective {
-            EffectiveExecutionPlacement::Local => ControlPlaneRunPlacementEffective::Controller,
-            EffectiveExecutionPlacement::Lab => ControlPlaneRunPlacementEffective::Runner,
-        }),
-        decision.runner.map(|runner| runner.runner_id),
+        decided,
+        reason,
+        ran,
     )
     .ok()
 }
@@ -6249,11 +6281,8 @@ fn generic_observation_execution(
 /// The one canonical run read: generic observation run, or agent-task
 /// lifecycle record. Every control-plane read
 /// of a single run, from the CLI or the daemon, resolves through here.
-/// The canonical single-run read. `summary` projects the run-list row shape,
-/// which plans no Cook recovery.
 fn canonical_run(
     requested_id: &RunId,
-    summary: bool,
 ) -> Result<(ControlPlaneRun, ProjectedCookRecoveryPlan), ControlPlaneError> {
     let store = AgentTaskLifecycleStore::from_environment()
         .map_err(|error| ControlPlaneError::unavailable(error.attributed_message()))?;
@@ -6274,16 +6303,10 @@ fn canonical_run(
                     "control-plane run not found: {requested_id}"
                 )));
             }
-            let run = if summary {
-                generic_observation_run_summary(&observation, &record)?
-            } else {
-                generic_observation_run(&observation, &record)?
-            };
-            return Ok((run, None));
+            return Ok((generic_observation_run(&observation, &record)?, None));
         }
     }
-    OrchestrationService::new(LifecycleStoreLookup::new(store))
-        .run_projection(requested_id, summary)
+    OrchestrationService::new(LifecycleStoreLookup::new(store)).run_projection(requested_id, false)
 }
 
 struct RegisteredProvider;
@@ -6324,7 +6347,7 @@ impl ControlPlaneProvider for RegisteredProvider {
     }
 
     fn run(&self, requested_id: &RunId) -> Result<ControlPlaneRun, ControlPlaneError> {
-        canonical_run(requested_id, false).map(|(run, _)| run)
+        canonical_run(requested_id).map(|(run, _)| run)
     }
 
     fn mission(&self, requested_id: &MissionId) -> Result<ControlPlaneMission, ControlPlaneError> {
@@ -10300,7 +10323,7 @@ mod tests {
                 ))),
                 None,
                 None,
-                json!({"requested": "controller", "selected": "controller", "runner_id": null, "effective": null}),
+                json!({"requested": "local", "decided": "local", "reason": "operator --placement local", "ran": null}),
             ),
             (
                 "ready Lab admission before materialization",
@@ -10313,35 +10336,35 @@ mod tests {
                 ))),
                 None,
                 Some(ready_admission),
-                json!({"requested": "automatic", "selected": "runner", "runner_id": "homeboy-lab", "effective": null}),
+                json!({"requested": "auto", "decided": "lab:homeboy-lab", "reason": "durable Lab admission binding", "ran": null}),
             ),
             (
                 "lab-or-local request",
                 Some(to_value(&lab_or_local)),
                 None,
                 None,
-                json!({"requested": "lab_or_local", "selected": "runner"}),
+                json!({"requested": "lab_or_local", "decided": "lab:runner-1", "ran": null}),
             ),
             (
                 "correlated runner outcome",
                 Some(to_value(&lab)),
                 Some(to_value(&lab_outcome)),
                 None,
-                json!({"requested": "runner", "selected": "runner", "effective": "runner", "runner_id": "runner-1"}),
+                json!({"requested": "lab", "decided": "lab:runner-1", "ran": "lab:runner-1"}),
             ),
             (
                 "verified controller fallback",
                 Some(to_value(&lab_or_local)),
                 Some(to_value(&fallback)),
                 None,
-                json!({"selected": "runner", "effective": "controller"}),
+                json!({"requested": "lab_or_local", "decided": "local", "reason": "routing fell back to local from Lab runner runner-1", "ran": "local"}),
             ),
             (
                 "outcome with a mismatched decision id",
                 Some(to_value(&lab)),
                 Some(to_value(&mismatched_outcome)),
                 None,
-                json!({"effective": null}),
+                json!({"decided": "lab:runner-1", "ran": null}),
             ),
             ("runner id alone", None, None, None, Value::Null),
             (
@@ -10384,6 +10407,9 @@ mod tests {
             };
             for (key, value) in expected {
                 assert_eq!(&placement[key], value, "{case}: {key} in {placement}");
+            }
+            for retired in ["kind", "selected", "effective", "runner_id"] {
+                assert!(placement.get(retired).is_none(), "{case}: {placement}");
             }
         }
     }
