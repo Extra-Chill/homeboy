@@ -222,7 +222,8 @@ fn explicit_wait_and_runner_owned_cooks_return_terminal_failure() {
             "--to-worktree",
             task_worktree.to_str().unwrap(),
             "--verify",
-            "false",
+            // Pass on the pinned base, then reject the fixture provider's edit.
+            "test \"$(cat docs/agent-task-smoke.md)\" = before",
             "--max-attempts",
             "1",
             "--no-finalize",

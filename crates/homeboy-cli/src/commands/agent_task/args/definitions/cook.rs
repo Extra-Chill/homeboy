@@ -444,9 +444,9 @@ pub struct VerifyGateArgs {
     )]
     #[arg(value_parser = ["ordered-fail-fast", "continue-all"])]
     pub gate_execution_policy: String,
-    /// How Cook handles gates already failing on the base commit: `strict`
-    /// stops before dispatch, `new-failures-only` excuses failures the base
-    /// shares, `require-pass` records the base but requires every gate to pass.
+    /// Candidate comparison policy. `new-failures-only` and `strict` allow
+    /// inherited failures in comparisons; `require-pass` does not. A red
+    /// pre-dispatch base check stops Cook under every policy.
     #[arg(long, default_value = "new-failures-only", value_parser = ["strict", "new-failures-only", "require-pass"])]
     pub baseline_policy: String,
     /// Wall-clock timeout, in seconds, for each verification gate command

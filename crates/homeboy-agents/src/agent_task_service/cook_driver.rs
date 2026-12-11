@@ -221,14 +221,19 @@ impl CookService {
         drive_until_terminal(
             workflow_instance.is_some(),
             || {
-                run_cook_with_runtime(
-                    request.clone(),
-                    executor.clone(),
-                    store,
-                    lifecycle_store,
-                    &mut side_effects,
-                    durable_observer,
-                    replay_keeps_recorded_transport,
+                crate::agent_task_gate::preflight_reuse::with_workflow_instance(
+                    workflow_instance.clone(),
+                    || {
+                        run_cook_with_runtime(
+                            request.clone(),
+                            executor.clone(),
+                            store,
+                            lifecycle_store,
+                            &mut side_effects,
+                            durable_observer,
+                            replay_keeps_recorded_transport,
+                        )
+                    },
                 )
                 .map(|result| {
                     let disposition = result.value.disposition;
