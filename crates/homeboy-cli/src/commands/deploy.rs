@@ -1,4 +1,5 @@
 mod recover_effects;
+mod report;
 
 use clap::{Args, Subcommand, ValueEnum};
 use serde::Serialize;
@@ -45,6 +46,8 @@ const DEPLOY_RECIPES: &[&str] = &[
 pub enum DeployCommand {
     /// Reconcile an ambiguous deployment-provider effect using authoritative evidence
     RecoverEffects(recover_effects::RecoverEffectsArgs),
+    /// Deliver one deploy-completion report built from deploy result files
+    Report(report::DeployReportArgs),
 }
 
 #[derive(Args)]
@@ -190,10 +193,14 @@ pub fn run(args: DeployArgs) -> CmdResult<impl Serialize> {
     enum Output {
         Deploy(Box<DeployOutput>),
         Recovery(Box<homeboy_extension_contract::api::v1::ExtensionApiDeploymentProviderReconcileResponse>),
+        Report(Box<report::DeployReportOutput>),
     }
     match args.command {
         Some(DeployCommand::RecoverEffects(args)) => recover_effects::run(args)
             .map(|(output, code)| (Output::Recovery(Box::new(output)), code)),
+        Some(DeployCommand::Report(args)) => {
+            report::run(args).map(|(output, code)| (Output::Report(Box::new(output)), code))
+        }
         None => run_deploy(args).map(|(output, code)| (Output::Deploy(Box::new(output)), code)),
     }
 }

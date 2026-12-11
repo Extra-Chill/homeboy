@@ -45,6 +45,7 @@ jobs:
           - ssh-checkout-deploy
           - windows-vm
           - swift
+          - webhook
           - wordpress
           # The repo-root component owns the shared tests/ directory. The runner
           # is directory-generic, so "." reads self_checks from the root
