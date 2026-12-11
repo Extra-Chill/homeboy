@@ -223,6 +223,7 @@ pub enum WorkflowRunOutcome {
     Settled {
         outcome: String,
         reason: Option<String>,
+        blocker_code: Option<String>,
         recovery: Option<String>,
     },
 }
@@ -925,6 +926,7 @@ fn step_result(
     let oversize = output_path.as_deref().and_then(oversize_output_bytes);
     // A settled Cook's own terminal reason, which outranks its waiter's exit.
     let mut cook_reason = None;
+    let mut blocker_code = None;
     let mut recovery = None;
     let (outcome, output) = match kind {
         Some(crate::workflow::definition::StepKind::Cook(_)) => {
@@ -939,6 +941,7 @@ fn step_result(
                 Some(WorkflowRunOutcome::Settled {
                     outcome,
                     reason,
+                    blocker_code: code,
                     recovery: command,
                 }),
                 Some(cook_id),
@@ -946,6 +949,7 @@ fn step_result(
             {
                 cook_reason = (outcome != "succeeded")
                     .then(|| cook_terminal_error(cook_id, outcome, reason.as_deref()));
+                blocker_code = code.clone();
                 recovery = command.clone();
             }
             let outcome = cook_step_outcome(resolved, status)?;
@@ -1015,6 +1019,7 @@ fn step_result(
         key: key.to_string(),
         error,
         status,
+        blocker_code: blocker_code.filter(|_| oversize.is_none()),
         recovery: recovery.filter(|_| oversize.is_none()),
         outcome,
         output,
@@ -1148,8 +1153,14 @@ fn commit(
 /// through the same outbox as every other run (#18540).
 fn project_timing(request: &WorkflowJobRequest, state: &InstanceState) -> Result<()> {
     crate::notification_route::with_current(request.notification_route.clone(), || {
-        crate::observation::ObservationStore::open_initialized()?
-            .record_workflow_timing(&request.definition.id, state)
+        let store = crate::observation::ObservationStore::open_initialized()?;
+        store.record_workflow_timing(&request.definition.id, state)?;
+        if state.status.is_terminal() {
+            if let Some(run) = store.get_run(&state.instance)? {
+                super::workflow_notify::announce_cook_attention(&run);
+            }
+        }
+        Ok(())
     })
 }
 
@@ -1189,10 +1200,9 @@ impl crate::observation::ObservationStore {
     }
 }
 
-/// What a terminal instance records on its run for its one completion
-/// notification: what stopped it, when it did not succeed, and every
-/// `foreach` member that ran a Cook, whose own notifications the instance
-/// stands in for.
+/// Record the terminal pass before publishing its notifications. Closing the
+/// pass is the debounce boundary: settlements from different polls are folded
+/// together, and a cause is never announced before its final membership is known.
 fn workflow_run_metadata(workflow: &str, state: &InstanceState) -> Option<Value> {
     let mut metadata = serde_json::Map::new();
     if state.status != InstanceStatus::Succeeded {
@@ -1210,35 +1220,80 @@ fn workflow_run_metadata(workflow: &str, state: &InstanceState) -> Option<Value>
     (!metadata.is_empty()).then_some(Value::Object(metadata))
 }
 
-/// Each `foreach` item that launched a run: its state, blocker, and the
-/// command that recovers it when it is recoverable.
+/// Settled Cook steps and fan-out items owned by this pass, not results
+/// copied from another instance on resume.
 fn workflow_members(state: &InstanceState) -> Vec<Value> {
-    let first_line = |text: &str| text.lines().next().unwrap_or_default().to_string();
-    state
-        .steps
-        .iter()
-        .flat_map(|(id, step)| {
-            step.items.iter().filter_map(move |item| {
-                Some(json!({
-                    "step": id,
-                    "run_id": item.run_id.as_deref()?,
-                    "outcome": item.outcome,
-                    "error": item.error.as_deref().map(first_line),
-                    "recovery": item.recovery,
-                }))
-            })
-        })
-        .collect()
+    let owns = |id: &str| {
+        crate::workflow::advance::cook_step_instance(id) == Some(state.instance.as_str())
+    };
+    let mut members = Vec::new();
+    for (id, step) in &state.steps {
+        if step.reused {
+            continue;
+        }
+        if let Some(run_id) = step.run_id.as_deref().filter(|id| owns(id)) {
+            if step.settled() {
+                members.push(workflow_member(
+                    id,
+                    run_id,
+                    &step.outcome,
+                    &step.error,
+                    &step.blocker_code,
+                    &step.recovery,
+                    None,
+                ));
+            }
+        }
+        for item in step
+            .items
+            .iter()
+            .filter(|item| item.phase == StepPhase::Done)
+        {
+            let Some(run_id) = item.run_id.as_deref().filter(|id| owns(id)) else {
+                continue;
+            };
+            members.push(workflow_member(
+                id,
+                run_id,
+                &item.outcome,
+                &item.error,
+                &item.blocker_code,
+                &item.recovery,
+                item.item["task_url"]
+                    .as_str()
+                    .or_else(|| item.item["issue_url"].as_str()),
+            ));
+        }
+    }
+    members
+}
+
+fn workflow_member(
+    step: &str,
+    run_id: &str,
+    outcome: &Option<String>,
+    error: &Option<String>,
+    blocker_code: &Option<String>,
+    recovery: &Option<String>,
+    task_url: Option<&str>,
+) -> Value {
+    json!({
+        "step": step,
+        "run_id": run_id,
+        "outcome": outcome,
+        "error": error.as_deref().and_then(|text| text.lines().next()),
+        "blocker_code": blocker_code,
+        "recovery": recovery,
+        "task_url": task_url,
+    })
 }
 
 /// Run metadata key for [`workflow_members`].
 pub const WORKFLOW_MEMBERS_METADATA_KEY: &str = "workflow_members";
 
-/// Whether a live workflow instance announces `run_id`'s outcome: the run is
-/// a `foreach` member Cook of an instance that has not ended, and that
-/// instance announces every member once, at its end.
+/// Whether the live workflow instance owns notification of this Cook's outcome.
 pub fn announced_by_live_instance(run_id: &str) -> bool {
-    let Some(instance) = crate::workflow::advance::foreach_item_instance(run_id) else {
+    let Some(instance) = crate::workflow::advance::cook_step_instance(run_id) else {
         return false;
     };
     let Ok(path) = crate::paths::observation_db() else {

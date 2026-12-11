@@ -1,5 +1,4 @@
-//! Approval boundaries and step `notify` outputs use the notification outbox,
-//! not status projections.
+//! Workflow-owned notifications use the outbox, not status reads.
 use super::workflow_job::WorkflowJobRequest;
 use crate::notification_payload::{
     NotifyAction, NotifyEventKind, NotifyLink, NotifyPayload, NotifySubject,
@@ -10,7 +9,111 @@ use crate::workflow::definition::StepKind;
 use crate::workflow::template::{references, Reference};
 use crate::workflow::{InstanceState, StepPhase};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::time::Duration;
+
+fn cook_failures(run: &crate::observation::RunRecord) -> impl Iterator<Item = &serde_json::Value> {
+    let members = &run.metadata_json[super::workflow_job::WORKFLOW_MEMBERS_METADATA_KEY];
+    members
+        .as_array()
+        .filter(|_| run.kind == "workflow")
+        .into_iter()
+        .flatten()
+        .filter(|member| {
+            member["outcome"].as_str().is_some_and(|outcome| {
+                !matches!(
+                    outcome,
+                    "succeeded" | "cancelled" | "skipped" | "never_started"
+                )
+            })
+        })
+}
+
+pub(super) fn has_cook_attention(run: &crate::observation::RunRecord) -> bool {
+    cook_failures(run).next().is_some()
+}
+
+/// The pass is the debounce window, including settlements observed on
+/// different polls or on opposite sides of a daemon restart.
+fn cook_attention_groups(
+    run: &crate::observation::RunRecord,
+    route: Option<&crate::notification_route::NotificationRoute>,
+) -> Vec<(NotifyEvent, NotifyOnceMarker)> {
+    use super::workflow_job::{WORKFLOW_MEMBERS_METADATA_KEY, WORKFLOW_STOP_METADATA_KEY};
+
+    let normalize = |text: &str| {
+        text.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+    };
+    let mut groups = BTreeMap::<_, Vec<_>>::new();
+    for member in cook_failures(run) {
+        let outcome = member["outcome"].as_str().unwrap_or_default();
+        let code = member["blocker_code"]
+            .as_str()
+            .map(normalize)
+            .filter(|s| !s.is_empty());
+        let cause = match code {
+            Some(code) => ("blocker", code),
+            None => {
+                let error = member["error"].as_str().unwrap_or_default();
+                let cook_id = member["run_id"].as_str().unwrap_or_default();
+                let prefix = format!("Cook `{cook_id}` ended `{outcome}`");
+                let diagnostic = error.strip_prefix(&prefix).unwrap_or(error);
+                (outcome, normalize(diagnostic.trim_start_matches(':')))
+            }
+        };
+        groups.entry(cause).or_default().push(member.clone());
+    }
+    groups
+        .into_iter()
+        .map(|((class, cause), members)| {
+            let key = format!(
+                "{:x}",
+                Sha256::digest(format!("{class}\0{cause}").as_bytes())
+            );
+            let subject_id = format!("{}/cook-attention/{key}", run.id);
+            let count = members.len();
+            let mut group = run.clone();
+            group.metadata_json[WORKFLOW_MEMBERS_METADATA_KEY] = serde_json::Value::Array(members);
+            // The pass's first failed step might belong to another group. Keep its
+            // overall disposition but do not present that step's error as this cause.
+            if let Some(stop) = group.metadata_json[WORKFLOW_STOP_METADATA_KEY].as_object_mut() {
+                for field in ["step", "attempts", "error"] {
+                    stop.remove(field);
+                }
+            }
+            let mut payload = crate::notify::run_completed_payload(&group)
+                .with_optional_fact("Blocker", (class == "blocker").then_some(cause));
+            payload.kind = NotifyEventKind::NeedsAttention;
+            let description = if count == 1 {
+                "Cook needs"
+            } else {
+                "Cooks need"
+            };
+            let title = format!("{count} {description} attention — {}", run.id);
+            payload.title = Some(title.clone());
+            let event = NotifyEvent::lifecycle(payload.kind, &subject_id, &group.status)
+                .with_title(title)
+                .with_route(route)
+                .with_payload(payload);
+            (
+                event,
+                NotifyOnceMarker::new("workflow_cook_group", &subject_id, "controller"),
+            )
+        })
+        .collect()
+}
+
+/// Flush from the terminal checkpoint, even for fast passes the polling
+/// completion tracker never observed in flight.
+pub(super) fn announce_cook_attention(run: &crate::observation::RunRecord) {
+    let route = crate::notification_route::NotificationRoute::from_metadata(&run.metadata_json);
+    for (event, marker) in cook_attention_groups(run, route.as_ref()) {
+        deliver_once(marker, &event);
+    }
+}
 
 pub(super) fn awaiting_approvals(request: &WorkflowJobRequest, state: &InstanceState) {
     let Some(route) = request.notification_route.as_ref() else {
@@ -74,7 +177,7 @@ pub(super) fn awaiting_approvals(request: &WorkflowJobRequest, state: &InstanceS
             .with_title(payload.title.clone().unwrap_or_default())
             .with_payload(payload)
             .with_route(Some(route));
-        deliver_once(&subject_id, &event);
+        deliver_once(step_marker(&subject_id), &event);
     }
 }
 
@@ -127,7 +230,7 @@ pub(super) fn step_notifications(request: &WorkflowJobRequest, state: &InstanceS
                 .with_title(title)
                 .with_route(Some(route));
         event.body = body;
-        deliver_once(&subject_id, &event);
+        deliver_once(step_marker(&subject_id), &event);
     }
 }
 
@@ -150,12 +253,16 @@ fn step_notify_message(notify: &serde_json::Value) -> Result<(String, String), S
     ))
 }
 
-/// Dispatch `event` at most once for `subject_id`, across controller replay
+fn step_marker(subject_id: &str) -> NotifyOnceMarker {
+    NotifyOnceMarker::new("workflow_step", subject_id, "workflow-controller")
+}
+
+/// Dispatch `event` at most once for its subject, across controller replay
 /// and daemon recovery: a provisional O_EXCL claim, consumed into a confirmed
 /// marker once the event is delivered or durably queued. A process that dies
 /// before dispatch leaves a claim that is reclaimable after its lease.
-fn deliver_once(subject_id: &str, event: &NotifyEvent) {
-    let Some((confirmed, claim)) = once_markers(subject_id) else {
+fn deliver_once(marker: NotifyOnceMarker, event: &NotifyEvent) {
+    let Some((confirmed, claim)) = once_markers(&marker.subject_id) else {
         return;
     };
     if confirmed.exists() {
@@ -181,14 +288,7 @@ fn deliver_once(subject_id: &str, event: &NotifyEvent) {
         let _ = std::fs::remove_file(&claim);
         return;
     }
-    let delivery = notify_outbox::dispatch_with_outbox(
-        event,
-        Some(NotifyOnceMarker::new(
-            "workflow_step",
-            subject_id,
-            "workflow-controller",
-        )),
-    );
+    let delivery = notify_outbox::dispatch_with_outbox(event, Some(marker));
     match delivery.disposition {
         NotifyOutboxDisposition::Delivered
         | NotifyOutboxDisposition::Skipped

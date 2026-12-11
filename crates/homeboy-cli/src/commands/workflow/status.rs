@@ -167,6 +167,7 @@ mod tests {
                     key,
                     error: None,
                     status: FinishedStatus::Succeeded,
+                    blocker_code: None,
                     recovery: None,
                     outcome: None,
                     output: Some(json!({
@@ -232,6 +233,7 @@ mod tests {
                         key,
                         error: None,
                         status: FinishedStatus::Succeeded,
+                        blocker_code: None,
                         recovery: None,
                         outcome: run_id.as_ref().map(|_| "succeeded".to_string()),
                         output,

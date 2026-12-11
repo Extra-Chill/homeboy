@@ -152,6 +152,7 @@ mod tests {
                     } else {
                         FinishedStatus::Failed
                     },
+                    blocker_code: None,
                     recovery: None,
                     outcome: None,
                     output: None,

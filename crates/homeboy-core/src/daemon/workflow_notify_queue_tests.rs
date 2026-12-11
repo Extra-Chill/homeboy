@@ -45,6 +45,7 @@ fn queued_approval_is_owned_by_outbox_and_route_reaches_steps() {
                 key: submission.key.clone(),
                 status: FinishedStatus::Succeeded,
                 output: Some(json!({"report": "ready"})),
+                blocker_code: None,
                 recovery: None,
                 outcome: None,
                 run_id: None,

@@ -452,9 +452,9 @@ the submission.
   `candidate_recoverable` ends `recoverable`, not `failed`: its status lists
   each such child under `recoverable` with its `blocker` and the one
   `next_action` command (for example `homeboy agent-task recover <id>
-  --regate`), and `runs watch` exits 3 instead of 1. The batch sends one
-  summary notification at its end covering every child; children send none
-  of their own.
+  --regate`), and `runs watch` exits 3 instead of 1. The batch groups
+  needs-attention notifications by blocker when the pass closes; children
+  do not send their own terminal notifications while the batch owns them.
 
 Every child needs a deterministic gate from `--verify`, `--verify-file`,
 `--private-verify`, `--private-verify-file`, `--verify-bench`, `--repro`, or

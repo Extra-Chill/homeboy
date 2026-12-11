@@ -2489,13 +2489,8 @@ fn completion_notifications(
         }) {
             continue;
         }
-        // A workflow instance announces a stopped chain (#18540), and an
-        // instance whose `foreach` members ran Cooks announces its end once
-        // for all of them, because member Cooks do not announce their own
-        // outcomes. A looping workflow without members would otherwise notify
-        // on every successful pass. Cleanup is routine maintenance that runs
-        // on a schedule and inside gates, so it too announces only when it
-        // did not pass.
+        // Successful workflow passes without Cooks and successful cleanup
+        // runs are routine; neither needs a completion notification.
         if run.as_ref().is_some_and(|run| {
             matches!(
                 run.kind.as_str(),
@@ -2516,6 +2511,14 @@ fn completion_notifications(
         let route = run.as_ref().and_then(|run| {
             crate::notification_route::NotificationRoute::from_metadata(&run.metadata_json)
         });
+        // Cook groups are delivered by the workflow controller from its
+        // terminal checkpoint, not by the generic completion tracker.
+        if run
+            .as_ref()
+            .is_some_and(workflow_notify::has_cook_attention)
+        {
+            continue;
+        }
         let mut event = crate::notify::NotifyEvent::run_completed_with_route(
             completed_id,
             status,
