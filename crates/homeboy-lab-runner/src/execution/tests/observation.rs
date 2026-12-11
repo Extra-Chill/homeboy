@@ -58,6 +58,68 @@ fn job(status: JobStatus) -> Job {
     job
 }
 
+#[test]
+fn daemon_follows_a_queued_gate_replacement_without_resubmission() {
+    use super::super::daemon::read_followed_gate_job;
+    use serde_json::json;
+
+    let mut old = job(JobStatus::Queued);
+    let mut successor = job(JobStatus::Queued);
+    successor.id = uuid::Uuid::new_v4();
+    successor.runner_job_projection = Some(
+        serde_json::from_value(json!({
+            "runner_id": "lab", "command": "gate-execute", "source": "daemon",
+            "kind": "runner-exec", "lifecycle": {"durable_run_id": "lab-gate-original"}
+        }))
+        .unwrap(),
+    );
+    let old_id = old.id.to_string();
+    let successor_id = successor.id.to_string();
+    let mut current = old_id.clone();
+    let mut reads = Vec::new();
+    let (terminal, _) = follow_daemon_job_to_terminal(
+        "http://fake-runner".into(),
+        &old_id,
+        Duration::from_secs(5),
+        &|| false,
+        |_| {
+            let (observed, _) = read_followed_gate_job(
+                "lab",
+                &current,
+                Some("lab-gate-original"),
+                |id| {
+                    reads.push(id.to_string());
+                    if id == old_id {
+                        let snapshot = old.clone();
+                        old.status = JobStatus::Cancelled;
+                        return Ok((snapshot, json!(null)));
+                    }
+                    assert_eq!(id, successor_id);
+                    let snapshot = successor.clone();
+                    successor.status = JobStatus::Succeeded;
+                    Ok((snapshot, json!(null)))
+                },
+                || {
+                    Ok(json!({"active_runner_jobs": [
+                        {"job_id": "different-submission", "durable_run_id": "lab-gate-other"},
+                        {"job_id": successor_id, "durable_run_id": "lab-gate-original"}
+                    ]}))
+                },
+            )?;
+            current = observed.id.to_string();
+            Ok(observed)
+        },
+        || Ok(None),
+    )
+    .unwrap();
+    assert_eq!(terminal.id, successor.id);
+    assert_eq!(terminal.status, JobStatus::Succeeded);
+    assert_eq!(
+        reads,
+        [old_id.clone(), old_id, successor_id.clone(), successor_id]
+    );
+}
+
 fn send_failed() -> Error {
     daemon_transport_error(
         DaemonHttpErrorKind::Request,

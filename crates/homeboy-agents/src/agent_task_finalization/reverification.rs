@@ -35,10 +35,12 @@ pub enum TargetMove {
     Contained { tip: String },
     /// The candidate does not replay onto the live tip `tip` at `paths`.
     Conflict { tip: String, paths: Vec<String> },
-    /// The replay onto the live tip re-ran its gates green.
+    /// The replay onto the live tip has a green verdict, either from re-running
+    /// the gates or from reusing the durable verdict for the exact same tree.
     Reverified {
         commit: String,
         changed_files: Vec<String>,
+        gates_reran: bool,
         gates: Vec<HomeboyGateResult>,
         verified_commands: Vec<AgentTaskReviewVerifiedCommand>,
     },
@@ -279,16 +281,44 @@ pub(super) fn reconcile_with_target(
         (None, Some(promotion)) => promotion,
         (None, None) => unreachable!("a manual finalization returned before publishing"),
     };
+    use crate::agent_task_review_dossier::verified_commands_from_promotion;
+    // A new parent or commit identity is not a new candidate tree. The
+    // disjoint path already reused the verdict above; exact tree identity
+    // also permits reuse when divergence is unknown or the target was rewritten.
+    if promotion.applied_with_passing_verdict()
+        && promotion
+            .candidate
+            .as_ref()
+            .is_some_and(|gated| gated.tree_sha == replayed.tree_sha)
+    {
+        return Ok(TargetMove::Reverified {
+            commit,
+            changed_files,
+            gates_reran: false,
+            gates: promotion.gate_results.clone(),
+            verified_commands: verified_commands_from_promotion(promotion),
+        });
+    }
     replayed.candidate_sha.clone_from(&commit);
     let verified = verify(promotion, &replayed)?;
-    let verified_commands =
-        crate::agent_task_review_dossier::verified_commands_from_promotion(&verified);
-    Ok(reverified_verdict(
+    let non_retryable = verified
+        .finalization_blocking_gates()
+        .any(|gate| gate.non_retryable_lab_failure());
+    let verified_commands = verified_commands_from_promotion(&verified);
+    let verdict = reverified_verdict(
         commit,
         changed_files,
         verified.gate_results,
         verified_commands,
-    ))
+    );
+    if non_retryable {
+        // A continuation must not replace a still-owned job or reset an
+        // exhausted readmission budget. Keep the typed refusal for delivery.
+        if let Some(error) = verdict.refusal(target, &candidate.candidate_sha, &options.run_id) {
+            return Err(error.with_retryable(false));
+        }
+    }
+    Ok(verdict)
 }
 
 /// The verdict of gates re-run on the replay `commit`: a gate that never
@@ -320,6 +350,7 @@ pub(super) fn reverified_verdict(
     TargetMove::Reverified {
         commit,
         changed_files,
+        gates_reran: true,
         gates,
         verified_commands,
     }

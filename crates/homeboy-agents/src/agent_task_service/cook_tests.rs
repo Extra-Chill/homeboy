@@ -10863,6 +10863,7 @@ struct CaptureBackend {
     commit_error: bool,
     commit_real: bool,
     push_real: bool,
+    live_base: Option<String>,
 }
 
 impl AgentTaskPrFinalizationBackend for CaptureBackend {
@@ -10971,6 +10972,29 @@ impl AgentTaskPrFinalizationBackend for CaptureBackend {
             run_id: run_id.to_string(),
             promotion: promotion(run_id),
         })
+    }
+    fn publication_base_sha(&mut self, _path: &str, _base: &str) -> Result<Option<String>> {
+        Ok(self.live_base.clone())
+    }
+    fn reconcile_with_target(
+        &mut self,
+        options: &crate::agent_task_finalization::AgentTaskPrFinalizationOptions,
+        target: &crate::agent_task_finalization::PublicationTarget,
+        candidate: &crate::agent_task::AgentTaskCandidate,
+        gated_base: &str,
+        original_commit: &str,
+        promotion: Option<&AgentTaskPromotionReport>,
+        store: &AgentTaskLifecycleStore,
+    ) -> Result<crate::agent_task_finalization::TargetMove> {
+        RealAgentTaskPrFinalizationBackend.reconcile_with_target(
+            options,
+            target,
+            candidate,
+            gated_base,
+            original_commit,
+            promotion,
+            store,
+        )
     }
     fn current_branch(&mut self, _path: &str) -> Result<String> {
         Ok("fix/8058".to_string())

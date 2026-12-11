@@ -487,13 +487,23 @@ pub(super) fn exercise_real_git_base_advance(conflicting: bool, rewritten: bool)
         );
         let finalized = Arc::new(std::sync::Mutex::new(Vec::new()));
         let finalized_seen = Arc::clone(&finalized);
-        let report = run_cook(CookContext {
-            side_effects: Some(CookSideEffects::new(move |_, _, _, promotion| {
-                finalized_seen.lock().unwrap().push(promotion.clone());
-                Ok(serde_json::json!({"status": "review_ready"}))
-            })),
-            ..CookContext::new(options.clone(), Arc::new(UnusedExecutor))
-        })
+        // This fixture starts after verification. Fail at the dispatch boundary
+        // if the continuation tries to run a gate, rather than waiting on it.
+        let report = crate::agent_task_gate::execution_start::with_fresh_dispatch_guard(
+            Some(Error::invalid_argument(
+                "gate",
+                "a continuation with bound passing gates must not dispatch another gate",
+            )),
+            || {
+                run_cook(CookContext {
+                    side_effects: Some(CookSideEffects::new(move |_, _, _, promotion| {
+                        finalized_seen.lock().unwrap().push(promotion.clone());
+                        Ok(serde_json::json!({"status": "review_ready"}))
+                    })),
+                    ..CookContext::new(options.clone(), Arc::new(UnusedExecutor))
+                })
+            },
+        )
         .unwrap();
         let case = format!("conflicting={conflicting} rewritten={rewritten}");
         assert_eq!(

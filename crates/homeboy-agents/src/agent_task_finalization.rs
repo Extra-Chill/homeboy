@@ -523,31 +523,36 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
             TargetMove::Reverified {
                 commit,
                 changed_files: reverified_files,
+                gates_reran,
                 gates,
                 verified_commands,
             } => {
-                options.review_dossier.inherited_failures.clear();
-                options.review_dossier.verified_commands = verified_commands;
-                options.evidence.verification.targeted_checks_run = options
-                    .review_dossier
-                    .verified_commands
-                    .iter()
-                    .map(|gate| gate.command.clone())
-                    .collect();
-                enrich_dossier(
-                    &mut options.review_dossier,
-                    &options.evidence.artifact_refs,
-                    &gates,
-                );
                 published_sha = commit;
                 changed_files = reverified_files;
                 intent.changed_files.clone_from(&changed_files);
-                options.evidence.attempt_summary = format!(
-                    "{} deterministic Cook gates passed on the current target tip",
-                    gates.len()
-                );
-                options.normalized_gate_results = gates;
-                Some(PublicationBaseMove::Reverified)
+                if gates_reran {
+                    options.review_dossier.inherited_failures.clear();
+                    options.review_dossier.verified_commands = verified_commands;
+                    options.evidence.verification.targeted_checks_run = options
+                        .review_dossier
+                        .verified_commands
+                        .iter()
+                        .map(|gate| gate.command.clone())
+                        .collect();
+                    enrich_dossier(
+                        &mut options.review_dossier,
+                        &options.evidence.artifact_refs,
+                        &gates,
+                    );
+                    options.evidence.attempt_summary = format!(
+                        "{} deterministic Cook gates passed on the current target tip",
+                        gates.len()
+                    );
+                    options.normalized_gate_results = gates;
+                    Some(PublicationBaseMove::Reverified)
+                } else {
+                    Some(PublicationBaseMove::ReusedGates)
+                }
             }
             // Only a manual finalization publishes past a refusal; it reports
             // the drift it did not reconcile, as before.
@@ -1227,6 +1232,7 @@ pub(crate) fn reverification_label(base_move: PublicationBaseMove, tip: &str) ->
             format!("skipped (disjoint, {target_commits} commits)")
         }
         PublicationBaseMove::Reverified => "yes".to_string(),
+        PublicationBaseMove::ReusedGates => "skipped (same gated tree)".to_string(),
         PublicationBaseMove::NotReverified => "no".to_string(),
     };
     format!("target now {tip}, re-verified: {reverified}")

@@ -151,6 +151,8 @@ pub enum PublicationBaseMove {
     Disjoint { target_commits: u64 },
     /// The candidate's gates re-ran green on the moved target.
     Reverified,
+    /// The replay had the exact gated tree, so its passing verdict was reused.
+    ReusedGates,
     /// A manual finalization published on a moved target it did not
     /// re-verify.
     NotReverified,
