@@ -924,7 +924,13 @@ impl CookRegateInputs {
         );
         let mut gates = self.apply(recorded);
         if self.gates.is_some() {
-            super::validate_reviewer_visible_gates(&gates.verify, Some(&recipe.cook_id))?;
+            super::validate_reviewer_visible_gates(
+                gates
+                    .verify
+                    .iter()
+                    .map(|program| ("--verify", program.as_str())),
+                Some(&recipe.cook_id),
+            )?;
             gates.select_extension_inputs()?;
             gates.validate_extension_inputs()?;
         }
