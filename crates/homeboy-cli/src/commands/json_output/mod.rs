@@ -841,10 +841,18 @@ fn agent_task_command_run(
         }
         value
     });
-    let summary_stdout = stdout_result
-        .as_ref()
-        .ok()
-        .and_then(|payload| summary_kind.and_then(|kind| render_agent_task_summary(kind, payload)));
+    let summary_stdout = stdout_result.as_ref().ok().and_then(|payload| {
+        let kind = summary_kind?;
+        // Diagnose's compact report is a stdout presentation, not a change
+        // to the piped JSON summary. Keep the existing baseline display.
+        if kind == super::agent_task_summary::AgentTaskSummaryKind::Diagnose
+            && !super::utils::response::human_output()
+            && !payload["baseline_stop_remedy"].is_string()
+        {
+            return None;
+        }
+        render_agent_task_summary(kind, payload)
+    });
     CommandRun::from_command_stdout_result("agent-task", stdout_result, exit_code)
         .with_output_file_result(output_file_result)
         .with_presentation(CommandPresentation {
