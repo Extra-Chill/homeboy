@@ -7354,7 +7354,7 @@ case "$1 $2" in
     case "$*" in
       *'--json state') echo '{"state":"OPEN"}' ;;
       *)
-        head=$(git ls-remote origin refs/heads/candidate | cut -f1)
+        head=$(git --git-dir="$HOMEBOY_FEEDBACK_TEST_REMOTE" rev-parse refs/heads/candidate)
         printf '{"number":1,"title":"Existing PR","body":"","state":"OPEN","url":"https://github.com/example/fixture/pull/1","baseRefName":"main","headRefName":"candidate","headRefOid":"%s","headRepository":{"name":"fixture"},"headRepositoryOwner":{"login":"example"}}\n' "$head" ;;
     esac ;;
   'pr list') echo '[{"number":1,"title":"Existing PR","state":"OPEN","url":"https://github.com/example/fixture/pull/1","baseRefName":"main","headRefName":"candidate"}]' ;;
@@ -7429,7 +7429,9 @@ esac
         let record = test_lifecycle_store().read_record(successor).unwrap();
         assert_eq!(record.metadata["retry_of"], source.as_str());
     });
-    recover_published_cook_from_feedback();
+    recover_published_cook_from_feedback(false);
+    // #20663: ship feedback must dispatch from the PR head after reaping.
+    recover_published_cook_from_feedback(true);
     recover_failed_published_feedback_successor();
 }
 
@@ -7469,6 +7471,7 @@ fn recover_failed_published_feedback_successor() {
             .record
             .run_id;
         let worktree = home.path().join("published-worktree");
+        std::fs::create_dir(&worktree).unwrap();
         store
             .record_promotion(
                 source,
@@ -7542,7 +7545,7 @@ fn recover_failed_published_feedback_successor() {
     });
 }
 
-fn recover_published_cook_from_feedback() {
+fn recover_published_cook_from_feedback(reaped: bool) {
     homeboy_core::test_support::with_isolated_home(|_| {
         let cook_id = "cook-published-recover";
         let pr = "https://github.com/example/fixture/pull/1";
@@ -7551,6 +7554,10 @@ fn recover_published_cook_from_feedback() {
         let source = format!("{cook_id}-attempt-1");
         options.identity.initial_run_id = source.clone();
         let (remote, primary, root, destination) = behind_explicit_cwd_destination();
+        let _forge = homeboy_core::test_support::EnvVarGuard::set(
+            "HOMEBOY_FEEDBACK_TEST_REMOTE",
+            remote.path().to_str().unwrap(),
+        );
         let git = |path: &Path, args: &[&str]| homeboy_test_support::git::output(path, args);
         std::fs::write(destination.join("published"), "original work\n").unwrap();
         std::fs::write(
@@ -7608,6 +7615,8 @@ fn recover_published_cook_from_feedback() {
             "tree_sha": git(&destination, &["rev-parse", "HEAD^{tree}"]),
         });
         options.retry_policy.max_attempts = 2;
+        options.identity.initial_plan.metadata["cook_repository_identity"]["repository_path"] =
+            serde_json::json!(primary.path());
         let original = persist_initial_recipe(&options).unwrap();
         super::super::materialize_initial_cook_attempt(&options).unwrap();
         agent_task_lifecycle::rewrite_record_for_test(&source, |record| {
@@ -7621,16 +7630,44 @@ fn recover_published_cook_from_feedback() {
             serde_json::json!({"status": "draft_published", "pr_url": pr}),
         )
         .unwrap();
+        if reaped {
+            git(
+                primary.path(),
+                &["worktree", "remove", destination.to_str().unwrap()],
+            );
+            git(primary.path(), &["branch", "-D", "candidate"]);
+            git(
+                primary.path(),
+                &["update-ref", "-d", "refs/remotes/origin/candidate"],
+            );
+            assert!(!destination.exists());
+        }
         let receipt = super::super::submit_cook_feedback(super::super::CookFeedbackSubmission {
             cook_id: cook_id.into(),
             candidate: Some(head.clone()),
             author: "reviewer".into(),
-            source: "ci".into(),
+            source: if reaped { "ship" } else { "ci" }.into(),
             text: "Address findings".into(),
             idempotency_key: None,
         })
         .unwrap();
         assert_eq!(receipt["state"], "queued");
+        if reaped {
+            let offline = root.path().join("offline-primary");
+            std::fs::rename(primary.path(), &offline).unwrap();
+            let blocked = super::super::plan_cook_recovery(cook_id).unwrap();
+            assert!(
+                matches!(blocked.step, super::super::CookRecoveryStep::None { reason }
+                if reason.contains("published_workspace_missing"))
+            );
+            let error = super::super::retry(&source, Default::default()).unwrap_err();
+            assert_eq!(error.details["failure"], "published_workspace_missing");
+            assert_eq!(
+                super::super::load_recipe(cook_id).unwrap().attempts.len(),
+                1
+            );
+            std::fs::rename(&offline, primary.path()).unwrap();
+        }
         let report = published_review_feedback::dispatch_feedback(&receipt);
         assert_eq!(report["cook_id"], cook_id);
         assert_eq!(report["step"]["kind"], "retry");

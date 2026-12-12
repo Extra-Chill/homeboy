@@ -2223,6 +2223,24 @@ fn plan_cook_recovery_for_cook(
             Ok(_) => step,
             Err(error) => refused_recovery_step(error, live_probes)?,
         }
+    } else if live_probes && !pending_feedback && matches!(step, CookRecoveryStep::Retry { .. }) {
+        if let Some((pr, publication)) = latest_published_attempt(store, &recipe)? {
+            let workspace = super::cook_published_workspace::PublishedWorkspace {
+                recipe: &recipe,
+                pr: &pr,
+                publication: &publication,
+            };
+            let latest = recipe
+                .attempts
+                .last()
+                .expect("validated recipe has an attempt");
+            match workspace.check(&latest.plan, true) {
+                Ok(()) => step,
+                Err(error) => refused_recovery_step(error, live_probes)?,
+            }
+        } else {
+            step
+        }
     } else {
         step
     };
@@ -2235,7 +2253,11 @@ fn plan_cook_recovery_for_cook(
 }
 
 fn refused_recovery_step(error: Error, live_probes: bool) -> Result<CookRecoveryStep> {
-    if let Some(input) = super::cook_input_error::classify(error.code.as_str(), &error.details) {
+    if error.details["failure"].as_str() == Some(super::cook_published_workspace::BLOCKER) {
+        Ok(CookRecoveryStep::none(error.message))
+    } else if let Some(input) =
+        super::cook_input_error::classify(error.code.as_str(), &error.details)
+    {
         Ok(CookRecoveryStep::not_recoverable(&input))
     } else if live_probes {
         Err(error)
@@ -2568,6 +2590,12 @@ pub(super) fn published_feedback_decision(
     } else {
         published_feedback_pr_url(&pr)?;
     }
+    super::cook_published_workspace::PublishedWorkspace {
+        recipe,
+        pr: &pr,
+        publication: &record,
+    }
+    .check(&latest.plan, live_probes)?;
     Ok(Some(pr))
 }
 
@@ -3038,7 +3066,6 @@ fn recover_cook_once(
                 // destination (#16292).
                 let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
                 let recipe = super::load_recipe(&report.cook_id)?;
-                let record = agent_task_lifecycle::exact_record_bounded_in_store(&store, run_id)?;
                 // A feedback revision refines the candidate, unlike an
                 // ordinary retry that needs a clean destination.
                 let feedback_revision = report.step
@@ -3046,7 +3073,7 @@ fn recover_cook_once(
                         replaces_checkpoint: false,
                     }
                     && crate::agent_task_feedback::has_pending(&store, &report.cook_id);
-                if !feedback_revision && published_pull_request(&record).is_none() {
+                if !feedback_revision && latest_published_attempt(&store, &recipe)?.is_none() {
                     super::cook_attempt_workspace::prepare_fresh_attempt_workspace_for_cook(
                         &recipe, run_id,
                     )?;

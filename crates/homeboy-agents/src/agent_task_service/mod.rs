@@ -21,6 +21,7 @@ mod cook_gate_setup;
 mod cook_local_dispatch;
 mod cook_preacceptance;
 mod cook_projections;
+mod cook_published_workspace;
 mod cook_spine;
 mod cook_timeout;
 mod cook_workspace;

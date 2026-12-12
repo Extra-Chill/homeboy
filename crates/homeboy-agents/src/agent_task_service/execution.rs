@@ -1579,17 +1579,21 @@ pub fn retry(
     let source = lifecycle_store.read_record(run_id)?;
     let mut source_plan =
         agent_task_lifecycle::load_controller_plan_in_store(&lifecycle_store, &source.run_id)?;
-    agent_task_lifecycle::restore_retry_plan_workspace_in_store(
-        &lifecycle_store,
-        &mut source_plan,
-    )?;
-    preflight(&source_plan)?;
+    let cook_retry = retry_admission_in_store(&lifecycle_store, &source, false, false)?;
+    // Recipe-backed retries preflight the frozen successor below, not the
+    // source's possibly reaped or baseline-bound checkout.
+    if cook_retry.is_none() {
+        agent_task_lifecycle::restore_retry_plan_workspace_in_store(
+            &lifecycle_store,
+            &mut source_plan,
+        )?;
+        preflight(&source_plan)?;
+    }
     let unmaterialized_admission = source.state().is_terminal()
         && agent_task_lifecycle::is_unmaterialized_cook_admission(&source);
     // Recipe-owned retries freeze their admitted dispatch in the execution
     // intent. Only generic retries still risk silently executing locally.
-    let recipe_owned_retry = retry_admission_in_store(&lifecycle_store, &source, false)?.is_some();
-    if !unmaterialized_admission && !recipe_owned_retry {
+    if !unmaterialized_admission && cook_retry.is_none() {
         if let Some(error) = lab_placed_retry_refusal(
             &source,
             &source_plan,
@@ -1694,7 +1698,7 @@ pub fn retry(
             created: false,
         });
     }
-    let mut cook_retry = retry_admission_in_store(&lifecycle_store, &source, false)?;
+    let mut cook_retry = retry_admission_in_store(&lifecycle_store, &source, false, false)?;
     if let (Some(retry), Some(replay)) = (
         &mut cook_retry,
         source_plan.metadata.get("generic_lab_command_replay"),
@@ -1716,6 +1720,23 @@ pub fn retry(
         apply_cook_provider_route_override(&source, &mut cook_retry.plan, route_override)?;
     }
     if let Some(retry) = &mut cook_retry {
+        let recipe = super::cook_recipe::CookRecipeStore::for_lifecycle_store(&lifecycle_store)
+            .load_recipe(&retry.cook_id)?;
+        if let Some((pr, publication)) =
+            super::cook_recovery::latest_published_attempt(&lifecycle_store, &recipe)?
+        {
+            let owner = retry
+                .pending_run_id
+                .clone()
+                .or_else(|| new_run_id.map(str::to_string))
+                .unwrap_or_else(|| format!("{}-retry", source.run_id));
+            super::cook_published_workspace::PublishedWorkspace {
+                recipe: &recipe,
+                pr: &pr,
+                publication: &publication,
+            }
+            .materialize(&mut retry.plan, &owner)?;
+        }
         agent_task_lifecycle::restore_retry_plan_workspace_in_store(
             &lifecycle_store,
             &mut retry.plan,
@@ -2931,7 +2952,7 @@ pub(crate) fn retry_admission_in_root(
     lifecycle_store: &agent_task_lifecycle::AgentTaskLifecycleStore,
     source: &agent_task_lifecycle::AgentTaskRunRecord,
 ) -> Result<()> {
-    retry_admission_in_store(lifecycle_store, source, true)?;
+    retry_admission_in_store(lifecycle_store, source, true, false)?;
     Ok(())
 }
 
@@ -2954,7 +2975,7 @@ pub(crate) fn retry_admission_for_projection(
     // backfill that same projection and recurse here until the stack
     // overflows (#14914).
     let source = lifecycle_store.read_record_bounded(run_id)?;
-    if let Some(retry) = retry_admission_in_store(lifecycle_store, &source, true)? {
+    if let Some(retry) = retry_admission_in_store(lifecycle_store, &source, true, false)? {
         retry_plan_supported_by_generic_action(&retry.plan)?;
         return Ok(RetryProjectionAdmission::DurableCook);
     }
@@ -2983,7 +3004,7 @@ where
 {
     let lifecycle_store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
     let source = lifecycle_store.read_record(run_id)?;
-    let retry = retry_admission_in_store(&lifecycle_store, &source, true)?;
+    let retry = retry_admission_in_store(&lifecycle_store, &source, true, true)?;
     if let Some(retry) = retry {
         preflight(&retry.plan)?;
     }
@@ -2994,6 +3015,7 @@ fn retry_admission_in_store(
     lifecycle_store: &agent_task_lifecycle::AgentTaskLifecycleStore,
     source: &agent_task_lifecycle::AgentTaskRunRecord,
     require_latest_attempt: bool,
+    live_probes: bool,
 ) -> Result<Option<CookRetryAttempt>> {
     let recipe_store = super::cook_recipe::CookRecipeStore::for_lifecycle_store(lifecycle_store);
     let has_cook_ownership = source
@@ -3024,6 +3046,19 @@ fn retry_admission_in_store(
                     "Retry or recover the latest attempt instead: homeboy agent-task recover {latest}"
                 )]),
             ));
+        }
+    }
+    if let Some(retry) = &retry {
+        let recipe = recipe_store.load_recipe(&retry.cook_id)?;
+        if let Some((pr, publication)) =
+            super::cook_recovery::latest_published_attempt(lifecycle_store, &recipe)?
+        {
+            super::cook_published_workspace::PublishedWorkspace {
+                recipe: &recipe,
+                pr: &pr,
+                publication: &publication,
+            }
+            .check(&retry.plan, live_probes)?;
         }
     }
     if has_cook_ownership && retry.is_none() {
