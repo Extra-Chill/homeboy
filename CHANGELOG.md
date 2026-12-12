@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.551.1] - 2026-12-12
+
+### Fixed
+- match repro gates with the bound base SHA
+
 ## [0.551.0] - 2026-12-11
 
 ### Added
