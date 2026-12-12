@@ -5,13 +5,14 @@
 
 use std::path::Path;
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
 use homeboy_core::component::{self, Component};
 use homeboy_core::engine::local_files;
 use homeboy_core::error::{Error, Result};
-use homeboy_core::git::release_download;
+use homeboy_core::git::{self, release_download};
 
 use super::io::{resolve_changelog_path, CHANGELOG_CANDIDATES};
 use super::sections::{entries_in_range, render_entries_markdown, ChangelogEntry};
@@ -41,7 +42,14 @@ fn git_show(local_path: &str, git_ref: &str, path: &str) -> Option<String> {
 
 fn ref_exists(local_path: &str, git_ref: &str) -> bool {
     Command::new("git")
-        .args(["-C", local_path, "rev-parse", "--verify", "--quiet"])
+        .args([
+            "-C",
+            local_path,
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+        ])
         .arg(format!("{git_ref}^{{commit}}"))
         .output()
         .is_ok_and(|output| output.status.success())
@@ -51,8 +59,8 @@ fn ref_exists(local_path: &str, git_ref: &str) -> bool {
 ///
 /// - With a local checkout, a resolvable ref is read with `git show`; without
 ///   a resolvable ref the working tree is read.
-/// - Without a checkout, the changelog is read from GitHub at the release tag,
-///   the same source checkout-less component metadata comes from (#14782).
+/// - For release deployments, read the exact release tag from the original
+///   checkout when available, or from GitHub. Never use the working tree.
 ///
 /// `Ok(None)` means no changelog exists at that ref.
 pub fn read_changelog_at_ref(
@@ -74,6 +82,23 @@ pub fn read_changelog_at_ref(
             .and_then(|path| std::fs::read_to_string(path).ok()));
     }
 
+    let tag = git_ref.ok_or_else(|| {
+        Error::validation_invalid_argument(
+            "deployed_ref",
+            "no release tag is known to read the changelog at",
+            None,
+            None,
+        )
+    })?;
+    if let Some(checkout) = component.release_source_checkout.as_deref() {
+        let tag_ref = format!("refs/tags/{tag}");
+        if ref_exists(checkout, &tag_ref) || fetch_changelog_tag(component, checkout, &tag_ref) {
+            return Ok(candidates
+                .iter()
+                .find_map(|path| git_show(checkout, &tag_ref, path)));
+        }
+    }
+
     let remote_url = component.remote_url.as_deref().ok_or_else(|| {
         Error::validation_invalid_argument(
             "remote_url",
@@ -90,22 +115,47 @@ pub fn read_changelog_at_ref(
             None,
         )
     })?;
-    let tag = git_ref.ok_or_else(|| {
-        Error::validation_invalid_argument(
-            "deployed_ref",
-            "no release tag is known to read the changelog at",
-            None,
-            None,
-        )
-    })?;
+    let prefix = component
+        .release_source_subpath
+        .as_deref()
+        .unwrap_or_default();
     for path in &candidates {
+        let path = format!("{prefix}{}", path.trim_start_matches("./"));
         if let Some(bytes) =
-            release_download::fetch_repo_file_at_tag(&github, &component.github, tag, path)?
+            release_download::fetch_repo_file_at_tag(&github, &component.github, tag, &path)?
         {
             return Ok(Some(String::from_utf8_lossy(&bytes).into_owned()));
         }
     }
     Ok(None)
+}
+
+fn fetch_changelog_tag(component: &Component, checkout: &str, tag_ref: &str) -> bool {
+    let Some(remote) = component.remote_url.as_deref() else {
+        return false;
+    };
+    let checkout_path = Path::new(checkout);
+    if git::output_allow_empty(checkout_path, &["check-ref-format", tag_ref]).is_none() {
+        return false;
+    }
+    let env = git::git_transport_env_for_remote(Some(remote), &component.github);
+    let refspec = format!("{tag_ref}:{tag_ref}");
+    git::fetch_remote_tracking_refs_until(
+        checkout_path,
+        &[
+            "fetch",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--",
+            remote,
+            &refspec,
+        ],
+        "fetch deploy changelog tag",
+        &env,
+        Instant::now() + Duration::from_secs(30),
+    )
+    .is_ok()
+        && ref_exists(checkout, tag_ref)
 }
 
 /// The changelog entries a deploy shipped, plus a warning when they could not
@@ -313,7 +363,7 @@ mod tests {
             &bin.path().join("curl"),
             &format!(
                 "#!/bin/sh\nfor arg in \"$@\"; do last=\"$arg\"; done\ncase \"$last\" in\n  \
-                 https://raw.githubusercontent.com/acme/widget/widget-v1.2.0/CHANGELOG.md) printf '{body}\\n200' ;;\n  \
+                 https://api.github.com/repos/acme/widget/contents/CHANGELOG.md?ref=widget-v1.2.0) printf '{body}\\n200' ;;\n  \
                  *) printf '\\n404' ;;\nesac\n"
             ),
             0o755,

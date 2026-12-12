@@ -46,8 +46,8 @@ pub(crate) fn uses_release_package(component: &Component) -> bool {
     component.deploy_config().uses_build_artifact() && !component.is_file_component()
 }
 
-/// Detach each artifact component from its checkout so every deploy decision
-/// reads the component's GitHub releases instead of the source tree.
+/// Detach each artifact component from its checkout so deploy decisions read
+/// GitHub releases. Retain the source location only for tagged changelog reads.
 ///
 /// The repository is the component's `remote_url`, or the checkout's `origin`.
 /// A component with no GitHub repository fails closed rather than silently
@@ -85,7 +85,11 @@ pub(crate) fn bind_release_sources(
             ));
         };
         component.remote_url = Some(remote_url);
-        component.local_path = String::new();
+        component.release_source_subpath = homeboy_core::git::output_allow_empty(
+            Path::new(&component.local_path),
+            &["rev-parse", "--show-prefix"],
+        );
+        component.release_source_checkout = Some(std::mem::take(&mut component.local_path));
     }
     Ok(())
 }
@@ -206,6 +210,91 @@ mod tests {
             component.remote_url.as_deref(),
             Some("https://github.com/Extra-Chill/extrachill.git")
         );
+    }
+
+    #[test]
+    fn release_changelog_prefers_zip_then_fetches_the_monorepo_tag() {
+        use std::io::Write;
+
+        let _env = homeboy_core::test_support::env_lock();
+        let upstream = homeboy_test_support::git::repo();
+        let target = "docs/CHANGELOG.md";
+        let source = "plugins/widget/docs/CHANGELOG.md";
+        let changelog = "# Changelog\n\n## [1.2.0]\n### Added\n- from the tag\n";
+        homeboy_test_support::git::commit_file(upstream.path(), source, changelog, "release");
+        let tag = "widget-v1.2.0";
+        git(upstream.path(), &["tag", tag]);
+
+        let clone = tempfile::tempdir().expect("clone dir");
+        git(
+            clone.path(),
+            &["clone", "--no-tags", upstream.path().to_str().unwrap(), "."],
+        );
+        let remote = "https://github.com/acme/deploy-changelog-fixture";
+        git(
+            clone.path(),
+            &[
+                "config",
+                &format!("url.{}.insteadOf", upstream.path().display()),
+                remote,
+            ],
+        );
+        std::fs::write(
+            clone.path().join(source),
+            changelog.replace("from the tag", "unreleased draft"),
+        )
+        .expect("dirty checkout");
+        let mut components = [Component {
+            remote_url: Some(remote.to_string()),
+            changelog_target: Some(target.to_string()),
+            ..monorepo_component(clone.path(), "widget")
+        }];
+        bind_release_sources(
+            &release_project(),
+            &DeployConfig::default(),
+            &mut components,
+        )
+        .expect("bind");
+        let component = &components[0];
+        assert!(!component.has_local_checkout());
+        assert_eq!(
+            component.release_source_subpath.as_deref(),
+            Some("plugins/widget/")
+        );
+
+        for (entry, expected) in [
+            ("widget/docs/CHANGELOG.md", "from the zip"),
+            ("widget/README.md", "from the tag"),
+        ] {
+            let mut artifact = tempfile::NamedTempFile::new().expect("artifact");
+            let mut zip = zip::ZipWriter::new(artifact.as_file_mut());
+            zip.start_file(entry, zip::write::FileOptions::default())
+                .expect("zip entry");
+            zip.write_all(changelog.replace("from the tag", "from the zip").as_bytes())
+                .expect("zip contents");
+            zip.finish().expect("finish zip");
+            drop(zip);
+
+            let log = homeboy_version::changelog::deployment_changes(
+                component,
+                Some("1.1.0"),
+                Some("1.2.0"),
+                Some(tag),
+                Some(artifact.path()),
+            );
+            assert_eq!(log.warning, None);
+            assert_eq!(
+                log.changes
+                    .iter()
+                    .map(|entry| entry.text.as_str())
+                    .collect::<Vec<_>>(),
+                [expected]
+            );
+            let fetched =
+                homeboy_core::git::output_allow_empty(clone.path(), &["tag", "--list", tag])
+                    .expect("list tag");
+            assert_eq!(fetched, if expected == "from the zip" { "" } else { tag });
+        }
     }
 
     #[test]
