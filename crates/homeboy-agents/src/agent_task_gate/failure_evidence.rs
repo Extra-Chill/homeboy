@@ -130,7 +130,10 @@ pub(crate) fn gate_failure_evidence(
         }
         None => AgentTaskGateFailureClassification::CandidateCode,
     };
-    let summary = if let Some(line) = environment_error {
+    let suite_timeout = review_test_timeout_summary(exit_code, stdout, stderr);
+    let summary = if let Some(summary) = &suite_timeout {
+        summary.clone()
+    } else if let Some(line) = environment_error {
         match environment_repair_command(line) {
             Some(command) => format!(
                 "gate environment failed: {line}; repair with `{command}` in the gate environment"
@@ -172,7 +175,9 @@ pub(crate) fn gate_failure_evidence(
             }
         }
     };
-    let agent_feedback = if setup_failure.is_some() {
+    let agent_feedback = if let Some(summary) = suite_timeout {
+        format!("{summary}. Inspect or raise the test suite budget before re-gating.")
+    } else if setup_failure.is_some() {
         "Homeboy reported an infrastructure/setup error (exit 2), not a candidate verdict. Inspect the captured failure digest and repair the gate environment before resuming verification. Do not rewrite candidate code based on this failure.".to_string()
     } else if environment_error.is_some() {
         "Environment failure, not candidate-code feedback. Preserve the candidate and re-gate after repairing the environment, or adopt locally.".to_string()
@@ -228,6 +233,30 @@ pub(crate) fn gate_failure_evidence(
         agent_feedback,
         diagnostics: Vec::new(),
     }
+}
+
+/// Use the review result's measured timeout rather than guessing from the
+/// outer gate budget (which may differ from the suite's environment override).
+fn review_test_timeout_summary(exit_code: i32, stdout: &str, stderr: &str) -> Option<String> {
+    if exit_code != 124 {
+        return None;
+    }
+    // A large test result can exceed the gate's capture budget. Review also
+    // emits the short summary on stderr for the gate owner.
+    use homeboy_engine_primitives::test_execution::REVIEW_TEST_TIMEOUT_PREFIX;
+    if let Some(summary) = stderr
+        .lines()
+        .rev()
+        .find_map(|line| line.strip_prefix(REVIEW_TEST_TIMEOUT_PREFIX))
+    {
+        return Some(summary.to_owned());
+    }
+    let value: serde_json::Value = serde_json::from_str(stdout.trim()).ok()?;
+    let data = value.get("data").unwrap_or(&value);
+    if data["failure"]["phase"] != "test" {
+        return None;
+    }
+    data["failure"]["summary"].as_str().map(str::to_owned)
 }
 
 /// Failing tests named by the full captured gate output, read before the

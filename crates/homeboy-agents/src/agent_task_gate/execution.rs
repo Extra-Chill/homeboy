@@ -1,4 +1,46 @@
 use super::*;
+use homeboy_engine_primitives::test_execution::{
+    TestExecutionPlan, REVIEW_TEST_DEADLINE_ENV, SUITE_TIMEOUT_ENV,
+};
+
+fn apply_gate_timeouts(
+    process: &mut Command,
+    environment_mode: AgentTaskGateEnvironmentMode,
+    command: &str,
+    timeout: Option<Duration>,
+    declared_plan: Option<&TestExecutionPlan>,
+    supervised: bool,
+) {
+    if let Some(plan) = declared_plan {
+        let (name, value) = plan.suite_timeout_env();
+        process.env(name, value);
+    } else if let Some(timeout) = timeout {
+        if is_component_review_test(command) {
+            let seconds = timeout.as_secs();
+            // Keep the outer wall clock authoritative. Reserve up to five
+            // minutes for setup and reporting, scaled down for short gates.
+            let suite_seconds = (seconds - (seconds / 6).min(300)).max(1);
+            let review_seconds = (seconds - (seconds / 30).min(60)).max(1);
+            let explicit_suite_budget = process
+                .get_envs()
+                .find(|(name, _)| *name == SUITE_TIMEOUT_ENV)
+                .map_or_else(
+                    || {
+                        environment_mode == AgentTaskGateEnvironmentMode::Inherit
+                            && std::env::var_os(SUITE_TIMEOUT_ENV).is_some()
+                    },
+                    |(_, value)| value.is_some(),
+                );
+            if !explicit_suite_budget {
+                process.env(SUITE_TIMEOUT_ENV, suite_seconds.to_string());
+            }
+            process.env(REVIEW_TEST_DEADLINE_ENV, review_seconds.to_string());
+        } else if supervised {
+            // Preserve the legacy deadline export for other shell gates.
+            process.env(SUITE_TIMEOUT_ENV, timeout.as_secs().to_string());
+        }
+    }
+}
 
 #[cfg(test)]
 pub(crate) fn run_gate_command(
@@ -395,12 +437,14 @@ pub(crate) fn cached_gate(
     let mut process = Command::new(argv.first()?);
     process.args(&argv[1..]);
     selected.apply(&mut process);
-    let timeout = homeboy_engine_primitives::test_execution::TestExecutionPlan::with_suite_timeout(
-        gates.gate_timeout(),
-    )
-    .ok()?;
-    let (name, value) = plan.unwrap_or(&timeout).suite_timeout_env();
-    process.env(name, value);
+    apply_gate_timeouts(
+        &mut process,
+        policy.mode,
+        argv.get(2).map_or("", String::as_str),
+        Some(gates.gate_timeout()),
+        plan,
+        true,
+    );
     verdict::GateVerdict::prepare(cwd, &process, &policy, &selected.report, plan)?
         .passed(index, visibility, reveal)
 }
@@ -768,21 +812,14 @@ pub(super) fn run_gate_argv_local(
     if let Some(cpus) = execution.cpus {
         homeboy_core::lab_capacity::pin_command(&mut process, cpus);
     }
-    if let Some(plan) = declared_plan {
-        let (name, value) = plan.suite_timeout_env();
-        process.env(name, value);
-    }
-    // Legacy shell gates inherit Cook's deadline. Declared plans already set
-    // their own deadline above, so supervision cannot silently rewrite it.
-    if let Some(supervision) = execution.supervision.filter(|_| declared_plan.is_none()) {
-        let plan =
-            homeboy_engine_primitives::test_execution::TestExecutionPlan::with_suite_timeout(
-                supervision.timeout,
-            )
-            .expect("Cook gate timeout is normalized to a positive duration");
-        let (name, value) = plan.suite_timeout_env();
-        process.env(name, value);
-    }
+    apply_gate_timeouts(
+        &mut process,
+        gate_environment.mode,
+        command,
+        execution.timeout,
+        declared_plan,
+        execution.supervision.is_some(),
+    );
     if execution.supervision.is_some()
         && !homeboy_core::engine::command::supports_process_tree_isolation()
     {
@@ -816,7 +853,7 @@ pub(super) fn run_gate_argv_local(
     )?;
     selected_environment.configure_rust_cache(cwd)?;
     selected_environment.configure_component_inputs(cwd, std::slice::from_ref(&command_vec))?;
-    // Do not clear again: the declared suite deadline is already applied.
+    // Do not clear again: the gate's nested deadlines are already applied.
     process.envs(&selected_environment.values);
     process.env("HOMEBOY_GATE_ARTIFACT_HANDOFF", "1");
     // Every deterministic gate is contained the same way regardless of

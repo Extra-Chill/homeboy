@@ -10,6 +10,12 @@ use std::time::Duration;
 /// Environment setting understood by the hermetic Cargo test runner.
 pub const SUITE_TIMEOUT_ENV: &str = "HOMEBOY_TEST_TIMEOUT_SECONDS";
 
+/// Optional preflight deadline passed to `review test` by its gate owner.
+pub const REVIEW_TEST_DEADLINE_ENV: &str = "HOMEBOY_REVIEW_TEST_DEADLINE_SECONDS";
+
+/// A short stderr record survives capture truncation of a large review result.
+pub const REVIEW_TEST_TIMEOUT_PREFIX: &str = "[review test timeout] ";
+
 /// Conservative bound for direct `cargo test` calls that do not have a typed
 /// owner. Product entry points should construct a plan explicitly.
 pub const DEFAULT_SUITE_TIMEOUT_SECONDS: u64 = 25 * 60;
