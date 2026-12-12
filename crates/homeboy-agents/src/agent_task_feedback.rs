@@ -516,6 +516,100 @@ mod tests {
     }
 }
 
+/// What became of the continuation that owes one finding to a provider.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FeedbackDelivery {
+    /// No continuation has received or given up on the finding yet.
+    Awaiting,
+    /// A provider attempt received the finding.
+    Consumed,
+    /// The finding was retired before any attempt received it.
+    Retired(String),
+    /// An attempt started after the finding and the Cook stopped without
+    /// delivering it. `diagnostic` is that attempt's recorded failure.
+    Undelivered { run_id: String, diagnostic: String },
+}
+
+const DELIVERY_DIAGNOSTIC_LIMIT: usize = 600;
+
+/// Whether the finding keyed `idempotency_key` reached a provider. A finding
+/// is undelivered once an attempt newer than `queued_after_run` (the Cook's
+/// latest attempt when the finding was queued) has terminated, no live owner
+/// holds the Cook, and the finding is still pending and not carried by it.
+pub fn feedback_delivery(
+    cook_id: &str,
+    idempotency_key: &str,
+    queued_after_run: &str,
+) -> Result<FeedbackDelivery> {
+    let lifecycle = crate::agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
+    let feedback = CookFeedbackStore::new(lifecycle.data_root())
+        .list(cook_id)?
+        .into_iter()
+        .find(|item| item.idempotency_key == idempotency_key);
+    let Some(feedback) = feedback else {
+        return Ok(FeedbackDelivery::Retired(
+            "the finding was withdrawn before a continuation received it".into(),
+        ));
+    };
+    match feedback.state {
+        FeedbackState::Consumed => return Ok(FeedbackDelivery::Consumed),
+        FeedbackState::Stale | FeedbackState::Superseded => {
+            return Ok(FeedbackDelivery::Retired(
+                feedback
+                    .stale_reason
+                    .unwrap_or_else(|| format!("the finding is {:?}", feedback.state)),
+            ))
+        }
+        FeedbackState::Pending => {}
+    }
+    let latest = lifecycle.read_cook_index(cook_id)?.latest_run_id;
+    if latest == queued_after_run || feedback.consumed_by_attempt_id.as_deref() == Some(&latest) {
+        return Ok(FeedbackDelivery::Awaiting);
+    }
+    let record = lifecycle.read_record_bounded(&latest)?;
+    if !record.state().is_terminal()
+        || crate::agent_task_lifecycle::CookRunState::is_live_attempt_in_store(&lifecycle, &record)
+    {
+        return Ok(FeedbackDelivery::Awaiting);
+    }
+    Ok(FeedbackDelivery::Undelivered {
+        diagnostic: attempt_diagnostic(&record),
+        run_id: latest,
+    })
+}
+
+/// The attempt's recorded failure, bounded for a one-line blocker.
+fn attempt_diagnostic(record: &AgentTaskRunRecord) -> String {
+    let recorded = ["pre_execution_failure", "transport_follow_up_failure"]
+        .into_iter()
+        .find_map(|key| {
+            let failure = &record.metadata[key];
+            let message = failure["message"].as_str()?;
+            Some(match failure["phase"].as_str() {
+                Some(phase) => format!("{phase}: {message}"),
+                None => message.to_string(),
+            })
+        });
+    let state = serde_json::to_value(record.state())
+        .ok()
+        .and_then(|state| state.as_str().map(str::to_string))
+        .unwrap_or_else(|| "terminal".into());
+    let diagnostic = match recorded {
+        Some(message) => format!("{state}: {message}"),
+        None => format!("{state} with no recorded failure diagnostic"),
+    };
+    let diagnostic = diagnostic.split_whitespace().collect::<Vec<_>>().join(" ");
+    if diagnostic.chars().count() <= DELIVERY_DIAGNOSTIC_LIMIT {
+        return diagnostic;
+    }
+    let mut bounded = diagnostic
+        .chars()
+        .take(DELIVERY_DIAGNOSTIC_LIMIT - 1)
+        .collect::<String>();
+    bounded.push('…');
+    bounded
+}
+
 /// Resolve the reviewed commit from the Cook delivery's typed candidate.
 pub fn candidate_sha(record: &AgentTaskRunRecord) -> Option<String> {
     crate::agent_task_service::CookDelivery::from_run_metadata(&record.metadata)

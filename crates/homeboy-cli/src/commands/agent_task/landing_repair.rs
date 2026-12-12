@@ -1,0 +1,399 @@
+//! Routing a landing failure back to its Cook, and observing what the Cook
+//! did with it.
+//!
+//! A repair is spent once per distinct failure on one gated Cook candidate.
+//! Ship's own base updates change the PR head SHA but never the candidate, so
+//! they cannot spend a second repair on the same failure. A repair the Cook
+//! could not deliver to a provider becomes a blocker naming that attempt.
+use super::super::args::CookFeedbackArgs;
+use super::{gh, Child, ShipArgs};
+use homeboy::agents::agent_task_feedback::{feedback_delivery, FeedbackDelivery};
+use homeboy::core::{Error, Result};
+use serde_json::{json, Value};
+
+/// Lines kept from the end of a failing job log.
+const LOG_EXCERPT_LINES: usize = 60;
+/// Characters kept from the end of a failing job log.
+const LOG_EXCERPT_CHARS: usize = 6000;
+
+/// One failure ship asks the Cook to repair. `key` names the failure itself
+/// (a check, merge conflicts), never the head it was observed on.
+pub(super) struct Repair {
+    pub key: String,
+    pub feedback: String,
+}
+
+impl Repair {
+    pub(super) fn conflicts(feedback: &str) -> Self {
+        Self {
+            key: "merge_conflicts".into(),
+            feedback: feedback.into(),
+        }
+    }
+
+    /// A failed check, with the evidence the Cook needs to start from: the
+    /// check name, its run URL and a bounded excerpt of its failing log.
+    pub(super) fn check(repo: &str, check: &Value, run: Option<&Value>, lead: &str) -> Self {
+        let name = super::check_name(check);
+        let url = run
+            .and_then(|run| run["details_url"].as_str().or(run["html_url"].as_str()))
+            .or_else(|| check["detailsUrl"].as_str())
+            .or_else(|| check["targetUrl"].as_str())
+            .filter(|url| !url.is_empty());
+        let mut feedback = format!("{lead}\n\nFailed check: {name}\n");
+        feedback.push_str(&format!(
+            "Run: {}\n",
+            url.unwrap_or("(no run URL recorded)")
+        ));
+        let excerpt = match run {
+            Some(run) => failing_log_excerpt(repo, run),
+            None => check["description"]
+                .as_str()
+                .filter(|text| !text.trim().is_empty())
+                .map(|text| Ok(text.to_string()))
+                .unwrap_or_else(|| Err("the check has no run log".into())),
+        };
+        match excerpt {
+            Ok(excerpt) => feedback.push_str(&format!(
+                "\nFailing log excerpt (last {LOG_EXCERPT_LINES} lines at most):\n```\n{excerpt}\n```\n"
+            )),
+            Err(reason) => {
+                feedback.push_str(&format!("\nFailing log excerpt unavailable: {reason}\n"))
+            }
+        }
+        feedback.push_str("\nRepair this same PR.");
+        Self {
+            key: format!("check:{name}"),
+            feedback,
+        }
+    }
+}
+
+/// The failing steps of an Actions job, else the check run's own output.
+fn failing_log_excerpt(repo: &str, run: &Value) -> std::result::Result<String, String> {
+    let actions_job = run["id"].as_u64().filter(|_| {
+        run["details_url"]
+            .as_str()
+            .is_some_and(|url| url.contains("/actions/runs/"))
+    });
+    let log = match actions_job {
+        Some(job) => gh(&[
+            "run",
+            "view",
+            "--job",
+            &job.to_string(),
+            "--log-failed",
+            "--repo",
+            repo,
+        ])
+        .map_err(|error| error.message.trim().to_string()),
+        None => Err("the check is not a GitHub Actions job".into()),
+    };
+    let log = log.and_then(|log| {
+        (!log.trim().is_empty())
+            .then_some(log)
+            .ok_or_else(|| "the job log has no failed steps".to_string())
+    });
+    let output = ["text", "summary", "title"]
+        .into_iter()
+        .find_map(|field| run["output"][field].as_str())
+        .filter(|text| !text.trim().is_empty());
+    match (log, output) {
+        (Ok(log), _) => Ok(bounded_tail(&log)),
+        (Err(_), Some(output)) => Ok(bounded_tail(output)),
+        (Err(reason), None) => Err(reason),
+    }
+}
+
+fn bounded_tail(text: &str) -> String {
+    let lines = text.trim_end().lines().collect::<Vec<_>>();
+    let tail = lines[lines.len().saturating_sub(LOG_EXCERPT_LINES)..].join("\n");
+    let count = tail.chars().count();
+    if count <= LOG_EXCERPT_CHARS {
+        return tail;
+    }
+    let mut bounded = String::from("…");
+    bounded.extend(tail.chars().skip(count - LOG_EXCERPT_CHARS + 1));
+    bounded
+}
+
+/// What ship hands to the Cook's feedback admission.
+pub(super) struct FeedbackRequest<'a> {
+    pub cook: &'a str,
+    pub candidate: &'a str,
+    pub idempotency_key: &'a str,
+    pub text: &'a str,
+}
+
+/// Queue feedback through `cook-feedback`, which admits the Cook's
+/// continuation itself or refuses.
+pub(super) fn queue_feedback(request: &FeedbackRequest<'_>) -> Result<()> {
+    super::super::feedback::feedback(CookFeedbackArgs {
+        cook_id: request.cook.into(),
+        candidate: Some(request.candidate.into()),
+        text: Some(request.text.into()),
+        file: None,
+        stdin: false,
+        verify: Vec::new(),
+        verify_file: Vec::new(),
+        author: "homeboy-ship".into(),
+        source: "ship".into(),
+        idempotency_key: Some(request.idempotency_key.into()),
+        status: false,
+    })
+    .map(|_| ())
+}
+
+pub(super) fn repair(child: &mut Child, args: &ShipArgs, sha: &str, repair: Repair) -> Result<()> {
+    // Feedback is bound to the gated Cook candidate, even when publication
+    // recreated that commit or an approved operator updated the PR head.
+    let record = homeboy::agents::agent_task_lifecycle::exact_record(&child.run)?;
+    let candidate = homeboy::agents::agent_task_feedback::candidate_sha(&record)
+        .ok_or_else(|| Error::internal_unexpected("Cook repair has no gated candidate"))?;
+    if let Some(queued) = child
+        .events
+        .iter()
+        .rev()
+        .find(|event| {
+            event["action"] == "repair"
+                && event["detail"]["failure"] == repair.key.as_str()
+                && event["detail"]["candidate"] == candidate.as_str()
+        })
+        .map(|event| event["detail"].clone())
+    {
+        return observe(child, &queued, sha);
+    }
+    if child.count("repair") >= args.max_repairs {
+        return Err(Error::internal_unexpected("Cook repair budget exhausted"));
+    }
+    let queued_after_run =
+        homeboy::agents::agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?
+            .read_cook_index(&child.cook)?
+            .latest_run_id;
+    let digest = homeboy_engine_primitives::content_hash::sha256_hex(
+        json!([candidate, repair.key]).to_string().as_bytes(),
+    );
+    let idempotency_key = format!("landing-{}-{}", child.cook, &digest[..16]);
+    child.record(
+        "repair",
+        json!({"sha": sha, "failure": repair.key, "candidate": candidate,
+            "feedback_key": idempotency_key, "queued_after_run": queued_after_run,
+            "feedback": repair.feedback}),
+    )?;
+    (child.queue_feedback)(&FeedbackRequest {
+        cook: &child.cook,
+        candidate: &candidate,
+        idempotency_key: &idempotency_key,
+        text: &repair.feedback,
+    })
+    .map_err(|error| Error::internal_unexpected(format!("Cook repair blocked: {}", error.message)))
+}
+
+/// Keep waiting while the queued repair can still reach a provider; block
+/// once the Cook has stopped without delivering it.
+fn observe(child: &mut Child, queued: &Value, sha: &str) -> Result<()> {
+    let key = queued["feedback_key"].as_str().unwrap_or_default();
+    let queued_after_run = queued["queued_after_run"].as_str().unwrap_or_default();
+    match feedback_delivery(&child.cook, key, queued_after_run)? {
+        FeedbackDelivery::Awaiting | FeedbackDelivery::Consumed => child.record(
+            "waiting",
+            json!({"reason": "Cook repair already queued", "sha": sha, "feedback_key": key}),
+        ),
+        FeedbackDelivery::Retired(reason) => Err(Error::internal_unexpected(format!(
+            "Cook repair feedback {key} was retired before a continuation received it: {reason}"
+        ))),
+        FeedbackDelivery::Undelivered { run_id, diagnostic } => {
+            Err(Error::internal_unexpected(format!(
+                "Cook repair continuation {run_id} stopped without receiving feedback {key}: {diagnostic}; run `homeboy agent-task diagnose {run_id}`"
+            )))
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::super::{advance, tests::gated_cook, Child, ShipArgs};
+    use homeboy::agents::agent_task_feedback::CookFeedbackStore;
+    use homeboy::agents::agent_task_lifecycle as lifecycle;
+    use homeboy::core::test_support::EnvVarGuard;
+    use serde_json::json;
+
+    /// A PR whose only red check fails on the PR and has no base baseline.
+    /// `head` and `behind` files drive the forge; `update-branch` merges the
+    /// base into the publication the way GitHub does.
+    const FORGE: &str = r#"#!/bin/sh
+set -eu
+cd "${SHIP_FORGE_DIR:?}"
+case "$1 $2" in
+  'pr view') printf '{"state":"OPEN","isDraft":false,"headRefName":"cook","headRefOid":"%s","baseRefName":"main","mergeStateStatus":"UNSTABLE","statusCheckRollup":[{"name":"php","status":"COMPLETED","conclusion":"FAILURE"}]}' "$(cat head)" ;;
+  'pr update-branch') echo merged > head; echo 0 > behind; echo update >> actions ;;
+  'pr diff') echo src/lib.php ;;
+  'run view') [ "$4" = 77 ] && printf 'php\ttest\tok 1 parses\nphp\ttest\tthe worst step grew the heap by 14.24 x the source bytes, above the 12.5 x bound\n' ;;
+  'api repos/o/r/compare/main...'*) printf '{"base_commit":{"sha":"base"},"behind_by":%s}' "$(cat behind)" ;;
+  'api repos/o/r/commits/main/check-runs?per_page=100') printf '{"total_count":0,"check_runs":[]}' ;;
+  'api repos/o/r/commits/'*'/check-runs?per_page=100') printf '{"total_count":1,"check_runs":[{"id":77,"name":"php","details_url":"https://github.com/o/r/actions/runs/55/job/77"}]}' ;;
+  'api repos/o/r/commits/pub') printf '{"commit":{"tree":{"sha":"pub-tree"}},"parents":[{"sha":"p0"}]}' ;;
+  'api repos/o/r/commits/merged') printf '{"commit":{"tree":{"sha":"merged-tree"}},"parents":[{"sha":"pub"},{"sha":"base-parent"}]}' ;;
+  'api repos/o/r/compare/base-parent...base') printf '{"status":"identical"}' ;;
+  *) echo "unexpected forge command: $*" >&2; exit 1 ;;
+esac
+"#;
+
+    /// Record the finding the way `cook-feedback` does, without admitting a
+    /// continuation through the daemon.
+    fn record_feedback(request: &super::FeedbackRequest<'_>) -> homeboy::core::Result<()> {
+        CookFeedbackStore::from_current_data_root()?
+            .submit(
+                request.cook,
+                request.candidate,
+                "homeboy-ship",
+                "ship",
+                request.text,
+                request.idempotency_key,
+            )
+            .map(|_| ())
+    }
+
+    fn attempt(store: &lifecycle::AgentTaskLifecycleStore, number: u32, run: &str) {
+        let plan = super::super::super::tests::support::test_plan();
+        lifecycle::submit_plan(&plan, Some(run)).unwrap();
+        lifecycle::record_cook_attempt_in_store(store, "cook", number, run).unwrap();
+    }
+
+    /// Attempt 1 produced the published candidate, as a real Cook's would.
+    fn published_candidate(store: &lifecycle::AgentTaskLifecycleStore, run: &str) {
+        use homeboy::agents::agent_task::{
+            AgentTaskCandidate, AgentTaskOutcome, AgentTaskOutcomeStatus,
+        };
+        use homeboy::agents::agent_task_schedule::{
+            AgentTaskAggregate, AgentTaskAggregateTotals, AGENT_TASK_AGGREGATE_SCHEMA,
+        };
+        let plan = super::super::super::tests::support::test_plan();
+        let aggregate = AgentTaskAggregate {
+            schema: AGENT_TASK_AGGREGATE_SCHEMA.into(),
+            plan_id: plan.plan_id.clone(),
+            totals: AgentTaskAggregateTotals {
+                queued: 1,
+                succeeded: 1,
+                ..Default::default()
+            },
+            outcomes: vec![AgentTaskOutcome {
+                task_id: "task-a".into(),
+                status: AgentTaskOutcomeStatus::Succeeded,
+                candidate: Some(AgentTaskCandidate {
+                    base_sha: "b".into(),
+                    candidate_sha: "cand".into(),
+                    tree_sha: "t".into(),
+                }),
+                ..Default::default()
+            }],
+            events: Vec::new(),
+            artifact_lineage: Vec::new(),
+            child_runs: Vec::new(),
+            artifact_bindings: Vec::new(),
+            queue: Default::default(),
+        };
+        lifecycle::record_run_aggregate_in_store(store, run, &plan, &aggregate).unwrap();
+    }
+
+    #[test]
+    fn landing_repair_carries_evidence_survives_base_updates_and_blocks_on_a_dead_continuation() {
+        use clap::{Args, FromArgMatches};
+        crate::test_support::with_isolated_home(|home| {
+            let root = home.path();
+            homeboy_test_support::write_executable(root.join("gh"), FORGE, 0o755).unwrap();
+            std::fs::write(root.join("head"), "pub\n").unwrap();
+            std::fs::write(root.join("behind"), "0\n").unwrap();
+            std::fs::write(root.join("actions"), "").unwrap();
+            let _forge = EnvVarGuard::set("SHIP_FORGE_DIR", root.display().to_string());
+            let _path = EnvVarGuard::set("PATH", format!("{}:/usr/bin:/bin", root.display()));
+            let store = lifecycle::AgentTaskLifecycleStore::from_environment().unwrap();
+            attempt(&store, 1, "run-1");
+            lifecycle::rewrite_record_for_test("run-1", |record| {
+                record.metadata["cook_delivery"] =
+                    gated_cook(json!({"publication_sha": "pub"}))["cook_delivery"].clone();
+            })
+            .unwrap();
+            published_candidate(&store, "run-1");
+            let args = ShipArgs::from_arg_matches(
+                &ShipArgs::augment_args(clap::Command::new("ship"))
+                    .try_get_matches_from([
+                        "ship",
+                        "--child",
+                        "https://github.com/o/r/pull/1",
+                        "--max-repairs",
+                        "1",
+                    ])
+                    .unwrap(),
+            )
+            .unwrap();
+            let mut child = Child {
+                cook: "cook".into(),
+                url: "https://github.com/o/r/pull/1".into(),
+                repo: "o/r".into(),
+                run: "run-1".into(),
+                events: Vec::new(),
+                bound_at: 0,
+                reason: None,
+                merged: false,
+                observed: ("waiting", String::new()),
+                timed_out: false,
+                queue_feedback: record_feedback,
+            };
+
+            // (a) The queued feedback names the check, its run and its log.
+            advance(&mut child, &args, true, 1).unwrap();
+            assert_eq!(child.count("repair"), 1);
+            let feedback = CookFeedbackStore::from_current_data_root()
+                .unwrap()
+                .list("cook")
+                .unwrap();
+            assert_eq!(feedback.len(), 1);
+            let text = &feedback[0].text;
+            assert!(text.contains("no successful baseline on main"), "{text}");
+            assert!(text.contains("Failed check: php"), "{text}");
+            assert!(
+                text.contains("Run: https://github.com/o/r/actions/runs/55/job/77"),
+                "{text}"
+            );
+            assert!(text.contains("heap by 14.24 x the source bytes"), "{text}");
+
+            // (c) Ship's own base merge gives the PR a new head with the same
+            // failure; it does not spend a second repair.
+            std::fs::write(root.join("behind"), "1\n").unwrap();
+            advance(&mut child, &args, true, 1).unwrap();
+            assert_eq!(
+                std::fs::read_to_string(root.join("actions")).unwrap(),
+                "update\n"
+            );
+            advance(&mut child, &args, true, 1).unwrap();
+            assert_eq!(child.count("repair"), 1);
+            let waiting = child.events.last().unwrap();
+            assert_eq!(waiting["detail"]["reason"], "Cook repair already queued");
+            assert_eq!(waiting["detail"]["sha"], "merged");
+
+            // (b) The continuation fails before dispatch and leaves the
+            // feedback pending: ship blocks and names that attempt.
+            attempt(&store, 2, "run-2");
+            lifecycle::rewrite_record_for_test("run-2", |record| {
+                record.set_state_for_test(homeboy_lifecycle_contract::RunExecutionState::Failed);
+                record.metadata["pre_execution_failure"] = json!({
+                    "phase": "transport_dispatcher_prepare",
+                    "message": "Lab runner refused the Cook",
+                });
+            })
+            .unwrap();
+            let blocker = advance(&mut child, &args, true, 1).unwrap_err().message;
+            assert!(blocker.contains("continuation run-2"), "{blocker}");
+            assert!(
+                blocker.contains("transport_dispatcher_prepare: Lab runner refused the Cook"),
+                "{blocker}"
+            );
+            assert!(
+                blocker.contains("homeboy agent-task diagnose run-2"),
+                "{blocker}"
+            );
+            assert_eq!(child.count("repair"), 1);
+        });
+    }
+}
