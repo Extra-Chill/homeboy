@@ -723,7 +723,6 @@ mod tests {
                     ("terminal.decision", 700_000, 750_000),
                     ("publish.finalization.push", 710_000, 120_000),
                     ("publish.finalization.pr", 830_000, 600_000),
-                    ("gate.lab.materialize", 1_500_000, 60_000),
                 ],
                 json!([]),
             );
@@ -760,7 +759,7 @@ mod tests {
                 ])
             );
             assert!(
-                line.contains("gate wall 1.7m (gate.lab.materialize.transfer"),
+                line.contains("gate wall 1.7m (gate.lab.materialize.transfer 0.5m)"),
                 "{line}"
             );
             assert!(
