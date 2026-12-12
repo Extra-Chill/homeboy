@@ -20933,6 +20933,27 @@ fn gated_policy_failure_candidate_publishes_instead_of_retrying() {
 
 #[test]
 fn cook_recovery_repairs_a_recorded_target_move_conflict_on_its_tip() {
+    recover_recorded_target_move_conflict(TargetMoveFixture::Retained);
+}
+
+#[test]
+fn cook_recovery_repairs_a_legacy_target_move_conflict_on_the_live_tip() {
+    recover_recorded_target_move_conflict(TargetMoveFixture::LegacyLive);
+}
+
+#[test]
+fn cook_recovery_repairs_a_legacy_target_move_conflict_on_the_recorded_tip_if_offline() {
+    recover_recorded_target_move_conflict(TargetMoveFixture::LegacyOffline);
+}
+
+#[derive(Clone, Copy)]
+enum TargetMoveFixture {
+    Retained,
+    LegacyLive,
+    LegacyOffline,
+}
+
+fn recover_recorded_target_move_conflict(fixture: TargetMoveFixture) {
     use crate::agent_task_feedback::CookFeedbackStore;
     use crate::agent_task_finalization::{PublicationTarget, PublicationTargetKind, TargetMove};
     use crate::agent_task_service::CookRecoveryStep;
@@ -21032,13 +21053,34 @@ fn cook_recovery_repairs_a_recorded_target_move_conflict_on_its_tip() {
             run_id,
         )
         .unwrap();
+        let mut blocker = super::super::CookDeliveryBlocker::from_target_move(&error).unwrap();
+        let legacy = !matches!(fixture, TargetMoveFixture::Retained);
+        if legacy {
+            blocker.target_move = None;
+        }
+        let tip = match fixture {
+            TargetMoveFixture::LegacyLive => {
+                run_git(&["commit", "--allow-empty", "-m", "move target again"]);
+                let live = run_git(&["rev-parse", "HEAD"]);
+                run_git(&["branch", "-f", "main", &live]);
+                assert_ne!(tip, live);
+                live
+            }
+            TargetMoveFixture::LegacyOffline => {
+                run_git(&["remote", "set-url", "origin", "./unreachable-origin"]);
+                tip
+            }
+            TargetMoveFixture::Retained => tip,
+        };
         let store = test_lifecycle_store();
-        store
-            .record_cook_delivery_blocker(
-                run_id,
-                super::super::CookDeliveryBlocker::from_target_move(&error).unwrap(),
-            )
-            .unwrap();
+        let blocked = store.record_cook_delivery_blocker(run_id, blocker).unwrap();
+        if legacy {
+            let recorded = &blocked.metadata["cook_delivery"]["delivery"]["blocker"];
+            assert_eq!(recorded["code"], "base_conflict");
+            assert_eq!(recorded["cause"], "target_move.conflict");
+            assert_eq!(recorded["paths"], serde_json::json!(["conflict.txt"]));
+            assert!(recorded.get("target_move").is_none());
+        }
         let (report, code) = super::super::recover_cook(
             cook_id,
             Default::default(),
@@ -21053,7 +21095,9 @@ fn cook_recovery_repairs_a_recorded_target_move_conflict_on_its_tip() {
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].candidate_sha, candidate);
         assert!(findings[0].text.contains("conflict.txt"));
-        assert!(findings[0].text.contains(&tip));
+        assert!(findings[0]
+            .text
+            .contains(&format!("Target `main` at {tip}")));
 
         let recipe = super::super::load_recipe(cook_id).unwrap();
         let successor = &recipe.attempts[1];
@@ -21062,12 +21106,18 @@ fn cook_recovery_repairs_a_recorded_target_move_conflict_on_its_tip() {
             *run_id
         );
         let successor_record = store.read_record(&successor.run_id).unwrap();
+        assert_eq!(successor_record.state(), RunExecutionState::Queued);
         let pin = successor_record
             .delivery_repair_base()
             .expect("reserved repair base");
         assert_eq!(pin.sha, tip);
         assert_eq!(pin.branch, "main");
         assert_eq!(successor.plan.delivery_repair_base.as_ref(), Some(pin));
+        if matches!(fixture, TargetMoveFixture::LegacyOffline) {
+            // The successor pin has already been reserved; bring origin back
+            // online for the fixture's ordinary delivery steps.
+            run_git(&["remote", "set-url", "origin", "."]);
+        }
         assert!(store
             .read_record(run_id)
             .unwrap()

@@ -574,6 +574,12 @@ impl CookDeliveryBlocker {
         })
     }
 
+    pub(super) fn legacy_target_move_cause(&self) -> Option<&str> {
+        self.cause
+            .as_deref()
+            .filter(|cause| self.target_move.is_none() && cause.starts_with("target_move."))
+    }
+
     pub(super) fn recovery_step(&self) -> Option<super::CookRecoveryStep> {
         use CookDeliveryBlockerCode as Code;
         match (self.code, self.cause.as_deref()) {

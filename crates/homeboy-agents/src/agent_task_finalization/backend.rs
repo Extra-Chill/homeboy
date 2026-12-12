@@ -1228,7 +1228,7 @@ fn pr_head_repository_from_json(pr_value: &serde_json::Value) -> String {
     }
 }
 
-fn is_git_object_id(value: &str) -> bool {
+pub(super) fn is_git_object_id(value: &str) -> bool {
     matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
