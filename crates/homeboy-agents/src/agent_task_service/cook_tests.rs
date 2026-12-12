@@ -16715,7 +16715,14 @@ fn review_form_unavailable_stops_for_recover_title_and_leads_with_fixes_line() {
             "fix(selector): keep rule_matches parity"
         );
         let body = performer.body.borrow();
-        assert!(body.starts_with("Closes #20438\n\n## Summary"), "{body}");
+        // Cook wraps its publication in managed markers (#20431).
+        let published = body
+            .strip_prefix("<!-- homeboy:publication:start -->\n")
+            .unwrap_or(&body);
+        assert!(
+            published.starts_with("Closes #20438\n\n## Summary"),
+            "{body}"
+        );
     });
 }
 
