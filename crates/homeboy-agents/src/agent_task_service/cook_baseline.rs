@@ -1222,7 +1222,7 @@ fn observe_base_gates(
                 if red && reveal_output {
                     observation["failing_statement"] = serde_json::json!(gate.failing_statement);
                     observation["first_error_line"] =
-                        serde_json::json!(super::gate_failure::gate_notification_error(&format!(
+                        serde_json::json!(super::gate_failure::recognized_gate_error(&format!(
                             "{}\n{}",
                             gate.stdout, gate.stderr
                         )));

@@ -311,6 +311,26 @@ pub(super) fn gate_notification_error(output: &str) -> Option<String> {
     first_error_line(&clean_gate_output(output))
 }
 
+/// The first line that reads as a failure or error, without falling back to
+/// the last output line, so callers can prefer their own fallback.
+pub(super) fn recognized_gate_error(output: &str) -> Option<String> {
+    let output = clean_gate_output(output);
+    let lines = || {
+        output
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+    };
+    let line = lines()
+        .find(|line| is_failure_output_line(line))
+        .or_else(|| lines().find(|line| reads_as_error(line)))?;
+    Some(homeboy_engine_primitives::text::truncate_chars(
+        line,
+        GATE_ERROR_LINE_MAX_CHARS,
+        "…",
+    ))
+}
+
 /// Prefer failure headers and their context over later progress/cleanup noise.
 /// Reserve space for a JSON verdict even when stderr follows it.
 fn meaningful_output_tail(output: &str) -> String {
