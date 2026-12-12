@@ -4,6 +4,13 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.554.2] - 2026-12-12
+
+### Fixed
+- show dependency setup commands and working directories in preview
+- repair legacy target-move blockers on the live tip
+- name the failing gate command and first error line in notifications
+
 ## [0.554.1] - 2026-12-12
 
 ### Fixed
