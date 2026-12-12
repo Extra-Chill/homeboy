@@ -71,8 +71,11 @@ pub struct StatusArgs {
     )]
     pub batch: Option<String>,
     /// Print one line from the durable lifecycle record. Use a full Cook or run ID.
-    #[arg(long, conflicts_with_all = ["all", "batch", "more_run_ids", "full", "exact", "watch", "strict_subject_exit"])]
+    #[arg(long, conflicts_with_all = ["all", "batch", "more_run_ids", "full", "exact", "watch", "strict_subject_exit", "json"])]
     pub summary: bool,
+    /// Print the complete structured status instead of the human status line.
+    #[arg(long)]
+    pub json: bool,
     /// Include the complete lifecycle and eligibility report.
     #[arg(long)]
     pub full: bool,

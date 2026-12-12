@@ -306,7 +306,7 @@ esac
 
 DRY_RUN_OUTPUT="$(HOMEBOY_CALLS="$HOMEBOY_CALLS" PATH="${FAKE_BIN}:$PATH" "$SCRIPT" --runner example-runner --source "$REMOTE_REPO" --ref fixture-ref --dry-run)"
 case "$DRY_RUN_OUTPUT" in
-    "runner exec --script-file - --raw --env SOURCE="*) ;;
+    "runner exec --script-file - --env SOURCE="*) ;;
     *)
         echo "Dry-run did not pass runner exec options before runner id" >&2
         echo "$DRY_RUN_OUTPUT" >&2

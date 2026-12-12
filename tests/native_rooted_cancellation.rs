@@ -278,7 +278,7 @@ fn native_private_daemon_cancels_only_the_rooted_staging_owner() {
             controller_cancelled,
             "private controller owner reaches cancelled terminal"
         );
-        let status = cli(&binary, &["agent-task", "status", RUN_ID]);
+        let status = cli(&binary, &["agent-task", "status", RUN_ID, "--json"]);
         println!("NATIVE_STATUS_EXIT={:?}", status.status.code());
         println!("NATIVE_STATUS={}", String::from_utf8_lossy(&status.stdout));
         assert!(status.status.success());

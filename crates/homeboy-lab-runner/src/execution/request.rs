@@ -79,7 +79,7 @@ pub fn exec_request(mut request: RunnerExecRequest) -> Result<(RunnerExecOutput,
     let workspace_ref = request.workspace_ref.take();
     let hydrate_deps = request.hydrate_deps;
     let control = crate::WorkspaceControl::before(deadline);
-    let control = if has_workspace_sync {
+    let control = if has_workspace_sync && !super::stream::is_attached() {
         control.with_progress()
     } else {
         control
@@ -162,7 +162,6 @@ pub fn exec_request(mut request: RunnerExecRequest) -> Result<(RunnerExecOutput,
 
     let options = std::mem::take(&mut request.options);
     let _queue_policy = super::queue_wait::QueueWaitScope::enter(request.max_queue_wait);
-    eprintln!("submitting: runner {}", request.runner_id);
     let (mut output, exit_code) = exec(&request.runner_id, options)?;
     if output.mirror_run_id.is_none() {
         output.mirror_run_id.clone_from(&run_id);
@@ -187,7 +186,6 @@ fn bounded_workspace_preparation<T: Send + 'static>(
     let Some(deadline) = control.deadline() else {
         return work(&control);
     };
-    let started = Instant::now();
     control.checkpoint()?;
     let (sender, receiver) = std::sync::mpsc::sync_channel(1);
     let worker_control = control.clone();
@@ -211,9 +209,6 @@ fn bounded_workspace_preparation<T: Send + 'static>(
         match receiver.recv_timeout(remaining.min(Duration::from_secs(10))) {
             Ok(result) => {
                 control.checkpoint()?;
-                if result.is_ok() {
-                    eprintln!("sync: done in {:.1}s", started.elapsed().as_secs_f64());
-                }
                 return result;
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {

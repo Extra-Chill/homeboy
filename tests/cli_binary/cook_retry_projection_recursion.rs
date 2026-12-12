@@ -106,7 +106,7 @@ fn missing_transport_child_projection_resolves_without_recursion_or_provider_dis
         .expect("remove child resource projection");
 
     let mut status = context.command(TestBinary::HomeboyFixture);
-    status.args(["agent-task", "status", &child_run_id]);
+    status.args(["agent-task", "status", &child_run_id, "--json"]);
     let status = bounded_output(&mut status, Duration::from_secs(10));
     assert_eq!(
         status.status.code(),

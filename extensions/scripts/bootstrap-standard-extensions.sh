@@ -117,7 +117,7 @@ REMOTE_SCRIPT
 if [ -n "$TARGET" ]; then
     RUNNER_ID="$TARGET"
     CONTROLLER_HOMEBOY_BIN="${HOMEBOY_CONTROLLER_BIN:-homeboy}"
-    RUNNER_ARGS=(runner exec "$RUNNER_ID" --script-file - --raw --env "HOMEBOY_BIN=$HOMEBOY_BIN" --env "REPO=$REPO" --env "EXTENSIONS=$EXTENSIONS" --env "REPLACE_EXISTING=$REPLACE_EXISTING")
+    RUNNER_ARGS=(runner exec "$RUNNER_ID" --script-file - --env "HOMEBOY_BIN=$HOMEBOY_BIN" --env "REPO=$REPO" --env "EXTENSIONS=$EXTENSIONS" --env "REPLACE_EXISTING=$REPLACE_EXISTING")
 
     if [ "$DRY_RUN" -eq 1 ]; then
         RUNNER_ARGS+=(--dry-run)

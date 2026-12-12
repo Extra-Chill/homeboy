@@ -70,7 +70,7 @@ esac
 HOMEBOY_CONTROLLER_BIN="$FAKE_HOMEBOY" HOMEBOY_FAKE_LOG="$LOG_FILE" "$SCRIPT" --target homeboy-lab --extensions "nodejs rust" --repo "https://example.com/extensions.git" --homeboy /opt/homeboy/bin/homeboy --dry-run >/dev/null
 TARGET_CALL="$(<"$LOG_FILE")"
 case "$TARGET_CALL" in
-    *"runner exec homeboy-lab --script-file - --raw --env HOMEBOY_BIN=/opt/homeboy/bin/homeboy --env REPO=https://example.com/extensions.git --env EXTENSIONS=nodejs rust --env REPLACE_EXISTING=0 --dry-run"*) ;;
+    *"runner exec homeboy-lab --script-file - --env HOMEBOY_BIN=/opt/homeboy/bin/homeboy --env REPO=https://example.com/extensions.git --env EXTENSIONS=nodejs rust --env REPLACE_EXISTING=0 --dry-run"*) ;;
     *)
         echo "Targeted dry-run did not preserve runner and environment arguments" >&2
         echo "$TARGET_CALL" >&2

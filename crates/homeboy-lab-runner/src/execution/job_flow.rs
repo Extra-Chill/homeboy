@@ -173,12 +173,10 @@ where
         flow.run_id.as_deref(),
         persisted_run_id.as_deref(),
     )?;
-    if flow.print_handoff_output {
-        let state = if job.status.is_terminal() {
-            DaemonJobHandoffState::Terminal(job.status)
-        } else {
-            DaemonJobHandoffState::InFlight
-        };
+    let print_in_flight = |job: &Job| {
+        if !flow.print_handoff_output || job.status.is_terminal() {
+            return;
+        }
         let binary = flow
             .redaction_env
             .get(crate::execution_bundle::LAB_EXECUTION_BUNDLE_ENV)
@@ -188,14 +186,14 @@ where
             Some(&flow.cwd),
             &job.id.to_string(),
             persisted_run_id.as_deref().or(flow.run_id.as_deref()),
-            state,
+            DaemonJobHandoffState::InFlight,
             flow.daemon_identity,
             binary.as_ref().and_then(|bundle| bundle.get("binary")),
         );
-    }
+    };
     after_handoff(&job)?;
-    let handoff_status = job.status;
-    if flow.detach_after_handoff {
+    if flow.detach_after_handoff && !job.status.is_terminal() {
+        print_in_flight(&job);
         let (output, _) = detached_handoff_output(
             flow.runner,
             flow.mode,
@@ -257,6 +255,7 @@ where
                     continue;
                 }
             }
+            print_in_flight(&job);
             let (mut output, _) = detached_handoff_output(
                 flow.runner,
                 flow.mode,
@@ -291,14 +290,10 @@ where
             return Ok(RunnerExecCompletion::InFlight(output));
         }
         std::thread::sleep(Duration::from_millis(200));
-        let previous_status = job.status;
         // Each poll yields only the events read since the previous one; the
         // runner keeps the log, so a long wait retains nothing per tick.
         let (polled, new_events) = poll(&job)?;
         job = polled;
-        if flow.print_handoff_output && job.status != previous_status && !job.status.is_terminal() {
-            eprintln!("Job {job_id}: {}", job.status.as_str());
-        }
         observed_terminal_daemon_job = job.status.is_terminal();
         note_refresh_subphases(&new_events);
         crate::upgrade_runners::progress::observe_runner_job(
@@ -450,9 +445,6 @@ where
         .map(|evidence| evidence.artifacts)
         .unwrap_or_default();
     let mutation_artifacts = mutation_artifacts_from_job(&job, &result);
-    if flow.print_handoff_output && job.status != handoff_status {
-        eprintln!("Job {job_id}: {} (exit {exit_code})", job.status.as_str());
-    }
     let runner_job = RunnerJob::from_job(
         &flow.runner.id,
         flow.runner_job_transport,

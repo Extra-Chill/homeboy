@@ -358,13 +358,7 @@ mod normalize_tests {
 
     #[test]
     fn runner_exec_rejects_known_options_after_an_implicit_command() {
-        for flag in [
-            "--cwd",
-            "--raw",
-            "--run-id",
-            "--output",
-            "--notification-transport",
-        ] {
+        for flag in ["--cwd", "--run-id", "--output", "--notification-transport"] {
             let mut args = argv(&[
                 "homeboy",
                 "runner",
@@ -375,9 +369,7 @@ mod normalize_tests {
                 "destination",
             ]);
             args.push(flag.to_string());
-            if !matches!(flag, "--raw") {
-                args.push("value".to_string());
-            }
+            args.push("value".to_string());
 
             let error = runner_exec_option_boundary_error(&args)
                 .expect("misplaced runner exec option should be diagnosed");

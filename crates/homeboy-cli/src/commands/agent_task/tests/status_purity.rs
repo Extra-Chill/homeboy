@@ -19,6 +19,7 @@ fn status_args(run_id: &str, full: bool, exact: bool, strict_subject_exit: bool)
         batch: None,
         all: false,
         summary: false,
+        json: false,
         full,
         exact,
         strict_subject_exit,
