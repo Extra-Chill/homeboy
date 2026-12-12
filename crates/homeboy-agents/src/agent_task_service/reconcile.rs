@@ -13,6 +13,7 @@ use homeboy_control_plane_contract::{
     ControlPlaneAction, ControlPlaneActionOutcome, ControlPlaneActionPayload,
     ControlPlaneActionRequest, CONTROL_PLANE_ACTION_REQUEST_SCHEMA,
 };
+use homeboy_core::daemon::orchestration::WorkIntentReceipt;
 use homeboy_core::{Error, Result};
 use homeboy_lifecycle_contract::RunExecutionState;
 
@@ -498,7 +499,7 @@ fn reconciler_cancellation_provenance(
 /// lifecycle history (#20407).
 pub(super) fn reconcile_stranded_terminal_cooks(
     store: &LifecycleStore,
-    mut schedule: impl FnMut(&serde_json::Value) -> Result<serde_json::Value>,
+    mut schedule: impl FnMut(&serde_json::Value) -> Result<WorkIntentReceipt>,
 ) -> Result<()> {
     let ledger = store.job_ledger();
     for record in store.read_pending_continuation_records()? {

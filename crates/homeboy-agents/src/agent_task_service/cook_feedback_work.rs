@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use homeboy_core::daemon::controller_job_driver::ControllerJobExecutionOwner;
+use homeboy_core::daemon::orchestration::WorkIntentReceipt;
 use homeboy_core::daemon::LocalControllerJobClient;
 use homeboy_core::observation::WorkIntent;
 use homeboy_core::{Error, Result};
@@ -77,12 +78,25 @@ pub fn register_cook_feedback_work() {
                 let id = field(request, "intent_id")?;
                 let submission =
                     super::work_job_submission(&FeedbackWork, id.into(), request.clone())?;
-                let client = LocalControllerJobClient::connect_current_build()?;
-                Ok(json!({"job_id": client.submit(submission)?.id.to_string()}))
+                WorkIntentReceipt::scheduled(submit_feedback_job(submission)?)
             }),
         )
         .expect("register feedback work scheduler");
     });
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static FEEDBACK_JOB_SUBMIT: std::cell::Cell<Option<fn(Value) -> Result<String>>> = const { std::cell::Cell::new(None) };
+}
+
+fn submit_feedback_job(submission: Value) -> Result<String> {
+    #[cfg(test)]
+    if let Some(submit) = FEEDBACK_JOB_SUBMIT.get() {
+        return submit(submission);
+    }
+    let client = LocalControllerJobClient::connect_current_build()?;
+    Ok(client.submit(submission)?.id.to_string())
 }
 
 struct FeedbackWork;

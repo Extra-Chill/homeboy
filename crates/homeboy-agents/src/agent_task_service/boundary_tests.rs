@@ -481,7 +481,7 @@ fn admit_execution_intent(
     store
         .open_observation_initialized()
         .unwrap()
-        .acknowledge_work_intent(&intent.intent_id, &receipt)
+        .acknowledge_work_intent(&intent.intent_id, &receipt.into_json())
         .unwrap();
 }
 
@@ -621,7 +621,8 @@ fn execution_step_concurrent_drain_reuses_one_submission_and_executes_once() {
             schedule_execution_intent_with(&serde_json::to_value(&intent).unwrap(), |submission| {
                 Ok(restarted.admit_keyed(submission)?.id.to_string())
             })
-            .unwrap(),
+            .unwrap()
+            .into_json(),
             receipts.0["scheduled"][0]
         );
         execute_and_assert_one_initial_attempt(subject);

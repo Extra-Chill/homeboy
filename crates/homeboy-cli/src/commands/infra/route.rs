@@ -4,6 +4,7 @@ use homeboy::cli_surface::{Cli, Commands};
 use homeboy::core::admission_verdict::AdmissionVerdict;
 use homeboy::core::command_execution_plan::CommandSourceMaterialization;
 use homeboy::core::component::{self, TargetSpec};
+use homeboy::core::daemon::orchestration::WorkIntentReceipt;
 use homeboy::core::git;
 use homeboy::core::lab_routing::{
     self, ExecutionPlacementOutcomeTarget, LabRouteOutcome, LabRoutingRequest,
@@ -2647,7 +2648,7 @@ fn terminal_cook_work_submission(
 
 fn schedule_terminal_cook_continuation(
     request: &serde_json::Value,
-) -> homeboy::core::Result<serde_json::Value> {
+) -> homeboy::core::Result<WorkIntentReceipt> {
     schedule_terminal_cook_continuation_with(request, |submission| {
         let client = homeboy::core::daemon::LocalControllerJobClient::connect_current_build()?;
         Ok(client.submit(submission)?.id.to_string())
@@ -2662,20 +2663,17 @@ fn schedule_terminal_cook_continuation(
 fn schedule_terminal_cook_continuation_with(
     request: &serde_json::Value,
     submit: impl FnOnce(serde_json::Value) -> homeboy::core::Result<String>,
-) -> homeboy::core::Result<serde_json::Value> {
+) -> homeboy::core::Result<WorkIntentReceipt> {
     let parsed = parse_terminal_cook_job(request)?;
     let store = crate::agents::agent_task_service::CookRecipeStore::from_current_data_root()?;
     if store.terminal_continuation_superseded(&parsed.run_id, parsed.generation) {
-        return Ok(serde_json::json!({
-            "scheduled": false,
-            "superseded": true,
-            "cook_id": parsed.cook_id,
-            "run_id": parsed.run_id,
-            "generation": parsed.generation,
-        }));
+        return Ok(WorkIntentReceipt::superseded(serde_json::Map::from_iter([
+            ("cook_id".into(), parsed.cook_id.into()),
+            ("run_id".into(), parsed.run_id.into()),
+            ("generation".into(), parsed.generation.into()),
+        ])));
     }
-    let job_id = submit(terminal_cook_work_submission(request)?)?;
-    Ok(serde_json::json!({ "scheduled": true, "job_id": job_id }))
+    WorkIntentReceipt::scheduled(submit(terminal_cook_work_submission(request)?)?)
 }
 
 pub(crate) fn register_execution_orchestration() {

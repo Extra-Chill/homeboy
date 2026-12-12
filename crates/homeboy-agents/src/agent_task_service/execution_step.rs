@@ -4,6 +4,7 @@ use homeboy_lifecycle_contract::RunExecutionState;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
+use homeboy_core::daemon::orchestration::WorkIntentReceipt;
 use homeboy_core::daemon::step_job::{self, StepJobRequest, StepPlacement, StepWait};
 use homeboy_core::observation::WorkIntent;
 use homeboy_core::{Error, Result};
@@ -1364,10 +1365,9 @@ const READINESS_UNOBSERVED_OBSERVATIONS: &str = "readiness_unobserved_observatio
 pub(crate) fn schedule_execution_intent_with(
     payload: &Value,
     submit: impl FnOnce(Value) -> Result<String>,
-) -> Result<Value> {
+) -> Result<WorkIntentReceipt> {
     let intent = ExecutionStepIntent::parse(payload)?;
-    let job_id = submit(intent.step.submission()?)?;
-    Ok(json!({"scheduled": true, "job_id": job_id}))
+    WorkIntentReceipt::scheduled(submit(intent.step.submission()?)?)
 }
 
 /// Replacement admission and predecessor cancellation share outbox custody:
@@ -1378,7 +1378,7 @@ pub(super) fn schedule_execution_intent_with_cleanup(
     payload: &Value,
     mut submit: impl FnMut(Value) -> Result<String>,
     mut cancel: impl FnMut(&str) -> Result<()>,
-) -> Result<Value> {
+) -> Result<WorkIntentReceipt> {
     let intent = ExecutionStepIntent::parse(payload)?;
     let job_id = submit(intent.step.submission()?)?;
     if matches!(intent.mode, ExecutionStepMode::Recovery { .. }) {
@@ -1398,7 +1398,7 @@ pub(super) fn schedule_execution_intent_with_cleanup(
         let job = submit(previous.step.submission()?)?;
         cancel(&job)?;
     }
-    Ok(json!({"scheduled": true, "job_id": job_id}))
+    WorkIntentReceipt::scheduled(job_id)
 }
 
 /// The intent currently authorized by a record's scheduling fence, if any.

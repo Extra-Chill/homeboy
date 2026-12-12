@@ -179,6 +179,18 @@ impl ObservationStore {
             .map_err(sqlite_error("defer work intent"))
     }
 
+    /// Retry old receipt validation failures on the next drain (#20659).
+    /// Other failures keep their backoff; replay keeps its original job key.
+    pub(crate) fn release_legacy_receipt_deferrals(&self, now_ms: u64) -> Result<()> {
+        self.connection
+            .execute(
+                "UPDATE control_plane_work_intents SET next_attempt_ms = 0 WHERE state = 'pending' AND next_attempt_ms > ?1 AND last_error = 'work intent scheduling returned no durable job receipt'",
+                [now_ms as i64],
+            )
+            .map_err(sqlite_error("release legacy work intent receipt deferrals"))?;
+        Ok(())
+    }
+
     /// Make every deferred intent due now, standing in for elapsed backoff.
     #[cfg(any(test, feature = "test-support"))]
     pub fn expire_work_intent_backoff(&self) -> Result<()> {
