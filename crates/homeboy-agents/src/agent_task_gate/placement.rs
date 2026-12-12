@@ -1867,6 +1867,24 @@ fn gate_declares(environment: &AgentTaskGateEnvironmentPolicy, name: &str) -> bo
     environment.variables.contains_key(name) || environment.preserve.contains_key(name)
 }
 
+/// Give the gate command the package-manager download caches its dependency
+/// setup used. Those caches live on the runner and persist across workspaces,
+/// so a verify program that runs its own `npm ci` / `composer install`
+/// reinstalls warm instead of from the empty isolated HOME (#20633). A
+/// mapping the gate declares itself wins.
+fn carry_setup_download_caches(
+    environment: &mut AgentTaskGateEnvironmentPolicy,
+    setup: &[AgentTaskGateSetupEvidence],
+) {
+    for (name, directory) in setup.iter().flat_map(|outcome| &outcome.download_cache) {
+        if !gate_declares(environment, name) {
+            environment
+                .variables
+                .insert(name.clone(), directory.clone());
+        }
+    }
+}
+
 fn execute_with_context_and_resources(
     request: LabGateRequest,
     cwd: &Path,
@@ -2042,6 +2060,7 @@ fn execute_with_context_and_resources(
             receipt
         });
     }
+    carry_setup_download_caches(&mut environment, &setup);
     let setup_elapsed = budget.elapsed();
     let result = if request.preflight_only {
         preflight_gate_toolchains_local(
@@ -3998,6 +4017,75 @@ mod tests {
             assert!(!temp.path().join("hydration-count").exists());
             assert!(receipt.setup.is_empty());
             assert!(receipt.report.setup.is_empty());
+        });
+    }
+
+    /// #20633: two Lab gates of the same lockfile on one runner. The second
+    /// restores the dependency tree from the runner's output cache, and both
+    /// gate commands see the runner's persistent package-manager download
+    /// cache, so a verify program that reinstalls on its own stays warm.
+    #[test]
+    fn lab_gates_reuse_the_lockfile_output_cache_and_carry_the_download_cache() {
+        homeboy_core::test_support::with_isolated_home(|home| {
+            let bin = tempfile::tempdir().unwrap();
+            homeboy_test_support::write_executable(
+                bin.path().join("fixture-install"),
+                "#!/bin/sh\nif test \"$1\" = --version; then echo fixture-1; exit 0; fi\nmkdir -p deps && printf installed > deps/marker\n",
+                0o755,
+            )
+            .unwrap();
+            let adapters = home
+                .path()
+                .join(".config/homeboy/extensions/dependency-adapters");
+            fs::create_dir_all(&adapters).unwrap();
+            fs::write(adapters.join("index.json"), r#"{"schema":"homeboy-extension/dependency-adapter-index/v1","manifests":[{"id":"fixture","ecosystem":"fixture","path":"fixture.json"}]}"#).unwrap();
+            fs::write(adapters.join("fixture.json"), r#"{"schema":"homeboy-extension/dependency-adapter-manifest/v1","id":"fixture","version":1,"ecosystem":"fixture","project_signals":{"root_files":["project.json"]},"lockfile_priority":["fixture.lock"],"package_managers":[{"id":"fixture","download_cache":{"env":"FIXTURE_DOWNLOAD_CACHE"},"outputs":[{"path":"deps","kind":"directory"}],"selection":{"priority":1,"files":["fixture.lock"],"search":"upward"},"commands":{"install":{"command":"fixture-install","requires_lockfile":true}}}]}"#).unwrap();
+            let download_cache = homeboy_core::deps::dependency_download_cache_root()
+                .unwrap()
+                .join("fixture");
+            let run_gate = || {
+                let temp = tempfile::tempdir().unwrap();
+                repository(temp.path());
+                fs::write(temp.path().join("project.json"), "{}").unwrap();
+                fs::write(temp.path().join("fixture.lock"), "lock-v1").unwrap();
+                fs::write(temp.path().join(".gitignore"), "/deps/\n").unwrap();
+                homeboy_test_support::git::run(temp.path(), &["add", "."]);
+                homeboy_test_support::git::run(temp.path(), &["commit", "-qm", "lockfile"]);
+                let mut request = request(temp.path());
+                request.environment.isolate_home = true;
+                request.environment.variables.insert(
+                    "PATH".to_string(),
+                    format!("{}:/usr/bin:/bin", bin.path().display()),
+                );
+                request.argv = vec![
+                    "sh".to_string(),
+                    "-c".to_string(),
+                    format!(
+                        "test -f deps/marker && test \"$FIXTURE_DOWNLOAD_CACHE\" = '{}'",
+                        download_cache.display()
+                    ),
+                ];
+                execute_with_context(request, temp.path(), &lab_context()).unwrap()
+            };
+
+            for expected_cache in [
+                homeboy_core::deps::HydrationCacheStatus::Miss,
+                homeboy_core::deps::HydrationCacheStatus::Hit,
+            ] {
+                let receipt = run_gate();
+                assert_eq!(receipt.setup.len(), 1, "{:?}", receipt.setup);
+                assert_eq!(receipt.setup[0].output_cache, Some(expected_cache));
+                assert_eq!(
+                    receipt.report.status,
+                    AgentTaskGateStatus::Succeeded,
+                    "{expected_cache:?}: {}",
+                    receipt.report.stderr
+                );
+            }
+            assert!(
+                download_cache.is_dir(),
+                "the download cache persists on the runner"
+            );
         });
     }
 
