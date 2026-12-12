@@ -984,6 +984,38 @@ fn updates_existing_pr_for_same_branch() {
 }
 
 #[test]
+fn updating_an_existing_pr_keeps_the_body_a_person_wrote() {
+    // A Cook publishing to a hand-written `--task-url` PR replaced its
+    // description with the rendered dossier (#20431).
+    let publish = |existing_body: Option<&str>| {
+        let mut backend = MockBackend {
+            changed_files: vec!["src/lib.rs".to_string()],
+            existing_pr: Some(AgentTaskPrRef {
+                number: 77,
+                url: "https://github.com/Extra-Chill/homeboy/pull/77".to_string(),
+                is_draft: false,
+            }),
+            existing_body: existing_body.map(str::to_string),
+            ..Default::default()
+        };
+        finalize_pr_with_backend(options(), &mut backend).expect("finalized");
+        backend.last_body
+    };
+    let fresh = publish(None);
+    assert!(fresh.starts_with("<!-- homeboy:publication:start -->"));
+
+    let human = "## Why\n\nHand-written context.";
+    let appended = publish(Some(human));
+    assert!(appended.starts_with(human), "{appended}");
+    assert!(appended.ends_with(&fresh), "{appended}");
+
+    let refreshed = publish(Some(&format!(
+        "{human}\n\n<!-- homeboy:publication:start -->\nstale\n<!-- homeboy:publication:end -->\n\nFooter"
+    )));
+    assert_eq!(refreshed, format!("{human}\n\n{fresh}\n\nFooter"));
+}
+
+#[test]
 fn draft_policy_and_existing_pr_draft_state_decide_publication_status() {
     // (draft policy, existing PR draft state, expected created, expected status)
     for (draft_pr, existing_draft, created, status) in [
@@ -1140,7 +1172,7 @@ fn cook_task_proof_decides_closes_or_refs_and_draft_state_together() {
             verified,
             false,
             complete,
-            Some((true, "Refs #3678")),
+            Some((true, "Refs #3678\n\n<a id=\"cook-run\"></a>")),
             Kind::Refs,
             "Closes #3678",
             true,
@@ -1150,7 +1182,7 @@ fn cook_task_proof_decides_closes_or_refs_and_draft_state_together() {
             Some(Repro::FailedOnCandidate),
             false,
             None,
-            Some((false, "Closes #3678")),
+            Some((false, "Closes #3678\n\n<a id=\"cook-run\"></a>")),
             Kind::Closes,
             "Refs #3678",
             false,

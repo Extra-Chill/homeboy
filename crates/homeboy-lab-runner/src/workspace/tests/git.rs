@@ -1256,6 +1256,78 @@ fn git_bundle_materialization_failure_before_install_leaves_destination_absent()
 }
 
 #[test]
+fn git_bundle_install_into_relative_destination_records_object_cache() {
+    // The batch protocol installs into `./git` (#20431). The cache record
+    // runs `git -C "$cache" fetch "$bundle"`, so a relative bundle path
+    // silently failed and every later transfer shipped the full closure.
+    let source = tempfile::tempdir().expect("source");
+    let root = tempfile::tempdir().expect("runner root");
+    git(source.path(), &["init", "-q", "-b", "main"]);
+    git(source.path(), &["config", "user.email", "test@example.com"]);
+    git(source.path(), &["config", "user.name", "Test User"]);
+    fs::write(source.path().join("file.txt"), "file\n").unwrap();
+    git(source.path(), &["add", "."]);
+    git(source.path(), &["commit", "-q", "-m", "file"]);
+    let head = String::from_utf8(
+        Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(source.path())
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+    let bundle = root.path().join("source.bundle");
+    git(
+        source.path(),
+        &["bundle", "create", bundle.to_str().unwrap(), "HEAD"],
+    );
+    let bytes = fs::read(&bundle).unwrap();
+    let cache = root.path().join("cache.git");
+    let command = git_bundle_install_command(
+        "./git",
+        &head,
+        None,
+        "https://github.example.invalid/example-org/source.git",
+        None,
+        false,
+        BundleTransfer {
+            metadata_only: true,
+            sha256: &homeboy_engine_primitives::content_hash::sha256_hex(&bytes),
+            object_cache: &cache.display().to_string(),
+            prerequisites: &[],
+            retain: &[],
+        },
+    );
+    let mut child = Command::new("sh")
+        .args(["-c", &command])
+        .current_dir(root.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start bundle materialization");
+    child
+        .stdin
+        .take()
+        .expect("bundle stdin")
+        .write_all(&bytes)
+        .expect("write bundle");
+    assert!(child.wait().expect("wait").success());
+    let recorded = Command::new("git")
+        .args(["-C", cache.to_str().unwrap(), "rev-parse", "--verify", "-q"])
+        .arg(format!("refs/homeboy/{head}"))
+        .output()
+        .unwrap();
+    assert!(
+        recorded.status.success(),
+        "the object cache must record the transferred head"
+    );
+}
+
+#[test]
 fn git_materialization_dirty_guard_refuses_by_default_and_warns_on_override() {
     for allow_dirty in [false, true] {
         let command = materialize_git_command(

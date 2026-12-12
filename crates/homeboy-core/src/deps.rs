@@ -1182,16 +1182,19 @@ fn ensure_safe_download_cache_root(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        if metadata.uid() != unsafe { libc::geteuid() }
-            || metadata.permissions().mode() & 0o022 != 0
-        {
+        if metadata.uid() != unsafe { libc::geteuid() } {
             return Err(Error::internal_io(
-                "Dependency download cache is not runner-owned or is writable by others"
-                    .to_string(),
+                "Dependency download cache is not runner-owned".to_string(),
                 None,
             ));
         }
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).map_err(io_error)?;
+        // A runner-owned root created with the default umask (an older
+        // `create_dir_all`) is tightened rather than refused: refusing made
+        // every lock fail and every install silently bypass the cache (#20431).
+        if metadata.permissions().mode() & 0o077 != 0 {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+                .map_err(io_error)?;
+        }
     }
     Ok(())
 }
