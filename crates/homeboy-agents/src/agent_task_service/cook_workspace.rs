@@ -2092,6 +2092,14 @@ pub(super) fn rebind_baseline_continuation_workspace(
     options: &mut CookRequest,
     continuation_plan: &AgentTaskPlan,
 ) -> Result<()> {
+    if let (Some(root), Some(handle)) = (
+        continuation_plan.metadata["cook_provision"]["published_workspace"]["root"].as_str(),
+        continuation_plan.metadata["cook_provision"]["published_workspace"]["handle"].as_str(),
+    ) {
+        options.workspace.source_worktree_path = Some(root.into());
+        options.workspace.to_worktree = handle.to_string();
+        return Ok(());
+    }
     let baseline_bound_continuation = continuation_plan.tasks.first().is_some_and(|task| {
         task.inputs
             .pointer("/cook_loop/artifact_provenance/source_run_id")

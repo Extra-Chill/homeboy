@@ -51,6 +51,15 @@ backfilled.
 | `Blocked` | The previous `recover` performed this same step from this same state with no change. | Nothing; names the blocker so recovery cannot loop. |
 | `None` | Nothing is legal (in flight, live driver, settled, incomplete review form, ...). | Nothing; `reason` says what is required. |
 
+## Reworking a published Cook
+
+Ship repair, review feedback, and recovery retries share retry admission. If the
+recorded checkout has been removed, admission uses the native Cook worktree
+provider to rebuild it from the PR head, falling back to the recorded candidate
+commit. The successor binds the rebuilt checkout without changing the original
+recipe. If the source cannot be recovered, planning and admission report
+`published_workspace_missing` instead of reserving an attempt that cannot start.
+
 ## Partial publication
 
 For a green candidate whose agent declared `completion: incomplete`, run:

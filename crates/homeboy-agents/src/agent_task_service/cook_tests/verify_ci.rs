@@ -98,6 +98,7 @@ esac
     .unwrap();
     let store = test_lifecycle_store();
     let worktree = home.path().join("published-worktree");
+    std::fs::create_dir(&worktree).unwrap();
     store
         .record_promotion(
             &first,
