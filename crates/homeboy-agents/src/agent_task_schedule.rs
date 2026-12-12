@@ -22,6 +22,14 @@ mod plan {
     pub const AGENT_TASK_PLAN_SCHEMA: &str = "homeboy/agent-task-plan/v1";
     pub const AGENT_TASK_AGGREGATE_SCHEMA: &str = "homeboy/agent-task-aggregate/v1";
 
+    /// Exact checkout base selected when a Cook delivery repair is reserved.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct DeliveryRepairBase {
+        pub sha: String,
+        pub branch: String,
+    }
+
     #[derive(Debug, Clone, PartialEq)]
     pub struct AgentTaskPlan {
         pub schema: String,
@@ -34,6 +42,7 @@ mod plan {
         pub services: Vec<AgentTaskManagedService>,
         pub options: AgentTaskScheduleOptions,
         pub metadata: Value,
+        pub delivery_repair_base: Option<DeliveryRepairBase>,
         pub workspace_identity: Option<WorkspaceIdentity>,
         pub workspace_lifecycle_revision: u64,
         pub workspace_owner_lease: Option<WorkspaceOwnerLease>,
@@ -53,6 +62,7 @@ mod plan {
                 services: Vec::new(),
                 options: AgentTaskScheduleOptions::default(),
                 metadata: Value::Null,
+                delivery_repair_base: None,
                 workspace_identity: None,
                 workspace_lifecycle_revision: 0,
                 workspace_owner_lease: None,
@@ -140,6 +150,7 @@ mod plan {
                 services,
                 options,
                 metadata,
+                delivery_repair_base: None,
                 workspace_identity: None,
                 workspace_lifecycle_revision: 0,
                 workspace_owner_lease: None,
@@ -170,6 +181,7 @@ mod plan {
             let mut canonical = Self::from_homeboy_plan(self.homeboy_plan);
             // Workspace authority is plan-level durable state, not a step input.
             // Keep it through the generic Homeboy-plan normalization projection.
+            canonical.delivery_repair_base = self.delivery_repair_base;
             canonical.workspace_identity = self.workspace_identity;
             canonical.workspace_lifecycle_revision = self.workspace_lifecycle_revision;
             canonical.workspace_owner_lease = self.workspace_owner_lease;
@@ -313,6 +325,8 @@ mod plan {
         #[serde(default, skip_serializing_if = "Value::is_null")]
         metadata: Value,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        delivery_repair_base: Option<DeliveryRepairBase>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         workspace_identity: Option<WorkspaceIdentity>,
         #[serde(default)]
         workspace_lifecycle_revision: u64,
@@ -342,6 +356,7 @@ mod plan {
                 services: self.services,
                 options: self.options,
                 metadata: self.metadata,
+                delivery_repair_base: self.delivery_repair_base,
                 workspace_identity: self.workspace_identity,
                 workspace_lifecycle_revision: self.workspace_lifecycle_revision,
                 workspace_owner_lease: self.workspace_owner_lease,
@@ -365,6 +380,7 @@ mod plan {
                 services: plan.services.clone(),
                 options: plan.options.clone(),
                 metadata: plan.metadata.clone(),
+                delivery_repair_base: plan.delivery_repair_base.clone(),
                 workspace_identity: plan.workspace_identity.clone(),
                 workspace_lifecycle_revision: plan.workspace_lifecycle_revision,
                 workspace_owner_lease: plan.workspace_owner_lease.clone(),

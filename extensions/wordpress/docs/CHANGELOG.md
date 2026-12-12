@@ -2,6 +2,11 @@
 
 All notable changes to the **wordpress** extension will be documented in this file.
 
+## [4.2.3] - 2026-12-12
+
+### Fixed
+- hydrate sibling validation dependencies before host smokes
+
 ## [4.2.2] - 2026-12-11
 
 ### Fixed

@@ -186,6 +186,10 @@ pub enum AgentTaskCommand {
     /// Read-only: why a failed run failed (root cause, causal chain, next actions).
     ///
     /// Next actions are derived from the failure classification, not from prose.
+    #[command(arg(clap::Arg::new("diagnose_json")
+        .long("json")
+        .action(clap::ArgAction::SetTrue)
+        .help("Print the JSON envelope even when stdout is a terminal")))]
     Diagnose(DiagnoseArgs),
     /// Terminal stop: mark a queued or stale-running run cancelled; nothing resumes it.
     ///

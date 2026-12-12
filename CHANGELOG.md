@@ -4,6 +4,29 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.552.0] - 2026-12-12
+
+### Added
+- recover repairs a target-move conflict or red re-verification instead of looping on publish
+
+### Fixed
+- derive component test deadlines from the gate budget
+
+## [0.551.1] - 2026-12-12
+
+### Fixed
+- match repro gates with the bound base SHA
+
+## [0.551.0] - 2026-12-11
+
+### Added
+- wait for --after prerequisites before a Cook starts
+
+## [0.550.0] - 2026-12-11
+
+### Added
+- pin mixed external and monorepo releases in one set
+
 ## [0.549.0] - 2026-12-11
 
 ### Added

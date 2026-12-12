@@ -363,14 +363,20 @@ impl BaselineFacts {
             invalid_declaration: gate.failure_evidence.as_ref().is_some_and(|evidence| {
                 evidence.classification == crate::agent_task_gate::AgentTaskGateFailureClassification::GateDeclaration
             }),
-            output_tail: format!("{}\n{}", gate.stdout, gate.stderr)
-                .chars()
-                .rev()
-                .take(4096)
-                .collect::<String>()
-                .chars()
-                .rev()
-                .collect(),
+            output_tail: {
+                let tail: String = format!("{}\n{}", gate.stdout, gate.stderr)
+                    .chars()
+                    .rev()
+                    .take(4096)
+                    .collect::<String>()
+                    .chars()
+                    .rev()
+                    .collect();
+                match &gate.failure_evidence {
+                    Some(evidence) if gate.exit_code == 124 => format!("{}\n{tail}", evidence.summary),
+                    _ => tail,
+                }
+            },
         }
     }
 
@@ -836,7 +842,7 @@ fn admission_gate_key(
     command: Option<&String>,
     visible: bool,
 ) -> String {
-    let input = serde_json::json!([
+    let mut input = serde_json::json!([
         identity,
         base_sha,
         command,
@@ -855,6 +861,14 @@ fn admission_gate_key(
         visible,
         gates.private_gate_reveal,
     ]);
+    if command.is_some_and(|command| crate::agent_task_gate::is_component_review_test(command)) {
+        // Fixed-budget test observations cannot admit or refuse a gate with
+        // the new derived deadline, even when its outer budget is unchanged.
+        input
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!("derived-review-test-budget"));
+    }
     format!(
         "gate-admission-{:x}",
         Sha256::digest(input.to_string().as_bytes())

@@ -1945,6 +1945,79 @@ pub(super) fn declared_supervision(
 
 #[cfg(unix)]
 #[test]
+fn component_review_test_gate_uses_cook_budget_and_preserves_environment_override() {
+    use homeboy_engine_primitives::test_execution::{REVIEW_TEST_DEADLINE_ENV, SUITE_TIMEOUT_ENV};
+
+    let workspace = tempfile::tempdir().expect("workspace");
+    homeboy_test_support::write_executable(
+        workspace.path().join("homeboy"),
+        format!("#!/bin/sh\ntest \"$*\" = '--placement local review test fixture --path .' || exit 97\nprintf '%s %s' \"${SUITE_TIMEOUT_ENV}\" \"${REVIEW_TEST_DEADLINE_ENV}\"\n"),
+        0o755,
+    )
+    .expect("review test fixture");
+    let runtime = tempfile::tempdir().expect("runtime");
+    let command = "homeboy --placement local review test fixture --path .";
+    let budget = Duration::from_secs(5400);
+    let supervision = GateSupervision {
+        timeout: budget,
+        ..declared_supervision(false, Duration::ZERO)
+    };
+    let mut environment = AgentTaskGateEnvironmentPolicy {
+        mode: AgentTaskGateEnvironmentMode::Replace,
+        ..Default::default()
+    };
+    environment.variables.insert(
+        "PATH".to_string(),
+        format!("{}:/bin", workspace.path().display()),
+    );
+
+    for override_seconds in [None, Some(42)] {
+        if let Some(seconds) = override_seconds {
+            environment
+                .variables
+                .insert(SUITE_TIMEOUT_ENV.into(), seconds.to_string());
+        }
+        let baseline = run_gate_command_with_timeout(
+            workspace.path(),
+            1,
+            command,
+            AgentTaskGateVisibility::Visible,
+            AgentTaskGateRevealPolicy::FullEvidence,
+            runtime.path(),
+            budget,
+            &environment,
+            &[],
+        )
+        .expect("base execution");
+        let candidate = run_gate_command_with_supervision(
+            workspace.path(),
+            1,
+            command,
+            AgentTaskGateVisibility::Visible,
+            AgentTaskGateRevealPolicy::FullEvidence,
+            Some(runtime.path()),
+            Some(&supervision),
+            &environment,
+            &[],
+        )
+        .expect("candidate execution");
+        assert_eq!(baseline.exit_code, 0);
+        assert_eq!(candidate.exit_code, 0);
+        assert_eq!(candidate.stdout, baseline.stdout);
+        let (suite, review) = baseline.stdout.split_once(' ').expect("exported budgets");
+        let suite = suite.parse::<u64>().unwrap();
+        let review = review.parse::<u64>().unwrap();
+        assert!(review > 1800 && review < budget.as_secs());
+        if let Some(seconds) = override_seconds {
+            assert_eq!(suite, seconds);
+        } else {
+            assert!(suite > 1500 && suite < review);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn declared_candidate_and_baseline_replay_identical_argv_deadline_and_outcomes() {
     for (exit_code, outcome) in [
         (

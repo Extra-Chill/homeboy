@@ -496,6 +496,29 @@ prompt Cook. Manifest prompts can appear in preview output and workflow records;
 keep credentials out of them. The `prepare` step still resolves and shares the
 base, while the manifest supplies the fan-out items directly.
 
+### Prerequisites (`--after`)
+
+`agent-task cook --after <ref>` (repeatable) admits the Cook now and starts it
+only once every prerequisite is satisfied:
+
+| Reference | Satisfied when | Blocks the Cook when |
+|---|---|---|
+| Pull request URL (`https://github.com/o/r/pull/<n>`) | it merges | it closes unmerged |
+| Issue URL (`https://github.com/o/r/issues/<n>`) | it closes as completed | it closes as not planned or duplicate |
+| Homeboy run or Cook id | it succeeds | it fails, is cancelled, or does not exist |
+
+The Cook keeps its durable id while it waits. It waits before it compiles its
+plan, resolves its base, or asks for capacity, so it starts on the base tip that
+carries its prerequisites and holds no Lab capacity while waiting. `agent-task
+status <id>` reports `state: waiting` and lists the unmet prerequisites under
+`prerequisites`. A prerequisite that fails terminally stops the Cook as blocked
+with the reason. `--after-timeout <seconds>` also blocks a Cook whose
+prerequisites are not all satisfied in time. Checks run every 60 seconds by
+default; set `HOMEBOY_COOK_PREREQUISITE_POLL_SECONDS` to change that.
+
+`fanout cook-batch --after <ref>` applies to every child. A manifest item's
+`"after": ["<ref>", ...]` adds prerequisites for that child only.
+
 Cook and cook-batch share the same provider, model, evidence, attempt and gate
 options. Batch forwards explicitly supplied options unchanged to each child;
 relative verification-file paths are anchored at the operator's working directory.
@@ -1689,9 +1712,13 @@ A `baseline_red` stop during base admission is different: Cook has stopped dispa
 
 If the recorded destination for a rebased PR continuation is back at the exact, clean PR head it started from, recovery reapplies the attempt's harvested candidate before running gates. It does not reset a dirty destination or a destination that moved to another branch or commit.
 
+A recorded delivery conflict or a red re-verification on a moved publication target starts a repair attempt with the retained blocker as feedback. That attempt keeps the Cook's gates and uses the exact target tip that produced the verdict; a harvest replay conflict instead uses the recorded Cook base. If re-verification could not reach a verdict, recovery retries publication, but the no-progress guard stops an unchanged repeat.
+
 Lab Cook hydrates the workspace base on its placement runner before starting the provider. A deterministic install failure stops the Cook as `dependency_hydration_failed`; `diagnose` includes the package manager's error output. When dependency inputs and the runner toolchain match, the provider workspace and gates can reuse the installed outputs. If dependency setup fails deterministically during a gate, Cook stops automatic re-gating without judging the candidate. To verify the preserved candidate on a different environment, run `homeboy agent-task recover <run> --regate --placement local`.
 
 A wall-clock timeout names the effective limit and its source and suggests a higher `--gate-timeout-seconds` value. To re-run the timed-out gate on the preserved candidate, pass that higher limit to `homeboy agent-task recover <run> --regate`; replaying the same or a lower limit is refused. For future Cooks, set `agent_task.gate_timeout_seconds` in the component config.
+
+Cook's component `review test` gates derive the suite budget and review setup deadline from the effective gate limit, leaving time for setup and reporting. An explicit `HOMEBOY_TEST_TIMEOUT_SECONDS` in the gate environment overrides the derived suite budget, not the outer gate limit. When the suite exhausts its own budget, status and diagnose report that budget.
 
 An admitted recovery (including `--regate`) names its controller daemon step job, not an undecided placement. `status` includes `recovery_step` with the intent, job, step, state and exit code; a failure before any new gates start is shown as the current blocker instead of being hidden behind the candidate's original gates. `diagnose` includes the same execution as `recovery_attempt` and prioritizes its recorded failure. While a step is in flight, `recovery_step.progress` carries the latest lines of the step job's own log (`latest`, `recent_lines`, `log_path`), such as the gate run in flight and the verdicts of finished runs, and `diagnose` summarizes the step with its latest line, so a long regate does not look hung. In-flight steps direct the operator to status/watch; admission is not proof that the gates passed.
 
@@ -1825,6 +1852,12 @@ failure classification, and the declared artifacts that were not produced. It
 publishes the actionable fields (`run`, `refs`, `next_actions`, `artifacts`,
 `evidence`) on the command-result envelope. `data.next_commands` is the
 command-only projection.
+
+For a run, `diagnose` shows a plain-text summary, a short causal chain when
+available, and runnable `Next:` commands when stdout is a terminal. Use
+`--human` to request that report when piping or redirecting stdout. The default
+for non-terminal stdout is JSON; `diagnose --json` forces JSON on a terminal,
+and `--output ./diagnosis.json` keeps JSON on stdout and writes it to the file.
 
 Diagnosis classifies failures from recorded evidence and never reruns gates.
 `gates` lists each failed gate once, rejecting gate first, with its label,

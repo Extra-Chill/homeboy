@@ -180,6 +180,7 @@ fn record_resolution(
             next_action: None,
             cause: None,
             evidence: super::cook_delivery::RECORDED_BLOCKER_EVIDENCE.to_string(),
+            target_move: None,
             output: None,
         },
     )?;

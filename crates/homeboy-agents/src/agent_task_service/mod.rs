@@ -181,7 +181,7 @@ pub use cook_recovery::{
     STORE_BUSY_CODE,
 };
 #[cfg(test)]
-pub(crate) use cook_recovery::{cook_recovery_step, recorded_base_conflict, CookRecoveryInputs};
+pub(crate) use cook_recovery::{cook_recovery_step, CookRecoveryInputs};
 pub use cook_task_pr::COOK_TASK_PR_FIELDS;
 
 /// Observe the local controller daemon with the one freshness report

@@ -236,6 +236,10 @@ fn status_once(args: StatusArgs) -> CmdResult<Value> {
         }
     }
     attach_runner_skew(&mut value);
+    super::prerequisites::attach_cook_prerequisites(
+        &mut value,
+        super::prerequisites::read_cook_prerequisites(&cook_id),
+    );
     // A queued local gate names its host-wide queue standing (#18555), with
     // the same fields the Lab step queue publishes.
     let local = homeboy::core::local_gate_admission::snapshot().unwrap_or(Value::Null);

@@ -20825,6 +20825,188 @@ fn gated_policy_failure_candidate_publishes_instead_of_retrying() {
 }
 
 #[test]
+fn cook_recovery_repairs_a_recorded_target_move_conflict_on_its_tip() {
+    use crate::agent_task_feedback::CookFeedbackStore;
+    use crate::agent_task_finalization::{PublicationTarget, PublicationTargetKind, TargetMove};
+    use crate::agent_task_service::CookRecoveryStep;
+
+    struct RepairExecutor(String, Arc<AtomicUsize>);
+    impl AgentTaskExecutorAdapter for RepairExecutor {
+        fn execute(
+            &self,
+            request: AgentTaskRequest,
+            context: crate::agent_task_schedule::AgentTaskExecutionContext,
+        ) -> crate::agent_task::AgentTaskOutcome {
+            let root = request.workspace.root.as_deref().unwrap();
+            assert_eq!(
+                homeboy_test_support::git::output(root, &["rev-parse", "HEAD"]),
+                self.0
+            );
+            assert!(request.instructions.contains("conflict.txt"));
+            assert!(request.instructions.contains(&self.0));
+            std::fs::write(
+                std::path::Path::new(root).join("conflict.txt"),
+                "repaired\n",
+            )
+            .unwrap();
+            self.1.fetch_add(1, Ordering::SeqCst);
+            ImmediateSuccessExecutor.execute(request, context)
+        }
+    }
+
+    homeboy_core::test_support::with_isolated_home(|_| {
+        let repo = tempfile::tempdir().unwrap();
+        let git = homeboy_test_support::git::GitFixture::new(repo.path());
+        let run_git = |args: &[&str]| homeboy_test_support::git::output(repo.path(), args);
+        git.run(&["init", "--initial-branch=main"]);
+        run_git(&["config", "user.name", "Fixture"]);
+        run_git(&["config", "user.email", "fixture@example.com"]);
+        std::fs::write(repo.path().join("conflict.txt"), "old\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "base"]);
+        let base = run_git(&["rev-parse", "HEAD"]);
+        std::fs::write(repo.path().join("conflict.txt"), "candidate\n").unwrap();
+        run_git(&["commit", "-am", "candidate"]);
+        let candidate = run_git(&["rev-parse", "HEAD"]);
+        let tree = run_git(&["rev-parse", "HEAD^{tree}"]);
+        run_git(&["checkout", "--detach", &base]);
+        std::fs::write(repo.path().join("conflict.txt"), "upstream\n").unwrap();
+        run_git(&["commit", "-am", "advance target"]);
+        let tip = run_git(&["rev-parse", "HEAD"]);
+        run_git(&["branch", "-f", "main", &tip]);
+        run_git(&["remote", "add", "origin", "."]);
+        let destination = repo.path().join("destination");
+        run_git(&[
+            "worktree",
+            "add",
+            "-b",
+            "cook",
+            destination.to_str().unwrap(),
+            &candidate,
+        ]);
+
+        let cook_id = "cook-target-conflict";
+        let mut options = batch_cook_options(cook_id, Arc::new(AcceptedDetachedAttemptDispatcher));
+        options.retry_policy.max_attempts = 2;
+        options.workspace.task_base_sha = Some(base.clone());
+        options.workspace.source_worktree_path = Some(destination.clone());
+        options.workspace.to_worktree = destination.display().to_string();
+        options.identity.initial_plan.tasks[0].workspace.root =
+            Some(options.workspace.to_worktree.clone());
+        options.gates.verify.push("test -f conflict.txt".into());
+        let run_id = &options.identity.initial_run_id;
+        persist_initial_recipe(&options).unwrap();
+        super::super::materialize_initial_cook_attempt(&options).unwrap();
+        seed_substantive_candidate_aggregate(
+            run_id, &options.identity.initial_plan, &repo.path().join(".git/candidate.patch"),
+            "diff --git a/conflict.txt b/conflict.txt\n--- a/conflict.txt\n+++ b/conflict.txt\n@@ -1 +1 @@\n-old\n+candidate\n",
+        );
+        let mut promotion = promotion_with_existing_path(run_id, &destination);
+        promotion.candidate = Some(crate::agent_task::AgentTaskCandidate {
+            base_sha: base,
+            candidate_sha: candidate.clone(),
+            tree_sha: tree,
+        });
+        agent_task_lifecycle::record_promotion(run_id, serde_json::to_value(promotion).unwrap())
+            .unwrap();
+        let error = TargetMove::Conflict {
+            tip: tip.clone(),
+            paths: vec!["conflict.txt".into()],
+        }
+        .refusal(
+            &PublicationTarget {
+                kind: PublicationTargetKind::BaseBranch,
+                branch: "main".into(),
+                live_sha: Some(tip.clone()),
+                behind_by: Some(1),
+                ahead: Some(0),
+            },
+            &candidate,
+            run_id,
+        )
+        .unwrap();
+        let store = test_lifecycle_store();
+        store
+            .record_cook_delivery_blocker(
+                run_id,
+                super::super::CookDeliveryBlocker::from_target_move(&error).unwrap(),
+            )
+            .unwrap();
+        let (report, code) = super::super::recover_cook(
+            cook_id,
+            Default::default(),
+            &crate::recovery_action::ControlPlaneRecoveryPerformer,
+        )
+        .unwrap();
+        assert_eq!(report.step, CookRecoveryStep::Repair);
+        assert_eq!(code, 0, "{:?}", report.failure);
+        let findings = CookFeedbackStore::new(store.data_root())
+            .list(cook_id)
+            .unwrap();
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].candidate_sha, candidate);
+        assert!(findings[0].text.contains("conflict.txt"));
+        assert!(findings[0].text.contains(&tip));
+
+        let recipe = super::super::load_recipe(cook_id).unwrap();
+        let successor = &recipe.attempts[1];
+        assert_eq!(
+            successor.plan.tasks[0].inputs["cook_loop"]["source_run_id"],
+            *run_id
+        );
+        let successor_record = store.read_record(&successor.run_id).unwrap();
+        let pin = successor_record
+            .delivery_repair_base()
+            .expect("reserved repair base");
+        assert_eq!(pin.sha, tip);
+        assert_eq!(pin.branch, "main");
+        assert_eq!(successor.plan.delivery_repair_base.as_ref(), Some(pin));
+        assert!(store
+            .read_record(run_id)
+            .unwrap()
+            .delivery_repair_base()
+            .is_none());
+        let executed = Arc::new(AtomicUsize::new(0));
+        let exit = execute_reserved_retry_fixture(
+            &successor.run_id,
+            Arc::new(RepairExecutor(tip.clone(), Arc::clone(&executed))),
+        );
+        assert_eq!(
+            exit,
+            0,
+            "{}",
+            store.read_record(&successor.run_id).unwrap().metadata["cook_controller_failure"]
+        );
+        assert_eq!(
+            executed.load(Ordering::SeqCst),
+            1,
+            "{:?}",
+            store.read_record(&successor.run_id).unwrap().metadata["cook_controller_failure"]
+        );
+        assert_eq!(
+            recipe.finalization["task_base_sha"],
+            options.workspace.task_base_sha.unwrap()
+        );
+        assert_eq!(
+            super::super::cook_recipe::reconstruct_options_without_dispatcher(&recipe)
+                .unwrap()
+                .gates
+                .verify,
+            options.gates.verify
+        );
+        assert_eq!(
+            homeboy_test_support::git::output(&destination, &["rev-parse", "HEAD"]),
+            tip
+        );
+        let repaired = super::super::persisted_promotion_for_attempt(&successor.run_id)
+            .unwrap()
+            .unwrap();
+        assert!(repaired.applied_with_passing_verdict());
+        assert_eq!(repaired.candidate.unwrap().base_sha, tip);
+    });
+}
+
+#[test]
 fn gated_candidate_feedback_recovery_reserves_a_revision_or_names_the_handoff() {
     use crate::agent_task_feedback::{CookFeedbackStore, FeedbackState};
     use crate::agent_task_service::CookRecoveryStep;

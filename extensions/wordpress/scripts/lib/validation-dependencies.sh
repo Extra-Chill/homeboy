@@ -21,6 +21,7 @@ set -euo pipefail
 # Header deps are resolved through the same chain by slug.
 
 homeboy_get_validation_dependencies_raw() {
+    local expression='.validation_dependencies // .depends_on // null'
     if ! type homeboy_setting_json >/dev/null 2>&1; then
         local settings_helper="${HOMEBOY_RUNTIME_SETTINGS_HELPER:-}"
         if [ -z "$settings_helper" ]; then
@@ -28,16 +29,28 @@ homeboy_get_validation_dependencies_raw() {
             if [ -z "$shared_lib_dir" ] && [ -n "${HOMEBOY_EXTENSION_PATH:-}" ] && [ -d "${HOMEBOY_EXTENSION_PATH}/../scripts/lib" ]; then
                 shared_lib_dir="$(cd "${HOMEBOY_EXTENSION_PATH}/../scripts/lib" && pwd)"
             fi
-            shared_lib_dir="${shared_lib_dir:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../scripts/lib" && pwd)}"
-            # shellcheck source=../../../scripts/lib/runtime-helper-resolver.sh
-            source "${shared_lib_dir}/runtime-helper-resolver.sh"
-            settings_helper="$(homeboy_runtime_helper "${shared_lib_dir%/scripts/lib}" HOMEBOY_RUNTIME_SETTINGS_HELPER settings.sh)" || return 1
+            shared_lib_dir="${shared_lib_dir:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../scripts/lib" 2>/dev/null && pwd)}" || shared_lib_dir=''
+            if [ -n "$shared_lib_dir" ] && [ -f "${shared_lib_dir}/runtime-helper-resolver.sh" ]; then
+                # shellcheck source=../../../scripts/lib/runtime-helper-resolver.sh
+                source "${shared_lib_dir}/runtime-helper-resolver.sh"
+                settings_helper="$(homeboy_runtime_helper "${shared_lib_dir%/scripts/lib}" HOMEBOY_RUNTIME_SETTINGS_HELPER settings.sh 2>/dev/null)" || settings_helper=''
+            fi
         fi
-        # shellcheck source=/dev/null
-        source "$settings_helper"
+        if [ -f "$settings_helper" ]; then
+            # shellcheck source=/dev/null
+            source "$settings_helper"
+        fi
     fi
 
-    homeboy_setting_json validation_dependencies 'null' '.validation_dependencies // .depends_on // null'
+    if type homeboy_setting_json >/dev/null 2>&1; then
+        homeboy_setting_json validation_dependencies 'null' "$expression"
+    elif [ -n "${HOMEBOY_SETTINGS_JSON:-}" ]; then
+        # Direct runners may have the settings payload without the core helper.
+        # Keep declared dependencies strict, rather than dropping the payload.
+        jq -c "$expression" <<< "$HOMEBOY_SETTINGS_JSON" 2>/dev/null || printf 'null\n'
+    else
+        printf 'null\n'
+    fi
 }
 
 homeboy_normalize_validation_dependencies() {
@@ -1357,7 +1370,7 @@ homeboy_resolve_validation_dependency_paths() {
     # take priority over auto-discovered header slugs so alternate checkouts can
     # replace the canonical local component path.
     local settings_raw
-    settings_raw=$(homeboy_get_validation_dependencies_raw)
+    settings_raw=$(homeboy_get_validation_dependencies_raw) || return 1
     if [ -n "$settings_raw" ]; then
         local settings_deps
         settings_deps=$(homeboy_normalize_validation_dependencies "$settings_raw")
@@ -2122,9 +2135,8 @@ homeboy_export_validation_dependency_paths() {
     existing_paths=$(homeboy_translate_validation_dependency_paths "${HOMEBOY_WORDPRESS_DEPENDENCY_PATHS:-}")
     local resolved_paths
     if ! resolved_paths=$(HOMEBOY_SUPPRESS_DEPENDENCY_RESOLUTION_LOG=1 homeboy_resolve_validation_dependency_paths "$plugin_path"); then
-        # The resolver already printed which dependency failed and why.
-        # Propagate so the calling runner fails the phase with that reason
-        # rather than running a test suite against a partial plugin graph.
+        # Keep a setup diagnostic even when another test phase runs and passes.
+        echo "Error: WordPress validation dependency hydration failed during dependency resolution." >&2
         return 1
     fi
     resolved_paths=$(homeboy_translate_validation_dependency_paths "$resolved_paths")

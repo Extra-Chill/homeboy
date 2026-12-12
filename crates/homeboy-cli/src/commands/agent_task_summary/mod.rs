@@ -53,7 +53,7 @@ pub(crate) fn render_agent_task_summary(
             cook_lines::status(payload).or_else(|| render_batch_status_summary(payload))
         }
         AgentTaskSummaryKind::List => cook_lines::list(payload),
-        AgentTaskSummaryKind::Diagnose => render_baseline_stop_diagnosis(payload),
+        AgentTaskSummaryKind::Diagnose => render_diagnosis(payload),
         AgentTaskSummaryKind::Logs => render_logs_summary(payload),
         AgentTaskSummaryKind::Review => render_review_summary(payload),
         AgentTaskSummaryKind::Providers => render_providers_summary(payload),
@@ -1676,10 +1676,47 @@ fn recorded_gate_and_hydration_lines(payload: &Value) -> Vec<String> {
     lines
 }
 
-fn render_baseline_stop_diagnosis(payload: &Value) -> Option<String> {
-    let remedy = string_value(payload, &["baseline_stop_remedy"])?;
+fn render_diagnosis(payload: &Value) -> Option<String> {
     let summary = string_value(payload, &["summary"])?;
-    Some(format!("{summary}\nNext: {remedy}"))
+    if let Some(remedy) = string_value(payload, &["baseline_stop_remedy"]) {
+        return Some(format!("{summary}\nNext: {remedy}"));
+    }
+    let mut lines = vec![summary.to_string()];
+    if let Some(class) = string_value(payload, &["root_cause", "class"]) {
+        if !summary.contains(class) {
+            lines.push(format!("Root cause: {class}"));
+        }
+    }
+    if let Some(chain) = payload["causal_chain"]
+        .as_array()
+        .filter(|chain| !chain.is_empty())
+    {
+        const VISIBLE_STEPS: usize = 3;
+        lines.push("Causal chain:".to_string());
+        for step in chain.iter().take(VISIBLE_STEPS) {
+            let task = step["task_id"].as_str().unwrap_or("unknown");
+            let status = step["status"].as_str().unwrap_or("unknown");
+            let detail = step["phase"]
+                .as_str()
+                .or(step["failure_classification"].as_str());
+            lines.push(match detail {
+                Some(detail) => format!("  {task}: {status} ({detail})"),
+                None => format!("  {task}: {status}"),
+            });
+        }
+        if chain.len() > VISIBLE_STEPS {
+            lines.push(format!("  … {} more", chain.len() - VISIBLE_STEPS));
+        }
+    }
+    for command in payload["next_commands"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        lines.push(format!("Next: {command}"));
+    }
+    Some(lines.join("\n"))
 }
 
 pub(crate) fn baseline_stop_output_lines(blocker: &Value) -> Vec<String> {

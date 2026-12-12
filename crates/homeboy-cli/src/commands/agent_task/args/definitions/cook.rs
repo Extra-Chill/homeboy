@@ -15,7 +15,12 @@ use homeboy::agents::agent_task_gate::{
     AgentTaskGateRevealPolicy, AgentTaskGateToolchainRequirement, AgentTaskGateVisibility,
     VerifyGateOptions,
 };
+use homeboy::agents::agent_task_prerequisites::CookPrerequisite;
 use homeboy::agents::agent_task_scheduler::AgentTaskCandidateCompletionPolicy;
+
+fn parse_cook_prerequisite(value: &str) -> Result<CookPrerequisite, String> {
+    CookPrerequisite::parse(value)
+}
 
 use super::super::super::super::agent_task_dispatch::DispatchArgs;
 use super::super::super::review;
@@ -59,6 +64,20 @@ pub struct CookOptionValues {
     /// Publish a non-empty candidate as a draft PR when every attempt fails a deterministic gate.
     #[arg(long)]
     pub publish_incomplete_draft: bool,
+    /// Start the Cook only after this prerequisite: a pull request URL
+    /// (satisfied when merged), an issue URL (satisfied when closed as
+    /// completed), or a Homeboy run or Cook id (satisfied when it succeeds).
+    /// The Cook is admitted now and waits, reported by `agent-task status`;
+    /// once every prerequisite is satisfied it resolves its base and starts.
+    /// A prerequisite that fails terminally (PR closed unmerged, issue closed
+    /// as not planned, run failed) stops the Cook as blocked. Repeatable.
+    #[arg(long = "after", value_name = "REF", value_parser = parse_cook_prerequisite)]
+    pub after: Vec<CookPrerequisite>,
+    /// Stop a Cook as blocked when its --after prerequisites are not all
+    /// satisfied within SECONDS. Without it the Cook waits until they are
+    /// satisfied or one fails.
+    #[arg(long = "after-timeout", value_name = "SECONDS")]
+    pub after_timeout_seconds: Option<u64>,
     #[command(flatten)]
     pub gates: VerifyGateArgs,
     #[command(flatten)]
@@ -1391,6 +1410,8 @@ mod tests {
             ("gate-input", gate_input.as_str()),
             ("isolate-gate-home", "false"), ("isolate-gate-xdg", "false"),
             ("self-review", "fixture-reviewer"),
+            ("after", "https://github.com/Extra-Chill/homeboy/pull/20586"),
+            ("after-timeout", "3600"),
         ].into_iter().collect::<BTreeMap<_, _>>();
         let command = CookOptionValues::augment_args(clap::Command::new("shared"));
         // Gate inputs are admitted into the data root that HOME selects, once

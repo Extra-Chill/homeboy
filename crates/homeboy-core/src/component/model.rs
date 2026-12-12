@@ -117,6 +117,12 @@ pub struct Component {
     pub aliases: Vec<String>,
     #[serde(default)]
     pub local_path: String,
+    /// Runtime-only checkout retained for release changelog reads, not builds.
+    #[serde(skip)]
+    pub release_source_checkout: Option<String>,
+    /// Runtime-only component directory relative to the release repository root.
+    #[serde(skip)]
+    pub release_source_subpath: Option<String>,
     #[serde(default)]
     pub remote_path: String,
     /// Lifecycle state. `Active` (default) means independently deployable;
@@ -307,6 +313,8 @@ impl Component {
             id,
             aliases: Vec::new(),
             local_path,
+            release_source_checkout: None,
+            release_source_subpath: None,
             remote_path,
             lifecycle: ComponentLifecycle::default(),
             bundled_into: None,

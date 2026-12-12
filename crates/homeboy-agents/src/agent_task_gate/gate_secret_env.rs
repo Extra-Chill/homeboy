@@ -103,6 +103,16 @@ pub(crate) fn gate_test_targets(cwd: &Path, argv: &[String]) -> Vec<GateTestTarg
     targets
 }
 
+/// Whether a shell gate invokes `homeboy review test`, including inside a
+/// generated changed-path guard.
+pub(crate) fn is_component_review_test(program: &str) -> bool {
+    let mut found = false;
+    scan_script(Path::new("."), program, &mut |_, words| {
+        found |= test_subcommand(words).is_some_and(|(_, review)| review);
+    });
+    found
+}
+
 /// Extensions explicitly selected by a test gate, including replayed gates.
 pub fn gate_test_extension_ids<'a>(programs: impl IntoIterator<Item = &'a str>) -> Vec<String> {
     let mut ids = BTreeSet::new();
@@ -398,16 +408,22 @@ fn command_targets(cwd: &Path, dir: &Path, words: &[String], targets: &mut Vec<G
 }
 
 fn test_command_args(words: &[String]) -> Option<&[String]> {
+    let (args_start, _) = test_subcommand(words)?;
+    Some(&words[args_start..])
+}
+
+/// Return the arguments' start and whether the command is `review test`.
+fn test_subcommand(words: &[String]) -> Option<(usize, bool)> {
     if program_name(words.first()?) != "homeboy" {
         return None;
     }
     let mut previous_flag = false;
     for (index, word) in words.iter().enumerate().skip(1) {
         if word == "review" && words.get(index + 1).is_some_and(|next| next == "test") {
-            return Some(&words[index + 2..]);
+            return Some((index + 2, true));
         }
         if word == "test" {
-            return Some(&words[index + 1..]);
+            return Some((index + 1, false));
         }
         if word.starts_with('-') {
             previous_flag = !word.contains('=');

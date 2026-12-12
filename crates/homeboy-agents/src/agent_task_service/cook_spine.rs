@@ -456,6 +456,10 @@ fn admit_cook_spine(
     // requiring one here turns an accepted detached retry into a local failure.
     if cook_attempt_needs_execution_with_store(lifecycle_store, &options.identity.initial_run_id)
         && !cook_workspace_lookup_pending(&options.identity.initial_plan)
+        && lifecycle_store
+            .read_record_bounded(&run_id)?
+            .delivery_repair_base()
+            .is_none()
         && (options.provider_transport.attempt_dispatcher.is_none()
             || options.workspace.source_worktree_path.is_some())
     {
@@ -1391,7 +1395,12 @@ pub(super) fn run_cook_spine(
             let execution = (|| {
                 let preparation = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
                     .into_guard("cook.prepare_attempt");
-                let workspace_base = if options.provider_transport.attempt_dispatcher.is_none()
+                let record = lifecycle_store.read_record_bounded(&run_id)?;
+                let repair_snapshot =
+                    super::cook_attempt_workspace::delivery_repair_snapshot(&record, &plan)?;
+                let workspace_base = if let Some(snapshot) = repair_snapshot {
+                    Some(CookWorkspaceBaseValidation::Snapshot(snapshot))
+                } else if options.provider_transport.attempt_dispatcher.is_none()
                     || options.workspace.source_worktree_path.is_some()
                 {
                     super::cook_task_pr::recheck_cook_task_pr(&plan)?;
@@ -1412,14 +1421,7 @@ pub(super) fn run_cook_spine(
                     }
                     None => None,
                 }
-                .or_else(|| {
-                    lifecycle_store
-                        .read_record(&run_id)
-                        .ok()
-                        .and_then(|record| {
-                            record.metadata.get("cook_workspace_base_snapshot").cloned()
-                        })
-                });
+                .or_else(|| record.metadata.get("cook_workspace_base_snapshot").cloned());
                 if options.provider_transport.attempt_dispatcher.is_none() {
                     homeboy_core::cleanup::admit_reconstructable_artifact_work(
                         plan.tasks
@@ -3438,6 +3440,7 @@ fn decide_cook_attempt(
                     )),
                     cause: None,
                     evidence: "/cook_delivery/blocker".to_string(),
+                    target_move: None,
                     output: None,
                 },
             )?;

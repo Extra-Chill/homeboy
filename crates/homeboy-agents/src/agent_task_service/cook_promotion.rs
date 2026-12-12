@@ -522,7 +522,13 @@ fn missing_promotion_source_error(
     )
 }
 
-pub(super) fn cook_candidate_base_sha(options: &CookRequest) -> Option<String> {
+fn cook_candidate_base_sha(
+    options: &CookRequest,
+    record: &agent_task_lifecycle::AgentTaskRunRecord,
+) -> Option<String> {
+    if let Some(base) = record.delivery_repair_base() {
+        return Some(base.sha.clone());
+    }
     options
         .identity
         .initial_plan
@@ -543,6 +549,7 @@ pub(crate) fn promote_attempt_in_store(
     run_id: &str,
 ) -> Result<AgentTaskPromotionReport> {
     let source = promotion_source_in_store(lifecycle_store, run_id)?;
+    let record = lifecycle_store.read_record_bounded(run_id)?;
     let selected_task_id = selected_candidate_task_id_in_store(lifecycle_store, run_id)?;
     let artifact_id = None;
     let repository_integrity_evidence =
@@ -560,7 +567,7 @@ pub(crate) fn promote_attempt_in_store(
                     source_path: None,
                     source_worktree_path: options.workspace.source_worktree_path.clone(),
                     base_ref: Some(options.finalization.base.clone()),
-                    task_base_sha: cook_candidate_base_sha(options),
+                    task_base_sha: cook_candidate_base_sha(options, &record),
                     candidate_ref: None,
                     to_worktree: options.workspace.to_worktree.clone(),
                     task_id: selected_task_id,
@@ -827,7 +834,7 @@ pub fn preflight_cook_promotion_for_observation(
         source_path: None,
         source_worktree_path: options.workspace.source_worktree_path.clone(),
         base_ref: Some(options.finalization.base.clone()),
-        task_base_sha: cook_candidate_base_sha(options),
+        task_base_sha: cook_candidate_base_sha(options, record),
         candidate_ref: None,
         to_worktree: options.workspace.to_worktree.clone(),
         task_id: Some(outcome.task_id.clone()),
@@ -990,6 +997,7 @@ pub(crate) fn promote_or_load_attempt_in_store(
                 )
             })?;
             let source = persisted_promotion_source_in_store(lifecycle_store, &promotion, run_id)?;
+            let record = lifecycle_store.read_record_bounded(run_id)?;
             let observation_store = lifecycle_store.open_observation_initialized()?;
             let resumed = agent_task_lifecycle::with_durable_promotion_progress(
                 lifecycle_store,
@@ -1003,7 +1011,7 @@ pub(crate) fn promote_or_load_attempt_in_store(
                             source_path: None,
                             source_worktree_path: options.workspace.source_worktree_path.clone(),
                             base_ref: Some(options.finalization.base.clone()),
-                            task_base_sha: cook_candidate_base_sha(options),
+                            task_base_sha: cook_candidate_base_sha(options, &record),
                             candidate_ref: None,
                             to_worktree: options.workspace.to_worktree.clone(),
                             // A resumed verification must retain the scheduler-selected
@@ -1038,6 +1046,11 @@ pub(crate) fn promote_or_load_attempt_in_store(
         }
         return Ok(promotion);
     }
+    super::cook_attempt_workspace::align_delivery_repair_destination(
+        lifecycle_store,
+        options,
+        run_id,
+    )?;
     let promotion = promote_attempt_in_store(lifecycle_store, options, run_id)?;
     lifecycle_store.record_promotion(
         run_id,
@@ -3466,7 +3479,17 @@ pub(crate) fn publish_cook_candidate<B: AgentTaskPrFinalizationBackend + ?Sized>
             &mut publish,
         );
     }
-    publish(preflight, None)
+    let result = publish(preflight, None);
+    if !preflight {
+        if let Err(error) = &result {
+            if let Some(blocker) = super::CookDeliveryBlocker::from_target_move(error)
+                .filter(|blocker| blocker.recovery_step().is_some())
+            {
+                lifecycle_store.record_cook_delivery_blocker(&run_id, blocker)?;
+            }
+        }
+    }
+    result
 }
 
 fn resolve_supplied_recovery_review_form(
@@ -6609,7 +6632,7 @@ fn cook_recovery_actions_with_prefix(
 ) -> CookRecoveryActions {
     // The mutating action is never classified here: it is the one recovery
     // step `agent-task recover` performs, rendered as that command.
-    let base_conflict = record.and_then(super::cook_recovery::recorded_base_conflict);
+    let delivery_blocker = record.and_then(super::cook_recovery::recorded_delivery_blocker);
     let step =
         super::cook_recovery::cook_recovery_step(&super::cook_recovery::CookRecoveryInputs {
             status,
@@ -6637,7 +6660,7 @@ fn cook_recovery_actions_with_prefix(
             regate_ready: delivered_candidate.regate_ready,
             candidate_code_gate_failure: delivered_candidate.candidate_code_gate_failure,
             baseline_red: delivered_candidate.baseline_red.as_deref(),
-            base_conflict: base_conflict.as_ref(),
+            delivery_blocker: delivery_blocker.as_ref(),
             verified_unpublished: delivered_candidate.verified_unpublished,
             post_agent_failure,
             no_progress,

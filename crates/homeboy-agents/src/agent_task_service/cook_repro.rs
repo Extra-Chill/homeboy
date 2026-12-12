@@ -12,6 +12,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::cook::CookRequest;
+use crate::agent_task_gate::lint_scope::COOK_BASE_SHA_PLACEHOLDER;
 use crate::agent_task_gate::{
     run_gate_command_with_timeout, AgentTaskGateReport, AgentTaskGateRevealPolicy,
     AgentTaskGateStatus, AgentTaskGateVisibility,
@@ -91,6 +92,11 @@ pub(crate) fn run_repro_on_base(
             super::cook::cook_repository_identity_component_id(&options.identity.initial_plan);
     }
     let component_id = environment.admitted_component_id.clone();
+    let bound_repro: Vec<_> = gates
+        .repro
+        .iter()
+        .map(|command| command.replace(COOK_BASE_SHA_PLACEHOLDER, base_sha))
+        .collect();
     let results = crate::agent_task_promotion::with_gate_supervision(
         gates.declared_supervision(),
         || {
@@ -102,14 +108,15 @@ pub(crate) fn run_repro_on_base(
                         base_workspace,
                         &environment,
                         component_id.as_deref(),
-                        &gates.repro,
+                        &bound_repro,
                         gates.gate_timeout(),
                     )?;
                     gates
                         .repro
                         .iter()
+                        .zip(&bound_repro)
                         .enumerate()
-                        .map(|(index, command)| {
+                        .map(|(index, (declared_command, bound_command))| {
                             let run_dir = homeboy_core::engine::run_dir::RunDir::create()?;
                             let gate = (|| {
                                 let runtime =
@@ -120,7 +127,7 @@ pub(crate) fn run_repro_on_base(
                                 run_gate_command_with_timeout(
                                     base_workspace,
                                     index + 1,
-                                    command,
+                                    bound_command,
                                     AgentTaskGateVisibility::Visible,
                                     AgentTaskGateRevealPolicy::FullEvidence,
                                     &runtime.context().tmp_dir,
@@ -130,7 +137,7 @@ pub(crate) fn run_repro_on_base(
                                 )
                             })();
                             run_dir.finish(gate.is_ok());
-                            repro_base_result(command, gate?)
+                            repro_base_result(declared_command, gate?)
                         })
                         .collect::<Result<Vec<_>>>()
                 },
@@ -251,18 +258,19 @@ pub(crate) fn candidate_repro_verdict(
     if repro.is_empty() {
         return AgentTaskReviewRepro::None;
     }
-    let failed_on_base = base.is_some_and(|base| {
+    let verified = base.is_some_and(|base| {
         base.reproduces()
             && repro.iter().all(|command| {
+                // Base evidence keeps the declaration; candidate receipts keep the executed command.
                 base.results
                     .iter()
                     .any(|result| &result.command == command && result.failed_on_base)
+                    && promotion.has_visible_passed_gate_for_command(
+                        &command.replace(COOK_BASE_SHA_PLACEHOLDER, &base.base_sha),
+                    )
             })
     });
-    let passed_on_candidate = repro
-        .iter()
-        .all(|command| promotion.has_visible_passed_gate_for_command(command));
-    if failed_on_base && passed_on_candidate {
+    if verified {
         AgentTaskReviewRepro::Verified
     } else {
         AgentTaskReviewRepro::FailedOnCandidate
@@ -272,6 +280,58 @@ pub(crate) fn candidate_repro_verdict(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repro_verdict_matches_candidate_command_bound_to_cook_base() {
+        let base_sha = "0123456789abcdef0123456789abcdef01234567";
+        let checkout = serde_json::json!({
+            "schema": "homeboy/agent-task-gate-candidate-checkout/v2",
+            "commit": "candidate-commit",
+            "tree": "candidate-tree",
+        });
+        for (declared, executed) in [
+            (
+                "check-fix __HOMEBOY_COOK_BASE_SHA__",
+                "check-fix 0123456789abcdef0123456789abcdef01234567",
+            ),
+            ("test -f FIXED", "test -f FIXED"),
+        ] {
+            let base_gate = serde_json::from_value(serde_json::json!({
+                "id": "gate-1",
+                "status": "failed",
+                "command": ["sh", "-c", executed],
+                "exit_code": 1,
+            }))
+            .expect("base gate report");
+            let base = CookReproBaseEvidence {
+                schema: COOK_REPRO_BASE_SCHEMA.to_string(),
+                base_sha: base_sha.to_string(),
+                results: vec![repro_base_result(declared, base_gate).expect("failed base repro")],
+            };
+            let promotion = serde_json::from_value(serde_json::json!({
+                "status": "applied",
+                "source": {"kind": "fixture", "task_id": "task"},
+                "to_worktree": "fixture",
+                "target": {"worktree": "fixture"},
+                "deterministic_gates": [{
+                    "id": "gate-1",
+                    "visibility": "visible",
+                    "status": "succeeded",
+                    "command": ["sh", "-c", executed],
+                    "exit_code": 0,
+                    "candidate_checkout": checkout,
+                }],
+                "provenance": {"candidate_checkout": checkout},
+                "operator_notification": {"status": "completed", "message": "fixture"},
+            }))
+            .expect("promotion report");
+            assert_eq!(
+                candidate_repro_verdict(&[declared.to_string()], Some(&base), &promotion),
+                AgentTaskReviewRepro::Verified,
+                "{declared}",
+            );
+        }
+    }
 
     #[test]
     fn only_a_repro_that_ran_decides_whether_base_reproduces() {

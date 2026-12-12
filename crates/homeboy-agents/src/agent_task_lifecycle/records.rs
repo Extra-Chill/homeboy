@@ -308,6 +308,9 @@ pub struct AgentTaskRunRecord {
     /// consults a recipe outside that store.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cook_declaration: Option<CookDeclaration>,
+    /// The exact base bound to a delivery repair by its queued submission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delivery_repair_base: Option<Box<crate::agent_task_schedule::DeliveryRepairBase>>,
     /// The run's canonical execution placement decision. The record is its
     /// only owner; it changes only through
     /// [`AgentTaskRunRecord::adopt_execution_placement`].
@@ -798,6 +801,7 @@ impl AgentTaskRunRecord {
             detached_handoff: None,
             run_owners: Vec::new(),
             cook_continuation: None,
+            delivery_repair_base: None,
             cook_declaration: None,
             execution_placement_decision: None,
             lab_preacceptance: None,
@@ -1305,6 +1309,22 @@ impl AgentTaskRunRecord {
         self.gate_replacement = Some(replacement);
     }
 
+    pub(crate) fn delivery_repair_base(
+        &self,
+    ) -> Option<&crate::agent_task_schedule::DeliveryRepairBase> {
+        self.delivery_repair_base.as_deref()
+    }
+
+    pub(crate) fn bind_delivery_repair_base(
+        &mut self,
+        _: &SealedWrite,
+        base: Option<&crate::agent_task_schedule::DeliveryRepairBase>,
+    ) {
+        if self.delivery_repair_base.is_none() {
+            self.delivery_repair_base = base.cloned().map(Box::new);
+        }
+    }
+
     pub(crate) fn execution_custody(&self) -> Option<&ExecutionCustody> {
         self.execution_custody.as_ref()
     }
@@ -1316,6 +1336,7 @@ impl AgentTaskRunRecord {
         self.execution_custody = stored.and_then(|stored| stored.execution_custody.clone());
         self.detached_handoff = stored.and_then(|stored| stored.detached_handoff.clone());
         self.cook_continuation = stored.and_then(|stored| stored.cook_continuation.clone());
+        self.delivery_repair_base = stored.and_then(|stored| stored.delivery_repair_base.clone());
     }
 
     /// Carry Cook-owned identity across a resubmission of `existing`, which
@@ -1337,6 +1358,7 @@ impl AgentTaskRunRecord {
             self.lab_preacceptance = existing.lab_preacceptance.clone();
         }
         self.execution_placement_decision = existing.execution_placement_decision.clone();
+        self.delivery_repair_base = existing.delivery_repair_base.clone();
         if keep_lab_handoff {
             self.lab_handoff = existing.lab_handoff.clone();
         }

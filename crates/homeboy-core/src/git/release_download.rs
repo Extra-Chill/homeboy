@@ -913,8 +913,8 @@ fn fetch_portable_config_at_tag_uncached(
 /// Read a repo-relative file at a tag directly from GitHub, without a local
 /// checkout. `Ok(None)` means the file does not exist at that tag.
 ///
-/// This is the same raw-content source checkout-less component metadata
-/// resolution reads `homeboy.json` from (#14782).
+/// Use the Contents API with its raw media type so this also works for
+/// private repositories with a token scoped to repository contents.
 pub fn fetch_repo_file_at_tag(
     github: &GitHubRepo,
     github_config: &GithubConfig,
@@ -922,12 +922,30 @@ pub fn fetch_repo_file_at_tag(
     path: &str,
 ) -> Result<Option<Vec<u8>>> {
     let auth_token = github_auth_token(github, github_config);
-    let url = github.raw_content_url(tag, path.trim_start_matches("./"));
-    match fetch_raw_content(
+    let path = path
+        .trim_start_matches("./")
+        .split('/')
+        .map(encode_ref_path_segment)
+        .collect::<Vec<_>>()
+        .join("/");
+    let url = github.repo_api_url(&format!(
+        "contents/{path}?ref={}",
+        encode_ref_path_segment(tag).replace('+', "%2B")
+    ));
+    let mut command = curl_body_with_status_command(
         &url,
         auth_token.as_deref(),
         github_command_env(github, github_config),
-    )? {
+    );
+    command.args.splice(
+        0..0,
+        [
+            "-H".into(),
+            "Accept: application/vnd.github.raw+json".into(),
+        ],
+    );
+    let (body, status) = run_curl_body_with_status(command)?;
+    match content_from_http_response(&url, body, status)? {
         FetchOutcome::Found(bytes) => Ok(Some(bytes)),
         FetchOutcome::NotFound => Ok(None),
     }
@@ -1176,10 +1194,17 @@ pub fn fetch_component_config_at_tag(
                 None,
             ));
         }
-        matched = Some(crate::component::portable::component_from_portable_bytes(
+        let mut component = crate::component::portable::component_from_portable_bytes(
             &bytes,
             Path::new(file.name()),
-        )?);
+        )?;
+        // GitHub zipballs wrap the source tree in one top-level directory.
+        component.release_source_subpath = file
+            .name()
+            .split_once('/')
+            .and_then(|(_, path)| path.strip_suffix("homeboy.json"))
+            .map(str::to_string);
+        matched = Some(component);
     }
     matched.ok_or_else(|| {
         Error::internal_io(
@@ -2866,6 +2891,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(component.id, "wp-native-auth");
+        assert_eq!(
+            component.release_source_subpath.as_deref(),
+            Some("plugins/wp-native-auth/")
+        );
         assert_eq!(
             component.build_artifact.as_deref(),
             Some("dist/wp-native-auth.zip")

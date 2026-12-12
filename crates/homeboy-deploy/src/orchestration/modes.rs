@@ -1037,7 +1037,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn release_download_dry_run_reads_prepared_zip_before_raw_changelog() {
+    fn release_changelog_dry_run_reads_prepared_zip_before_github_contents() {
         use std::io::Write;
 
         let _env = homeboy_core::test_support::env_lock();
@@ -1046,7 +1046,7 @@ mod tests {
             "#!/bin/sh\nfor arg in \"$@\"; do last=\"$arg\"; done\n\
              case \"$last\" in\n\
                https://api.github.com/repos/acme/monorepo/releases/tags/widget-v1.2.0) printf '{}\\n200' ;;\n\
-               https://raw.githubusercontent.com/acme/monorepo/widget-v1.2.0/CHANGELOG.md) printf '# Changelog\\n\\n## [1.2.0]\\n### Added\\n- from GitHub\\n\\n200' ;;\n\
+               https://api.github.com/repos/acme/monorepo/contents/plugins/widget/CHANGELOG.md?ref=widget-v1.2.0) printf '# Changelog\\n\\n## [1.2.0]\\n### Added\\n- from GitHub\\n\\n200' ;;\n\
                *) printf '\\n404' ;;\n\
              esac\n",
         );
@@ -1054,6 +1054,7 @@ mod tests {
         let component = Component {
             id: "widget".to_string(),
             local_path: temp.path().join("missing").display().to_string(),
+            release_source_subpath: Some("plugins/widget/".to_string()),
             remote_url: Some("https://github.com/acme/monorepo".to_string()),
             build_artifact: Some("widget.zip".to_string()),
             ..Default::default()
