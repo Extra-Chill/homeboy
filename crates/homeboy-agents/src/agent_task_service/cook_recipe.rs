@@ -1307,6 +1307,7 @@ fn initial_recipe(options: &CookRequest) -> Result<AgentTaskCookRecipe> {
             "no_finalize": options.finalization.no_finalize,
             "draft_pr": options.finalization.draft_pr,
             "publish_incomplete_draft": options.finalization.publish_incomplete_draft,
+            "publish_mode": options.finalization.publish_mode,
             "base": options.finalization.base,
             "head": options.finalization.head,
             "title": options.finalization.title,
@@ -3447,6 +3448,14 @@ fn reconstruct_recipe_options(
                 .transpose()
                 .map_err(recipe_value_error("draft_pr"))?
                 .unwrap_or(false),
+            publish_mode: recipe
+                .finalization
+                .get("publish_mode")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(recipe_value_error("publish_mode"))?
+                .unwrap_or_default(),
             base: serde_json::from_value(field("base")?).map_err(recipe_value_error("base"))?,
             head: serde_json::from_value(field("head")?).map_err(recipe_value_error("head"))?,
             title: serde_json::from_value(field("title")?).map_err(recipe_value_error("title"))?,
@@ -5381,6 +5390,7 @@ mod tests {
         request.provider_transport.attempt_dispatcher = Some(dispatcher.clone());
         request.retry_policy.max_attempts = 2;
         request.finalization.draft_pr = true;
+        request.finalization.publish_mode = homeboy_core::defaults::AgentTaskPublishMode::Ready;
         request.finalization.head = Some("lab-head".to_string());
 
         store
@@ -5437,6 +5447,11 @@ mod tests {
         );
         assert_eq!(request.retry_policy.max_attempts, 2);
         assert!(request.finalization.draft_pr);
+        // Recover replays the Cook's resolved publish mode (#20636).
+        assert_eq!(
+            request.finalization.publish_mode,
+            homeboy_core::defaults::AgentTaskPublishMode::Ready
+        );
         assert_eq!(request.finalization.head.as_deref(), Some("lab-head"));
     }
 

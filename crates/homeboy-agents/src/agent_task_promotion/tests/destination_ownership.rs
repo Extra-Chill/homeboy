@@ -236,6 +236,7 @@ fn seed_recipe_with_title(cook: &str, title: &str) {
         gates: Default::default(),
         retry_policy: CookRetryPolicy { max_attempts: 1 },
         finalization: CookFinalization {
+            publish_mode: Default::default(),
             publish_incomplete_draft: false,
             no_finalize: true,
             draft_pr: false,
