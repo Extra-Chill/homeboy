@@ -1114,7 +1114,7 @@ mod tests {
             let changelog = "# Changelog\n\n## [1.2.0]\n### Added\n- New release\n\n## [1.1.0]\n### Fixed\n- Earlier fix\n";
             let _github = crate::test_support::OfflineGithub::with_binaries(
                 "#!/bin/sh\necho fixture-token\n",
-                &format!("#!/bin/sh\ncat >/dev/null\nfor arg in \"$@\"; do last=\"$arg\"; done\ncase \"$last\" in\n  *git/matching-refs/tags/*) printf '[]\\n200' ;;\n  *releases/latest) printf '%s\\n200' '{{\"tag_name\":\"v1.2.0\"}}' ;;\n  *releases/tags/v1.1.0) printf '%s\\n200' '{{\"tag_name\":\"v1.1.0\"}}' ;;\n  */v1.2.0/homeboy.json) printf '%s\\n200' {} ;;\n  */v1.2.0/CHANGELOG.md) printf '%s\\n200' {} ;;\n  *) printf '\\n404' ;;\nesac\n",
+                &format!("#!/bin/sh\ncat >/dev/null\nfor arg in \"$@\"; do last=\"$arg\"; done\ncase \"$last\" in\n  *git/matching-refs/tags/*) printf '[]\\n200' ;;\n  *releases/latest) printf '%s\\n200' '{{\"tag_name\":\"v1.2.0\"}}' ;;\n  *releases/tags/v1.1.0) printf '%s\\n200' '{{\"tag_name\":\"v1.1.0\"}}' ;;\n  */v1.2.0/homeboy.json) printf '%s\\n200' {} ;;\n  */contents/CHANGELOG.md?ref=v1.2.0) printf '%s\\n200' {} ;;\n  *) printf '\\n404' ;;\nesac\n",
                     homeboy_core::error::posix_quote_arg(&manifest.to_string()),
                     homeboy_core::error::posix_quote_arg(changelog),
                 ),
