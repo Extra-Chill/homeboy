@@ -8,7 +8,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 EXTENSION_PATH="$(cd "${SCRIPT_DIR}/../.." && pwd)"
-HOMEBOY_CORE_DIR="${HOMEBOY_CORE_DIR:-$(cd "${EXTENSION_PATH}/../.." && pwd)/homeboy}"
+export HOMEBOY_CORE_DIR="${HOMEBOY_CORE_DIR:-$(cd "${EXTENSION_PATH}/../.." && pwd)}"
 RESOLVE_CONTEXT_HELPER="${HOMEBOY_RUNTIME_RESOLVE_CONTEXT:-${HOMEBOY_CORE_DIR}/crates/homeboy-core/src/extension/runtime/resolve-context.sh}"
 TMPDIR="$(mktemp -d)"
 trap 'rm -rf "$TMPDIR"' EXIT
@@ -139,14 +139,17 @@ assert_contains "${TMPDIR}/default.out" "Backend: host-smoke-wp"
 assert_contains "${TMPDIR}/default.out" "Skipping real-WordPress smoke tests: no smoke files requested."
 assert_not_contains "${TMPDIR}/default.out" "HOST_SMOKE_BEGIN:tests/alpha-smoke.php"
 
-# --- Direct backend run: builds a wordpress.run-php recipe mounting the plugin.
+# --- Direct backend run with neither a settings helper nor dependencies.
+HOMEBOY_RUNTIME_SETTINGS_HELPER="${TMPDIR}/missing/settings.sh" \
+HOMEBOY_SETTINGS_JSON='{}' \
 HOMEBOY_EXTENSION_PATH="$EXTENSION_PATH" \
 HOMEBOY_COMPONENT_ID="component" \
 HOMEBOY_COMPONENT_PATH="$component" \
 HOMEBOY_WP_CODEBOX_BIN="$FAKE_CODEBOX" \
 HOMEBOY_WORDPRESS_HOST_SMOKE_FILE="tests/alpha-smoke.php" \
 FAKE_CODEBOX_CAPTURE_DIR="$CAPTURE_DIR" \
-    bash "${EXTENSION_PATH}/scripts/test/test-runner-host-smoke-wp.sh" > "${TMPDIR}/direct.out"
+    bash "${EXTENSION_PATH}/scripts/test/test-runner-host-smoke-wp.sh" > "${TMPDIR}/direct.out" 2>&1
+assert_not_contains "${TMPDIR}/direct.out" "dependency hydration failed"
 
 assert_contains "${TMPDIR}/direct.out" "Backend: host-smoke-wp"
 assert_contains "${TMPDIR}/direct.out" "HOST_SMOKE_BEGIN:tests/alpha-smoke.php"
@@ -202,9 +205,11 @@ assert_contains "${CAPTURE_DIR}/wrapper.php" "'HOMEBOY_WORDPRESS_DEPENDENCY_LOWE
 assert_contains "${CAPTURE_DIR}/wrapper.php" "'DEPENDENCY_PLUGIN_PATH' => '/wordpress/wp-content/plugins/dependency-plugin'"
 assert_contains "${CAPTURE_DIR}/wrapper.php" "putenv(\$name . \"=\" . \$value)"
 
-# --- Hydration failure stops before a smoke can be reported as a test failure.
+# --- Explicit settings stay strict even without the settings helper: stop
+# before starting a smoke if the declared dependency fails hydration.
 printf '%s\n' '{ invalid Composer manifest' > "${dependency_with_spaces}/composer.json"
-if HOMEBOY_EXTENSION_PATH="$EXTENSION_PATH" \
+if HOMEBOY_RUNTIME_SETTINGS_HELPER="${TMPDIR}/missing/settings.sh" \
+    HOMEBOY_EXTENSION_PATH="$EXTENSION_PATH" \
     HOMEBOY_COMPONENT_ID="component" \
     HOMEBOY_COMPONENT_PATH="$component_with_spaces" \
     HOMEBOY_WP_CODEBOX_BIN="$FAKE_CODEBOX" \

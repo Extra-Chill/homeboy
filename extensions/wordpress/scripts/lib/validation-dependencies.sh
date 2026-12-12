@@ -21,6 +21,7 @@ set -euo pipefail
 # Header deps are resolved through the same chain by slug.
 
 homeboy_get_validation_dependencies_raw() {
+    local expression='.validation_dependencies // .depends_on // null'
     if ! type homeboy_setting_json >/dev/null 2>&1; then
         local settings_helper="${HOMEBOY_RUNTIME_SETTINGS_HELPER:-}"
         if [ -z "$settings_helper" ]; then
@@ -28,16 +29,28 @@ homeboy_get_validation_dependencies_raw() {
             if [ -z "$shared_lib_dir" ] && [ -n "${HOMEBOY_EXTENSION_PATH:-}" ] && [ -d "${HOMEBOY_EXTENSION_PATH}/../scripts/lib" ]; then
                 shared_lib_dir="$(cd "${HOMEBOY_EXTENSION_PATH}/../scripts/lib" && pwd)"
             fi
-            shared_lib_dir="${shared_lib_dir:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../scripts/lib" && pwd)}"
-            # shellcheck source=../../../scripts/lib/runtime-helper-resolver.sh
-            source "${shared_lib_dir}/runtime-helper-resolver.sh"
-            settings_helper="$(homeboy_runtime_helper "${shared_lib_dir%/scripts/lib}" HOMEBOY_RUNTIME_SETTINGS_HELPER settings.sh)" || return 1
+            shared_lib_dir="${shared_lib_dir:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../scripts/lib" 2>/dev/null && pwd)}" || shared_lib_dir=''
+            if [ -n "$shared_lib_dir" ] && [ -f "${shared_lib_dir}/runtime-helper-resolver.sh" ]; then
+                # shellcheck source=../../../scripts/lib/runtime-helper-resolver.sh
+                source "${shared_lib_dir}/runtime-helper-resolver.sh"
+                settings_helper="$(homeboy_runtime_helper "${shared_lib_dir%/scripts/lib}" HOMEBOY_RUNTIME_SETTINGS_HELPER settings.sh 2>/dev/null)" || settings_helper=''
+            fi
         fi
-        # shellcheck source=/dev/null
-        source "$settings_helper"
+        if [ -f "$settings_helper" ]; then
+            # shellcheck source=/dev/null
+            source "$settings_helper"
+        fi
     fi
 
-    homeboy_setting_json validation_dependencies 'null' '.validation_dependencies // .depends_on // null'
+    if type homeboy_setting_json >/dev/null 2>&1; then
+        homeboy_setting_json validation_dependencies 'null' "$expression"
+    elif [ -n "${HOMEBOY_SETTINGS_JSON:-}" ]; then
+        # Direct runners may have the settings payload without the core helper.
+        # Keep declared dependencies strict, rather than dropping the payload.
+        jq -c "$expression" <<< "$HOMEBOY_SETTINGS_JSON" 2>/dev/null || printf 'null\n'
+    else
+        printf 'null\n'
+    fi
 }
 
 homeboy_normalize_validation_dependencies() {
