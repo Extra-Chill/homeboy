@@ -746,7 +746,10 @@ pub(crate) fn admit_base_gates(
     store: &ObservationStore,
     base_sha: &str,
 ) -> Result<Value> {
-    admit_base_gates_observed(options, store, base_sha, std::sync::Arc::new(|_| {}))
+    let Some(root) = options.workspace.source_worktree_path.as_deref() else {
+        return Ok(serde_json::json!([]));
+    };
+    admit_base_gates_observed(options, root, store, base_sha, std::sync::Arc::new(|_| {}))
 }
 
 /// Check the Cook's base and report what admission is doing to `progress`:
@@ -755,15 +758,13 @@ pub(crate) fn admit_base_gates(
 /// its `lab-gate-…` run and whether Lab admission still queues it (#20225).
 /// Progress is observation only; it never changes which gates run or how the
 /// locks are taken.
-pub(crate) fn admit_base_gates_observed(
+pub(super) fn admit_base_gates_observed(
     options: &super::cook::CookRequest,
+    root: &std::path::Path,
     store: &ObservationStore,
     base_sha: &str,
     progress: std::sync::Arc<dyn Fn(Value) + Send + Sync>,
 ) -> Result<Value> {
-    let Some(root) = options.workspace.source_worktree_path.as_deref() else {
-        return Ok(serde_json::json!([]));
-    };
     let gates = &options.gates;
     observe_base_gates(
         root,
@@ -776,6 +777,7 @@ pub(crate) fn admit_base_gates_observed(
             run_id: &options.identity.initial_run_id,
         },
         progress,
+        true,
     )
 }
 
@@ -791,20 +793,17 @@ pub(super) fn has_base_gates(gates: &VerifyGateOptions) -> bool {
 pub(super) fn baseline_red_reason(gate: &Value, base_sha: &str) -> Option<String> {
     (gate["status"] == "baseline_red").then(|| {
         let command = gate["command"].as_str().unwrap_or("gate");
-        let tail = gate["facts"]["output_tail"]
+        let line = gate["summary_line"]
             .as_str()
-            .unwrap_or_default()
-            .trim();
+            .or_else(|| first_output_line(gate["facts"]["output_tail"].as_str()?))
+            .unwrap_or("no output available");
         let exit_code = gate["facts"]["exit_code"].as_i64().unwrap_or(1);
-        format!(
-            "baseline red: {command} on {base_sha} (exit {exit_code}): {}",
-            if tail.is_empty() {
-                "no output available"
-            } else {
-                tail
-            }
-        )
+        format!("baseline red: {command} on {base_sha} (exit {exit_code}): {line}")
     })
+}
+
+fn first_output_line(output: &str) -> Option<&str> {
+    output.lines().map(str::trim).find(|line| !line.is_empty())
 }
 
 fn admission_identity(
@@ -933,6 +932,7 @@ fn observe_base_gates(
     store: &ObservationStore,
     holder: BaseGateLockHolder<'_>,
     progress_handle: std::sync::Arc<dyn Fn(Value) + Send + Sync>,
+    stop_on_red: bool,
 ) -> Result<Value> {
     let live_gate = std::sync::Arc::new(std::sync::Mutex::new(None::<(Value, Value)>));
     let progress = progress_handle.as_ref();
@@ -1091,7 +1091,7 @@ fn observe_base_gates(
                     progress(reused);
                     let red = record.payload["status"] == "baseline_red";
                     results.push(record.payload);
-                    if red {
+                    if red && stop_on_red {
                         break;
                     }
                     continue;
@@ -1188,6 +1188,9 @@ fn observe_base_gates(
                     "command": if declared.get(index).is_none() { gate.command.join(" ") } else { display_command.to_owned() },
                     "status": if red { "baseline_red" } else if gate.status == AgentTaskGateStatus::Succeeded { "passed" } else { "inconclusive" },
                     "duration_ms": started.elapsed().as_millis(),
+                    "summary_line": if reveal_output && gate.status != AgentTaskGateStatus::Succeeded {
+                        first_output_line(&gate.stderr).or_else(|| first_output_line(&gate.stdout))
+                    } else { None },
                     "facts": if reveal_output { payload } else { serde_json::json!({"exit_code": gate.exit_code}) },
                 });
                 // Cache the reference with the verdict so sibling Cooks can
@@ -1228,7 +1231,7 @@ fn observe_base_gates(
                     },
                 )?;
                 results.push(observation);
-                if red {
+                if red && stop_on_red {
                     break;
                 }
             }
@@ -1277,6 +1280,7 @@ pub fn check_gates_on_base(
             run_id: &check_id,
         },
         std::sync::Arc::new(|_| {}),
+        true,
     )?;
     let mut results = Vec::new();
     for gate in observations.as_array().into_iter().flatten() {
@@ -1307,6 +1311,64 @@ pub fn check_gates_on_base(
         }));
     }
     Ok(serde_json::json!({ "base": base_branch, "base_sha": base_sha, "gates": results }))
+}
+
+/// Preview all base-comparable gates without writing to Cook's lifecycle store.
+pub fn preview_gates_on_base(
+    root: &std::path::Path,
+    gates: &VerifyGateOptions,
+    branch: &str,
+    prepared_sha: Option<&str>,
+    local_sha: impl FnOnce() -> Result<String>,
+) -> Result<Value> {
+    let scratch =
+        tempfile::tempdir().map_err(|error| Error::internal_io(error.to_string(), None))?;
+    let origin = homeboy_core::git::output_optional(root, &["remote", "get-url", "origin"]);
+    let (repository, sha) = if let Some(origin) = origin {
+        let graph = super::cook_workspace::isolated_cook_base_repository(root, origin.trim())?;
+        let sha = match prepared_sha {
+            Some(sha) => {
+                super::cook_workspace::materialize_prepared_cook_base(graph.path(), branch, sha)?
+            }
+            None => homeboy_core::worktree::convergence::retry_fetch(|| {
+                crate::agent_task_promotion::capture_declared_base(graph.path(), Some(branch))
+            })?
+            .map(|base| base.sha)
+            .map_or_else(local_sha, Ok)?,
+        };
+        (Some(graph), sha)
+    } else {
+        (
+            None,
+            prepared_sha.map(str::to_owned).map_or_else(local_sha, Ok)?,
+        )
+    };
+    let observations = observe_base_gates(
+        repository.as_ref().map_or(root, |graph| graph.path()),
+        gates,
+        branch,
+        &sha,
+        &ObservationStore::open_initialized_at(scratch.path().join("observations.sqlite"))?,
+        BaseGateLockHolder {
+            cook_id: "base-preview",
+            run_id: "base-preview",
+        },
+        std::sync::Arc::new(|_| {}),
+        false,
+    )?;
+    let results: Vec<_> = observations
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|gate| {
+            serde_json::json!({
+                "gate": gate["gate"], "command": gate["command"],
+                "status": gate["status"], "duration_ms": gate["duration_ms"],
+                "summary_line": gate["summary_line"], "exit_code": gate["facts"]["exit_code"],
+            })
+        })
+        .collect();
+    Ok(serde_json::json!({ "base": branch, "base_sha": sha, "gates": results }))
 }
 
 /// The Cook that owns a base-gate admission lock, recorded beside the lock so

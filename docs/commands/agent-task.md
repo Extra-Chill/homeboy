@@ -37,6 +37,14 @@ fails the preview with `gate <id> is red on base <sha>: <last error line>`;
 otherwise the plan reports `Base gates: N green on <base> (<sha>)` with the
 check's duration (`resolved.gates.base_check`).
 
+`--preview --run-base-gates` reports every base-comparable gate's command and
+result in `resolved.gates.base_check` (or as a list with `--human`). It uses the
+selected gate placement and an isolated base checkout, admits no Cook, and
+exits nonzero if any gate does not pass. Like Cook admission, it excludes repro
+and bench gates; private commands and output follow the gate visibility policy.
+A live Cook stops as `baseline_red` when its pinned base fails a gate, before
+starting the provider or creating a pending native task worktree.
+
 ### Issue and repository resolution
 
 With `agent-task cook --task-url <GitHub issue URL>`, Cook reworks the issue's

@@ -118,6 +118,39 @@ pub(crate) fn preview_cook(
             .chain(&args.gates.private_verify)
             .cloned(),
     )?;
+    if args.run_base_gates {
+        record_preview_phase(&mut progress, "base_gate_check");
+        let check = with_preview_heartbeat(&mut progress, "base_gate_check", || {
+            run_preview_base_gates(&args, &placement, &provision)
+        })?;
+        let failure = check["gates"].as_array().into_iter().flatten()
+            .find(|gate| gate["status"] != "passed")
+            .map(|gate| serde_json::json!({
+                "code": gate["status"],
+                "message": format!("{} did not pass on base {}", gate["command"].as_str().unwrap_or("gate"), check["base_sha"]),
+                "next_action": "Fix the gate so it passes on base, or declare a gate the change must turn green as --repro.",
+            }));
+        let exit_code = i32::from(failure.is_some());
+        let mut resolved = cook_preview_resolved_request(
+            &args,
+            placement,
+            &skipped_default_gates,
+            missing_gate_warning.as_deref(),
+        );
+        resolved["base_preparation"] = provision["base_preparation"].clone();
+        resolved["workspace"] = provision;
+        resolved["gates"]["base_check"] = check;
+        apply_preview_worktree_capacity(
+            &mut resolved,
+            capacity.as_ref(),
+            args.repository_identity.as_ref(),
+        );
+        attach_preview_staging_component(&mut resolved, staging_component.as_ref());
+        return Ok((
+            cook_preview_result(resolved, progress, replay, None, failure),
+            exit_code,
+        ));
+    }
     if matches!(
         provision["action"].as_str(),
         Some("materialization_required" | "unresolved_provider")
@@ -295,6 +328,35 @@ pub(crate) fn preview_cook(
         cook_preview_result(resolved, progress, replay, None, None),
         0,
     ))
+}
+
+fn run_preview_base_gates(
+    args: &AgentTaskCookArgs,
+    placement: &Value,
+    provision: &Value,
+) -> homeboy::core::Result<Value> {
+    let (mut gates, source) = cook_preflight_gates(args)?;
+    apply_preview_gate_runner(&mut gates, placement);
+    let base = args.base.as_deref().ok_or_else(|| {
+        homeboy::core::Error::validation_missing_argument(vec![
+            "--run-base-gates needs a resolved Cook base; pass --base".into(),
+        ])
+    })?;
+    let source = provision["path"]
+        .as_str()
+        .map(Path::new)
+        .filter(|path| path.is_dir())
+        .unwrap_or(&source);
+    let started = std::time::Instant::now();
+    let mut check = agent_task_service::preview_gates_on_base(
+        source,
+        &gates,
+        base,
+        args.prepared_base_sha.as_deref(),
+        || check_gates_base_sha(source, base),
+    )?;
+    check["duration_ms"] = serde_json::json!(started.elapsed().as_millis() as u64);
+    Ok(check)
 }
 
 /// `--preview --check-gates`: the declared gates, run once on the resolved
@@ -1000,12 +1062,12 @@ pub(super) fn cook_preview_replay_argv(args: &AgentTaskCookArgs) -> PreviewRepla
         && process_argv.iter().any(|part| part == "--preview")
     {
         let mut replay = std::iter::once("homeboy".to_string())
-            .chain(
-                process_argv
-                    .into_iter()
-                    .skip(1)
-                    .filter(|part| part != "--preview"),
-            )
+            .chain(process_argv.into_iter().skip(1).filter(|part| {
+                !matches!(
+                    part.as_str(),
+                    "--preview" | "--run-base-gates" | "--check-gates"
+                )
+            }))
             .collect::<Vec<_>>();
         rewrite_cook_identity_replay_argv(&mut replay, args);
         append_preview_lifecycle_replay_argv(&mut replay, args);
@@ -1270,7 +1332,10 @@ pub(super) fn clap_replay_units(argv: Vec<String>) -> (Vec<Vec<String>>, Vec<Str
     let mut index = 0;
     while index < argv.len() {
         let value = &argv[index];
-        if value == "--preview" {
+        if matches!(
+            value.as_str(),
+            "--preview" | "--run-base-gates" | "--check-gates"
+        ) {
             index += 1;
         } else if let Some((_flag, _)) = value.split_once('=') {
             units.push(vec![value.clone()]);

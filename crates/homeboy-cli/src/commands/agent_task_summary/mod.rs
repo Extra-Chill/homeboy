@@ -996,13 +996,36 @@ fn render_cook_preview_summary(payload: &Value) -> Option<String> {
         lines.push(format!("Warning: {warning}"));
     }
     if let Some(check) = resolved.pointer("/gates/base_check") {
+        let gates = check["gates"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let green = gates
+            .iter()
+            .filter(|gate| gate["status"] == "passed")
+            .count();
+        let count = if green == gates.len() {
+            format!("{green} green")
+        } else {
+            format!("{green}/{} green", gates.len())
+        };
         lines.push(format!(
-            "Base gates: {} green on {} ({}) in {}ms",
-            check["gates"].as_array().map_or(0, Vec::len),
+            "Base gates: {count} on {} ({}) in {}ms",
             check["base"].as_str().unwrap_or("base"),
             check["base_sha"].as_str().unwrap_or("unresolved"),
             check["duration_ms"].as_u64().unwrap_or(0)
         ));
+        for gate in gates {
+            let Some(command) = gate["command"].as_str() else {
+                continue;
+            };
+            let status = gate["status"].as_str().unwrap_or("inconclusive");
+            let detail = gate["summary_line"]
+                .as_str()
+                .map(|line| format!(": {line}"))
+                .unwrap_or_default();
+            lines.push(format!("  {status}: {command}{detail}"));
+        }
     }
     if let Some(skipped) = resolved
         .pointer("/gates/skipped_component_defaults")
