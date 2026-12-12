@@ -8,6 +8,7 @@ use crate::extension::resolve::ExtensionExecutionContext;
 use crate::{paths, Error, Result};
 use homeboy_extension_contract::ExtensionCapability;
 use serde::Deserialize;
+use serde_json::Value;
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1335,6 +1336,51 @@ fn npm_workspace_root(member: &Path, lockfiles: &[String]) -> Option<PathBuf> {
     })
 }
 
+// A path repository declares packages consumed from the parent project, not
+// standalone installs. Keep package identity at the member; only the install
+// (and its cache inputs and outputs) moves to the owner.
+fn composer_path_repository_root(member: &Path) -> Option<PathBuf> {
+    if !member.join("composer.json").is_file() || member.join("composer.lock").is_file() {
+        return None;
+    }
+    member
+        .ancestors()
+        .take_while(|root| !root.as_os_str().is_empty())
+        .skip(1)
+        .zip(member.ancestors())
+        .take_while(|(_, child)| !child.join(".git").exists())
+        .find_map(|(root, _)| {
+            let manifest: Value =
+                serde_json::from_slice(&fs::read(root.join("composer.json")).ok()?).ok()?;
+            let relative = member.strip_prefix(root).ok()?;
+            let repositories = &manifest["repositories"];
+            let mut entries: Box<dyn Iterator<Item = &Value>> = match repositories {
+                Value::Array(entries) => Box::new(entries.iter()),
+                Value::Object(entries) => Box::new(entries.values()),
+                _ => return None,
+            };
+            entries
+                .any(|entry| {
+                    entry["type"] == "path"
+                        && entry["url"].as_str().is_some_and(|pattern| {
+                            glob::Pattern::new(
+                                pattern.trim_start_matches("./").trim_end_matches('/'),
+                            )
+                            .is_ok_and(|pattern| {
+                                pattern.matches_path_with(
+                                    relative,
+                                    glob::MatchOptions {
+                                        require_literal_separator: true,
+                                        ..Default::default()
+                                    },
+                                )
+                            })
+                        })
+                })
+                .then(|| root.to_path_buf())
+        })
+}
+
 impl AdapterPackageManager {
     fn selection_root(&self, path: &Path) -> Option<PathBuf> {
         let matches = |directory: &Path| {
@@ -1348,13 +1394,17 @@ impl AdapterPackageManager {
                 .ancestors()
                 .find(|directory| matches(directory))
                 .map(Path::to_path_buf),
-            _ => matches(path).then(|| path.to_path_buf()).or_else(|| {
-                // npm workspaces share the root lockfile, but package identity
-                // and update commands must continue to address the member.
-                (self.id == "npm")
-                    .then(|| npm_workspace_root(path, &self.selection.files))
-                    .flatten()
-            }),
+            _ => (self.id == "composer")
+                .then(|| composer_path_repository_root(path))
+                .flatten()
+                .or_else(|| matches(path).then(|| path.to_path_buf()))
+                .or_else(|| {
+                    // npm workspaces share the root lockfile, but package identity
+                    // and update commands must continue to address the member.
+                    (self.id == "npm")
+                        .then(|| npm_workspace_root(path, &self.selection.files))
+                        .flatten()
+                }),
         }
     }
 }
@@ -2836,6 +2886,39 @@ esac
         let selected = adapter.providers(&member).remove(0);
         assert_eq!(selected.install_path, member);
         assert!(!selected.has_declared_lockfile());
+    }
+
+    #[test]
+    fn composer_path_repository_member_installs_from_the_owning_root() {
+        let workspace = tempdir().unwrap();
+        let member = workspace.path().join("components/Blueprints");
+        fs::create_dir_all(&member).unwrap();
+        fs::write(
+            member.join("composer.json"),
+            r#"{"name":"wp-php-toolkit/blueprints","require":{"wp-php-toolkit/zip":"^0.11"}}"#,
+        )
+        .unwrap();
+        let adapter = read_installed_dependency_adapter(Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../extensions/dependency-adapters/examples/composer.json"
+        )))
+        .unwrap();
+        fs::write(
+            workspace.path().join("composer.json"),
+            r#"{"repositories":[{"type":"path","url":"components/*"}]}"#,
+        )
+        .unwrap();
+        let selected = adapter.providers(&member).remove(0);
+        assert_eq!(selected.install_path, workspace.path());
+        assert_eq!(selected.project_path, member);
+
+        // A member that is not a declared path repository keeps its own install.
+        fs::write(
+            workspace.path().join("composer.json"),
+            r#"{"repositories":[{"type":"path","url":"other/*"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(adapter.providers(&member)[0].install_path, member);
     }
 
     #[test]
