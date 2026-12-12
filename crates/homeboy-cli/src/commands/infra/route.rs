@@ -2735,12 +2735,12 @@ pub(crate) fn execute_admitted_cook_arguments(
     argv: Vec<String>,
     runner: Option<String>,
 ) -> homeboy::core::Result<(serde_json::Value, i32)> {
-    let cli = Cli::try_parse_from(&argv).map_err(|error| {
+    let mut cli = Cli::try_parse_from(&argv).map_err(|error| {
         Error::validation_invalid_argument("execution_intent.argv", error.to_string(), None, None)
     })?;
     let Commands::AgentTask(crate::commands::agent_task::AgentTaskArgs {
         command: crate::commands::agent_task::AgentTaskCommand::Cook(cook),
-    }) = &cli.command
+    }) = &mut cli.command
     else {
         return Err(Error::validation_invalid_argument(
             "execution_intent.argv",
@@ -2749,6 +2749,7 @@ pub(crate) fn execute_admitted_cook_arguments(
             None,
         ));
     };
+    cook.gates.skip_deps_hydration = cli.skip_deps_hydration;
     let selected_runner = if cli.placement != homeboy::cli_surface::Placement::Local {
         let runner_ref = cli.runner.as_deref().or(runner.as_deref());
         let required = cook

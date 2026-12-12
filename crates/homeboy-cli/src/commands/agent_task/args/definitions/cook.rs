@@ -386,6 +386,9 @@ pub(crate) const PROVIDER_EVIDENCE_DECLARATION: &str = "JSON object with require
 
 #[derive(Args, Debug, Clone, PartialEq)]
 pub struct VerifyGateArgs {
+    /// The global option, when Cook is reconstructed from durable argv.
+    #[arg(skip)]
+    pub(crate) skip_deps_hydration: bool,
     /// Deterministic verification command that must pass before the cook
     /// promotes its work (e.g. `--verify "cargo fmt --check"`).
     /// Gates run from the repository root: use repo-relative or `./` paths, or
@@ -611,6 +614,10 @@ impl Default for VerifyGateArgs {
 }
 
 impl VerifyGateArgs {
+    pub(crate) fn hydrates_dependencies(&self) -> bool {
+        !self.skip_deps_hydration && !crate::commands::skip_deps_hydration()
+    }
+
     /// The per-gate wall-clock timeout this contract runs with.
     pub(crate) fn effective_gate_timeout_seconds(&self) -> u64 {
         self.gate_timeout_seconds
@@ -1004,6 +1011,7 @@ fn snapshot_gate_file(
 }
 impl From<VerifyGateArgs> for VerifyGateOptions {
     fn from(args: VerifyGateArgs) -> Self {
+        let hydrate_dependencies = args.hydrates_dependencies();
         let gate_timeout_seconds = args.effective_gate_timeout_seconds();
         let gate_no_progress_timeout_seconds = args.effective_gate_no_progress_timeout_seconds();
         let named_extensions = homeboy::agents::agent_task_gate::gate_test_extension_ids(
@@ -1061,7 +1069,7 @@ impl From<VerifyGateArgs> for VerifyGateOptions {
                 isolate_home: args.isolate_gate_home,
                 isolate_xdg: args.isolate_gate_xdg,
                 hydrate_rust_cache: true,
-                hydrate_dependencies: !crate::commands::skip_deps_hydration(),
+                hydrate_dependencies,
                 shared_cargo_target: args
                     .gate_shared_cargo_target
                     .then_some(true)
@@ -1092,7 +1100,7 @@ impl From<VerifyGateArgs> for VerifyGateOptions {
                 .collect(),
             gate_package_artifacts: args.gate_package_artifacts,
             gate_diagnostic_sidecars: Vec::new(),
-            hydrate_dependencies: !crate::commands::skip_deps_hydration(),
+            hydrate_dependencies,
             // `--self-review` is Cook-only; see `SelfReviewArgs::apply_to`.
             self_review: None,
             // Linked worktrees exist only after Cook provisions them.
