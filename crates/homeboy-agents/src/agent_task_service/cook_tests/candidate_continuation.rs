@@ -705,7 +705,7 @@ fn live_owner_past_the_continuation_deadline_is_fenced_and_settles_recoverable()
             .unwrap();
         let started = (chrono::Utc::now()
             - chrono::Duration::seconds(
-                agent_task_lifecycle::COOK_CONTINUATION_DEADLINE_SECONDS as i64 + 600,
+                agent_task_lifecycle::DEFAULT_COOK_CONTINUATION_DEADLINE_SECONDS as i64 + 600,
             ))
         .to_rfc3339();
         agent_task_lifecycle::rewrite_record_for_test(run, |record| {

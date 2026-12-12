@@ -1,6 +1,43 @@
 //! Cook provider timeout and startup liveness reporting.
 
 use super::cook::*;
+use crate::agent_task_gate::VerifyGateOptions;
+use crate::agent_task_lifecycle::DEFAULT_COOK_CONTINUATION_DEADLINE_SECONDS;
+
+/// Budget for one continuation pass, not a wall-clock limit on the whole Cook.
+/// Repros also run on the pinned base; conditional retries are not declarations.
+pub(super) fn continuation_deadline_seconds(
+    plan: &AgentTaskPlan,
+    gates: &VerifyGateOptions,
+) -> u64 {
+    let provider_ms = plan
+        .tasks
+        .iter()
+        .filter_map(|task| {
+            task.limits
+                .timeout_ms
+                .or(plan.options.timeout_ms)
+                .or(task.limits.max_runtime_ms)
+        })
+        .max()
+        .or(plan.options.timeout_ms);
+    // Recipes may already contain the candidate copy of each repro. Normalize
+    // exactly as Cook does before executing, without counting that copy twice.
+    let mut gates = gates.clone();
+    gates.include_repro_in_candidate_gates();
+    let test_plan_runs = usize::from(gates.test_execution_plan.is_some());
+    let candidate_runs = gates.verify.len() + gates.private_verify.len() + test_plan_runs;
+    let base_runs = super::cook_baseline::base_admission_commands(&gates).count()
+        + test_plan_runs
+        + gates.repro.len();
+    let gate_runs = (candidate_runs + base_runs) as u64;
+    if provider_ms.is_none() && gate_runs == 0 {
+        return DEFAULT_COOK_CONTINUATION_DEADLINE_SECONDS;
+    }
+    let provider_seconds =
+        crate::agent_task_timeout::effective_provider_timeout_ms(provider_ms, None).div_ceil(1_000);
+    provider_seconds.saturating_add(gate_runs.saturating_mul(gates.gate_timeout().as_secs()))
+}
 
 pub(super) fn outcome_is_timeout(outcome: &crate::agent_task::AgentTaskOutcome) -> bool {
     outcome.status == crate::agent_task::AgentTaskOutcomeStatus::Timeout

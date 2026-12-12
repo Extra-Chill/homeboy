@@ -235,7 +235,7 @@ fn admission_queue_time_never_spends_the_continuation_deadline() {
     // Queued for runner capacity from one minute into the pass until now.
     heartbeat(&store, run_id, Some("job-queued"), true);
     let mut record = store.read_record(run_id).expect("record");
-    let wall = COOK_CONTINUATION_DEADLINE_SECONDS as i64 + 3600;
+    let wall = DEFAULT_COOK_CONTINUATION_DEADLINE_SECONDS as i64 + 3600;
     let started = chrono::Utc::now() - chrono::Duration::seconds(wall);
     let progress = &mut record.metadata["promotion_progress"];
     progress["started_at"] = json!(started.to_rfc3339());

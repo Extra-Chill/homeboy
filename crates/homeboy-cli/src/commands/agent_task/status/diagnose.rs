@@ -228,7 +228,8 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
     }
     // A live continuation owner that stopped making progress is the root
     // cause of a Cook that reads `running` (#19676).
-    if let Some(stall) = agent_task_lifecycle::cook_continuation_stall(&record) {
+    let continuation_stall = agent_task_lifecycle::cook_continuation_stall(&record);
+    if let Some(stall) = &continuation_stall {
         ranked_reasons.insert(
             0,
             CollectedDiagnostic {
@@ -236,7 +237,7 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
                 class: "agent_task.cook_continuation_stalled".into(),
                 message: stall.message.clone(),
                 source: "cook_continuation".into(),
-                data: serde_json::to_value(&stall).unwrap_or(Value::Null),
+                data: serde_json::to_value(stall).unwrap_or(Value::Null),
             },
         );
     }
@@ -487,6 +488,12 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
         "lab_snapshot_failure": lab_snapshot_failure,
         "next_commands": next_commands,
     });
+    if let Some(phase) = agent_task_lifecycle::cook_live_phase(&record) {
+        value["live_phase"] = json!(phase);
+    }
+    if let Some(stall) = continuation_stall {
+        value["continuation_stall"] = json!(stall);
+    }
     crate::commands::agent_task::cook_summary::attach(
         &mut value,
         Some(homeboy::agents::agent_task_service::cook_summary(&record)),

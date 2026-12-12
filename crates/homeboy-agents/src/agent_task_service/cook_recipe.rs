@@ -2738,19 +2738,40 @@ fn claim_lifecycle_continuation_with_budget(
     })
 }
 
+fn claimed_continuation_deadline_seconds(
+    store: &CookRecipeStore,
+    cook_id: &str,
+    run_id: &str,
+) -> u64 {
+    // Claiming must also work for missing recipes so their failure can be
+    // settled by the consumer. Budget reads never substitute for validation.
+    let budget = store.load_recipe(cook_id).ok().and_then(|recipe| {
+        let plan = &recipe
+            .attempts
+            .iter()
+            .find(|attempt| attempt.run_id == run_id)?
+            .plan;
+        let gates = serde_json::from_value(recipe.gate_policy).ok()?;
+        Some(super::cook_timeout::continuation_deadline_seconds(
+            plan, &gates,
+        ))
+    });
+    budget.unwrap_or(agent_task_lifecycle::DEFAULT_COOK_CONTINUATION_DEADLINE_SECONDS)
+}
+
 fn claim_lifecycle_record(
     lifecycle_store: &agent_task_lifecycle::AgentTaskLifecycleStore,
     data_root: &Path,
     cook_id: &str,
     run_id: &str,
 ) -> Result<Option<ClaimedCookContinuation>> {
-    let foreign_driver = CookRecipeStore::from_data_root(data_root.to_path_buf())
-        .foreign_cook_driver(cook_id)?
-        .is_some();
+    let recipes = CookRecipeStore::from_data_root(data_root.to_path_buf());
+    let foreign_driver = recipes.foreign_cook_driver(cook_id)?.is_some();
+    let deadline = claimed_continuation_deadline_seconds(&recipes, cook_id, run_id);
     let claim_identity = format!("{}-{}", std::process::id(), Uuid::new_v4());
     let mut claimed = false;
-    lifecycle_store.advance_cook_continuation(run_id, |_, continuation, _| {
-        update_continuation_work(continuation, |work| {
+    lifecycle_store.advance_cook_continuation(run_id, |record, continuation, _| {
+        claimed = update_continuation_work(continuation, |work| {
             if work.cook_id != cook_id || !continuation_claimable(Some(work), foreign_driver) {
                 return false;
             }
@@ -2765,9 +2786,12 @@ fn claim_lifecycle_record(
                 .flatten(),
                 cancel_requested: false,
             };
-            claimed = true;
             true
-        })
+        });
+        if claimed {
+            record.set_cook_continuation_deadline_seconds(deadline);
+        }
+        claimed
     })?;
     Ok(claimed.then(|| ClaimedCookContinuation {
         continuation: AgentTaskCookContinuation {
@@ -3025,6 +3049,7 @@ pub fn claim_continuation_for_recovery_and_clear_failure_in_store(
     cook_id: &str,
     run_id: &str,
 ) -> Result<Option<ClaimedCookContinuation>> {
+    let deadline = claimed_continuation_deadline_seconds(store, cook_id, run_id);
     let claim_identity = format!("{}-{}", std::process::id(), Uuid::new_v4());
     let mut claimed = false;
     lifecycle_store.advance_cook_continuation(run_id, |record, continuation, _| {
@@ -3049,6 +3074,7 @@ pub fn claim_continuation_for_recovery_and_clear_failure_in_store(
             true
         });
         if rearmed {
+            record.set_cook_continuation_deadline_seconds(deadline);
             record
                 .ensure_metadata_object()
                 .remove("cook_controller_failure");
@@ -5539,6 +5565,73 @@ mod tests {
                 .unwrap()
                 .is_none(),
             "a claimed terminal continuation cannot be consumed twice"
+        );
+    }
+
+    #[test]
+    fn continuation_deadline_respects_declared_budget_for_a_progressing_owner() {
+        use agent_task_lifecycle::{
+            cook_continuation_stall, cook_live_phase, enforce_cook_continuation_deadline_in_store,
+            CookStallReason,
+        };
+
+        let context = homeboy_core::test_support::HermeticTestContext::new();
+        let (store, lifecycle) = rooted_stores(&context);
+        let mut recipe = recipe();
+        recipe.attempts[0].plan.options.timeout_ms = Some(1_800_001);
+        recipe.gate_policy = serde_json::json!({
+            "repro": ["./repro"],
+            "gate_timeout_seconds": 6_000,
+        });
+        store.persist_recipe(&recipe).unwrap();
+        store.enqueue_terminal_continuation("cook", "run").unwrap();
+        let _claim = store
+            .claim_continuation_for("cook", "run")
+            .unwrap()
+            .unwrap();
+        agent_task_lifecycle::record_promotion_progress_in_store(
+            &lifecycle,
+            "run",
+            "gate",
+            Some("./repro"),
+            Some("still progressing"),
+            None,
+        )
+        .unwrap();
+        let age_pass = |elapsed| {
+            lifecycle
+                .mutate_record("run", |record| {
+                    let now = chrono::Utc::now();
+                    let progress = &mut record.metadata["promotion_progress"];
+                    progress["started_at"] =
+                        serde_json::json!((now - chrono::Duration::seconds(elapsed)).to_rfc3339());
+                    progress["updated_at"] = serde_json::json!(now.to_rfc3339());
+                    true
+                })
+                .unwrap()
+                .unwrap()
+        };
+        // One candidate gate and one base check, plus the rounded provider budget.
+        let deadline = 13_801;
+        let record = age_pass(11_000);
+        let live = cook_live_phase(&record).unwrap();
+        assert!(live.owner_live);
+        assert_eq!(live.continuation_deadline_seconds, Some(deadline));
+        assert!(cook_continuation_stall(&record).is_none());
+        assert!(
+            enforce_cook_continuation_deadline_in_store(&lifecycle, "run")
+                .unwrap()
+                .is_none()
+        );
+
+        let record = age_pass(deadline as i64 + 1);
+        let stall = cook_continuation_stall(&record).expect("past the declared total");
+        assert_eq!(stall.reason, CookStallReason::DeadlineExceeded);
+        assert_eq!(stall.threshold_seconds, deadline);
+        assert!(
+            enforce_cook_continuation_deadline_in_store(&lifecycle, "run")
+                .unwrap()
+                .is_some()
         );
     }
 

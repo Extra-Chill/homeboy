@@ -1516,6 +1516,7 @@ fn render_status_summary(payload: &Value) -> Option<String> {
             lines.push(format!("Continuation retry: {retry} of {limit}"));
         }
     }
+    lines.extend(continuation_deadline_line(payload));
     // A gate queued in Lab daemon admission names what holds it (#20561).
     if let Some(wait) = string_value(payload, &["live_phase", "admission_wait_summary"]) {
         lines.push(format!("Gate admission: {wait}"));
@@ -1786,9 +1787,16 @@ fn feedback_refusal_lines(payload: &Value) -> impl Iterator<Item = String> + '_ 
         })
 }
 
+fn continuation_deadline_line(payload: &Value) -> Option<String> {
+    let phase = &payload["live_phase"];
+    let deadline = phase["continuation_deadline_seconds"].as_u64()?;
+    Some(format!("Continuation execution deadline: {deadline}s"))
+}
+
 fn render_diagnosis(payload: &Value) -> Option<String> {
     let summary = string_value(payload, &["summary"])?;
     let mut lines = vec![summary.to_string()];
+    lines.extend(continuation_deadline_line(payload));
     lines.extend(feedback_refusal_lines(payload));
     if let Some(remedy) = string_value(payload, &["baseline_stop_remedy"]) {
         lines.push(format!("Next: {remedy}"));

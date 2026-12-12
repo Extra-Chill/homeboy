@@ -555,6 +555,7 @@ pub(crate) fn promote_attempt_in_store(
     let repository_integrity_evidence =
         admitted_repository_integrity_evidence(lifecycle_store, run_id)?;
     let observation_store = lifecycle_store.open_observation_initialized()?;
+    snapshot_promotion_deadline(lifecycle_store, options, run_id)?;
     agent_task_lifecycle::with_durable_promotion_progress(
         lifecycle_store,
         run_id,
@@ -593,6 +594,32 @@ pub(crate) fn promote_attempt_in_store(
             )
         },
     )
+}
+
+/// A foreground promotion (including stranded-candidate regate) can open a
+/// pass without a terminal continuation claim. Claims snapshot their own
+/// budget before entering the driver.
+fn snapshot_promotion_deadline(
+    store: &agent_task_lifecycle::AgentTaskLifecycleStore,
+    options: &CookRequest,
+    run_id: &str,
+) -> Result<()> {
+    let deadline = super::cook_timeout::continuation_deadline_seconds(
+        &options.identity.initial_plan,
+        &options.gates,
+    );
+    store.advance_when(
+        run_id,
+        agent_task_lifecycle::AgentTaskAdvance::PromotionProgress,
+        |record, _| {
+            if super::cook_recipe::live_cook_continuation(record).is_some() {
+                return false;
+            }
+            record.set_cook_continuation_deadline_seconds(deadline);
+            true
+        },
+    )?;
+    Ok(())
 }
 
 /// Fresh and resumed gates share budgets and durable progress reporting.
@@ -999,6 +1026,7 @@ pub(crate) fn promote_or_load_attempt_in_store(
             let source = persisted_promotion_source_in_store(lifecycle_store, &promotion, run_id)?;
             let record = lifecycle_store.read_record_bounded(run_id)?;
             let observation_store = lifecycle_store.open_observation_initialized()?;
+            snapshot_promotion_deadline(lifecycle_store, options, run_id)?;
             let resumed = agent_task_lifecycle::with_durable_promotion_progress(
                 lifecycle_store,
                 run_id,

@@ -1010,6 +1010,13 @@ base, the observed target tip, and whether Cook re-verified.
 
 ### Gate execution and reports
 
+When a Cook continuation starts, it records an execution budget based on the
+provider timeout (`--timeout-ms`) plus `--gate-timeout-seconds` for each
+candidate and base gate run, including the repro check on base. A continuation
+without a declared budget uses three hours. Admission waits do not spend this
+budget, and the separate no-progress watchdog is unchanged. `status` and
+`diagnose` show the effective deadline while the continuation is active.
+
 Status and diagnose expose the first rejecting gate as `failure` (or `null`
 when none rejected the candidate), including its label, termination, failure
 reason, exit code, output tail, and artifact ref when available. The redacted
