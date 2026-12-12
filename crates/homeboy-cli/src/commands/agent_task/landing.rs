@@ -1,13 +1,16 @@
 //! `agent-task ship`: land one or more published Cook PRs. Unknown failures are never assumed flaky.
-use super::{args::CookFeedbackArgs, CmdResult};
+use super::CmdResult;
 #[path = "landing_behind.rs"]
 mod behind;
 #[path = "landing_observations.rs"]
 mod observations;
+#[path = "landing_repair.rs"]
+mod repair;
 use behind::BehindLanding;
 use clap::Args;
 use homeboy::core::{Error, Result};
 use observations::{base_check_passed, observation_failures};
+use repair::{repair, Repair};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -95,6 +98,8 @@ struct Child {
     /// The last observed unfinished state and its reason.
     observed: (&'static str, String),
     timed_out: bool,
+    /// Hands repair feedback to the Cook's continuation admission.
+    queue_feedback: fn(&repair::FeedbackRequest<'_>) -> Result<()>,
 }
 impl Child {
     fn count(&self, action: &str) -> usize {
@@ -219,6 +224,7 @@ pub(crate) fn land(args: ShipArgs) -> CmdResult<Value> {
             events,
             reason: None,
             merged: false,
+            queue_feedback: repair::queue_feedback,
         });
     }
     let max_updates = args
@@ -345,47 +351,6 @@ fn batch_result(children: &[Child], flakes: Vec<Value>) -> Value {
         "flake_ledger": flakes, "failure": failure})
 }
 
-fn repair(child: &mut Child, args: &ShipArgs, sha: &str, message: &str) -> Result<()> {
-    // Do not repeatedly enqueue feedback for the same candidate while its Cook repairs it.
-    if child
-        .events
-        .iter()
-        .any(|e| e["action"] == "repair" && e["detail"]["sha"] == sha)
-    {
-        return child.record(
-            "waiting",
-            json!({"reason": "Cook repair already queued", "sha": sha}),
-        );
-    }
-    if child.count("repair") >= args.max_repairs {
-        return Err(Error::internal_unexpected("Cook repair budget exhausted"));
-    }
-    child.record("repair", json!({"sha": sha, "feedback": message}))?;
-    // Feedback is bound to the gated Cook candidate, even when publication
-    // recreated that commit or an approved operator updated the PR head.
-    let record = homeboy::agents::agent_task_lifecycle::exact_record(&child.run)?;
-    let candidate = homeboy::agents::agent_task_feedback::candidate_sha(&record)
-        .ok_or_else(|| Error::internal_unexpected("Cook repair has no gated candidate"))?;
-    // Feedback admits the Cook's continuation itself, or refuses.
-    super::feedback::feedback(CookFeedbackArgs {
-        cook_id: child.cook.clone(),
-        candidate: Some(candidate),
-        text: Some(message.into()),
-        file: None,
-        stdin: false,
-        verify: Vec::new(),
-        verify_file: Vec::new(),
-        author: "homeboy-ship".into(),
-        source: "ship".into(),
-        idempotency_key: Some(format!("landing-{}-{sha}", child.cook)),
-        status: false,
-    })
-    .map_err(|error| {
-        Error::internal_unexpected(format!("Cook repair blocked: {}", error.message))
-    })?;
-    Ok(())
-}
-
 fn advance(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usize) -> Result<()> {
     let pr = gh_json(&[
         "pr",
@@ -435,7 +400,7 @@ fn advance(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usi
         &args.allowed_operator_commits,
     )?;
     if pr["mergeStateStatus"] == "DIRTY" {
-        return repair(child, args, sha, "Landing found merge conflicts. Rebase onto the PR base, repair conflicts, rerun gates and update this same PR.");
+        return repair(child, args, sha, Repair::conflicts("Landing found merge conflicts. Rebase onto the PR base, repair conflicts, rerun gates and update this same PR."));
     }
     // Refresh stale children even when they are still waiting for their turn
     // or for CI. A green head may merge behind its base only when protection
@@ -454,7 +419,7 @@ fn advance(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usi
         ))
     };
     if decision == Some(BehindLanding::Repair) {
-        return repair(child, args, sha, "Landing found merge conflicts with the moved base. Rebase onto the PR base, repair conflicts, rerun gates and update this same PR.");
+        return repair(child, args, sha, Repair::conflicts("Landing found merge conflicts with the moved base. Rebase onto the PR base, repair conflicts, rerun gates and update this same PR."));
     }
     if let Some(BehindLanding::Update(reason)) = decision {
         if child.events.iter().any(|event| {
@@ -547,26 +512,16 @@ fn advance(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usi
             .into_iter()
             .flatten()
             .find(|r| r["name"] == check_name(check));
+        let check_repair = |lead: &str| Repair::check(&child.repo, check, run, lead);
         let Some(run) = run else {
-            return repair(
-                child,
-                args,
-                sha,
-                &format!(
-                    "Landing check failed: {}. Diagnose and repair this same PR.",
-                    check_name(check)
-                ),
-            );
+            let repair_request = check_repair("Landing check failed. Diagnose and repair it.");
+            return repair(child, args, sha, repair_request);
         };
         if !base_check_passed(&base, check_name(check)) {
-            return repair(
-                child,
-                args,
-                sha,
-                &format!(
-                    "Failed check has no successful baseline on {base_branch}; repair this same PR."
-                ),
-            );
+            let repair_request = check_repair(&format!(
+                "Landing check failed and has no successful baseline on {base_branch}."
+            ));
+            return repair(child, args, sha, repair_request);
         }
         let run_id = run["details_url"]
             .as_str()
@@ -574,19 +529,21 @@ fn advance(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usi
             .and_then(|s| s.split('/').next())
             .filter(|s| s.parse::<u64>().is_ok());
         let Some(run_id) = run_id else {
-            return repair(
-                child,
-                args,
-                sha,
-                "Failed check cannot be rerun automatically; diagnose and repair.",
-            );
+            let repair_request =
+                check_repair("Failed check cannot be rerun automatically; diagnose and repair.");
+            return repair(child, args, sha, repair_request);
         };
         let evidence = observation_failures(&child.repo, run_id, sha, check_name(check), &changed);
         match evidence {
             Ok(tests) if !tests.is_empty() => {
                 failures.extend(tests.into_iter().map(|test| (test, run_id.to_string())));
             }
-            other => return repair(child, args, sha, &format!("Landing failed check {} lacks untouched-test evidence: {other:?}. Repair this same PR.", check_name(check))),
+            other => {
+                let repair_request = check_repair(&format!(
+                    "Landing failed check lacks untouched-test evidence: {other:?}."
+                ));
+                return repair(child, args, sha, repair_request);
+            }
         }
     }
     // A failed run is acted on once per observed check set, not once per poll.
@@ -618,12 +575,16 @@ fn advance(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usi
             gh(&["run", "rerun", &run, "--failed", "--repo", &child.repo])?;
         }
     } else {
-        return repair(
-            child,
-            args,
-            sha,
-            "Landing flake retry budget exhausted. Diagnose recurring failures and update this PR.",
-        );
+        let tests = failures
+            .into_iter()
+            .map(|(test, _)| test)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let repair_request = Repair {
+            key: format!("flake_budget:{tests}"),
+            feedback: format!("Landing flake retry budget exhausted. Diagnose recurring failures and update this PR.\n\nRecurring failures: {tests}"),
+        };
+        return repair(child, args, sha, repair_request);
     }
     Ok(())
 }
@@ -879,6 +840,7 @@ esac
                     merged: false,
                     observed: ("repair_requested", "fix it".into()),
                     timed_out: false,
+                    queue_feedback: repair::queue_feedback,
                 };
                 let result = advance(&mut child, &args, false, 1);
                 if allowed {
@@ -925,6 +887,7 @@ esac
             reason: reason.map(str::to_string),
             merged: false,
             timed_out: reason.is_none(),
+            queue_feedback: repair::queue_feedback,
         };
         let event = |action: &str, detail: Value| json!({"action": action, "detail": detail});
         for (events, reason, state, expected) in [
@@ -983,7 +946,7 @@ esac
     }
 
     /// A Cook's delivery record whose gates passed on candidate `cand`.
-    fn gated_cook(proof: Value) -> Value {
+    pub(super) fn gated_cook(proof: Value) -> Value {
         json!({"cook_delivery": {
             "schema": homeboy::agents::agent_task_service::COOK_DELIVERY_SCHEMA,
             "delivery": {
