@@ -18,6 +18,27 @@ pub(super) struct PublishedWorkspace<'a> {
     pub publication: &'a AgentTaskRunRecord,
 }
 
+/// Whether retrying `plan` must rebuild a published Cook's missing controller
+/// worktree. Unpublished and present workspaces keep the ordinary retry path.
+pub(super) fn rebuilds_for_retry(
+    store: &crate::agent_task_lifecycle::AgentTaskLifecycleStore,
+    cook_id: &str,
+    plan: &AgentTaskPlan,
+) -> Result<bool> {
+    let recipe =
+        super::cook_recipe::CookRecipeStore::for_lifecycle_store(store).load_recipe(cook_id)?;
+    let Some((pr, publication)) = super::cook_recovery::latest_published_attempt(store, &recipe)?
+    else {
+        return Ok(false);
+    };
+    Ok(PublishedWorkspace {
+        recipe: &recipe,
+        pr: &pr,
+        publication: &publication,
+    }
+    .missing(plan))
+}
+
 impl PublishedWorkspace<'_> {
     pub fn check(&self, plan: &AgentTaskPlan, live: bool) -> Result<()> {
         let Some((intent, source)) = self.resolve(plan)? else {
@@ -75,14 +96,10 @@ impl PublishedWorkspace<'_> {
         Ok(())
     }
 
-    fn resolve(&self, plan: &AgentTaskPlan) -> Result<Option<(WorktreeProvisionIntent, PathBuf)>> {
+    /// Rebuild only when the published Cook's recorded controller worktree is
+    /// gone. Transient baselines and Lab runner paths are not that worktree.
+    fn missing(&self, plan: &AgentTaskPlan) -> bool {
         let initial = &self.recipe.attempts[0].plan;
-        let missing_task = plan.tasks.iter().any(|task| {
-            task.workspace
-                .root
-                .as_deref()
-                .is_some_and(|root| !Path::new(root).is_dir())
-        });
         let destination = super::CookDelivery::from_run_metadata(&self.publication.metadata)
             .and_then(|delivery| delivery.destination);
         let recorded = self.recipe.finalization["source_worktree_path"]
@@ -95,7 +112,6 @@ impl PublishedWorkspace<'_> {
         let missing = recorded
             .into_iter()
             .chain(initial.metadata["cook_provision"]["path"].as_str())
-            .chain(self.recipe.promotion_transport["attempt_dispatch"]["source_path"].as_str())
             .chain(
                 destination
                     .as_ref()
@@ -105,10 +121,14 @@ impl PublishedWorkspace<'_> {
         let already_rebuilt = plan.metadata["cook_provision"]["published_workspace"]["root"]
             .as_str()
             .is_some_and(|root| Path::new(root).is_dir());
-        if !missing_task && (!missing || already_rebuilt) {
+        missing && !already_rebuilt
+    }
+
+    fn resolve(&self, plan: &AgentTaskPlan) -> Result<Option<(WorktreeProvisionIntent, PathBuf)>> {
+        if !self.missing(plan) {
             return Ok(None);
         }
-        self.intent(initial)
+        self.intent(&self.recipe.attempts[0].plan)
             .map(Some)
             .map_err(|error| self.blocker(error))
     }

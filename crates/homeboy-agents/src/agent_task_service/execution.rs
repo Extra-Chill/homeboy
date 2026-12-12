@@ -1580,9 +1580,17 @@ pub fn retry(
     let mut source_plan =
         agent_task_lifecycle::load_controller_plan_in_store(&lifecycle_store, &source.run_id)?;
     let cook_retry = retry_admission_in_store(&lifecycle_store, &source, false, false)?;
-    // Recipe-backed retries preflight the frozen successor below, not the
-    // source's possibly reaped or baseline-bound checkout.
-    if cook_retry.is_none() {
+    // A published Cook whose controller worktree was reaped is rebuilt for the
+    // successor below; its source checkout cannot be restored or preflighted.
+    let rebuilds_published = match &cook_retry {
+        Some(retry) => super::cook_published_workspace::rebuilds_for_retry(
+            &lifecycle_store,
+            &retry.cook_id,
+            &retry.plan,
+        )?,
+        None => false,
+    };
+    if !rebuilds_published {
         agent_task_lifecycle::restore_retry_plan_workspace_in_store(
             &lifecycle_store,
             &mut source_plan,
