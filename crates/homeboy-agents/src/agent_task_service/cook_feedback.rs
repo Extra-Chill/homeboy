@@ -231,30 +231,16 @@ pub(super) fn repairable_gates(
 
 pub(super) fn submit_delivery_feedback(
     cook_id: &str,
-    run_id: &str,
+    record: &agent_task_lifecycle::AgentTaskRunRecord,
     blocker: Option<&super::CookDeliveryBlocker>,
 ) -> Result<Value> {
-    let record = agent_task_lifecycle::exact_record(run_id)?;
+    let run_id = &record.run_id;
     let (candidate, source, text) = if let Some(blocker) = blocker {
         let verdict = blocker.target_move.as_ref();
         let candidate = verdict
             .map(|verdict| verdict.candidate_sha.clone())
-            .or_else(|| crate::agent_task_feedback::candidate_sha(&record))
-            .or_else(|| {
-                record
-                    .candidate
-                    .as_ref()
-                    .map(|candidate| candidate.candidate_sha.clone())
-            })
+            .or_else(|| delivery_candidate(record))
             .ok_or_else(|| refusal(cook_id, "no retained delivery candidate"))?;
-        if blocker
-            .cause
-            .as_deref()
-            .is_some_and(|cause| cause.starts_with("target_move."))
-            && verdict.is_none()
-        {
-            return Err(refusal(cook_id, "no retained target-move verdict tip"));
-        }
         let mut text = format!(
             "Rework candidate {candidate} to resolve this delivery blocker:\n{}",
             blocker.message
@@ -275,8 +261,8 @@ pub(super) fn submit_delivery_feedback(
     } else {
         let missing = || refusal(cook_id, "no retained candidate gate verdict");
         let promotion =
-            super::persisted_promotion_from_record(run_id, &record)?.ok_or_else(missing)?;
-        let candidate = crate::agent_task_feedback::candidate_sha(&record).ok_or_else(missing)?;
+            super::persisted_promotion_from_record(run_id, record)?.ok_or_else(missing)?;
+        let candidate = crate::agent_task_feedback::candidate_sha(record).ok_or_else(missing)?;
         let gates = repairable_gates(&promotion)
             .map(|gate| crate::agent_task_cook_loop::visible_gate_failure(gate, run_id))
             .collect::<Vec<_>>();
@@ -305,6 +291,17 @@ pub(super) fn submit_delivery_feedback(
         false,
         None,
     )
+}
+
+pub(super) fn delivery_candidate(
+    record: &agent_task_lifecycle::AgentTaskRunRecord,
+) -> Option<String> {
+    crate::agent_task_feedback::candidate_sha(record).or_else(|| {
+        record
+            .candidate
+            .as_ref()
+            .map(|candidate| candidate.candidate_sha.clone())
+    })
 }
 
 fn default_candidate(

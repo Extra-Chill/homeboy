@@ -772,6 +772,95 @@ pub(crate) fn recorded_delivery_blocker(
         .filter(|blocker| blocker.evidence == super::cook_delivery::RECORDED_BLOCKER_EVIDENCE)
 }
 
+/// Upgrade a legacy blocker before feedback admission. The retry planner reads
+/// the same recorded verdict, so the target cannot move between rendering the
+/// feedback and pinning the successor.
+fn retain_legacy_target_move(
+    cook_id: &str,
+    store: &agent_task_lifecycle::AgentTaskLifecycleStore,
+    record: &agent_task_lifecycle::AgentTaskRunRecord,
+    blocker: &super::CookDeliveryBlocker,
+) -> Result<super::CookDeliveryBlocker> {
+    use crate::agent_task_finalization::{
+        AgentTaskPrFinalizationBackend, RealAgentTaskPrFinalizationBackend, TargetMoveRefusal,
+    };
+
+    let Some(cause) = blocker.legacy_target_move_cause() else {
+        return Ok(blocker.clone());
+    };
+    let recipe = super::load_recipe(cook_id)?;
+    let branch = recipe.finalization["base"]
+        .as_str()
+        .filter(|base| !base.is_empty());
+    let unresolved = || {
+        let command = format!(
+            "homeboy agent-task recover {} --replace --reason 'target access restored'",
+            homeboy_core::error::posix_quote_arg(cook_id)
+        );
+        let message = match branch {
+            Some(branch) => format!("Cannot resolve the target tip for `{branch}` from origin or the recorded blocker. Restore access to the target branch from the Cook worktree, then run `{command}`."),
+            None => format!("The Cook recipe has no target branch. Restore its recorded finalization base, then run `{command}`."),
+        };
+        Error::validation_invalid_argument(
+            "base",
+            message,
+            Some(cook_id.to_string()),
+            Some(vec![command]),
+        )
+        .with_retryable(true)
+    };
+    let branch = branch.ok_or_else(unresolved)?;
+    let candidate_sha = super::cook_feedback::delivery_candidate(record)
+        .ok_or_else(|| super::cook_feedback::refusal(cook_id, "no retained delivery candidate"))?;
+    let worktree = super::CookDelivery::from_run_metadata(&record.metadata)
+        .and_then(|delivery| delivery.destination?.worktree);
+    let tip = [
+        worktree.as_deref(),
+        recipe.finalization["source_worktree_path"].as_str(),
+        recipe.finalization["to_worktree"].as_str(),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|path| std::path::Path::new(path).is_dir())
+    .find_map(|path| {
+        RealAgentTaskPrFinalizationBackend
+            .publication_base_sha(path, branch)
+            .ok()
+            .flatten()
+    })
+    .or_else(|| TargetMoveRefusal::recorded_tip(&blocker.message, branch))
+    .ok_or_else(unresolved)?;
+    let verdict = TargetMoveRefusal {
+        cause: cause.to_string(),
+        branch: branch.to_string(),
+        tip,
+        paths: blocker.paths.clone(),
+        candidate_sha,
+    };
+    let updated = agent_task_lifecycle::retain_recovered_target_move_in_store(
+        store,
+        &record.run_id,
+        blocker,
+        &verdict,
+    )?;
+    recorded_delivery_blocker(&updated)
+        .filter(|current| {
+            current.target_move.as_ref().is_some_and(|retained| {
+                retained.candidate_sha == verdict.candidate_sha && retained.branch == verdict.branch
+            }) && super::CookDeliveryBlocker {
+                target_move: None,
+                ..current.clone()
+            } == *blocker
+        })
+        .ok_or_else(|| {
+            Error::invalid_argument(
+                "cook_delivery",
+                "delivery changed while resolving the target tip; recover the Cook again",
+            )
+            .with_retryable(true)
+        })
+}
+
 /// Continue the Cook, rearming its failed terminal continuation first.
 fn continuation_step(inputs: &CookRecoveryInputs<'_>) -> CookRecoveryStep {
     // Continuation replays the same attempt and re-reads its agent's
@@ -2927,13 +3016,18 @@ fn recover_cook_once(
         Ok(match &report.step {
             CookRecoveryStep::Regate => performer.regate(run_id, &regate_inputs)?,
             CookRecoveryStep::Repair => {
-                let record = agent_task_lifecycle::exact_record(run_id)?;
+                let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
+                let record = agent_task_lifecycle::exact_record_in_store(&store, run_id)?;
                 let blocker = recorded_delivery_blocker(&record)
-                    .filter(|blocker| blocker.recovery_step() == Some(CookRecoveryStep::Repair));
+                    .filter(|blocker| blocker.recovery_step() == Some(CookRecoveryStep::Repair))
+                    .map(|blocker| {
+                        retain_legacy_target_move(&report.cook_id, &store, &record, &blocker)
+                    })
+                    .transpose()?;
                 (
                     super::cook_feedback::submit_delivery_feedback(
                         &report.cook_id,
-                        run_id,
+                        &record,
                         blocker.as_ref(),
                     )?,
                     0,

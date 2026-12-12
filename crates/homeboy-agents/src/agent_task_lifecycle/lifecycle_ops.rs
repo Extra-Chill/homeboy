@@ -7759,6 +7759,23 @@ pub fn record_cook_force_with_lease_receipt_in_store(
     })
 }
 
+/// Enrich the same legacy blocker without replacing a newer delivery decision.
+pub(crate) fn retain_recovered_target_move_in_store(
+    lifecycle_store: &AgentTaskLifecycleStore,
+    run_id: &str,
+    expected: &crate::agent_task_service::CookDeliveryBlocker,
+    verdict: &crate::agent_task_finalization::TargetMoveRefusal,
+) -> Result<AgentTaskRunRecord> {
+    record_cook_delivery(lifecycle_store, run_id, |_, draft| {
+        let blocker = draft.recorded.as_mut()?.blocker.as_mut()?;
+        if blocker != expected || blocker.target_move.is_some() {
+            return None;
+        }
+        blocker.target_move = Some(verdict.clone());
+        Some(CookDeliveryCommit::FollowDelivery)
+    })
+}
+
 /// Record why delivery stopped at a step that leaves no receipt of its own,
 /// e.g. a refused publication. The
 /// blocker binds to the candidate it blocked: a later promotion of a different

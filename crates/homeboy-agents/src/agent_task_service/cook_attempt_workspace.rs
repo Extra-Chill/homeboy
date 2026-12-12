@@ -358,6 +358,11 @@ pub(super) fn pin_delivery_repair_base(
 ) -> Result<()> {
     let (base, branch) = if let Some(verdict) = &blocker.target_move {
         (Some(verdict.tip.clone()), verdict.branch.as_str())
+    } else if blocker.legacy_target_move_cause().is_some() {
+        return Err(Error::invalid_argument(
+            "attempt_workspace",
+            "a target-move repair requires a resolved target tip, not the original Cook base",
+        ));
     } else {
         (
             recorded_cook_base(recipe),

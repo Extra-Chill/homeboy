@@ -70,6 +70,14 @@ impl TargetMoveRefusal {
     pub(crate) fn of_error(error: &Error) -> Option<Self> {
         serde_json::from_value(error.details.get(TARGET_MOVE_KEY)?.clone()).ok()
     }
+
+    /// Old blockers kept only the rendered refusal. Match the target clause,
+    /// not the candidate SHA or any other object ID that appears in the text.
+    pub(crate) fn recorded_tip(message: &str, branch: &str) -> Option<String> {
+        let (_, tail) = message.split_once(&format!("moved target `{branch}` at "))?;
+        let tip = tail.split_whitespace().next()?;
+        super::backend::is_git_object_id(tip).then(|| tip.to_string())
+    }
 }
 
 impl TargetMove {
