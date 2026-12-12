@@ -2,6 +2,11 @@
 
 All notable changes to the **wordpress** extension will be documented in this file.
 
+## [4.3.0] - 2026-12-12
+
+### Added
+- one-line status, plain capacity blockers, list limit, raw runner exec
+
 ## [4.2.3] - 2026-12-12
 
 ### Fixed
