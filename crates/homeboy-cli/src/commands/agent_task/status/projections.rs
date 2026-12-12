@@ -325,6 +325,7 @@ pub(super) fn compact_control_plane_status(value: Value) -> Value {
         "terminal_outcome": bounded_control_plane_value(value.get("terminal_outcome").unwrap_or(&Value::Null)),
         "provisional": value.get("provisional"),
         "live_phase": bounded_control_plane_value(&value["live_phase"]),
+        "current_phase": bounded_control_plane_value(value.get("current_phase").unwrap_or(&Value::Null)),
         "recoverable": value.get("recoverable"),
     });
     if let Some(stall) = value.get("continuation_stall") {
@@ -805,6 +806,7 @@ pub(super) fn enforce_compact_status_budget(mut value: Value) -> Value {
         "lab_admission_wait",
         "wait",
         "runner_heartbeat",
+        "current_phase",
         "diagnostic_summary",
         "failure_reasons",
         "execution_states",

@@ -374,6 +374,7 @@ fn status_without_ci(args: StatusArgs) -> CmdResult<Value> {
         let provisional = agent_task_lifecycle::CookRunState::of(&record).is_provisional();
         if provisional {
             attach_live_cook_observation(&mut value, &record);
+            attach_timeline_phase(&mut value, &record);
         } else {
             value["terminal_outcome"] = json!(outcome.terminal_outcome());
             if let Some(revision) =
@@ -482,7 +483,11 @@ fn status_without_ci(args: StatusArgs) -> CmdResult<Value> {
         attach_recorded_gate_and_hydration_evidence(&mut value, outcome);
         attach_recovery_step(&mut value, &record);
         attach_local_dispatch_wait(&mut value, &record);
-        attach_pre_provider_wait(&mut value, &record);
+        // A timeline that moved past the lifecycle phase supersedes the wait
+        // that phase would report.
+        if value["current_phase"].is_null() {
+            attach_pre_provider_wait(&mut value, &record);
+        }
         attach_runner_heartbeat(&mut value, &record);
         attach_admission_replay(&mut value, &record);
     }
@@ -565,6 +570,26 @@ fn attach_live_cook_observation(value: &mut Value, record: &AgentTaskRunRecord) 
     // The verdict the deadline enforcer acts on (#20227).
     if let Some(stall) = agent_task_lifecycle::cook_continuation_stall(record) {
         value["continuation_stall"] = json!(stall);
+    }
+}
+
+/// The phase the run's timeline shows running when the projected phase is
+/// still its last recorded lifecycle phase (#20632): a Lab-dispatched Cook
+/// keeps `cook_progress.phase = provider_start` while its runner gates.
+fn attach_timeline_phase(value: &mut Value, record: &AgentTaskRunRecord) {
+    if value["phase"].as_str().is_none()
+        || value["phase"] != record.metadata["cook_progress"]["phase"]
+    {
+        return;
+    }
+    let Ok(store) = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment() else {
+        return;
+    };
+    if let Some(current) =
+        agent_task_service::cook_timeline_phase_in_store(&store, record, chrono::Utc::now())
+    {
+        value["phase"] = json!(current.phase);
+        value["current_phase"] = json!(current);
     }
 }
 
