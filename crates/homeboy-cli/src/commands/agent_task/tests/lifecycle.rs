@@ -2962,7 +2962,7 @@ fn status_diagnose_and_the_deadline_enforcer_share_one_verdict() {
             let now = chrono::Utc::now();
             let started = now
                 - chrono::Duration::seconds(
-                    agent_task_lifecycle::COOK_CONTINUATION_DEADLINE_SECONDS as i64 + 600,
+                    agent_task_lifecycle::DEFAULT_COOK_CONTINUATION_DEADLINE_SECONDS as i64 + 600,
                 );
             record.metadata["promotion_progress"] = json!({
                 "phase": "gate", "active": true,
@@ -2993,14 +2993,16 @@ fn status_diagnose_and_the_deadline_enforcer_share_one_verdict() {
         )
         .unwrap()
         .expect("enforcer verdict");
-        for observed in [
-            &status_view["continuation_stall"],
-            &diagnosis["continuation_stall"],
-        ] {
+        for output in [&status_view, &diagnosis] {
+            let observed = &output["continuation_stall"];
+            assert_eq!(
+                output["live_phase"]["continuation_deadline_seconds"],
+                enforced.threshold_seconds
+            );
             assert_eq!(observed["reason"], "deadline_exceeded", "{observed}");
             assert_eq!(
                 observed["threshold_seconds"],
-                agent_task_lifecycle::COOK_CONTINUATION_DEADLINE_SECONDS
+                agent_task_lifecycle::DEFAULT_COOK_CONTINUATION_DEADLINE_SECONDS
             );
             assert_eq!(observed["next_action"], enforced.next_action.as_str());
         }

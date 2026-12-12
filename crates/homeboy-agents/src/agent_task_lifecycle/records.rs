@@ -302,6 +302,9 @@ pub struct AgentTaskRunRecord {
     /// records copied through deep Cook call stacks stay small.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cook_continuation: Option<Box<CookContinuation>>,
+    /// Execution budget of the latest continuation pass, excluding admission waits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cook_continuation_deadline_seconds: Option<u64>,
     /// What the owning Cook declared for this attempt (#20062), copied from
     /// its recipe when the attempt registers with the Cook through the
     /// lifecycle store that owns both, so read-time classification never
@@ -802,6 +805,7 @@ impl AgentTaskRunRecord {
             run_owners: Vec::new(),
             cook_continuation: None,
             delivery_repair_base: None,
+            cook_continuation_deadline_seconds: None,
             cook_declaration: None,
             execution_placement_decision: None,
             lab_preacceptance: None,
@@ -1178,6 +1182,16 @@ impl AgentTaskRunRecord {
     /// outside any Cook or registered without a readable recipe.
     pub fn cook_declaration(&self) -> Option<CookDeclaration> {
         self.cook_declaration
+    }
+
+    pub(crate) fn set_cook_continuation_deadline_seconds(&mut self, seconds: u64) {
+        self.cook_continuation_deadline_seconds = Some(seconds);
+    }
+
+    /// Effective execution limit; older records without a snapshot use the default.
+    pub fn cook_continuation_deadline_seconds(&self) -> u64 {
+        self.cook_continuation_deadline_seconds
+            .unwrap_or(super::DEFAULT_COOK_CONTINUATION_DEADLINE_SECONDS)
     }
 
     pub(crate) fn set_cook_declaration(&mut self, declaration: Option<CookDeclaration>) {

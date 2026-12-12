@@ -28,10 +28,9 @@ pub const PUBLICATION_REVERIFYING_PHASE: &str = "reverifying";
 /// stays silent this long is already terminated by its own supervisor.
 pub const COOK_CONTINUATION_STALL_SECONDS: u64 = 5 * 60;
 
-/// The longest one publication/continuation pass may execute, gates, retries
-/// and base replays included, before it is fenced. Time the pass waits in an
-/// admission queue does not count (#20227).
-pub const COOK_CONTINUATION_DEADLINE_SECONDS: u64 = 3 * 60 * 60;
+/// Execution limit for continuation passes without a declared budget.
+/// Time spent in an admission queue does not count (#20227).
+pub const DEFAULT_COOK_CONTINUATION_DEADLINE_SECONDS: u64 = 3 * 60 * 60;
 
 /// The phase a running Cook is in, from its durable progress records.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -59,6 +58,9 @@ pub struct CookLivePhase {
     pub continuation_started_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub continuation_elapsed_seconds: Option<u64>,
+    /// Execution budget of the current pass, excluding admission waits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub continuation_deadline_seconds: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_progress: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -99,7 +101,7 @@ pub struct CookLivePhase {
 pub enum CookStallReason {
     /// No progress was recorded within [`COOK_CONTINUATION_STALL_SECONDS`].
     NoProgress,
-    /// The pass outlived [`COOK_CONTINUATION_DEADLINE_SECONDS`].
+    /// The pass outlived its effective execution budget.
     DeadlineExceeded,
 }
 
@@ -250,6 +252,9 @@ pub fn cook_live_phase_at(
         gate_total,
         base_replay,
         continuation_elapsed_seconds,
+        continuation_deadline_seconds: continuation_started_at
+            .as_ref()
+            .map(|_| record.cook_continuation_deadline_seconds()),
         continuation_started_at,
         phase_started_at,
         phase_elapsed_seconds,
@@ -287,7 +292,7 @@ pub fn cook_continuation_stall(record: &AgentTaskRunRecord) -> Option<CookContin
 
 /// The stall of `record`'s continuation: its owner is alive but recorded no
 /// progress for [`COOK_CONTINUATION_STALL_SECONDS`], or the pass outlived
-/// [`COOK_CONTINUATION_DEADLINE_SECONDS`]. A dead owner is not a stall; its
+/// its execution budget. A dead owner is not a stall; its
 /// abandoned claim is recovered as such.
 pub fn cook_continuation_stall_at(
     record: &AgentTaskRunRecord,
@@ -300,14 +305,12 @@ pub fn cook_continuation_stall_at(
         return None;
     }
     // An exceeded deadline is enforced, so it outranks a quiet owner.
-    let (reason, threshold_seconds) = if live
-        .continuation_elapsed_seconds
-        .is_some_and(|elapsed| elapsed > COOK_CONTINUATION_DEADLINE_SECONDS)
-    {
-        (
-            CookStallReason::DeadlineExceeded,
-            COOK_CONTINUATION_DEADLINE_SECONDS,
-        )
+    let exceeded = live
+        .continuation_deadline_seconds
+        .zip(live.continuation_elapsed_seconds)
+        .filter(|(deadline, elapsed)| elapsed > deadline);
+    let (reason, threshold_seconds) = if let Some((deadline, _)) = exceeded {
+        (CookStallReason::DeadlineExceeded, deadline)
     } else if live
         .idle_seconds
         .is_some_and(|idle| idle > COOK_CONTINUATION_STALL_SECONDS)
@@ -438,7 +441,7 @@ pub fn fence_stalled_cook_continuation_in_store(
 /// Error code of the failure the deadline enforcer records.
 pub const COOK_DEADLINE_EXCEEDED_CODE: &str = "deadline_exceeded";
 
-/// The one enforcer of [`COOK_CONTINUATION_DEADLINE_SECONDS`] (#20227). When
+/// The one enforcer of the continuation execution deadline (#20227). When
 /// [`cook_continuation_stall_at`] reads `run_id` as past its execution
 /// deadline, fence its owner through the same path `recover` uses, fail the
 /// fenced continuation, and record a `deadline_exceeded` controller failure
