@@ -1483,6 +1483,7 @@ fn render_status_summary(payload: &Value) -> Option<String> {
         _ => state,
     };
     let mut lines = vec![format!("Agent task {headline}"), format!("Run: {run_id}")];
+    lines.extend(feedback_refusal_lines(payload));
     if let Some(cook_id) = string_value(payload, &["cook_id"]) {
         lines.push(format!("Cook ID: {cook_id}"));
     }
@@ -1768,12 +1769,31 @@ fn recorded_gate_and_hydration_lines(payload: &Value) -> Vec<String> {
     lines
 }
 
+fn feedback_refusal_lines(payload: &Value) -> impl Iterator<Item = String> + '_ {
+    payload["cook_feedback"]["feedback"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|finding| finding["state"] == "pending")
+        .filter_map(|finding| {
+            let key = finding["idempotency_key"].as_str()?;
+            let refusal = &finding["continuation_refusal"];
+            let time = refusal["refused_at"].as_str()?;
+            let reason = refusal["reason"].as_str()?;
+            Some(format!(
+                "Pending feedback {key} — continuation refused at {time}: {reason}"
+            ))
+        })
+}
+
 fn render_diagnosis(payload: &Value) -> Option<String> {
     let summary = string_value(payload, &["summary"])?;
-    if let Some(remedy) = string_value(payload, &["baseline_stop_remedy"]) {
-        return Some(format!("{summary}\nNext: {remedy}"));
-    }
     let mut lines = vec![summary.to_string()];
+    lines.extend(feedback_refusal_lines(payload));
+    if let Some(remedy) = string_value(payload, &["baseline_stop_remedy"]) {
+        lines.push(format!("Next: {remedy}"));
+        return Some(lines.join("\n"));
+    }
     if let Some(class) = string_value(payload, &["root_cause", "class"]) {
         if !summary.contains(class) {
             lines.push(format!("Root cause: {class}"));

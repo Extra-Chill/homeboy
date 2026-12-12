@@ -11,6 +11,7 @@ mod contract;
 mod dispatch;
 mod history;
 mod lifecycle;
+pub(super) use lifecycle::persist_fixture_recipe;
 mod list;
 mod promotion_review;
 mod status_purity;

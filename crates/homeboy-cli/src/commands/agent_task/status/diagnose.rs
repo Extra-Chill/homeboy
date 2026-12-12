@@ -76,6 +76,10 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
     let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
     let durable_read = agent_task_lifecycle::exact_durable_local_read_in_store(&store, run_id)?;
     let record = durable_read.record;
+    let cook_id = record.metadata["cook_id"].as_str().unwrap_or(&args.run_id);
+    let feedback =
+        homeboy::agents::agent_task_feedback::CookFeedbackStore::from_current_data_root()?
+            .status_value(cook_id)?;
     let cook_state = agent_task_lifecycle::CookRunState::of(&record);
     let local = homeboy::core::local_gate_admission::snapshot().unwrap_or_default();
     let admission_wait = homeboy::core::local_gate_admission::waiting_cook(
@@ -96,6 +100,7 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
         || agent_task_lifecycle::cook_base_gate(&record).is_some()
     {
         let (mut value, code) = diagnose_live_cook(&record)?;
+        value["cook_feedback"] = feedback;
         if let Some(line) = waiting_line {
             value["summary"] = json!(line);
         }
@@ -456,6 +461,7 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
         "run_id": record.run_id.clone(),
         "state": state,
         "record_state": record_state,
+        "cook_feedback": feedback,
         "summary": summary,
         "diagnosis_outcome": diagnosis_outcome,
         "cook_verdict": verdict,

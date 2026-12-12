@@ -20790,10 +20790,19 @@ esac
             assert_eq!(replay["created"], false);
             assert_eq!(receipt["feedback"], replay["feedback"]);
             assert_eq!(receipt["recovery"], replay["recovery"]);
-            assert!(matches!(
-                advance_feedback(feedback_work(&receipt)).unwrap(),
-                WorkJobStep::Continue { .. }
-            ));
+            let WorkJobStep::Continue {
+                checkpoint, wait, ..
+            } = advance_feedback(feedback_work(&receipt)).unwrap()
+            else {
+                panic!("a live attempt must defer feedback admission");
+            };
+            let WorkJobStep::Continue {
+                wait: next_wait, ..
+            } = advance_feedback(checkpoint).unwrap()
+            else {
+                panic!("the live attempt still owns the Cook");
+            };
+            assert!(next_wait > wait);
             assert_eq!(load_recipe(cook_id).unwrap().attempts.len(), 2);
 
             drop(_no_gh);
