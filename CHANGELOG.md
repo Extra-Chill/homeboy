@@ -4,6 +4,14 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.554.0] - 2026-12-12
+
+### Added
+- include upstream changes in dependency refresh notes
+
+### Fixed
+- Follow replacement Lab gate jobs without re-enqueueing
+
 ## [0.553.0] - 2026-12-12
 
 ### Added
