@@ -983,6 +983,11 @@ versions and a state: `none`, `controller_behind`, or `daemon_behind`. When a
 comparison is unavailable, JSON reports `null` and human output says `unverified`.
 For observed skew, `Next:` points to `homeboy upgrade` if the controller is
 behind or `homeboy runner refresh-homeboy <id>` if the daemon is behind.
+`compatibility` classifies the skew: `compatible` (same major release, at most
+five minor releases apart), `major_version`, `minor_distance`, or `lab_contract`
+(the daemon reports a different Lab contract). `agent-task status` warns only
+for incompatible skew; compatible skew stays visible here and in
+`agent-task capacity`.
 
 ### `show`
 
