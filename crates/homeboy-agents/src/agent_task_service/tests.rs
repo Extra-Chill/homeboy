@@ -448,7 +448,7 @@ fn execution_step_drain_lost_ack_reuses_the_same_durable_step_job() {
         };
         let first = Mutex::new(None);
         let lost_ack = homeboy_core::daemon::orchestration::drain_work_intents_with(|intent| {
-            *first.lock().unwrap() = Some(submit(&intent.payload)?);
+            *first.lock().unwrap() = Some(submit(&intent.payload)?.into_json());
             Err(homeboy_core::Error::internal_unexpected("lost source ACK"))
         })
         .unwrap();

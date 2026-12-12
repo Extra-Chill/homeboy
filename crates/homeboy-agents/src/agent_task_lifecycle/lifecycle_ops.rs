@@ -4,6 +4,7 @@ use super::acceptance_verifier::{
 use super::run_owner::OwnerLiveness;
 use super::*;
 use homeboy_core::cook_status::{CookStatus, GateVerdict};
+use homeboy_core::daemon::orchestration::WorkIntentReceipt;
 use homeboy_core::process::ProcessStartIdentity;
 
 const DETACHED_COOK_ADMISSION_LEASE_SECONDS: i64 = 30;
@@ -4792,7 +4793,7 @@ pub fn reconcile_terminal_cook_provider_result(run_id: &str) -> Result<AgentTask
 
 pub(crate) fn reconcile_terminal_cook_provider_result_with_scheduler(
     run_id: &str,
-    schedule: impl FnOnce(&Value) -> Result<Value>,
+    schedule: impl FnOnce(&Value) -> Result<WorkIntentReceipt>,
 ) -> Result<AgentTaskRunRecord> {
     let lifecycle_store = AgentTaskLifecycleStore::from_environment()?;
     reconcile_terminal_cook_provider_result_in_store(&lifecycle_store, run_id, schedule)
@@ -4801,7 +4802,7 @@ pub(crate) fn reconcile_terminal_cook_provider_result_with_scheduler(
 pub(crate) fn reconcile_terminal_cook_provider_result_in_store(
     lifecycle_store: &AgentTaskLifecycleStore,
     run_id: &str,
-    schedule: impl FnOnce(&Value) -> Result<Value>,
+    schedule: impl FnOnce(&Value) -> Result<WorkIntentReceipt>,
 ) -> Result<AgentTaskRunRecord> {
     let record = lifecycle_store.read_record(run_id)?;
     if !record.state().is_terminal() {
@@ -4863,31 +4864,23 @@ pub(crate) fn reconcile_terminal_cook_provider_result_in_store(
             return Ok(record);
         }
         let receipt = schedule(&request)?;
-        if receipt["scheduled"] == true {
-            if let Some(job_id) = receipt["job_id"].as_str() {
-                lifecycle_store.advance_cook_continuation(
-                    run_id,
-                    |record, continuation, write| {
-                        if !continuation.work.as_ref().is_some_and(|work| {
-                            work.generation == *generation
-                                && matches!(
-                                    work.stage,
-                                    super::CookContinuationStage::Pending { .. }
-                                )
-                        }) {
-                            return false;
-                        }
-                        record.hand_run_owner(
-                            write,
-                            super::StoredRunOwner::job(
-                                super::RunOwnerRole::ContinuationScheduler,
-                                super::DaemonJobOwner::new(job_id),
-                            ),
-                        );
-                        true
-                    },
-                )?;
-            }
+        if let Some(job_id) = receipt.job_id() {
+            lifecycle_store.advance_cook_continuation(run_id, |record, continuation, write| {
+                if !continuation.work.as_ref().is_some_and(|work| {
+                    work.generation == *generation
+                        && matches!(work.stage, super::CookContinuationStage::Pending { .. })
+                }) {
+                    return false;
+                }
+                record.hand_run_owner(
+                    write,
+                    super::StoredRunOwner::job(
+                        super::RunOwnerRole::ContinuationScheduler,
+                        super::DaemonJobOwner::new(job_id),
+                    ),
+                );
+                true
+            })?;
         }
     }
     lifecycle_store.read_record(run_id)

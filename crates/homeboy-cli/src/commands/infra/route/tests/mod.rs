@@ -168,6 +168,7 @@ fn superseded_terminal_cook_intent_for_one_attempt_does_not_collide_with_its_fen
                     .admit_keyed(submission)
                     .map(|job| job.id.to_string())
             })
+            .map(|receipt| receipt.into_json())
         };
 
         set_continuation(pending(), 0);

@@ -8821,7 +8821,7 @@ fn terminal_lab_cook_provider_result_queues_continuation_without_status_or_resum
                 assert_eq!(request["run_id"], run_id);
                 assert_eq!(request["generation"], 0);
                 assert_eq!(intent.run_id, run_id);
-                Ok(serde_json::json!({ "scheduled": true, "job_id": "shared-work-job" }))
+                homeboy_core::daemon::orchestration::WorkIntentReceipt::scheduled("shared-work-job")
             })
             .expect("daemon recovers durable pending work after interrupted event submission");
             assert_eq!(recovery["scheduled"][0]["job_id"], "shared-work-job");
@@ -8915,7 +8915,11 @@ fn terminal_attempt_driven_by_a_running_continuation_does_not_schedule_a_competi
             .expect("register first attempt");
             agent_task_lifecycle::reconcile_terminal_cook_provider_result_with_scheduler(
                 first_run,
-                |_| Ok(serde_json::json!({ "scheduled": true, "job_id": "owner-work-job" })),
+                |_| {
+                    homeboy_core::daemon::orchestration::WorkIntentReceipt::scheduled(
+                        "owner-work-job",
+                    )
+                },
             )
             .expect("first attempt schedules the owning continuation");
             // The owning continuation's worker is running.
@@ -8970,7 +8974,9 @@ fn terminal_attempt_driven_by_a_running_continuation_does_not_schedule_a_competi
                 |request| {
                     assert_eq!(request["run_id"], second_run);
                     scheduled.set(scheduled.get() + 1);
-                    Ok(serde_json::json!({ "scheduled": true, "job_id": "next-work-job" }))
+                    homeboy_core::daemon::orchestration::WorkIntentReceipt::scheduled(
+                        "next-work-job",
+                    )
                 },
             )
             .expect("pending second attempt schedules after the owner settles");
@@ -20596,6 +20602,69 @@ esac
                 crate::agent_task_feedback::FeedbackState::Pending
             );
         });
+    }
+
+    #[test]
+    fn feedback_intent_is_acknowledged_by_registered_scheduler() {
+        use crate::agent_task_service::cook_feedback_work::{
+            register_cook_feedback_work, FEEDBACK_JOB_SUBMIT,
+        };
+        use homeboy_core::daemon::orchestration::drain_work_intents;
+
+        for previously_deferred in [false, true] {
+            homeboy_core::test_support::with_isolated_home(|_| {
+                let cook_id = "cook-feedback-drain";
+                succeed(&cook(cook_id, 2));
+                let receipt = super::super::super::submit_cook_feedback(
+                    super::super::super::CookFeedbackSubmission {
+                        candidate: Some("reviewed".to_string()),
+                        ..submission(cook_id, "Fix the review")
+                    },
+                )
+                .unwrap();
+                let intent_id = receipt["recovery"]["intent_id"].as_str().unwrap();
+                let store = test_lifecycle_store()
+                    .open_observation_initialized()
+                    .unwrap();
+                let intent = store.work_intent_by_id(intent_id).unwrap().unwrap();
+                assert_eq!(intent.kind, "cook-feedback-continuation");
+
+                if previously_deferred {
+                    // Simulate an upgrade with the intent still in its old backoff.
+                    let now_ms = chrono::Utc::now().timestamp_millis() as u64;
+                    let legacy_error = "work intent scheduling returned no durable job receipt";
+                    store
+                        .defer_work_intent(intent_id, now_ms + 60_000, legacy_error)
+                        .unwrap()
+                        .unwrap();
+                    assert!(store.next_pending_work_intent(now_ms).unwrap().is_none());
+                }
+
+                register_cook_feedback_work();
+                FEEDBACK_JOB_SUBMIT.set(Some(|submission| {
+                    let request = &submission["request"];
+                    assert_eq!(request["work_type"], "cook-feedback-continuation");
+                    assert_eq!(request["request"]["cook_id"], "cook-feedback-drain");
+                    assert_eq!(
+                        submission["idempotency_key"],
+                        request["request"]["intent_id"]
+                    );
+                    Ok("feedback-job".to_string())
+                }));
+                let pass = drain_work_intents(store.database_path());
+                FEEDBACK_JOB_SUBMIT.set(None);
+                let pass = pass.unwrap();
+                assert_eq!(pass["deferred"], serde_json::json!([]), "{pass}");
+                assert_eq!(
+                    pass["scheduled"],
+                    serde_json::json!([{"scheduled": true, "job_id": "feedback-job"}])
+                );
+                assert!(store
+                    .next_pending_work_intent(i64::MAX as u64)
+                    .unwrap()
+                    .is_none());
+            });
+        }
     }
 
     #[test]

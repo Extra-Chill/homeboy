@@ -14,14 +14,48 @@
 //! the tick so one failing mechanism cannot stop the others.
 
 use crate::observation::{ObservationStore, WorkIntent};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::error::Result;
 
-type WorkIntentSchedulers =
-    Mutex<HashMap<(String, u32), Arc<dyn Fn(&Value) -> Result<Value> + Send + Sync>>>;
+type WorkIntentScheduler = Arc<dyn Fn(&Value) -> Result<WorkIntentReceipt> + Send + Sync>;
+type WorkIntentSchedulers = Mutex<HashMap<(String, u32), WorkIntentScheduler>>;
+
+/// A durable job admission or confirmation that newer durable state owns the work.
+#[derive(Debug, PartialEq)]
+pub struct WorkIntentReceipt(Value);
+
+impl WorkIntentReceipt {
+    pub fn scheduled(job_id: impl Into<String>) -> Result<Self> {
+        let job_id = job_id.into();
+        if job_id.is_empty() {
+            return Err(crate::Error::internal_unexpected(
+                "scheduled work intent requires a job id",
+            ));
+        }
+        Ok(Self(
+            serde_json::json!({ "scheduled": true, "job_id": job_id }),
+        ))
+    }
+
+    /// Newer durable state already owns the work, so no job is owed (#18151).
+    pub fn superseded(mut details: Map<String, Value>) -> Self {
+        details.remove("job_id");
+        details.insert("scheduled".into(), Value::Bool(false));
+        details.insert("superseded".into(), Value::Bool(true));
+        Self(Value::Object(details))
+    }
+
+    pub fn job_id(&self) -> Option<&str> {
+        self.0["job_id"].as_str()
+    }
+
+    pub fn into_json(self) -> Value {
+        self.0
+    }
+}
 
 fn work_intent_schedulers() -> &'static WorkIntentSchedulers {
     static SCHEDULERS: OnceLock<WorkIntentSchedulers> = OnceLock::new();
@@ -32,7 +66,7 @@ fn work_intent_schedulers() -> &'static WorkIntentSchedulers {
 pub fn register_work_intent_scheduler(
     kind: &str,
     version: u32,
-    schedule: Arc<dyn Fn(&Value) -> Result<Value> + Send + Sync>,
+    schedule: WorkIntentScheduler,
 ) -> Result<()> {
     if kind.trim().is_empty() || version == 0 {
         return Err(crate::Error::validation_invalid_argument(
@@ -131,21 +165,23 @@ pub fn drain_work_intents(observation_db: &std::path::Path) -> Result<Value> {
 ///
 /// Returns `{"scheduled": [receipt...], "deferred": [WorkIntentDeferral...]}`.
 pub fn drain_work_intents_with(
-    schedule: impl FnMut(&WorkIntent) -> Result<Value>,
+    schedule: impl FnMut(&WorkIntent) -> Result<WorkIntentReceipt>,
 ) -> Result<Value> {
     drain_work_intents_in(&ObservationStore::open_initialized()?, schedule)
 }
 
 fn drain_work_intents_in(
     store: &ObservationStore,
-    mut schedule: impl FnMut(&WorkIntent) -> Result<Value>,
+    mut schedule: impl FnMut(&WorkIntent) -> Result<WorkIntentReceipt>,
 ) -> Result<Value> {
     let now_ms = crate::api_jobs::timestamp_ms();
+    store.release_legacy_receipt_deferrals(now_ms)?;
     let mut scheduled = Vec::new();
     let mut deferred = Vec::new();
     while let Some(intent) = store.next_pending_work_intent(now_ms)? {
-        match schedule(&intent).and_then(durable_job_receipt) {
+        match schedule(&intent) {
             Ok(receipt) => {
+                let receipt = receipt.into_json();
                 store.acknowledge_work_intent(&intent.id, &receipt)?;
                 scheduled.push(receipt);
             }
@@ -155,22 +191,6 @@ fn drain_work_intents_in(
         }
     }
     Ok(serde_json::json!({ "scheduled": scheduled, "deferred": deferred }))
-}
-
-/// A delivered intent is acknowledged by a durable job receipt, or by its
-/// owner reporting it `superseded`: newer durable state already owns the work
-/// (for example a later generation of the same terminal continuation), so no
-/// job is owed and redelivering it could only collide with that owner (#18151).
-fn durable_job_receipt(receipt: Value) -> Result<Value> {
-    if receipt["superseded"] == true && receipt["scheduled"] == false {
-        return Ok(receipt);
-    }
-    if receipt["scheduled"] != true || receipt["job_id"].as_str().is_none_or(str::is_empty) {
-        return Err(crate::Error::internal_unexpected(
-            "work intent scheduling returned no durable job receipt",
-        ));
-    }
-    Ok(receipt)
 }
 
 #[cfg(test)]
@@ -214,13 +234,11 @@ mod tests {
     fn a_superseded_intent_is_acknowledged_without_a_job() {
         with_isolated_home(|_| {
             commit_intents(&["intent-stale-generation"]);
-            let pass = drain_work_intents_with(|_| {
-                Ok(serde_json::json!({ "scheduled": false, "superseded": true }))
-            })
-            .unwrap();
+            let pass =
+                drain_work_intents_with(|_| Ok(WorkIntentReceipt::superseded(Map::new()))).unwrap();
             assert_eq!(pass["scheduled"][0]["superseded"], true);
             assert_eq!(pass["deferred"], serde_json::json!([]));
-            let redelivered = drain_work_intents_with(|_| -> Result<Value> {
+            let redelivered = drain_work_intents_with(|_| -> Result<WorkIntentReceipt> {
                 panic!("an acknowledged superseded intent is not redelivered")
             })
             .unwrap();
@@ -229,11 +247,9 @@ mod tests {
                 serde_json::json!({ "scheduled": [], "deferred": [] })
             );
 
-            // An unscheduled receipt that does not claim supersession still
-            // keeps custody.
+            // An empty job id still keeps custody.
             commit_intents(&["intent-no-receipt"]);
-            let pass =
-                drain_work_intents_with(|_| Ok(serde_json::json!({ "scheduled": false }))).unwrap();
+            let pass = drain_work_intents_with(|_| WorkIntentReceipt::scheduled("")).unwrap();
             assert_eq!(pass["deferred"][0]["id"], "intent-no-receipt");
         });
     }
@@ -249,9 +265,7 @@ mod tests {
                             "controller idempotency key is already bound",
                         ));
                     }
-                    Ok(
-                        serde_json::json!({ "scheduled": true, "job_id": format!("job:{}", intent.id) }),
-                    )
+                    WorkIntentReceipt::scheduled(format!("job:{}", intent.id))
                 }
             };
 
@@ -267,7 +281,7 @@ mod tests {
                 "controller idempotency key is already bound"
             );
 
-            let backing_off = drain_work_intents_with(|_| -> Result<Value> {
+            let backing_off = drain_work_intents_with(|_| -> Result<WorkIntentReceipt> {
                 panic!("an intent in backoff is not retried early")
             })
             .unwrap();

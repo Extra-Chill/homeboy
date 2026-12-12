@@ -6301,7 +6301,11 @@ mod tests {
                 request["schema"],
                 "homeboy/terminal-cook-continuation-request/v1"
             );
-            Ok(json!({"scheduled": false}))
+            Ok(
+                homeboy_core::daemon::orchestration::WorkIntentReceipt::superseded(
+                    serde_json::Map::new(),
+                ),
+            )
         }));
         // Both production recovery paths must publish completion custody; neither
         // may depend on a later status read or re-observe the remote provider.
@@ -6446,7 +6450,9 @@ mod tests {
                     assert_eq!(intent.run_id, *run_id);
                     assert_eq!(intent.payload["cook_id"], cook_id);
                     scheduled.set(scheduled.get() + 1);
-                    Ok(json!({"scheduled": true, "job_id": "completion-owner"}))
+                    homeboy_core::daemon::orchestration::WorkIntentReceipt::scheduled(
+                        "completion-owner",
+                    )
                 })
                 .expect("consume real durable completion intent");
                 assert_eq!(scheduled.get(), 1);

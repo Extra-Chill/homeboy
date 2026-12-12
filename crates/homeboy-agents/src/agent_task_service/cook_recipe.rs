@@ -29,6 +29,7 @@ use crate::agent_task_service::cook::{
     CookProviderTransport, CookRequest, CookRetryPolicy, CookWorkspace,
 };
 use homeboy_core::command_invocation::CommandInvocation;
+use homeboy_core::daemon::orchestration::WorkIntentReceipt;
 
 use homeboy_core::{paths, Error, Result};
 
@@ -71,7 +72,7 @@ impl Drop for CookDriverGuard {
 
 pub const COOK_RECIPE_SCHEMA: &str = "homeboy/agent-task-cook-recipe/v1";
 
-type TerminalCookScheduler = std::sync::Arc<dyn Fn(&Value) -> Result<Value> + Send + Sync>;
+type TerminalCookScheduler = Arc<dyn Fn(&Value) -> Result<WorkIntentReceipt> + Send + Sync>;
 
 fn terminal_cook_scheduler() -> &'static std::sync::OnceLock<TerminalCookScheduler> {
     static SCHEDULER: std::sync::OnceLock<TerminalCookScheduler> = std::sync::OnceLock::new();
@@ -82,7 +83,7 @@ pub fn register_terminal_cook_scheduler(schedule: TerminalCookScheduler) {
     let _ = terminal_cook_scheduler().set(schedule);
 }
 
-pub fn schedule_terminal_cook_continuation(request: &Value) -> Result<Value> {
+pub fn schedule_terminal_cook_continuation(request: &Value) -> Result<WorkIntentReceipt> {
     terminal_cook_scheduler()
         .get()
         .ok_or_else(|| Error::internal_unexpected("terminal Cook scheduler is not registered"))?(
@@ -3981,7 +3982,7 @@ mod tests {
             let mut rearmed = false;
             super::super::reconcile::reconcile_stranded_terminal_cooks(&store, |_| {
                 rearmed = true;
-                Ok(serde_json::json!({"scheduled": true, "job_id": jobs.create("replacement").id}))
+                WorkIntentReceipt::scheduled(jobs.create("replacement").id.to_string())
             })
             .unwrap();
             assert_eq!(rearmed, liveness == Dead, "{label}");
@@ -4109,7 +4110,7 @@ mod tests {
             super::super::reconcile::reconcile_stranded_terminal_cooks(&lifecycle, |_| {
                 scheduled += 1;
                 let replacement = jobs.create("table-replacement");
-                Ok(serde_json::json!({"scheduled": true, "job_id": replacement.id.to_string()}))
+                WorkIntentReceipt::scheduled(replacement.id.to_string())
             })
             .unwrap();
             assert_eq!(
@@ -5838,7 +5839,7 @@ mod tests {
             submitted += 1;
             let replacement = jobs.create("replacement-continuation");
             assert_ne!(replacement.id, dead.id);
-            Ok(serde_json::json!({"scheduled": true, "job_id": replacement.id.to_string()}))
+            WorkIntentReceipt::scheduled(replacement.id.to_string())
         })
         .unwrap();
         assert_eq!(submitted, 1);
