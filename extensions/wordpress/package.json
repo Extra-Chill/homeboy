@@ -141,6 +141,7 @@
     "test:wp-codebox-setup-freshness": "bash scripts/build/inspect-wp-codebox-freshness-smoke.sh && bash scripts/build/setup-wp-codebox-smoke.sh",
     "test:host-smoke-wp-runtime": "bash scripts/test/host-smoke-wp-runtime-e2e.sh",
     "test:test-shard-replay": "bash scripts/test/test-shard-replay-smoke.sh",
+    "test:standalone-wp-cli": "bash scripts/test/standalone-wp-cli-smoke.sh",
     "test:extension-composer-vendor-integrity": "bash tests/extension-composer-vendor-integrity-smoke.sh",
     "test:wordpress-multisite-e2e-rig": "node rigs/wordpress-multisite-e2e/tests/contract.test.mjs",
     "test:wordpress-multisite-e2e-rig-integration": "node tests/wp-codebox-multisite-network-rig-integration.mjs",
