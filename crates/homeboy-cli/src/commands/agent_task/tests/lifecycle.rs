@@ -3032,7 +3032,7 @@ fn persist_recipe_only_cook(cook_id: &str, run_id: &str) {
     persist_fixture_recipe(cook_id, run_id, plan, None);
 }
 
-pub(super) fn persist_fixture_recipe(
+pub(in crate::commands::agent_task) fn persist_fixture_recipe(
     cook_id: &str,
     run_id: &str,
     plan: AgentTaskPlan,

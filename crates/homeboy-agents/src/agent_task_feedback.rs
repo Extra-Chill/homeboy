@@ -40,6 +40,16 @@ pub struct CookFeedback {
     pub consumed_by_attempt_id: Option<String>,
     #[serde(default)]
     pub stale_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuation_refusal: Option<FeedbackContinuationRefusal>,
+}
+
+/// The last failed admission for this finding, recorded before the job fails.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FeedbackContinuationRefusal {
+    pub run_id: String,
+    pub reason: String,
+    pub refused_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -206,6 +216,7 @@ impl CookFeedbackStore {
             consumed_at: None,
             consumed_by_attempt_id: None,
             stale_reason: None,
+            continuation_refusal: None,
         };
         document.feedback.push(feedback.clone());
         self.persist(&document)?;
@@ -214,6 +225,31 @@ impl CookFeedbackStore {
 
     pub fn list(&self, cook_id: &str) -> Result<Vec<CookFeedback>> {
         Ok(self.load(cook_id)?.feedback)
+    }
+
+    pub(crate) fn record_continuation_refusal(
+        &self,
+        cook_id: &str,
+        key: &str,
+        run_id: &str,
+        reason: &str,
+    ) -> Result<()> {
+        self.with_lock(cook_id, || {
+            let mut document = self.load(cook_id)?;
+            if let Some(feedback) = document
+                .feedback
+                .iter_mut()
+                .find(|item| item.idempotency_key == key && item.state == FeedbackState::Pending)
+            {
+                feedback.continuation_refusal = Some(FeedbackContinuationRefusal {
+                    run_id: run_id.to_owned(),
+                    reason: homeboy_core::redaction::redact_string(reason),
+                    refused_at: Utc::now().to_rfc3339(),
+                });
+                self.persist(&document)?;
+            }
+            Ok(())
+        })
     }
 
     fn pending(&self, cook_id: &str) -> Result<Vec<CookFeedback>> {
@@ -300,6 +336,7 @@ impl CookFeedbackStore {
                     && feedback.state == FeedbackState::Pending
                 {
                     feedback.state = FeedbackState::Consumed;
+                    feedback.continuation_refusal = None;
                     feedback.consumed_at = Some(now.clone());
                     feedback.consumed_by_attempt_id = attempt_id.map(str::to_string);
                     acknowledged.push(feedback.clone());
@@ -528,6 +565,8 @@ pub enum FeedbackDelivery {
     /// An attempt started after the finding and the Cook stopped without
     /// delivering it. `diagnostic` is that attempt's recorded failure.
     Undelivered { run_id: String, diagnostic: String },
+    /// Admission refused without starting a successor for the finding.
+    Refused(FeedbackContinuationRefusal),
 }
 
 const DELIVERY_DIAGNOSTIC_LIMIT: usize = 600;
@@ -562,15 +601,31 @@ pub fn feedback_delivery(
         }
         FeedbackState::Pending => {}
     }
-    let latest = lifecycle.read_cook_index(cook_id)?.latest_run_id;
-    if latest == queued_after_run || feedback.consumed_by_attempt_id.as_deref() == Some(&latest) {
+    let index = lifecycle.read_cook_index(cook_id)?;
+    let latest = index.latest_run_id;
+    let refusal = feedback
+        .continuation_refusal
+        .filter(|refusal| refusal.run_id == latest);
+    if refusal.is_none()
+        && (latest == queued_after_run
+            || feedback.consumed_by_attempt_id.as_deref() == Some(&latest))
+    {
         return Ok(FeedbackDelivery::Awaiting);
+    }
+    if let Some(refusal) = refusal
+        .as_ref()
+        .filter(|_| index.cancellation_fence.is_some())
+    {
+        return Ok(FeedbackDelivery::Refused(refusal.clone()));
     }
     let record = lifecycle.read_record_bounded(&latest)?;
     if !record.state().is_terminal()
         || crate::agent_task_lifecycle::CookRunState::is_live_attempt_in_store(&lifecycle, &record)
     {
         return Ok(FeedbackDelivery::Awaiting);
+    }
+    if let Some(refusal) = refusal {
+        return Ok(FeedbackDelivery::Refused(refusal));
     }
     Ok(FeedbackDelivery::Undelivered {
         diagnostic: attempt_diagnostic(&record),

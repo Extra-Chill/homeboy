@@ -4198,7 +4198,7 @@ fn clear_no_progress_for(id: &str) {
 /// gates ran (#18042); nor is an action that lost its own control-plane
 /// effect lease before recording its result (#19556); nor is a failure its
 /// producer declared retryable, such as gates whose runner never ran them.
-fn is_transient_recovery_failure(failure: &Value) -> bool {
+pub(super) fn is_transient_recovery_failure(failure: &Value) -> bool {
     failure["code"] == STORE_BUSY_CODE
         || failure["retryable"] == true
         || failure["details"]["foreground_wait"].is_object()

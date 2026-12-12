@@ -158,17 +158,32 @@ fn field<'a>(request: &'a Value, name: &str) -> Result<&'a str> {
         })
 }
 
+fn retry_feedback(mut checkpoint: Value) -> WorkJobStep {
+    let retries = checkpoint["wait_retries"].as_u64().unwrap_or(0).min(4);
+    checkpoint["wait_retries"] = json!((retries + 1).min(4));
+    WorkJobStep::Continue {
+        checkpoint,
+        progress: json!({"state": "waiting_for_attempt"}),
+        wait: Duration::from_secs((2 << retries).min(30)),
+    }
+}
+
+fn attempt_in_flight(
+    lifecycle: &AgentTaskLifecycleStore,
+    record: &crate::agent_task_lifecycle::AgentTaskRunRecord,
+) -> Result<bool> {
+    Ok(!record.state().is_terminal()
+        || crate::agent_task_lifecycle::CookRunState::is_live_attempt_in_store(lifecycle, record)
+        || crate::agent_task_lifecycle::live_gate_owner(record).is_some()
+        || super::recovery_step_in_flight(&record.run_id)?.is_some())
+}
+
 pub(super) fn advance_feedback(checkpoint: Value) -> Result<WorkJobStep> {
     let cook_id = field(&checkpoint, "cook_id")?;
     let key = checkpoint["feedback_key"].as_str();
     let recipes = CookRecipeStore::from_current_data_root()?;
     let lifecycle = recipes.lifecycle_store();
     let store = CookFeedbackStore::new(lifecycle.data_root());
-    let waiting = || WorkJobStep::Continue {
-        checkpoint: checkpoint.clone(),
-        progress: json!({"state": "waiting_for_attempt"}),
-        wait: Duration::from_secs(2),
-    };
     let pending = match key {
         Some(key) => store
             .list(cook_id)?
@@ -180,23 +195,26 @@ pub(super) fn advance_feedback(checkpoint: Value) -> Result<WorkJobStep> {
         return Ok(WorkJobStep::Complete(json!({"state": "settled"})));
     }
     let Some(_driver) = recipes.try_acquire_cook_driver(cook_id)? else {
-        return Ok(waiting());
+        return Ok(retry_feedback(checkpoint));
     };
     let index = lifecycle.read_cook_index(cook_id)?;
+    let record_refusal = |error: Error, run_id: &str| {
+        if let Some(key) = key {
+            store.record_continuation_refusal(cook_id, key, run_id, &error.message)?;
+        }
+        Err(error)
+    };
     if index.cancellation_fence.is_some() {
-        return Err(refusal(cook_id, "the Cook mission was cancelled"));
+        return record_refusal(
+            refusal(cook_id, "the Cook mission was cancelled"),
+            &index.latest_run_id,
+        );
     }
     let record = lifecycle.read_record_bounded(&index.latest_run_id)?;
-    if !record.state().is_terminal()
-        || crate::agent_task_lifecycle::live_gate_owner(&record).is_some()
-        || super::live_cook_continuation(&record).is_some()
-    {
-        return Ok(waiting());
+    if attempt_in_flight(&lifecycle, &record)? {
+        return Ok(retry_feedback(checkpoint));
     }
     if !checkpoint["gates"].is_null() {
-        if super::recovery_step_in_flight(&record.run_id)?.is_some() {
-            return Ok(waiting());
-        }
         let inputs = super::CookRegateInputs {
             gates: Some(
                 serde_json::from_value(checkpoint["gates"].clone())
@@ -229,7 +247,30 @@ pub(super) fn advance_feedback(checkpoint: Value) -> Result<WorkJobStep> {
     if !crate::agent_task_feedback::has_pending(&lifecycle, cook_id) {
         return Ok(WorkJobStep::Complete(json!({"state": "settled"})));
     }
-    admit_continuation(cook_id).map(WorkJobStep::Complete)
+    match admit_continuation(cook_id) {
+        Ok(report) if recovery_in_flight(&report) => Ok(retry_feedback(checkpoint)),
+        Ok(report) => Ok(WorkJobStep::Complete(report)),
+        Err(error) => {
+            // Ownership can change between the check and recovery admission.
+            // Re-observe it instead of deciding from the refusal's prose.
+            let current = lifecycle.read_cook_index(cook_id)?;
+            if current.cancellation_fence.is_none()
+                && (current.latest_run_id != index.latest_run_id
+                    || homeboy_core::admission_verdict::AdmissionVerdict::for_error(&error)
+                        .is_wait()
+                    || super::cook_recovery::is_transient_recovery_failure(
+                        &error.details["recovery_failure"],
+                    )
+                    || attempt_in_flight(
+                        &lifecycle,
+                        &lifecycle.read_record_bounded(&current.latest_run_id)?,
+                    )?)
+            {
+                return Ok(retry_feedback(checkpoint));
+            }
+            record_refusal(error, &current.latest_run_id)
+        }
+    }
 }
 
 pub(super) fn admit_continuation(cook_id: &str) -> Result<Value> {
@@ -239,7 +280,12 @@ pub(super) fn admit_continuation(cook_id: &str) -> Result<Value> {
             replaces_checkpoint: false,
         }
         | CookRecoveryStep::Continue { .. } => {}
-        CookRecoveryStep::None { reason } => return Err(refusal(cook_id, &reason)),
+        CookRecoveryStep::None { reason }
+        | CookRecoveryStep::BaselineRed { reason }
+        | CookRecoveryStep::NotRecoverable { reason, .. }
+        | CookRecoveryStep::DependencyHydrationFailed { reason, .. } => {
+            return Err(refusal(cook_id, &reason));
+        }
         CookRecoveryStep::Blocked { blocker, .. } => return Err(refusal(cook_id, &blocker)),
         step => {
             return Err(refusal(
@@ -253,11 +299,18 @@ pub(super) fn admit_continuation(cook_id: &str) -> Result<Value> {
     }
     let report = execute_recovery(cook_id, json!({}))?;
     if !matches!(report["step"]["kind"].as_str(), Some("retry" | "continue"))
-        && report["status"] != "step_in_flight"
+        && !recovery_in_flight(&report)
     {
         return Err(refusal(cook_id, "recovery did not admit a continuation"));
     }
     Ok(report)
+}
+
+fn recovery_in_flight(report: &Value) -> bool {
+    matches!(
+        report["status"].as_str(),
+        Some("step_in_flight" | "in_flight")
+    )
 }
 
 fn execute_recovery(cook_id: &str, parameters: Value) -> Result<Value> {
@@ -265,12 +318,15 @@ fn execute_recovery(cook_id: &str, parameters: Value) -> Result<Value> {
         .map_err(|error| Error::internal_json(error.to_string(), None))?;
     let (report, code) = crate::recovery_action::execute(cook_id, parameters)?;
     if code != 0 {
-        return Err(refusal(
+        let failure = &report["failure"];
+        let mut error = refusal(
             cook_id,
-            report["failure"]["message"]
+            failure["message"]
                 .as_str()
                 .unwrap_or("recovery did not admit work"),
-        ));
+        );
+        error.details["recovery_failure"] = failure.clone();
+        return Err(error);
     }
     Ok(report)
 }

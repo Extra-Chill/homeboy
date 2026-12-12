@@ -1837,7 +1837,7 @@ its gates, the feedback worker re-gates that candidate without a new provider
 attempt. Later attempts use the amended public gates too.
 
 An in-flight attempt can pick up the finding at dispatch. Otherwise the queued
-continuation waits for the live owner to finish before planning recovery. For
+continuation retries with backoff while another attempt owns the Cook. For
 published work, recovery checks that the PR is still open and reworks its
 existing branch, preserving the issue context, destination and publication
 recipe. Submitted CI and review findings start an operator-feedback rework,
@@ -1845,8 +1845,10 @@ not a replay of the previous attempt's gate-repair baseline. A feedback attempt
 that fails before provider execution can still be replaced in the same budget
 slot. Normal gates and publication apply. A queued
 receipt confirms storage, not that GitHub accepted the rework or that another
-attempt has started. If recovery cannot proceed, the finding remains in the
-ledger for inspection.
+attempt has started. If continuation admission refuses the finding, the
+feedback ledger retains the reason and time alongside its key. `agent-task
+status` and `agent-task diagnose <cook>` show the refusal, and `agent-task ship`
+blocks a child waiting on that repair instead of waiting for its timeout.
 
 When a promotion's gates fail, Cook converts the promotion report and the
 original `AgentTaskRequest` into a provider-neutral feedback decision

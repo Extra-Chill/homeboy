@@ -202,6 +202,11 @@ fn observe(child: &mut Child, queued: &Value, sha: &str) -> Result<()> {
         FeedbackDelivery::Retired(reason) => Err(Error::internal_unexpected(format!(
             "Cook repair feedback {key} was retired before a continuation received it: {reason}"
         ))),
+        FeedbackDelivery::Refused(refusal) => Err(Error::internal_unexpected(format!(
+            "Cook repair continuation refused feedback {key}: {}; run `homeboy agent-task diagnose {}`",
+            refusal.reason,
+            homeboy::core::error::posix_quote_arg(&child.cook),
+        ))),
         FeedbackDelivery::Undelivered { run_id, diagnostic } => {
             Err(Error::internal_unexpected(format!(
                 "Cook repair continuation {run_id} stopped without receiving feedback {key}: {diagnostic}; run `homeboy agent-task diagnose {run_id}`"
@@ -225,7 +230,11 @@ mod tests {
 set -eu
 cd "${SHIP_FORGE_DIR:?}"
 case "$1 $2" in
-  'pr view') printf '{"state":"OPEN","isDraft":false,"headRefName":"cook","headRefOid":"%s","baseRefName":"main","mergeStateStatus":"UNSTABLE","statusCheckRollup":[{"name":"php","status":"COMPLETED","conclusion":"FAILURE"}]}' "$(cat head)" ;;
+  'pr view')
+    if [ "$5" = state ] && [ -f refuse-continuation ]; then
+      printf '{"state":"FIXTURE_REFUSAL"}'; exit 0
+    fi
+    printf '{"state":"OPEN","isDraft":false,"headRefName":"cook","headRefOid":"%s","baseRefName":"main","mergeStateStatus":"UNSTABLE","statusCheckRollup":[{"name":"php","status":"COMPLETED","conclusion":"FAILURE"}]}' "$(cat head)" ;;
   'pr update-branch') echo merged > head; echo 0 > behind; echo update >> actions ;;
   'pr diff') echo src/lib.php ;;
   'run view') [ "$4" = 77 ] && printf 'php\ttest\tok 1 parses\nphp\ttest\tthe worst step grew the heap by 14.24 x the source bytes, above the 12.5 x bound\n' ;;
@@ -294,6 +303,155 @@ esac
             queue: Default::default(),
         };
         lifecycle::record_run_aggregate_in_store(store, run, &plan, &aggregate).unwrap();
+    }
+
+    #[test]
+    fn landing_feedback_refusal_reaches_job_status_diagnose_and_ship() {
+        use super::super::super::{
+            args::{DiagnoseArgs, StatusArgs},
+            status::{diagnose, status},
+            tests,
+        };
+        use crate::commands::agent_task_summary::{
+            render_agent_task_summary, AgentTaskSummaryKind,
+        };
+        use clap::{Args, FromArgMatches};
+        use homeboy::agents::agent_task_service as service;
+        use homeboy::core::{
+            api_jobs::{JobStatus, JobStore},
+            daemon::DaemonControllerJobService,
+        };
+
+        crate::test_support::with_isolated_home(|home| {
+            let root = home.path();
+            homeboy_test_support::write_executable(root.join("gh"), FORGE, 0o755).unwrap();
+            std::fs::write(root.join("head"), "pub\n").unwrap();
+            std::fs::write(root.join("behind"), "0\n").unwrap();
+            std::fs::write(root.join("refuse-continuation"), "").unwrap();
+            let _forge = EnvVarGuard::set("SHIP_FORGE_DIR", root.display().to_string());
+            let _path = EnvVarGuard::set("PATH", format!("{}:/usr/bin:/bin", root.display()));
+            let store = lifecycle::AgentTaskLifecycleStore::from_environment().unwrap();
+            tests::persist_fixture_recipe("cook", "run-1", tests::support::test_plan(), None);
+            attempt(&store, 1, "run-1");
+            published_candidate(&store, "run-1");
+            let url = "https://github.com/o/r/pull/1";
+            lifecycle::rewrite_record_for_test("run-1", |record| {
+                let mut delivery = gated_cook(json!({"publication_sha": "pub"}));
+                delivery["cook_delivery"]["delivery"]["publication"] = json!({
+                    "status": "published", "published": true, "draft": false, "pr_url": url,
+                });
+                record.metadata["cook_delivery"] = delivery["cook_delivery"].take();
+                record.metadata["cook_id"] = json!("cook");
+            })
+            .unwrap();
+            let key = "landing-fixture-feedback";
+            let receipt = service::submit_cook_feedback(service::CookFeedbackSubmission {
+                cook_id: "cook".into(),
+                candidate: Some("cand".into()),
+                author: "ship".into(),
+                source: "ship".into(),
+                text: "repair the failing check".into(),
+                idempotency_key: Some(key.into()),
+            })
+            .unwrap();
+            let intent = store
+                .open_observation_initialized()
+                .unwrap()
+                .work_intent_by_id(receipt["recovery"]["intent_id"].as_str().unwrap())
+                .unwrap()
+                .unwrap();
+            service::register_work_job_driver();
+            service::register_cook_feedback_work();
+            let jobs = JobStore::open_without_reconciliation(root.join("jobs.json")).unwrap();
+            let daemon = DaemonControllerJobService::new(jobs.clone());
+            let job = daemon
+                .submit_with_disposition(json!({
+                    "type": service::WORK_JOB_TYPE, "version": service::WORK_JOB_VERSION,
+                    "idempotency_key": intent.id,
+                    "request": {"schema": "homeboy/work-job-request/v1", "work_type": intent.kind,
+                        "work_version": intent.version, "request": intent.payload},
+                }))
+                .unwrap()
+                .job;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let state = loop {
+                let state = daemon.status(&job.id.to_string()).unwrap().status;
+                if state.is_terminal() {
+                    break state;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "feedback job did not settle"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            };
+            assert_eq!(state, JobStatus::Failed);
+            let reason = "Published PR has unrecognized state";
+            let events = serde_json::to_value(jobs.events(job.id).unwrap()).unwrap();
+            let error = events
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|event| event["kind"] == "error")
+                .unwrap();
+            assert!(
+                error["message"].as_str().unwrap().contains(reason),
+                "{error}"
+            );
+            assert_eq!(error["data"]["details"]["field"], "cook_feedback");
+
+            let (status, _) = status(StatusArgs {
+                run_id: "cook".into(),
+                ..Default::default()
+            })
+            .unwrap();
+            let (diagnosis, _) = diagnose(DiagnoseArgs {
+                run_id: "cook".into(),
+                full: false,
+            })
+            .unwrap();
+            for (value, kind) in [
+                (status, AgentTaskSummaryKind::Status),
+                (diagnosis, AgentTaskSummaryKind::Diagnose),
+            ] {
+                let finding = &value["cook_feedback"]["feedback"][0];
+                assert_eq!(finding["idempotency_key"], key);
+                assert_eq!(finding["state"], "pending");
+                assert!(finding["continuation_refusal"]["refused_at"].is_string());
+                let rendered = render_agent_task_summary(kind, &value).unwrap();
+                assert!(
+                    rendered.contains(key) && rendered.contains(reason),
+                    "{rendered}"
+                );
+            }
+
+            lifecycle::record_cook_landing_event_in_store(&store, "run-1", json!({
+                "pr": url, "action": "repair",
+                "detail": {"failure": "check:php", "candidate": "cand", "feedback_key": key, "queued_after_run": "run-1"},
+            })).unwrap();
+            let args = ShipArgs::from_arg_matches(
+                &ShipArgs::augment_args(clap::Command::new("ship"))
+                    .try_get_matches_from([
+                        "ship",
+                        "--child",
+                        &format!("cook={url}"),
+                        "--timeout-seconds",
+                        "5",
+                    ])
+                    .unwrap(),
+            )
+            .unwrap();
+            let (result, code) = super::super::land(args).unwrap();
+            let child = &result["children"][0];
+            assert_eq!(code, 1);
+            assert_eq!(child["state"], "blocked", "{child}");
+            assert_eq!(child["timed_out"], false);
+            let blocker = child["operator_reason"].as_str().unwrap();
+            assert!(
+                blocker.contains(key) && blocker.contains(reason),
+                "{blocker}"
+            );
+        });
     }
 
     #[test]

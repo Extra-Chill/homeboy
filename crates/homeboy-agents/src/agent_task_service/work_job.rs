@@ -261,8 +261,11 @@ impl ControllerJobDriver for WorkJobDriver {
 
     fn public_error(&self, error: &Error) -> ControllerJobPublicError {
         ControllerJobPublicError {
-            message: "controller-owned work failed".to_string(),
-            data: json!({ "code": format!("{:?}", error.code) }),
+            message: homeboy_core::redaction::redact_string(&error.message),
+            data: json!({
+                "code": format!("{:?}", error.code),
+                "details": homeboy_core::redaction::redact_json(&error.details),
+            }),
         }
     }
 
