@@ -5528,6 +5528,80 @@ fn diagnose_keeps_running_runner_ownership_as_observation_not_root_cause() {
 }
 
 #[test]
+fn status_reports_the_running_gate_phase_instead_of_a_stale_provider_start() {
+    with_temp_home(|| {
+        let run_id = "run-cli-status-timeline-gate-phase";
+        agent_task_lifecycle::submit_plan(&test_plan(), Some(run_id)).expect("persist attempt");
+        let now = chrono::Utc::now();
+        let at = |minutes_ago: i64| {
+            (now - chrono::Duration::minutes(minutes_ago))
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+        };
+        agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
+            record.set_state_for_test(RunExecutionState::Running);
+            record.submitted_at = at(20);
+            record.updated_at = Some(at(15));
+            record.metadata["runner_id"] = json!("homeboy-lab");
+            record.metadata["cook_progress"] = json!({
+                "phase": "provider_start",
+                "phase_started_at": at(15),
+                "updated_at": at(15),
+            });
+        })
+        .expect("persist provider_start record");
+        // The runner moved on: its materialization finished, then its gate
+        // began; the enclosing gate span is still growing.
+        let span = |id: &str, minutes_ago: i64, duration_ms: u64| {
+            json!({"id": id, "status": "ok", "started_at": at(minutes_ago),
+                   "duration_ms": duration_ms})
+        };
+        let report = serde_json::from_value(json!({"spans": [
+            span("admit.queue", 19, 60_000),
+            span("stage.lab.materialize", 14, 60_000),
+            span("gate.lab", 12, 720_000),
+            span("gate.lab.materialize.prepare.delta", 4, 234_000),
+        ]}))
+        .expect("timeline");
+        agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()
+            .expect("store")
+            .open_observation_initialized()
+            .expect("observation")
+            .record_phase_spans(run_id, "fixture", &report)
+            .expect("record spans");
+
+        let (value, _) = status(StatusArgs {
+            run_id: run_id.into(),
+            interval: "5s".into(),
+            timeout: "30m".into(),
+            ..Default::default()
+        })
+        .expect("status");
+
+        assert_eq!(value["phase"], "gate", "{value:#}");
+        let current = &value["current_phase"];
+        assert_eq!(current["step"], "gate.lab.materialize.prepare.delta");
+        assert_eq!(current["label"], "gate: lab.materialize.prepare.delta");
+        assert_eq!(current["lifecycle_phase"], "provider_start");
+        let elapsed = current["phase_elapsed_seconds"].as_u64().expect("elapsed");
+        assert!((720..730).contains(&elapsed), "{current:#}");
+        let total = current["total_elapsed_seconds"].as_u64().expect("total");
+        assert!((1200..1210).contains(&total), "{current:#}");
+
+        let human = crate::commands::agent_task_summary::render_agent_task_summary(
+            crate::commands::agent_task_summary::AgentTaskSummaryKind::Status,
+            &value,
+        )
+        .expect("human status");
+        assert!(
+            human.contains("Phase: gate: lab.materialize.prepare.delta for 12m0"),
+            "{human}"
+        );
+        assert!(human.contains("(total 20m0"), "{human}");
+        assert!(!human.contains("provider_start"), "{human}");
+    });
+}
+
+#[test]
 fn diagnose_keeps_a_successful_terminal_runner_record_healthy() {
     with_temp_home(|| {
         let run_id = "run-cli-diagnose-successful-terminal-runner";

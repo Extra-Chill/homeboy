@@ -1501,6 +1501,12 @@ fn render_status_summary(payload: &Value) -> Option<String> {
         } else {
             ""
         };
+        // The phase the timeline shows running, with how long it has run,
+        // instead of a superseded lifecycle phase (#20632).
+        let phase = payload
+            .get("current_phase")
+            .and_then(homeboy::agents::agent_task_service::cook_timeline_phase_line)
+            .unwrap_or_else(|| phase.to_string());
         lines.push(format!("Phase: {phase}{qualifier}"));
     }
     if string_value(payload, &["owner", "kind"]) == Some("cook_continuation") {
