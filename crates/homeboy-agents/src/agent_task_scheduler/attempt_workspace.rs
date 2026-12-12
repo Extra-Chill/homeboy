@@ -429,8 +429,11 @@ pub(super) fn prepare_committed_harvest(
         });
     }
     let status = git_status_ignoring_snapshot_excludes(root, context.snapshot_sync_excludes())?;
-    let candidate_baseline = if derived_cook_baseline.is_some() {
-        // The derived checkout already sits at the validated candidate.
+    let delivery_repair =
+        request.metadata["cook_workspace_base_snapshot"]["delivery_repair"] == true;
+    let candidate_baseline = if derived_cook_baseline.is_some() || delivery_repair {
+        // Derived checkouts already sit at the validated candidate. A delivery
+        // repair instead starts clean on its pin and receives the candidate as evidence.
         None
     } else if status.trim().is_empty() {
         verified_clean_cook_baseline(root, request, context)?
@@ -496,7 +499,8 @@ fn pinned_cook_workspace_base_snapshot(
             cwd: root.to_path_buf(),
             message: "Cook workspace base snapshot has no destination HEAD".to_string(),
         })?;
-    if source_head != expected_head || !status.trim().is_empty() {
+    let delivery_repair = snapshot["delivery_repair"] == true;
+    if source_head != expected_head || (!delivery_repair && !status.trim().is_empty()) {
         return Err(HarvestError::SnapshotInvalidated {
             message: "Cook workspace changed after base snapshot admission".to_string(),
         });
@@ -513,7 +517,11 @@ fn pinned_cook_workspace_base_snapshot(
     // Snapshot transports retain commits, but do not necessarily retain the
     // controller's remote-tracking names. Recreate the declared Cook base at
     // its admission SHA, never at today's (possibly advanced) origin tip.
-    if let Some(declared) = snapshot.get("base").and_then(serde_json::Value::as_str) {
+    if let Some(declared) = snapshot
+        .get("base")
+        .and_then(serde_json::Value::as_str)
+        .filter(|_| !delivery_repair)
+    {
         let branch = declared
             .strip_prefix("refs/remotes/origin/")
             .or_else(|| declared.strip_prefix("origin/"))
@@ -855,14 +863,17 @@ pub(super) fn prepare_attempt_workspace_in_root(
     };
     // Existing PRs are remote work, not unpublished work on a durable local
     // branch. Fetch the PR ref even when that branch already exists locally.
+    let delivery_repair =
+        request.metadata["cook_workspace_base_snapshot"]["delivery_repair"] == true;
     let remote_base = if let Some(number) = request
         .workspace
         .task_url
         .as_deref()
         .and_then(|url| url.split("/pull/").nth(1))
         .and_then(|tail| tail.split(['/', '?', '#']).next())
-        .filter(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
-    {
+        .filter(|number| {
+            !delivery_repair && !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())
+        }) {
         let pr_ref = format!("refs/pull/{number}/head");
         let fetched = run_git_trimmed(&root, &["fetch", "--no-tags", "origin", &pr_ref])
             .and_then(|_| run_git_trimmed(&root, &["rev-parse", "FETCH_HEAD^{commit}"]));
@@ -899,7 +910,11 @@ pub(super) fn prepare_attempt_workspace_in_root(
         // A behind destination still starts at the pinned publication base.
         _ => None,
     };
-    let checkout_base = remote_base.as_deref().or(destination_head).unwrap_or(base);
+    let checkout_base = if delivery_repair {
+        base
+    } else {
+        remote_base.as_deref().or(destination_head).unwrap_or(base)
+    };
     let identity = format!("attempt-{}", uuid::Uuid::new_v4());
     // The attempt checkout is a child of the scheduler's durably registered
     // scratch lease, never an untracked system-temporary worktree.

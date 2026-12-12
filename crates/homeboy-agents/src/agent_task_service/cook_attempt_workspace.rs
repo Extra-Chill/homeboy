@@ -348,6 +348,156 @@ fn candidate_base_advanced(
 /// Failure code for [`candidate_base_advanced`].
 pub(crate) const CANDIDATE_BASE_ADVANCED: &str = "candidate_base_advanced";
 
+/// Select the base for the successor's submission, not for the mission.
+/// A true conflict cannot be replayed automatically; the provider gets the
+/// retained candidate and conflict context as feedback, on a clean base.
+pub(super) fn pin_delivery_repair_base(
+    plan: &mut super::AgentTaskPlan,
+    recipe: &super::AgentTaskCookRecipe,
+    blocker: &super::CookDeliveryBlocker,
+) -> Result<()> {
+    let (base, branch) = if let Some(verdict) = &blocker.target_move {
+        (Some(verdict.tip.clone()), verdict.branch.as_str())
+    } else {
+        (
+            recorded_cook_base(recipe),
+            recipe.finalization["base"].as_str().unwrap_or("HEAD"),
+        )
+    };
+    let base = base.filter(|base| !base.is_empty()).ok_or_else(|| {
+        Error::invalid_argument("attempt_workspace", "delivery repair has no recorded base")
+    })?;
+    plan.delivery_repair_base = Some(crate::agent_task_schedule::DeliveryRepairBase {
+        sha: base,
+        branch: branch.to_string(),
+    });
+    Ok(())
+}
+
+/// Use the ordinary isolated-attempt transport to carry the pin to the
+/// scheduler (including on Lab). Never reset the selected destination here.
+pub(super) fn delivery_repair_snapshot(
+    record: &agent_task_lifecycle::AgentTaskRunRecord,
+    plan: &super::AgentTaskPlan,
+) -> Result<Option<Value>> {
+    let Some(pin) = record.delivery_repair_base() else {
+        return Ok(None);
+    };
+    let base = pin.sha.as_str();
+    let branch = pin.branch.as_str();
+    let root = plan
+        .tasks
+        .first()
+        .and_then(|task| task.workspace.root.as_deref())
+        .map(Path::new)
+        .ok_or_else(|| {
+            Error::invalid_argument("attempt_workspace", "delivery repair has no Git workspace")
+        })?;
+    if run_git_trimmed(
+        root,
+        &["rev-parse", "--verify", &format!("{base}^{{commit}}")],
+    )
+    .is_err()
+    {
+        super::cook_workspace::materialize_prepared_cook_base(root, branch, base)?;
+    }
+    let head = run_git_trimmed(root, &["rev-parse", "HEAD"])?;
+    Ok(Some(serde_json::json!({
+        "schema": "homeboy/cook-workspace-base-snapshot/v1",
+        "mode": "isolated_attempt_snapshot",
+        "base": branch,
+        "resolved_base": base,
+        "destination_head": head,
+        "delivery_repair": true,
+    })))
+}
+
+/// Align the owned promotion destination, not the provider's checkout. Only
+/// the source attempt's recorded HEAD or candidate may be displaced; unrelated
+/// commits and operator edits are left to the ordinary promotion refusal.
+pub(super) fn align_delivery_repair_destination(
+    store: &crate::agent_task_lifecycle::AgentTaskLifecycleStore,
+    options: &super::CookRequest,
+    run_id: &str,
+) -> Result<()> {
+    let plan = &options.identity.initial_plan;
+    let record = store.read_record_bounded(run_id)?;
+    let Some(pin) = record.delivery_repair_base() else {
+        return Ok(());
+    };
+    let base = pin.sha.as_str();
+    if !record
+        .candidate
+        .as_ref()
+        .is_some_and(|candidate| candidate.base_sha == base)
+    {
+        return Ok(());
+    }
+    let Some(source) = plan
+        .tasks
+        .first()
+        .and_then(|task| task.inputs["cook_loop"]["source_run_id"].as_str())
+    else {
+        return Ok(());
+    };
+    let Some(promotion) =
+        super::cook_promotion::persisted_promotion_for_attempt_in_store(store, source)?
+    else {
+        return Ok(());
+    };
+    let Some(path) = promotion.target.path.as_deref().map(Path::new) else {
+        return Ok(());
+    };
+    let destination = if Path::new(&options.workspace.to_worktree).is_dir() {
+        PathBuf::from(&options.workspace.to_worktree)
+    } else if let Some(target) =
+        homeboy_core::worktree_provider::resolve_native_worktree_mutation_target(
+            &options.workspace.to_worktree,
+        )?
+    {
+        target.path
+    } else {
+        return Ok(());
+    };
+    if !path.canonicalize().is_ok_and(|path| {
+        destination
+            .canonicalize()
+            .is_ok_and(|destination| destination == path)
+    }) {
+        return Ok(());
+    }
+    let path = homeboy_core::worktree_provider::require_linked_worktree_mutation_path(
+        path,
+        &options.workspace.to_worktree,
+    )?;
+    let head = run_git_trimmed(&path, &["rev-parse", "HEAD"])?;
+    if head == base
+        || (promotion.target.head.as_deref() != Some(head.as_str())
+            && !promotion
+                .candidate
+                .as_ref()
+                .is_some_and(|candidate| candidate.candidate_sha == head))
+    {
+        return Ok(());
+    }
+    crate::agent_task_promotion::destination::check_run(&path, Some(run_id))?;
+    // Keep an exact source HEAD even when it is not an ancestor of the tip.
+    let reference = format!(
+        "refs/homeboy/superseded/{}",
+        homeboy_core::paths::sanitize_path_segment(run_id)
+    );
+    if run_git_trimmed(&path, &["rev-parse", "--verify", &reference])
+        .ok()
+        .as_deref()
+        != Some(head.as_str())
+    {
+        run_git_trimmed(&path, &["update-ref", &reference, &head, ""])?;
+    }
+    crate::agent_task_promotion::residue::release_homeboy_residue(&path, run_id, false)?;
+    run_git_trimmed(&path, &["reset", "--keep", base])?;
+    Ok(())
+}
+
 /// The recorded Cook base: the destination's starting HEAD the Cook diffs
 /// against, else the first attempt's pinned workspace base.
 pub(crate) fn recorded_cook_base(recipe: &super::AgentTaskCookRecipe) -> Option<String> {

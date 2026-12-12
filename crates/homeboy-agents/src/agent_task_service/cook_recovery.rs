@@ -293,9 +293,8 @@ pub(crate) struct CookRecoveryInputs<'a> {
     /// Why the applied candidate's only blocking gates also fail on the
     /// immutable base, when they do (#20291).
     pub baseline_red: Option<&'a str>,
-    /// The recorded `base_conflict` delivery blocker: the harvested candidate
-    /// sits on an upstream tip, not the pinned Cook base (#20391).
-    pub base_conflict: Option<&'a super::cook_delivery::CookDeliveryBlocker>,
+    /// The durable blocker recorded by harvest or delivery.
+    pub delivery_blocker: Option<&'a super::CookDeliveryBlocker>,
     /// Applied, verified candidate with no publication receipt. Gates are
     /// never replayed for it (#16441).
     pub verified_unpublished: bool,
@@ -342,7 +341,11 @@ pub(crate) fn cook_recovery_step(inputs: &CookRecoveryInputs<'_>) -> CookRecover
     }
     // The operator can change this environment without changing candidate
     // identity. An unsuccessful probe must not fence the next recovery.
-    if CookStatus::from_status(inputs.status) == Some(CookStatus::BlockedEnvironment) {
+    if CookStatus::from_status(inputs.status) == Some(CookStatus::BlockedEnvironment)
+        && !inputs
+            .delivery_blocker
+            .is_some_and(|blocker| blocker.recovery_step().is_some())
+    {
         return step;
     }
     match (inputs.no_progress, step.action_name()) {
@@ -408,13 +411,11 @@ format!(
     if let Some(error) = &inputs.input_error {
         return CookRecoveryStep::not_recoverable(error);
     }
-    // A base-conflicted candidate is not on the Cook base: continuing would
-    // promote and gate it against the wrong base, and publishing would ship
-    // it. Recovery has no rework step for it yet, so it stops (#20391).
-    if let Some(blocker) = inputs.base_conflict {
-        return CookRecoveryStep::none(base_conflict_reason(inputs.run_id, blocker));
-    }
-    if status == Some(CookStatus::BlockedEnvironment) {
+    let delivery_step = inputs
+        .delivery_blocker
+        .and_then(super::CookDeliveryBlocker::recovery_step);
+    let needs_delivery_repair = delivery_step == Some(CookRecoveryStep::Repair);
+    if status == Some(CookStatus::BlockedEnvironment) && delivery_step.is_none() {
         if inputs.applied_gate_failure || inputs.regate_ready {
             return CookRecoveryStep::Regate;
         }
@@ -446,6 +447,7 @@ format!(
                 command: command.to_string(),
             }
         } else if !inputs.verified_unpublished
+            && !needs_delivery_repair
             && inputs.continuation_refusal.is_none()
             && !inputs.provider_outcome_missing
         {
@@ -458,6 +460,9 @@ format!(
                 inputs.retry_refusal.unwrap_or("retry is not admitted")
             ))
         };
+    }
+    if needs_delivery_repair && !status.as_ref().is_some_and(status_is_settled) {
+        return CookRecoveryStep::Repair;
     }
     // Re-running gates that fail on base reproduces the same verdict, so the
     // only progress is new gates or an explicitly forced re-run (#20291).
@@ -475,8 +480,10 @@ format!(
     // A publishable candidate whose agent declared the task incomplete stops
     // here whatever the gate status: rearming would replay provider work only
     // to re-read the same verdict (#16772).
-    let publishable =
-        inputs.verified_unpublished && !status.as_ref().is_some_and(status_is_settled);
+    let publishable = (inputs.verified_unpublished
+        || delivery_step == Some(CookRecoveryStep::Publish))
+        && !needs_delivery_repair
+        && !status.as_ref().is_some_and(status_is_settled);
     let recoverable = inputs.run_state.as_ref().map_or_else(
         || {
             status
@@ -664,30 +671,7 @@ fn agent_incomplete_stop(inputs: &CookRecoveryInputs<'_>) -> Option<CookRecovery
     })
 }
 
-/// Why recovery stops on a recorded base conflict, naming its next action.
-fn base_conflict_reason(
-    run_id: &str,
-    blocker: &super::cook_delivery::CookDeliveryBlocker,
-) -> String {
-    format!(
-        "Delivery is blocked by a base conflict: {}. Recovery cannot continue or publish a candidate that is not on the Cook base; inspect the kept candidate with `{}`, then rework it onto the Cook base in a new Cook.",
-        blocker.message.trim_end_matches('.'),
-        blocker
-            .next_action
-            .clone()
-            .unwrap_or_else(|| base_conflict_next_action(run_id))
-    )
-}
-
-fn base_conflict_next_action(run_id: &str) -> String {
-    format!(
-        "homeboy agent-task diagnose {}",
-        homeboy_core::error::posix_quote_arg(run_id)
-    )
-}
-
-/// Record a harvest replay conflict as the run's typed `base_conflict`
-/// delivery blocker, the one [`recorded_base_conflict`] reads (#20391).
+/// Record a harvest replay conflict as the run's typed delivery blocker.
 pub(crate) fn record_base_conflict(
     lifecycle_store: &agent_task_lifecycle::AgentTaskLifecycleStore,
     run_id: &str,
@@ -700,7 +684,11 @@ pub(crate) fn record_base_conflict(
             code: super::cook_delivery::CookDeliveryBlockerCode::BaseConflict,
             message,
             paths,
-            next_action: Some(base_conflict_next_action(run_id)),
+            next_action: Some(format!(
+                "homeboy agent-task recover {}",
+                homeboy_core::error::posix_quote_arg(run_id)
+            )),
+            target_move: None,
             cause: Some("agent_task.candidate_replay_conflict".to_string()),
             evidence: super::cook_delivery::RECORDED_BLOCKER_EVIDENCE.to_string(),
             output: None,
@@ -709,15 +697,13 @@ pub(crate) fn record_base_conflict(
     Ok(())
 }
 
-/// The `base_conflict` delivery blocker recorded on `record`, if any.
-pub(crate) fn recorded_base_conflict(
+/// The authoritative delivery blocker, not one inferred from the promotion.
+pub(crate) fn recorded_delivery_blocker(
     record: &agent_task_lifecycle::AgentTaskRunRecord,
-) -> Option<super::cook_delivery::CookDeliveryBlocker> {
-    super::cook_delivery::CookDelivery::from_run_metadata(&record.metadata)?
+) -> Option<super::CookDeliveryBlocker> {
+    super::CookDelivery::from_run_metadata(&record.metadata)?
         .blocker
-        .filter(|blocker| {
-            blocker.code == super::cook_delivery::CookDeliveryBlockerCode::BaseConflict
-        })
+        .filter(|blocker| blocker.evidence == super::cook_delivery::RECORDED_BLOCKER_EVIDENCE)
 }
 
 /// Continue the Cook, rearming its failed terminal continuation first.
@@ -2855,10 +2841,19 @@ fn recover_cook_once(
     let result = (|| {
         Ok(match &report.step {
             CookRecoveryStep::Regate => performer.regate(run_id, &regate_inputs)?,
-            CookRecoveryStep::Repair => (
-                super::cook_feedback::submit_gate_feedback(&report.cook_id, run_id)?,
-                0,
-            ),
+            CookRecoveryStep::Repair => {
+                let record = agent_task_lifecycle::exact_record(run_id)?;
+                let blocker = recorded_delivery_blocker(&record)
+                    .filter(|blocker| blocker.recovery_step() == Some(CookRecoveryStep::Repair));
+                (
+                    super::cook_feedback::submit_delivery_feedback(
+                        &report.cook_id,
+                        run_id,
+                        blocker.as_ref(),
+                    )?,
+                    0,
+                )
+            }
             CookRecoveryStep::Retry { .. } => {
                 // A fresh provider attempt never starts from a pre-patched
                 // destination (#16292).
@@ -3749,6 +3744,30 @@ struct RecoveryBlocker {
 
 fn recovery_blocker(record: &agent_task_lifecycle::AgentTaskRunRecord) -> Option<RecoveryBlocker> {
     use sha2::{Digest, Sha256};
+    if let Some(blocker) =
+        recorded_delivery_blocker(record).filter(|blocker| blocker.recovery_step().is_some())
+    {
+        let candidate = crate::agent_task_feedback::candidate_sha(record).or_else(|| {
+            record
+                .candidate
+                .as_ref()
+                .map(|candidate| candidate.candidate_sha.clone())
+        });
+        let tip = blocker.target_move.as_ref().map(|verdict| &verdict.tip);
+        let identity = serde_json::json!([
+            blocker.code,
+            blocker.cause,
+            blocker.paths,
+            tip,
+            candidate,
+            normalize_blocker_message(&blocker.message)
+        ]);
+        return Some(RecoveryBlocker {
+            fingerprint: super::cook_feedback::digest(&identity.to_string()),
+            evidence: super::cook_feedback::digest(&record.run_id),
+            message: blocker.message,
+        });
+    }
     let promotion = super::recorded_promotion_report(&record.metadata)
         .ok()
         .flatten()?;
@@ -3903,7 +3922,10 @@ fn reproduced_blocker(
         environment: String::new(),
         fingerprint: Some(blocker.fingerprint),
         attempts,
-        next_command: None,
+        next_command: Some(format!(
+            "homeboy agent-task diagnose {}",
+            homeboy_core::error::posix_quote_arg(&record.run_id)
+        )),
     })
 }
 
@@ -4017,6 +4039,12 @@ fn record_recovery_progress(
         .failure
         .as_ref()
         .is_some_and(is_transient_recovery_failure)
+        && !(step == CookRecoveryStep::Publish
+            && agent_task_lifecycle::exact_record(&run_id)
+                .ok()
+                .as_ref()
+                .and_then(recorded_delivery_blocker)
+                .is_some_and(|blocker| blocker.recovery_step() == Some(CookRecoveryStep::Publish)))
     {
         return;
     }
@@ -4300,6 +4328,78 @@ mod tests {
         };
         configure(&mut inputs);
         cook_recovery_step(&inputs)
+    }
+
+    #[test]
+    fn recorded_delivery_blocker_plans_a_bounded_recovery() {
+        use super::super::CookDeliveryBlockerCode as Code;
+        for (code, cause, green, expected) in [
+            (
+                Code::BaseConflict,
+                "agent_task.candidate_replay_conflict",
+                false,
+                CookRecoveryStep::Repair,
+            ),
+            (
+                Code::BaseConflict,
+                "target_move.conflict",
+                true,
+                CookRecoveryStep::Repair,
+            ),
+            (
+                Code::Gate(GateVerdict::GateFailed),
+                "target_move.red",
+                true,
+                CookRecoveryStep::Repair,
+            ),
+            (
+                Code::Gate(GateVerdict::GateEnvironmentUnavailable),
+                "target_move.unverifiable",
+                true,
+                CookRecoveryStep::Publish,
+            ),
+        ] {
+            let blocker = super::super::CookDeliveryBlocker {
+                code,
+                cause: Some(cause.into()),
+                message: cause.into(),
+                paths: vec![],
+                evidence: super::super::cook_delivery::RECORDED_BLOCKER_EVIDENCE.into(),
+                next_action: None,
+                output: None,
+                target_move: None,
+            };
+            let previous = CookRecoveryNoProgress {
+                run_id: "run-2".into(),
+                status: code.cook_status().as_str().into(),
+                step: expected.action_name().unwrap().into(),
+                blocker: cause.into(),
+                environment: String::new(),
+                fingerprint: Some("same-verdict".into()),
+                attempts: vec!["run-1".into(), "run-2".into()],
+                next_command: Some("homeboy agent-task diagnose run-2".into()),
+            };
+            let mut inputs = CookRecoveryInputs {
+                status: &previous.status,
+                run_id: &previous.run_id,
+                recovery_legal: true,
+                verified_unpublished: green,
+                delivery_blocker: Some(&blocker),
+                ..Default::default()
+            };
+            assert_eq!(cook_recovery_step(&inputs), expected, "{cause}");
+            inputs.no_progress = Some(&previous);
+            assert!(
+                matches!(
+                    cook_recovery_step(&inputs),
+                    CookRecoveryStep::Blocked {
+                        next_command: Some(_),
+                        ..
+                    }
+                ),
+                "{cause}"
+            );
+        }
     }
 
     #[test]
