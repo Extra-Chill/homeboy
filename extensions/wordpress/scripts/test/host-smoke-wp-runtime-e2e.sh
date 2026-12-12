@@ -6,7 +6,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 EXTENSION_PATH="$(cd "${SCRIPT_DIR}/../.." && pwd)"
-HOMEBOY_CORE_DIR="${HOMEBOY_CORE_DIR:-$(cd "${EXTENSION_PATH}/../.." && pwd)/homeboy}"
+export HOMEBOY_CORE_DIR="${HOMEBOY_CORE_DIR:-$(cd "${EXTENSION_PATH}/../.." && pwd)}"
 RESOLVE_CONTEXT_HELPER="${HOMEBOY_RUNTIME_RESOLVE_CONTEXT:-${HOMEBOY_CORE_DIR}/crates/homeboy-core/src/extension/runtime/resolve-context.sh}"
 WP_CODEBOX_BIN="${HOMEBOY_WP_CODEBOX_BIN:-wp-codebox}"
 WORKDIR="$(mktemp -d)"
@@ -21,9 +21,12 @@ if ! command -v "$WP_CODEBOX_BIN" >/dev/null 2>&1; then
     exit 1
 fi
 
-component="${WORKDIR}/component"
-dependency="${WORKDIR}/dependency roots/runtime-dependency"
+repo="${WORKDIR}/monorepo"
+component="${repo}/plugins/component"
+dependency="${repo}/plugins/runtime-dependency"
 mkdir -p "${component}/tests" "$dependency"
+git -C "$repo" init -q
+printf '/plugins/*/vendor/\n' > "${repo}/.gitignore"
 cat > "${component}/tests/streams-smoke.php" <<'PHP'
 <?php
 
@@ -58,8 +61,9 @@ if ( '/wordpress/wp-content/plugins/runtime-dependency' !== getenv( 'HOMEBOY_WOR
 	exit( 1 );
 }
 
-require $roots['runtime-dependency'] . '/runtime-dependency.php';
-if ( ! defined( 'HOMEBOY_RUNTIME_DEPENDENCY_LOADED' ) ) {
+require_once $wp_path . '/wp-admin/includes/plugin.php';
+$result = activate_plugin( 'runtime-dependency/runtime-dependency.php' );
+if ( is_wp_error( $result ) || ! defined( 'HOMEBOY_RUNTIME_DEPENDENCY_LOADED' ) ) {
 
 	fwrite( STDERR, "Mounted dependency file was not loaded.\n" );
 	exit( 1 );
@@ -73,10 +77,15 @@ cat > "${dependency}/runtime-dependency.php" <<'PHP'
  * Plugin Name: Runtime Dependency
  */
 
-define( 'HOMEBOY_RUNTIME_DEPENDENCY_LOADED', true );
+require_once __DIR__ . '/vendor/autoload.php';
 PHP
+printf '%s\n' '<?php define( "HOMEBOY_RUNTIME_DEPENDENCY_LOADED", true );' > "${dependency}/runtime-contract.php"
+jq -n '{name: "fixture/runtime-dependency", autoload: {files: ["runtime-contract.php"]}}' > "${dependency}/composer.json"
+git -C "$repo" add .
+git -C "$repo" -c user.name=Fixture -c user.email=fixture@example.test commit -qm fixture
 
-if ! HOMEBOY_EXTENSION_PATH="$EXTENSION_PATH" \
+if ! HOMEBOY_WP_CODEBOX_PREPARED_DEPENDENCY_CACHE_DIR="${WORKDIR}/prepared" \
+HOMEBOY_EXTENSION_PATH="$EXTENSION_PATH" \
 HOMEBOY_COMPONENT_ID="component" \
 HOMEBOY_COMPONENT_PATH="$component" \
 HOMEBOY_RUNTIME_RESOLVE_CONTEXT="$RESOLVE_CONTEXT_HELPER" \
@@ -100,4 +109,6 @@ if ! grep -Fq "runtime host smoke passed" "${WORKDIR}/run.out"; then
     exit 1
 fi
 
-echo "Real WordPress host-smoke runtime contract passed"
+grep -Fxq 'HOST_SMOKE_SUMMARY:passed=2 failed=0 skipped=0' "${WORKDIR}/run.out"
+test ! -e "${dependency}/vendor"
+echo "Real WordPress host-smoke runtime contract passed with a Composer-hydrated sibling"

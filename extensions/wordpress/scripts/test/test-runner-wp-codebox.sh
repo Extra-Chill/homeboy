@@ -14,7 +14,8 @@ WP_CODEBOX_PATHS="${HOMEBOY_WORDPRESS_WP_CODEBOX_PATHS_HELPER:-${SCRIPT_DIR}/../
 
 # Resolve the component declaration before handing the recipe to WP Codebox. The
 # adapter consumes the resulting generic path contract; it never knows consumer
-# repository names or component registry details.
+# repository names or component registry details. WP Codebox still prepares
+# Composer dependencies for the recipe's extra plugins.
 if [ -f "$VALIDATION_DEPENDENCIES" ]; then
     # shellcheck source=../lib/validation-dependencies.sh
     source "$VALIDATION_DEPENDENCIES"

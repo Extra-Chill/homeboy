@@ -2084,6 +2084,16 @@ async function phpunitExecutionDiagnosis(artifactDirectory, results, execution, 
     // the empty step ledger is only its consequence.
     if (recipeRunSteps?.recipe_error) {
       const recipeError = recipeRunSteps.recipe_error;
+      // WP Codebox reports Composer preparation failures before sandbox steps run.
+      if (recipeError.message.startsWith('Recipe extra plugin source requires Composer autoload but could not be prepared:')) {
+        return {
+          cause: 'dependency_hydration_failed',
+          category: 'infrastructure',
+          detail: `Error: WordPress plugin dependency hydration failed: ${recipeError.message}`,
+          remediation: 'Check Composer and the named plugin source in the gate environment.',
+          recipe_error: recipeError,
+        };
+      }
       const validation = recipeError.name === 'RecipeValidationError';
       const issues = recipeError.issues.map((issue) => `[${issue.code || 'issue'}] ${issue.path || '$'}: ${issue.message || ''}`.trim());
       return {
