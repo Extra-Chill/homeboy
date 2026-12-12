@@ -474,12 +474,20 @@ fn preview_dependency_setup(
         );
     }
     apply_preview_gate_runner(&mut gates, placement);
-    let steps = homeboy::agents::agent_task_service::plan_cook_dependency_setup(
+    // Preview reports what it can resolve; an unresolvable dependency plan
+    // (for example a component with no deps provider) must not fail preview.
+    match homeboy::agents::agent_task_service::plan_cook_dependency_setup(
         workspace,
         &gates,
         placement["selected"] == "lab",
-    )?;
-    Ok(serde_json::json!({ "steps": steps }))
+    ) {
+        Ok(steps) => Ok(serde_json::json!({ "steps": steps })),
+        Err(error) => Ok(serde_json::json!({
+            "steps": [],
+            "unavailable": error.message,
+            "code": error.code.as_str(),
+        })),
+    }
 }
 
 fn cook_requested_gates(
