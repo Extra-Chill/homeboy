@@ -16,7 +16,8 @@ pub use io::{
     INITIAL_CHANGELOG_CONTENT,
 };
 pub use range::{
-    deployment_changes, read_changelog_at_ref, show_range, DeploymentChanges, ShowRangeOutput,
+    dependency_changes_at_tag, deployment_changes, read_changelog_at_ref, show_range,
+    DeploymentChanges, ShowRangeOutput,
 };
 pub use sections::{
     append_to_finalized_section, count_unreleased_entries, entries_in_range,

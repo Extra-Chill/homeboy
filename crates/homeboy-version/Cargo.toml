@@ -19,9 +19,9 @@ serde_json = "1.0"
 regex = "1.11"
 chrono = "0.4"
 semver = "1.0"
+tempfile = "3.14"
 
 [dev-dependencies]
 homeboy-test-support = { path = "../homeboy-test-support" }
 
 homeboy-core = { version = "0.1.0", path = "../homeboy-core", features = ["test-support"] }
-tempfile = "3.14"

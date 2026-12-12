@@ -86,6 +86,12 @@ pub struct DependencyStackEdgeRefreshResult {
     /// Newest released version resolved from the edge's source.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub to: Option<String>,
+    /// Repository resolved from the declared source (may contain credentials).
+    #[serde(skip)]
+    pub source_repo: Option<String>,
+    /// Exact tag selected by the refresh, including any package prefix.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub newest_tag: Option<String>,
     pub state: DependencyStackEdgeRefreshState,
     /// Breaking verdict for the applied range; `null` means the range could
     /// not be inspected and callers must treat it as breaking.
@@ -302,6 +308,8 @@ fn refresh_edge(
         package: status.package.clone(),
         from: status.locked_version.clone(),
         to: status.newest_version.clone(),
+        source_repo: status.source_repo.clone(),
+        newest_tag: status.newest_tag.clone().filter(|tag| !tag.is_empty()),
         state: DependencyStackEdgeRefreshState::Unresolvable,
         breaking: None,
         breaking_reasons: Vec::new(),

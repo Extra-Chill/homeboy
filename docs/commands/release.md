@@ -45,8 +45,13 @@ Opt in per component in `homeboy.json`:
 
 Before computing the next version, release previews the same implementation as
 `homeboy component deps stack refresh`, using the component's declared `dependency_stack`.
-Each refreshed edge contributes `Update <package> to <version>` to the generated
-changelog. Nonbreaking updates alone are releasable (patch by default), even
+Each refreshed edge contributes `Update <package> to <version>` under `Changed`.
+Homeboy reads the upstream changelog at the selected release tag (not the default
+branch) and nests entries in `(old version, new version]` under the update, newest
+release first. It includes at most ten upstream entries per update and adds
+`and N more` when there are more. If the changelog cannot be read, the release
+keeps the version-only entry and reports a warning rather than failing.
+Nonbreaking updates alone are releasable (patch by default), even
 when HEAD is the previous release tag. Existing commit-derived bumps still apply.
 With no behind edges, release planning is unchanged.
 

@@ -173,9 +173,35 @@ fn subdirectory_release_commits_workspace_lockfile_without_staging_siblings() {
     );
 }
 
+fn tag_upstream_changelog(temp: &tempfile::TempDir, version: &str, changelog: &str) {
+    use homeboy_test_support::git;
+
+    let upstream = temp.path().join("upstream");
+    // Read the configured nonstandard path from the tag, not from a registration.
+    git::commit_file(
+        &upstream,
+        "homeboy.json",
+        r#"{"changelog_target":"RELEASES.md"}"#,
+        "chore: configure upstream changelog",
+    );
+    git::commit_file(&upstream, "RELEASES.md", changelog, "fix: upstream changes");
+    git::run(&upstream, &["tag", "-f", &format!("engine-v{version}")]);
+    git::commit_file(
+        &upstream,
+        "RELEASES.md",
+        "## [1.0.3]\n- untagged rewrite\n",
+        "fix: unreleased edit",
+    );
+}
+
 #[test]
 fn dependency_refresh_only_release_commits_manifest_lockfile_and_changelog() {
-    let (temp, options) = fixture("1.0.0", "1.0.1");
+    let (temp, options) = fixture("1.0.0", "1.0.2");
+    tag_upstream_changelog(
+        &temp,
+        "1.0.2",
+        "## [Unreleased]\n- not shipped\n\n## [1.0.2]\n### Fixed\n- newest fix\n\n## [1.0.1]\n- intermediate fix\n\n## [1.0.0]\n- already installed\n",
+    );
     let path = temp.path().join("downstream");
     let plan = super::planner::plan("downstream", &options).expect("refresh-only release plans");
     assert!(plan.enabled());
@@ -241,11 +267,71 @@ fn dependency_refresh_only_release_commits_manifest_lockfile_and_changelog() {
     for file in ["deps.lock", "deps.manifest", "CHANGELOG.md", "VERSION"] {
         assert!(committed.lines().any(|line| line == file), "{committed}");
     }
+    let changelog = homeboy_test_support::git::output(&path, &["show", "HEAD:CHANGELOG.md"]);
     assert!(
-        homeboy_test_support::git::output(&path, &["show", "HEAD:CHANGELOG.md"])
-            .contains("Update fixture/engine to 1.0.1")
+        changelog.contains(
+            "### Changed\n- Update fixture/engine to 1.0.2\n  - newest fix\n  - intermediate fix\n"
+        ),
+        "{changelog}"
     );
+    for excluded in ["not shipped", "already installed", "untagged rewrite"] {
+        assert!(!changelog.contains(excluded), "{changelog}");
+    }
     assert!(homeboy_test_support::git::output(&path, &["status", "--porcelain"]).is_empty());
+}
+
+fn planned_refresh_entry(plan: &super::types::ReleasePlan) -> String {
+    let finalize = plan
+        .plan
+        .steps
+        .iter()
+        .find(|step| step.id == "changelog.finalize")
+        .unwrap();
+    finalize.inputs["entries"]["changed"][0]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+#[test]
+fn dependency_refresh_changelog_falls_back_and_warns_if_missing_at_tag() {
+    let (temp, options) = fixture("1.0.0", "1.0.1");
+    homeboy_test_support::git::commit_file(
+        &temp.path().join("upstream"),
+        "CHANGELOG.md",
+        "## [1.0.1]\n- not present at tag\n",
+        "fix: add changelog after tag",
+    );
+    let plan = super::planner::plan("downstream", &options).unwrap();
+    assert!(plan.enabled());
+    assert_eq!(
+        planned_refresh_entry(&plan),
+        "Update fixture/engine to 1.0.1"
+    );
+    assert!(
+        plan.plan.warnings.iter().any(|warning| {
+            warning.contains("Upstream changelog unavailable for fixture/engine (1.0.0 -> 1.0.1)")
+                && warning.contains("no changelog found at engine-v1.0.1")
+        }),
+        "{:?}",
+        plan.plan.warnings
+    );
+}
+
+#[test]
+fn dependency_refresh_changelog_caps_upstream_items_per_edge() {
+    let (temp, options) = fixture("1.0.0", "1.0.1");
+    let notes = (1..=12)
+        .map(|i| format!("- change {i}\n"))
+        .collect::<String>();
+    tag_upstream_changelog(&temp, "1.0.1", &format!("## [1.0.1]\n{notes}"));
+    let plan = super::planner::plan("downstream", &options).unwrap();
+    let entry = planned_refresh_entry(&plan);
+    let details = entry.lines().skip(1).collect::<Vec<_>>();
+    assert_eq!(details.len(), 11, "{entry}");
+    assert_eq!(details[0], "  - change 1");
+    assert_eq!(details[9], "  - change 10");
+    assert_eq!(details[10], "  - and 2 more");
 }
 
 #[test]

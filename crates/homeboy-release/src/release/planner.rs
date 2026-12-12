@@ -204,14 +204,15 @@ pub(crate) fn plan(component_id: &str, options: &ReleaseOptions) -> Result<Relea
     if let Some(refresh) = refresh.as_ref().filter(|_| has_refresh) {
         for edge in &refresh.edges {
             if edge.state == homeboy_core::deps::DependencyStackEdgeRefreshState::Updated {
+                let (entry, warning) = super::dependency_refresh::changelog_entry(&component, edge);
                 pending_entries
                     .entry("changed".to_string())
                     .or_default()
-                    .push(format!(
-                        "Update {} to {}",
-                        edge.package,
-                        edge.to.as_deref().unwrap_or_default()
-                    ));
+                    .push(entry);
+                if let Some(warning) = warning {
+                    homeboy_core::log_status!("release", "{}", warning);
+                    warnings.push(warning);
+                }
             }
         }
     }

@@ -1,7 +1,7 @@
 //! Changelog entries for a version range, read at a git ref.
 //!
-//! The one owner of "what shipped between two versions": deploy results and
-//! `homeboy release changelog show --since` both select entries through here.
+//! Shared range selection for deploy results, dependency refresh notes, and
+//! `homeboy release changelog show --since`.
 
 use std::path::Path;
 use std::process::Command;
@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
-use homeboy_core::component::{self, Component};
+use homeboy_core::component::{self, Component, GithubConfig};
 use homeboy_core::engine::local_files;
 use homeboy_core::error::{Error, Result};
 use homeboy_core::git::{self, release_download};
@@ -234,6 +234,105 @@ pub fn deployment_changes(
     }
 }
 
+/// Read the upstream changelog range from the exact tag selected by dependency
+/// refresh, without requiring a registered component or using a working tree.
+pub fn dependency_changes_at_tag(
+    repo: &str,
+    tag: &str,
+    github_config: &GithubConfig,
+    since: &str,
+    until: &str,
+) -> Result<Vec<ChangelogEntry>> {
+    let tag_ref = format!("refs/tags/{tag}");
+    let content = if let Some(github) = release_download::parse_github_url(repo) {
+        read_tagged_changelog(|path| {
+            Ok(
+                release_download::fetch_repo_file_at_tag(&github, github_config, &tag_ref, path)?
+                    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned()),
+            )
+        })?
+    } else {
+        let scratch = tempfile::tempdir().map_err(|error| {
+            Error::internal_io(
+                error.to_string(),
+                Some("create changelog scratch repository".into()),
+            )
+        })?;
+        let root = scratch.path();
+        git::run_git(
+            root,
+            &["init", "--bare", "-q"],
+            "init changelog scratch repository",
+        )?;
+        git::run_git_with_env_timeout(
+            root,
+            &[
+                "fetch",
+                "--depth=1",
+                "--no-tags",
+                "--",
+                repo,
+                &format!("{tag_ref}:{tag_ref}"),
+            ],
+            "fetch dependency changelog tag",
+            &git::git_transport_env_for_remote(Some(repo), github_config),
+            Duration::from_secs(30),
+        )
+        .map_err(|_| {
+            // Git diagnostics may contain credentials from the source URL.
+            Error::validation_invalid_argument(
+                "changelog",
+                format!("could not fetch upstream tag {tag}"),
+                None,
+                None,
+            )
+        })?;
+        read_tagged_changelog(|path| {
+            Ok(git::output_optional_bytes(
+                root,
+                &[
+                    "show",
+                    &format!("{tag_ref}:{}", path.trim_start_matches("./")),
+                ],
+            )
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned()))
+        })?
+    };
+    let content = content.ok_or_else(|| {
+        Error::validation_invalid_argument(
+            "changelog",
+            format!("no changelog found at {tag}"),
+            None,
+            None,
+        )
+    })?;
+    entries_in_range(&content, Some(since), Some(until))
+}
+
+fn read_tagged_changelog(
+    mut read_file: impl FnMut(&str) -> Result<Option<String>>,
+) -> Result<Option<String>> {
+    let configured_target = read_file("homeboy.json")?
+        .and_then(|content| serde_json::from_str::<serde_json::Value>(&content).ok())
+        .and_then(|config| config["changelog_target"].as_str().map(str::to_owned))
+        .map(|path| path.trim_start_matches("./").to_string())
+        .filter(|path| {
+            // The tagged configuration can only select a file in its own tree.
+            path.split('/').all(|part| !matches!(part, "" | "." | ".."))
+        });
+    for path in configured_target.as_deref().into_iter().chain(
+        CHANGELOG_CANDIDATES
+            .iter()
+            .copied()
+            .filter(|path| Some(*path) != configured_target.as_deref()),
+    ) {
+        if let Some(content) = read_file(path)? {
+            return Ok(Some(content));
+        }
+    }
+    Ok(None)
+}
+
 // === Changelog Range Show ===
 
 #[derive(Debug, Clone, Serialize)]
@@ -363,7 +462,7 @@ mod tests {
             &bin.path().join("curl"),
             &format!(
                 "#!/bin/sh\nfor arg in \"$@\"; do last=\"$arg\"; done\ncase \"$last\" in\n  \
-                 https://api.github.com/repos/acme/widget/contents/CHANGELOG.md?ref=widget-v1.2.0) printf '{body}\\n200' ;;\n  \
+                 https://api.github.com/repos/acme/widget/contents/CHANGELOG.md?ref=widget-v1.2.0|https://api.github.com/repos/acme/widget/contents/CHANGELOG.md?ref=refs%2Ftags%2Fwidget-v1.2.0) printf '{body}\\n200' ;;\n  \
                  *) printf '\\n404' ;;\nesac\n"
             ),
             0o755,
@@ -402,5 +501,15 @@ mod tests {
         );
         assert!(unknown_tag.changes.is_empty());
         assert!(unknown_tag.warning.is_some());
+
+        let entries = dependency_changes_at_tag(
+            "https://github.com/acme/widget.git",
+            "widget-v1.2.0",
+            &GithubConfig::default(),
+            "1.0.0",
+            "1.2.0",
+        )
+        .expect("dependency range reads from the GitHub tag without a checkout");
+        assert_eq!(entries, result.changes);
     }
 }
