@@ -828,6 +828,12 @@ labelled with its file name (`verify.sh`), any other gate with its command when
 it is a single command (`npm run lint`), and otherwise by its position
 (`gate-N`). A PR body lists each gate on its own line under its label.
 
+A terminal notification for a red gate (`baseline_red`, `gate_failed`) names
+the failing statement of a multi-line program when Homeboy can isolate it (a
+flat program of literal commands run locally), otherwise the gate label, and
+adds the first error line of its output as a bounded `Error` fact. It never
+repeats the whole program.
+
 Private gate programs, whether inline or file-backed, use the existing trusted
 durable Cook recipe boundary so retries and adoption can replay the declared gate.
 They are not protected as secret material at rest. Homeboy excludes private gate

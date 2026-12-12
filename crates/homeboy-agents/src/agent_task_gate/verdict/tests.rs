@@ -158,7 +158,7 @@ fn exact_tree_command_and_environment_reuse_only_passes() {
     process.args(["-c", "true"]).env_clear().env("INPUT", "one");
     let prepare = |process: &Command| {
         let mut verdict =
-            GateVerdict::prepare(repo.path(), process, &policy, &environment, None).unwrap();
+            GateVerdict::prepare(repo.path(), process, &policy, &environment, None, None).unwrap();
         verdict.root = storage.path().to_path_buf();
         verdict
     };

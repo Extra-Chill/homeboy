@@ -50,8 +50,9 @@ pub use cook_attempt_workspace::{
 mod cook_baseline;
 mod cook_pre_provider_wait;
 pub(crate) use cook_baseline::{
-    awaits_base_comparison, compare_gate_failures, compare_gate_failures_to_verified_base,
-    promotion_blocked_only_by_known_flakes, recorded_base_explains_failure,
+    awaits_base_comparison, baseline_failure_error, baseline_failure_name, compare_gate_failures,
+    compare_gate_failures_to_verified_base, promotion_blocked_only_by_known_flakes,
+    recorded_base_explains_failure,
 };
 pub use cook_pre_provider_wait::{
     cook_pre_provider_wait, cook_pre_provider_wait_at, cook_pre_provider_wait_line,

@@ -445,7 +445,7 @@ pub(crate) fn cached_gate(
         plan,
         true,
     );
-    verdict::GateVerdict::prepare(cwd, &process, &policy, &selected.report, plan)?
+    verdict::GateVerdict::prepare(cwd, &process, &policy, &selected.report, plan, None)?
         .passed(index, visibility, reveal)
 }
 
@@ -797,9 +797,23 @@ pub(super) fn run_gate_argv_local(
     if let Some(base) = &gate_environment.base_ref {
         base.materialize(cwd);
     }
+    let revealed = visibility != AgentTaskGateVisibility::Private
+        || reveal_policy == AgentTaskGateRevealPolicy::FullEvidence;
+    let mut statement_trace = match command_vec.as_slice() {
+        [shell, flag, source]
+            if declared_plan.is_none() && revealed && shell == "sh" && flag == "-c" =>
+        {
+            super::shell_failure::StatementTrace::prepare(source)
+        }
+        _ => None,
+    };
     let mut process = Command::new(&command_vec[0]);
+    if let Some(trace) = &statement_trace {
+        process.args(["-c", &trace.program]);
+    } else {
+        process.args(&command_vec[1..]);
+    }
     process
-        .args(&command_vec[1..])
         .current_dir(cwd)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -836,6 +850,7 @@ pub(super) fn run_gate_argv_local(
         &gate_environment,
         &selected_environment.report,
         declared_plan,
+        statement_trace.as_ref().map(|_| command_vec.as_slice()),
     );
     if let Some(report) = verdict
         .as_ref()
@@ -1091,6 +1106,15 @@ pub(super) fn run_gate_argv_local(
                 .or_else(|| homeboy_core::extension::workload::corpus::parse_gate_evidence(&stdout))
         })
         .flatten();
+    let failing_statement = if termination == AgentTaskGateTermination::Completed
+        && output.status.code().is_some_and(|code| code != 0)
+    {
+        statement_trace
+            .as_mut()
+            .and_then(|trace| trace.failing_statement(&command_vec[2]))
+    } else {
+        None
+    };
     let mut report = AgentTaskGateReport::new(
         format!("gate-{index}"),
         command_vec,
@@ -1102,6 +1126,7 @@ pub(super) fn run_gate_argv_local(
         reveal_policy,
         selected_environment.report,
     );
+    report.failing_statement = failing_statement;
     report.test_result = test_result;
     report.cargo_selection = cargo_selection;
     report.bench_compare = bench_compare;

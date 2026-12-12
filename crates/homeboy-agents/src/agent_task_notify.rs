@@ -486,7 +486,7 @@ pub(crate) fn cook_retrying(
 ///
 /// The exit code is the process result; a requested PR also needs a durable
 /// completion receipt before the notification may announce success.
-fn terminal_payload(
+pub(crate) fn terminal_payload(
     report: &AgentTaskCookReport,
     component: Option<&str>,
     exit_code: i32,
@@ -518,6 +518,15 @@ fn terminal_payload(
     if kind == NotifyEventKind::Completed {
         payload.links.extend(metadata.links.clone());
     }
+    let promotion = report
+        .attempts
+        .iter()
+        .rev()
+        .find_map(|attempt| attempt.promotion.as_ref());
+    let gate_failure = promotion
+        .filter(|_| !cancelled)
+        .and_then(|promotion| serde_json::to_value(promotion).ok())
+        .and_then(|promotion| crate::agent_task_service::gate_failure_projection(&promotion, None));
     if cancelled {
         payload = payload.with_fact("Stop reason", "cancelled by operator");
     } else if kind == NotifyEventKind::NeedsAttention {
@@ -532,15 +541,49 @@ fn terminal_payload(
             .why_no_pr
             .as_deref()
             .filter(|reason| reason.contains("modified tracked files ("));
-        payload = payload.with_fact(
-            "Stop reason",
-            terminal_work::stop_reason(
-                mutation
-                    .or(report.stop_reason.as_deref())
-                    .or(observed.as_deref())
-                    .unwrap_or("Cook stopped before completion"),
-            ),
-        );
+        let status = report.status;
+        let baseline_red = status == homeboy_core::cook_status::CookStatus::BaselineRed;
+        let gate_detail = if baseline_red || status.is_gate_failure() {
+            metadata
+                .baseline_failure
+                .as_ref()
+                .filter(|_| baseline_red)
+                .map(|gate| {
+                    (
+                        crate::agent_task_service::baseline_failure_name(gate),
+                        crate::agent_task_service::baseline_failure_error(gate),
+                    )
+                })
+                .or_else(|| {
+                    let failure = gate_failure.as_ref()?;
+                    let name = failure["failing_statement"]
+                        .as_str()
+                        .or(failure["gate"].as_str())?;
+                    let error = failure["first_error_line"].as_str().map(str::to_owned);
+                    Some((name, error))
+                })
+        } else {
+            None
+        };
+        if let Some((name, error)) = gate_detail.filter(|_| mutation.is_none()) {
+            payload = payload.with_fact(
+                "Stop reason",
+                format!("{}: {}", status.as_str(), terminal_work::bounded(name, 160)),
+            );
+            if let Some(error) = error {
+                payload = payload.with_fact("Error", error);
+            }
+        } else {
+            payload = payload.with_fact(
+                "Stop reason",
+                terminal_work::stop_reason(
+                    mutation
+                        .or(report.stop_reason.as_deref())
+                        .or(observed.as_deref())
+                        .unwrap_or("Cook stopped before completion"),
+                ),
+            );
+        }
     } else {
         for (label, value) in metadata.facts {
             payload = payload.with_fact(label, value);
@@ -577,13 +620,7 @@ fn terminal_payload(
         payload = payload.with_fact("Skipped route", note.clone());
     }
 
-    if let Some(promotion) = report
-        .attempts
-        .iter()
-        .rev()
-        .find_map(|attempt| attempt.promotion.as_ref())
-        .filter(|_| !cancelled && reverified_gates.is_none())
-    {
+    if let Some(promotion) = promotion.filter(|_| !cancelled && reverified_gates.is_none()) {
         let gates = promotion
             .deterministic_gates
             .iter()
@@ -595,9 +632,8 @@ fn terminal_payload(
             })
             .collect::<Vec<_>>();
         payload = payload.with_fact("Gates", gate_summary(&gates));
-        if let Some(failure) = serde_json::to_value(promotion)
-            .ok()
-            .and_then(|report| crate::agent_task_service::gate_failure_projection(&report, None))
+        if let Some(failure) = gate_failure
+            .as_ref()
             .filter(|failure| failure["error_code"] == "runner.lab_transport_failure")
         {
             payload = payload.with_fact(
