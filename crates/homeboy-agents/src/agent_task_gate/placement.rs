@@ -1244,11 +1244,12 @@ fn execute_through_substrate_waits_within(
     };
     let mut never_spawned = Vec::new();
     let mut skewed = false;
+    let accepted_job_unsettled = std::cell::Cell::new(false);
     loop {
         let error = match homeboy_core::substrate_wait::wait_through(
             "Lab gate execution",
             deadline,
-            cancelled,
+            || cancelled() || accepted_job_unsettled.get(),
             |_, _| {},
             || {
                 // While skewed, re-observe the runner build before spending
@@ -1256,7 +1257,11 @@ fn execute_through_substrate_waits_within(
                 if skewed {
                     verify_runner_build(&request.runner_id).map_err(awaiting_runner_convergence)?;
                 }
-                let receipt = active_transport().execute(cwd, request, supervision)?;
+                let receipt = active_transport()
+                    .execute(cwd, request, supervision)
+                    .inspect_err(|error| {
+                        accepted_job_unsettled.set(error.details["accepted_job_unsettled"] == true);
+                    })?;
                 match request.verify_receipt(&receipt) {
                     Err(error) if is_runner_build_skew(&error) => {
                         skewed = true;
@@ -1272,6 +1277,11 @@ fn execute_through_substrate_waits_within(
             Ok(receipt) => return Ok(receipt),
             Err(error) => error,
         };
+        // A job that may still own the gate must settle before we can submit
+        // again, even if the operator has requested a different placement.
+        if accepted_job_unsettled.get() {
+            return Err(error);
+        }
         // An operator re-placed the gate while it waited for this runner:
         // nothing started here, so the gate runs at its new placement (#20563).
         if supervision.is_some_and(|policy| policy.replaces_lab_runner(&request.runner_id)) {
@@ -1294,7 +1304,8 @@ fn execute_through_substrate_waits_within(
             error.details["pre_spawn_readmission_budget"] =
                 serde_json::json!(LAB_GATE_PRE_SPAWN_READMISSION_BUDGET);
             error.details["never_spawned_job_ids"] = serde_json::json!(never_spawned);
-            return Err(error);
+            // A new continuation must not reset this gate's readmission budget.
+            return Err(error.with_retryable(false));
         }
         homeboy_core::log_status!(
             "wait",
@@ -1492,7 +1503,13 @@ fn gate_execute_unavailable(mut error: Error, stage: &str, artifact_ref: Option<
     if let Some(artifact_ref) = artifact_ref {
         error.details["artifact_ref"] = serde_json::json!(artifact_ref);
     }
-    error.retryable.get_or_insert(true);
+    // Losing observation is not permission to replace a job that still owns
+    // a queue slot (or may already be executing). Require reconciliation.
+    if error.details["accepted_job_unsettled"] == true {
+        error.retryable = Some(false);
+    } else {
+        error.retryable.get_or_insert(true);
+    }
     error
 }
 
@@ -3356,6 +3373,7 @@ mod tests {
         previous: Arc<dyn LabGateTransport>,
         runner_id: &'static str,
         expiries: usize,
+        accepted_unsettled: bool,
         submissions: std::sync::atomic::AtomicUsize,
     }
     impl LabGateTransport for ExpiringBeforeSpawn {
@@ -3382,10 +3400,12 @@ mod tests {
                         reservation_id: format!("reservation-{submission}"),
                         reservation_expires_at_ms: 60_000,
                     };
-                return Err(gate_job_never_spawned(
-                    &format!("job-{submission}"),
-                    &failure,
-                ));
+                let mut error = gate_job_never_spawned(&format!("job-{submission}"), &failure);
+                if self.accepted_unsettled {
+                    error.details["accepted_job_unsettled"] = serde_json::json!(true);
+                    error.details["transient"] = serde_json::json!(true);
+                }
+                return Err(error);
             }
             execute_with_context(request.clone(), cwd, &runner_context(self.runner_id))
         }
@@ -3394,12 +3414,14 @@ mod tests {
     fn dispatch_through_expiring_runner(
         runner_id: &'static str,
         expiries: usize,
+        accepted_unsettled: bool,
     ) -> (AgentTaskGateReport, usize) {
         homeboy_core::test_support::with_isolated_home(|_| {
             let transport = Arc::new(ExpiringBeforeSpawn {
                 previous: active_transport(),
                 runner_id,
                 expiries,
+                accepted_unsettled,
                 submissions: std::sync::atomic::AtomicUsize::new(0),
             });
             register_lab_gate_transport(transport.clone());
@@ -3421,7 +3443,8 @@ mod tests {
     /// is re-admitted and the next spawned job's verdict is the gate's.
     #[test]
     fn gate_job_that_never_spawned_is_readmitted_and_runs() {
-        let (report, submissions) = dispatch_through_expiring_runner("expiring-once-runner", 2);
+        let (report, submissions) =
+            dispatch_through_expiring_runner("expiring-once-runner", 2, false);
 
         assert_eq!(report.status, AgentTaskGateStatus::Succeeded, "{report:?}");
         assert_eq!(report.stdout, "executed");
@@ -3432,7 +3455,8 @@ mod tests {
     /// diagnostic says every runner job expired before spawn.
     #[test]
     fn gate_jobs_that_never_spawn_past_the_budget_are_unavailable_and_named() {
-        let (report, submissions) = dispatch_through_expiring_runner("expiring-always-runner", 99);
+        let (report, submissions) =
+            dispatch_through_expiring_runner("expiring-always-runner", 99, false);
 
         let budget = LAB_GATE_PRE_SPAWN_READMISSION_BUDGET as usize;
         assert_eq!(submissions, budget + 1);
@@ -3440,7 +3464,7 @@ mod tests {
         let receipt = report.lab_receipt.as_ref().unwrap();
         assert_eq!(receipt["executed"], false);
         assert_eq!(receipt["stage"], LAB_GATE_PRE_SPAWN_STAGE);
-        assert_eq!(receipt["retryable"], true);
+        assert_eq!(receipt["retryable"], false);
         let details = &receipt["diagnostic"]["details"];
         assert_eq!(details["pre_spawn_readmissions"], budget);
         assert_eq!(
@@ -3457,6 +3481,14 @@ mod tests {
         assert!(report.stderr.contains(&format!(
             "re-admitted {budget} of {budget} times, every runner job expired before spawn"
         )));
+    }
+
+    #[test]
+    fn accepted_unsettled_lab_gate_is_not_resubmitted() {
+        let (report, submissions) = dispatch_through_expiring_runner("unsettled-runner", 1, true);
+        assert_eq!(submissions, 1);
+        assert_eq!(report.status, AgentTaskGateStatus::Unavailable);
+        assert!(report.non_retryable_lab_failure());
     }
 
     #[test]

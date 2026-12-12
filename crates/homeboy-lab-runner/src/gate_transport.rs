@@ -149,7 +149,7 @@ impl LabGateTransport for NativeLabGateTransport {
                     &run_id,
                     "lab_gate",
                     "transport",
-                    false,
+                    public.details["accepted_job_unsettled"] == true,
                     &public,
                 )?;
                 Err(public)
@@ -309,11 +309,19 @@ fn lab_gate_public_error(error: &Error, artifact_ref: String) -> Error {
         "reasons": error.details.get("reasons"),
         "transient": error.details.get("transient"),
         "pre_spawn_failure": error.details.get("pre_spawn_failure"),
+        "accepted_job_unsettled": error.details.get("accepted_job_unsettled"),
         "artifact_ref": artifact_ref,
     });
     details["diagnostic"] = homeboy_core::redaction::redact_json(&serde_json::json!({
         "code": error.code.as_str(), "message": error.message, "details": error.details,
     }));
+    let replaced = homeboy_agents::agent_task_gate::GATE_REPLACED_DETAIL;
+    if error.details[replaced] == true {
+        details[replaced] = serde_json::json!(true);
+    }
+    if error.code == homeboy_core::ErrorCode::RunnerJobCancelled {
+        details["problem"] = homeboy_core::redaction::redact_json(&error.details["problem"]);
+    }
     let cause = homeboy_core::redaction::redact_string(&error.message);
     let configuration_error = is_pre_handoff_configuration_error(error);
     if configuration_error {
@@ -357,12 +365,14 @@ fn missing_terminal_receipt(job_id: &str, problem: &str) -> Error {
 /// stays `candidate_recoverable` for `agent-task recover <run> --regate`. It
 /// is not a transport failure, which would block the Cook on a runner
 /// connection that is healthy (#19703).
-fn cancelled_terminal_gate(job_id: &str) -> Error {
+fn cancelled_terminal_gate(job_id: &str, reason: Option<&str>) -> Error {
+    let reason = reason.unwrap_or("runner did not report a cancellation cause");
     Error::new(
         homeboy_core::ErrorCode::RunnerJobCancelled,
-        format!("Lab gate job `{job_id}` was cancelled on the runner before it reported a verdict; the candidate is preserved unverified"),
+        format!("Lab gate job `{job_id}` was cancelled on the runner before it reported a verdict ({reason}); the candidate is preserved unverified"),
         serde_json::json!({
             "field": "gate.receipt",
+            "problem": reason,
             "job_id": job_id,
             "stage": "terminal_projection",
             "gate_disposition": "unavailable",
@@ -593,16 +603,14 @@ fn lab_gate_exec_options(
 /// the runner queue is not gate time (#20227).
 struct GateJobStart<'a> {
     runner_id: &'a str,
-    job_id: &'a str,
     admitted: std::cell::Cell<bool>,
     clock: std::cell::RefCell<homeboy_core::execution_clock::ExecutionClock>,
 }
 
 impl<'a> GateJobStart<'a> {
-    fn new(runner_id: &'a str, job_id: &'a str) -> Self {
+    fn new(runner_id: &'a str) -> Self {
         Self {
             runner_id,
-            job_id,
             admitted: std::cell::Cell::new(false),
             clock: std::cell::RefCell::new(homeboy_core::execution_clock::ExecutionClock::queued()),
         }
@@ -619,14 +627,12 @@ impl<'a> GateJobStart<'a> {
     fn observe(
         &self,
         status: homeboy_core::api_jobs::JobStatus,
+        job_id: &str,
         fence: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         if status == homeboy_core::api_jobs::JobStatus::Queued {
             homeboy_core::foreground_wait::waiting(
-                homeboy_core::foreground_wait::WaitSubject::runner_queue(
-                    self.runner_id,
-                    self.job_id,
-                ),
+                homeboy_core::foreground_wait::WaitSubject::runner_queue(self.runner_id, job_id),
             );
             return Ok(());
         }
@@ -1334,6 +1340,7 @@ fn execute_owned(
                 for workspace in [&mut snapshot_workspace, &mut candidate_workspace] {
                     workspace.admitted(&job.id, job.daemon_generation.as_deref());
                 }
+                return Err(gate_observation_error(error, &job.id));
             }
             return Err(error);
         }
@@ -1364,13 +1371,14 @@ fn execute_owned(
                 job_id,
                 "gate controller could not record the submitted job",
             );
-            return Err(error);
+            return Err(gate_observation_error(error, job_id));
         }
     }
     let last_heartbeat = std::cell::Cell::new(None::<std::time::Instant>);
     let heartbeat_error = std::cell::RefCell::new(None);
     let stop_requested = std::cell::Cell::new(false);
-    let job_start = GateJobStart::new(&request.runner_id, job_id);
+    let job_start = GateJobStart::new(&request.runner_id);
+    let mut followed_job_id = job_id.to_string();
     let previous_wait = std::cell::RefCell::new(None::<String>);
     let admission_wait = std::cell::RefCell::new(None::<(&'static str, _)>);
     let waiting_since = std::cell::Cell::new(None::<chrono::DateTime<chrono::Utc>>);
@@ -1379,6 +1387,32 @@ fn execute_owned(
                      waiting_for: Option<&str>,
                      admission: &serde_json::Value|
      -> Result<()> {
+        let observed_id = job.id.to_string();
+        let changed = followed_job_id != observed_id;
+        if changed {
+            followed_job_id.clone_from(&observed_id);
+            for workspace in [&mut snapshot_workspace, &mut candidate_workspace] {
+                workspace.admitted(&observed_id, job.daemon_lease_id.as_deref());
+            }
+            let record_replacement = || -> Result<()> {
+                homeboy_agents::agent_task_lifecycle::record_runner_exec_job_identity(
+                    run_id,
+                    &request.runner_id,
+                    &observed_id,
+                    &output.remote_cwd,
+                    &output.argv,
+                )?;
+                if !request.preflight_only {
+                    homeboy_agents::agent_task_gate::execution_start::job_submitted(
+                        &request.runner_id,
+                        &observed_id,
+                        &submission(output.mirror_run_id.as_deref())?,
+                    )?;
+                }
+                Ok(())
+            };
+            record_replacement().inspect_err(|_| stop_requested.set(true))?;
+        }
         let elapsed = job_start.elapsed_through(job.status);
         if job.status == homeboy_core::api_jobs::JobStatus::Queued {
             let phase = lab_admission_wait_phase(request.preflight_only, waiting_for);
@@ -1402,7 +1436,8 @@ fn execute_owned(
         }
         let last_progress_ms_ago = activity.last_progress_ms_ago(job, std::time::Instant::now());
         if let Some(policy) = supervision {
-            if previous_wait.borrow().as_deref() != waiting_for
+            if changed
+                || previous_wait.borrow().as_deref() != waiting_for
                 || last_heartbeat
                     .get()
                     .is_none_or(|last| last.elapsed() >= policy.heartbeat_interval)
@@ -1413,7 +1448,7 @@ fn execute_owned(
                     visibility: request.visibility,
                     reveal_policy: request.reveal_policy,
                     elapsed_ms: elapsed.as_millis(),
-                    runner_job_id: Some(job_id.to_string()),
+                    runner_job_id: Some(observed_id.clone()),
                     lab_run_id: Some(run_id.to_string()),
                     last_progress_ms_ago,
                     progress: None,
@@ -1438,7 +1473,7 @@ fn execute_owned(
                 }
             }
         }
-        job_start.observe(job.status, || {
+        job_start.observe(job.status, &observed_id, || {
             if request.preflight_only {
                 return Ok(());
             }
@@ -1463,12 +1498,14 @@ fn execute_owned(
     let terminal = crate::execution::observe_daemon_job_until_terminal_with(
         &request.runner_id,
         job_id,
+        Some(run_id),
         std::time::Duration::from_secs(request.timeout_seconds.saturating_mul(2))
             .saturating_add(LAB_GATE_RECEIPT_MARGIN),
         &cancelled,
-        &on_status,
+        on_status,
     );
     drop(admission_wait.into_inner());
+    let job_id = followed_job_id.as_str();
     let terminal = match terminal {
         Ok(terminal) => terminal,
         Err(error)
@@ -1486,6 +1523,7 @@ fn execute_owned(
             error.details["job_id"] = serde_json::json!(job_id);
             error.details["stage"] = serde_json::json!("terminal_wait");
             error.details["gate_disposition"] = serde_json::json!("unavailable");
+            error.details["accepted_job_unsettled"] = serde_json::json!(true);
             return Err(error.with_hint(format!(
                 "Lab gate job `{job_id}` was left running after the controller lost its daemon transport. Reconnect with `homeboy runner connect {}` and recover the run to read its result.",
                 request.runner_id
@@ -1651,7 +1689,10 @@ fn terminal_gate_result(
     terminal: &crate::execution::DaemonTerminalObservation,
 ) -> Result<serde_json::Value> {
     if terminal.job.status == homeboy_core::api_jobs::JobStatus::Cancelled {
-        return Err(cancelled_terminal_gate(job_id));
+        return Err(cancelled_terminal_gate(
+            job_id,
+            terminal.job.stale_reason.as_deref(),
+        ));
     }
     crate::execution::result_event_data(&terminal.events).ok_or_else(|| {
         // Setup may fail before the receipt-producing command starts.
@@ -2077,6 +2118,7 @@ fn gate_observation_error(mut error: Error, job_id: &str) -> Error {
     }
     error.details["job_id"] = serde_json::json!(job_id);
     error.details["stage"] = serde_json::json!("terminal_wait");
+    error.details["accepted_job_unsettled"] = serde_json::json!(true);
     error
 }
 
@@ -2289,7 +2331,7 @@ mod gate_job_start_tests {
     /// capacity wait in the runner queue before it is not gate time.
     #[test]
     fn gate_elapsed_excludes_the_capacity_admission_wait() {
-        let start = GateJobStart::new("lab-a", "job-1");
+        let start = GateJobStart::new("lab-a");
         assert_eq!(
             start.elapsed_through(JobStatus::Queued),
             std::time::Duration::ZERO
@@ -2330,17 +2372,17 @@ mod gate_job_start_tests {
                     fences.set(fences.get() + 1);
                     Ok(())
                 };
-                let start = GateJobStart::new("lab-a", "job-1");
-                start.observe(JobStatus::Queued, fence).unwrap();
-                start.observe(JobStatus::Queued, fence).unwrap();
+                let start = GateJobStart::new("lab-a");
+                start.observe(JobStatus::Queued, "job-1", fence).unwrap();
+                start.observe(JobStatus::Queued, "job-1", fence).unwrap();
                 assert_eq!(fences.get(), 0, "a queued job started nothing");
                 assert!(!start.admitted());
                 let line = lines.lock().unwrap()[0].clone();
                 assert!(line.contains("runner `lab-a`"), "{line}");
                 assert!(line.contains("job job-1"), "{line}");
 
-                start.observe(JobStatus::Running, fence).unwrap();
-                start.observe(JobStatus::Succeeded, fence).unwrap();
+                start.observe(JobStatus::Running, "job-1", fence).unwrap();
+                start.observe(JobStatus::Succeeded, "job-1", fence).unwrap();
                 assert_eq!(fences.get(), 1, "fenced once, at admission");
                 assert!(start.admitted());
 

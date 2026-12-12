@@ -2374,9 +2374,10 @@ pub(crate) fn observe_daemon_job_until_terminal(
     observe_daemon_job_until_terminal_with(
         runner_id,
         runner_job_id,
+        None,
         budget,
         cancelled,
-        &|_, _, _| Ok(()),
+        |_, _, _| Ok(()),
     )
 }
 
@@ -2404,13 +2405,15 @@ pub(crate) fn read_daemon_job(runner_id: &str, runner_job_id: &str) -> Result<Jo
 /// queued for runner capacity from one the daemon admitted (#18042). A queued
 /// job also carries the daemon's pending admission report, so the caller can
 /// name what holds it (#20561). An `on_status` error ends the wait with that
-/// error.
+/// error. Only gate executions opt into following a replacement via their
+/// unique `gate_run_id`.
 pub(crate) fn observe_daemon_job_until_terminal_with(
     runner_id: &str,
     runner_job_id: &str,
+    gate_run_id: Option<&str>,
     budget: Duration,
     cancelled: &dyn Fn() -> bool,
-    on_status: &dyn Fn(&Job, Option<&str>, &Value) -> Result<()>,
+    mut on_status: impl FnMut(&Job, Option<&str>, &Value) -> Result<()>,
 ) -> Result<DaemonTerminalObservation> {
     let client = Client::builder()
         .no_proxy()
@@ -2432,17 +2435,34 @@ pub(crate) fn observe_daemon_job_until_terminal_with(
         },
         || refreshed_daemon_endpoint(runner_id),
     )?;
-    let queued_owner_heartbeat = QueuedOwnerHeartbeat::default();
+    let mut queued_owner_heartbeat = QueuedOwnerHeartbeat::default();
+    let mut followed_job_id = runner_job_id.to_string();
     let (job, endpoint) = follow_daemon_job_to_terminal(
         endpoint,
         runner_job_id,
         budget,
         cancelled,
         |endpoint| {
-            let (job, admission) =
-                read_daemon_job_with_admission(&client, endpoint, runner_job_id)?;
+            let (job, admission) = read_followed_gate_job(
+                runner_id,
+                &followed_job_id,
+                gate_run_id,
+                |id| read_daemon_job_with_admission(&client, endpoint, id),
+                || {
+                    let data = daemon_get(
+                        &client,
+                        endpoint,
+                        crate::connection::RUNNER_JOB_INVENTORY_PATH,
+                    )?;
+                    Ok(canonical_daemon_body(&data, "daemon job inventory")?.clone())
+                },
+            )?;
+            if job.id.to_string() != followed_job_id {
+                followed_job_id = job.id.to_string();
+                queued_owner_heartbeat = QueuedOwnerHeartbeat::default();
+            }
             let waiting_for = if job.status == JobStatus::Queued {
-                queued_owner_heartbeat.beat(&client, endpoint, runner_job_id);
+                queued_owner_heartbeat.beat(&client, endpoint, &followed_job_id);
                 Some(
                     admission["pending_admission_reason"]
                         .as_str()
@@ -2459,7 +2479,7 @@ pub(crate) fn observe_daemon_job_until_terminal_with(
                     .and_then(|projection| projection.lifecycle.as_ref())
                     .and_then(|lifecycle| lifecycle.durable_run_id.as_deref())
                 {
-                    if let Ok(events) = fetch_daemon_events(&client, endpoint, runner_job_id) {
+                    if let Ok(events) = fetch_daemon_events(&client, endpoint, &followed_job_id) {
                         homeboy_agents::agent_task_lifecycle::relay_runner_progress(
                             run_id,
                             &homeboy_core::api_jobs::RunnerJobLogSnapshot {
@@ -2476,12 +2496,81 @@ pub(crate) fn observe_daemon_job_until_terminal_with(
     )?;
     let (events, _) = daemon_read_resilient_with_endpoint_reload(
         &endpoint,
-        |endpoint| fetch_daemon_events(&client, endpoint, runner_job_id),
-        runner_job_id,
+        |endpoint| fetch_daemon_events(&client, endpoint, &followed_job_id),
+        &followed_job_id,
         "reading events for",
         || refreshed_daemon_endpoint(runner_id),
     )?;
     Ok(DaemonTerminalObservation { job, events })
+}
+
+pub(super) fn read_followed_gate_job(
+    runner_id: &str,
+    job_id: &str,
+    gate_run_id: Option<&str>,
+    mut read: impl FnMut(&str) -> Result<(Job, Value)>,
+    inventory: impl FnOnce() -> Result<Value>,
+) -> Result<(Job, Value)> {
+    let observed = read(job_id);
+    // A finished verdict, even a red one, owns the gate.
+    let displaced = match &observed {
+        Ok((job, _)) => job.status == JobStatus::Cancelled,
+        Err(error) => {
+            error.details["http_status"] == 404
+                || (error.details["field"] == "job_id"
+                    && error.details["problem"] == "job not found")
+        }
+    };
+    if let Some(run_id) = gate_run_id.filter(|_| displaced) {
+        let inventory = inventory()?;
+        if let Some(replacement) = gate_replacement_id(&inventory, job_id, run_id)? {
+            let successor = read(replacement)?;
+            if successor.0.id.to_string() == replacement
+                && successor
+                    .0
+                    .runner_job_projection
+                    .as_ref()
+                    .is_some_and(|projection| {
+                        projection.runner_id == runner_id
+                            && projection
+                                .lifecycle
+                                .as_ref()
+                                .and_then(|lifecycle| lifecycle.durable_run_id.as_deref())
+                                == Some(run_id)
+                    })
+            {
+                return Ok(successor);
+            }
+            return Err(Error::internal_unexpected(format!(
+                "runner job `{replacement}` does not match Lab gate submission `{run_id}`; reconcile it before retrying"
+            )));
+        }
+    }
+    observed
+}
+
+/// The gate transport assigns a fresh durable run ID for each submission. Do
+/// not follow a job with only a shared Cook owner, command, or queue position.
+fn gate_replacement_id<'a>(
+    inventory: &'a Value,
+    previous: &str,
+    run_id: &str,
+) -> Result<Option<&'a str>> {
+    let mut matches = inventory["active_runner_jobs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|job| {
+            let id = job["job_id"].as_str()?;
+            (id != previous && job["durable_run_id"].as_str() == Some(run_id)).then_some(id)
+        });
+    let replacement = matches.next();
+    if matches.next().is_some() {
+        return Err(Error::internal_unexpected(format!(
+            "multiple active runner jobs claim Lab gate submission `{run_id}`; reconcile them before retrying"
+        )));
+    }
+    Ok(replacement)
 }
 
 /// Poll a known job until it reaches a terminal status within `budget`.

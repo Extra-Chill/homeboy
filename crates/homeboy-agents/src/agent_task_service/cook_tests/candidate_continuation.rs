@@ -771,6 +771,70 @@ fn live_owner_past_the_continuation_deadline_is_fenced_and_settles_recoverable()
     });
 }
 
+#[test]
+fn terminal_continuation_reverifies_same_tree_without_regating() {
+    with_own_green_gates(|options, target| {
+        let (cook, run) = (&options.identity.cook_id, &options.identity.initial_run_id);
+        let store = test_lifecycle_store();
+        let history = || {
+            store.read_record(run).unwrap().metadata["cook_delivery"]["artifacts"]["promotions"]
+                .clone()
+        };
+        let before = history();
+        let candidate = persisted_promotion_for_attempt(run)
+            .unwrap()
+            .unwrap()
+            .candidate
+            .unwrap();
+        let git = |args: &[&str]| homeboy_test_support::git::output(&target, args);
+        let base_tree = git(&["rev-parse", &format!("{}^{{tree}}", candidate.base_sha)]);
+        let live = git(&[
+            "commit-tree",
+            &base_tree,
+            "-p",
+            &candidate.base_sha,
+            "-m",
+            "empty target advance",
+        ]);
+        let recipes = CookRecipeStore::from_current_data_root().unwrap();
+        recipes.enqueue_terminal_continuation(cook, run).unwrap();
+        let claim = recipes.claim_continuation_for(cook, run).unwrap().unwrap();
+        let mut backend = CaptureBackend {
+            hydrate_run_id: Some(run.clone()),
+            committed_sha: Some(candidate.candidate_sha.clone()),
+            live_base: Some(live.clone()),
+            ..Default::default()
+        };
+        let exit = crate::agent_task_gate::execution_start::with_fresh_dispatch_guard(
+            Some(Error::invalid_argument(
+                "gate",
+                "unexpected fresh gate dispatch",
+            )),
+            || {
+                recipes.consume_claimed_with_dispatcher(
+                    claim,
+                    &accepted_detached_dispatcher,
+                    |cook, run| {
+                        continue_terminal(cook, run, &mut backend)
+                            .map(|result| (result.exit_code, result.value.disposition))
+                    },
+                )
+            },
+        )
+        .unwrap();
+        assert_eq!(exit, 0);
+        assert_eq!(backend.create_count, 1);
+        let pushed = backend.pushed_sha.as_deref().unwrap();
+        assert_eq!(git(&["rev-parse", &format!("{pushed}^")]), live);
+        assert_eq!(
+            git(&["rev-parse", &format!("{pushed}^{{tree}}")]),
+            candidate.tree_sha
+        );
+        assert_eq!(history(), before);
+        assert!(recipes.claim_continuation_for(cook, run).unwrap().is_none());
+    });
+}
+
 /// #16441: a refused publication is deterministic, so a terminal continuation
 /// whose green, bound gates cannot publish ends there, naming the refusal,
 /// instead of scheduling another generation that re-runs the same gates.

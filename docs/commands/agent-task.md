@@ -973,20 +973,22 @@ these directories count as additions. Deletions, including cleanup of old notes,
 are not flagged, and untracked worktree files are not candidate evidence.
 
 Before Cook pushes a PR branch, it checks the target tip. If the tip has moved
-since the original gates ran, Cook merges the candidate onto that tip and reruns
-its recorded gates in an isolated checkout, on the Lab runner the original
-passing gates ran on and in the Cook recipe's component environment. The merge
-fetches blobs a blobless workspace clone lacks from its promisor remote. A
+since the original gates ran, Cook merges the candidate onto that tip. If the
+merged tree exactly matches the gated tree, Cook reuses the passing evidence.
+It also reuses that evidence for a clean replay onto a target that only
+advanced and changed none of the candidate's paths. Otherwise Cook reruns the
+recorded gates in an isolated checkout, on the Lab runner and in the component
+environment used for verification. The merge fetches blobs a blobless workspace clone lacks from its promisor remote. A
 target that already contains the candidate settles the Cook as superseded. A
 merge conflict or a non-passing gate stops publication. Re-verification gates
 record their starts, heartbeats and Lab admission waits on the attempt, so
 `status` names a queued re-verification instead of calling it stalled, and
 `recover`'s signal or admission bound withdraws a queued gate. A
 re-verification gate that never executed reached no verdict: publication stops
-with `publication_reverification_unavailable`, naming each such gate's cause,
-and `agent-task recover <id>` re-verifies once the cause is resolved. Recovery
-takes over a stalled continuation before it re-verifies. Cook pushes the
-commit on the tip it verified; later target
+with `gate_environment_unavailable`, naming each such gate's cause. An
+unsettled Lab job or exhausted Lab readmission budget is not retried
+automatically. Recovery takes over a stalled continuation before it re-verifies.
+Cook pushes the commit on the tip it reconciled; later target
 movement is ordinary PR drift that the PR's own checks cover, so an active
 target cannot starve publication. The completion reports the original gated
 base, the observed target tip, and whether Cook re-verified.
@@ -1445,6 +1447,11 @@ logical CPUs) or a local queue ETA above five minutes can trigger the move.
 The gate report records the runner and `environment.placement_reason`. Without
 a trigger or eligible Lab capacity the gate stays local. Explicit local
 placement is not moved by this policy.
+
+If the Lab daemon replaces a gate job under the same submission, Cook follows
+that job instead of submitting again at the back of the queue. If Cook loses
+track of an accepted job that may still be active, it stops automatic retries
+and keeps the job and its workspace available for reconciliation.
 
 When Cook selects Lab, it records the placement decision and runs
 `lab_preacceptance` before provisioning a managed worktree. If preacceptance

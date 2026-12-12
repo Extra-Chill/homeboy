@@ -458,7 +458,10 @@ pub(crate) fn record_promotion_gate_heartbeat_in_store(
         Some(&status.progress_detail()),
         Some(&status.output_tail),
         None,
-        status.runner_job_id.as_deref(),
+        status
+            .runner_job_id
+            .as_deref()
+            .map(|job| (job, status.lab_run_id.as_deref())),
         status.admission_wait.as_ref(),
     )
 }
@@ -493,7 +496,7 @@ fn write_promotion_progress_in_store(
     detail: Option<&str>,
     output_tail: Option<&str>,
     position: Option<PromotionGatePosition>,
-    runner_job_id: Option<&str>,
+    runner_job: Option<(&str, Option<&str>)>,
     admission_wait: Option<&crate::agent_task_gate::GateAdmissionWait>,
 ) -> Result<()> {
     let output_tail = output_tail.map(bound_promotion_progress_output);
@@ -565,9 +568,14 @@ fn write_promotion_progress_in_store(
                         .and_then(|clock| serde_json::from_value(clock.clone()).ok())
                         .unwrap_or_default();
                 execution_clock.observe(admission_wait.is_some(), chrono::Utc::now());
+                let (runner_job_id, lab_run_id) = runner_job.unzip();
+                let gate_key = match lab_run_id.flatten() {
+                    Some(lab_run_id) => json!([gate, position, lab_run_id]),
+                    None => json!([gate, position]),
+                };
                 let (gate_job, restarts, restarted) = observe_gate_runner_job(
                     previous.as_ref(),
-                    json!([gate, position]),
+                    gate_key,
                     gate_started,
                     runner_job_id,
                     &now,
@@ -700,7 +708,11 @@ fn observe_gate_runner_job(
     let attempt = carried.and_then(|job| job["attempt"].as_u64()).unwrap_or(1);
     let rerun =
         carried.is_some_and(|job| job["rerun"] == true) || (carried.is_some() && gate_started);
+    // A known Lab submission is the logical execution. Following its
+    // successor is neither a new execution nor a restart. Distinct Lab
+    // submissions (another gate, base replay or retry) never share this key.
     let restarted = match (old_job, runner_job_id) {
+        (_, _) if gate[2].is_string() => None,
         (Some(old), Some(new)) if old != new => {
             let (reason, cause) = if rerun {
                 (
@@ -1327,6 +1339,24 @@ fn map_append_error(error: ControlPlaneError) -> Error {
 mod promotion_heartbeat_throttle_tests {
     use super::{PromotionHeartbeatThrottle, PROMOTION_HEARTBEAT_PERSIST_INTERVAL};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn lab_job_id_changes_do_not_imply_a_gate_restart() {
+        use super::observe_gate_runner_job;
+        use serde_json::json;
+
+        let scope = json!(["cargo test", null, "lab-gate-one"]);
+        let (job, restarts, _) =
+            observe_gate_runner_job(None, scope.clone(), false, Some("old"), "now");
+        let previous = json!({ "gate_runner_job": job, "gate_restarts": restarts });
+        for submission in [scope, json!(["cargo test", null, "lab-gate-two"])] {
+            let (job, restarts, restart) =
+                observe_gate_runner_job(Some(&previous), submission, false, Some("new"), "now");
+            assert_eq!(job["job_id"], "new");
+            assert_eq!(restarts["count"], 0);
+            assert!(restart.is_none());
+        }
+    }
 
     #[test]
     fn heartbeats_persist_once_per_interval_or_when_a_runner_job_is_accepted() {

@@ -226,7 +226,10 @@ pub(super) fn unavailable_gate_names(report: &AgentTaskPromotionReport) -> Vec<S
                     | crate::agent_task_gate::AgentTaskGateStatus::Unavailable
             )
         })
-        .map(|gate| format!("`{}`", gate.id))
+        .map(|gate| match gate.non_execution_cause() {
+            Some(cause) => format!("`{}`: {cause}", gate.id),
+            None => format!("`{}`", gate.id),
+        })
         .collect()
 }
 
