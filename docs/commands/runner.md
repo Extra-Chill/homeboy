@@ -10,7 +10,7 @@ homeboy runner <COMMAND>
 
 ### Exec admission feedback
 
-Foreground `runner exec` reports queued admission changes on stderr, with a heartbeat every 10 seconds while it can observe the daemon. Reports include the admission reason, queue position, load/CPU and pressure budget when available. `--raw` leaves these diagnostics on stderr, not command stdout.
+Foreground `runner exec` sends command stdout and stderr to the matching local streams and returns the command's exit code. An attached Lab job adds one trailing stderr line with the job ID, exit code, duration, and logs command. If the client leaves a job in flight, the handoff instead tells you how to follow it. Use `--json` or `--output <path>` for the structured execution envelope.
 
 Use `runner exec --no-wait <runner> -- <command>` to refuse a queue wait, or `--max-queue-wait 45s` to bound it separately from command execution time. A refusal returns resource exit code 20 with the admission reason and blocker; if already submitted, cancellation is requested and its response is retained in the error. The default remains an unbounded admission wait. Workspace preparation and transport operations retain their own timeouts.
 
@@ -1119,7 +1119,7 @@ declarations without starting a runner or probing runner-side executable readine
 
 `--script-file -` reads stdin verbatim on the controller with the same bounded capture and materialization behavior; it does not stream stdin through `bash -s`. Zero-byte stdin is a validation error before Homeboy builds or submits a runner execution plan. Whitespace-only stdin is valid and is materialized verbatim, including newlines.
 
-Place Homeboy options before the runner ID and use `--` before the remote command. Without the separator, Homeboy diagnoses known exec options that appear after a remote command; the separator preserves remote flags with names such as `--cwd`, `--raw`, and `--run-id`.
+Place Homeboy options before the runner ID and use `--` before the remote command. Without the separator, Homeboy diagnoses known exec options that appear after a remote command; the separator preserves remote flags with names such as `--cwd` and `--run-id`.
 
 Path rules:
 

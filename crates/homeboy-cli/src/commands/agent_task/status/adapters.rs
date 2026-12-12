@@ -80,6 +80,7 @@ pub(crate) fn wait_for_terminal_status(run_id: &str) -> CmdResult<Value> {
             all: false,
             batch: None,
             summary: false,
+            json: false,
             full: false,
             exact: false,
             // A successful --no-finalize run may still offer follow-up actions. Its
@@ -106,6 +107,7 @@ pub(crate) fn wait_for_recovery_status(
             all: false,
             batch: None,
             summary: false,
+            json: false,
             full,
             exact: false,
             strict_subject_exit: false,

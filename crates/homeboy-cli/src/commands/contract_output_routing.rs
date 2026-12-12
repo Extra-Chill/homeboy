@@ -133,7 +133,7 @@ impl Commands {
                 let descriptor = args.output_descriptor(output_file_mode);
                 CommandRoute::json(Commands::Workload(args), descriptor)
             }
-            Commands::Runner(args) => match runner::into_plain_text(args) {
+            Commands::Runner(args) => match runner::into_plain_text(args, has_output_file) {
                 Ok(plain_text) => raw(RawHandler::Runner(plain_text)),
                 Err(args) => CommandRoute::json(
                     Commands::Runner(args),

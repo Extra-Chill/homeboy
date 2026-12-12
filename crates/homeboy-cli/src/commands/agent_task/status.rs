@@ -243,26 +243,11 @@ fn status_once(args: StatusArgs) -> CmdResult<Value> {
     // A queued local gate names its host-wide queue standing (#18555), with
     // the same fields the Lab step queue publishes.
     let local = homeboy::core::local_gate_admission::snapshot().unwrap_or(Value::Null);
-    let waiting = local["waiting"].as_array().and_then(|queue| {
-        queue.iter().find(|entry| {
-            entry["cook_id"].as_str().is_some_and(|id| {
-                id == cook_id || id == args.run_id || value["run"].as_str() == Some(id)
-            })
-        })
-    });
-    if let Some(waiting) = waiting {
-        let position = waiting["queue_position"].as_u64().unwrap_or(1);
-        value["local_admission"] = json!({
-            "queue_position": position,
-            "waiters_ahead": position.saturating_sub(1),
-            "priority": waiting["priority"],
-            "waited_seconds": waiting["waited_seconds"],
-            "eta_seconds": waiting["eta_seconds"],
-            "eta_kind": local["eta_kind"],
-            "holders": local["holders"],
-            "pressure": local["pressure"],
-            "hold": local["hold"],
-        });
+    if let Some(wait) = homeboy::core::local_gate_admission::waiting_cook(
+        &local,
+        &[&cook_id, &args.run_id, value["run"].as_str().unwrap_or("")],
+    ) {
+        value["local_admission"] = wait;
     }
     Ok((value, code))
 }
@@ -371,6 +356,13 @@ fn status_without_ci(args: StatusArgs) -> CmdResult<Value> {
         let outcome = cook_outcome_record(&args, &record);
         let outcome = outcome.as_ref().unwrap_or(&record);
         summary = Some(homeboy::agents::agent_task_service::cook_summary(outcome));
+        if !args.exact {
+            value["cook_id"] = record.metadata["cook_id"].clone();
+        }
+        value["elapsed_seconds"] = json!(agent_task_service::cook_elapsed_seconds(
+            &record,
+            chrono::Utc::now(),
+        ));
         let provisional = agent_task_lifecycle::CookRunState::of(&record).is_provisional();
         if provisional {
             attach_live_cook_observation(&mut value, &record);
@@ -510,6 +502,9 @@ fn status_without_ci(args: StatusArgs) -> CmdResult<Value> {
         }]);
     }
     super::cook_summary::attach(&mut value, summary);
+    if args.json {
+        return Ok((value, exit_code));
+    }
     if args.full {
         deduplicate_control_plane_evidence(&mut value);
     } else {

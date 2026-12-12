@@ -853,6 +853,22 @@ fn agent_task_command_run(
         }
         render_agent_task_summary(kind, payload)
     });
+    if matches!(
+        summary_kind,
+        Some(
+            super::agent_task_summary::AgentTaskSummaryKind::StatusLine
+                | super::agent_task_summary::AgentTaskSummaryKind::List
+        )
+    ) {
+        if let Some(text) = summary_stdout {
+            return CommandRun::from_raw_stdout(
+                "agent-task",
+                Ok(text),
+                exit_code,
+                Some(output_file_result),
+            );
+        }
+    }
     CommandRun::from_command_stdout_result("agent-task", stdout_result, exit_code)
         .with_output_file_result(output_file_result)
         .with_presentation(CommandPresentation {
@@ -882,6 +898,8 @@ fn agent_task_requests_full_output(args: &crate::commands::agent_task::AgentTask
 
     match &args.command {
         command if command.is_exact_internal_adapter() => true,
+        AgentTaskCommand::Status(args) => args.full || args.json,
+        AgentTaskCommand::List(_) => true,
         AgentTaskCommand::Cook(args) => args.full,
         AgentTaskCommand::Recover(args) => args.full,
         AgentTaskCommand::Diagnose(args) => args.full,

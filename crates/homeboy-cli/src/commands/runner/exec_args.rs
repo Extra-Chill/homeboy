@@ -112,11 +112,6 @@ pub(crate) struct RunnerExecArgs {
     #[arg(long)]
     pub(super) json: bool,
 
-    /// Print remote stdout/stderr directly instead of the structured JSON envelope.
-    /// Use global --output to still write the full structured envelope to a file.
-    #[arg(long)]
-    pub(super) raw: bool,
-
     /// Let the remote job outlive this client.
     #[arg(long)]
     pub(super) detach: bool,
@@ -205,7 +200,7 @@ impl From<RunnerExecArgs> for super::exec::RunnerExecInput {
             artifact_dir_outputs: args.artifact_dir_outputs,
             summary_outputs: args.summary_outputs,
             read_only_artifact: args.read_only_artifact,
-            raw: args.raw,
+            print_handoff: false,
             detach: args.detach,
             allow_concurrent: args.allow_concurrent,
             extension_env_providers: args.extension_env_providers,

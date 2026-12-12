@@ -195,7 +195,7 @@ fn published_cook_status_names_the_pushed_commit_and_verified_target() {
         .expect("record the original candidate separately from publication");
     let output = context
         .command(TestBinary::HomeboyFixture)
-        .args(["agent-task", "status", cook_id, "--human"])
+        .args(["agent-task", "status", cook_id, "--full", "--human"])
         .output()
         .expect("read Cook status");
     let stdout = String::from_utf8_lossy(&output.stdout);

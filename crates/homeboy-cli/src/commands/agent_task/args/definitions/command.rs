@@ -94,7 +94,7 @@ pub struct HistoryArgs {
 #[derive(Args, Debug)]
 pub struct ListArgs {
     /// Only list in-flight Cooks (queued or running).
-    #[arg(long, required_unless_present_any = ["repo", "task_url"])]
+    #[arg(long)]
     pub active: bool,
     /// Only Cooks for this repo (component or repository identity).
     #[arg(long)]
@@ -102,6 +102,12 @@ pub struct ListArgs {
     /// Only Cooks for this task URL or that published this PR URL.
     #[arg(long)]
     pub task_url: Option<String>,
+    /// Return at most N Cooks, newest first.
+    #[arg(long, value_name = "N")]
+    pub limit: Option<usize>,
+    /// Print the structured Cook list.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Subcommand, Debug)]

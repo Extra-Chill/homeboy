@@ -13,6 +13,7 @@ struct QueueWait {
     started: Instant,
     limit: Option<Duration>,
     last: Option<String>,
+    quiet: bool,
     progress: std::sync::mpsc::Sender<Option<String>>,
 }
 
@@ -23,6 +24,7 @@ pub(super) struct QueueWaitScope {
 impl QueueWaitScope {
     pub(super) fn enter(limit: Option<Duration>) -> Self {
         let started = Instant::now();
+        let quiet = super::stream::is_attached();
         let (progress, receiver) = std::sync::mpsc::channel::<Option<String>>();
         let heartbeat = std::thread::spawn(move || {
             let mut status = Some("submitting: awaiting runner admission".to_string());
@@ -30,7 +32,7 @@ impl QueueWaitScope {
                 match receiver.recv_timeout(Duration::from_secs(10)) {
                     Ok(next) => status = next,
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                        if let Some(status) = &status {
+                        if let Some(status) = status.as_ref().filter(|_| !quiet) {
                             eprintln!("{status}, waited {}s", started.elapsed().as_secs());
                         }
                     }
@@ -44,6 +46,7 @@ impl QueueWaitScope {
                     started,
                     limit,
                     last: None,
+                    quiet,
                     progress,
                 }))
             }),
@@ -75,7 +78,7 @@ pub(super) fn observe(queued: bool, admission: &Value, job_id: &str) -> Result<(
         let mut slot = slot.borrow_mut();
         let Some(wait) = slot.as_mut() else { return Ok(()) };
         if !queued {
-            if wait.last.take().is_some() { eprintln!("admitted: job {job_id}"); }
+            if wait.last.take().is_some() && !wait.quiet { eprintln!("admitted: job {job_id}"); }
             let _ = wait.progress.send(None);
             return Ok(());
         }
@@ -90,7 +93,7 @@ pub(super) fn observe(queued: bool, admission: &Value, job_id: &str) -> Result<(
         let description = format!("{reason}{load}, position {} of {}, blocker {}", admission["queue_position"], admission["queue_length"], admission["blocker"]);
         let elapsed = wait.started.elapsed();
         if wait.last.as_ref() != Some(&description) {
-            eprintln!("queued: {description}, waited {}s", elapsed.as_secs());
+            if !wait.quiet { eprintln!("queued: {description}, waited {}s", elapsed.as_secs()); }
             let _ = wait.progress.send(Some(format!("queued: {description}")));
             wait.last = Some(description);
         }

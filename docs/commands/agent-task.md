@@ -341,11 +341,13 @@ Choosing between the commands that act on an existing run:
 | `retry <run-id>` | Submit a fresh durable run from an existing run's plan. A stopped Cook is recovered with `recover <cook-or-attempt-id>`, which owns the Cook's next-attempt provider-route overrides; `retry <cook-id> --run` performs the Cook's recovery step through `recover`. Any other retry of a Cook ID, or of a superseded attempt ID, resolves to the Cook's latest durable attempt and names it; a non-retryable latest attempt is refused with its state. |
 | `prompts save\|list\|show\|remove` | Manage markdown prompts in Homeboy-owned storage. |
 | `history --task-url <url> [--limit N] [--cursor C]` | Attempt history as data: every Cook and attempt for the task URL, newest first, read from the durable run store (`homeboy/agent-task-history/v1`). Without `--task-url` the error points to `list --active`. |
-| `list [--active] [--repo R] [--task-url U]` | One row per Cook (`homeboy/agent-task-cook-list/v1`). Without `--active`, a repo or task URL is required and finished Cooks are included. |
+| `list [--active] [--repo R] [--task-url U] [--limit N] [--json]` | One row per Cook, newest first. Without `--active`, finished Cooks are included. |
+
+`agent-task status <id>` prints `id state phase placement elapsed pr-url` (`-` when a value is unavailable). A capacity-blocked Cook adds a `waiting:` line with the admission reason, queue position, ETA, and holder when observed. Use `--json` for the full structured report, or `--output` to save a structured report to a file.
 
 `agent-task status --summary` prints `state`, `phase`, `stop_reason`, `pr_url`, and `published_sha` (`-` when absent). It is a snapshot, not a live runner check. Use `--output` to save the structured fields as JSON.
 
-`agent-task list --task-url <url>` matches the original task URL or the URL of a PR the Cook published. `--repo` can narrow either search. `agent-task list --active` reads the same indexed active set as `runs list --kind agent-task --active` in one pass, without recomputing per-Cook status. Attempt records fold into the Cook named by their `cook_id`, so each row under `data.entities` is one Cook: `cook_id`, `repo`, `task_url`, the Cook `phase` (for example `gating`, `publishing`, or a controller setup phase such as `workspace_base_capture`) rather than the lifecycle state, `waiting_for` and `waiting_detail` when the Cook is held, `liveness`, the folded `attempts`, `age_seconds` since admission, and `last_update_age_seconds`. Rows are newest first. `--human` renders the rows as a compact table.
+`agent-task list --task-url <url>` matches the original task URL or the URL of a PR the Cook published. `--repo` can narrow either search. `agent-task list --active` reads the same indexed active set as `runs list --kind agent-task --active` in one pass, without recomputing per-Cook status. Attempt records fold into the Cook named by their `cook_id`, so each row under `data.entities` is one Cook: `cook_id`, `repo`, `task_url`, the Cook `phase` (for example `gating`, `publishing`, or a controller setup phase such as `workspace_base_capture`) rather than the lifecycle state, `waiting_for` and `waiting_detail` when the Cook is held, `liveness`, the folded `attempts`, `age_seconds` since admission, and `last_update_age_seconds`. By default, each Cook prints as one status line, with any capacity wait appended on that line. `--limit N` selects the newest N matching Cooks. Use `--json` for the structured list.
 
 `agent-task history --task-url <url>` returns one entry per Cook record (`kind: "cook"`) and attempt (`kind: "attempt"`) with `cook_id`, `run_id`, `admitted_at`, `finished_at`, `state`, `outcome` (the terminal outcome kind, else the lifecycle state), `failure_class`, `candidate_head_sha`, `pr_url`, and a `summary` bounded to 280 characters. A PR URL also matches the Cook that published that PR, so `--task-url <pr>` returns the original Cook and every PR-task rework of it; cap rework from this count rather than from tracker comments. Detached Cooks are included, and only matching records count toward the page limit. `next_cursor` is present only when more matches remain; otherwise `search_status` is `complete`. Daemon clients read the same page over `GET /v1/control-plane/task-history?task_url=<url>[&limit=N][&cursor=C]`.
 
@@ -369,7 +371,7 @@ When recorded, `attempts[]` includes per-attempt
 Each attempt's `phase_steps` groups recorded `{id, wall_ms}` entries by phase
 (`admission`, `gates`, `materialize`, `setup`, `agent`, `gate`, `finalize`),
 longest first. Overlapping spans count once: a more specific step within a
-phase takes precedence over its enclosing span. The human summary names the
+phase takes precedence over its enclosing span. `status --full --human` names the
 largest step of each timed phase, for example
 `finalize 2.1m (publish.finalization.push 1.8m)`. The `gate` steps are elapsed
 wall time and can include Lab capacity waits that `gate_ms` excludes.
@@ -420,7 +422,7 @@ hydration, and review remain subject to their admission and
 routing contracts. Reconciliation is an explicit workload even when it begins
 with an inspection.
 
-Machine-readable `cook`, `recover`, `recover --candidate-ref`, and `status` responses default to bounded summaries: stable ids, states, totals, timestamps when present, artifact/evidence references, and actionable failure reasons are retained while nested provider evidence is projected away. Use `cook --full`, `recover --full`, `recover --candidate-ref <sha> --full`, or the emitted `full_command`; use the emitted `evidence_command` (with `--task` or `--kind`) to retrieve selected durable evidence.
+Machine-readable `cook`, `recover`, and `recover --candidate-ref` responses default to bounded summaries: stable ids, states, totals, timestamps when present, artifact/evidence references, and actionable failure reasons are retained while nested provider evidence is projected away. Use `cook --full`, `recover --full`, `recover --candidate-ref <sha> --full`, or the emitted `full_command`; use the emitted `evidence_command` (with `--task` or `--kind`) to retrieve selected durable evidence.
 
 ### Cook and review commands
 

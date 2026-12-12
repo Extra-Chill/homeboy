@@ -628,7 +628,7 @@ fn assert_detached_cook_materializes_attempt(force_pressure: bool) {
         .and_then(|job_id| uuid::Uuid::parse_str(job_id).ok())
         .unwrap_or_else(|| panic!("accepted handoff names its controller job\n{stdout}"));
     let mut status = context.command(TestBinary::HomeboyFixture);
-    status.args(["agent-task", "status", &attempt_id]);
+    status.args(["agent-task", "status", &attempt_id, "--json"]);
     let status = bounded_output(status);
     let status_stdout = String::from_utf8_lossy(&status.stdout);
     let status_stderr = String::from_utf8_lossy(&status.stderr);
@@ -697,7 +697,7 @@ fn assert_detached_cook_materializes_attempt(force_pressure: bool) {
             std::thread::yield_now();
         }
         let mut status = context.command(TestBinary::HomeboyFixture);
-        status.args(["agent-task", "status", cook_id]);
+        status.args(["agent-task", "status", cook_id, "--json"]);
         let status = bounded_output(status);
         let stdout = String::from_utf8_lossy(&status.stdout);
         assert!(status.status.success(), "{stdout}");
@@ -718,7 +718,7 @@ fn assert_detached_cook_materializes_attempt(force_pressure: bool) {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let mut status = context.command(TestBinary::HomeboyFixture);
-        status.args(["agent-task", "status", &attempt_id]);
+        status.args(["agent-task", "status", &attempt_id, "--json"]);
         let status = bounded_output(status);
         let status_stdout = String::from_utf8_lossy(&status.stdout);
         assert!(status.status.success(), "{status_stdout}");
@@ -839,7 +839,7 @@ fn cancelling_interrupted_pre_projection_launcher_leaves_no_admitted_orphan() {
     launcher.wait().expect("reap interrupted launcher");
 
     let mut status = context.command(TestBinary::HomeboyFixture);
-    status.args(["agent-task", "status", cook_id]);
+    status.args(["agent-task", "status", cook_id, "--json"]);
     let status = bounded_output(status);
     let status_stdout = String::from_utf8_lossy(&status.stdout);
     assert!(status.status.success(), "{status_stdout}");
@@ -1235,7 +1235,7 @@ fn foreground_local_cook_survives_client_termination_with_artifacts() {
     let deadline = Instant::now() + Duration::from_secs(60);
     let (output, completed, completed_json) = loop {
         let mut status = context.command(TestBinary::HomeboyFixture);
-        status.args(["agent-task", "status", cook_id]);
+        status.args(["agent-task", "status", cook_id, "--json"]);
         let output = bounded_output(status);
         let completed = String::from_utf8_lossy(&output.stdout).into_owned();
         let completed_json =
@@ -1258,7 +1258,7 @@ fn foreground_local_cook_survives_client_termination_with_artifacts() {
         .and_then(serde_json::Value::as_str)
         == Some("succeeded")
         && completed_json
-            .pointer("/data/artifacts_refs")
+            .pointer("/data/artifacts")
             .and_then(serde_json::Value::as_array)
             .is_some_and(|artifacts| {
                 artifacts.iter().any(|artifact| {

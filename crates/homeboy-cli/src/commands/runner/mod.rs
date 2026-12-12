@@ -46,7 +46,7 @@ pub(crate) fn refresh_homeboy_uses_bounded_output(args: &RunnerArgs) -> bool {
 }
 
 /// A runner invocation whose default stdout is compact plain text: `runner
-/// exec` without `--json`/`--raw`, and `runner job list` or `logs` without `--json`.
+/// exec` without `--json`/`--output`, and `runner job list` or `logs` without `--json`.
 pub(crate) enum PlainTextRunner {
     JobList(RunnerArgs),
     JobLogs(RunnerArgs),
@@ -55,7 +55,10 @@ pub(crate) enum PlainTextRunner {
 
 /// Split compact plain-text runner invocations from every other runner
 /// invocation (JSON envelope).
-pub(crate) fn into_plain_text(args: RunnerArgs) -> Result<PlainTextRunner, RunnerArgs> {
+pub(crate) fn into_plain_text(
+    args: RunnerArgs,
+    has_output_file: bool,
+) -> Result<PlainTextRunner, RunnerArgs> {
     match args.command {
         command @ cli::RunnerCommand::Job {
             command: cli::RunnerJobCommand::List { json: false, .. },
@@ -63,7 +66,7 @@ pub(crate) fn into_plain_text(args: RunnerArgs) -> Result<PlainTextRunner, Runne
         command @ cli::RunnerCommand::Job {
             command: cli::RunnerJobCommand::Logs { json: false, .. },
         } => Ok(PlainTextRunner::JobLogs(RunnerArgs { command })),
-        cli::RunnerCommand::Exec(args) if !args.json && !args.raw => {
+        cli::RunnerCommand::Exec(args) if !args.json && !has_output_file && !args.dry_run => {
             Ok(PlainTextRunner::Exec(args))
         }
         command => Err(RunnerArgs { command }),
@@ -93,7 +96,7 @@ impl PlainTextRunner {
                     Some(payload),
                 )
             }
-            Self::Exec(args) => dispatch::run_exec_command(args.into(), false),
+            Self::Exec(args) => dispatch::run_exec_command(args.into()),
         }
     }
 }
