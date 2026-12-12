@@ -97,6 +97,7 @@ mod cook_review_continuation;
 mod cook_self_review;
 mod cook_task_pr;
 pub use cook_repro::{CookReproBaseEvidence, CookReproBaseResult};
+mod cook_hydration_failure;
 mod cook_input_error;
 pub use cook_input_error::closed_cook_pull_request;
 /// One row per Cook for `agent-task list`.
@@ -173,8 +174,8 @@ pub use cook_recovery::{
     prepare_admitted_recovery_continuation, published_feedback_admission,
     published_feedback_candidate, recover_cook, recovers_as_run, resolve_recovery_target,
     with_store_contention_backoff, CookContinueNoProgressReason, CookExternalProof,
-    CookPublishRequest, CookRecoveryOverrides, CookRecoveryPerformer, CookRecoveryPlan,
-    CookRecoveryReport, CookRecoveryRequest, CookRecoveryStep, CookRegateInputs,
+    CookPublishRequest, CookRecoveryNextAction, CookRecoveryOverrides, CookRecoveryPerformer,
+    CookRecoveryPlan, CookRecoveryReport, CookRecoveryRequest, CookRecoveryStep, CookRegateInputs,
     CONTINUE_NO_PROGRESS_CODE, COOK_RECOVERY_SCHEMA, RECOVER_UNDECLARED_FAILURE_CODE,
     STORE_BUSY_CODE,
 };

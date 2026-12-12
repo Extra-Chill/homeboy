@@ -92,6 +92,17 @@ pub enum CookRecoveryStep {
         reason: String,
         operator_step: String,
     },
+    /// A deterministic dependency install stopped the Cook before the agent
+    /// ran. Replaying the recorded recipe repeats it, so `recover` performs
+    /// nothing; `reason` names the step, its component and where it ran,
+    /// `reproduce` re-runs the install there, and `rerun` starts a fresh Cook
+    /// that skips dependency hydration (#20634).
+    DependencyHydrationFailed {
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reproduce: Option<String>,
+        rerun: String,
+    },
 }
 
 /// A rendered next command; `show` marks a read-only status action.
@@ -111,8 +122,47 @@ impl CookRecoveryStep {
         ]
     }
 
+    /// Every operator action for this step, primary first. Only a dependency
+    /// hydration stop offers more than [`Self::next_action`].
+    pub fn next_actions(&self, prefix: &str, run_id: &str) -> Vec<CookRecoveryNextAction> {
+        let Self::DependencyHydrationFailed {
+            reason,
+            reproduce,
+            rerun,
+        } = self
+        else {
+            return vec![self.next_action(prefix, run_id)];
+        };
+        let action = |label: String, command: &String| CookRecoveryNextAction {
+            label,
+            command: command.clone(),
+            show: false,
+        };
+        reproduce
+            .iter()
+            .map(|command| {
+                action(
+                    format!("{reason} Reproduce the install in its cwd."),
+                    command,
+                )
+            })
+            .chain(std::iter::once(action(
+                "start a fresh Cook with the original arguments that skips dependency hydration"
+                    .to_string(),
+                rerun,
+            )))
+            .collect()
+    }
+
     /// Render the next command with the runner-aware `prefix`.
     pub fn next_action(&self, prefix: &str, run_id: &str) -> CookRecoveryNextAction {
+        if matches!(self, Self::DependencyHydrationFailed { .. }) {
+            return self
+                .next_actions(prefix, run_id)
+                .into_iter()
+                .next()
+                .expect("a hydration stop always names a rerun");
+        }
         let command = |args: &[&str]| super::cook_recovery_command_with_prefix(prefix, args);
         let (label, command) = match self {
             Self::Blocked {
@@ -190,7 +240,10 @@ impl CookRecoveryStep {
             // Only an explicit `--regate` with new gates (or `--reason`)
             // acts; a bare `recover` refuses.
             Self::BaselineRed { .. } => "regate",
-            Self::Blocked { .. } | Self::None { .. } | Self::NotRecoverable { .. } => return None,
+            Self::Blocked { .. }
+            | Self::None { .. }
+            | Self::NotRecoverable { .. }
+            | Self::DependencyHydrationFailed { .. } => return None,
         })
     }
 
@@ -201,6 +254,7 @@ impl CookRecoveryStep {
             Self::None { .. }
                 | Self::Blocked { .. }
                 | Self::NotRecoverable { .. }
+                | Self::DependencyHydrationFailed { .. }
                 | Self::BaselineRed { .. }
         )
     }
@@ -612,6 +666,18 @@ format!(
         status if status.is_some_and(|status| status.is_gate_failure()) => inputs.retry_admitted,
         _ => true,
     };
+    if status == Some(CookStatus::DependencyHydrationFailed) {
+        if let Some(failure) = inputs
+            .record
+            .and_then(super::cook_hydration_failure::recorded_dependency_hydration_failure)
+        {
+            return CookRecoveryStep::DependencyHydrationFailed {
+                reason: failure.reason(),
+                reproduce: failure.reproduce_command(),
+                rerun: super::cook_hydration_failure::skip_hydration_rerun_command(),
+            };
+        }
+    }
     if !continuation_eligible {
         if status.is_some_and(|status| status.is_gate_failure()) && regate_failed_candidate {
             return CookRecoveryStep::Regate;
@@ -1542,6 +1608,25 @@ fn finish_without_step(mut report: CookRecoveryReport) -> (CookRecoveryReport, i
             "details": {
                 "status": report.status,
                 "run_id": report.run_id,
+            },
+        }));
+        return (report, 1);
+    }
+    if let CookRecoveryStep::DependencyHydrationFailed {
+        reason,
+        reproduce,
+        rerun,
+    } = &report.step
+    {
+        report.failure = Some(serde_json::json!({
+            "code": "agent_task.recover_no_step",
+            "message": reason,
+            "next_command": reproduce.as_ref().unwrap_or(rerun),
+            "details": {
+                "status": report.status,
+                "run_id": report.run_id,
+                "reproduce": reproduce,
+                "rerun": rerun,
             },
         }));
         return (report, 1);
@@ -2894,6 +2979,7 @@ fn recover_cook_once(
             CookRecoveryStep::Blocked { .. }
             | CookRecoveryStep::None { .. }
             | CookRecoveryStep::NotRecoverable { .. }
+            | CookRecoveryStep::DependencyHydrationFailed { .. }
             | CookRecoveryStep::BaselineRed { .. }
             | CookRecoveryStep::FeedbackHandoff { .. } => {
                 unreachable!("no-step handled before performing")

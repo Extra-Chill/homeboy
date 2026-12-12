@@ -1106,6 +1106,96 @@ fn status_and_diagnose_project_lab_dependency_hydration_failure_output() {
     });
 }
 
+/// #20634: a Cook stopped by a deterministic dependency install names the
+/// failing step and where it ran, a command that reproduces it, and a fresh
+/// Cook that skips hydration, instead of "admits no recovery step".
+#[test]
+fn diagnose_dependency_hydration_failed_cook_offers_reproduce_and_skip_hydration_actions() {
+    with_temp_home(|| {
+        let cook_id = "cook-dependency-hydration-failed";
+        let run_id = "cook-dependency-hydration-failed-attempt-1";
+        persist_recipe_only_cook(cook_id, run_id);
+        let recipes =
+            homeboy::agents::agent_task_service::CookRecipeStore::from_current_data_root().unwrap();
+        let plan = recipes.load_recipe(cook_id).unwrap().attempts[0]
+            .plan
+            .clone();
+        agent_task_lifecycle::submit_plan(&plan, Some(run_id)).expect("submit plan");
+        agent_task_lifecycle::record_cook_attempt_in_store(
+            &test_lifecycle_store(),
+            cook_id,
+            1,
+            run_id,
+        )
+        .unwrap();
+        let package_root = "/runner/_lab_workspaces/php-toolkit/components/Blueprints";
+        let error = homeboy::runner::hydration_failure_error(
+            "/runner/_lab_workspaces/php-toolkit",
+            &homeboy::runner::LabWorkspaceHydrationStep {
+                provider_id: "composer".to_string(),
+                command: vec![
+                    "composer".to_string(),
+                    "install".to_string(),
+                    "--no-interaction".to_string(),
+                ],
+                package_root: Some(package_root.to_string()),
+                cache: None,
+                exit_code: 2,
+                stdout: String::new(),
+                stderr: "wp-php-toolkit/zip ^0.11 does not match\n".to_string(),
+                job_id: None,
+                event_count: 0,
+            },
+        );
+        agent_task_lifecycle::record_pre_execution_failure(
+            run_id,
+            &plan,
+            "lab_workspace_dependency_hydration",
+            &error,
+        )
+        .expect("record hydration failure");
+
+        let (diagnosis, _) = diagnose(DiagnoseArgs {
+            run_id: run_id.to_string(),
+            full: false,
+        })
+        .expect("diagnose hydration failure");
+
+        let actions = diagnosis[crate::commands::utils::response::ACTIONABLE_METADATA_KEY]
+            ["next_actions"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let commands = actions
+            .iter()
+            .filter_map(|action| action["command"].as_str())
+            .collect::<Vec<_>>();
+        assert!(
+            commands.contains(
+                &format!("cd {package_root} && composer install --no-interaction").as_str()
+            ),
+            "{diagnosis:#}"
+        );
+        assert!(
+            commands.iter().any(|command| command.starts_with("homeboy --skip-deps-hydration agent-task cook")),
+            "{diagnosis:#}"
+        );
+        assert!(
+            actions
+                .iter()
+                .any(|action| action["label"].as_str().is_some_and(|label| label
+                    .contains(&format!("manifest in `{package_root}`"))
+                    && label.contains("lab_workspace_dependency_hydration")
+                    && label.contains("`composer`"))),
+            "{diagnosis:#}"
+        );
+        assert!(
+            !diagnosis.to_string().contains("admits no recovery step"),
+            "{diagnosis:#}"
+        );
+    });
+}
+
 #[test]
 fn diagnose_preserves_controller_admission_hash_io_without_provider_replay() {
     with_temp_home(|| {

@@ -2138,11 +2138,33 @@ impl AgentTaskGateReport {
         {
             return None;
         }
-        Some(Error::new(
-            homeboy_core::ErrorCode::DependencyHydrationFailed,
-            receipt["diagnostic"]["message"].as_str().unwrap_or("Lab dependency hydration failed"),
-            serde_json::json!({"pre_execution_phase": "dependency_hydration", "artifact_ref": receipt["artifact_ref"]}),
-        ).with_retryable(false))
+        let mut details = serde_json::json!({
+            "pre_execution_phase": "dependency_hydration",
+            "artifact_ref": receipt["artifact_ref"],
+            "step_id": "promotion.gate_setup",
+        });
+        // The failing step and where it ran, so recovery can name and
+        // reproduce it (#20634).
+        if let Some(failed) = self
+            .setup
+            .iter()
+            .find(|outcome| outcome.status == homeboy_core::deps::DependencyHydrationStatus::Failed)
+        {
+            details["provider_id"] = serde_json::json!(failed.provider_id);
+            details["package_root"] = serde_json::json!(failed.package_root);
+            details["cwd"] = serde_json::json!(failed.cwd);
+            details["command"] = serde_json::json!(failed.command);
+        }
+        Some(
+            Error::new(
+                homeboy_core::ErrorCode::DependencyHydrationFailed,
+                receipt["diagnostic"]["message"]
+                    .as_str()
+                    .unwrap_or("Lab dependency hydration failed"),
+                homeboy_core::redaction::redact_json(&details),
+            )
+            .with_retryable(false),
+        )
     }
 
     /// Whether the gate environment failed before the command reached a
