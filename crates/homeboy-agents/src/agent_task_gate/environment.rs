@@ -292,10 +292,7 @@ impl SelectedGateEnvironment {
     }
 
     pub(super) fn configure_rust_cache(&mut self, cwd: &Path) -> Result<()> {
-        if !self.hydrate_rust_cache
-            || !cwd.join("Cargo.lock").is_file()
-            || !cwd.join("rust-toolchain.toml").is_file()
-        {
+        if !self.hydrate_rust_cache || !has_rust_cache_inputs(cwd) {
             return Ok(());
         }
 

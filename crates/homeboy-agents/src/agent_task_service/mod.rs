@@ -48,6 +48,7 @@ pub use cook_attempt_workspace::{
     gate_cook_base, gate_cook_target_branch, rebased_gate_base, AttemptWorkspaceNotAtBase,
 };
 mod cook_baseline;
+mod cook_dependency_setup;
 mod cook_pre_provider_wait;
 pub(crate) use cook_baseline::{
     awaits_base_comparison, baseline_failure_error, baseline_failure_name, compare_gate_failures,
@@ -163,6 +164,7 @@ pub use cook_delivery::{
     COOK_DELIVERY_SCHEMA,
 };
 pub use cook_delivery_artifacts::*;
+pub use cook_dependency_setup::{plan_cook_dependency_setup, CookDependencySetupStep};
 pub use cook_lineage::{CookAttemptLineage, CookLineageKind};
 #[cfg(test)]
 pub(crate) use cook_pre_execution::*;

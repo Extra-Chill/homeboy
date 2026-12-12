@@ -1,5 +1,36 @@
 use super::*;
 
+const RESOLVE_CARGO: &[&str] = &["which", "cargo"];
+const INSTALL_TOOLCHAIN: &[&str] = &["toolchain", "install"];
+const FETCH_LOCKED: &[&str] = &["fetch", "--locked"];
+
+pub(crate) fn has_rust_cache_inputs(cwd: &Path) -> bool {
+    cwd.join("Cargo.lock").is_file() && cwd.join("rust-toolchain.toml").is_file()
+}
+
+/// The cold-cache commands; a ready cache or a shareable toolchain may
+/// eliminate some or all of these, and tool paths are bound by the gate host.
+pub(crate) fn plan_rust_cache_setup(cwd: &Path) -> Vec<homeboy_core::deps::DependencySetupCommand> {
+    if !has_rust_cache_inputs(cwd) {
+        return Vec::new();
+    }
+    [
+        ("resolve_host_toolchain", "rustup", RESOLVE_CARGO),
+        ("install_toolchain", "rustup", INSTALL_TOOLCHAIN),
+        ("resolve_toolchain_cargo", "rustup", RESOLVE_CARGO),
+        ("fetch_locked", "cargo", FETCH_LOCKED),
+    ]
+    .into_iter()
+    .map(|(action, tool, args)| {
+        let argv = std::iter::once(tool)
+            .chain(args.iter().copied())
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        homeboy_core::deps::DependencySetupCommand::new("rust-cache", action, &argv, cwd, cwd)
+    })
+    .collect()
+}
+
 pub(super) fn rust_cache_identity(cwd: &Path) -> Result<String> {
     let mut hasher = homeboy_engine_primitives::content_hash::Sha256::default();
     for path in [
@@ -102,7 +133,7 @@ pub(super) fn hydrate_rust_cache_with_timeout(
                 &environment,
                 "install_toolchain",
                 &rustup_proxy,
-                &["toolchain", "install"],
+                INSTALL_TOOLCHAIN,
                 timeout,
             )?;
             drop(rustup);
@@ -113,7 +144,7 @@ pub(super) fn hydrate_rust_cache_with_timeout(
             &environment,
             "resolve_toolchain_cargo",
             &rustup_proxy,
-            &["which", "cargo"],
+            RESOLVE_CARGO,
             timeout,
         )?;
         PathBuf::from(String::from_utf8_lossy(&resolved.stdout).trim())
@@ -145,7 +176,7 @@ pub(super) fn hydrate_rust_cache_with_timeout(
         &environment,
         "fetch_locked",
         &cargo,
-        &["fetch", "--locked"],
+        FETCH_LOCKED,
         timeout,
     )?;
     Ok(relative.to_path_buf())
@@ -174,7 +205,7 @@ pub(super) fn share_host_toolchain(
         &environment,
         "resolve_host_toolchain",
         proxy,
-        &["which", "cargo"],
+        RESOLVE_CARGO,
         timeout,
     ) else {
         return Ok(false);
