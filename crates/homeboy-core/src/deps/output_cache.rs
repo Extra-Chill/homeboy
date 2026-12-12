@@ -125,7 +125,7 @@ impl OutputCache {
     /// Save the outputs of a successful install. Best effort: a failure only
     /// means the next workspace installs normally.
     pub(super) fn publish(&self, install_root: &Path) {
-        if self.entry.is_dir() || std::fs::create_dir_all(&self.root).is_err() {
+        if self.entry.is_dir() || super::ensure_safe_download_cache_root(&self.root).is_err() {
             return;
         }
         let staging = self.root.join(format!(
@@ -346,5 +346,32 @@ fn remove_path(path: &Path) -> std::io::Result<()> {
         Ok(_) => std::fs::remove_file(path),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn lock_tightens_a_runner_owned_root_created_with_the_default_umask() {
+        // Lab's root was created 0775 before the lock existed; refusing it
+        // bypassed the cache on every install (#20431).
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("dependency-output-cache");
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o775)).unwrap();
+        let cache = OutputCache {
+            entry: root.join("ab".repeat(32)),
+            root: root.clone(),
+            outputs: Vec::new(),
+            optional: Vec::new(),
+        };
+        assert!(cache.lock(|| false).is_some());
+        assert_eq!(
+            fs::metadata(&root).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
     }
 }

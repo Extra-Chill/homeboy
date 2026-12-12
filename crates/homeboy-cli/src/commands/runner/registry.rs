@@ -890,20 +890,22 @@ mod tests {
             configured.kind = RunnerKind::Ssh;
             let descriptor = descriptor(&configured);
             let controller = homeboy_product_identity::product_version();
-            for (daemon, state, label, next) in [
+            for (daemon, state, compatibility, label, next) in [
                 (
                     "999.0.0",
                     "controller_behind",
+                    "major_version",
                     format!("controller_behind ({controller} < 999.0.0)"),
                     Some("homeboy upgrade"),
                 ),
                 (
                     "0.0.0",
                     "daemon_behind",
+                    "minor_distance",
                     format!("daemon_behind ({controller} > 0.0.0)"),
                     Some("homeboy runner refresh-homeboy lab"),
                 ),
-                (controller, "none", "none".to_string(), None),
+                (controller, "none", "compatible", "none".to_string(), None),
             ] {
                 let mut status = ssh_status("lab", runner::RunnerActiveJobState::Available);
                 status.daemon_freshness = Some(homeboy::core::daemon::DaemonFreshnessReport {
@@ -932,6 +934,7 @@ mod tests {
                         "state": state,
                         "controller_version": controller,
                         "daemon_version": daemon,
+                        "compatibility": compatibility,
                     })
                 );
                 let run = compact_list_command_run(Ok(data), 0);

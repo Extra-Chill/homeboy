@@ -114,6 +114,11 @@ impl WorkspaceMaterializer {
         );
         if let Some(object_cache) = &self.bundle {
             prefix.push_str("; bundle=\"${dest}.bundle.$$\"");
+            // `git -C "$cache"` resolves a relative path inside the cache, so a
+            // relative destination (the batch protocol installs into `./git`)
+            // would never record its transfer and every later transfer would
+            // ship the full closure (#20431).
+            prefix.push_str("; case $bundle in /*) ;; *) bundle=\"$PWD/$bundle\" ;; esac");
             prefix.push_str(&format!("; cache={}", posix_quote_arg(object_cache)));
             // Bundles are controller-complete transfers. A runner must not
             // lazily recover a missing object from the source remote.

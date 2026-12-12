@@ -856,6 +856,7 @@ pub(super) fn run_preflight_cook_execution(
             max_attempts: args.dispatch.cook.values.max_attempts,
         },
         finalization: homeboy::agents::agent_task_service::CookFinalization {
+            publish_mode: homeboy::core::defaults::AgentTaskPublishMode::resolve(args.publish),
             publish_incomplete_draft: args.dispatch.cook.values.publish_incomplete_draft,
             no_finalize: args.no_finalize,
             draft_pr: args.draft_pr,

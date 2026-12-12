@@ -107,9 +107,15 @@ impl CookAttemptTiming {
                 .unwrap_or_default();
             parts.push(format!("gate {}{slowest}", format_minutes(ms)));
         }
-        let gate_steps = self.step_summary("gate");
-        if !gate_steps.is_empty() {
-            parts.push(format!("gate wall{gate_steps}"));
+        // The gate phase's total, not only its largest step: reading the step
+        // as the total hid most of the gate wall time (#20431).
+        if let Some(steps) = self.phase_steps.get("gate") {
+            let total = steps.iter().map(|step| step.wall_ms).sum();
+            parts.push(format!(
+                "gate wall {}{}",
+                format_minutes(total),
+                self.step_summary("gate")
+            ));
         }
         if let Some(ms) = self.finalize_ms {
             parts.push(format!(
@@ -560,7 +566,7 @@ mod tests {
             );
             assert_eq!(
                 timeline[1].summary_line(),
-                "attempt 2: agent 2.0m (provider.command 2.0m) · gate 1.0m · gate wall (gate.test 1.0m) → gate_failed (the gate modified tracked files: dist/a.mjs)"
+                "attempt 2: agent 2.0m (provider.command 2.0m) · gate 1.0m · gate wall 1.0m (gate.test 1.0m) → gate_failed (the gate modified tracked files: dist/a.mjs)"
             );
             let line = timeline[0].summary_line();
             assert!(
@@ -753,7 +759,7 @@ mod tests {
                 ])
             );
             assert!(
-                line.contains("gate wall (gate.lab.materialize.transfer"),
+                line.contains("gate wall 1.7m (gate.lab.materialize.transfer 0.5m)"),
                 "{line}"
             );
             assert!(

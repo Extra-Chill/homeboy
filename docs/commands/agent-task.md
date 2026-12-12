@@ -1891,6 +1891,14 @@ Cook already owning the work, `recovery_step.kind` is `not_recoverable`. Its
 correcting the base, handling the pull request, changing the gate, or following
 the owning Cook instead of replaying the same inputs with `recover`.
 
+A `dependency_hydration_failed` Cook has `recovery_step.kind`
+`dependency_hydration_failed`. Its `reason` names the failing install stage,
+the component (provider), the manifest directory and the cwd. Diagnose's next
+actions are `reproduce` (`cd <cwd> && <argv>`, to run the install where it
+failed) and `rerun` (`homeboy --skip-deps-hydration agent-task cook
+<ORIGINAL-COOK-ARGS>`, a fresh Cook that skips dependency hydration). A retry
+replays the recorded hydration policy, so it would run the same install again.
+
 A Lab handoff refusal names the check (`refused_by`) and the reason it
 refused. The refusal details distinguish the selected placement from any
 verified effective placement and include the runner state observed by the

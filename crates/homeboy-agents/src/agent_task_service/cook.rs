@@ -1017,6 +1017,9 @@ pub struct CookFinalization {
     pub draft_pr: bool,
     /// Preserve an exhausted, gate-failed candidate as a draft PR.
     pub publish_incomplete_draft: bool,
+    /// Resolved `--publish` mode (flag, then host config): `ready` marks a
+    /// draft PR ready once its head is the pushed candidate (#20636).
+    pub publish_mode: homeboy_core::defaults::AgentTaskPublishMode,
     pub base: String,
     pub head: Option<String>,
     pub title: String,

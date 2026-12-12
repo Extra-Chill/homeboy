@@ -3009,6 +3009,7 @@ fn cook_finalization_options_with_receipt(
         draft_pr,
         gate_failed_draft: infrastructure_waiver
             || (options.finalization.publish_incomplete_draft && failed_draft_candidate(promotion)),
+        publish_mode: options.finalization.publish_mode,
         repository_integrity_evidence: promotion.repository_integrity_evidence.clone(),
     })
 }

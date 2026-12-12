@@ -7,10 +7,10 @@ use homeboy_core::error::{Error, Result};
 use homeboy_core::git::run_git_trimmed;
 use homeboy_core::git::{
     classify_git_push_failure, pr_create_with_token, pr_edit_with_token, pr_find_with_token,
-    pr_view_with_token, push_in_checkout, remote_branch_head_over_push_transport,
-    resolve_effective_push_url, run_git, GitPushRemote, GitPushTransportClass,
-    GitPushTransportKind, PrCreateOptions, PrEditOptions, PrFindOptions, PrState, PushOptions,
-    DEFAULT_NON_INTERACTIVE_PUSH_TIMEOUT,
+    pr_ready_with_token, pr_view_with_token, push_in_checkout,
+    remote_branch_head_over_push_transport, resolve_effective_push_url, run_git, GitPushRemote,
+    GitPushTransportClass, GitPushTransportKind, PrCreateOptions, PrEditOptions, PrFindOptions,
+    PrState, PushOptions, DEFAULT_NON_INTERACTIVE_PUSH_TIMEOUT,
 };
 use std::path::Path;
 
@@ -876,6 +876,19 @@ impl AgentTaskPrFinalizationBackend for RealAgentTaskPrFinalizationBackend {
             // Editing a PR's body and title never changes its review state.
             is_draft: false,
         })
+    }
+
+    fn mark_pr_ready(&mut self, component_id: Option<&str>, path: &str, number: u64) -> Result<()> {
+        let credential = publication_credential(path)?;
+        pr_ready_with_token(
+            component_id,
+            number,
+            Some(path.to_string()),
+            credential
+                .as_ref()
+                .map(|(_, credential)| credential.token()),
+        )?;
+        Ok(())
     }
 
     fn verify_publication_binding(

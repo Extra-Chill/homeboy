@@ -1200,7 +1200,12 @@ pub(super) fn cook_diagnose_recovery_actions(
             actions.extend(lost_runner_actions(Some(runner)));
         }
     }
-    actions.push(cook_diagnose_next_action(&plan.step, prefix, &plan.cook_id));
+    actions.extend(
+        plan.step
+            .next_actions(prefix, &plan.cook_id)
+            .into_iter()
+            .map(command_next_action),
+    );
     actions
 }
 
@@ -1210,7 +1215,12 @@ pub(super) fn cook_diagnose_next_action(
     prefix: &str,
     id: &str,
 ) -> CommandNextAction {
-    let next = step.next_action(prefix, id);
+    command_next_action(step.next_action(prefix, id))
+}
+
+fn command_next_action(
+    next: homeboy::agents::agent_task_service::CookRecoveryNextAction,
+) -> CommandNextAction {
     let action = CommandNextAction::new(next.label, next.command);
     if next.show {
         return action.with_kind(CommandNextActionKind::Show);
