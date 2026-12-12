@@ -2885,6 +2885,7 @@ fn batch_cook_options(
         },
         retry_policy: CookRetryPolicy { max_attempts: 1 },
         finalization: CookFinalization {
+            publish_mode: Default::default(),
             publish_incomplete_draft: false,
             no_finalize: true,
             draft_pr: false,
@@ -10144,6 +10145,7 @@ fn cook_returns_after_accepted_detached_attempt_without_waiting_for_daemon_compl
                 },
                 retry_policy: CookRetryPolicy { max_attempts: 1 },
                 finalization: CookFinalization {
+                    publish_mode: Default::default(),
                     publish_incomplete_draft: false,
                     no_finalize: true,
                     draft_pr: false,

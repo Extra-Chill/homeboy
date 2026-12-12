@@ -639,6 +639,14 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
             )
         })
     })?;
+    let published_draft = if published_draft && marks_ready(&options) {
+        timing.time("publish.finalization.ready", || {
+            mark_ready_on_candidate_head(backend, &options, &pr, &binding, commit_sha)
+        })?;
+        false
+    } else {
+        published_draft
+    };
     let mut report = report(
         &options,
         intent,
@@ -663,6 +671,38 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
     );
     report.pr_draft = Some(published_draft);
     Ok(report)
+}
+
+/// `--publish ready` marks a draft PR ready only when the publication policy
+/// itself allows a ready PR: a red, unproven, or partial Cook stays a draft.
+fn marks_ready(options: &AgentTaskPrFinalizationOptions) -> bool {
+    options.publish_mode == homeboy_core::defaults::AgentTaskPublishMode::Ready && !options.draft_pr
+}
+
+/// Mark the published PR ready for review, but only against the current head:
+/// the candidate must already be the remote branch tip and the PR head, so
+/// the ready transition starts CI once, on this commit (#20636).
+fn mark_ready_on_candidate_head<B: AgentTaskPrFinalizationBackend + ?Sized>(
+    backend: &mut B,
+    options: &AgentTaskPrFinalizationOptions,
+    pr: &AgentTaskPrRef,
+    binding: &AgentTaskPublicationBinding,
+    candidate_sha: &str,
+) -> Result<()> {
+    if binding.remote_sha != candidate_sha || binding.pr_head_sha != candidate_sha {
+        let mut error = Error::validation_invalid_argument(
+            "publish_mode",
+            format!(
+                "PR #{} left draft: remote head {} and PR head {} are not the candidate {candidate_sha}, so marking it ready would start CI on a stale commit; retry with `homeboy agent-task recover {}`",
+                pr.number, binding.remote_sha, binding.pr_head_sha, options.run_id
+            ),
+            None,
+            None,
+        );
+        error.retryable = Some(true);
+        return Err(error);
+    }
+    backend.mark_pr_ready(options.component_id.as_deref(), &options.path, pr.number)
 }
 
 /// The branch a finalization publishes to.

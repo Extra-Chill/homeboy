@@ -2033,6 +2033,36 @@ mod tests {
         ])
         .is_err());
     }
+
+    #[test]
+    fn publish_ready_parses_and_conflicts_with_forced_draft() {
+        let cook = |extra: &[&str]| {
+            let mut argv = vec![
+                "homeboy",
+                "agent-task",
+                "cook",
+                "--prompt",
+                "implement the issue",
+                "--to-worktree",
+                "homeboy@existing",
+            ];
+            argv.extend_from_slice(extra);
+            crate::cli_surface::Cli::try_parse_from(argv)
+        };
+        let parsed = cook(&["--publish", "ready"]).expect("ready Cook parses");
+        let crate::cli_surface::Commands::AgentTask(agent_task) = parsed.command else {
+            panic!("agent-task command");
+        };
+        let super::super::AgentTaskCommand::Cook(parsed) = agent_task.command else {
+            panic!("Cook command");
+        };
+        assert_eq!(
+            parsed.publish,
+            Some(homeboy::core::defaults::AgentTaskPublishMode::Ready)
+        );
+        assert!(cook(&["--publish", "ready", "--draft-pr"]).is_err());
+        assert!(cook(&["--publish", "sometimes"]).is_err());
+    }
 }
 
 #[derive(Args, Debug, Clone)]
@@ -2122,6 +2152,17 @@ pub struct AgentTaskCookArgs {
     /// Existing pull requests keep their draft or ready state.
     #[arg(long = "draft-pr", conflicts_with = "no_finalize")]
     pub draft_pr: bool,
+    /// How a green Cook leaves its PR: `draft` keeps an existing draft PR as a
+    /// draft; `ready` marks it ready for review after the candidate head is
+    /// pushed and observed as the PR head. Red, unproven, or partial Cooks stay
+    /// drafts either way. Defaults to /agent_task/publish_mode, then `draft`.
+    #[arg(
+        long = "publish",
+        value_name = "MODE",
+        conflicts_with_all = ["no_finalize", "draft_pr"],
+        value_parser = publish_mode_parser()
+    )]
+    pub publish: Option<homeboy::core::defaults::AgentTaskPublishMode>,
     /// Return the complete cook report, including nested promotion and gate evidence.
     #[arg(long)]
     pub full: bool,
@@ -2275,6 +2316,18 @@ pub struct CookPromptSnapshot {
     pub source: String,
     pub sha256: String,
     pub size_bytes: usize,
+}
+
+/// `--publish draft|ready`, shared by Cook and `finalize-pr`.
+pub(crate) fn publish_mode_parser(
+) -> impl clap::builder::TypedValueParser<Value = homeboy::core::defaults::AgentTaskPublishMode> {
+    use clap::builder::TypedValueParser;
+    clap::builder::PossibleValuesParser::new(homeboy::core::defaults::AgentTaskPublishMode::VALUES)
+        .map(|value| {
+            value
+                .parse::<homeboy::core::defaults::AgentTaskPublishMode>()
+                .expect("possible values parse")
+        })
 }
 
 fn parse_prepared_base_sha(value: &str) -> Result<String, String> {

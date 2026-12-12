@@ -75,11 +75,12 @@ pub use github::{
     gh_probe_succeeds, github_token_from_env_or_gh, issue_close, issue_comment, issue_create,
     issue_edit, issue_find, pr_create, pr_create_with_token, pr_edit, pr_edit_with_token, pr_files,
     pr_find, pr_find_by_commit, pr_find_with_token, pr_fleet, pr_merge, pr_readiness, pr_ready,
-    pr_reconcile_mergeability, pr_view, pr_view_with_token, GithubFindItem, GithubFindOutput,
-    GithubIssueOutput, GithubPrOutput, GithubPrReadinessOutput, GithubPrView, IssueCloseOptions,
-    IssueCloseReason, IssueCommentOptions, IssueCreateOptions, IssueEditOptions, IssueFindOptions,
-    IssueState, PrCreateOptions, PrEditOptions, PrFindOptions, PrMergeOptions, PrMergeReadiness,
-    PrMergeabilityReconcileOptions, PrMergeabilityReconcileOutput, PrReadinessBlocker, PrState,
+    pr_ready_with_token, pr_reconcile_mergeability, pr_view, pr_view_with_token, GithubFindItem,
+    GithubFindOutput, GithubIssueOutput, GithubPrOutput, GithubPrReadinessOutput, GithubPrView,
+    IssueCloseOptions, IssueCloseReason, IssueCommentOptions, IssueCreateOptions, IssueEditOptions,
+    IssueFindOptions, IssueState, PrCreateOptions, PrEditOptions, PrFindOptions, PrMergeOptions,
+    PrMergeReadiness, PrMergeabilityReconcileOptions, PrMergeabilityReconcileOutput,
+    PrReadinessBlocker, PrState,
 };
 pub use github::{parse_pr_view, publication_repository, PrViewRecord};
 pub use github_pr_comments::{pr_comment, repo_comment, PrCommentMode, PrCommentOptions};

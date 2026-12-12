@@ -417,6 +417,7 @@ fn manual_finalization_options(
     review_dossier.apply_overrides()?;
     let review_profile = resolve_review_profile(args.component.as_deref(), &path)?;
     let options = AgentTaskPrFinalizationOptions {
+        publish_mode: homeboy::core::defaults::AgentTaskPublishMode::resolve(args.publish),
         component_id: args.component.clone(),
         path,
         run_id,

@@ -97,6 +97,7 @@ fn cook_fixture(
         gates: Default::default(),
         retry_policy: CookRetryPolicy { max_attempts: 1 },
         finalization: CookFinalization {
+            publish_mode: Default::default(),
             publish_incomplete_draft: false,
             no_finalize: false,
             draft_pr: false,

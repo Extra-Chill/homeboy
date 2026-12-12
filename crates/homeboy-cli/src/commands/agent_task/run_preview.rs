@@ -880,6 +880,8 @@ pub(super) fn cook_preview_resolved_request(
             "finalize": !args.no_finalize,
             "draft": args.draft_pr || !args.repro.is_declared(),
             "state_policy": "New PRs open as draft unless the repro is verified; --draft-pr forces draft. Existing PRs keep their state.",
+            // `ready` marks a draft PR ready once its head is the candidate (#20636).
+            "publish_mode": homeboy::core::defaults::AgentTaskPublishMode::resolve(args.publish).as_str(),
             // Opt-in reviewer run before publication (#19588).
             "self_review": args.self_review.self_review.clone(),
         },
@@ -1104,6 +1106,9 @@ pub(crate) fn cook_replay_argv(args: &AgentTaskCookArgs) -> Vec<String> {
     }
     if args.draft_pr {
         argv.push("--draft-pr".to_string());
+    }
+    if let Some(mode) = args.publish {
+        argv.extend(["--publish".to_string(), mode.as_str().to_string()]);
     }
     if args.publish_incomplete_draft {
         argv.push("--publish-incomplete-draft".to_string());

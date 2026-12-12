@@ -512,4 +512,9 @@ pub struct FinalizePrArgs {
     /// Publish corrected, independently verified work without a promotion lineage. The ID must identify a failed attempt (a Cook ID resolves to its newest attempt, which must be failed), or be unused so Homeboy can reserve a durable manual-finalization record for its intent and receipt.
     #[arg(long)]
     pub manual_finalization: bool,
+    /// `ready` marks a draft PR ready for review after the candidate head is
+    /// pushed and observed as the PR head; `draft` keeps its state. Defaults to
+    /// /agent_task/publish_mode, then `draft`.
+    #[arg(long = "publish", value_name = "MODE", value_parser = super::cook::publish_mode_parser())]
+    pub publish: Option<homeboy::core::defaults::AgentTaskPublishMode>,
 }

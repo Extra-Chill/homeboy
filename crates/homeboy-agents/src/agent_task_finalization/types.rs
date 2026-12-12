@@ -374,6 +374,9 @@ pub struct AgentTaskPrFinalizationOptions {
     pub draft_pr: bool,
     /// Explicit exhausted-Cook publication mode; waives only the green-gate requirement.
     pub gate_failed_draft: bool,
+    /// `ready` marks a draft PR ready once its head is the pushed candidate;
+    /// it never overrides a draft the publication policy requires (#20636).
+    pub publish_mode: homeboy_core::defaults::AgentTaskPublishMode,
     /// Evidence from the durable promotion receipt. Finalization must not
     /// discover mutable operator policy at its target checkout.
     pub repository_integrity_evidence: Option<RepositoryIntegrityEvidence>,
@@ -594,6 +597,19 @@ pub trait AgentTaskPrFinalizationBackend {
         title: &str,
         body: &str,
     ) -> Result<AgentTaskPrRef>;
+    /// Mark a draft PR ready for review. Finalization calls this only after it
+    /// observed the PR head at the pushed candidate commit (#20636).
+    fn mark_pr_ready(
+        &mut self,
+        _component_id: Option<&str>,
+        _path: &str,
+        _number: u64,
+    ) -> Result<()> {
+        Err(homeboy_core::Error::invalid_argument(
+            "publish_mode",
+            "publication backend cannot mark a pull request ready",
+        ))
+    }
     fn verify_publication_binding(
         &mut self,
         path: &str,

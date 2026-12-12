@@ -160,7 +160,17 @@ pub fn pr_ready(
     number: u64,
     path: Option<String>,
 ) -> Result<GithubPrOutput> {
-    let view = pr_view(component_id, number, path.clone())?;
+    pr_ready_with_token(component_id, number, path, None)
+}
+
+/// [`pr_ready`] through an explicit publication token.
+pub fn pr_ready_with_token(
+    component_id: Option<&str>,
+    number: u64,
+    path: Option<String>,
+    token: Option<&str>,
+) -> Result<GithubPrOutput> {
+    let view = pr_view_with_token(component_id, number, path.clone(), token)?;
     if !view.draft {
         return Ok(GithubPrOutput {
             component_id: view.component_id,
@@ -176,6 +186,10 @@ pub fn pr_ready(
     }
 
     let (id, repo, gh) = resolve_component_github(component_id, path.as_deref())?;
+    let gh = match token {
+        Some(token) => gh.with_token(token),
+        None => gh,
+    };
     gh.ensure_ready()?;
     let repo_flag = format!("{}/{}", repo.owner, repo.repo);
     gh.run(&pr_ready_args(&repo_flag, number))?;

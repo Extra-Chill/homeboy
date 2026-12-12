@@ -22,6 +22,14 @@ homeboy agent-task cook --repo homeboy --task-url "$issue_url" \
   --verify 'cargo fmt --all -- --check' --draft-pr
 ```
 
+Pass `--publish ready` (or set the host default with
+`homeboy config set /agent_task/publish_mode ready`) to have a green Cook mark
+its draft PR ready for review itself. Finalization pushes the candidate head,
+confirms the remote branch and the PR head are that commit, and only then
+marks the PR ready, so CI starts once on the current head. A red, unproven, or
+partial Cook stays a draft. `finalize-pr --publish ready` behaves the same, and
+`recover` replays the Cook's recorded mode.
+
 A formatting gate is not evidence that tests ran. Add
 project-specific gates or use [CI-deferred verification](../cook-ci-verification.md).
 Save the handoff's top-level `cook_id` to follow the whole Cook; `run_id`

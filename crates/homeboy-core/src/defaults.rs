@@ -540,6 +540,59 @@ pub struct AgentTaskConfig {
     /// …). With no template declared, nothing is appended.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub prompt_templates: HashMap<String, String>,
+    /// Host default for how a green Cook publishes its pull request, settable
+    /// via `homeboy config set /agent_task/publish_mode ready`. An explicit
+    /// `--publish` flag overrides it; `None` means `draft` (#20636).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publish_mode: Option<AgentTaskPublishMode>,
+}
+
+/// How finalization leaves the pull request it publishes (#20636).
+///
+/// `draft` keeps today's behavior: a new PR opens ready only when the Cook
+/// proved its task, and an existing PR keeps its draft state. `ready` also
+/// marks a draft PR ready for review, but only after the candidate head is
+/// pushed and the PR head is observed at that exact commit, so CI starts once
+/// on the current head.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentTaskPublishMode {
+    #[default]
+    Draft,
+    Ready,
+}
+
+impl AgentTaskPublishMode {
+    pub const VALUES: [&'static str; 2] = ["draft", "ready"];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Draft => "draft",
+            Self::Ready => "ready",
+        }
+    }
+
+    /// The one resolution of a publish mode: the explicit flag, then the host
+    /// `/agent_task/publish_mode` default, then `draft`.
+    pub fn resolve(explicit: Option<Self>) -> Self {
+        explicit
+            .or_else(|| load_config().agent_task.publish_mode)
+            .unwrap_or_default()
+    }
+}
+
+impl std::str::FromStr for AgentTaskPublishMode {
+    type Err = String;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        match value {
+            "draft" => Ok(Self::Draft),
+            "ready" => Ok(Self::Ready),
+            other => Err(format!(
+                "unknown publish mode `{other}`; expected `draft` or `ready`"
+            )),
+        }
+    }
 }
 
 /// Fallback ceiling on concurrent child cooks in a batch fanout when neither

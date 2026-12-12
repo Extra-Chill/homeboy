@@ -102,6 +102,8 @@ pub(super) struct MockBackend {
     /// running the recorded contract.
     pub(super) reverified_gates: Option<Vec<HomeboyGateResult>>,
     pub(super) reconcile_calls: u8,
+    /// Ordered push, PR-head read-back, and ready transitions.
+    publication_events: Vec<String>,
 }
 
 impl MockBackend {
@@ -349,6 +351,7 @@ impl AgentTaskPrFinalizationBackend for MockBackend {
         }
         self.pushed = true;
         self.push_calls += 1;
+        self.publication_events.push(format!("push {commit_sha}"));
         self.pushed_commit_sha = Some(commit_sha.to_string());
         Ok(AgentTaskPublicationGitTracking {
             local_branch: head.to_string(),
@@ -455,6 +458,16 @@ impl AgentTaskPrFinalizationBackend for MockBackend {
         })
     }
 
+    fn mark_pr_ready(
+        &mut self,
+        _component_id: Option<&str>,
+        _path: &str,
+        number: u64,
+    ) -> Result<()> {
+        self.publication_events.push(format!("ready #{number}"));
+        Ok(())
+    }
+
     fn verify_publication_binding(
         &mut self,
         _path: &str,
@@ -465,6 +478,7 @@ impl AgentTaskPrFinalizationBackend for MockBackend {
         _pr: &AgentTaskPrRef,
     ) -> Result<AgentTaskPublicationBinding> {
         self.publication_binding_calls += 1;
+        self.publication_events.push("verify_pr_head".to_string());
         if self.read_failure {
             return Err(Error::git_command_failed("gh read unavailable"));
         }
@@ -1013,6 +1027,88 @@ fn draft_policy_and_existing_pr_draft_state_decide_publication_status() {
         assert_eq!(report.status.as_str(), status, "{case}");
         assert_eq!(report.finalization_outcome.status, status, "{case}");
     }
+}
+
+#[test]
+fn publish_ready_marks_draft_pr_ready_only_after_pushing_and_verifying_candidate_head() {
+    use homeboy_core::defaults::AgentTaskPublishMode;
+    // (publish mode, forced draft policy, expected events, expected status)
+    for (mode, draft_pr, events, status) in [
+        (
+            AgentTaskPublishMode::Draft,
+            false,
+            vec!["push candidate-sha", "verify_pr_head"],
+            "draft_published",
+        ),
+        (
+            AgentTaskPublishMode::Ready,
+            false,
+            vec!["push candidate-sha", "verify_pr_head", "ready #77"],
+            "review_ready",
+        ),
+        // `ready` never overrides a draft the publication policy requires.
+        (
+            AgentTaskPublishMode::Ready,
+            true,
+            vec!["push candidate-sha", "verify_pr_head"],
+            "draft_published",
+        ),
+    ] {
+        let mut backend = MockBackend {
+            changed_files: vec!["src/lib.rs".to_string()],
+            existing_pr: Some(AgentTaskPrRef {
+                number: 77,
+                url: "https://github.com/Extra-Chill/homeboy/pull/77".to_string(),
+                is_draft: true,
+            }),
+            ..Default::default()
+        };
+        let mut finalization = options();
+        finalization.publish_mode = mode;
+        finalization.draft_pr = draft_pr;
+
+        let report = finalize_pr_with_backend(finalization, &mut backend).expect("finalized");
+
+        let case = format!("mode={mode:?} draft_pr={draft_pr}");
+        assert_eq!(backend.publication_events, events, "{case}");
+        assert_eq!(report.status.as_str(), status, "{case}");
+        assert_eq!(report.pr_draft, Some(status != "review_ready"), "{case}");
+    }
+}
+
+#[test]
+fn publish_ready_never_marks_a_pr_ready_on_a_stale_head() {
+    let mut backend = MockBackend {
+        changed_files: vec!["src/lib.rs".to_string()],
+        existing_pr: Some(AgentTaskPrRef {
+            number: 77,
+            url: "https://github.com/Extra-Chill/homeboy/pull/77".to_string(),
+            is_draft: true,
+        }),
+        publication_binding: Some(AgentTaskPublicationBinding {
+            candidate_sha: "candidate-sha".to_string(),
+            candidate_tree: "candidate-tree".to_string(),
+            remote_sha: "candidate-sha".to_string(),
+            pr_head_sha: "older-sha".to_string(),
+            repository: "Extra-Chill/homeboy".to_string(),
+            head_repository: "Extra-Chill/homeboy".to_string(),
+            changed_files: vec!["src/lib.rs".to_string()],
+        }),
+        ..Default::default()
+    };
+    let mut finalization = options();
+    finalization.publish_mode = homeboy_core::defaults::AgentTaskPublishMode::Ready;
+
+    finalize_pr_with_backend(finalization, &mut backend).expect_err("stale PR head");
+
+    assert!(
+        !backend
+            .publication_events
+            .iter()
+            .any(|event| event.starts_with("ready")),
+        "{:?}",
+        backend.publication_events
+    );
 }
 
 fn partial_delivery() -> Vec<homeboy_control_plane_contract::CookDeliveryItem> {
@@ -2804,6 +2900,7 @@ pub(super) fn options() -> AgentTaskPrFinalizationOptions {
         .collect();
 
     AgentTaskPrFinalizationOptions {
+        publish_mode: Default::default(),
         path: "/repo".to_string(),
         component_id: None,
         run_id: "cook-3678".to_string(),

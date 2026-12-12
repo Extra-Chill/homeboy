@@ -445,6 +445,7 @@ mod tests {
             gates: Default::default(),
             retry_policy: service::CookRetryPolicy { max_attempts: 1 },
             finalization: service::CookFinalization {
+                publish_mode: Default::default(),
                 publish_incomplete_draft: false,
                 no_finalize: true,
                 draft_pr: false,
