@@ -1,8 +1,8 @@
 //! Pull-based dependency refresh shared by release planning and execution.
 use homeboy_core::component::Component;
 use homeboy_core::deps::{
-    stack_refresh_nonbreaking_for_component, DependencyStackEdgeRefreshState,
-    DependencyStackRefreshResult,
+    stack_refresh_nonbreaking_for_component, DependencyStackEdgeRefreshResult,
+    DependencyStackEdgeRefreshState, DependencyStackRefreshResult,
 };
 use homeboy_core::{Error, Result};
 use std::path::Path;
@@ -49,7 +49,10 @@ pub(super) fn apply(
             .iter()
             .zip(&result.edges)
             .all(|(before, after)| {
-                before.state == after.state && before.from == after.from && before.to == after.to
+                before.state == after.state
+                    && before.from == after.from
+                    && before.to == after.to
+                    && before.newest_tag == after.newest_tag
             })
     {
         return Err(refresh_changed());
@@ -64,6 +67,52 @@ fn refresh_changed() -> Error {
         None,
         None,
     )
+}
+
+/// Keep the update and its nested notes together as one generated changelog item.
+pub(super) fn changelog_entry(
+    component: &Component,
+    edge: &DependencyStackEdgeRefreshResult,
+) -> (String, Option<String>) {
+    use std::fmt::Write;
+
+    const MAX_UPSTREAM_ITEMS: usize = 10;
+    let from = edge.from.as_deref().unwrap_or_default();
+    let to = edge.to.as_deref().unwrap_or_default();
+    let mut entry = format!("Update {} to {to}", edge.package);
+    let changes = match (edge.source_repo.as_deref(), edge.newest_tag.as_deref()) {
+        (Some(repo), Some(tag)) => {
+            super::changelog::dependency_changes_at_tag(repo, tag, &component.github, from, to)
+        }
+        _ => Err(Error::validation_invalid_argument(
+            "changelog",
+            "no upstream release tag is known",
+            None,
+            None,
+        )),
+    };
+    match changes {
+        Ok(changes) => {
+            for change in changes.iter().take(MAX_UPSTREAM_ITEMS) {
+                let _ = write!(entry, "\n  - {}", change.text);
+            }
+            if changes.len() > MAX_UPSTREAM_ITEMS {
+                let _ = write!(
+                    entry,
+                    "\n  - and {} more",
+                    changes.len() - MAX_UPSTREAM_ITEMS
+                );
+            }
+            (entry, None)
+        }
+        Err(error) => (
+            entry,
+            Some(format!(
+                "Upstream changelog unavailable for {} ({from} -> {to}): {}",
+                edge.package, error.message
+            )),
+        ),
+    }
 }
 
 pub(super) fn skip_messages(
