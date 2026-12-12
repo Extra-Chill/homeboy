@@ -605,7 +605,32 @@ pub struct RunnerVersionSkew {
     pub state: RunnerVersionSkewState,
     pub controller_version: String,
     pub daemon_version: String,
+    /// Whether the two releases still speak the same Lab contract. Compatible
+    /// release skew is informational; only incompatible skew warrants a
+    /// warning on every Cook status (#20635).
+    #[serde(default)]
+    pub compatibility: RunnerVersionSkewCompatibility,
 }
+
+/// Why a release skew is (in)compatible.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunnerVersionSkewCompatibility {
+    /// Same major release, a few minor releases apart, same Lab contract.
+    #[default]
+    Compatible,
+    /// The releases differ in their major version.
+    MajorVersion,
+    /// The releases are more than [`MAX_COMPATIBLE_MINOR_SKEW`] minor
+    /// releases apart.
+    MinorDistance,
+    /// The daemon reported a Lab contract version different from the
+    /// controller's.
+    LabContract,
+}
+
+/// The widest minor-release distance still treated as compatible skew.
+pub const MAX_COMPATIBLE_MINOR_SKEW: u64 = 5;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -623,15 +648,40 @@ impl RunnerVersionSkew {
             std::cmp::Ordering::Less => RunnerVersionSkewState::ControllerBehind,
             std::cmp::Ordering::Greater => RunnerVersionSkewState::DaemonBehind,
         };
+        let (controller, daemon) = (
+            homeboy_core::build_identity::build_version(controller_version)?,
+            homeboy_core::build_identity::build_version(daemon_version)?,
+        );
+        let compatibility = if controller.0 != daemon.0 {
+            RunnerVersionSkewCompatibility::MajorVersion
+        } else if controller.1.abs_diff(daemon.1) > MAX_COMPATIBLE_MINOR_SKEW {
+            RunnerVersionSkewCompatibility::MinorDistance
+        } else {
+            RunnerVersionSkewCompatibility::Compatible
+        };
         Some(Self {
             state,
             controller_version: controller_version.to_string(),
             daemon_version: daemon_version.to_string(),
+            compatibility,
         })
+    }
+
+    /// Mark this skew incompatible because the daemon runs a different Lab
+    /// contract version than the controller.
+    pub fn with_lab_contract_mismatch(mut self) -> Self {
+        self.compatibility = RunnerVersionSkewCompatibility::LabContract;
+        self
     }
 
     pub fn is_skewed(&self) -> bool {
         !matches!(self.state, RunnerVersionSkewState::None)
+    }
+
+    /// Whether this skew is risky enough to warn on every status read.
+    /// Compatible skew stays visible in `runner status` and `capacity`.
+    pub fn warrants_warning(&self) -> bool {
+        self.is_skewed() && self.compatibility != RunnerVersionSkewCompatibility::Compatible
     }
 
     pub fn next_action(&self, runner_id: &str) -> Option<String> {
@@ -675,7 +725,17 @@ impl RunnerStatusReport {
                     .filter(|session| self.connected && session.remote_daemon_lease_id.is_some())
                     .map(|session| session.homeboy_version.as_str())
             })?;
-        RunnerVersionSkew::compare(controller_version, daemon_version)
+        let skew = RunnerVersionSkew::compare(controller_version, daemon_version)?;
+        let contract_mismatch = self
+            .daemon_freshness
+            .as_ref()
+            .and_then(|freshness| freshness.stale_reason_code)
+            == Some(homeboy_core::daemon::DaemonStaleReasonCode::LabContractVersionMismatch);
+        Some(if contract_mismatch {
+            skew.with_lab_contract_mismatch()
+        } else {
+            skew
+        })
     }
 }
 

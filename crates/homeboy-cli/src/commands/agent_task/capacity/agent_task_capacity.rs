@@ -246,6 +246,7 @@ fn capacity_renders_controller_behind_with_upgrade_hint() {
             "state": "controller_behind",
             "controller_version": "0.538.6",
             "daemon_version": "0.542.2",
+            "compatibility": "compatible",
         })
     );
     let summary = render_agent_task_summary(

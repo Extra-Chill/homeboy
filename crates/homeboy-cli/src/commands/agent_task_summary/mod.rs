@@ -116,7 +116,7 @@ pub(crate) fn render_agent_task_summary(
                 payload["placement"]["decided"]
                     .as_str()
                     .and_then(|decided| decided.strip_prefix("lab:")),
-                runner_skew(&payload["runner_skew"]).filter(|skew| skew.is_skewed()),
+                runner_skew(&payload["runner_skew"]).filter(|skew| skew.warrants_warning()),
             ) {
                 summary.truncate(summary.trim_end().len());
                 summary.push_str(&format!(
@@ -234,7 +234,7 @@ fn render_recover_summary(payload: &Value) -> String {
 
 #[cfg(test)]
 #[test]
-fn status_warns_once_for_skew_on_the_cooks_lab_runner() {
+fn status_warns_on_incompatible_skew_but_not_compatible_minor_skew() {
     use homeboy::runner::runners::RunnerVersionSkew;
 
     let mut payload = serde_json::json!({
@@ -243,12 +243,31 @@ fn status_warns_once_for_skew_on_the_cooks_lab_runner() {
         "run": "cook-1",
         "placement": {"requested": "auto", "decided": "lab:homeboy-lab", "reason": "test", "decision_id": "d1"},
     });
-    for (daemon, warning) in [
-        ("0.538.6", None),
-        ("0.542.2", Some("Warning: Lab/homeboy-lab skew=controller_behind (0.538.6 < 0.542.2); run: homeboy upgrade")),
-        ("0.538.5", Some("Warning: Lab/homeboy-lab skew=daemon_behind (0.538.6 > 0.538.5); run: homeboy runner refresh-homeboy homeboy-lab")),
+    let compare = |controller, daemon| RunnerVersionSkew::compare(controller, daemon).unwrap();
+    for (skew, warning) in [
+        (compare("0.546.0", "0.546.0"), None),
+        // Compatible minor skew is info-level: shown by `runner status` and
+        // `capacity`, not on every Cook status (#20635).
+        (compare("0.546.0", "0.547.0"), None),
+        (compare("0.547.0", "0.546.0"), None),
+        (
+            compare("0.546.0", "0.547.0").with_lab_contract_mismatch(),
+            Some("Warning: Lab/homeboy-lab skew=controller_behind (0.546.0 < 0.547.0); run: homeboy upgrade"),
+        ),
+        (
+            compare("0.547.0", "0.546.0").with_lab_contract_mismatch(),
+            Some("Warning: Lab/homeboy-lab skew=daemon_behind (0.547.0 > 0.546.0); run: homeboy runner refresh-homeboy homeboy-lab"),
+        ),
+        (
+            compare("0.538.6", "0.546.0"),
+            Some("Warning: Lab/homeboy-lab skew=controller_behind (0.538.6 < 0.546.0); run: homeboy upgrade"),
+        ),
+        (
+            compare("1.0.0", "0.546.0"),
+            Some("Warning: Lab/homeboy-lab skew=daemon_behind (1.0.0 > 0.546.0); run: homeboy runner refresh-homeboy homeboy-lab"),
+        ),
     ] {
-        payload["runner_skew"] = serde_json::json!(RunnerVersionSkew::compare("0.538.6", daemon));
+        payload["runner_skew"] = serde_json::json!(skew);
         let summary = render_agent_task_summary(AgentTaskSummaryKind::Status, &payload).unwrap();
         let warnings: Vec<_> = summary.lines().filter(|line| line.starts_with("Warning: Lab/")).collect();
         assert_eq!(warnings, warning.into_iter().collect::<Vec<_>>(), "{summary}");
