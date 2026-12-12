@@ -4,6 +4,21 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.553.0] - 2026-12-12
+
+### Added
+- add --publish ready so green Cooks mark their PR ready on the current head
+- one-line status, plain capacity blockers, list limit, raw runner exec
+
+### Fixed
+- warn on Cook status only for incompatible runner version skew
+- give dependency_hydration_failed real recovery actions in diagnose
+- carry runner package-manager download caches into the gate command
+- runner object cache, output cache roots, PR body preservation
+- report the running timeline phase and its elapsed time in status, not a stale provider_start
+- run base gates before workspace/agent work; add --preview --run-base-gates
+- install composer path-repository members from the owning root and honor --skip-deps-hydration in Cook gates
+
 ## [0.552.1] - 2026-12-12
 
 ### Fixed
