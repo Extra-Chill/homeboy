@@ -4274,7 +4274,7 @@ fn materialize_generic_detached_lab_handoff(
 ) -> homeboy::core::Result<GenericDetachedLabHandoff> {
     let run_id =
         explicit_run_id(args).unwrap_or_else(|| format!("lab-offload-{}", uuid::Uuid::new_v4()));
-    let source = LabStagingSource::resolve(command, args, source_path)?;
+    let source = LabStagingSource::resolve(command, source_path)?;
     let canonical_root = source.canonical_root.canonicalize().map_err(|error| {
         Error::validation_invalid_argument(
             "workspace",
@@ -5367,13 +5367,16 @@ fn command_prefers_controller_source_path(command: &Commands) -> bool {
     matches!(
         command,
         Commands::Review(crate::commands::review::ReviewArgs {
-            command: Some(crate::commands::review::ReviewCommand::Lint(_)),
+            command: Some(
+                crate::commands::review::ReviewCommand::Lint(_)
+                    | crate::commands::review::ReviewCommand::Test(_)
+            ),
             ..
         })
     )
 }
 
-/// When a `lint --fix` / `refactor --write` command targets a component by id
+/// When a review lint or test command targets a component by id
 /// (positionally or via `--component`/`--components`), resolve that component to
 /// its on-disk source path and rewrite the offload args to `--path <source>`.
 ///
@@ -5388,7 +5391,7 @@ fn command_prefers_controller_source_path(command: &Commands) -> bool {
 ///
 /// Returns `None` (leaving args untouched) when there is nothing to rewrite:
 /// no component target, an explicit `--path` is already present, the component
-/// cannot be resolved, or the command is not a component-targeted lint.
+/// cannot be resolved, or the command is not a component-targeted lint or test.
 fn rewrite_component_target_to_path(
     command: &Commands,
     normalized_args: &[String],
@@ -5398,6 +5401,10 @@ fn rewrite_component_target_to_path(
             Some(crate::commands::review::ReviewCommand::Lint(lint_args)) => (
                 lint_args.lab_offload_positional_component(),
                 lint_args.lab_offload_has_path_override(),
+            ),
+            Some(crate::commands::review::ReviewCommand::Test(test_args)) => (
+                test_args.comp.component.clone(),
+                test_args.comp.path.is_some(),
             ),
             _ => return None,
         },
@@ -5523,9 +5530,7 @@ fn strip_component_target_args(
         }
         rewritten.push(arg.clone());
     }
-    rewritten.push("--path".to_string());
-    rewritten.push(source_path.to_string());
-    rewritten
+    insert_path_arg_before_passthrough(&rewritten, source_path)
 }
 
 #[cfg(test)]
