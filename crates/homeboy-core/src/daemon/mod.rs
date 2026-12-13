@@ -8636,10 +8636,9 @@ fn corrupt_daemon_lease_error(path: &Path, reason: Option<String>) -> Error {
 /// daemon's own clean shutdown, which releases this exact lease itself. Returns
 /// whether this call removed it.
 fn remove_lease_if_identity_matches(path: &Path, expected: &DaemonLeaseIdentity) -> Result<bool> {
-    if !path.exists() {
+    if read_matching_lease(path, expected)?.is_none() {
         return Ok(false);
     }
-    let _ = read_lease_if_identity_matches(path, expected)?;
     match fs::remove_file(path) {
         Ok(()) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -8654,14 +8653,19 @@ fn read_lease_if_identity_matches(
     path: &Path,
     expected: &DaemonLeaseIdentity,
 ) -> Result<DaemonState> {
+    read_matching_lease(path, expected)?.ok_or_else(|| {
+        Error::internal_unexpected(format!(
+            "daemon lease disappeared before lifecycle operation could verify {}",
+            path.display()
+        ))
+    })
+}
+
+/// Read and verify the exact lease, distinguishing absence from replacement.
+fn read_matching_lease(path: &Path, expected: &DaemonLeaseIdentity) -> Result<Option<DaemonState>> {
     let content = match fs::read_to_string(path) {
         Ok(content) => content,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Err(Error::internal_unexpected(format!(
-                "daemon lease disappeared before lifecycle operation could verify {}",
-                path.display()
-            )));
-        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
             return Err(Error::internal_io(
                 error.to_string(),
@@ -8678,7 +8682,7 @@ fn read_lease_if_identity_matches(
             path.display()
         )));
     }
-    Ok(state)
+    Ok(Some(state))
 }
 
 fn handle_connection<R>(

@@ -2109,7 +2109,7 @@ fn force_stop_matching_idle_lease_retires_a_reused_pid_without_signaling() {
 
 #[cfg(unix)]
 #[test]
-fn termination_revalidation_classifies_lost_ownership_as_absent_without_signaling() {
+fn termination_revalidation_classifies_lost_ownership_or_released_lease_as_absent() {
     let _home = HomeGuard::new();
     let mut child = spawn_force_stop_test_process(None);
     let mut state = daemon_state_for_test(child.id(), "127.0.0.1:1");
@@ -2118,16 +2118,25 @@ fn termination_revalidation_classifies_lost_ownership_as_absent_without_signalin
     let path = crate::paths::daemon_state_file().expect("state path");
     let identity = DaemonLeaseIdentity::from_state(&state);
 
-    let target = stop::revalidate_exact_termination_target(&path, &identity, &state)
-        .expect("lost ownership is a safe terminal classification");
+    let unowned = stop::revalidate_exact_termination_target(&path, &identity, &state);
 
-    assert_eq!(target, stop::ExactTerminationTarget::Absent);
-    assert!(
-        process_is_running(child.id()),
-        "the unowned PID must not be signaled"
-    );
+    // The daemon can release the lease during graceful shutdown before its
+    // PID exits and before the stopping caller revalidates for escalation.
+    fs::remove_file(&path).expect("release daemon lease");
+    let released = stop::revalidate_exact_termination_target(&path, &identity, &state);
+    let still_running = process_is_running(child.id());
     child.kill().expect("cleanup test process");
     child.wait().expect("reap test process");
+
+    assert_eq!(
+        unowned.expect("lost ownership is a safe terminal classification"),
+        stop::ExactTerminationTarget::Absent
+    );
+    assert_eq!(
+        released.expect("a released lease must not turn shutdown into an error"),
+        stop::ExactTerminationTarget::Absent
+    );
+    assert!(still_running, "the unowned PID must not be signaled");
 }
 
 #[test]

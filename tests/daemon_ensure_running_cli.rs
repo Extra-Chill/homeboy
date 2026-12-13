@@ -378,8 +378,10 @@ fn assert_daemon_lifecycle_completed(
     );
     assert!(
         result.3.status.success(),
-        "stop failed: {}",
-        String::from_utf8_lossy(&result.3.stderr)
+        "stop failed ({}): stdout={} stderr={}",
+        result.3.status,
+        String::from_utf8_lossy(&result.3.stdout),
+        String::from_utf8_lossy(&result.3.stderr),
     );
     assert!(result.0["startup_token"]
         .as_str()
