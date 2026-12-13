@@ -2,6 +2,11 @@
 
 All notable changes to the **wordpress** extension will be documented in this file.
 
+## [4.3.1] - 2026-12-13
+
+### Fixed
+- run standalone smokes with the bundled WP-CLI
+
 ## [4.3.0] - 2026-12-12
 
 ### Added
