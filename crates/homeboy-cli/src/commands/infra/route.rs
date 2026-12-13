@@ -459,7 +459,7 @@ fn dispatch_materialized_lab_command(
         lab_route_source_path_args(&cli.command, normalized_args, capture_mutation_patch);
     let routed_args = rewritten_args.as_deref().unwrap_or(normalized_args);
     let generic_detached_source_path = needs_generic_detached_handoff
-        .then(|| source_path_for_generic_detached_lab_handoff(normalized_args))
+        .then(|| source_path_for_generic_detached_lab_handoff(routed_args))
         .transpose()?;
     // Resolve this once on the controller. The decision records the same source
     // worktree that will be snapshotted, never an ambient identity inferred by a
@@ -5328,7 +5328,39 @@ fn lab_route_source_path_args(
         }
     }
 
-    rewrite_ad_hoc_lab_workspace_to_path(command, normalized_args)
+    bind_git_review_source_path(command, normalized_args)
+        .or_else(|| rewrite_ad_hoc_lab_workspace_to_path(command, normalized_args))
+}
+
+/// Scoped umbrella review and batch need the Git repository of the effective
+/// target, not the controller's ambient working directory. Keep the component
+/// ID in the argv, but bind the runner to the staged checkout with `--path`.
+fn bind_git_review_source_path(command: &Commands, args: &[String]) -> Option<Vec<String>> {
+    use crate::commands::review::ReviewCommand;
+
+    let Commands::Review(review) = command else {
+        return None;
+    };
+    match &review.command {
+        None if review.changed.changed_since().is_some() => {}
+        Some(ReviewCommand::Batch(_)) => {}
+        _ => return None,
+    }
+    let target = review.effective_component_args();
+    if target.path.is_some() {
+        return None;
+    }
+    let component = target.load().ok()?;
+    if let Some(id) = &target.component {
+        // A positional directory is a controller path rather than an ID.
+        if id != &component.id {
+            return Some(strip_component_target_args(args, id, &component.local_path));
+        }
+    }
+    Some(insert_path_arg_before_passthrough(
+        args,
+        &component.local_path,
+    ))
 }
 
 fn command_prefers_controller_source_path(command: &Commands) -> bool {

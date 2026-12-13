@@ -510,6 +510,102 @@ fn lab_route_source_path_args_rewrites_review_lint_component_without_patch_captu
 }
 
 #[test]
+fn review_lab_contracts_dispatch_scoped_review_and_batch_from_the_component_checkout() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().to_str().unwrap();
+    fs::write(
+        dir.path().join("homeboy.json"),
+        r#"{"id":"review-lab-fixture"}"#,
+    )
+    .unwrap();
+    let git = |args: &[&str]| git::run_git(dir.path(), args, "review Lab fixture").unwrap();
+    git(&["init"]);
+    git(&["add", "homeboy.json"]);
+    git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "-m",
+        "base",
+    ]);
+    git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    let base_commit = git::head_sha(dir.path()).unwrap();
+    git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "candidate",
+    ]);
+
+    for (argv, label, workspace_mode, base) in [
+        (
+            vec![
+                "homeboy",
+                "review",
+                path,
+                "--changed-since",
+                "origin/main",
+                "--runner",
+                "lab",
+            ],
+            "review",
+            homeboy_core::lab_contract::LabWorkspaceModePolicy::ChangedSinceGitElseSnapshot,
+            Some("origin/main"),
+        ),
+        (
+            vec![
+                "homeboy", "review", "batch", path, "--prs", "18,7,42", "--runner", "lab",
+            ],
+            "review batch",
+            homeboy_core::lab_contract::LabWorkspaceModePolicy::GitCheckoutRequired,
+            None,
+        ),
+    ] {
+        let mut cli = Cli::parse_from(&argv);
+        let Commands::Review(review) = &mut cli.command else {
+            panic!("expected review")
+        };
+        review.project_effective_child_args().unwrap();
+        let contract = review.lab_contract().unwrap();
+        assert!(contract.is_portable());
+        assert_eq!(contract.hot_label, label);
+        assert_eq!(contract.workspace_mode_policy, workspace_mode);
+
+        let normalized = argv.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
+        let dispatch = lab_route_source_path_args(&cli.command, &normalized, false)
+            .expect("the positional directory binds the Lab workspace");
+        assert_eq!(
+            authoritative_lab_source_path(&dispatch).unwrap(),
+            dir.path().canonicalize().unwrap()
+        );
+        assert_eq!(
+            homeboy_lab_runner::lab_offload_changed_since_ref(&dispatch).as_deref(),
+            base
+        );
+        assert!(Cli::try_parse_from(&dispatch).is_ok(), "{dispatch:?}");
+        if let Some(base) = base {
+            let staged =
+                homeboy_lab_runner::prepare_git_lab_offload_changed_since(&dispatch, dir.path())
+                    .unwrap();
+            assert_eq!(staged.requested_ref.as_deref(), Some(base));
+            assert_eq!(staged.resolved_base.as_deref(), Some(base_commit.as_str()));
+            assert_eq!(
+                homeboy_lab_runner::lab_offload_changed_since_ref(&staged.args).as_deref(),
+                Some(base_commit.as_str())
+            );
+        } else {
+            assert!(dispatch.windows(2).any(|args| args == ["--prs", "18,7,42"]));
+        }
+    }
+}
+
+#[test]
 fn rewrite_ad_hoc_lab_workspace_inserts_cwd_path_before_passthrough() {
     let dir = tempdir().unwrap();
     let _cwd = CwdGuard::set(dir.path());

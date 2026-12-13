@@ -5,7 +5,9 @@ use homeboy_review::review::batch::{self, BatchReport, GateRun};
 use super::{
     load_component_with_deadline, run_umbrella, CmdResult, ReviewArgs, ReviewPreflightDeadline,
 };
+use crate::command_contract::LabCommandContract;
 use crate::commands::utils::args::{ExtensionOverrideArgs, PositionalComponentArgs};
+use homeboy_core::lab_contract::LabWorkspaceModePolicy;
 
 #[derive(Args)]
 pub struct BatchArgs {
@@ -26,6 +28,16 @@ pub struct BatchArgs {
 
     #[command(flatten)]
     pub extension_override: ExtensionOverrideArgs,
+}
+
+impl BatchArgs {
+    pub(super) fn lab_contract(&self) -> LabCommandContract {
+        let mut contract = LabCommandContract::portable("review batch", None, true, &["git"]);
+        // Batch needs a real repository with an origin, even without a
+        // --changed-since flag. All probes must run against the same pinned refs.
+        contract.workspace_mode_policy = LabWorkspaceModePolicy::GitCheckoutRequired;
+        contract
+    }
 }
 
 pub(super) fn run(child: BatchArgs, parent: ReviewArgs) -> CmdResult<BatchReport> {
