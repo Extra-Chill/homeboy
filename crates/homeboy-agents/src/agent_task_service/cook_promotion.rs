@@ -2872,7 +2872,7 @@ fn cook_finalization_options_with_receipt(
                 None,
             )
         })?;
-    let mut review_dossier = cook_review_dossier_with_stores_and_review_form(
+    let (mut review_dossier, cumulative_title) = cook_review_dossier_with_stores_and_review_form(
         store,
         lifecycle_store,
         options,
@@ -2950,24 +2950,12 @@ fn cook_finalization_options_with_receipt(
     let form_title = if !options.finalization.title.is_empty() {
         None
     } else if gap.is_some() {
-        let aggregate = lifecycle_store.read_aggregate(successful_run_id)?;
-        let form = review_form.map(|form| form.form.clone()).or_else(|| {
-            super::cook::review_form_from_aggregate(&aggregate)
-                .ok()
-                .flatten()
-        });
         Some(super::cook::form_unavailable_title(
-            form.as_ref().and_then(|form| form.specific_title()),
+            cumulative_title.as_deref(),
             title_policy,
         )?)
     } else {
-        Some(terminal_form_title(
-            lifecycle_store,
-            successful_run_id,
-            review_form,
-            title_policy,
-            receipt,
-        )?)
+        cumulative_title
     };
     let pr_title = form_title
         .clone()
@@ -3132,23 +3120,6 @@ pub(crate) fn cook_commit_message(
         return title.to_string();
     }
     format!("fix: cook {}", component_id.unwrap_or("agent task"))
-}
-
-fn terminal_form_title(
-    lifecycle_store: &agent_task_lifecycle::AgentTaskLifecycleStore,
-    run_id: &str,
-    supplied: Option<&AgentTaskSuppliedReviewForm>,
-    title_policy: crate::agent_task_review_dossier::PrTitlePolicy,
-    receipt: Option<&RecoveryPublicationReceipt>,
-) -> Result<String> {
-    let form = match supplied {
-        Some(supplied) => supplied.form.clone(),
-        None => {
-            review_form_for_finalization_in_store(lifecycle_store, run_id, title_policy, receipt)?
-        }
-    };
-    form.validate(title_policy)?;
-    Ok(form.pr_title)
 }
 
 #[path = "cook_partial_publication.rs"]
@@ -3933,7 +3904,7 @@ fn cook_review_dossier_with_stores_and_review_form(
     successful_run_id: &str,
     review_form: Option<&AgentTaskSuppliedReviewForm>,
     receipt: Option<&RecoveryPublicationReceipt>,
-) -> Result<AgentTaskReviewDossier> {
+) -> Result<(AgentTaskReviewDossier, Option<String>)> {
     // A form-only run owns reviewer metadata but carries forward the durable
     // gate proof while its authenticated source owns candidate scope.
     let terminal_promotion = promotion;
@@ -3973,11 +3944,13 @@ fn cook_review_dossier_with_stores_and_review_form(
         title_policy,
     )?;
 
-    // A form-only follow-up owns reviewer metadata, not the candidate it carries
-    // forward. Resolve the persisted Cook lineage so that follow-up prose cannot
-    // erase the implementation attempt that produced the delivered patch.
     let terminal_form = match review_form {
-        Some(form) => form.form.clone(),
+        Some(form) => {
+            if gap.is_none() && options.finalization.title.is_empty() {
+                form.form.validate(title_policy)?;
+            }
+            form.form.clone()
+        }
         None if gap.is_some() => {
             let aggregate = lifecycle_store.read_aggregate(successful_run_id)?;
             super::cook::review_form_from_aggregate(&aggregate)
@@ -4002,13 +3975,26 @@ fn cook_review_dossier_with_stores_and_review_form(
         source_run_id.unwrap_or(successful_run_id),
         terminal_promotion,
     );
-    let lineage = cook_ai_lineage_with_stores(
-        store,
-        lifecycle_store,
-        options,
-        successful_run_id,
-        &terminal_form,
-    )?;
+    let lineage = cook_ai_lineage_with_stores(store, lifecycle_store, options, successful_run_id)?;
+    // A supplied or form-only review describes the whole candidate. For an
+    // implementation remediation, preserve the framing of the patch it extends.
+    let mut publication_form = terminal_form.clone();
+    if review_form.is_none() && source_run_id.is_none() {
+        merge_contribution_forms(
+            lifecycle_store,
+            &lineage.prior_run_ids,
+            title_policy,
+            &mut publication_form,
+        );
+    }
+    // Historical framing cannot replace the terminal attempt's required title.
+    let title = terminal_form.specific_title().map(|title| {
+        if title_policy.accepts(title) {
+            publication_form.pr_title.clone()
+        } else {
+            title.to_string()
+        }
+    });
     let record = lifecycle_store.read_record(successful_run_id)?;
     let operator_verified =
         RecoveryPublicationReceipt::get(receipt, &record.metadata, "operator_acceptance")
@@ -4136,18 +4122,11 @@ fn cook_review_dossier_with_stores_and_review_form(
     } else {
         None
     };
-    let mut summary = if gap.is_some() {
-        terminal_form.summary.clone()
-    } else {
-        lineage.summary.clone()
-    };
-    let mut what_changed = if gap.is_some() {
-        terminal_form.what_changed.clone()
-    } else {
-        lineage.what_changed.clone()
-    };
-    if let Some(gap) = gap {
-        if summary.trim().is_empty() {
+    let mut summary = publication_form.summary;
+    let mut what_changed = publication_form.what_changed;
+    if let Some(gap) = gap.filter(|_| review_form.is_none()) {
+        let missing_summary = summary.trim().is_empty();
+        if missing_summary {
             summary = gap;
         } else {
             summary.push_str(&format!(" {gap}"));
@@ -4155,7 +4134,7 @@ fn cook_review_dossier_with_stores_and_review_form(
         if what_changed.iter().all(|line| line.trim().is_empty()) {
             let framing = publication_framing(&options.identity.initial_plan);
             what_changed = vec![framing.clone()];
-            if terminal_form.summary.trim().is_empty() {
+            if missing_summary {
                 summary = format!("{framing}. {summary}");
             }
         }
@@ -4183,18 +4162,10 @@ fn cook_review_dossier_with_stores_and_review_form(
         }
         u64::try_from(span.num_seconds()).ok()
     })();
-    Ok(AgentTaskReviewDossier {
+    let dossier = AgentTaskReviewDossier {
         schema: "homeboy/agent-task-review-dossier/v1".to_string(),
-        summary: if review_form.is_some() {
-            terminal_form.summary.clone()
-        } else {
-            summary
-        },
-        what_changed: if review_form.is_some() {
-            terminal_form.what_changed.clone()
-        } else {
-            what_changed
-        },
+        summary,
+        what_changed,
         how_to_test: Vec::new(),
         // Deterministic evidence: orchestrator-owned. Each candidate-bound
         // gate renders once from `verified_commands`; `evidence` carries only
@@ -4260,7 +4231,7 @@ fn cook_review_dossier_with_stores_and_review_form(
                 .map(crate::agent_task_review_dossier::delivery_checklist::request_delivery_items)
                 .unwrap_or_default(),
             &if partial.is_some() {
-                let mut delivery = terminal_form.delivery.clone();
+                let mut delivery = publication_form.delivery;
                 delivery.push(serde_json::from_value(json!({
                     "item": "Remaining scope",
                     "status": "not_delivered",
@@ -4268,7 +4239,7 @@ fn cook_review_dossier_with_stores_and_review_form(
                 }))?);
                 delivery
             } else {
-                terminal_form.delivery.clone()
+                publication_form.delivery
             },
         )
         .into_iter()
@@ -4281,7 +4252,8 @@ fn cook_review_dossier_with_stores_and_review_form(
         })
         .collect(),
         completion,
-    })
+    };
+    Ok((dossier, title))
 }
 
 /// Files the candidate-producing remediation attempt changed outside its
@@ -4319,8 +4291,7 @@ pub(super) fn remediation_out_of_scope_changes(
 }
 
 struct CookAiLineage {
-    summary: String,
-    what_changed: Vec<String>,
+    prior_run_ids: Vec<String>,
     tool: String,
     model: String,
 }
@@ -4331,6 +4302,7 @@ struct CookAttemptExecution {
 }
 
 struct CookContribution {
+    run_id: String,
     execution: CookAttemptExecution,
 }
 
@@ -4572,7 +4544,10 @@ fn substantive_contribution_chain(
                 })?;
         if current_contributes {
             let execution = cook_attempt_execution_in_store(lifecycle_store, &current_run_id)?;
-            contributions.push(CookContribution { execution });
+            contributions.push(CookContribution {
+                run_id: current_run_id.clone(),
+                execution,
+            });
         }
         let source = cook_contribution_source(lifecycle_store, &current_run_id)?;
         let Some(source) = source else {
@@ -4640,10 +4615,61 @@ fn verified_no_change_link(
     Ok(outcome.task_id == promotion.source.task_id && outcome.is_verified_unchanged_attempt())
 }
 
-fn substantive_lineage(
-    contributions: Vec<CookContribution>,
-    terminal_form: &crate::agent_task_review_dossier::AiFilledReviewForm,
-) -> Result<CookAiLineage> {
+/// Fold only attempts whose patches are proven to feed the final candidate.
+/// Earlier prose can describe a patch that failed gates, so it contributes
+/// framing, not completion, verification evidence, or reviewer attestations.
+fn merge_contribution_forms(
+    lifecycle_store: &agent_task_lifecycle::AgentTaskLifecycleStore,
+    prior_run_ids: &[String],
+    title_policy: crate::agent_task_review_dossier::PrTitlePolicy,
+    terminal: &mut crate::agent_task_review_dossier::AiFilledReviewForm,
+) {
+    use crate::agent_task_review_dossier::{delivery_checklist, AiFilledReviewForm};
+
+    let mut title = None;
+    let mut summaries = Vec::new();
+    let mut changes = Vec::new();
+    let mut delivery = Vec::new();
+    for run_id in prior_run_ids {
+        let Ok(outcome) = selected_outcome_for_attempt_in_store(lifecycle_store, run_id) else {
+            continue;
+        };
+        let Ok(Some(form)) = AiFilledReviewForm::from_outcome_outputs(&outcome.outputs) else {
+            continue;
+        };
+        // Missing or malformed historical metadata must not block publication.
+        if form.validate(title_policy).is_err() {
+            continue;
+        }
+        title.get_or_insert(form.pr_title);
+        if !summaries.contains(&form.summary) {
+            summaries.push(form.summary);
+        }
+        for change in form.what_changed {
+            if !changes.contains(&change) {
+                changes.push(change);
+            }
+        }
+        delivery_checklist::merge_delivery(&mut delivery, form.delivery);
+    }
+    let Some(title) = title else { return };
+    terminal.pr_title = title;
+    let summary = std::mem::take(&mut terminal.summary);
+    if !summary.is_empty() && !summaries.contains(&summary) {
+        summaries.push(summary);
+    }
+    terminal.summary = summaries.join(" ");
+    for change in std::mem::take(&mut terminal.what_changed) {
+        if !changes.contains(&change) {
+            changes.push(change);
+        }
+    }
+    terminal.what_changed = changes;
+    delivery_checklist::merge_delivery(&mut delivery, std::mem::take(&mut terminal.delivery));
+    terminal.delivery = delivery;
+}
+
+fn substantive_lineage(contributions: Vec<CookContribution>) -> Result<CookAiLineage> {
     let Some(terminal) = contributions.last() else {
         return Err(Error::internal_unexpected(
             "substantive Cook lineage has no authenticated contribution",
@@ -4652,8 +4678,7 @@ fn substantive_lineage(
     if contributions.len() == 1 {
         let model = terminal.execution.model.clone();
         return Ok(CookAiLineage {
-            summary: terminal_form.summary.clone(),
-            what_changed: terminal_form.what_changed.clone(),
+            prior_run_ids: Vec::new(),
             tool: crate::agent_task_review_dossier::homeboy_tool_disclosure(
                 &terminal.execution.tool,
             ),
@@ -4671,8 +4696,10 @@ fn substantive_lineage(
         models.push(format!("{role}: {model}"));
     }
     Ok(CookAiLineage {
-        summary: terminal_form.summary.clone(),
-        what_changed: terminal_form.what_changed.clone(),
+        prior_run_ids: contributions[..contributions.len() - 1]
+            .iter()
+            .map(|contribution| contribution.run_id.clone())
+            .collect(),
         tool: tools.join("; "),
         model: models.join("; "),
     })
@@ -4683,7 +4710,6 @@ fn cook_ai_lineage_with_stores(
     lifecycle_store: &agent_task_lifecycle::AgentTaskLifecycleStore,
     options: &CookRequest,
     successful_run_id: &str,
-    terminal_form: &crate::agent_task_review_dossier::AiFilledReviewForm,
 ) -> Result<CookAiLineage> {
     let recipe = store.load_recipe(&options.identity.cook_id)?;
     let mut attempts = recipe.attempts;
@@ -4719,10 +4745,11 @@ fn cook_ai_lineage_with_stores(
         }
     };
     attempts.truncate(terminal_index + 1);
-    substantive_lineage(
-        substantive_contribution_chain(lifecycle_store, &attempts, successful_run_id)?,
-        terminal_form,
-    )
+    substantive_lineage(substantive_contribution_chain(
+        lifecycle_store,
+        &attempts,
+        successful_run_id,
+    )?)
 }
 
 fn retry_descends_from_recipe(
