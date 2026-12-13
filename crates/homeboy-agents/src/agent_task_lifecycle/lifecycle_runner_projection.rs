@@ -7,6 +7,7 @@
 //! read-back half of the Lab handoff, extracted from `lifecycle_ops` so the
 //! projection/validation invariants stay reviewable in isolation.
 
+use super::agent_task_lifecycle_event::AgentTaskRunPlanLifecycleEvent;
 use super::terminal_transition::TerminalRecordCommit;
 use super::*;
 
@@ -274,6 +275,7 @@ pub(crate) fn reconcile_runner_job_snapshot_in_store(
     // through here, so binding cannot diverge across callers. Both steps no-op
     // once the run is already bound / no longer queued.
     bind_pending_lab_handoff_snapshot_in_store(lifecycle_store, record, snapshot)?;
+    let succeeded = snapshot.job.status == homeboy_core::api_jobs::JobStatus::Succeeded;
     let started = record.state() == RunExecutionState::Queued;
     if started {
         start_run(record);
@@ -291,7 +293,7 @@ pub(crate) fn reconcile_runner_job_snapshot_in_store(
         // A transport-only terminal result can arrive before the daemon has
         // published the inner agent-task aggregate. Adopt that later evidence
         // when it proves the same controller run rather than losing its patch.
-        if let Some(event) = terminal_runner_lifecycle_event(record, &snapshot.events)? {
+        if let Some(event) = terminal_runner_lifecycle_event(record, &snapshot.events, succeeded)? {
             let aggregate = projected_runner_aggregate(record, &event.aggregate);
             if !matches_committed_runner_aggregate(lifecycle_store, &record.run_id, &aggregate) {
                 project_terminal_runner_lifecycle_event_in_store(
@@ -310,7 +312,7 @@ pub(crate) fn reconcile_runner_job_snapshot_in_store(
             | homeboy_core::api_jobs::JobStatus::Failed
             | homeboy_core::api_jobs::JobStatus::Cancelled
     ) {
-        if let Some(event) = terminal_runner_lifecycle_event(record, &snapshot.events)? {
+        if let Some(event) = terminal_runner_lifecycle_event(record, &snapshot.events, succeeded)? {
             preserve_terminal_runner_identity(record, &event)?;
         }
     }
@@ -322,7 +324,8 @@ pub(crate) fn reconcile_runner_job_snapshot_in_store(
     // Typed terminal evidence is authoritative even when a daemon restart left
     // the denormalized job row queued/running. Consume it before that stale row
     // can refresh the controller heartbeat and resurrect the Cook.
-    if let Some(event) = terminal_runner_lifecycle_event(&reconciled, &snapshot.events)? {
+    if let Some(event) = terminal_runner_lifecycle_event(&reconciled, &snapshot.events, succeeded)?
+    {
         project_terminal_runner_lifecycle_event_in_store(
             lifecycle_store,
             &mut reconciled,
@@ -341,9 +344,11 @@ pub(crate) fn reconcile_runner_job_snapshot_in_store(
         *record = reconciled;
         return Ok(());
     }
-    if verified_pre_provider_cancellation(&reconciled, snapshot) {
-        let now = now_timestamp();
-        reconciled.ensure_metadata_object().insert(
+    let projection_failed = record_runner_projection_failure(&mut reconciled, snapshot);
+    if projection_failed || verified_pre_provider_cancellation(&reconciled, snapshot) {
+        if !projection_failed {
+            let now = now_timestamp();
+            reconciled.ensure_metadata_object().insert(
             "cancellation_provenance".to_string(),
             json!({
                 "actor": "runner",
@@ -353,6 +358,7 @@ pub(crate) fn reconcile_runner_job_snapshot_in_store(
                 "recovery_action": "rearm the exact queued run after confirming the cancellation cause",
             }),
         );
+        }
         project_terminal_runner_job_snapshot(&mut reconciled, snapshot);
         // `reconciled` is the caller's snapshot. Commit it only at the revision
         // it was read at: a terminal outcome another writer committed since
@@ -533,7 +539,11 @@ pub fn project_terminal_runner_result_in_store(
     } else {
         project_lab_host_telemetry(&mut record, snapshot);
     }
-    if let Some(event) = terminal_runner_lifecycle_event(&record, &snapshot.events)? {
+    if let Some(event) = terminal_runner_lifecycle_event(
+        &record,
+        &snapshot.events,
+        snapshot.job.status == homeboy_core::api_jobs::JobStatus::Succeeded,
+    )? {
         let aggregate = projected_runner_aggregate(&record, &event.aggregate);
         if matches_committed_runner_aggregate(lifecycle_store, &record.run_id, &aggregate) {
             return Ok(false);
@@ -549,6 +559,7 @@ pub fn project_terminal_runner_result_in_store(
     if record.state().is_terminal() {
         return Ok(false);
     }
+    record_runner_projection_failure(&mut record, snapshot);
     project_terminal_runner_job_snapshot(&mut record, snapshot);
     // The terminal check above read `record` before the bind and validation;
     // a writer that terminalized the run since keeps its outcome (#15718).
@@ -633,10 +644,12 @@ fn project_terminal_runner_job_snapshot(
     record: &mut AgentTaskRunRecord,
     snapshot: &homeboy_core::api_jobs::RunnerJobLogSnapshot,
 ) {
-    // Only the explicit foreground runner-exec path reaches this helper.
-    // Detached reconciliation remains pending until its inner aggregate arrives.
+    let projection_failed = recorded_runner_projection_failure(record).is_some();
     record.updated_at = Some(now_timestamp());
     let (run_state, task_state) = match snapshot.job.status {
+        homeboy_core::api_jobs::JobStatus::Succeeded if projection_failed => {
+            (RunExecutionState::Failed, ControlPlaneState::Failed)
+        }
         homeboy_core::api_jobs::JobStatus::Succeeded => {
             (RunExecutionState::Succeeded, ControlPlaneState::Succeeded)
         }
@@ -677,20 +690,21 @@ fn project_terminal_runner_job_snapshot(
     metadata.remove("provider_state");
     metadata.insert(
         "phase_activity".to_string(),
-        json!("authoritative runner daemon result projected"),
-    );
-    metadata.insert(
-        "runner_result_synchronization".to_string(),
-        // The runner job's own terminal status is evidence, not run state:
-        // a succeeded job can still leave a failed run.
-        json!({
-            "state": "projected",
-            "runner_job_status": snapshot.job.status,
+        json!(if projection_failed {
+            "runner result projection failed"
+        } else {
+            "authoritative runner daemon result projected"
         }),
     );
+    if !projection_failed {
+        metadata.insert(
+            "runner_result_synchronization".to_string(),
+            json!({"state": "projected", "runner_job_status": snapshot.job.status}),
+        );
+    }
     metadata.insert(
         METADATA_KEY_RETRYABLE.to_string(),
-        json!(run_state != RunExecutionState::Succeeded),
+        json!(!projection_failed && run_state != RunExecutionState::Succeeded),
     );
 }
 
@@ -700,9 +714,28 @@ fn project_terminal_runner_job_snapshot(
 fn terminal_runner_lifecycle_event(
     record: &AgentTaskRunRecord,
     events: &[homeboy_core::api_jobs::JobEvent],
-) -> Result<
-    Option<crate::agent_task_lifecycle::agent_task_lifecycle_event::AgentTaskRunPlanLifecycleEvent>,
-> {
+    succeeded: bool,
+) -> Result<Option<AgentTaskRunPlanLifecycleEvent>> {
+    let decoded = decode_terminal_runner_lifecycle_event(record, events);
+    if succeeded && is_cook_attempt(record) {
+        // Let the terminal snapshot path record the reason before compaction.
+        return Ok(decoded.ok().flatten().filter(projectable_runner_event));
+    }
+    decoded
+}
+
+fn projectable_runner_event(event: &AgentTaskRunPlanLifecycleEvent) -> bool {
+    event.aggregate.schema == AGENT_TASK_AGGREGATE_SCHEMA && !event.aggregate.outcomes.is_empty()
+}
+
+fn is_cook_attempt(record: &AgentTaskRunRecord) -> bool {
+    record.cook_declaration().is_some() || record.metadata.get("cook_id").is_some()
+}
+
+fn decode_terminal_runner_lifecycle_event(
+    record: &AgentTaskRunRecord,
+    events: &[homeboy_core::api_jobs::JobEvent],
+) -> Result<Option<AgentTaskRunPlanLifecycleEvent>> {
     let runner_id = record.runner_id().unwrap_or_default();
     let runner_job_id = record.runner_job_id().unwrap_or_default();
     if let Some(event) = crate::agent_task_lifecycle::agent_task_lifecycle_event::agent_task_run_plan_lifecycle_event_from_persisted_job_events(
@@ -716,6 +749,112 @@ fn terminal_runner_lifecycle_event(
     Ok(crate::agent_task_lifecycle::agent_task_lifecycle_event::agent_task_run_plan_lifecycle_event_from_job_events(
         Some(events),
     ))
+}
+
+pub(crate) fn recorded_runner_projection_failure(record: &AgentTaskRunRecord) -> Option<&Value> {
+    record
+        .metadata
+        .pointer("/runner_result_synchronization/projection_failure")
+}
+
+fn record_runner_projection_failure(
+    record: &mut AgentTaskRunRecord,
+    snapshot: &homeboy_core::api_jobs::RunnerJobLogSnapshot,
+) -> bool {
+    if snapshot.job.status != homeboy_core::api_jobs::JobStatus::Succeeded
+        || !is_cook_attempt(record)
+    {
+        return false;
+    }
+    let (code, reason) = runner_projection_failure_reason(record, &snapshot.events);
+    record.ensure_metadata_object().insert(
+        "runner_result_synchronization".into(),
+        json!({
+            "state": "failed",
+            "runner_job_status": snapshot.job.status,
+            "projection_failure": {"code": code, "reason": reason},
+        }),
+    );
+    true
+}
+
+fn clear_runner_projection_failure(record: &mut AgentTaskRunRecord) {
+    if recorded_runner_projection_failure(record).is_some() {
+        record
+            .ensure_metadata_object()
+            .remove("runner_result_synchronization");
+    }
+}
+
+fn runner_projection_failure_reason(
+    record: &AgentTaskRunRecord,
+    events: &[homeboy_core::api_jobs::JobEvent],
+) -> (&'static str, &'static str) {
+    if let Ok(Some(event)) = decode_terminal_runner_lifecycle_event(record, events) {
+        if event.aggregate.schema != AGENT_TASK_AGGREGATE_SCHEMA {
+            return (
+                "schema_mismatch",
+                "the runner result uses an unsupported agent-task aggregate schema version",
+            );
+        }
+        if event.aggregate.outcomes.is_empty() {
+            return (
+                "empty_aggregate",
+                "the runner's agent-task aggregate contained no outcomes",
+            );
+        }
+        return (
+            "projection_incomplete",
+            "the runner's aggregate was not committed to the run",
+        );
+    }
+    let result = events
+        .iter()
+        .rev()
+        .find(|event| event.kind == homeboy_core::api_jobs::JobEventKind::Result)
+        .and_then(|event| event.data.as_ref());
+    super::agent_task_lifecycle_event::absent_aggregate_reason(result)
+}
+
+pub(crate) fn retained_runner_projection(record: &AgentTaskRunRecord) -> bool {
+    record.runner_job_terminal().is_some_and(|terminal| {
+        terminal.has_uncompacted_result()
+            && record
+                .runner_job_id()
+                .is_some_and(|id| terminal.belongs_to(id))
+            && decode_terminal_runner_lifecycle_event(record, &terminal.events()).is_ok_and(
+                |event| {
+                    event.is_some_and(|event| {
+                        projectable_runner_event(&event)
+                            && validate_terminal_child_event_identity(record, &event).is_ok()
+                    })
+                },
+            )
+    })
+}
+
+pub(crate) fn runner_projection_diagnostic(record: &AgentTaskRunRecord) -> Value {
+    let fallback = || {
+        let (code, reason) = match record.runner_job_terminal() {
+            Some(terminal) if terminal.has_uncompacted_result() => runner_projection_failure_reason(record, &terminal.events()),
+            Some(terminal) if terminal.result.is_some() => ("projection_reason_not_recorded", "the original projection reason was not recorded and only a diagnostic tail is available"),
+            _ => ("missing_result", "the runner result file or event was not available"),
+        };
+        json!({"code": code, "reason": reason})
+    };
+    let mut diagnostic = recorded_runner_projection_failure(record)
+        .cloned()
+        .unwrap_or_else(fallback);
+    let retained = retained_runner_projection(record);
+    let reason = diagnostic["reason"]
+        .as_str()
+        .unwrap_or("the projection reason was not recorded");
+    diagnostic["message"] = json!(if retained {
+        format!("Runner job succeeded, but no agent-task aggregate was projected: {reason}. A replayable result is retained on this attempt; project it with `homeboy agent-task recover {}`.", homeboy_core::error::posix_quote_arg(&record.run_id))
+    } else {
+        format!("Runner job succeeded, but no agent-task aggregate was projected: {reason}. No recoverable runner result was retained by the controller.")
+    });
+    diagnostic
 }
 
 /// Project one terminal runner lifecycle event onto its durable record.
@@ -762,6 +901,7 @@ fn project_terminal_runner_lifecycle_event_in_store(
         &RunnerJobTerminal::compact_from_events(&snapshot.events),
         &snapshot.events,
     );
+    clear_runner_projection_failure(record);
     apply_aggregate_transition_in_store(
         lifecycle_store,
         AgentTaskAggregateTransition {
@@ -788,7 +928,11 @@ pub(crate) fn project_persisted_terminal_runner_events_in_store(
         return Ok(false);
     };
     if let Some(event) = if terminal.has_uncompacted_result() {
-        terminal_runner_lifecycle_event(record, &terminal.events())?
+        terminal_runner_lifecycle_event(
+            record,
+            &terminal.events(),
+            record.metadata["runner_job_status"] == "succeeded",
+        )?
     } else {
         None
     } {
@@ -817,6 +961,7 @@ pub(crate) fn project_persisted_terminal_runner_events_in_store(
         let projection_plan = aggregate_projection_plan_from_outcomes(&aggregate);
         record_verified_lab_placement_outcome(record)?;
         record.compact_runner_job_result();
+        clear_runner_projection_failure(record);
         record.ensure_metadata_object().insert(
             "terminal_transport_recovery".to_string(),
             json!("persisted_runner_job_events"),

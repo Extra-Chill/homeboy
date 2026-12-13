@@ -1922,6 +1922,13 @@ Cook already owning the work, `recovery_step.kind` is `not_recoverable`. Its
 correcting the base, handling the pull request, changing the gate, or following
 the owning Cook instead of replaying the same inputs with `recover`.
 
+When a runner job succeeds but Homeboy cannot project a Cook aggregate,
+`status` and `diagnose` report the projection failure separately from the runner
+exit status. `recover` projects a replayable result retained on the same attempt
+without rerunning the provider. If the controller retained no replayable result,
+`recover` stops and reports the recorded reason rather than starting a new attempt.
+Older attempts may have only a diagnostic tail and no recorded cause.
+
 A `dependency_hydration_failed` Cook has `recovery_step.kind`
 `dependency_hydration_failed`. Its `reason` names the failing install stage,
 the component (provider), the manifest directory and the cwd. Diagnose's next

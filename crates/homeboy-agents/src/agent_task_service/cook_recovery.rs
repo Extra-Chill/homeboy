@@ -436,6 +436,12 @@ format!(
             inputs.run_id
         ));
     }
+    if let Some(step) = inputs
+        .record
+        .and_then(super::cook_admission::runner_projection_recovery_step)
+    {
+        return step;
+    }
     if inputs.record.is_some_and(removed_runner_attempt) {
         return CookRecoveryStep::Reconcile;
     }
@@ -2143,7 +2149,13 @@ fn plan_cook_recovery_for_cook(
         .to_string();
     let pending_feedback = crate::agent_task_feedback::has_pending(store, &recipe.cook_id);
     let publication = published_pull_request(&record);
-    let step = if publication.is_some() && pending_feedback {
+    let projection_step = publication
+        .is_none()
+        .then(|| super::cook_admission::runner_projection_recovery_step(&record))
+        .flatten();
+    let step = if let Some(step) = projection_step {
+        step
+    } else if publication.is_some() && pending_feedback {
         let admission = published_feedback_decision(store, &recipe, live_probes).and_then(|_| {
             if live_probes {
                 super::retry_admission(&run_id)
@@ -3080,7 +3092,28 @@ fn recover_cook_once(
                 }
                 performer.retry(run_id)?
             }
-            CookRecoveryStep::Reconcile => performer.reconcile(run_id)?,
+            CookRecoveryStep::Reconcile => {
+                let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
+                let mut record = agent_task_lifecycle::exact_record_in_store(&store, run_id)?;
+                if super::cook_admission::runner_result_projection_failed(&record) {
+                    if !agent_task_lifecycle::project_persisted_terminal_runner_events_in_store(
+                        &store,
+                        &mut record,
+                    )? {
+                        let diagnostic =
+                            agent_task_lifecycle::runner_projection_diagnostic(&record);
+                        return Err(Error::internal_unexpected(
+                            diagnostic["message"].as_str().unwrap_or_default(),
+                        ));
+                    }
+                    (
+                        serde_json::json!({"run_id": run_id, "runner_result_projected": true}),
+                        0,
+                    )
+                } else {
+                    performer.reconcile(run_id)?
+                }
+            }
             CookRecoveryStep::Adopt { candidate_ref } => performer.adopt(run_id, candidate_ref)?,
             CookRecoveryStep::Relaunch => relaunch_unmaterialized_cook(&report.cook_id)?,
             CookRecoveryStep::Publish => {
@@ -3300,8 +3333,10 @@ fn plan_recovery_step(
     }
     if !preflight
         && plan.step == CookRecoveryStep::Reconcile
-        && agent_task_lifecycle::exact_record(&plan.run_id)
-            .is_ok_and(|record| removed_runner_attempt(&record))
+        && agent_task_lifecycle::exact_record(&plan.run_id).is_ok_and(|record| {
+            removed_runner_attempt(&record)
+                && !super::cook_admission::runner_result_projection_failed(&record)
+        })
     {
         // Reuse the scoped repair, including its authoritative refresh and
         // postcondition. Then plan from the durable runner.job_lost result so

@@ -1212,6 +1212,55 @@ fn accepted_handoff_waits_for_authoritative_aggregate_after_terminal_daemon_stat
 }
 
 #[test]
+fn unprojected_successful_runner_result_records_each_failure_before_compaction() {
+    let context = homeboy_core::test_support::HermeticTestContext::new();
+    let store = AgentTaskLifecycleStore::new(context.path_roots());
+    let command = vec!["homeboy".to_string(), "agent-task".to_string()];
+    let mut empty = succeeded_aggregate(&test_plan());
+    empty.outcomes.clear();
+    let mismatch = json!({"data": {"aggregate": {"schema": "homeboy/agent-task-aggregate/v99", "plan_id": "test"}}});
+    let cases = [
+        ("missing_result", None),
+        ("schema_mismatch", Some(mismatch.to_string())),
+        ("parse_error", Some("{broken".to_string())),
+        ("empty_aggregate", Some(json!({"data": empty}).to_string())),
+    ];
+    for (reason, stdout) in cases {
+        let run_id = format!("cook-projection-{reason}");
+        let mut snapshot = persisted_terminal_result_snapshot(&succeeded_aggregate(&test_plan()));
+        snapshot.events[0].data = Some(json!({"exit_code": 0, "stdout": stdout}));
+        let mut record = record_detached_lab_run_in_store(
+            &store,
+            DetachedLabRunRecord {
+                run_id: &run_id,
+                runner_id: "homeboy-lab",
+                runner_job_id: &snapshot.job.id.to_string(),
+                remote_workspace: "/runner/workspace/repo",
+                remote_command: &command,
+            },
+        )
+        .unwrap();
+        record.metadata["cook_id"] = json!(run_id);
+        store.write_record(&record).unwrap();
+        record = store.read_record(&run_id).unwrap();
+        reconcile_runner_job_snapshot_in_store(&store, &mut record, &snapshot).unwrap();
+
+        let stored = store.read_record(&run_id).unwrap();
+        assert_eq!(stored.state(), RunExecutionState::Failed);
+        assert_eq!(
+            recorded_runner_projection_failure(&stored).unwrap()["code"],
+            reason
+        );
+        assert!(store.read_aggregate(&run_id).is_err());
+        let diagnostic = runner_projection_diagnostic(&stored);
+        assert!(diagnostic["message"]
+            .as_str()
+            .unwrap()
+            .contains("No recoverable runner result was retained"));
+    }
+}
+
+#[test]
 fn terminal_projection_keeps_prior_commit_when_interrupted_before_commit() {
     with_isolated_home(|_| {
         let command = vec!["homeboy".to_string(), "agent-task".to_string()];

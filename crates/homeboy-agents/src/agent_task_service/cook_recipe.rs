@@ -3283,6 +3283,7 @@ fn continuation_source(
     };
     if agent_task_lifecycle::CookRunState::is_live_attempt_in_store(lifecycle_store, &latest)
         || agent_task_lifecycle::disconnected_runner_recovery_available(&latest)
+        || super::cook_admission::runner_result_projection_failed(&latest)
     {
         return keep_latest(latest);
     }

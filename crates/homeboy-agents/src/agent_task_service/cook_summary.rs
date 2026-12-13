@@ -206,7 +206,10 @@ pub fn cook_status_summary(id: &str) -> homeboy_core::Result<CookStatusSummary> 
             .or_else(|| {
                 publication
                     .is_none()
-                    .then(|| why_no_pr(&state, None))
+                    .then(|| {
+                        super::cook_admission::runner_projection_note(&record)
+                            .or_else(|| why_no_pr(&state, None))
+                    })
                     .flatten()
             })
             .and_then(|reason| bounded_attempt_reason(&reason))
@@ -267,6 +270,7 @@ fn project_summary(record: &AgentTaskRunRecord) -> CookSummary {
         .then(|| {
             crate::orchestration::baseline_stop_blocker(record)
                 .map(|blocker| blocker.message)
+                .or_else(|| super::cook_admission::runner_projection_note(record))
                 .or_else(|| why_no_pr(&state, delivery.as_ref()))
         })
         .flatten();

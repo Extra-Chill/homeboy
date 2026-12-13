@@ -2700,16 +2700,18 @@ fn observe_cook_attempt(
                     promotion: None,
                     feedback: None,
                 });
-                return Ok(CookAttemptObservation::Settled(ControlFlow::Break(pre_artifact_interruption_report(stores,
+                return Ok(CookAttemptObservation::Settled(ControlFlow::Break(
+                    pre_artifact_interruption_report(
+                        stores,
                         cook_id,
                         attempts,
                         &run_id,
                         phase,
-                        format!(
-                            "attempt {attempt}'s runner job succeeded, but no agent-task aggregate could be projected from its result; the provider's work is retained in the runner result, so the Cook stopped instead of running the provider again. Inspect it with `homeboy runs show {run_id}`"
-                        ),
+                        runner_projection_note(&record)
+                            .expect("projection failure phase has a note"),
                         1,
-                    ))));
+                    ),
+                )));
             }
             // Aggregates normally provide this accounting. A missing
             // aggregate must still carry only ledger-proven executions

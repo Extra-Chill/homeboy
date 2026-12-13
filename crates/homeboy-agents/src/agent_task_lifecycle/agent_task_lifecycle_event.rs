@@ -290,6 +290,82 @@ fn agent_task_aggregate_from_value(value: &serde_json::Value) -> Option<AgentTas
     None
 }
 
+/// Classify the original result before terminal metadata compaction drops its payload.
+pub(super) fn absent_aggregate_reason(
+    result: Option<&serde_json::Value>,
+) -> (&'static str, &'static str) {
+    let Some(result) = result else {
+        return (
+            "missing_result",
+            "the runner result file or event was not available",
+        );
+    };
+    let mut payloads = vec![result];
+    let stdout = result.get("stdout").and_then(serde_json::Value::as_str);
+    let parsed = stdout
+        .filter(|text| !text.trim().is_empty())
+        .map(parse_offloaded_run_plan_envelope);
+    if let Some(Ok(envelope)) = &parsed {
+        payloads.push(envelope);
+    }
+    for mut payload in payloads {
+        for _ in 0..8 {
+            if let Some(schema) = payload.get("schema").and_then(serde_json::Value::as_str) {
+                if schema.starts_with("homeboy/agent-task-aggregate/")
+                    || schema.starts_with("homeboy/agent-task-run-plan-lifecycle-event/")
+                {
+                    if schema != "homeboy/agent-task-aggregate/v1"
+                        && schema != AGENT_TASK_RUN_PLAN_LIFECYCLE_EVENT_SCHEMA
+                    {
+                        return (
+                            "schema_mismatch",
+                            "the runner result uses an unsupported agent-task schema version",
+                        );
+                    }
+                    if payload["view"] == "summary" {
+                        return (
+                            "schema_mismatch",
+                            "the runner returned a summary rather than an authoritative aggregate",
+                        );
+                    }
+                    return (
+                        "parse_error",
+                        "the runner's agent-task payload could not be decoded",
+                    );
+                }
+            }
+            if payload.get("plan_id").is_some() && payload["view"] != "summary" {
+                return (
+                    "parse_error",
+                    "the runner's agent-task aggregate could not be decoded",
+                );
+            }
+            let Some(next) = payload
+                .get("agent_task_lifecycle_event")
+                .or_else(|| payload.get("data"))
+                .or_else(|| payload.get("aggregate"))
+            else {
+                break;
+            };
+            payload = next;
+        }
+    }
+    match parsed {
+        Some(Err(_)) => (
+            "parse_error",
+            "the runner's result output was not parseable JSON",
+        ),
+        Some(Ok(_)) => (
+            "missing_aggregate",
+            "the runner result did not contain an agent-task aggregate",
+        ),
+        None => (
+            "missing_result",
+            "the runner result file or structured output was missing",
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
