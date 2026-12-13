@@ -446,7 +446,7 @@ fn strip_component_target_replaces_component_selector_with_path() {
         (
             vec!["homeboy", "lint", "--fix", "dmc", "--", "dmc"],
             vec![
-                "homeboy", "lint", "--fix", "--", "dmc", "--path", "/src/dmc",
+                "homeboy", "lint", "--fix", "--path", "/src/dmc", "--", "dmc",
             ],
         ),
     ] {
@@ -486,27 +486,20 @@ fn rewrite_component_target_skips_path_override_or_missing_component() {
 }
 
 #[test]
-fn lab_route_source_path_args_rewrites_review_lint_component_without_patch_capture() {
-    let cli = Cli::parse_from(["homeboy", "review", "lint", "homeboy"]);
-    let normalized = vec![
-        "homeboy".to_string(),
-        "review".to_string(),
-        "lint".to_string(),
-        "homeboy".to_string(),
-    ];
+fn lab_route_source_path_args_binds_review_component_without_patch_capture() {
+    for verb in ["lint", "test"] {
+        let argv = ["homeboy", "review", verb, "homeboy"];
+        let cli = Cli::parse_from(argv);
+        let normalized = argv.map(str::to_string);
+        let rewritten = lab_route_source_path_args(&cli.command, &normalized, false)
+            .expect("review component id should become a source path");
 
-    let rewritten = lab_route_source_path_args(&cli.command, &normalized, false)
-        .expect("review lint component id should become a source path");
-
-    assert_eq!(rewritten[0..3], normalized[0..3]);
-    assert_eq!(
-        rewritten
-            .iter()
-            .filter(|arg| arg.as_str() == "homeboy")
-            .count(),
-        1
-    );
-    assert!(rewritten.contains(&"--path".to_string()));
+        assert_eq!(rewritten[0..4], ["homeboy", "review", verb, "--path"]);
+        assert_eq!(
+            source_path_for_generic_detached_lab_handoff(&rewritten).unwrap(),
+            authoritative_lab_source_path(&rewritten).unwrap(),
+        );
+    }
 }
 
 #[test]

@@ -52,17 +52,18 @@ pub struct LabStagingSource {
 }
 
 impl LabStagingSource {
-    pub fn resolve(command: &LabOffloadCommand, args: &[String], path: &Path) -> Result<Self> {
+    pub fn resolve(command: &LabOffloadCommand, path: &Path) -> Result<Self> {
         let path = homeboy_core::paths::absolute_local_path(path)?;
-        let scope = (command.hot_label == "review test"
-            && !crate::lab::args_util::flag_values(args, 1, "--path").is_empty())
-        .then(|| {
-            let scope = path.canonicalize().ok()?;
-            let root = homeboy_core::git::repo_root(&scope)?.canonicalize().ok()?;
-            let subdirectory = scope.strip_prefix(&root).ok()?.to_path_buf();
-            (!subdirectory.as_os_str().is_empty()).then_some((root, subdirectory))
-        })
-        .flatten();
+        // Review hydration projects dependency paths relative to the repository.
+        // Stage that same tree, even if the component was selected without --path.
+        let scope = matches!(command.hot_label.as_str(), "review lint" | "review test")
+            .then(|| {
+                let scope = path.canonicalize().ok()?;
+                let root = homeboy_core::git::repo_root(&scope)?.canonicalize().ok()?;
+                let subdirectory = scope.strip_prefix(&root).ok()?.to_path_buf();
+                (!subdirectory.as_os_str().is_empty()).then_some((root, subdirectory))
+            })
+            .flatten();
         Ok(match scope {
             Some((canonical_root, subdirectory)) => Self {
                 canonical_root,
@@ -100,8 +101,7 @@ impl LabStagingSource {
             }
             return Ok(Some(source));
         }
-        path.map(|path| Self::resolve(command, request.normalized_args, path))
-            .transpose()
+        path.map(|path| Self::resolve(command, path)).transpose()
     }
 }
 
@@ -8471,113 +8471,127 @@ mod tests {
     }
 
     #[test]
-    fn durable_review_test_stages_repository_and_runs_in_subdirectory() {
+    fn durable_review_stages_repository_and_runs_in_subdirectory() {
         use homeboy_core::test_support::run_git_fixture_command as git;
 
-        crate::test_support::with_isolated_home(|home| {
-            let root = home.path().join("monorepo");
-            let scope = Path::new("projects/plugins/example");
-            let component = root.join(scope);
-            let sibling = root.join("projects/packages/autoloader");
-            for directory in [&component, &sibling] {
-                std::fs::create_dir_all(directory).unwrap();
-                std::fs::write(directory.join("composer.json"), "{}").unwrap();
-            }
-            git(&root, &["init", "-q"]);
-            git(&root, &["add", "."]);
-            git(
-                &root,
-                &[
-                    "-c",
-                    "user.name=Test",
-                    "-c",
-                    "user.email=test@example.com",
-                    "commit",
-                    "-qm",
-                    "fixture",
-                ],
-            );
+        for (verb, explicit_path) in [
+            ("lint", false),
+            ("lint", true),
+            ("test", false),
+            ("test", true),
+        ] {
+            crate::test_support::with_isolated_home(|home| {
+                let root = home.path().join("monorepo");
+                let scope = Path::new("projects/plugins/example");
+                let component = root.join(scope);
+                let sibling = root.join("projects/packages/autoloader");
+                for directory in [&component, &sibling] {
+                    std::fs::create_dir_all(directory).unwrap();
+                    std::fs::write(directory.join("composer.json"), "{}").unwrap();
+                }
+                std::fs::write(component.join("homeboy.json"), r#"{"id":"example"}"#).unwrap();
+                git(&root, &["init", "-q"]);
+                git(&root, &["add", "."]);
+                git(
+                    &root,
+                    &[
+                        "-c",
+                        "user.name=Test",
+                        "-c",
+                        "user.email=test@example.com",
+                        "commit",
+                        "-qm",
+                        "fixture",
+                    ],
+                );
 
-            let remote = home.path().join("runner-workspaces");
-            std::fs::create_dir(&remote).unwrap();
-            crate::create(
-                &json!({"id": "lab-1", "kind": "local", "workspace_root": remote}).to_string(),
-                false,
-            )
-            .unwrap();
-            let args = [
-                "homeboy",
-                "review",
-                "test",
-                "--path",
-                scope.to_str().unwrap(),
-            ]
-            .map(str::to_string);
-            let command = homeboy_core::lab_routing::lab_offload_command_from_contract(
-                homeboy_core::lab_contract::LabCommandContract::portable(
-                    "review test",
-                    None,
+                let remote = home.path().join("runner-workspaces");
+                std::fs::create_dir(&remote).unwrap();
+                crate::create(
+                    &json!({"id": "lab-1", "kind": "local", "workspace_root": remote}).to_string(),
                     false,
-                    &[],
-                ),
-                Vec::new(),
-            );
-            let run_id = "durable-scoped-review";
-            submit_recipe_run(run_id);
-            let identity = crate::generic_lab_replay_artifact_identity_for_runner("lab-1", &root)
-                .expect("attest the repository, not the review subdirectory");
-            let request = LabOffloadRequest {
-                source_path: Some(&component),
-                expected_source_snapshot_identity: Some(&identity),
-                require_controller_git_bundle: false,
-                job_overrides: Default::default(),
-                ..recipe_request(Some(command), &args, HashMap::new())
-            };
-            persist_lab_staging_recipe(run_id, "lab-1", &request).unwrap();
-            let request =
-                LabStagingExecutionRequest::from(load_lab_staging_recipe(run_id).unwrap());
-            assert_eq!(
-                request.recipe.source_path.as_deref(),
-                Some(root.canonicalize().unwrap().as_path())
-            );
-            assert_eq!(request.recipe.review_subdirectory.as_deref(), Some(scope));
-            let mut checkpoint = LabStagingCheckpoint::initial(&envelope());
-            checkpoint.phase = LabStagingPhase::AcceptedMaterializeWorkspace;
-            let (snapshot, workspace) = ProductionLabStagingOperations
-                .materialize_workspace(
-                    &request,
-                    &checkpoint,
-                    None,
-                    &LabStagingCancellationToken::default(),
                 )
-                .expect("durable controller workspace materialization");
-            checkpoint.phase = LabStagingPhase::MaterializeRuntime;
-            checkpoint.source_snapshot_id = Some(snapshot);
-            checkpoint.workspace_id = Some(workspace);
-            let workspace = ProductionLabStagingOperations::durable_workspace(&request).unwrap();
-            workspace.payload.validate(&request, &checkpoint).unwrap();
-            let cwd = workspace.payload.command_cwd().unwrap();
-            let staged_root = Path::new(&workspace.payload.remote_cwd);
-            assert!(staged_root
-                .join("projects/packages/autoloader/composer.json")
-                .is_file());
-            assert_eq!(Path::new(&cwd), staged_root.join(scope));
-            let command: Vec<String> =
-                serde_json::from_value(workspace.payload.stage["command"].clone()).unwrap();
-            let path = command.windows(2).find(|args| args[0] == "--path").unwrap();
-            let output = std::process::Command::new("sh")
-                .args([
-                    "-eu",
-                    "-c",
-                    "test \"$1\" = \"$(pwd -P)\"; test -f ../../packages/autoloader/composer.json",
-                    "review-fixture",
-                    &path[1],
-                ])
-                .current_dir(cwd)
-                .output()
                 .unwrap();
-            assert!(output.status.success(), "{output:?}");
-        });
+                let mut args = ["homeboy", "review", verb].map(str::to_string).to_vec();
+                if explicit_path {
+                    args.extend(["--path".to_string(), ".".to_string()]);
+                } else {
+                    args.push("example".to_string());
+                }
+                let label = if verb == "lint" {
+                    "review lint"
+                } else {
+                    "review test"
+                };
+                let command = homeboy_core::lab_routing::lab_offload_command_from_contract(
+                    homeboy_core::lab_contract::LabCommandContract::portable(
+                        label,
+                        None,
+                        false,
+                        &[],
+                    ),
+                    Vec::new(),
+                );
+                let run_id = "durable-scoped-review";
+                submit_recipe_run(run_id);
+                let identity =
+                    crate::generic_lab_replay_artifact_identity_for_runner("lab-1", &root)
+                        .expect("attest the repository, not the review subdirectory");
+                let request = LabOffloadRequest {
+                    source_path: Some(&component),
+                    expected_source_snapshot_identity: Some(&identity),
+                    require_controller_git_bundle: false,
+                    job_overrides: Default::default(),
+                    ..recipe_request(Some(command), &args, HashMap::new())
+                };
+                persist_lab_staging_recipe(run_id, "lab-1", &request).unwrap();
+                let request =
+                    LabStagingExecutionRequest::from(load_lab_staging_recipe(run_id).unwrap());
+                assert_eq!(
+                    request.recipe.source_path.as_deref(),
+                    Some(root.canonicalize().unwrap().as_path())
+                );
+                assert_eq!(request.recipe.review_subdirectory.as_deref(), Some(scope));
+                let mut checkpoint = LabStagingCheckpoint::initial(&envelope());
+                checkpoint.phase = LabStagingPhase::AcceptedMaterializeWorkspace;
+                let (snapshot, workspace) = ProductionLabStagingOperations
+                    .materialize_workspace(
+                        &request,
+                        &checkpoint,
+                        None,
+                        &LabStagingCancellationToken::default(),
+                    )
+                    .expect("durable controller workspace materialization");
+                checkpoint.phase = LabStagingPhase::MaterializeRuntime;
+                checkpoint.source_snapshot_id = Some(snapshot);
+                checkpoint.workspace_id = Some(workspace);
+                let workspace =
+                    ProductionLabStagingOperations::durable_workspace(&request).unwrap();
+                workspace.payload.validate(&request, &checkpoint).unwrap();
+                let cwd = workspace.payload.command_cwd().unwrap();
+                let staged_root = Path::new(&workspace.payload.remote_cwd);
+                assert!(staged_root
+                    .join("projects/packages/autoloader/composer.json")
+                    .is_file());
+                assert_eq!(Path::new(&cwd), staged_root.join(scope));
+                let command: Vec<String> =
+                    serde_json::from_value(workspace.payload.stage["command"].clone()).unwrap();
+                let path = command.windows(2).find(|args| args[0] == "--path");
+                assert_eq!(
+                    path.map(|pair| pair[1].as_str()),
+                    explicit_path.then_some(cwd.as_str())
+                );
+                assert!(Path::new(&cwd).join("homeboy.json").is_file());
+                let source: homeboy_core::source_snapshot::SourceSnapshot =
+                    serde_json::from_value(workspace.payload.stage["source_snapshot"].clone())
+                        .unwrap();
+                assert_eq!(
+                    source.local_path.as_deref(),
+                    root.canonicalize().unwrap().to_str()
+                );
+                assert_eq!(source.remote_path.as_deref(), staged_root.to_str());
+            });
+        }
     }
 
     fn durable_workspace_state(request: &LabStagingExecutionRequest) -> DurableLabWorkspaceStage {
