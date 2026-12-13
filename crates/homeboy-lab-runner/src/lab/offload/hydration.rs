@@ -199,13 +199,20 @@ impl<'a> HydrationRunIds<'a> {
 }
 
 fn hydration_runner_exec_options(
+    runner_id: &str,
     command: Vec<String>,
+    local_path: &Path,
     remote_path: &str,
     run_id: Option<String>,
 ) -> RunnerExecOptions {
     let mut options = RunnerExecOptions::raw_command(command)
         .with_cwd(remote_path)
         .without_evidence_mirror();
+    // Setup commands need the same controller-to-runner mapping as the hot
+    // command, including when the daemon rejects a missing package directory.
+    let mut source = homeboy_core::source_snapshot::existing_remote(runner_id, remote_path, None);
+    source.local_path = Some(local_path.display().to_string());
+    options.source_snapshot = Some(source);
     options.run_id = run_id;
     // Hydration children are generic runner executions, not agent-task handoffs.
     options.run_id_owns_generic_exec = options.run_id.is_some();
@@ -335,6 +342,7 @@ fn hydrate_workspace(
         return Ok(output);
     }
     let runner = crate::load(runner_id)?;
+    let source_root = deps::dependency_install_workspace_root(Path::new(local_path))?;
     let mut run_ids = HydrationRunIds::new(parent_run_id);
     if offline_only {
         let mut all_cached = true;
@@ -345,7 +353,9 @@ fn hydrate_workspace(
                 all_cached = false;
                 break;
             };
-            let options = hydration_runner_exec_options(argv, &cwd, run_ids.next()?);
+            let local_cwd = deps::dependency_install_step_workspace_root(&source_root, step)?;
+            let options =
+                hydration_runner_exec_options(runner_id, argv, &local_cwd, &cwd, run_ids.next()?);
             if exec_hydration(runner_id, options)?.1 != 0 {
                 all_cached = false;
                 break;
@@ -357,14 +367,12 @@ fn hydrate_workspace(
                 ..LabWorkspaceHydrationOutput::reused_prepared_cache(remote_path)
             });
         }
-        let local_workspace_root =
-            deps::dependency_install_workspace_root(std::path::Path::new(local_path))?;
         // Resolved inside the offline branch only: online hydration never
         // touches the controller package cache, so it keeps resolving nothing
         // it does not use.
         if let Some(package) = super::dependency_package::prepare_in_roots(
             homeboy_core::paths::PathRoots::from_environment()?.data(),
-            &local_workspace_root,
+            &source_root,
             &plan,
         )? {
             restore_controller_dependency_package(runner_id, remote_path, &package, &plan)?;
@@ -391,19 +399,18 @@ fn hydrate_workspace(
         ));
     }
 
-    let source_root = deps::dependency_install_workspace_root(std::path::Path::new(local_path))?;
     let mut steps = Vec::new();
     let mut cache_hits = 0;
     for plan_step in &plan {
         let command = runner_hydration_command(&plan_step.invocation)?;
         let component_root = dependency_root(remote_path, plan_step)?;
+        let package_root = deps::dependency_install_step_workspace_root(&source_root, plan_step)?;
         if let deps::DependencyInstallInvocation::Argv { argv } = &plan_step.invocation {
-            let package_root =
-                deps::dependency_install_step_workspace_root(&source_root, plan_step)?;
             if let Some(check) = deps::PackageManagerVersionCheck::for_install(argv, &package_root)
             {
                 check_runner_package_manager_version(
                     runner_id,
+                    &package_root,
                     &component_root,
                     &plan_step.provider_id,
                     &check,
@@ -413,7 +420,9 @@ fn hydrate_workspace(
         let wrapped = cache_command(&runner, plan_step, &command, false)?;
         let is_wrapped = wrapped.is_some();
         let options = hydration_runner_exec_options(
+            runner_id,
             wrapped.unwrap_or(command),
+            &package_root,
             &component_root,
             run_ids.next()?,
         );
@@ -835,11 +844,12 @@ fn exec_hydration(
 
 fn check_runner_package_manager_version(
     runner_id: &str,
+    local_package_root: &Path,
     package_root: &str,
     provider_id: &str,
     check: &deps::PackageManagerVersionCheck,
 ) -> Result<()> {
-    let options = RunnerExecOptions::raw_command(vec![
+    let command = vec![
         "sh".into(),
         "-c".into(),
         r#"# Yarn can use a project-pinned executable (Corepack or yarnPath).
@@ -850,9 +860,9 @@ trap 'rmdir -- "$probe_dir"' EXIT
             .into(),
         "homeboy-package-manager-version".into(),
         check.program.clone(),
-    ])
-    .with_cwd(package_root)
-    .without_evidence_mirror();
+    ];
+    let options =
+        hydration_runner_exec_options(runner_id, command, local_package_root, package_root, None);
     let (output, exit_code) = exec_hydration(runner_id, options)?;
     if let Some(mismatch) = check.mismatch(exit_code == 0, &output.stdout, &output.stderr) {
         return Err(Error::new(
@@ -1256,10 +1266,21 @@ mod tests {
     #[test]
     fn hydration_execution_ids_are_parent_scoped_and_own_generic_runner_exec_lifecycles() {
         let options = hydration_runner_exec_options(
+            "lab",
             vec!["fixture-tool".to_string(), "install".to_string()],
-            "/runner/workspace",
+            Path::new("/controller/monorepo/plugins/example"),
+            "/runner/workspace/plugins/example",
             Some(hydration_execution_run_id("attempt-1", 2)),
         );
+        let source = options
+            .source_snapshot
+            .as_ref()
+            .expect("daemon source mapping");
+        assert_eq!(
+            source.local_path.as_deref(),
+            Some("/controller/monorepo/plugins/example")
+        );
+        assert_eq!(source.remote_path.as_deref(), options.cwd.as_deref());
         let child = options.run_id.expect("parent-scoped hydration run id");
 
         assert!(is_hydration_execution_run_id("attempt-1", &child));
@@ -1268,7 +1289,9 @@ mod tests {
         assert!(options.run_id_owns_generic_exec);
         assert!(
             !hydration_runner_exec_options(
+                "lab",
                 vec!["fixture-tool".to_string()],
+                Path::new("/controller/workspace"),
                 "/runner/workspace",
                 None,
             )
