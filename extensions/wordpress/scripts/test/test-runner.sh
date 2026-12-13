@@ -478,6 +478,48 @@ homeboy_wordpress_require_standalone_core_root() {
     return 1
 }
 
+homeboy_wordpress_standalone_wp_cli() {
+    local php_bin="$1" shim_root_var="$2"
+    local wp_cli="${HOMEBOY_WP_CLI_BIN:-${EXTENSION_PATH}/vendor/wp-cli/wp-cli/bin/wp}"
+    local wp_php version first_line
+
+    if [ ! -f "$wp_cli" ] || [ ! -r "$wp_cli" ]; then
+        echo "WARNING: WP-CLI unavailable for standalone smokes: missing or unreadable ${wp_cli}. Leaving PATH unchanged without a managed wp; smokes that need WP-CLI may fail." >&2
+        return 0
+    fi
+
+    wp_php="$(type -P -- "$php_bin")" || return 1
+    # Smokes can change directories before invoking wp.
+    [[ "$wp_php" = /* ]] || wp_php="${PWD}/${wp_php}"
+    [[ "$wp_cli" = /* ]] || wp_cli="${PWD}/${wp_cli}"
+
+    local wp_temp_root
+    homeboy_runner_harness_temp_dir wp_temp_root || return 1
+    printf -v "$shim_root_var" '%s' "$wp_temp_root"
+    # Keep the harness ownership marker off PATH along with the rest of vendor/bin.
+    local shim_dir="${wp_temp_root}/bin"
+    mkdir "$shim_dir" || return 1
+    IFS= read -r -n 128 first_line < "$wp_cli" || true
+    {
+        printf '%s\n' '#!/usr/bin/env bash'
+        case "$first_line" in
+            '<?php'*|'#!'*php*)
+                # PHP/PHAR overrides need the interpreter explicitly.
+                printf 'exec %q %q "$@"\n' "$wp_php" "$wp_cli"
+                ;;
+            *)
+                # Composer's WP-CLI launcher is a shell script honoring WP_CLI_PHP.
+                printf 'export WP_CLI_PHP=%q\nexec %q "$@"\n' "$wp_php" "$wp_cli"
+                ;;
+        esac
+    } > "${shim_dir}/wp" || return 1
+    chmod +x "${shim_dir}/wp" || return 1
+
+    version="$("${shim_dir}/wp" --version 2>/dev/null)" || version=unknown
+    version="${version#WP-CLI }"
+    echo "  WP-CLI: ${wp_cli} (${version:-unknown})"
+}
+
 homeboy_wordpress_record_standalone_php_failure() {
     local rel_path="$1"
     local exit_code="$2"
@@ -501,13 +543,13 @@ homeboy_wordpress_run_standalone_php_smoke_files() {
     echo "  Backend: standalone-php"
 
     homeboy_wordpress_standalone_dependency_environment || return $?
-    local dependency_env=()
+    local smoke_env=()
     local dependency_index
     for dependency_index in "${!STANDALONE_DEPENDENCY_ENV_NAMES[@]}"; do
-        dependency_env+=("${STANDALONE_DEPENDENCY_ENV_NAMES[$dependency_index]}=${STANDALONE_DEPENDENCY_ENV_VALUES[$dependency_index]}")
+        smoke_env+=("${STANDALONE_DEPENDENCY_ENV_NAMES[$dependency_index]}=${STANDALONE_DEPENDENCY_ENV_VALUES[$dependency_index]}")
         echo "  Dependency: ${STANDALONE_DEPENDENCY_ENV_NAMES[$dependency_index]}=${STANDALONE_DEPENDENCY_ENV_VALUES[$dependency_index]}"
     done
-    dependency_env+=("HOMEBOY_WORDPRESS_DEPENDENCY_ROOTS_JSON=${STANDALONE_DEPENDENCY_ROOTS_JSON}")
+    smoke_env+=("HOMEBOY_WORDPRESS_DEPENDENCY_ROOTS_JSON=${STANDALONE_DEPENDENCY_ROOTS_JSON}")
 
     # The runner owns HOMEBOY_WORDPRESS_CORE_ROOT: set it from the resolved
     # tree, otherwise keep an inherited value out of the smoke environment.
@@ -523,19 +565,29 @@ homeboy_wordpress_run_standalone_php_smoke_files() {
     local core_env=(-u HOMEBOY_WORDPRESS_CORE_ROOT)
     if [ -n "$STANDALONE_WORDPRESS_CORE_ROOT" ]; then
         core_env=()
-        dependency_env+=("HOMEBOY_WORDPRESS_CORE_ROOT=${STANDALONE_WORDPRESS_CORE_ROOT}")
+        smoke_env+=("HOMEBOY_WORDPRESS_CORE_ROOT=${STANDALONE_WORDPRESS_CORE_ROOT}")
         echo "  WordPress core: ${STANDALONE_WORDPRESS_CORE_ROOT} (${STANDALONE_WORDPRESS_CORE_VERSION})"
+    fi
+    local shim_root=""
+    if ! homeboy_wordpress_standalone_wp_cli "$php_bin" shim_root; then
+        echo "ERROR: could not set up the managed WP-CLI shim for standalone smokes." >&2
+        homeboy_runner_harness_cleanup_path directory "$shim_root"
+        return 1
+    fi
+    if [ -n "$shim_root" ]; then
+        smoke_env+=("PATH=${shim_root}/bin${PATH:+:${PATH}}")
     fi
 
     while IFS= read -r smoke_file; do
         [ -n "$smoke_file" ] || continue
         if ! smoke_abs="$(homeboy_wordpress_rel_test_file "$smoke_file")"; then
             echo "ERROR: requested standalone PHP smoke file not found or outside the component: ${smoke_file}" >&2
+            homeboy_runner_harness_cleanup_path directory "$shim_root"
             return 2
         fi
         rel_path="$smoke_abs"
         echo "PHP_SMOKE_BEGIN:${rel_path}"
-        if env ${core_env[@]+"${core_env[@]}"} "${dependency_env[@]}" "$php_bin" "${PLUGIN_PATH}/${rel_path}"; then
+        if env ${core_env[@]+"${core_env[@]}"} "${smoke_env[@]}" "$php_bin" "${PLUGIN_PATH}/${rel_path}"; then
             echo "PHP_SMOKE_OK:${rel_path}"
             passed=$((passed + 1))
         else
@@ -550,6 +602,8 @@ homeboy_wordpress_run_standalone_php_smoke_files() {
             last_failure_exit="$exit_code"
         fi
     done <<< "$smoke_files_raw"
+    # The router can exec a PHPUnit backend, bypassing the EXIT trap.
+    homeboy_runner_harness_cleanup_path directory "$shim_root"
 
     echo "PHP_SMOKE_SUMMARY:passed=${passed} failed=${failed}"
     if [ "$failed" -gt 0 ] && [ -n "$STANDALONE_WORDPRESS_CORE_ERROR" ]; then
