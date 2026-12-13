@@ -55,27 +55,21 @@ pub fn direct_runner_capability_handshake(
             ancestry: LabRuntimeAncestry::Unknown,
         });
     };
-    let daemon_source = session
-        .homeboy_build_identity
-        .as_deref()
-        .and_then(build_commit)
-        .unwrap_or_default()
-        .to_string();
     let local_url = session.local_url.as_deref().ok_or_else(|| {
         crate::connection::admission_probe_unavailable("daemon_version", "session has no local URL")
     })?;
-    let (daemon_capabilities, daemon_contract_version) =
+    let (daemon_capabilities, daemon_contract_version, daemon_identity) =
         crate::daemon_http_lab_handoff_capabilities(local_url).map_err(|error| {
             crate::connection::admission_probe_unavailable("daemon_version", error)
         })?;
+    let daemon_identity = daemon_identity
+        .or_else(|| session.homeboy_build_identity.clone())
+        .unwrap_or_default();
     let daemon = LabRuntimeIdentity {
-        build_identity: session.homeboy_build_identity.clone().unwrap_or_default(),
         lab_contract_version: daemon_contract_version,
-        source_revision: daemon_source,
-        clean: !session
-            .homeboy_build_identity
-            .as_deref()
-            .is_some_and(|value| value.ends_with("-dirty")),
+        source_revision: build_commit(&daemon_identity).unwrap_or_default().to_string(),
+        clean: !daemon_identity.ends_with("-dirty"),
+        build_identity: daemon_identity,
     };
     let Some((runner_command, runner_command_capabilities)) = command_evidence else {
         return Ok(LabCapabilityHandshake {
@@ -126,6 +120,23 @@ pub(crate) fn capability_admission_error(
         require_exact_runner_version
     ));
     let ancestry = admission.provenance.ancestry;
+    if admission.rejection_code
+        == Some(homeboy_lab_contract::LabAdmissionRejection::DaemonCommandBuildMismatch)
+    {
+        let cause = admission.provenance.rejection_reason.as_deref().unwrap_or_default();
+        let remediation = runner_daemon_command_refresh(runner_id);
+        return Error::new(
+            ErrorCode::RunnerCapabilityMissing,
+            format!("Lab offload refused runner `{runner_id}`: {cause}. Run `{remediation}` before retrying."),
+            serde_json::json!({
+                "runner_id": runner_id,
+                "admission_cause_class": admission.rejection_code,
+                "rejection_code": admission.rejection_code,
+                "capability_admission": admission,
+                "next_command": remediation,
+            }),
+        ).with_hint(remediation);
+    }
     let (cause_class, cause, remediation) = if !admission.compatible {
         (
             if admission.rejection_code
@@ -179,6 +190,16 @@ pub(crate) fn capability_admission_error(
         }),
     )
     .with_hint(remediation)
+}
+
+/// Converge the two runner binaries to the controller release, without
+/// authorizing a downgrade. Unreleased builds may need runner dev-sync.
+pub fn runner_daemon_command_refresh(runner_id: &str) -> String {
+    format!(
+        "homeboy runner refresh-homeboy {} --ref v{}",
+        posix_quote_arg(runner_id),
+        homeboy_product_identity::product_version(),
+    )
 }
 
 fn build_commit(identity: &str) -> Option<&str> {

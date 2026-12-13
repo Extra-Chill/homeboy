@@ -1592,6 +1592,14 @@ admit the one recovery step a Cook needs (continue, regate, retry,
 reconcile, publish, or relaunch; a continue may first rearm a failed
 continuation, and a retry may replace a stale checkpoint).
 
+Direct SSH Lab admission refuses a runner when its daemon and `homeboy_path`
+report different Homeboy builds. If `diagnose` observes this skew on an attempt
+whose runner job succeeded but whose task result was not projected, it names
+both builds and prints a `homeboy runner refresh-homeboy` command. After
+refreshing, run `homeboy agent-task recover <id>` to reconcile the retained
+result from that same job, without submitting new provider work. If the result
+is no longer available, recovery stops rather than rerunning the provider.
+
 A Cook whose admission failed before materializing is relaunched from
 its recorded admission inputs under a fresh run id; the source records
 `recovered_by`, the relaunch records `recovered_from`, and a repeated

@@ -393,6 +393,13 @@ pub(crate) fn cook_recovery_step(inputs: &CookRecoveryInputs<'_>) -> CookRecover
     {
         return step;
     }
+    // Retained runner evidence can become readable after a refresh without
+    // changing any controller-local fingerprint.
+    if matches!(step, CookRecoveryStep::Reconcile)
+        && inputs.record.is_some_and(agent_task_lifecycle::retained_runner_result_needs_projection)
+    {
+        return step;
+    }
     // The operator can change this environment without changing candidate
     // identity. An unsuccessful probe must not fence the next recovery.
     if CookStatus::from_status(inputs.status) == Some(CookStatus::BlockedEnvironment)
@@ -436,7 +443,10 @@ format!(
             inputs.run_id
         ));
     }
-    if inputs.record.is_some_and(removed_runner_attempt) {
+    if inputs.record.is_some_and(|record| {
+        removed_runner_attempt(record)
+            || agent_task_lifecycle::retained_runner_result_needs_projection(record)
+    }) {
         return CookRecoveryStep::Reconcile;
     }
     if inputs.disconnected_runner && !inputs.pending_operator_feedback {
@@ -3080,7 +3090,20 @@ fn recover_cook_once(
                 }
                 performer.retry(run_id)?
             }
-            CookRecoveryStep::Reconcile => performer.reconcile(run_id)?,
+            CookRecoveryStep::Reconcile => {
+                let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
+                let mut record = store.read_record(run_id)?;
+                if agent_task_lifecycle::retained_runner_result_needs_projection(&record) {
+                    if !agent_task_lifecycle::recover_retained_runner_result_in_store(&store, &mut record)? {
+                        return Err(Error::internal_unexpected(format!(
+                            "No retained agent-task aggregate is available for {run_id}; no provider work was resubmitted"
+                        )));
+                    }
+                    (serde_json::json!({"run_id": run_id, "runner_result_projected": true}), 0)
+                } else {
+                    performer.reconcile(run_id)?
+                }
+            }
             CookRecoveryStep::Adopt { candidate_ref } => performer.adopt(run_id, candidate_ref)?,
             CookRecoveryStep::Relaunch => relaunch_unmaterialized_cook(&report.cook_id)?,
             CookRecoveryStep::Publish => {

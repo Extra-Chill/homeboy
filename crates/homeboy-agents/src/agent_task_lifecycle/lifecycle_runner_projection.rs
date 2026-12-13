@@ -50,7 +50,10 @@ pub(crate) fn project_terminal_runner_record(
     source: &homeboy_core::observation::RunRecord,
     persist: bool,
 ) -> Result<bool> {
-    if record.state().is_terminal() && !lost_observation_write(record) {
+    if record.state().is_terminal()
+        && !lost_observation_write(record)
+        && !retained_runner_result_needs_projection(record)
+    {
         return Ok(false);
     }
     let Some(value) = source.metadata_json.get("agent_task_run") else {
@@ -90,12 +93,16 @@ pub(crate) fn project_terminal_runner_record(
             None,
         ));
     }
-    if source
+    let aggregate_missing = source
         .metadata_json
         .get("agent_task_aggregate")
-        .is_none_or(Value::is_null)
-        && remote.state() != RunExecutionState::Succeeded
-    {
+        .is_none_or(Value::is_null);
+    if aggregate_missing && retained_runner_result_needs_projection(record) {
+        // The run resource may be incomplete while the exact job still has
+        // a usable result. Leave this projection for the event-log fallback.
+        return Ok(false);
+    }
+    if aggregate_missing && remote.state() != RunExecutionState::Succeeded {
         let evidence = json!({"source": "durable_runner_run_record", "run_id": source.id,
             "state": remote.state(), "source_finished_at": source.finished_at});
         if persist {
@@ -192,6 +199,53 @@ pub(crate) fn lost_observation_write(record: &AgentTaskRunRecord) -> bool {
         && record.metadata["pre_execution_failure"]["message"]
             .as_str()
             .is_some_and(crate::agent_task_service::is_store_contention_message)
+}
+
+/// A successful transport-only terminal record can still be missing its task result.
+pub fn retained_runner_result_needs_projection(record: &AgentTaskRunRecord) -> bool {
+    matches!(record.state(), RunExecutionState::Succeeded | RunExecutionState::Failed)
+        && record.totals.is_none()
+        && CookRunState::accepted_lab_handoff(record)
+        && runner_reported_success(record)
+        && record.runner_job_id().is_some_and(|job_id| {
+            record.runner_job_terminal().is_some_and(|terminal| terminal.belongs_to(job_id))
+        })
+}
+
+pub(crate) fn runner_reported_success(record: &AgentTaskRunRecord) -> bool {
+    record.metadata["runner_job_status"] == "succeeded"
+        && record
+            .runner_job_terminal()
+            .is_some_and(|terminal| terminal.result_exit_succeeded())
+}
+
+/// Reproject the previously accepted job, never submit another job.
+pub(crate) fn recover_retained_runner_result_in_store(
+    store: &AgentTaskLifecycleStore,
+    record: &mut AgentTaskRunRecord,
+) -> Result<bool> {
+    if !retained_runner_result_needs_projection(record) {
+        return Ok(false);
+    }
+    if project_persisted_terminal_runner_events_in_store(store, record)?
+        || super::lab_handoff_reconciliation::observe_terminal_runner_record_in_store(
+            store, record, true,
+        )?
+    {
+        return Ok(true);
+    }
+    let (Some(runner_id), Some(job_id)) = (record.runner_id(), record.runner_job_id()) else {
+        return Ok(false);
+    };
+    let snapshot = super::runner_continuation::with_runner_continuation(|provider| {
+        provider.runner_job_log_snapshot(runner_id, job_id)
+    })?;
+    if snapshot.job.status != homeboy_core::api_jobs::JobStatus::Succeeded {
+        return Ok(false);
+    }
+    project_terminal_runner_result_in_store(store, &record.run_id, &snapshot)?;
+    *record = store.read_record(&record.run_id)?;
+    Ok(record.totals.is_some())
 }
 
 /// Relay live daemon progress through the canonical snapshot projection.

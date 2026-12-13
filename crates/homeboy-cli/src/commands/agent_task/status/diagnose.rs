@@ -173,6 +173,10 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
     if let Some(diagnostic) = build_skew.clone() {
         nested_reasons.insert(0, diagnostic);
     }
+    let daemon_command_skew = (aggregate.is_none()
+        && agent_task_lifecycle::retained_runner_result_needs_projection(&record))
+        .then(|| diagnose_daemon_command_skew(&record))
+        .flatten();
     let gate_failure = recorded_gate_failure(&record);
     nested_reasons.extend(gate_failure.as_ref().map(gate_failure_diagnostic));
     let mut ranked_reasons = ranked_diagnostics(nested_reasons);
@@ -306,6 +310,9 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
     // reported". A Cook stopped short of publication without a recorded
     // failure is explained by its verdict, not reported as "no root cause".
     let verdict_reason = verdict.as_ref().and_then(|verdict| verdict.reason.clone());
+    if let Some(skew) = daemon_command_skew.as_ref() {
+        ranked_reasons.insert(0, skew.clone());
+    }
     let primary_diagnostic = (!baseline_stop).then(|| ranked_reasons.first()).flatten();
     let (diagnosis_outcome, summary) = match (primary_diagnostic, verdict_reason) {
         // An `internal.unexpected` root cause is a classification diagnose
@@ -671,6 +678,29 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
     preserve_controller_owner_placement_with_prefix(&mut value, run_id, &recovery_prefix);
     value["placement"] = json!(placement);
     attach_verify_ci(&mut value, run_id);
+    if let Some(skew) = daemon_command_skew {
+        let refresh = skew.data["next_command"].as_str().expect("refresh command");
+        let recover = agent_task_service::cook_recover_command_for_record(&record, run_id);
+        let description = "Refresh the runner to align its daemon and homeboy_path before recovering the retained result";
+        value["summary"] = json!(format!(
+            "{}; run `{refresh}`, then `{recover}`",
+            skew.message
+        ));
+        value["next_action"] = json!({"description": description, "command": refresh});
+        value["next_action_basis"] = json!(DIAGNOSE_ACTION_BASIS_DIAGNOSIS);
+        value["next_commands"] = json!([refresh, recover]);
+        attach_actionable_metadata(
+            &mut value,
+            CommandActionableMetadata {
+                run: Some(diagnose_run_ref(&record, record.runner_id())),
+                next_actions: vec![
+                    CommandNextAction::new(description, refresh),
+                    CommandNextAction::new("Recover the retained result after refresh", recover),
+                ],
+                ..Default::default()
+            },
+        );
+    }
     if let Some(line) = waiting_line {
         value["summary"] = json!(line);
     }
@@ -880,6 +910,38 @@ fn attach_verify_ci(value: &mut Value, run_id: &str) {
         }
     }
     value["verify_ci"] = ci;
+}
+
+fn diagnose_daemon_command_skew(record: &AgentTaskRunRecord) -> Option<CollectedDiagnostic> {
+    use homeboy::runner::{self, runners, RunnerTunnelMode};
+
+    let runner_id = record.runner_id()?.to_owned();
+    let task_id = record.run_id.clone();
+    // This exceptional terminal case needs both an SSH probe and a daemon
+    // version read. Keep the combined wait bounded independently of status.
+    bounded_diagnostic_probe(std::time::Duration::from_secs(2), move || {
+        let config = runner::load(&runner_id).ok()?;
+        let status = runner::persisted_status(&runner_id).ok()?;
+        if status.session.as_ref()?.mode != RunnerTunnelMode::DirectSsh || !status.connected {
+            return None;
+        }
+        let command = config.settings.homeboy_path.as_deref()?;
+        let handshake = runners::runner_capability_handshake(&config, &status, command).ok()?;
+        let (daemon, command) = handshake.daemon_command_skew()?;
+        Some(CollectedDiagnostic {
+            task_id,
+            class: "homeboy.daemon_command".into(),
+            message: format!("Runner `{runner_id}` daemon Homeboy {daemon} differs from homeboy_path Homeboy {command}"),
+            source: "runner_version_probe".into(),
+            data: json!({
+                "runner_id": runner_id,
+                "daemon_build_identity": daemon,
+                "homeboy_path_build_identity": command,
+                "next_command": runners::runner_daemon_command_refresh(&runner_id),
+            }),
+        })
+    })
+    .flatten()
 }
 
 fn diagnose_runner_readiness(runner_id: &str) -> Value {
