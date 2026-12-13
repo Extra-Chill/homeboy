@@ -81,6 +81,7 @@ pub fn cook_scoped_lint_gate(program: &str) -> Option<String> {
 pub fn scope_plain_lint_gates(
     verify: &mut [String],
     private_verify: &mut [String],
+    repro: &[String],
     input_sources: &mut [AgentTaskGateInputSource],
 ) -> Vec<(String, String)> {
     let mut rewrites = Vec::new();
@@ -89,6 +90,10 @@ pub fn scope_plain_lint_gates(
         (AgentTaskGateVisibility::Private, private_verify),
     ] {
         for program in programs.iter_mut() {
+            // A repro must run the same check that failed at admission.
+            if visibility == AgentTaskGateVisibility::Visible && repro.contains(program) {
+                continue;
+            }
             let Some(scoped) = cook_scoped_lint_gate(program) else {
                 continue;
             };

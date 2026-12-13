@@ -726,7 +726,8 @@ impl VerifyGateOptions {
     }
 
     /// Run every repro gate as a visible candidate gate too. Idempotent, so a
-    /// reconstructed recipe that already carries them is unchanged.
+    /// reconstructed recipe that already carries them is unchanged. Keep the
+    /// declarations in `repro` to identify the copies before command binding.
     pub fn include_repro_in_candidate_gates(&mut self) {
         for command in &self.repro {
             if !self.verify.contains(command) {
@@ -1120,6 +1121,9 @@ pub struct AgentTaskGateReport {
     /// downstream consumers do not have to infer skipped work from a missing row.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skip_reason: Option<AgentTaskGateSkipReason>,
+    /// This visible gate is the candidate copy of an admission repro.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) repro_candidate: bool,
     /// The same command's result against the immutable base when candidate
     /// adoption needs to distinguish inherited failures from regressions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2012,6 +2016,7 @@ impl AgentTaskGateReport {
             test_result: None,
             cargo_selection: None,
             skip_reason: None,
+            repro_candidate: false,
             baseline_comparison: None,
             baseline_status: None,
             candidate_checkout: None,
@@ -2088,6 +2093,7 @@ impl AgentTaskGateReport {
             test_result: None,
             cargo_selection: None,
             skip_reason: Some(skip_reason),
+            repro_candidate: false,
             baseline_comparison: None,
             baseline_status: None,
             candidate_checkout: None,
@@ -2213,7 +2219,8 @@ impl AgentTaskGateReport {
         // policy failures, even when the base has the same bad configuration.
         // A stalled dependency setup never reached a candidate verdict, so an
         // identical stall on the baseline proves nothing about either (#17423).
-        if self.setup_stalled()
+        if self.repro_candidate
+            || self.setup_stalled()
             || !self.failure_evidence.as_ref().is_some_and(|evidence| {
                 evidence.classification == AgentTaskGateFailureClassification::CandidateCode
             })

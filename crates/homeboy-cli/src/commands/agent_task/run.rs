@@ -132,6 +132,7 @@ pub(super) fn apply_component_lint_gate(
     for (declared, scoped) in homeboy::agents::agent_task_gate::lint_scope::scope_plain_lint_gates(
         &mut gates.verify,
         &mut gates.private_verify,
+        &[], // Repro gates are not copied into `verify` until admission.
         &mut gates.input_sources,
     ) {
         for (_, command) in &mut gates.verify_weight {
