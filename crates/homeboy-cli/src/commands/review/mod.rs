@@ -230,7 +230,8 @@ pub struct ReviewAiArgs {
     pub preflight_only: bool,
 }
 
-const REVIEW_SCOPED_LAB_UNSUPPORTED_REASON: &str = "Scoped review runs stay local because their lint and test substeps use changed-file scopes that are not represented consistently in the current Lab portability contract yet.";
+const REVIEW_CHANGED_ONLY_LAB_UNSUPPORTED_REASON: &str =
+    "--changed-only reviews stay local because their scope is the uncommitted working-tree diff.";
 
 impl ReviewArgs {
     /// Project parent-first and action-first options into one action-aware
@@ -392,7 +393,7 @@ impl ReviewArgs {
                 self.command
                     .as_ref()
                     .map_or(REVIEW_LAB_LABEL, ReviewCommand::lab_label),
-                REVIEW_SCOPED_LAB_UNSUPPORTED_REASON,
+                REVIEW_CHANGED_ONLY_LAB_UNSUPPORTED_REASON,
             ));
         }
         if let Some(command) = &self.command {
@@ -411,18 +412,14 @@ impl ReviewArgs {
                     &args.comp,
                     &args.changed.since,
                 )),
-                ReviewCommand::Batch(_) | ReviewCommand::Build(_) | ReviewCommand::Ci(_) => Some(LabCommandContract::local_only(
+                ReviewCommand::Batch(args) => Some(args.lab_contract()),
+                ReviewCommand::Build(_) | ReviewCommand::Ci(_) => Some(LabCommandContract::local_only(
                     command.lab_label(),
                     "this nested review subcommand has no portable Lab contract",
                 )),
             };
         }
-        if self.changed.changed_since().is_some() || self.changed.changed_only {
-            Some(LabCommandContract::local_only(
-                REVIEW_LAB_LABEL,
-                REVIEW_SCOPED_LAB_UNSUPPORTED_REASON,
-            ))
-        } else if self.baseline_args.ratchet {
+        if self.baseline_args.ratchet {
             Some(LabCommandContract::local_only(
                 REVIEW_LAB_LABEL,
                 "review ratchets write source-owned baseline state on the controller",
@@ -2114,6 +2111,34 @@ mod tests {
             .project_effective_child_args()
             .expect("review child projection should succeed");
         review
+    }
+
+    #[test]
+    fn review_lab_contracts_keep_host_owned_modes_local() {
+        use homeboy_core::lab_contract::LabCommandPortability;
+
+        for (flags, reason_fragment) in [
+            (&["--changed-only"][..], "uncommitted working-tree diff"),
+            (
+                &["--changed-since=origin/main", "--ai"][..],
+                "AI review provider",
+            ),
+            (
+                &["--changed-since=origin/main", "--ratchet"][..],
+                "baseline state",
+            ),
+        ] {
+            let argv = ["homeboy", "review", "fixture"]
+                .into_iter()
+                .chain(flags.iter().copied())
+                .collect::<Vec<_>>();
+            let contract = projected_review(&argv).lab_contract().unwrap();
+            assert!(
+                matches!(contract.portability, LabCommandPortability::LocalOnly(reason)
+                if reason.contains(reason_fragment)),
+                "{argv:?}: {contract:?}"
+            );
+        }
     }
 
     /// `review test <component>` offloaded to a Lab runner must declare the

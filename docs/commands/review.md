@@ -50,18 +50,28 @@ command** for agents. Run it through normal/Lab routing — never with
 debugging aids, not proof. See
 [Release-gate proof: canonical non-local command path](../operations/release-gate-proof-path.md).
 
+Use `homeboy review <component> --changed-since <ref> --runner <lab>` to
+select a Lab runner explicitly. Lab resolves the ref in the controller
+checkout and stages the base commit with the candidate for both gates.
+`--changed-only` stays local because it scopes to uncommitted working-tree
+changes. `--ai` and `--ratchet` also stay local.
+
 ## Combined PR gate
 
 `homeboy review batch --prs 18,7,42` fetches the target and the numbered PR
 heads from one Git remote (`origin` by default). It targets the remote's default
 branch unless you name a branch with `--target`. Homeboy pins those commits for
-the whole run, then merges the heads in the order listed into a disposable local
+the whole run, then merges the heads in the order listed into a disposable
 checkout. It never lands the PRs or changes the source checkout.
+
+Use `--runner <lab>` to run the whole batch on Lab, including the fetch, merges,
+and gate probes. The Git remote must be available and readable from the runner's
+checkout; a controller-only remote or credentials are not forwarded.
 
 Homeboy runs the component's `default_verify_gates` from its directory in the
 combined checkout, binding `__HOMEBOY_COOK_BASE_SHA__` to the target SHA. If no
 commands are declared, it uses the standard full `review` lint and test run.
-Run this only for PRs and gate commands you trust to execute on your machine.
+Run this only for PRs and gate commands you trust to execute on the selected host.
 
 A passing batch runs the gate set once. After a failure, Homeboy checks the
 unmodified target and bisects ordered prefixes to find a passing prefix followed
