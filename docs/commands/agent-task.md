@@ -1839,12 +1839,14 @@ the existing record (`created: false`).
 Use `cook-feedback <cook-id> --verify '<command>'` or `--verify-file <path>`
 to replace the public gates, with or without a finding. Homeboy validates the
 replacement before queuing it and records the old and new commands and the
-amendment time in review evidence. When the retained candidate is blocked by
-its gates, the feedback worker re-gates that candidate without a new provider
-attempt. Later attempts use the amended public gates too.
+amendment time in review evidence. With no finding, the feedback worker
+re-gates a retained candidate blocked by its gates without starting a new
+provider attempt. With a finding, the rework uses the amended gates.
 
 An in-flight attempt can pick up the finding at dispatch. Otherwise the queued
-continuation retries with backoff while another attempt owns the Cook. For
+continuation waits with backoff while another attempt owns the Cook. On a
+terminal Cook, it requests a fresh feedback attempt rather than replaying the
+previous attempt, even if that attempt stopped on a red baseline. For
 published work, recovery checks that the PR is still open and reworks its
 existing branch, preserving the issue context, destination and publication
 recipe. Submitted CI and review findings start an operator-feedback rework,
@@ -1852,8 +1854,10 @@ not a replay of the previous attempt's gate-repair baseline. A feedback attempt
 that fails before provider execution can still be replaced in the same budget
 slot. Normal gates and publication apply. A queued
 receipt confirms storage, not that GitHub accepted the rework or that another
-attempt has started. If continuation admission refuses the finding, the
-feedback ledger retains the reason and time alongside its key. `agent-task
+attempt has started. The continuation waits for the finding to be consumed.
+If admission is refused, the successor finishes without consuming it, or the
+24-hour delivery window expires, the finding becomes `stale` with a reason.
+The continuation job fails and its work intent records the error. `agent-task
 status` and `agent-task diagnose <cook>` show the refusal, and `agent-task ship`
 blocks a child waiting on that repair instead of waiting for its timeout.
 

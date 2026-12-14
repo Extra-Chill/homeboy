@@ -241,9 +241,12 @@ impl CookFeedbackStore {
                 .iter_mut()
                 .find(|item| item.idempotency_key == key && item.state == FeedbackState::Pending)
             {
+                let reason = homeboy_core::redaction::redact_string(reason);
+                feedback.state = FeedbackState::Stale;
+                feedback.stale_reason = Some(reason.clone());
                 feedback.continuation_refusal = Some(FeedbackContinuationRefusal {
                     run_id: run_id.to_owned(),
-                    reason: homeboy_core::redaction::redact_string(reason),
+                    reason,
                     refused_at: Utc::now().to_rfc3339(),
                 });
                 self.persist(&document)?;
@@ -634,7 +637,7 @@ pub fn feedback_delivery(
 }
 
 /// The attempt's recorded failure, bounded for a one-line blocker.
-fn attempt_diagnostic(record: &AgentTaskRunRecord) -> String {
+pub(crate) fn attempt_diagnostic(record: &AgentTaskRunRecord) -> String {
     let recorded = ["pre_execution_failure", "transport_follow_up_failure"]
         .into_iter()
         .find_map(|key| {

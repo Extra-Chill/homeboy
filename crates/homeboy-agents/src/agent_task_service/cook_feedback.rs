@@ -171,8 +171,20 @@ fn record_feedback(
     let mut result = receipt(&feedback, created);
     if feedback.state == FeedbackState::Pending {
         if queue {
-            let id = super::cook_feedback_work::enqueue(&lifecycle, &feedback, gates)?;
-            result["recovery"] = json!({"intent_id": id, "status": "queued"});
+            match super::cook_feedback_work::enqueue(&lifecycle, &feedback, gates) {
+                Ok(id) => result["recovery"] = json!({"intent_id": id, "status": "queued"}),
+                Err(error) => {
+                    if created {
+                        store.record_continuation_refusal(
+                            cook_id,
+                            &key,
+                            &index.latest_run_id,
+                            &error.message,
+                        )?;
+                    }
+                    return Err(error);
+                }
+            }
         } else {
             // Explicit `recover` repair retains its existing synchronous
             // reservation and successor receipt contract.

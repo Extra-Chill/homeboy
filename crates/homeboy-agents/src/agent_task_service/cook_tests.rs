@@ -12278,6 +12278,118 @@ fn gate_feedback_refused_successor_leaves_cook_regateable() {
     });
 }
 
+fn record_baseline_red_promotion(
+    store: &AgentTaskLifecycleStore,
+    run_id: &str,
+) -> AgentTaskPromotionReport {
+    let mut promotion = persisted_promotion_for_attempt(run_id).unwrap().unwrap();
+    let base = promotion.verified_base.as_ref().unwrap().sha.clone();
+    let gate = &mut promotion.deterministic_gates[0];
+    gate.status = crate::agent_task_gate::AgentTaskGateStatus::AcceptedInheritedFailure;
+    gate.baseline_comparison = Some(crate::agent_task_gate::AgentTaskGateBaselineComparison {
+        base_ref: base,
+        exit_code: 101,
+        failure_fingerprint: "zero-tests".into(),
+        matches_candidate_failure: true,
+        result: crate::agent_task_gate::AgentTaskGateDifferentialResult::BaselineRed,
+        diagnostic: None,
+        failure_attribution: None,
+    });
+    promotion.normalize_gate_outcome();
+    assert!(promotion.blocked_only_by_baseline_red());
+    store
+        .record_promotion(run_id, serde_json::to_value(&promotion).unwrap())
+        .unwrap();
+    promotion
+}
+
+#[test]
+fn baseline_red_feedback_starts_a_new_attempt_and_fails_if_not_delivered() {
+    use crate::agent_task_feedback::{CookFeedbackStore, FeedbackState};
+    use crate::agent_task_service::{
+        cook_feedback_work::advance_feedback, submit_cook_feedback, CookFeedbackSubmission,
+        CookRecoveryStep, WorkJobStep,
+    };
+
+    with_corrected_gate_failure(false, |options, _| {
+        let cook_id = &options.identity.cook_id;
+        let source = &options.identity.initial_run_id;
+        let lifecycle = test_lifecycle_store();
+        let recipes = CookRecipeStore::for_lifecycle_store(&lifecycle);
+        let mut recipe = recipes.load_recipe(cook_id).unwrap();
+        recipe.retry_budget["max_attempts"] = serde_json::json!(2);
+        recipes.persist_recipe(&recipe).unwrap();
+        record_baseline_red_promotion(&lifecycle, source);
+        assert!(lifecycle.read_run_state(source).unwrap().is_terminal());
+        assert!(matches!(
+            crate::agent_task_service::plan_cook_recovery(cook_id)
+                .unwrap()
+                .step,
+            CookRecoveryStep::BaselineRed { .. }
+        ));
+
+        let receipt = submit_cook_feedback(CookFeedbackSubmission {
+            cook_id: cook_id.clone(),
+            candidate: None,
+            author: "reviewer".into(),
+            source: "review".into(),
+            text: "Address the review".into(),
+            idempotency_key: None,
+        })
+        .unwrap();
+        let intent_id = receipt["recovery"]["intent_id"].as_str().unwrap();
+        let observation = lifecycle.open_observation_initialized().unwrap();
+        observation
+            .acknowledge_work_intent(intent_id, &serde_json::json!({"job_id": "feedback-job"}))
+            .unwrap();
+        let WorkJobStep::Continue {
+            checkpoint,
+            progress,
+            ..
+        } = advance_feedback(published_review_feedback::feedback_work(&receipt)).unwrap()
+        else {
+            panic!("reserving an attempt must not complete the feedback job");
+        };
+        let successor = progress["run_id"].as_str().unwrap();
+        assert_ne!(successor, source);
+        assert_eq!(
+            lifecycle.read_cook_index(cook_id).unwrap().latest_run_id,
+            successor
+        );
+        let recipe = load_recipe(cook_id).unwrap();
+        assert_eq!(
+            recipe.attempts.last().unwrap().plan.tasks[0].inputs["cook_loop"]["operator_feedback"],
+            true
+        );
+
+        // The successor terminates before the provider receives the finding.
+        agent_task_lifecycle::rewrite_record_for_test(successor, |record| {
+            record.set_state_for_test(RunExecutionState::Failed);
+        })
+        .unwrap();
+        let Err(error) = advance_feedback(checkpoint) else {
+            panic!("undelivered feedback must fail the continuation job");
+        };
+        let feedback = CookFeedbackStore::new(lifecycle.data_root())
+            .list(cook_id)
+            .unwrap();
+        assert_eq!(feedback[0].state, FeedbackState::Stale);
+        assert_eq!(
+            feedback[0].stale_reason.as_deref(),
+            Some(error.message.as_str())
+        );
+        let last_error: String = rusqlite::Connection::open(observation.database_path())
+            .unwrap()
+            .query_row(
+                "SELECT last_error FROM control_plane_work_intents WHERE id = ?1",
+                [intent_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(last_error, error.message);
+    });
+}
+
 /// #20291: a candidate blocked only by a gate that fails the same way on the
 /// immutable base reports `gate_baseline_red` on every read surface, names
 /// the replacement-gate regate as its next step, and refuses a bare
@@ -12293,24 +12405,7 @@ fn baseline_red_candidate_refuses_bare_recover_and_publishes_with_replacement_ga
         let cook = &options.identity.cook_id;
         let run = &options.identity.initial_run_id;
         let store = test_lifecycle_store();
-        let mut promotion = persisted_promotion_for_attempt(run).unwrap().unwrap();
-        let base = promotion.verified_base.as_ref().unwrap().sha.clone();
-        let gate = &mut promotion.deterministic_gates[0];
-        gate.status = crate::agent_task_gate::AgentTaskGateStatus::AcceptedInheritedFailure;
-        gate.baseline_comparison = Some(crate::agent_task_gate::AgentTaskGateBaselineComparison {
-            base_ref: base,
-            exit_code: 101,
-            failure_fingerprint: "zero-tests".to_string(),
-            matches_candidate_failure: true,
-            result: crate::agent_task_gate::AgentTaskGateDifferentialResult::BaselineRed,
-            diagnostic: None,
-            failure_attribution: None,
-        });
-        promotion.normalize_gate_outcome();
-        assert!(promotion.blocked_only_by_baseline_red());
-        store
-            .record_promotion(run, serde_json::to_value(&promotion).unwrap())
-            .unwrap();
+        let promotion = record_baseline_red_promotion(&store, run);
 
         // Every read surface names `gate_baseline_red` and the regate with
         // replacement gates, never a bare `recover`.
@@ -20495,7 +20590,7 @@ mod published_review_feedback {
 
     const PR: &str = "https://github.com/example/fixture/pull/7";
 
-    fn feedback_work(receipt: &Value) -> Value {
+    pub(super) fn feedback_work(receipt: &Value) -> Value {
         let id = receipt["recovery"]["intent_id"]
             .as_str()
             .expect("queued intent");
@@ -20511,6 +20606,9 @@ mod published_review_feedback {
     pub(super) fn dispatch_feedback(receipt: &Value) -> Value {
         match advance_feedback(feedback_work(receipt)).unwrap() {
             WorkJobStep::Complete(report) => report,
+            WorkJobStep::Continue { progress, .. } if progress["step"]["kind"] == "retry" => {
+                progress
+            }
             WorkJobStep::Continue { .. } => panic!("terminal source should admit rework"),
         }
     }

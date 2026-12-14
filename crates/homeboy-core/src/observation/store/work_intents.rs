@@ -203,6 +203,18 @@ impl ObservationStore {
         Ok(())
     }
 
+    /// Record failure of the work itself, independently of its scheduling ACK.
+    /// The job can fail before the scheduler has persisted that receipt.
+    pub fn record_work_intent_error(&self, id: &str, error: &str) -> Result<()> {
+        self.connection
+            .execute(
+                "UPDATE control_plane_work_intents SET last_error = ?2 WHERE id = ?1",
+                params![id, crate::redaction::redact_string(error)],
+            )
+            .map_err(sqlite_error("record work intent error"))?;
+        Ok(())
+    }
+
     /// Settle the outbox only after the daemon accepted the idempotent job.
     /// Repeating a receipt is harmless; conflicting receipts fail closed.
     pub fn acknowledge_work_intent(&self, id: &str, receipt: &Value) -> Result<()> {
