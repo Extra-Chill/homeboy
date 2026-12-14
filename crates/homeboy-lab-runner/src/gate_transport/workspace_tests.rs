@@ -276,6 +276,181 @@ fn baseline_and_two_gates_reuse_one_base_and_refuse_drift() {
     });
 }
 
+#[cfg(unix)]
+#[test]
+fn gate_tree_seeds_pushed_commits_and_falls_back_for_an_unavailable_origin() {
+    use homeboy_engine_primitives::phase_timing::{replace_sink, PhaseStatus};
+    use std::sync::{Arc, Mutex};
+
+    crate::test_support::with_isolated_home(|home| {
+        let runner_root = tempfile::tempdir().unwrap();
+        let controller = tempfile::tempdir().unwrap();
+        local_runner(runner_root.path());
+        let repo = controller.path();
+        let git = |args: &[&str]| homeboy_test_support::git::run(repo, args);
+        let commit = |content: &str| {
+            fs::write(repo.join("content"), content).unwrap();
+            git(&["add", "content"]);
+            git(&["commit", "-qm", content]);
+            homeboy_core::git::run_git_trimmed(repo, &["rev-parse", "HEAD"]).unwrap()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.name", "Homeboy Test"]);
+        git(&["config", "user.email", "test@homeboy.invalid"]);
+        let origin = "git@seed.example:fixture.git";
+        let key = homeboy_engine_primitives::content_hash::sha256_hex(origin.as_bytes());
+        let warm_cache = runner_root.path().join(format!(
+            "_lab_workspaces/.homeboy-git-cache/{}.git",
+            &key[..16]
+        ));
+        let warm_cache_git = warm_cache.to_str().unwrap();
+        fs::create_dir_all(warm_cache.parent().unwrap()).unwrap();
+        commit("older history already cached by the runner");
+        git(&["clone", "--bare", ".", warm_cache_git]);
+        let base = commit("pushed base");
+        let upstream = home.path().join("upstream.git");
+        git(&["clone", "--bare", ".", upstream.to_str().unwrap()]);
+        commit("local candidate");
+        fs::write(repo.join("content"), "dirty candidate").unwrap();
+
+        // Use the actual Git SSH transport and refspecs without opening any
+        // connections. The SSH fixture either serves the bare repo or fails.
+        let ssh = home.path().join("seed-ssh");
+        let trace = home.path().join("seed-trace");
+        fs::write(
+            &ssh,
+            concat!(
+                "#!/bin/sh\n",
+                "test \"$GIT_TERMINAL_PROMPT\" = 0 || exit 1\n",
+                "printf '%s\\n' \"$1\" >> \"$SEED_TRACE\"\n",
+                "test \"$1\" != git@unavailable.example || exit 1\n",
+                "exec git upload-pack \"$SEED_UPSTREAM\"\n",
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700)).unwrap();
+        // with_isolated_home runs this test in its own process.
+        std::env::set_var(
+            "GIT_SSH_COMMAND",
+            homeboy_core::error::posix_quote_arg(ssh.to_str().unwrap()),
+        );
+        std::env::set_var("GIT_SSH_VARIANT", "simple");
+        std::env::set_var("SEED_TRACE", &trace);
+        std::env::set_var("SEED_UPSTREAM", &upstream);
+        std::env::set_var("HOMEBOY_PRIVATE_PROXIED_SOURCE_HOSTS", "private.example");
+
+        let spans = Arc::new(Mutex::new(Vec::new()));
+        let captured = spans.clone();
+        let previous = replace_sink(Some(Arc::new(move |span| {
+            captured.lock().unwrap().push(span.clone());
+        })));
+        let run = |origin: &str| {
+            git(&["config", "remote.origin.url", origin]);
+            let candidate =
+                homeboy_agents::agent_task_promotion::candidate_fingerprint(repo.to_str().unwrap())
+                    .unwrap();
+            let request: LabGateRequest = serde_json::from_value(serde_json::json!({
+                "schema": "homeboy/agent-task-lab-gate-request/v2",
+                "runner_id": RUNNER, "candidate": candidate, "index": 0,
+                "argv": ["true"], "label": "fixture gate", "visibility": "visible",
+                "reveal_policy": "full_evidence", "package_artifacts": [],
+                "environment": {"base_ref": {"branch": "main", "sha": base}},
+                "timeout_seconds": 30, "no_progress_timeout_seconds": 30,
+            }))
+            .unwrap();
+            let workspace = materialize_gate_candidate(&request, repo, RUN_ID).unwrap();
+            request
+                .verify_materialized_candidate(Path::new(&workspace.sync.remote_path))
+                .unwrap();
+            workspace.sync.materialization_plan.clone()
+        };
+        let thin = run(origin);
+        assert_eq!(
+            homeboy_core::git::run_git_trimmed(
+                &warm_cache,
+                &["rev-parse", "refs/homeboy/gate-seed"]
+            )
+            .unwrap(),
+            base
+        );
+        let full = run("git@unavailable.example:fixture.git");
+        let private = run("git@private.example:fixture.git");
+        assert_eq!(
+            private.actual_materialization_mode.as_deref(),
+            Some("controller_bundle")
+        );
+        assert_eq!(private.bundle_bytes, full.bundle_bytes);
+        git(&["push", upstream.to_str().unwrap(), "HEAD:refs/heads/main"]);
+        let patch_only = run("git@seed.example:another-cache.git");
+        let reused = run(origin);
+        replace_sink(previous);
+
+        assert_eq!(
+            thin.actual_materialization_mode.as_deref(),
+            Some("runner_fetch")
+        );
+        assert_eq!(
+            thin.controller_git_bundle.as_ref().unwrap().prerequisites,
+            [base]
+        );
+        assert_eq!(
+            full.actual_materialization_mode.as_deref(),
+            Some("controller_bundle")
+        );
+        assert!(full
+            .controller_git_bundle
+            .as_ref()
+            .unwrap()
+            .prerequisites
+            .is_empty());
+        assert!(thin.bundle_bytes.unwrap() > 0);
+        assert!(full.bundle_bytes.unwrap() > thin.bundle_bytes.unwrap());
+        assert_eq!(
+            patch_only.actual_materialization_mode.as_deref(),
+            Some("runner_fetch")
+        );
+        assert_eq!(patch_only.bundle_bytes, Some(0));
+        assert!(patch_only.controller_git_bundle.is_none());
+        assert_eq!(
+            reused.actual_materialization_mode.as_deref(),
+            Some("gate_cached_base")
+        );
+        assert_eq!(reused.bundle_bytes, Some(0));
+
+        let trace = fs::read_to_string(trace).unwrap();
+        assert!(trace.lines().any(|host| host == "git@seed.example"));
+        assert!(trace.lines().any(|host| host == "git@unavailable.example"));
+        assert!(!trace.lines().any(|host| host == "git@private.example"));
+
+        let spans = spans.lock().unwrap();
+        let fetch: Vec<_> = spans
+            .iter()
+            .filter(|span| span.id.ends_with(".runner_fetch"))
+            .map(|span| span.status)
+            .collect();
+        assert_eq!(
+            fetch,
+            [PhaseStatus::Ok, PhaseStatus::Failed, PhaseStatus::Ok]
+        );
+        let transfers: Vec<_> = spans
+            .iter()
+            .filter(|span| span.id.ends_with(".transfer"))
+            .collect();
+        assert_eq!(transfers.len(), 5);
+        for (span, plan) in transfers
+            .into_iter()
+            .zip([thin, full, private, patch_only, reused])
+        {
+            assert_eq!(span.attributes["bundle_bytes"], plan.bundle_bytes.unwrap());
+            assert_eq!(
+                span.attributes["materialization_path"],
+                plan.actual_materialization_mode.unwrap()
+            );
+        }
+    });
+}
+
 /// #20079: the controller checkout's branch advances (release commits touching
 /// Cargo.toml, Cargo.lock and the changelog) after the candidate was
 /// fingerprinted. The Lab gate workspace is still exactly the candidate.

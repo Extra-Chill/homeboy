@@ -314,6 +314,7 @@ fn sync_workspace_batch_once(
     let plan = PlanRequest {
         lab_contract_version: CONTRACT,
         roots: summaries,
+        gate_seed_runner_id: None,
     };
     write_json(&transfer.path().join("plan.json"), &plan)?;
     control.stage("planning on runner");
