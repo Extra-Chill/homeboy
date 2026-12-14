@@ -132,5 +132,6 @@ fn finish(
         usage,
         blocking_reason: None,
         child_run_id,
+        attributes: Default::default(),
     });
 }

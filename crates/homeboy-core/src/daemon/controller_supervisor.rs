@@ -161,6 +161,7 @@ fn record_queue_wait(
                 usage: None,
                 blocking_reason: Some(reason.into()),
                 child_run_id: None,
+                attributes: Default::default(),
             }],
         },
     )
