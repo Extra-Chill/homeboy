@@ -1804,6 +1804,8 @@ For a green candidate whose agent explicitly declares `completion: incomplete`, 
 routes record their receipts only after the candidate and PR dossier pass
 validation and the body has rendered.
 
+When a remediation builds on an earlier Cook candidate, publication follows the recorded candidate lineage. The first contributing attempt with a valid review form supplies the default PR title and commit subject; the Summary, What changed, and Delivery sections include later remediation contributions. A later explicit delivery verdict replaces an earlier verdict for the same item. Completion and verification still come from the final attempt, and explicit operator titles and commit messages still take precedence.
+
 Once deterministic gates pass, a missing or failed review form never blocks publication: Cook opens a draft PR with deterministic task, diff-stat and gate evidence plus the review failure reason. `--publish-incomplete-draft` remains opt-in preservation for candidates that failed their gates.
 
 Cook completion, status and terminal notifications identify the commit observed on the remote after push and the pinned target used for verification: `published <sha> · verified against <branch>@<sha>`. If the target moved before publication, the line also reports the observed target tip and whether Cook re-verified, or the recorded base drift. The `published_revision` JSON object retains the full SHAs; a candidate ref alone is not evidence of publication.

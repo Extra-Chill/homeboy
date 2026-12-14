@@ -10908,6 +10908,7 @@ struct CaptureBackend {
     draft: bool,
     title: String,
     committed: bool,
+    commit_message: String,
     pushed: bool,
     pushed_sha: Option<String>,
     created: bool,
@@ -10956,6 +10957,7 @@ impl AgentTaskPrFinalizationBackend for CaptureBackend {
             return Err(Error::git_command_failed("git commit failed"));
         }
         self.committed = true;
+        self.commit_message = _message.to_string();
         if self.commit_real {
             let sha = RealAgentTaskPrFinalizationBackend
                 .publish_tree(_path, _candidate, _parent, _head, _message, _dates)?;
@@ -15872,6 +15874,8 @@ fn green_retry_after_verified_no_change_attempt_finalizes_its_contribution_chain
         options.identity.initial_run_id = first_run_id.to_string();
         options.identity.initial_plan.tasks[0].executor.backend = "first-provider".to_string();
         options.identity.initial_plan.tasks[0].executor.model = Some("first-model".to_string());
+        options.finalization.title.clear();
+        options.finalization.commit_message.clear();
         options.gates.verify = vec!["cargo test --locked agent_task_promotion --lib".to_string()];
         let first_plan = options.identity.initial_plan.clone();
         let task_id = first_plan.tasks[0].task_id.clone();
@@ -15911,9 +15915,36 @@ fn green_retry_after_verified_no_change_attempt_finalizes_its_contribution_chain
             )
             .expect("index attempt");
         }
-        seed_review_form_aggregate(first_run_id, &first_plan);
+        for (run_id, plan, title, summary, change, delivery) in [
+            (
+                first_run_id,
+                &first_plan,
+                "feat(events): separate venue and address",
+                "Split the venue name from its address.",
+                "Add coverage for same-place evidence.",
+                serde_json::json!([
+                    {"item": "Split venue and address", "status": "delivered"},
+                    {"item": "Pass style checks", "status": "not_delivered", "reason": "Pending formatting"}
+                ]),
+            ),
+            (
+                green_run_id,
+                &green_plan,
+                "fix(events): align assignments",
+                "Align assignments for the style check.",
+                "Format the new assignment.",
+                serde_json::json!([{"item": "Pass style checks", "status": "delivered"}]),
+            ),
+        ] {
+            let mut aggregate = review_form_aggregate(plan);
+            let form = &mut aggregate.outcomes[0].outputs["review_form"];
+            form["pr_title"] = serde_json::json!(title);
+            form["summary"] = serde_json::json!(summary);
+            form["what_changed"] = serde_json::json!([change]);
+            form["delivery"] = delivery;
+            agent_task_lifecycle::record_run_aggregate(run_id, plan, &aggregate).unwrap();
+        }
         seed_review_form_aggregate(unchanged_run_id, &unchanged_plan);
-        seed_review_form_aggregate(green_run_id, &green_plan);
 
         let mut first_promotion = promotion(first_run_id);
         first_promotion.status = AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed);
@@ -15988,7 +16019,15 @@ fn green_retry_after_verified_no_change_attempt_finalizes_its_contribution_chain
             ),
         )
         .expect("a green candidate after a verified no-change attempt finalizes");
+        assert_eq!(backend.title, "feat(events): separate venue and address");
+        assert_eq!(backend.commit_message, backend.title);
+        assert!(!backend.body.contains("Pending formatting"));
         for expected in [
+            "Split the venue name from its address. Align assignments for the style check.",
+            "Add coverage for same-place evidence.",
+            "Format the new assignment.",
+            "Delivered: Split venue and address",
+            "Delivered: Pass style checks",
             "Implementation 1: first-provider · route first-model",
             "Implementation 2: third-provider · route third-model",
         ] {
