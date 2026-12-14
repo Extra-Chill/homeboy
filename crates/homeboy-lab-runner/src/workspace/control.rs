@@ -15,22 +15,22 @@ pub struct WorkspaceControl {
     control: Option<CooperativeControl>,
     on_checkpoint: Option<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
     progress: Option<Arc<std::sync::Mutex<(String, Instant)>>>,
+    transfer_phase: Option<String>,
+    gate_transfer_evidence: Option<(&'static str, u64)>,
 }
 
 impl WorkspaceControl {
     pub(crate) fn new(control: CooperativeControl) -> Self {
         Self {
             control: Some(control),
-            on_checkpoint: None,
-            progress: None,
+            ..Self::default()
         }
     }
 
     pub fn before(deadline: Option<Instant>) -> Self {
         Self {
             control: deadline.map(|deadline| CooperativeControl::new(deadline, Arc::new(|| false))),
-            on_checkpoint: None,
-            progress: None,
+            ..Self::default()
         }
     }
 
@@ -49,6 +49,24 @@ impl WorkspaceControl {
         ))));
         eprintln!("sync: scanning");
         self
+    }
+
+    pub(crate) fn with_transfer_phase(mut self, phase: &str) -> Self {
+        self.transfer_phase = Some(phase.to_string());
+        self
+    }
+
+    pub(crate) fn transfer_phase(&self) -> Option<&str> {
+        self.transfer_phase.as_deref()
+    }
+
+    pub(crate) fn with_gate_transfer_evidence(mut self, mode: &'static str, bytes: u64) -> Self {
+        self.gate_transfer_evidence = Some((mode, bytes));
+        self
+    }
+
+    pub(crate) fn gate_transfer_evidence(&self) -> Option<(&'static str, u64)> {
+        self.gate_transfer_evidence
     }
 
     pub(crate) fn stage(&self, name: &str) {

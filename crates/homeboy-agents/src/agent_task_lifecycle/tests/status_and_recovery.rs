@@ -589,6 +589,7 @@ fn public_candidate_adoption_gate_progress_is_durable() {
         crate::agent_task_gate::AgentTaskGateVisibility::Visible,
         crate::agent_task_gate::AgentTaskGateRevealPolicy::FullEvidence,
         &crate::agent_task_gate::AgentTaskGateLiveStatus {
+            command_started: true,
             visibility: crate::agent_task_gate::AgentTaskGateVisibility::Visible,
             reveal_policy: crate::agent_task_gate::AgentTaskGateRevealPolicy::FullEvidence,
             runner_job_id: None,
@@ -665,6 +666,7 @@ fn private_candidate_adoption_gate_progress_is_redacted_before_persistence() {
         crate::agent_task_gate::AgentTaskGateVisibility::Private,
         crate::agent_task_gate::AgentTaskGateRevealPolicy::SummaryOnly,
         &crate::agent_task_gate::AgentTaskGateLiveStatus {
+            command_started: true,
             visibility: crate::agent_task_gate::AgentTaskGateVisibility::Private,
             reveal_policy: crate::agent_task_gate::AgentTaskGateRevealPolicy::SummaryOnly,
             runner_job_id: None,

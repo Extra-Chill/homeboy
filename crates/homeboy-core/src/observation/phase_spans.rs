@@ -5,7 +5,7 @@ use homeboy_control_plane_contract::{
     CONTROL_PLANE_EVENT_APPEND_REQUEST_SCHEMA,
 };
 use homeboy_engine_primitives::phase_timing::{
-    PhaseTimingReport, MAX_PHASE_SPANS_PER_EVENT, PHASE_SPANS_EVENT_KIND,
+    PhaseStatus, PhaseTimingReport, MAX_PHASE_SPANS_PER_EVENT, PHASE_SPANS_EVENT_KIND,
 };
 
 use super::ObservationStore;
@@ -203,9 +203,12 @@ impl ObservationStore {
                     span.attempt_id = event.attempt.as_ref().map(ToString::to_string);
                 }
                 if let Some(previous) = report.spans.iter_mut().find(|previous| {
-                    event.source.instance.as_deref() == Some("whole-run")
+                    (event.source.instance.as_deref() == Some("whole-run")
+                        || previous.status == PhaseStatus::Running)
                         && previous.id == span.id
                         && previous.started_at == span.started_at
+                        && previous.child_run_id == span.child_run_id
+                        && previous.attempt_id == span.attempt_id
                 }) {
                     *previous = span;
                 } else {

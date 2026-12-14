@@ -638,6 +638,10 @@ pub(super) fn run_gate_argv(
                 })
             }
         });
+    let execution = GateExecution {
+        supervision: execution.supervision.or(scope.as_deref()),
+        ..execution
+    };
     let (permit, wait) = match homeboy_engine_primitives::phase_timing::PhaseTimer::current().time(
         "stage.local_gate_admission",
         || {
@@ -960,6 +964,7 @@ pub(super) fn run_gate_argv_local(
                     };
                     // Durable status must never become a private-gate output channel.
                     let live_status = AgentTaskGateLiveStatus {
+                        command_started: true,
                         visibility,
                         reveal_policy,
                         admission_wait: None,

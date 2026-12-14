@@ -66,7 +66,8 @@ fn sealed_gate_resources_round_trip_without_snapshot_filtering() {
             }],
         )
         .unwrap();
-        let workspace = materialize_gate_resources(RUNNER, &resources, RUN_ID).unwrap();
+        let workspace =
+            materialize_gate_resources(RUNNER, &resources, RUN_ID, "gate.lab.materialize").unwrap();
         let received = Path::new(&workspace.sync.remote_path).join(
             Path::new(&sealed[0].source)
                 .strip_prefix(&resources)
@@ -107,8 +108,9 @@ fn completed_gate_releases_its_run_owned_workspace() {
         local_runner(runner_root.path());
         let resources = resource_package(controller.path());
 
-        let mut workspace = materialize_gate_resources(RUNNER, &resources, RUN_ID)
-            .expect("materialize gate workspace");
+        let mut workspace =
+            materialize_gate_resources(RUNNER, &resources, RUN_ID, "gate.lab.materialize")
+                .expect("materialize gate workspace");
         let remote_path = workspace.sync.remote_path.clone();
         let lease = metadata(&remote_path);
         assert_eq!(
@@ -140,8 +142,9 @@ fn gate_without_terminal_outcome_retains_workspace_for_job_reconciliation() {
         local_runner(runner_root.path());
         let resources = resource_package(controller.path());
 
-        let mut workspace = materialize_gate_resources(RUNNER, &resources, RUN_ID)
-            .expect("materialize gate workspace");
+        let mut workspace =
+            materialize_gate_resources(RUNNER, &resources, RUN_ID, "gate.lab.materialize")
+                .expect("materialize gate workspace");
         let remote_path = workspace.sync.remote_path.clone();
         // The accepted job's terminal state was never observed (controller
         // lost the runner): the live job may still read this workspace.
@@ -167,8 +170,9 @@ fn gate_failing_before_job_admission_releases_its_workspace() {
         local_runner(runner_root.path());
         let resources = resource_package(controller.path());
 
-        let workspace = materialize_gate_resources(RUNNER, &resources, RUN_ID)
-            .expect("materialize gate workspace");
+        let workspace =
+            materialize_gate_resources(RUNNER, &resources, RUN_ID, "gate.lab.materialize")
+                .expect("materialize gate workspace");
         let remote_path = workspace.sync.remote_path.clone();
         drop(workspace);
 
@@ -317,7 +321,23 @@ fn gates_compact_the_cache_and_reuse_a_verified_base_with_private_history() {
             Some(&unrelated),
         );
         replace_sink(previous);
-        let spans = spans.lock().unwrap();
+        use homeboy_engine_primitives::phase_timing::{PhaseStatus, TransferProgress};
+        let recorded = spans.lock().unwrap();
+        let spans: Vec<_> = recorded
+            .iter()
+            .filter(|span| span.status != PhaseStatus::Running)
+            .collect();
+        let live_transfers: Vec<_> = recorded
+            .iter()
+            .filter(|span| {
+                span.id == "gate.lab.materialize.transfer" && span.status == PhaseStatus::Running
+            })
+            .collect();
+        assert!(live_transfers.len() >= 3);
+        for span in live_transfers {
+            let progress = TransferProgress::from_span(span).expect("live byte progress");
+            assert!(progress.bytes_total >= progress.bytes_sent);
+        }
         for phase in ["transfer", "checkout", "cleanup"] {
             let id = format!("gate.lab.materialize.{phase}");
             assert_eq!(spans.iter().filter(|span| span.id == id).count(), 3, "{id}");
@@ -500,7 +520,9 @@ fn gate_tree_seeds_pushed_commits_and_falls_back_for_an_unavailable_origin() {
         let spans = spans.lock().unwrap();
         let fetch: Vec<_> = spans
             .iter()
-            .filter(|span| span.id.ends_with(".runner_fetch"))
+            .filter(|span| {
+                span.id.ends_with(".runner_fetch") && span.status != PhaseStatus::Running
+            })
             .map(|span| span.status)
             .collect();
         assert_eq!(
@@ -509,7 +531,7 @@ fn gate_tree_seeds_pushed_commits_and_falls_back_for_an_unavailable_origin() {
         );
         let transfers: Vec<_> = spans
             .iter()
-            .filter(|span| span.id.ends_with(".transfer"))
+            .filter(|span| span.id.ends_with(".transfer") && span.status != PhaseStatus::Running)
             .collect();
         assert_eq!(transfers.len(), 5);
         for (span, plan) in transfers

@@ -30,6 +30,19 @@ pub(super) struct GateCheckout {
     copied_bytes: Option<u64>,
 }
 
+impl GateCheckout {
+    pub(super) fn phase_measurement(&self) -> (Duration, Option<ResourceUsage>) {
+        let usage = self.copied_bytes.map(|bytes| ResourceUsage {
+            wall_ms: self.checkout_ms,
+            io_write_bytes: Some(bytes),
+            source: "gate_checkout_logical_copy".into(),
+            estimated: true,
+            ..Default::default()
+        });
+        (Duration::from_millis(self.checkout_ms), usage)
+    }
+}
+
 impl GateTree {
     fn validate(&self, root: &RootSummary) -> Result<()> {
         validate_absolute_path("remote_path", &root.remote_path)?;
@@ -224,7 +237,7 @@ pub(crate) fn sync_gate_tree(
     let AgentTaskPromotionCandidate::Git { fingerprint } = &request.candidate else {
         return Ok(None);
     };
-    let control = WorkspaceControl::default();
+    let control = WorkspaceControl::default().with_transfer_phase(phase);
     let runner = load(&request.runner_id)?;
     let workspace_root = runner
         .workspace_root
@@ -235,7 +248,7 @@ pub(crate) fn sync_gate_tree(
         .ok_or_else(|| io("gate repository root is unavailable"))?;
     let mut timer = PhaseTimer::current();
     let Some((scratch, summary, gate)) =
-        timer.time(format!("{phase}.prepare"), || -> Result<_> {
+        timer.time_live(format!("{phase}.prepare"), || -> Result<_> {
             let git = |args: &[&str]| control.read_git_evidence(&cwd, args);
             let lint_base = homeboy_agents::agent_task_gate::component_lint_base(&request.label);
             let base = request
@@ -331,7 +344,7 @@ pub(crate) fn sync_gate_tree(
         return Ok(None);
     };
     let response: PlanResponse =
-        timer.time(format!("{phase}.transfer.plan"), || -> Result<_> {
+        timer.time_live(format!("{phase}.transfer.plan"), || -> Result<_> {
             serde_json::from_value(invoke(&runner, scratch.path(), None, &control)?).map_err(io)
         })?;
     if response.lab_contract_version != CONTRACT || !response.gate_tree_supported {
@@ -342,18 +355,17 @@ pub(crate) fn sync_gate_tree(
     let mut cached = planned_tips(response)?;
     let mut seeded = false;
     if cached.len() < gate.commits().len() && can_seed(&gate.origin, &runner.id) {
-        let refreshed = timer.time_with_outcome(
-            format!("{phase}.runner_fetch"),
-            || refresh_plan(&runner, scratch.path(), &summary, &control),
-            |tips| !tips.iter().any(|tip| !cached.contains(tip)),
-        );
-        control.checkpoint()?;
+        let mut fetch = timer.start(format!("{phase}.runner_fetch"));
+        fetch.observe();
+        let refreshed = refresh_plan(&runner, scratch.path(), &summary, &control);
         if let Ok(tips) = refreshed {
             seeded = tips.iter().any(|tip| !cached.contains(tip));
             cached = tips;
         }
+        fetch.complete(!seeded);
+        control.checkpoint()?;
     }
-    let bundle = timer.time(format!("{phase}.prepare.delta"), || -> Result<_> {
+    let bundle = timer.time_live(format!("{phase}.prepare.delta"), || -> Result<_> {
         let patch = fs::File::create(index.join("candidate.patch")).map_err(io)?;
         let output = control.output_to_file(
             &mut homeboy_core::git::git_command(
@@ -482,43 +494,14 @@ pub(crate) fn sync_gate_tree(
             }],
         },
     )?;
-    let mut transfer = timer
-        .start(format!("{phase}.transfer"))
-        .with_attribute("materialization_path", mode)
-        .with_attribute("bundle_bytes", bundle_bytes);
-    let checkout = (|| -> Result<GateCheckout> {
-        let response = invoke(
-            &runner,
-            scratch.path(),
-            Some((&Default::default(), &[])),
-            &control,
-        )?;
-        let checkout: GateCheckout =
-            serde_json::from_value(response["gate_checkouts"][0].clone()).map_err(io)?;
-        // Attribute the runner work within the enclosing round trip using
-        // elapsed time, not timestamps from a potentially skewed clock.
-        let duration = Duration::from_millis(checkout.checkout_ms);
-        let id = format!("{phase}.checkout");
-        let mut timer = PhaseTimer::current();
-        if let Some(bytes) = checkout.copied_bytes {
-            timer.record_ok_with_usage(
-                id,
-                duration,
-                ResourceUsage {
-                    wall_ms: checkout.checkout_ms,
-                    io_write_bytes: Some(bytes),
-                    source: "gate_checkout_logical_copy".into(),
-                    estimated: true,
-                    ..Default::default()
-                },
-            );
-        } else {
-            timer.record_ok(id, duration);
-        }
-        Ok(checkout)
-    })();
-    transfer.complete(checkout.is_err());
-    let checkout = checkout?;
+    let response = invoke(
+        &runner,
+        scratch.path(),
+        Some((&Default::default(), &[])),
+        &control.with_gate_transfer_evidence(mode, bundle_bytes),
+    )?;
+    let checkout: GateCheckout =
+        serde_json::from_value(response["gate_checkouts"][0].clone()).map_err(io)?;
     let mut plan = workspace_materialization_plan(
         workspace_root,
         &cwd,

@@ -1689,6 +1689,9 @@ impl GateAdmissionWait {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentTaskGateLiveStatus {
+    /// Actual gate command spawn, not admission of its runner job.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub command_started: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admission_wait: Option<GateAdmissionWait>,
     pub visibility: AgentTaskGateVisibility,
