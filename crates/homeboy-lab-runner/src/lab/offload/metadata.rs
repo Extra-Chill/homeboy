@@ -67,7 +67,9 @@ pub fn direct_runner_capability_handshake(
         .unwrap_or_default();
     let daemon = LabRuntimeIdentity {
         lab_contract_version: daemon_contract_version,
-        source_revision: build_commit(&daemon_identity).unwrap_or_default().to_string(),
+        source_revision: build_commit(&daemon_identity)
+            .unwrap_or_default()
+            .to_string(),
         clean: !daemon_identity.ends_with("-dirty"),
         build_identity: daemon_identity,
     };
@@ -123,7 +125,11 @@ pub(crate) fn capability_admission_error(
     if admission.rejection_code
         == Some(homeboy_lab_contract::LabAdmissionRejection::DaemonCommandBuildMismatch)
     {
-        let cause = admission.provenance.rejection_reason.as_deref().unwrap_or_default();
+        let cause = admission
+            .provenance
+            .rejection_reason
+            .as_deref()
+            .unwrap_or_default();
         let remediation = runner_daemon_command_refresh(runner_id);
         return Error::new(
             ErrorCode::RunnerCapabilityMissing,

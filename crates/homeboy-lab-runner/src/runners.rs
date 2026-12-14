@@ -184,5 +184,6 @@ pub use crate::daemon_api_get;
 /// Collect the same command and daemon contract evidence used by Lab admission.
 /// This is read-only and does not reconnect or rotate the runner.
 pub use crate::lab::offload::metadata::{
-    direct_runner_capability_handshake as runner_capability_handshake, runner_daemon_command_refresh,
+    direct_runner_capability_handshake as runner_capability_handshake,
+    runner_daemon_command_refresh,
 };

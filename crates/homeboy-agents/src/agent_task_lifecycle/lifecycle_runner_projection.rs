@@ -203,12 +203,16 @@ pub(crate) fn lost_observation_write(record: &AgentTaskRunRecord) -> bool {
 
 /// A successful transport-only terminal record can still be missing its task result.
 pub fn retained_runner_result_needs_projection(record: &AgentTaskRunRecord) -> bool {
-    matches!(record.state(), RunExecutionState::Succeeded | RunExecutionState::Failed)
-        && record.totals.is_none()
+    matches!(
+        record.state(),
+        RunExecutionState::Succeeded | RunExecutionState::Failed
+    ) && record.totals.is_none()
         && CookRunState::accepted_lab_handoff(record)
         && runner_reported_success(record)
         && record.runner_job_id().is_some_and(|job_id| {
-            record.runner_job_terminal().is_some_and(|terminal| terminal.belongs_to(job_id))
+            record
+                .runner_job_terminal()
+                .is_some_and(|terminal| terminal.belongs_to(job_id))
         })
 }
 

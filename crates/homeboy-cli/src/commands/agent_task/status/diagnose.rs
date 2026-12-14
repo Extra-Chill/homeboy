@@ -175,8 +175,8 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
     }
     let daemon_command_skew = (aggregate.is_none()
         && agent_task_lifecycle::retained_runner_result_needs_projection(&record))
-        .then(|| diagnose_daemon_command_skew(&record))
-        .flatten();
+    .then(|| diagnose_daemon_command_skew(&record))
+    .flatten();
     let gate_failure = recorded_gate_failure(&record);
     nested_reasons.extend(gate_failure.as_ref().map(gate_failure_diagnostic));
     let mut ranked_reasons = ranked_diagnostics(nested_reasons);

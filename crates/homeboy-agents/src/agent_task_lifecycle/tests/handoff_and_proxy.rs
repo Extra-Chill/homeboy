@@ -350,7 +350,8 @@ fn retained_runner_result_recovers_a_transport_only_terminal_attempt() {
                 data: Some(json!({"exit_code": 0})),
             }]);
             record.compact_runner_job_result();
-        }).unwrap();
+        })
+        .unwrap();
         let store = test_lifecycle_store();
         let mut record = store.read_record(&record.run_id).unwrap();
         let source = retained_terminal_run(&record);
@@ -359,7 +360,10 @@ fn retained_runner_result_recovers_a_transport_only_terminal_attempt() {
             recovered_runner_job_id: Mutex::new(None),
         }));
         assert!(recover_retained_runner_result_in_store(&store, &mut record).unwrap());
-        assert_eq!(store.read_aggregate(&record.run_id).unwrap().totals.failed, 1);
+        assert_eq!(
+            store.read_aggregate(&record.run_id).unwrap().totals.failed,
+            1
+        );
         assert_eq!(record.state(), RunExecutionState::Failed);
         assert!(!recover_retained_runner_result_in_store(&store, &mut record).unwrap());
     });
