@@ -1163,9 +1163,7 @@ fn render_cook_preview_summary(payload: &Value) -> Option<String> {
             .and_then(Value::as_u64)
             .map(|seconds| format!(", no-progress limit {seconds}s"))
             .unwrap_or_default();
-        lines.push(format!(
-            "Gate limits: {limit}s per gate{no_progress} (on Lab, dependency setup counts toward the gate limit)"
-        ));
+        lines.push(format!("Gate limits: {limit}s per gate{no_progress}"));
     }
     lines.push(format!(
         "Replay: {}",
@@ -2724,7 +2722,7 @@ mod tests {
         let summary = render_agent_task_summary(AgentTaskSummaryKind::Cook, &payload).unwrap();
 
         assert!(
-            summary.contains("Gates: 1 public, 0 private\nGate limits: 900s per gate, no-progress limit 300s (on Lab, dependency setup counts toward the gate limit)\nReplay:"),
+            summary.contains("Gates: 1 public, 0 private\nGate limits: 900s per gate, no-progress limit 300s\nReplay:"),
             "{summary}"
         );
     }

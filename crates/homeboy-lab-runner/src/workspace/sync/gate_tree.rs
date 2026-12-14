@@ -62,11 +62,12 @@ pub(crate) fn sync_gate_tree(
     cwd: &Path,
     run_id: &str,
     phase: &str,
+    control: &WorkspaceControl,
 ) -> Result<Option<RunnerWorkspaceSyncOutput>> {
     let AgentTaskPromotionCandidate::Git { fingerprint } = &request.candidate else {
         return Ok(None);
     };
-    let control = WorkspaceControl::default();
+    control.checkpoint()?;
     let runner = load(&request.runner_id)?;
     let workspace_root = runner
         .workspace_root
@@ -173,7 +174,7 @@ pub(crate) fn sync_gate_tree(
     };
     let response: PlanResponse =
         timer.time(format!("{phase}.transfer.plan"), || -> Result<_> {
-            serde_json::from_value(invoke(&runner, scratch.path(), None, &control)?).map_err(io)
+            serde_json::from_value(invoke(&runner, scratch.path(), None, control)?).map_err(io)
         })?;
     if response.lab_contract_version != CONTRACT || !response.gate_tree_supported {
         return Ok(None);
@@ -215,7 +216,11 @@ pub(crate) fn sync_gate_tree(
         {
             return Ok(None);
         }
-        let pinned = request.pinned_candidate_repository(&cwd)?;
+        let pinned = request.pinned_candidate_repository_with(
+            &cwd,
+            Some(&|| control.checkpoint()),
+            |path, args, action| control.run_git(path, args, action),
+        )?;
         let root = pinned.root();
         let refs = super::super::git::controller_bundle_refs("HEAD", Some(&gate.base), &[]);
         let prerequisites = if cached.contains(&gate.base) && !cached.contains(&gate.head) {
@@ -224,9 +229,9 @@ pub(crate) fn sync_gate_tree(
             Vec::new()
         };
         let bundle = index.join("workspace.bundle");
-        super::super::git::validate_controller_git_bundle_source(root, &control)?;
+        super::super::git::validate_controller_git_bundle_source(root, control)?;
         if prerequisites.is_empty() {
-            super::super::git::hydrate_controller_bundle_objects_controlled(root, &refs, &control)?;
+            super::super::git::hydrate_controller_bundle_objects_controlled(root, &refs, control)?;
         }
         let output = super::super::git::create_controller_bundle(
             root,
@@ -234,14 +239,14 @@ pub(crate) fn sync_gate_tree(
             &refs,
             &prerequisites,
             "build gate Git bundle",
-            &control,
+            control,
         )?;
         child_output(output, "build gate Git bundle")?;
         Ok(Some(GitInstall {
             head: gate.head.clone(),
             branch: None,
             remote_url: gate.origin.clone(),
-            sha256: super::super::snapshot::snapshot_file_sha256(&bundle, &control)?,
+            sha256: super::super::snapshot::snapshot_file_sha256(&bundle, control)?,
             prerequisites,
             retain: Vec::new(),
         }))
@@ -292,7 +297,7 @@ pub(crate) fn sync_gate_tree(
             &runner,
             scratch.path(),
             Some((&Default::default(), &[])),
-            &control,
+            control,
         )?;
         let checkout: GateCheckout =
             serde_json::from_value(response["gate_checkouts"][0].clone()).map_err(io)?;

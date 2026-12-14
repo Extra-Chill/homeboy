@@ -290,6 +290,8 @@ pub struct DependencyHydrationEnvironment {
 
 pub struct DependencyHydrationPolicy {
     pub timeout: Duration,
+    /// Optional shared ceiling for a setup that hydrates several roots.
+    pub deadline: Option<Instant>,
     pub no_progress_timeout: Duration,
     pub heartbeat_interval: Duration,
     pub is_cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
@@ -303,6 +305,7 @@ impl Default for DependencyHydrationPolicy {
     fn default() -> Self {
         Self {
             timeout: Duration::from_secs(30 * 60),
+            deadline: None,
             no_progress_timeout: Duration::from_secs(5 * 60),
             heartbeat_interval: Duration::from_secs(5),
             is_cancelled: Arc::new(|| false),
@@ -310,6 +313,14 @@ impl Default for DependencyHydrationPolicy {
             environment: DependencyHydrationEnvironment::default(),
             restrict_to_target: false,
         }
+    }
+}
+
+impl DependencyHydrationPolicy {
+    fn operation_deadline(&self) -> Instant {
+        let per_call = Instant::now() + self.timeout;
+        self.deadline
+            .map_or(per_call, |deadline| deadline.min(per_call))
     }
 }
 
@@ -365,7 +376,7 @@ pub fn hydrate_declared_dependencies_for_component(
     policy: &DependencyHydrationPolicy,
     component_id: Option<&str>,
 ) -> Result<Vec<DependencyHydrationOutcome>> {
-    let deadline = Instant::now() + policy.timeout;
+    let deadline = policy.operation_deadline();
     match resolve_dependency_hydration_component_until(
         path,
         workspace,
@@ -431,7 +442,7 @@ pub fn resolve_dependency_hydration_component(
         workspace,
         package_root,
         policy,
-        Instant::now() + policy.timeout,
+        policy.operation_deadline(),
         component_id,
     )
 }
@@ -492,7 +503,7 @@ pub fn hydrate_declared_dependencies_with_component(
         workspace,
         package_root,
         policy,
-        Instant::now() + policy.timeout,
+        policy.operation_deadline(),
         None,
     )
 }
@@ -1436,7 +1447,7 @@ where
     }
 }
 
-fn deadline_hydration_outcome(
+pub fn deadline_hydration_outcome(
     policy: &DependencyHydrationPolicy,
     workspace: &str,
     package_root: &str,

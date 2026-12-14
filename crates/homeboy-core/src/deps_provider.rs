@@ -85,6 +85,7 @@ pub(crate) struct DependencyProviderHydrationPlan {
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct DependencyDownloadCache {
     pub env: String,
+    berry_env: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -750,7 +751,17 @@ impl AdapterDependencyProvider {
         Ok(Some(DependencyProviderHydrationPlan {
             provider_id: manager.id.clone(),
             adapter_id: Some(self.adapter.id.clone()),
-            download_cache: manager.download_cache.clone(),
+            download_cache: manager.download_cache.clone().map(|mut cache| {
+                // Berry's global archive store ignores YARN_CACHE_FOLDER when
+                // enableGlobalCache is set. Point its global folder at the
+                // runner cache without changing the project's linker settings.
+                if let Some(env) = cache.berry_env.take() {
+                    if yarn_berry(&self.adapter.install_path) {
+                        cache.env = env;
+                    }
+                }
+                cache
+            }),
             download_auth: manager.download_auth.clone(),
             install: self.install_command(install),
             install_success_exit_codes: install.success_codes(),

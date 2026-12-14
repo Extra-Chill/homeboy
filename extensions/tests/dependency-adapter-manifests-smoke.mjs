@@ -79,7 +79,8 @@ function validateAgainstSchema(definition, value, label) {
 
 const downloadCacheSchema = schema.$defs.package_manager.properties.download_cache;
 validateAgainstSchema(downloadCacheSchema, { env: 'COMPOSER_CACHE_DIR' }, 'download_cache');
-for (const invalid of [{ env: 'bad-env' }, { env: '1CACHE' }, { env: '' }, {}, { env: 1 }, { env: 'CACHE', extra: true }]) {
+validateAgainstSchema(downloadCacheSchema, { env: 'YARN_CACHE_FOLDER', berry_env: 'YARN_GLOBAL_FOLDER' }, 'download_cache');
+for (const invalid of [{ env: 'bad-env' }, { env: '1CACHE' }, { env: '' }, {}, { env: 1 }, { env: 'CACHE', extra: true }, { env: 'CACHE', berry_env: 'bad-env' }]) {
 	assert.throws(() => validateAgainstSchema(downloadCacheSchema, invalid, 'download_cache'));
 }
 

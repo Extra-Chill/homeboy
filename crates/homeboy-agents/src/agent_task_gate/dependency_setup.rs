@@ -198,9 +198,18 @@ fn walk_gate_dependency_roots(
             return Ok(Some(outcome));
         }
     };
+    let expired = |relative: &str| {
+        policy
+            .deadline
+            .filter(|deadline| Instant::now() >= *deadline)
+            .map(|_| homeboy_core::deps::deadline_hydration_outcome(policy, workspace, relative))
+    };
     let mut candidates = vec![checkout.to_path_buf()];
     let mut pending = vec![checkout.to_path_buf()];
     while let Some(directory) = pending.pop() {
+        if let Some(outcome) = expired(".") {
+            return Ok(Some(outcome));
+        }
         let mut children = Vec::new();
         for entry in fs::read_dir(&directory).map_err(|error| {
             Error::internal_io(
@@ -270,6 +279,9 @@ fn walk_gate_dependency_roots(
             continue;
         }
         let relative = if relative.is_empty() { "." } else { &relative };
+        if let Some(outcome) = expired(relative) {
+            return Ok(Some(outcome));
+        }
         let selections = homeboy_core::deps::dependency_selection_roots(&candidate, true)?;
         // An installed adapter's default fallback declares the walk's own root
         // only. A descendant that only a default selects (a fixture's bare

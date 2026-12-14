@@ -393,6 +393,16 @@ pub(crate) fn non_git_gate_candidate(
     error
 }
 
+fn pinned_checkout_fault(
+    fingerprint: &crate::agent_task_promotion::AgentTaskCandidateFingerprint,
+    error: Error,
+) -> Error {
+    if error.details["workspace_sync"]["timed_out"] == true {
+        return error;
+    }
+    candidate_materialization_fault(fingerprint, None, error.message)
+}
+
 impl LabGateRequest {
     pub fn identity(&self) -> Result<String> {
         serde_json::to_vec(self)
@@ -419,23 +429,38 @@ impl LabGateRequest {
     /// is the repository root the fingerprint names, so a subdirectory
     /// candidate gates from its subpath inside it (#17235).
     pub fn pinned_candidate_checkout(&self, cwd: &Path) -> Result<PinnedCandidateCheckout> {
-        let checkout = self.pinned_candidate_repository(cwd)?;
+        self.pinned_candidate_checkout_with(cwd, None, homeboy_core::git::run_git)
+    }
+
+    /// Use the caller's supervised Git command for source materialization.
+    pub fn pinned_candidate_checkout_with(
+        &self,
+        cwd: &Path,
+        checkpoint: Option<&dyn Fn() -> Result<()>>,
+        git: impl Fn(&Path, &[&str], &str) -> Result<String>,
+    ) -> Result<PinnedCandidateCheckout> {
+        let checkout = self.pinned_candidate_repository_with(cwd, checkpoint, &git)?;
         let crate::agent_task_promotion::AgentTaskPromotionCandidate::Git { fingerprint } =
             &self.candidate
         else {
             unreachable!("pinned repository requires a Git candidate");
         };
-        homeboy_core::git::run_git(
+        git(
             &checkout.root,
             &["read-tree", "--reset", "-u", &fingerprint.tree],
             "check out pinned Lab gate candidate tree",
         )
-        .map_err(|error| candidate_materialization_fault(fingerprint, None, error.message))?;
+        .map_err(|error| pinned_checkout_fault(fingerprint, error))?;
         Ok(checkout)
     }
 
     /// Pin HEAD for bundle creation without writing a controller worktree.
-    pub fn pinned_candidate_repository(&self, cwd: &Path) -> Result<PinnedCandidateCheckout> {
+    pub fn pinned_candidate_repository_with(
+        &self,
+        cwd: &Path,
+        checkpoint: Option<&dyn Fn() -> Result<()>>,
+        git: impl Fn(&Path, &[&str], &str) -> Result<String>,
+    ) -> Result<PinnedCandidateCheckout> {
         let AgentTaskPromotionCandidate::Git { fingerprint } = &self.candidate else {
             return Err(non_git_gate_candidate(&self.candidate, None));
         };
@@ -445,7 +470,7 @@ impl LabGateRequest {
                 "Lab gate candidate has no recorded HEAD and tree",
             ));
         }
-        let bundling = crate::candidate_bundling::serialize_candidate_bundling()?;
+        let bundling = crate::candidate_bundling::lock_candidate_bundling(checkpoint)?;
         let scratch = tempfile::Builder::new()
             .prefix("homeboy-lab-gate-candidate-")
             .tempdir()
@@ -454,7 +479,7 @@ impl LabGateRequest {
             })?;
         let root = scratch.path().join("candidate");
         let root_arg = root.display().to_string();
-        homeboy_core::git::run_git(
+        git(
             cwd,
             &[
                 "worktree",
@@ -466,7 +491,7 @@ impl LabGateRequest {
             ],
             "create pinned Lab gate candidate checkout",
         )
-        .map_err(|error| candidate_materialization_fault(fingerprint, None, error.message))?;
+        .map_err(|error| pinned_checkout_fault(fingerprint, error))?;
         Ok(PinnedCandidateCheckout {
             repository: cwd.to_path_buf(),
             root,
@@ -1417,17 +1442,9 @@ pub(super) fn dispatch(
         .iter()
         .find(|outcome| outcome.status == homeboy_core::deps::DependencyHydrationStatus::Failed)
     {
-        let mut error =
-            crate::agent_task_promotion::gate_setup_outcome_failure("lab_gate_setup", failed);
-        // The runner names the spent Lab gate limit and the elapsed setup
-        // time in the timed-out outcome's reason (#16938).
-        if failed.termination == homeboy_core::deps::DependencyHydrationTermination::TimedOut {
-            error.message = format!("{}; {}", error.message, failed.reason);
-        }
-        error.details["stage"] = serde_json::json!("dependency_setup");
+        let mut error = lab_dependency_setup_error(failed);
         error.details["artifact_ref"] = serde_json::json!(receipt.artifact_ref);
         let mut report = non_execution_report(request, &error);
-        report.timeout = receipt.report.timeout;
         report.setup = setup_attempts;
         return Ok(report);
     }
@@ -1840,7 +1857,7 @@ pub fn execute_admitted_with_resources(
     let context = homeboy_core::runner_job_execution_context::RunnerJobExecutionContext::from_direct_daemon_child_environment(&request.runner_id)?
         .ok_or_else(|| Error::invalid_argument("gate.admission", "Lab gate requires a live authenticated runner reservation"))?;
     context.verify_integrity()?;
-    execute_with_context_and_resources(request, cwd, &context, resources)
+    execute_with_context_and_resources(request, cwd, &context, resources, LAB_GATE_SETUP_LIMIT)
 }
 
 /// Exercise runner gate execution with an authenticated fixture context.
@@ -1850,7 +1867,7 @@ pub fn execute_with_context(
     cwd: &Path,
     context: &homeboy_core::runner_job_execution_context::RunnerJobExecutionContext,
 ) -> Result<LabGateReceipt> {
-    execute_with_context_and_resources(request, cwd, context, None)
+    execute_with_context_and_resources(request, cwd, context, None, LAB_GATE_SETUP_LIMIT)
 }
 
 /// `PATH` for a Lab gate that does not declare one: the Homeboy runtime's
@@ -1902,11 +1919,36 @@ fn carry_setup_download_caches(
     }
 }
 
+/// Separate ceilings for source materialization and runner dependency hydration.
+pub const LAB_GATE_SETUP_LIMIT: Duration = Duration::from_secs(60 * 60);
+pub const LAB_GATE_SETUP_NO_PROGRESS_LIMIT: Duration = Duration::from_secs(15 * 60);
+pub const DEPENDENCY_SETUP_TIMEOUT: &str = "dependency_setup_timeout";
+
+fn is_dependency_setup_timeout(outcome: &AgentTaskGateSetupEvidence) -> bool {
+    use homeboy_core::deps::DependencyHydrationTermination;
+    matches!(
+        outcome.termination,
+        DependencyHydrationTermination::TimedOut | DependencyHydrationTermination::NoProgress
+    )
+}
+
+fn lab_dependency_setup_error(outcome: &AgentTaskGateSetupEvidence) -> Error {
+    let mut error =
+        crate::agent_task_promotion::gate_setup_outcome_failure("lab_gate_setup", outcome);
+    error.details["stage"] = serde_json::json!("dependency_setup");
+    if is_dependency_setup_timeout(outcome) {
+        error.details["cause"]["classification"] = serde_json::json!(DEPENDENCY_SETUP_TIMEOUT);
+        error.message = format!("{}; {}", error.message, outcome.reason);
+    }
+    error
+}
+
 fn execute_with_context_and_resources(
     request: LabGateRequest,
     cwd: &Path,
     context: &homeboy_core::runner_job_execution_context::RunnerJobExecutionContext,
     resources: Option<Vec<AgentTaskGateExtensionInput>>,
+    setup_limit: Duration,
 ) -> Result<LabGateReceipt> {
     context.verify_integrity()?;
     if context.is_local() || context.runner_id() != request.runner_id {
@@ -1999,10 +2041,8 @@ fn execute_with_context_and_resources(
     environment.variables.insert(homeboy_core::observation::LAB_OFFLOAD_METADATA_ENV.to_string(),
         serde_json::json!({"schema": "homeboy/lab-offload-subprocess/v1", "runner_id": context.runner_id(), "runner_job_execution_context": context.evidence_record()?}).to_string());
     validate_lab_gate_environment(&environment)?;
-    // Dependency setup and the gate command each get the Lab gate limit
-    // (#19792): setup is bounded by it, and the command's wall-clock budget
-    // starts when its process spawns, so setup, materialization, and lock
-    // waits never consume it. The controller waits for both (#16938).
+    // The gate supervisor starts its own clock at spawn, independent of
+    // setup, materialization and pre-spawn waits.
     let budget = LabGateBudget::start(&request);
     let supervision = GateSupervision {
         timeout: budget.limit,
@@ -2025,20 +2065,18 @@ fn execute_with_context_and_resources(
         Vec::new()
     } else {
         match materialize_timing.time("gate.lab.materialize.dependency_hydration", || {
-            hydrate_lab_gate_workspace(cwd, &environment, &supervision, budget.limit, &request)
+            hydrate_lab_gate_workspace(cwd, &environment, setup_limit, &request)
         }) {
-            Ok(mut setup) => {
-                budget.name_spent_setup(&mut setup);
-                setup
-            }
+            Ok(setup) => setup,
             Err(error) => {
                 run_dir.finish(false);
-                return failed_lab_gate_setup_receipt(&request, context, Vec::new(), Some(error))
-                    .map(|mut receipt| {
+                return failed_lab_gate_setup_receipt(&request, context, Vec::new(), error).map(
+                    |mut receipt| {
                         receipt.materialization =
                             Some(serde_json::json!({"phase_spans": materialize_timing.report()}));
                         receipt
-                    });
+                    },
+                );
             }
         }
     };
@@ -2049,33 +2087,15 @@ fn execute_with_context_and_resources(
         // A failed setup must not run the gate: the receipt stays non-execution
         // evidence with the recorded outcome, and the controller surfaces it as
         // a gate-setup failure rather than candidate blame (#16262).
-        let diagnostic = homeboy_core::redaction::redact_json(&serde_json::json!({
-            "message": format!(
-                "dependency setup failed: provider {} on package root {} ({})",
-                failed.provider_id, failed.package_root, failed.reason,
-            ),
-            "outcome": failed,
-        }));
+        let error = lab_dependency_setup_error(failed);
         run_dir.finish(false);
-        let timed_out =
-            failed.termination == homeboy_core::deps::DependencyHydrationTermination::TimedOut;
-        return failed_lab_gate_setup_receipt(&request, context, setup, None).map(|mut receipt| {
-            receipt.materialization =
-                Some(serde_json::json!({"phase_spans": materialize_timing.report()}));
-            if timed_out {
-                receipt.report.timeout = Some(GateTimeoutEvidence::new(
-                    budget.limit,
-                    request.environment.timeout_source.unwrap_or_default(),
-                    budget.elapsed(),
-                ));
-            }
-            receipt
-                .report
-                .lab_receipt
-                .as_mut()
-                .expect("non-execution receipt")["diagnostic"] = diagnostic;
-            receipt
-        });
+        return failed_lab_gate_setup_receipt(&request, context, setup, error).map(
+            |mut receipt| {
+                receipt.materialization =
+                    Some(serde_json::json!({"phase_spans": materialize_timing.report()}));
+                receipt
+            },
+        );
     }
     carry_setup_download_caches(&mut environment, &setup);
     let setup_elapsed = budget.elapsed();
@@ -2205,9 +2225,7 @@ fn execute_with_context_and_resources(
     })
 }
 
-/// The wall-clock limit of one runner-side Lab gate, `request.timeout_seconds`.
-/// Dependency setup is bounded by it, and the gate command gets all of it
-/// from spawn (#19792).
+/// The gate command's limits, with pre-spawn timing for diagnostics only.
 struct LabGateBudget {
     started: Instant,
     limit: Duration,
@@ -2226,22 +2244,6 @@ impl LabGateBudget {
 
     fn elapsed(&self) -> Duration {
         self.started.elapsed()
-    }
-
-    /// A setup step that hit the deadline spent the gate's limit: say so, with
-    /// the elapsed time and the limit, in the outcome the controller reports.
-    fn name_spent_setup(&self, setup: &mut [AgentTaskGateSetupEvidence]) {
-        for outcome in setup.iter_mut().filter(|outcome| {
-            outcome.status == homeboy_core::deps::DependencyHydrationStatus::Failed
-                && outcome.termination
-                    == homeboy_core::deps::DependencyHydrationTermination::TimedOut
-        }) {
-            outcome.reason = format!(
-                "the Lab gate time limit of {}s was spent in dependency setup ({}s elapsed)",
-                self.limit.as_secs(),
-                self.elapsed().as_secs(),
-            );
-        }
     }
 
     /// One line naming the effective Lab limits on a supervisor-stopped gate.
@@ -2298,28 +2300,58 @@ impl LabGateBudget {
 fn hydrate_lab_gate_workspace(
     cwd: &Path,
     environment: &AgentTaskGateEnvironmentPolicy,
-    supervision: &GateSupervision,
     timeout: Duration,
     request: &LabGateRequest,
 ) -> Result<Vec<AgentTaskGateSetupEvidence>> {
+    let started = Instant::now();
     let hydration = GateHydrationEnvironment::prepare(environment)?;
     let policy = homeboy_core::deps::DependencyHydrationPolicy {
         timeout,
-        no_progress_timeout: supervision.no_progress_timeout,
-        heartbeat_interval: supervision.heartbeat_interval,
-        is_cancelled: Arc::new(|| false),
-        on_progress: Arc::new(|_| {}),
+        deadline: Some(started + timeout),
+        no_progress_timeout: LAB_GATE_SETUP_NO_PROGRESS_LIMIT,
         environment: hydration.environment(),
         ..Default::default()
     };
+    let workspace = "lab_gate_workspace";
     let setup = hydrate_gate_dependencies(
         cwd,
         environment.hydrate_dependencies,
-        "lab_gate_workspace",
+        workspace,
         &policy,
         environment,
         &[request.argv.join(" ")],
-    );
+    )
+    .map(|mut outcomes| {
+        use homeboy_core::deps::{DependencyHydrationStatus, DependencyHydrationTermination};
+        if started.elapsed() >= timeout
+            && !outcomes
+                .iter()
+                .any(|outcome| outcome.status == DependencyHydrationStatus::Failed)
+        {
+            outcomes.push(homeboy_core::deps::deadline_hydration_outcome(
+                &policy, workspace, ".",
+            ));
+        }
+        for outcome in &mut outcomes {
+            match outcome.termination {
+                DependencyHydrationTermination::TimedOut => {
+                    outcome.reason = format!(
+                        "Lab dependency setup exceeded its {}s budget ({}s elapsed)",
+                        timeout.as_secs(),
+                        started.elapsed().as_secs(),
+                    )
+                }
+                DependencyHydrationTermination::NoProgress => {
+                    outcome.reason = format!(
+                        "Lab dependency setup made no progress for {}s",
+                        policy.no_progress_timeout.as_secs(),
+                    )
+                }
+                _ => {}
+            }
+        }
+        outcomes
+    });
     hydration.finish(setup.as_ref().is_ok_and(|setup| {
         setup
             .iter()
@@ -2336,32 +2368,12 @@ fn failed_lab_gate_setup_receipt(
     request: &LabGateRequest,
     context: &homeboy_core::runner_job_execution_context::RunnerJobExecutionContext,
     setup: Vec<AgentTaskGateSetupEvidence>,
-    error: Option<Error>,
+    mut setup_error: Error,
 ) -> Result<LabGateReceipt> {
-    let mut setup_error = match error {
-        Some(error) => error,
-        None => Error::new(
-            homeboy_core::ErrorCode::DependencyStepFailed,
-            "Lab gate dependency setup failed before the gate command could run",
-            serde_json::Value::Object(serde_json::Map::new()),
-        ),
-    };
     setup_error.details["gate_disposition"] = serde_json::json!("unavailable");
     setup_error.details["stage"] = serde_json::json!("dependency_setup");
-    if let Some(failed) = setup
-        .iter()
-        .find(|outcome| outcome.status == homeboy_core::deps::DependencyHydrationStatus::Failed)
-    {
-        setup_error.retryable = Some(failed.is_transient());
-    }
     let mut report = non_execution_report(request, &setup_error);
     report.environment.lab_runner = Some(request.runner_id.clone());
-    report.lab_receipt.as_mut().expect("non-execution receipt")["diagnostic"] =
-        homeboy_core::redaction::redact_json(&serde_json::json!({
-            "code": setup_error.code.as_str(),
-            "message": setup_error.message,
-            "details": setup_error.details,
-        }));
     report.setup = setup.clone();
     Ok(LabGateReceipt {
         readiness: Some(
@@ -4139,10 +4151,11 @@ mod tests {
                 let temp = tempfile::tempdir().unwrap();
                 repository_with_dependency_install(
                     temp.path(),
-                    "sleep 2; printf hydrated >> hydration-count",
+                    "sleep 4; printf hydrated >> hydration-count",
                 );
                 let mut request = request(temp.path());
                 request.timeout_seconds = 3;
+                request.no_progress_timeout_seconds = 3;
                 request.environment.timeout_source = Some(GateTimeoutSource::Component);
                 request.argv = vec!["sh".to_string(), "-c".to_string(), command.to_string()];
 
@@ -4202,7 +4215,7 @@ mod tests {
     /// #16938: setup that spends the whole budget is the typed setup failure
     /// (never a gate run), and it names the elapsed time and the limit.
     #[test]
-    fn dependency_setup_exceeding_the_lab_gate_limit_is_a_typed_setup_failure() {
+    fn dependency_setup_exceeding_its_own_limit_is_a_typed_setup_failure() {
         struct RunnerTransport {
             previous: Arc<dyn LabGateTransport>,
         }
@@ -4219,7 +4232,13 @@ mod tests {
                 if request.runner_id != "slow-setup-runner" {
                     return self.previous.execute(cwd, request, supervision);
                 }
-                execute_with_context(request.clone(), cwd, &runner_context("slow-setup-runner"))
+                execute_with_context_and_resources(
+                    request.clone(),
+                    cwd,
+                    &runner_context("slow-setup-runner"),
+                    None,
+                    Duration::from_secs(1),
+                )
             }
         }
         homeboy_core::test_support::with_isolated_home(|_| {
@@ -4230,7 +4249,7 @@ mod tests {
             let marker = temp.path().join("gate-ran");
             let mut request = request(temp.path());
             request.runner_id = "slow-setup-runner".to_string();
-            request.timeout_seconds = 1;
+            request.timeout_seconds = 30;
             request.argv = vec![
                 "sh".to_string(),
                 "-c".to_string(),
@@ -4238,10 +4257,12 @@ mod tests {
             ];
 
             let started = Instant::now();
-            let receipt = execute_with_context(
+            let receipt = execute_with_context_and_resources(
                 request.clone(),
                 temp.path(),
                 &runner_context("slow-setup-runner"),
+                None,
+                Duration::from_secs(1),
             )
             .unwrap();
             assert!(started.elapsed() < Duration::from_secs(5));
@@ -4254,16 +4275,17 @@ mod tests {
             assert!(
                 outcome
                     .reason
-                    .starts_with("the Lab gate time limit of 1s was spent in dependency setup ("),
+                    .starts_with("Lab dependency setup exceeded its 1s budget ("),
                 "{}",
                 outcome.reason
             );
             assert_eq!(receipt.report.status, AgentTaskGateStatus::Unavailable);
             let diagnostic = &receipt.report.lab_receipt.as_ref().unwrap()["diagnostic"];
-            assert!(diagnostic["message"]
-                .as_str()
-                .unwrap()
-                .contains("Lab gate time limit of 1s"));
+            assert_eq!(
+                diagnostic["details"]["cause"]["classification"],
+                DEPENDENCY_SETUP_TIMEOUT
+            );
+            assert!(receipt.report.timeout.is_none());
 
             let report = dispatch(temp.path(), &request, None)
                 .expect("a spent setup budget is unavailable, not a candidate verdict");
@@ -4276,10 +4298,11 @@ mod tests {
                 diagnostic["details"]["cause"]["retry_action"],
                 "retry_dependency_hydration"
             );
-            assert!(diagnostic["message"]
-                .as_str()
-                .unwrap()
-                .contains("the Lab gate time limit of 1s was spent in dependency setup"));
+            assert_eq!(
+                diagnostic["details"]["cause"]["classification"],
+                DEPENDENCY_SETUP_TIMEOUT
+            );
+            assert!(report.timeout.is_none());
         });
     }
 
@@ -4289,7 +4312,7 @@ mod tests {
         let request = request(root.path());
         let context = runner_context(&request.runner_id);
         for termination in ["no_progress", "timed_out"] {
-            let setup = serde_json::from_value(serde_json::json!({
+            let setup: AgentTaskGateSetupEvidence = serde_json::from_value(serde_json::json!({
                 "schema": "homeboy/dependency-hydration-outcome/v1",
                 "workspace": "lab_gate_workspace",
                 "package_root": ".",
@@ -4301,8 +4324,13 @@ mod tests {
                 "install_attempts": 3
             }))
             .unwrap();
-            let receipt = failed_lab_gate_setup_receipt(&request, &context, vec![setup], None)
-                .expect("setup receipt");
+            let receipt = failed_lab_gate_setup_receipt(
+                &request,
+                &context,
+                vec![setup.clone()],
+                lab_dependency_setup_error(&setup),
+            )
+            .expect("setup receipt");
             let disposition = receipt.report.lab_receipt.as_ref().unwrap();
             assert_eq!(disposition["schema"], LAB_GATE_DISPOSITION_SCHEMA);
             assert_eq!(disposition["retryable"], true);
@@ -4476,7 +4504,12 @@ mod tests {
                     }))
                     .unwrap();
                 let context = runner_context("network-setup-runner");
-                failed_lab_gate_setup_receipt(request, &context, vec![setup], None)
+                failed_lab_gate_setup_receipt(
+                    request,
+                    &context,
+                    vec![setup.clone()],
+                    lab_dependency_setup_error(&setup),
+                )
             }
         }
         homeboy_core::test_support::with_isolated_home(|_| {

@@ -18,6 +18,12 @@ pub(crate) struct CandidateBundlingGuard {
 
 /// Block until this process owns the controller's candidate bundling step.
 pub(crate) fn serialize_candidate_bundling() -> Result<CandidateBundlingGuard> {
+    lock_candidate_bundling(None)
+}
+
+pub(crate) fn lock_candidate_bundling(
+    checkpoint: Option<&dyn Fn() -> Result<()>>,
+) -> Result<CandidateBundlingGuard> {
     use fs4::fs_std::FileExt;
 
     let root = paths::controller_scratch_store()?;
@@ -33,8 +39,19 @@ pub(crate) fn serialize_candidate_bundling() -> Result<CandidateBundlingGuard> {
         .map_err(|error| {
             Error::internal_io(error.to_string(), Some(lock_path.display().to_string()))
         })?;
-    lock.lock_exclusive().map_err(|error| {
+    let lock_error = |error: std::io::Error| {
         Error::internal_io(error.to_string(), Some(lock_path.display().to_string()))
-    })?;
+    };
+    if let Some(checkpoint) = checkpoint {
+        loop {
+            checkpoint()?;
+            if lock.try_lock_exclusive().map_err(lock_error)? {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    } else {
+        lock.lock_exclusive().map_err(lock_error)?;
+    }
     Ok(CandidateBundlingGuard { _lock: lock })
 }

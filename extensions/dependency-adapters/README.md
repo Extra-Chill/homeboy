@@ -46,7 +46,7 @@ The bundled declarations follow the tools' configuration documentation:
 - pnpm: [`npm_config_store_dir`](https://github.com/pnpm/pnpm.io/blob/main/versioned_docs_archived/version-9.x/configuring.md)
   uses npm-style configuration for the
   [`store-dir`](https://github.com/pnpm/pnpm.io/blob/main/versioned_docs_archived/version-9.x/npmrc.md#store-dir) setting.
-- Yarn Classic: [`YARN_CACHE_FOLDER`](https://classic.yarnpkg.com/en/docs/cli/cache/)
+- Yarn Classic: [`YARN_CACHE_FOLDER`](https://classic.yarnpkg.com/en/docs/cli/cache/); the optional `berry_env` selects [`YARN_GLOBAL_FOLDER`](https://yarnpkg.com/configuration/yarnrc#globalFolder) for Berry's global store.
   selects the download cache directory. This declaration does not promise support
   for Yarn Berry's different cache configuration.
 
