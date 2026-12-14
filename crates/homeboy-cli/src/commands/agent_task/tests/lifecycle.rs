@@ -5703,6 +5703,70 @@ fn status_reports_the_running_gate_phase_instead_of_a_stale_provider_start() {
 }
 
 #[test]
+fn status_reports_base_gate_transfer_progress_before_command_start() {
+    with_temp_home(|| {
+        let run_id = "run-cli-status-base-gate-transfer";
+        agent_task_lifecycle::submit_plan(&test_plan(), Some(run_id)).unwrap();
+        let at = |seconds| (chrono::Utc::now() - chrono::Duration::seconds(seconds)).to_rfc3339();
+        agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
+            record.set_state_for_test(RunExecutionState::Queued);
+            record.metadata["cook_id"] = json!(run_id);
+            record.metadata["cook_progress"] = json!({
+                "phase": "baseline_gate_admission",
+                "phase_started_at": at(600),
+                "activity": {"baseline_gate_admission": {
+                    "state": "running", "command": "yarn test-client", "gate_index": 1,
+                    "gate_count": 1, "runner_id": "homeboy-lab"
+                }}
+            });
+        })
+        .unwrap();
+        let observation = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()
+            .unwrap()
+            .open_observation_initialized()
+            .unwrap();
+        let started_at = at(210);
+        for sent in [0, 247_000_000] {
+            let report = serde_json::from_value(json!({"spans": [{
+                "id": "gate.lab.materialize.transfer", "status": "running", "started_at": started_at,
+                "transfer": {"bytes_sent": sent, "bytes_total": 1_520_000_000_u64, "elapsed_ms": 205_833}
+            }]})).unwrap();
+            observation
+                .record_phase_spans(run_id, &format!("transfer-{sent}"), &report)
+                .unwrap();
+        }
+        assert_eq!(observation.phase_spans(run_id).unwrap().spans.len(), 1);
+
+        let (value, _) = status(StatusArgs {
+            run_id: run_id.into(),
+            exact: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(value["state"], "running", "{value:#}");
+        assert_eq!(value["phase"], "base_gates");
+        assert_eq!(
+            value["current_phase"]["transfer"]["bytes_sent"],
+            247_000_000
+        );
+        let human = crate::commands::agent_task_summary::render_agent_task_summary(
+            crate::commands::agent_task_summary::AgentTaskSummaryKind::Status,
+            &value,
+        )
+        .unwrap();
+        assert!(
+            human.contains("base_gates: materializing source on homeboy-lab: transfer 247"),
+            "{human}"
+        );
+        assert!(human.contains("1.2 MB/s, ETA"), "{human}");
+        assert!(
+            !human.contains("queued") && !human.contains("baseline gate"),
+            "{human}"
+        );
+    });
+}
+
+#[test]
 fn diagnose_keeps_a_successful_terminal_runner_record_healthy() {
     with_temp_home(|| {
         let run_id = "run-cli-diagnose-successful-terminal-runner";

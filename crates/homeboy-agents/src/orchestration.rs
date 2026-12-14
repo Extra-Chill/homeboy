@@ -4850,6 +4850,18 @@ pub(crate) fn run_state(record: &AgentTaskRunRecord) -> ControlPlaneState {
     if record.metadata.get("cook_id").is_some() {
         use crate::agent_task_lifecycle::{CookRunPhase, CookRunState};
         return match CookRunState::of(record).phase {
+            CookRunPhase::Queued
+                if crate::agent_task_lifecycle::cook_base_gate(record).is_some_and(|gate| {
+                    matches!(
+                        gate.state.as_str(),
+                        "preparing" | "running" | "reused" | "admitting"
+                    )
+                }) && !homeboy_core::pending_admission::PendingAdmission::is_pending(
+                    &record.metadata["execution_scheduling"]["admission_wait"],
+                ) =>
+            {
+                ControlPlaneState::Running
+            }
             CookRunPhase::Queued => ControlPlaneState::Queued,
             CookRunPhase::Running | CookRunPhase::Continuing => ControlPlaneState::Running,
             CookRunPhase::CandidateRecoverable => ControlPlaneState::CandidateRecoverable,

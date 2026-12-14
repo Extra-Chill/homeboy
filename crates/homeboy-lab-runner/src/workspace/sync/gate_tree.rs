@@ -66,7 +66,7 @@ pub(crate) fn sync_gate_tree(
     let AgentTaskPromotionCandidate::Git { fingerprint } = &request.candidate else {
         return Ok(None);
     };
-    let control = WorkspaceControl::default();
+    let control = WorkspaceControl::default().with_transfer_phase(phase);
     let runner = load(&request.runner_id)?;
     let workspace_root = runner
         .workspace_root
@@ -77,7 +77,7 @@ pub(crate) fn sync_gate_tree(
         .ok_or_else(|| io("gate repository root is unavailable"))?;
     let mut timer = PhaseTimer::current();
     let Some((scratch, summary, gate)) =
-        timer.time(format!("{phase}.prepare"), || -> Result<_> {
+        timer.time_live(format!("{phase}.prepare"), || -> Result<_> {
             let git = |args: &[&str]| control.read_git_evidence(&cwd, args);
             let lint_base = homeboy_agents::agent_task_gate::component_lint_base(&request.label);
             let base = request
@@ -172,7 +172,7 @@ pub(crate) fn sync_gate_tree(
         return Ok(None);
     };
     let response: PlanResponse =
-        timer.time(format!("{phase}.transfer.plan"), || -> Result<_> {
+        timer.time_live(format!("{phase}.transfer.plan"), || -> Result<_> {
             serde_json::from_value(invoke(&runner, scratch.path(), None, &control)?).map_err(io)
         })?;
     if response.lab_contract_version != CONTRACT || !response.gate_tree_supported {
@@ -184,7 +184,7 @@ pub(crate) fn sync_gate_tree(
         .tips
         .first()
         .ok_or_else(|| io("missing gate plan root"))?;
-    let install_git = timer.time(format!("{phase}.prepare.delta"), || -> Result<_> {
+    let install_git = timer.time_live(format!("{phase}.prepare.delta"), || -> Result<_> {
         let patch = fs::File::create(index.join("candidate.patch")).map_err(io)?;
         let output = control.output_to_file(
             &mut homeboy_core::git::git_command(
@@ -287,23 +287,14 @@ pub(crate) fn sync_gate_tree(
             }],
         },
     )?;
-    let checkout = timer.time(format!("{phase}.transfer"), || -> Result<GateCheckout> {
-        let response = invoke(
-            &runner,
-            scratch.path(),
-            Some((&Default::default(), &[])),
-            &control,
-        )?;
-        let checkout: GateCheckout =
-            serde_json::from_value(response["gate_checkouts"][0].clone()).map_err(io)?;
-        // Attribute the runner work within the enclosing round trip using
-        // elapsed time, not timestamps from a potentially skewed clock.
-        PhaseTimer::current().record_ok(
-            format!("{phase}.checkout"),
-            Duration::from_millis(checkout.checkout_ms),
-        );
-        Ok(checkout)
-    })?;
+    let response = invoke(
+        &runner,
+        scratch.path(),
+        Some((&Default::default(), &[])),
+        &control,
+    )?;
+    let checkout: GateCheckout =
+        serde_json::from_value(response["gate_checkouts"][0].clone()).map_err(io)?;
     let mut plan = workspace_materialization_plan(
         workspace_root,
         &cwd,

@@ -994,6 +994,25 @@ fn observe_base_gates(
         return Ok(record.payload);
     }
     let mut supervision = gates.declared_supervision();
+    supervision.on_spawn = std::sync::Arc::new({
+        let live_gate = live_gate.clone();
+        let progress = progress_handle.clone();
+        let on_spawn = supervision.on_spawn.clone();
+        move |pid, command| {
+            on_spawn(pid, command)?;
+            if let Some((gate, reported)) = live_gate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_mut()
+            {
+                reported["state"] = serde_json::json!("running");
+                let mut update = gate.clone();
+                update["state"] = serde_json::json!("running");
+                progress(update);
+            }
+            Ok(())
+        }
+    });
     supervision.on_heartbeat = std::sync::Arc::new({
         let live_gate = live_gate.clone();
         let progress = progress_handle.clone();
@@ -1003,7 +1022,7 @@ fn observe_base_gates(
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some((gate, reported)) = slot.as_mut() {
                 let observed = serde_json::json!({
-                    "state": if status.admission_wait.is_some() { "queued" } else { "running" },
+                    "state": if status.admission_wait.is_some() { "queued" } else if status.command_started { "running" } else { "preparing" },
                     "lab_run_id": status.lab_run_id,
                     "runner_job_id": status.runner_job_id,
                     "waiting_for": status.admission_wait.as_ref().map(|wait| &wait.waiting_for),
@@ -1040,7 +1059,7 @@ fn observe_base_gates(
                 })
                 .collect();
             let mut timing = homeboy_engine_primitives::phase_timing::PhaseTimer::current();
-            timing.time("stage.baseline_gate_admission.hydration", || {
+            timing.time_live("stage.baseline_gate_admission.hydration", || {
                 hydrate_base_gate_workspace(
                     base,
                     &environment,
@@ -1112,16 +1131,16 @@ fn observe_base_gates(
                     }
                     continue;
                 }
-                let mut running = gate;
-                running["state"] = serde_json::json!("running");
-                running["since"] = serde_json::json!(base_gate_now());
-                progress(running.clone());
+                let mut preparing = gate;
+                preparing["state"] = serde_json::json!("preparing");
+                preparing["since"] = serde_json::json!(base_gate_now());
+                progress(preparing.clone());
                 *live_gate
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((
-                    running,
+                    preparing,
                     serde_json::json!({
-                        "state": "running", "lab_run_id": null,
+                        "state": "preparing", "lab_run_id": null,
                         "runner_job_id": null, "waiting_for": null,
                     }),
                 ));

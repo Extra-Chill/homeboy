@@ -203,11 +203,22 @@ impl Source {
         name: &Path,
         control: &WorkspaceControl,
     ) -> Result<()> {
+        self.append_with_progress(archive, name, control, |_| {})
+    }
+
+    pub(super) fn append_with_progress(
+        &self,
+        archive: &mut tar::Builder<impl Write>,
+        name: &Path,
+        control: &WorkspaceControl,
+        on_read: impl FnMut(u64),
+    ) -> Result<()> {
         let file = fs::File::open(&self.path).materialization("open", &self.path, "controller")?;
         let mut reader = VerifiedReader {
             file,
             hash: homeboy_engine_primitives::content_hash::Sha256::default(),
             control,
+            on_read,
         };
         let mut header = tar::Header::new_gnu();
         header.set_metadata(&self.metadata);
@@ -234,18 +245,20 @@ impl Source {
     }
 }
 
-struct VerifiedReader<'a> {
+struct VerifiedReader<'a, F> {
     file: fs::File,
     hash: Sha256,
     control: &'a WorkspaceControl,
+    on_read: F,
 }
-impl Read for VerifiedReader<'_> {
+impl<F: FnMut(u64)> Read for VerifiedReader<'_, F> {
     fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
         self.control
             .checkpoint()
             .map_err(|e| std::io::Error::other(e.to_string()))?;
         let n = self.file.read(bytes)?;
         self.hash.update(&bytes[..n]);
+        (self.on_read)(n as u64);
         Ok(n)
     }
 }

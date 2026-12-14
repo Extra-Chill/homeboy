@@ -24,9 +24,9 @@ pub const BASE_GATES_PHASE: &str = "base_gates";
 /// evidence. Fields are `None` until admission reports a gate.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CookBaseGate {
-    /// `queued` (held in Lab admission), `running`, `waiting_for_lock`
-    /// (another Cook holds the base-gate lock), `reused`, or `admitting`
-    /// before any gate reported.
+    /// `queued` (waiting for capacity), `preparing`, `running` (command
+    /// spawned), `waiting_for_lock`, `reused`, or `admitting` before any
+    /// gate reported.
     pub state: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gate: Option<String>,

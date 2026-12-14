@@ -210,6 +210,7 @@ fn record_seed_span(
         }),
         blocking_reason: None,
         child_run_id: None,
+        transfer: None,
     };
     store.record_phase_spans(
         run_id,

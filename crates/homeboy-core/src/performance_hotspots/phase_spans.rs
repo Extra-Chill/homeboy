@@ -554,6 +554,7 @@ mod tests {
             usage: None,
             blocking_reason: None,
             child_run_id: None,
+            transfer: None,
         };
         let report = PhaseTimingReport {
             spans: vec![

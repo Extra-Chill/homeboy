@@ -2008,7 +2008,10 @@ fn execute_with_context_and_resources(
         timeout: budget.limit,
         no_progress_timeout: budget.no_progress_limit,
         heartbeat_interval: Duration::from_secs(5),
-        on_spawn: Arc::new(|_, _| Ok(())),
+        on_spawn: Arc::new(|_, _| {
+            emit_lab_gate_phase("gate.lab.command");
+            Ok(())
+        }),
         on_heartbeat: Arc::new(|_| Ok(())),
         placement_override: Arc::new(|| None),
         is_cancelled: Arc::new(|| false),
@@ -2024,6 +2027,7 @@ fn execute_with_context_and_resources(
     let setup = if request.preflight_only || !environment.hydrate_dependencies {
         Vec::new()
     } else {
+        emit_lab_gate_phase("gate.lab.materialize.dependency_hydration");
         match materialize_timing.time("gate.lab.materialize.dependency_hydration", || {
             hydrate_lab_gate_workspace(cwd, &environment, &supervision, budget.limit, &request)
         }) {
@@ -2295,6 +2299,13 @@ impl LabGateBudget {
 /// workspace, under the runner-resolved gate environment. This is the same
 /// primitive the local promotion path uses; the Lab runner merely executes it
 /// on the workspace the gate will actually run in (#16262).
+fn emit_lab_gate_phase(phase: &str) {
+    println!(
+        "HOMEBOY_RUNNER_PROGRESS {}",
+        serde_json::json!({"schema": "homeboy/runner-progress/v1", "phase": phase})
+    );
+}
+
 fn hydrate_lab_gate_workspace(
     cwd: &Path,
     environment: &AgentTaskGateEnvironmentPolicy,

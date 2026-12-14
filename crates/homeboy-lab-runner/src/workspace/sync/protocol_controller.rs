@@ -1,7 +1,103 @@
 use super::protocol::*;
 use super::*;
 use homeboy_core::error::posix_quote_arg;
+use homeboy_engine_primitives::phase_timing::{PhaseTimer, TransferProgress};
+use std::io::{Read, Write};
 use std::process::Command;
+use std::time::{Duration, Instant};
+
+/// Count payload bytes (not tar headers/padding) and sample the live ledger
+/// at a bounded cadence, including within one large Git bundle or blob.
+struct TransferMeter<'a> {
+    phase: Option<homeboy_engine_primitives::phase_timing::PhaseGuard<'static>>,
+    control: &'a WorkspaceControl,
+    total: u64,
+    sent: u64,
+    started: Instant,
+    sampled: Instant,
+    sampled_bytes: u64,
+}
+
+impl TransferMeter<'_> {
+    fn sample(&mut self) {
+        if let Some(phase) = &mut self.phase {
+            phase.observe(Some(TransferProgress {
+                bytes_sent: self.sent,
+                bytes_total: self.total,
+                elapsed_ms: self.started.elapsed().as_millis() as u64,
+            }));
+        }
+        self.control.stage(&format!(
+            "transferring {:.2}/{:.2} MB",
+            self.sent as f64 / 1_000_000.0,
+            self.total as f64 / 1_000_000.0
+        ));
+        self.sampled = Instant::now();
+        self.sampled_bytes = self.sent;
+    }
+
+    fn advance(&mut self, bytes: u64) {
+        self.sent += bytes;
+        // Require at least 2% new payload per sample so long transfers do
+        // not consume the run's bounded durable phase report budget.
+        if self.sampled.elapsed() >= Duration::from_secs(5)
+            && self.sent - self.sampled_bytes >= self.total.div_ceil(50)
+        {
+            self.sample();
+        }
+    }
+}
+
+fn staged_payloads(directory: &Path) -> Result<Vec<(PathBuf, PathBuf, fs::Metadata)>> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(directory).map_err(io)? {
+        let entry = entry.map_err(io)?;
+        if entry.file_type().map_err(io)?.is_dir() {
+            for payload in fs::read_dir(entry.path()).map_err(io)? {
+                let payload = payload.map_err(io)?;
+                let metadata = payload.metadata().map_err(io)?;
+                files.push((
+                    PathBuf::from(entry.file_name()).join(payload.file_name()),
+                    payload.path(),
+                    metadata,
+                ));
+            }
+        }
+    }
+    Ok(files)
+}
+
+struct MeteredFile<'a, 'b> {
+    file: fs::File,
+    meter: &'a mut TransferMeter<'b>,
+}
+
+impl Read for MeteredFile<'_, '_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.meter
+            .control
+            .checkpoint()
+            .map_err(std::io::Error::other)?;
+        let n = self.file.read(buf)?;
+        self.meter.advance(n as u64);
+        Ok(n)
+    }
+}
+
+fn append_staged_payload(
+    archive: &mut tar::Builder<impl Write>,
+    name: &Path,
+    path: &Path,
+    metadata: &fs::Metadata,
+    meter: &mut TransferMeter<'_>,
+) -> Result<()> {
+    let file = fs::File::open(path).materialization("open", path, "controller")?;
+    let mut header = tar::Header::new_gnu();
+    header.set_metadata(metadata);
+    archive
+        .append_data(&mut header, name, MeteredFile { file, meter })
+        .materialization("archive", path, "controller")
+}
 
 /// All roots belonging to one source-materialization stage are admitted and
 /// installed together. Non-snapshot callers retain their checkout semantics.
@@ -569,52 +665,61 @@ pub(super) fn invoke(
     } else {
         None
     };
+    let phase = control.transfer_phase().filter(|_| blobs.is_some());
+    let transfer =
+        phase.map(|phase| PhaseTimer::current().into_wall_guard(format!("{phase}.transfer")));
+    let timer = PhaseTimer::current();
+    let checkout = std::sync::Mutex::new(None);
+    let checkout_slot = &checkout;
     let response = super::blobs::pipe(
-        |writer| {
+        move |writer| {
             let mut archive = tar::Builder::new(writer);
             archive.follow_symlinks(false);
             if let Some((sources, missing)) = blobs {
-                let total: u64 = missing
+                let payloads = staged_payloads(directory)?;
+                let total = missing
                     .iter()
                     .filter_map(|digest| sources.get(digest))
                     .map(|source| source.metadata.len())
+                    .chain(payloads.iter().map(|(_, _, metadata)| metadata.len()))
                     .sum();
-                let mut sent = 0u64;
-                for digest in missing {
-                    control.checkpoint()?;
-                    sources
-                        .get(digest)
-                        .ok_or_else(|| io("missing source blob"))?
-                        .append(
-                            &mut archive,
-                            &PathBuf::from("blobs").join(super::blobs::key(digest)?),
-                            control,
-                        )?;
-                    sent += sources
-                        .get(digest)
-                        .expect("source checked above")
-                        .metadata
-                        .len();
-                    control.stage(&format!(
-                        "transferring {:.2}/{:.2} MB",
-                        sent as f64 / 1_000_000.0,
-                        total as f64 / 1_000_000.0
-                    ));
-                }
-                control.stage("applying on runner (transfer complete)");
-                for entry in
-                    fs::read_dir(directory).materialization("read_dir", directory, "controller")?
-                {
-                    let entry = entry.materialization("read_dir entry", directory, "controller")?;
-                    if entry
-                        .file_type()
-                        .materialization("file_type", &entry.path(), "controller")?
-                        .is_dir()
-                    {
-                        archive
-                            .append_dir_all(entry.file_name(), entry.path())
-                            .materialization("archive directory", &entry.path(), "controller")?;
+                let mut meter = TransferMeter {
+                    phase: transfer,
+                    control,
+                    total,
+                    sent: 0,
+                    started: Instant::now(),
+                    sampled: Instant::now(),
+                    sampled_bytes: 0,
+                };
+                meter.sample();
+                let streamed = (|| -> Result<()> {
+                    for digest in missing {
+                        control.checkpoint()?;
+                        sources
+                            .get(digest)
+                            .ok_or_else(|| io("missing source blob"))?
+                            .append_with_progress(
+                                &mut archive,
+                                &PathBuf::from("blobs").join(super::blobs::key(digest)?),
+                                control,
+                                |bytes| meter.advance(bytes),
+                            )?;
                     }
+                    for (name, path, metadata) in payloads {
+                        append_staged_payload(&mut archive, &name, &path, &metadata, &mut meter)?;
+                    }
+                    Ok(())
+                })();
+                if let Some(phase) = &mut meter.phase {
+                    phase.complete(streamed.is_err());
+                }
+                streamed?;
+                control.stage("applying on runner (transfer complete)");
+                if let Some(phase) = phase {
+                    let mut guard = timer.into_wall_guard(format!("{phase}.checkout"));
+                    guard.observe(None);
+                    *checkout_slot.lock().unwrap() = Some(guard);
                 }
             }
             // The declaration is the seal: never send it after a failed stability
@@ -676,7 +781,11 @@ pub(super) fn invoke(
                 json(&output.stdout)
             }
         },
-    )?;
+    );
+    if let Some(mut guard) = checkout.into_inner().unwrap() {
+        guard.complete(response.is_err());
+    }
+    let response = response?;
     control.checkpoint()?;
     Ok(response)
 }

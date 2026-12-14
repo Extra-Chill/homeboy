@@ -66,7 +66,8 @@ fn sealed_gate_resources_round_trip_without_snapshot_filtering() {
             }],
         )
         .unwrap();
-        let workspace = materialize_gate_resources(RUNNER, &resources, RUN_ID).unwrap();
+        let workspace =
+            materialize_gate_resources(RUNNER, &resources, RUN_ID, "gate.lab.materialize").unwrap();
         let received = Path::new(&workspace.sync.remote_path).join(
             Path::new(&sealed[0].source)
                 .strip_prefix(&resources)
@@ -107,8 +108,9 @@ fn completed_gate_releases_its_run_owned_workspace() {
         local_runner(runner_root.path());
         let resources = resource_package(controller.path());
 
-        let mut workspace = materialize_gate_resources(RUNNER, &resources, RUN_ID)
-            .expect("materialize gate workspace");
+        let mut workspace =
+            materialize_gate_resources(RUNNER, &resources, RUN_ID, "gate.lab.materialize")
+                .expect("materialize gate workspace");
         let remote_path = workspace.sync.remote_path.clone();
         let lease = metadata(&remote_path);
         assert_eq!(
@@ -140,8 +142,9 @@ fn gate_without_terminal_outcome_retains_workspace_for_job_reconciliation() {
         local_runner(runner_root.path());
         let resources = resource_package(controller.path());
 
-        let mut workspace = materialize_gate_resources(RUNNER, &resources, RUN_ID)
-            .expect("materialize gate workspace");
+        let mut workspace =
+            materialize_gate_resources(RUNNER, &resources, RUN_ID, "gate.lab.materialize")
+                .expect("materialize gate workspace");
         let remote_path = workspace.sync.remote_path.clone();
         // The accepted job's terminal state was never observed (controller
         // lost the runner): the live job may still read this workspace.
@@ -167,8 +170,9 @@ fn gate_failing_before_job_admission_releases_its_workspace() {
         local_runner(runner_root.path());
         let resources = resource_package(controller.path());
 
-        let workspace = materialize_gate_resources(RUNNER, &resources, RUN_ID)
-            .expect("materialize gate workspace");
+        let workspace =
+            materialize_gate_resources(RUNNER, &resources, RUN_ID, "gate.lab.materialize")
+                .expect("materialize gate workspace");
         let remote_path = workspace.sync.remote_path.clone();
         drop(workspace);
 
@@ -219,7 +223,9 @@ fn baseline_and_two_gates_reuse_one_base_and_refuse_drift() {
         let spans = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let captured = spans.clone();
         let previous = replace_sink(Some(std::sync::Arc::new(move |span| {
-            captured.lock().unwrap().push(span.id.clone());
+            if span.status != homeboy_engine_primitives::phase_timing::PhaseStatus::Running {
+                captured.lock().unwrap().push(span.id.clone());
+            }
         })));
         let run = |request: &LabGateRequest, cache_state| {
             let workspace = materialize_gate_candidate(request, repo, RUN_ID).unwrap();

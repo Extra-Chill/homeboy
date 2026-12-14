@@ -10,7 +10,9 @@
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 
-use homeboy_engine_primitives::phase_timing::{owner_phase, PhaseSpan};
+use homeboy_engine_primitives::phase_timing::{
+    owner_phase, PhaseSpan, PhaseStatus, TransferProgress,
+};
 
 use super::cook_activity::format_duration;
 use crate::agent_task_lifecycle::{AgentTaskLifecycleStore, AgentTaskRunRecord};
@@ -27,6 +29,8 @@ pub struct CookTimelinePhase {
     pub step: String,
     /// `gate: lab.materialize.prepare.delta`
     pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transfer: Option<TransferProgress>,
     /// When the current owner phase began on the timeline.
     pub phase_started_at: String,
     pub phase_elapsed_seconds: u64,
@@ -112,9 +116,39 @@ pub fn cook_timeline_phase_at(
         .collect();
     // The most recently started step; among steps that started together the
     // most specific one names what runs.
-    let (_, latest) = since_lifecycle
+    let base_gate = crate::agent_task_lifecycle::cook_base_gate(record);
+    if base_gate
+        .as_ref()
+        .is_some_and(|gate| matches!(gate.state.as_str(), "queued" | "waiting_for_lock"))
+    {
+        return None;
+    }
+    let (latest_started, latest) = since_lifecycle
         .iter()
+        .filter(|(_, span)| base_gate.is_none() || span.status == PhaseStatus::Running)
         .max_by_key(|(started, span)| (*started, span.id.matches('.').count()))?;
+    if let Some(gate) = base_gate {
+        let detail = if let Some(step) = latest.id.strip_prefix("gate.lab.materialize.") {
+            let runner = gate.runner_id.as_deref().or_else(|| record.runner_id());
+            materialization_detail(step, runner, latest.transfer)
+        } else if latest.id == "stage.baseline_gate_admission.hydration" {
+            "setting up dependencies locally".to_string()
+        } else {
+            return None;
+        };
+        let phase = crate::agent_task_lifecycle::BASE_GATES_PHASE;
+        return Some(CookTimelinePhase {
+            schema: COOK_TIMELINE_PHASE_SCHEMA,
+            phase: phase.to_string(),
+            step: latest.id.clone(),
+            label: format!("{phase}: {detail}"),
+            transfer: latest.transfer,
+            phase_started_at: latest.started_at.clone(),
+            phase_elapsed_seconds: seconds_between(*latest_started, now),
+            total_elapsed_seconds: parse(&record.submitted_at).map(|at| seconds_between(at, now)),
+            lifecycle_phase: lifecycle_phase.to_string(),
+        });
+    }
     let phase = owner_phase(&latest.id).to_string();
     let phase_started = since_lifecycle
         .iter()
@@ -130,12 +164,57 @@ pub fn cook_timeline_phase_at(
         phase,
         step: latest.id.clone(),
         label,
+        transfer: latest.transfer,
         phase_started_at: phase_started.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
         phase_elapsed_seconds: seconds_between(phase_started, now),
         total_elapsed_seconds: parse(&record.submitted_at)
             .map(|submitted| seconds_between(submitted, now)),
         lifecycle_phase: lifecycle_phase.to_string(),
     })
+}
+
+fn materialization_detail(
+    step: &str,
+    runner: Option<&str>,
+    transfer: Option<TransferProgress>,
+) -> String {
+    let dependency_setup = matches!(
+        step,
+        "dependency_hydration" | "dependency_hydration_observation"
+    );
+    let mut detail = if dependency_setup {
+        "setting up dependencies".to_string()
+    } else {
+        "materializing source".to_string()
+    };
+    if let Some(runner) = runner {
+        detail.push_str(&format!(" on {runner}"));
+    }
+    if dependency_setup {
+        return detail;
+    }
+    let step = match step {
+        "prepare.delta" => "preparing delta",
+        "transfer.plan" => "planning transfer",
+        "checkout" => "checkout",
+        "transfer" => "transfer",
+        _ => "preparing",
+    };
+    detail.push_str(&format!(": {step}"));
+    if let Some(transfer) = transfer {
+        let sent = transfer.bytes_sent as f64 / 1_000_000.0;
+        let total = transfer.bytes_total as f64 / 1_000_000.0;
+        detail.push_str(&format!(" {sent:.1}/{total:.1} MB"));
+        if transfer.elapsed_ms > 0 && transfer.bytes_sent > 0 {
+            let rate = sent / (transfer.elapsed_ms as f64 / 1000.0);
+            detail.push_str(&format!(", {rate:.1} MB/s"));
+            if sent < total {
+                let eta = ((total - sent) / rate).ceil() as u64;
+                detail.push_str(&format!(", ETA {}", format_duration(eta)));
+            }
+        }
+    }
+    detail
 }
 
 fn seconds_between(from: DateTime<Utc>, to: DateTime<Utc>) -> u64 {

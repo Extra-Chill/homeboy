@@ -744,6 +744,7 @@ fn materialize_gate_workspace(
     path: &Path,
     run_id: &str,
     options: crate::RunnerWorkspaceSyncOptions,
+    phase: &str,
 ) -> Result<GateWorkspace> {
     let (sync, _) = crate::sync_workspace(
         runner_id,
@@ -752,13 +753,9 @@ fn materialize_gate_workspace(
             run_isolation_token: Some(run_id.to_string()),
             ..options
         },
-        &crate::WorkspaceControl::default(),
+        &crate::WorkspaceControl::default().with_transfer_phase(phase),
     )?;
-    Ok(owned_gate_workspace(
-        runner_id,
-        sync,
-        "gate.lab.materialize",
-    ))
+    Ok(owned_gate_workspace(runner_id, sync, phase))
 }
 
 fn owned_gate_workspace(
@@ -803,10 +800,10 @@ fn materialize_gate_candidate(
         return Ok(owned_gate_workspace(&request.runner_id, sync, phase));
     }
     let mut timer = homeboy_engine_primitives::phase_timing::PhaseTimer::current();
-    let checkout = timer.time(format!("{phase}.checkout"), || {
+    let checkout = timer.time_live(format!("{phase}.checkout"), || {
         request.pinned_candidate_checkout(cwd)
     })?;
-    timer.time(format!("{phase}.transfer.snapshot_fallback"), || {
+    timer.time_live(format!("{phase}.prepare.snapshot_fallback"), || {
         materialize_gate_workspace(
             &request.runner_id,
             checkout.root(),
@@ -819,11 +816,17 @@ fn materialize_gate_candidate(
                 .map(str::to_owned),
                 ..Default::default()
             },
+            phase,
         )
     })
 }
 
-fn materialize_gate_resources(runner_id: &str, path: &Path, run_id: &str) -> Result<GateWorkspace> {
+fn materialize_gate_resources(
+    runner_id: &str,
+    path: &Path,
+    run_id: &str,
+    phase: &str,
+) -> Result<GateWorkspace> {
     materialize_gate_workspace(
         runner_id,
         path,
@@ -833,6 +836,7 @@ fn materialize_gate_resources(runner_id: &str, path: &Path, run_id: &str) -> Res
             exact_snapshot: true,
             ..Default::default()
         },
+        phase,
     )
 }
 
@@ -1130,6 +1134,7 @@ fn execute_owned(
     let phase = gate_materialize_phase(request);
     let mut timer = homeboy_engine_primitives::phase_timing::PhaseTimer::current();
     let mut resource_timing = timer.clone().into_guard(format!("{phase}.resources"));
+    resource_timing.observe(None);
     let mut materialization_timing = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
         .into_guard(phase)
         .with_child_run(Some(run_id.to_string()));
@@ -1169,7 +1174,7 @@ fn execute_owned(
         .map_err(|error| Error::internal_io(error.to_string(), None))?;
     let mut resources = sealed.inputs;
     let mut snapshot_workspace =
-        materialize_gate_resources(&request.runner_id, &resource_root, run_id)?;
+        materialize_gate_resources(&request.runner_id, &resource_root, run_id, phase)?;
     snapshot_workspace.cleanup_phase = format!("{phase}.cleanup");
     let snapshot = snapshot_workspace.sync.clone();
     for resource in &mut resources {
@@ -1383,9 +1388,12 @@ fn execute_owned(
     let admission_wait = std::cell::RefCell::new(None::<(&'static str, _)>);
     let waiting_since = std::cell::Cell::new(None::<chrono::DateTime<chrono::Utc>>);
     let activity = LabGateActivity::default();
+    let mut runner_phase = None;
+    let mut hydration = None;
     let on_status = |job: &homeboy_core::api_jobs::Job,
                      waiting_for: Option<&str>,
-                     admission: &serde_json::Value|
+                     admission: &serde_json::Value,
+                     events: &[homeboy_core::api_jobs::JobEvent]|
      -> Result<()> {
         let observed_id = job.id.to_string();
         let changed = followed_job_id != observed_id;
@@ -1413,6 +1421,33 @@ fn execute_owned(
             };
             record_replacement().inspect_err(|_| stop_requested.set(true))?;
         }
+        if changed || waiting_for.is_some() {
+            runner_phase = None;
+            hydration = None;
+        }
+        let previous_phase = runner_phase;
+        runner_phase = events
+            .iter()
+            .rev()
+            .filter(|event| event.kind == homeboy_core::api_jobs::JobEventKind::Progress)
+            .find_map(|event| match event.data.as_ref()?.get("phase")?.as_str()? {
+                phase @ ("gate.lab.command" | "gate.lab.materialize.dependency_hydration") => {
+                    Some(phase)
+                }
+                _ => None,
+            })
+            .map(|phase| phase == "gate.lab.command")
+            .or(runner_phase);
+        if runner_phase == Some(false) && hydration.is_none() && !job.status.is_terminal() {
+            let mut guard = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+                .into_wall_guard("gate.lab.materialize.dependency_hydration_observation");
+            guard.observe(None);
+            hydration = Some(guard);
+        } else if runner_phase == Some(true) || job.status.is_terminal() {
+            if let Some(mut guard) = hydration.take() {
+                guard.complete(runner_phase != Some(true));
+            }
+        }
         let elapsed = job_start.elapsed_through(job.status);
         if job.status == homeboy_core::api_jobs::JobStatus::Queued {
             let phase = lab_admission_wait_phase(request.preflight_only, waiting_for);
@@ -1437,6 +1472,7 @@ fn execute_owned(
         let last_progress_ms_ago = activity.last_progress_ms_ago(job, std::time::Instant::now());
         if let Some(policy) = supervision {
             if changed
+                || runner_phase != previous_phase
                 || previous_wait.borrow().as_deref() != waiting_for
                 || last_heartbeat
                     .get()
@@ -1445,6 +1481,7 @@ fn execute_owned(
                 previous_wait.replace(waiting_for.map(str::to_owned));
                 last_heartbeat.set(Some(std::time::Instant::now()));
                 let status = homeboy_agents::agent_task_gate::AgentTaskGateLiveStatus {
+                    command_started: runner_phase == Some(true),
                     visibility: request.visibility,
                     reveal_policy: request.reveal_policy,
                     elapsed_ms: elapsed.as_millis(),
