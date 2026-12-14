@@ -423,11 +423,13 @@ esac
             ] {
                 let finding = &value["cook_feedback"]["feedback"][0];
                 assert_eq!(finding["idempotency_key"], key);
-                assert_eq!(finding["state"], "pending");
+                assert_eq!(finding["state"], "stale");
+                assert_eq!(finding["stale_reason"], error["message"]);
                 assert!(finding["continuation_refusal"]["refused_at"].is_string());
                 let rendered = render_agent_task_summary(kind, &value).unwrap();
                 assert!(
-                    rendered.contains(key) && rendered.contains(reason),
+                    rendered.contains(&format!("Stale feedback {key}"))
+                        && rendered.contains(reason),
                     "{rendered}"
                 );
             }

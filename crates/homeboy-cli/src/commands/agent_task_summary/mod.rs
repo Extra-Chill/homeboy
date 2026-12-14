@@ -1775,14 +1775,18 @@ fn feedback_refusal_lines(payload: &Value) -> impl Iterator<Item = String> + '_ 
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|finding| finding["state"] == "pending")
         .filter_map(|finding| {
+            let state = match finding["state"].as_str()? {
+                "stale" => "Stale",
+                "pending" => "Pending",
+                _ => return None,
+            };
             let key = finding["idempotency_key"].as_str()?;
             let refusal = &finding["continuation_refusal"];
             let time = refusal["refused_at"].as_str()?;
             let reason = refusal["reason"].as_str()?;
             Some(format!(
-                "Pending feedback {key} — continuation refused at {time}: {reason}"
+                "{state} feedback {key} — continuation refused at {time}: {reason}"
             ))
         })
 }
